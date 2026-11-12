@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::model::{EffectChanges, EffectName, LetterCase, OptionValue, Patterns};
+use super::model::{EffectChanges, EffectName, LetterCase, OptionValue, Patterns, When};
 use super::shell_grammar::{
     ActionGrammar, FieldKind, FieldSource, FieldValue, OptionTable, Parsed, ShellGrammar,
 };
@@ -108,6 +108,8 @@ impl ActionGrammar {
     }
 
     /// The action, its field values, and its effects, where a removed effect is never present.
+    ///
+    /// A value like the patterns of an `unmodeled` `when` entry makes the line `unmodeled`.
     fn outcome(
         &self,
         seen: &Occurrences,
@@ -149,8 +151,9 @@ impl ActionGrammar {
             }
             if let Some(values) = &values
                 && (field.kind != FieldKind::Bool || set)
+                && apply(changes, values, &mut adds, &mut removes).is_none()
             {
-                apply(changes, values, &mut adds, &mut removes);
+                return Parsed::Unmodeled;
             }
         }
         Parsed::Action {
@@ -372,12 +375,13 @@ fn fill(
     Some(filled)
 }
 
+/// Apply `changes` for `values`, or `None` when a value makes the line `unmodeled`.
 fn apply(
     changes: &EffectChanges,
     values: &[String],
     adds: &mut BTreeSet<EffectName>,
     removes: &mut BTreeSet<EffectName>,
-) {
+) -> Option<()> {
     let values: Vec<Cow<'_, str>> = values
         .iter()
         .map(|value| changes.case.fold(value))
@@ -392,11 +396,18 @@ fn apply(
         removes.extend(changes.removes.iter().cloned());
     }
     for when in &changes.when {
-        if matches(&when.patterns) {
-            adds.extend(when.adds.iter().cloned());
-            removes.extend(when.removes.iter().cloned());
+        if !matches(when.patterns()) {
+            continue;
+        }
+        match when {
+            When::Unmodeled(_) => return None,
+            When::Effects(when) => {
+                adds.extend(when.adds.iter().cloned());
+                removes.extend(when.removes.iter().cloned());
+            }
         }
     }
+    Some(())
 }
 
 impl LetterCase {

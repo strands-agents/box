@@ -315,20 +315,18 @@ impl ActionGrammar {
                     place: operand_place(toolchain),
                 });
             }
-            if let Some(pattern) =
-                declared.and_then(|operand| {
-                    let changes = &operand.effects;
-                    changes
-                        .patterns
-                        .like
-                        .iter()
-                        .chain(&changes.patterns.not_like)
-                        .chain(changes.when.iter().flat_map(|when| {
-                            when.patterns.like.iter().chain(&when.patterns.not_like)
-                        }))
-                        .find(|pattern| pattern.starts_with('+'))
-                })
-            {
+            if let Some(pattern) = declared.and_then(|operand| {
+                let changes = &operand.effects;
+                changes
+                    .patterns
+                    .like
+                    .iter()
+                    .chain(&changes.patterns.not_like)
+                    .chain(changes.when.iter().flat_map(|when| {
+                        when.patterns().like.iter().chain(&when.patterns().not_like)
+                    }))
+                    .find(|pattern| pattern.starts_with('+'))
+            }) {
                 return Err(GrammarRefusal::ToolchainPattern {
                     place: operand_place(toolchain),
                     pattern: pattern.clone(),

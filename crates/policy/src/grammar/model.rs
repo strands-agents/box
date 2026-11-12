@@ -118,7 +118,7 @@ pub(crate) struct EffectChanges {
     pub(super) case: LetterCase,
     pub(super) adds: Vec<EffectName>,
     pub(super) removes: Vec<EffectName>,
-    pub(super) when: Vec<WhenChanges>,
+    pub(super) when: Vec<When>,
 }
 
 /// The effects one `when` entry adds or removes when a value matches its patterns.
@@ -128,6 +128,24 @@ pub(crate) struct WhenChanges {
     pub(super) patterns: Patterns,
     pub(super) adds: Vec<EffectName>,
     pub(super) removes: Vec<EffectName>,
+}
+
+/// What one `when` entry does when a value matches its patterns.
+#[cfg_attr(test, derive(PartialEq))]
+#[derive(Debug, Clone)]
+pub(crate) enum When {
+    Effects(WhenChanges),
+    Unmodeled(Patterns),
+}
+
+impl When {
+    /// The patterns that a value must match for this entry to apply.
+    pub(super) fn patterns(&self) -> &Patterns {
+        match self {
+            Self::Effects(changes) => &changes.patterns,
+            Self::Unmodeled(patterns) => patterns,
+        }
+    }
 }
 
 /// A value matches when it is like a `like` pattern, or `like` is empty, and like no `not_like` pattern.
@@ -351,6 +369,7 @@ impl ShellOption {
                     not_like: spec.not_like,
                     adds: spec.adds,
                     removes: spec.removes,
+                    unmodeled: false,
                 },
                 spec.case,
                 spec.when,
@@ -375,6 +394,7 @@ impl Operand {
                     not_like: spec.not_like,
                     adds: spec.adds,
                     removes: spec.removes,
+                    unmodeled: false,
                 },
                 spec.case,
                 spec.when,
@@ -396,13 +416,23 @@ impl EffectChanges {
         let when = when
             .into_iter()
             .map(|entry| {
+                let unmodeled = entry.unmodeled;
+                if unmodeled && (!entry.adds.is_empty() || !entry.removes.is_empty()) {
+                    return Err(GrammarRefusal::UnmodeledWithEffects {
+                        place: place.clone(),
+                    });
+                }
                 let entry = WhenChanges::read(place, entry, effects)?;
                 if entry.patterns.is_empty() {
                     return Err(GrammarRefusal::WhenWithoutPattern {
                         place: place.clone(),
                     });
                 }
-                Ok(entry)
+                Ok(if unmodeled {
+                    When::Unmodeled(entry.patterns)
+                } else {
+                    When::Effects(entry)
+                })
             })
             .collect::<Result<Vec<_>, GrammarRefusal>>()?;
         if case.is_some() && own.patterns.is_empty() && when.is_empty() {
@@ -631,7 +661,7 @@ aliases = ["send"]
 adds = ["network"]
 options.lease = { flag = ["--force-with-lease"], value = "optional", like = ["*:*", "*"], when = [{ like = "*", adds = ["force_push"], removes = ["network"] }] }
 options.dry_run = { flag = ["-n", "--dry-run"], removes = ["force_push"] }
-operands.refspec = { like = "+*", adds = ["force_push"], removes = ["network"], case = "insensitive", when = [{ like = ["a", "b"] }, { not_like = "c", adds = ["network"] }], rest = true }
+operands.refspec = { like = "+*", adds = ["force_push"], removes = ["network"], case = "insensitive", when = [{ like = ["a", "b"] }, { not_like = "c", adds = ["network"] }, { like = "-*", unmodeled = true }], rest = true }
 "#;
         let option = |flags: &[&str], value, repeated, anywhere, effects| ShellOption {
             flags: strings(flags),
@@ -642,26 +672,27 @@ operands.refspec = { like = "+*", adds = ["force_push"], removes = ["network"], 
             effects,
         };
         let lease = EffectChanges {
-            when: vec![WhenChanges {
+            when: vec![When::Effects(WhenChanges {
                 patterns: patterns(&["*"], &[]),
                 adds: effects(&["force_push"]),
                 removes: effects(&["network"]),
-            }],
+            })],
             ..changes(&["*:*", "*"], &[], &[])
         };
         let refspec = EffectChanges {
             case: LetterCase::Insensitive,
             when: vec![
-                WhenChanges {
+                When::Effects(WhenChanges {
                     patterns: patterns(&["a", "b"], &[]),
                     adds: Vec::new(),
                     removes: Vec::new(),
-                },
-                WhenChanges {
+                }),
+                When::Effects(WhenChanges {
                     patterns: patterns(&[], &["c"]),
                     adds: effects(&["network"]),
                     removes: Vec::new(),
-                },
+                }),
+                When::Unmodeled(patterns(&["-*"], &[])),
             ],
             ..changes(&["+*"], &["force_push"], &["network"])
         };
