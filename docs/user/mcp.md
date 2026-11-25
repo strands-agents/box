@@ -110,6 +110,11 @@ The executable's filename and the server name hold only letters, digits, `.`, `_
 Neither can be empty. The filename cannot be `.`, `..`, `zsh`, `bash`, `sh`, `python3`, or `python`.
 Each server has its own name. Duplicate exact alias invocations are refused.
 
+Policy keys a server's rules and history by its [namespace](../design/decisions.md#one-namespace-per-mcp-server-carries-its-generated-actions),
+which replaces every character other than a letter, digit, or `_` with `_`. Box refuses a `box.toml`
+whose `stdio` and `http` server names fold to the same namespace, such as `a_b`, `a-b`, and `a.b`,
+and the error names both servers. Rename one so the names differ in a letter or digit.
+
 ### Select an executable by path
 
 An absolute path selects that executable even when it is outside `PATH` or another executable

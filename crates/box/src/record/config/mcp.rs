@@ -202,6 +202,7 @@ pub(crate) fn partition(
         }
     }
     validate_authored(&stdio)?;
+    refuse_a_shared_namespace(entries.keys().map(String::as_str))?;
     Ok((stdio, http))
 }
 
@@ -363,6 +364,56 @@ pub(crate) fn validate_authored(servers: &[McpServer]) -> Result<(), ConfigError
         }
     }
     refuse_a_shared_command(servers, |server| Some(server.arguments().to_vec()))
+}
+
+/// Refuse two declared names, stdio or http, that fold to one Cedar namespace.
+///
+/// The policy engine names an MCP server's actions and history by a fold of the name that maps every
+/// character outside `[A-Za-z0-9_]` to `_` (see `folded_namespace`), so `a_b`, `a-b`, and `a.b` would
+/// share rules and history. A rule cannot spell the difference, so the pair is refused rather than disambiguated.
+fn refuse_a_shared_namespace<'a>(names: impl Iterator<Item = &'a str>) -> Result<(), ConfigError> {
+    let mut namespaces = BTreeMap::new();
+    for name in names {
+        let namespace = folded_namespace(name);
+        if let Some(first) = namespaces.insert(namespace.clone(), name) {
+            return Err(ConfigError::Mcp {
+                name: name.to_string(),
+                reason: format!(
+                    "MCP servers {first:?} and {name:?} fold to the same policy namespace \
+                     {namespace:?}, so a rule or history for one would govern the other; rename \
+                     one so the names differ in a letter or digit"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The Cedar namespace the policy engine gives an MCP server's generated actions and history.
+///
+/// This repeats the policy crate's private fold rather than widening that crate's public facade.
+/// `folded_namespace_matches_the_policy_engine` asserts the two agree.
+fn folded_namespace(name: &str) -> String {
+    let mut namespace: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if namespace.as_bytes().first().is_none_or(u8::is_ascii_digit) {
+        namespace.insert(0, '_');
+    }
+    if matches!(
+        namespace.as_str(),
+        "true" | "false" | "if" | "then" | "else" | "in" | "is" | "like" | "has" | "__cedar"
+    ) {
+        namespace.push('_');
+    }
+    namespace
 }
 
 /// Why two entries may not share one `name`.
@@ -1233,5 +1284,126 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Parse `[mcp.<name>]` tables the way `box.toml` reaches `partition`.
+    fn partitioned(text: &str) -> Result<(Vec<McpServer>, Vec<HttpMcp>), BoxError> {
+        #[derive(serde::Deserialize)]
+        struct Fixture {
+            mcp: BTreeMap<String, McpEntry>,
+        }
+        let fixture: Fixture = toml::from_str(text).expect("the fixture parses");
+        partition(&fixture.mcp)
+    }
+
+    /// `a_b` and `a-b` are two names, but one Cedar namespace, so a rule or a history event for one
+    /// would govern the other.
+    #[test]
+    fn two_names_that_fold_to_one_namespace_are_refused() {
+        for (first, second) in [
+            ("a_b", "a-b"),
+            ("a.b", "a_b"),
+            ("a-b", "a.b"),
+            ("1a", "_1a"),
+        ] {
+            let stdio =
+                |name: &str| format!("[mcp.{name:?}]\ntype = \"stdio\"\ncommand = [\"x{name}\"]\n");
+            let error = partitioned(&format!("{}{}", stdio(first), stdio(second)))
+                .err()
+                .expect("two names that fold together may not both load");
+            let text = error.to_string();
+            assert!(
+                text.contains(first) && text.contains(second) && text.contains("namespace"),
+                "{first:?} and {second:?} must be named in the refusal: {text}"
+            );
+        }
+    }
+
+    /// The copy of the fold in this file must name the namespace the policy engine really generates.
+    #[test]
+    fn folded_namespace_matches_the_policy_engine() {
+        const TOOLS: &str = r#"{"result":{"tools":[{"name":"Ping","description":"d","inputSchema":{"type":"object","properties":{}}}]}}"#;
+        let mut checked = 0;
+        for name in [
+            "plain",
+            "a_b",
+            "a-b",
+            "a.b",
+            "1a",
+            "_1a",
+            "if",
+            "true",
+            "in",
+            "has",
+            "is",
+            "like",
+            "then",
+            "else",
+            "false",
+            "__cedar",
+            "caf\u{e9}",
+            "a b",
+            "",
+        ] {
+            let Ok(schema) = policy::generate_mcp_schema(name, TOOLS) else {
+                continue;
+            };
+            checked += 1;
+            let namespace = folded_namespace(name);
+            assert!(
+                schema.contains(&format!("namespace {namespace} {{")),
+                "{name:?} folds to {namespace:?} here, but the policy engine generated: {schema}"
+            );
+        }
+        assert!(
+            checked >= 10,
+            "only {checked} names reached the policy engine"
+        );
+    }
+
+    /// A remote server and a local one fold together too: one namespace holds both.
+    #[test]
+    fn a_remote_and_a_local_name_that_fold_together_are_refused() {
+        let error = partitioned(
+            r#"
+            [mcp.a_b]
+            type = "stdio"
+            command = ["local-server"]
+
+            [mcp."a-b"]
+            type = "http"
+            destinations = ["example.com"]
+            "#,
+        )
+        .err()
+        .expect("a remote and a local name may not fold together");
+        let text = error.to_string();
+        assert!(
+            text.contains("a_b") && text.contains("a-b") && text.contains("namespace"),
+            "{text}"
+        );
+    }
+
+    /// Names that stay distinct after folding still load, and keep their transports.
+    #[test]
+    fn names_that_stay_distinct_after_folding_still_load() {
+        let (stdio, http) = partitioned(
+            r#"
+            [mcp.a_b]
+            type = "stdio"
+            command = ["local-server"]
+
+            [mcp.ab2]
+            type = "stdio"
+            command = ["other-server"]
+
+            [mcp."a-c"]
+            type = "http"
+            destinations = ["example.com"]
+            "#,
+        )
+        .expect("distinct folded names load");
+        assert_eq!(stdio.len(), 2);
+        assert_eq!(http.len(), 1);
     }
 }
