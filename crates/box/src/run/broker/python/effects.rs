@@ -427,7 +427,7 @@ fn perform(call: &OsFunctionCall, path: &Path) -> (FsResult, ExtFunctionResult) 
                     args.data.as_str().len().try_into().unwrap_or(i64::MAX),
                 )),
             ),
-            Err(error) => (FsResult::Indeterminate, io_exception(&error).into()),
+            Err((result, error)) => (result, io_exception(&error).into()),
         },
         // `open()` returns a handle, which is a *value*: path, mode, position. The
         // interpreter's file methods suspend again for each read or write, so handing one
@@ -512,7 +512,7 @@ fn perform(call: &OsFunctionCall, path: &Path) -> (FsResult, ExtFunctionResult) 
                     args.data.len().try_into().unwrap_or(i64::MAX),
                 )),
             ),
-            Err(error) => (FsResult::Indeterminate, io_exception(&error).into()),
+            Err((result, error)) => (result, io_exception(&error).into()),
         },
         // Append opens with `O_APPEND`, never truncating — `O_CREAT` matches CPython's
         // `"a"`/`"ab"`, which make a missing file.
@@ -618,9 +618,19 @@ fn read(held: &HeldPath) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn write(held: &HeldPath, data: &[u8]) -> io::Result<()> {
-    held.open(libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC)?
-        .write_all(data)
+/// Write `data` to the leaf, and say how the write ended when it did not finish.
+///
+/// **A failure to open is `Failed`, and a failure after the open is `Indeterminate`.** EISDIR,
+/// ENOENT and EACCES fail at the open, so nothing happened, and the Shell records the same
+/// failure as an `::error`. A rule keyed on the event kind must read both doors alike, because
+/// the workload picks the door. Once the descriptor is issued, `O_TRUNC` has already emptied
+/// the file, so a failed `write_all` left it in an unknown state and stays `Indeterminate`.
+fn write(held: &HeldPath, data: &[u8]) -> Result<(), (FsResult, io::Error)> {
+    let mut file = held
+        .open(libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC)
+        .map_err(|error| (FsResult::Failed, error))?;
+    file.write_all(data)
+        .map_err(|error| (FsResult::Indeterminate, error))
 }
 
 pub(super) fn io_exception(error: &io::Error) -> MontyException {
@@ -636,15 +646,17 @@ fn record(permit: ScriptPermit<'_>, result: FsResult) {
 
 /// Append `data` to the leaf, creating it if absent and never truncating (CPython `"a"`/`"ab"`).
 fn append(held: &HeldPath, data: &[u8]) -> (FsResult, ExtFunctionResult) {
-    let outcome = held
-        .open(libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT)
-        .and_then(|mut file| file.write_all(data).map(|()| data.len()));
-    match outcome {
-        Ok(written) => (
+    // As in `write`: no descriptor means nothing happened (`Failed`); a failed `write_all` after
+    // one may have appended part of `data` (`Indeterminate`).
+    let mut file = match held.open(libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT) {
+        Ok(file) => file,
+        Err(error) => return (FsResult::Failed, io_exception(&error).into()),
+    };
+    match file.write_all(data) {
+        Ok(()) => (
             FsResult::Completed,
-            ExtFunctionResult::Return(MontyObject::int(written.try_into().unwrap_or(i64::MAX))),
+            ExtFunctionResult::Return(MontyObject::int(data.len().try_into().unwrap_or(i64::MAX))),
         ),
-        // A partial append leaves the file in an unknown state, so the write is `Indeterminate`.
         Err(error) => (FsResult::Indeterminate, io_exception(&error).into()),
     }
 }
@@ -2956,8 +2968,9 @@ forbid(principal, action == Box::Action::"fs:delete", resource);
     }
 
     // The recorded `FsResult` is what a temporal rule later reads (`output.result`), so pin the
-    // outcome `perform` reports per arm directly — reads and a rename fail as `Failed`, a partial
-    // write as `Indeterminate` (matching the `WriteText` arm), and success as `Completed`.
+    // outcome `perform` reports per arm directly: reads, a rename, and a write or append that
+    // fails to open are `Failed`; a write that fails after the descriptor was issued is
+    // `Indeterminate`; success is `Completed`.
 
     /// A read that cannot complete records `Failed`.
     #[test]
@@ -2975,30 +2988,38 @@ forbid(principal, action == Box::Action::"fs:delete", resource);
         assert_eq!(result, FsResult::Failed);
     }
 
-    /// A write whose I/O fails records `Indeterminate` — a partial write leaves an unknown state.
+    /// A write that cannot open its target records `Failed`, whichever arm made it.
+    ///
+    /// A directory target fails at the open (EISDIR), so nothing was written and the Shell door
+    /// records the same failure as an `::error`.
     #[test]
-    fn a_failed_write_records_indeterminate() {
+    fn a_write_that_fails_to_open_records_failed() {
         let dir = tempfile::tempdir().expect("a scratch dir");
-        // Writing to a directory path fails, deterministically.
         let target = dir
             .path()
             .canonicalize()
             .expect("the scratch dir resolves")
             .join("a_directory");
         std::fs::create_dir(&target).expect("the directory");
-        let (result, _) = perform(
-            &OsFunctionCall::WriteBytes(PathBytesDataArgs {
-                path: MontyPath::new(target.to_string_lossy().into_owned()),
+        let path = MontyPath::new(target.to_string_lossy().into_owned());
+        for call in [
+            OsFunctionCall::WriteBytes(PathBytesDataArgs {
+                path: path.clone(),
                 data: vec![1, 2, 3],
             }),
-            &target,
-        );
-        assert_eq!(result, FsResult::Indeterminate);
+            OsFunctionCall::WriteText(PathStringDataArgs {
+                path,
+                data: "abc".to_string(),
+            }),
+        ] {
+            let (result, _) = perform(&call, &target);
+            assert_eq!(result, FsResult::Failed, "{}", call.name());
+        }
     }
 
-    /// A failed append records `Indeterminate` for the same reason a failed write does.
+    /// An append that cannot open its target records `Failed`, for the same reason.
     #[test]
-    fn a_failed_append_records_indeterminate() {
+    fn an_append_that_fails_to_open_records_failed() {
         let dir = tempfile::tempdir().expect("a scratch dir");
         let target = dir
             .path()
@@ -3013,7 +3034,106 @@ forbid(principal, action == Box::Action::"fs:delete", resource);
             }),
             &target,
         );
-        assert_eq!(result, FsResult::Indeterminate);
+        assert_eq!(result, FsResult::Failed);
+    }
+
+    /// A write or append that fails after the descriptor was issued records `Indeterminate`.
+    ///
+    /// `/dev/full` opens, then refuses every byte with ENOSPC. `O_TRUNC` has already run by then,
+    /// so a write can leave a truncated file, and "nothing happened" would be false.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_write_that_fails_after_the_open_records_indeterminate() {
+        let target = std::path::Path::new("/dev/full");
+        let path = MontyPath::new(target.to_string_lossy().into_owned());
+        for call in [
+            OsFunctionCall::WriteBytes(PathBytesDataArgs {
+                path: path.clone(),
+                data: vec![1, 2, 3],
+            }),
+            OsFunctionCall::WriteText(PathStringDataArgs {
+                path: path.clone(),
+                data: "abc".to_string(),
+            }),
+            OsFunctionCall::AppendBytes(PathBytesDataArgs {
+                path,
+                data: vec![1],
+            }),
+        ] {
+            let (result, _) = perform(&call, target);
+            assert_eq!(result, FsResult::Indeterminate, "{}", call.name());
+        }
+    }
+
+    /// **One failed write is one event kind through either door.** A rule keyed on `::error`
+    /// guards a path against a probe whichever interpreter the workload picks; before this, the
+    /// Shell recorded `error` and Monty recorded `response`, so the rule held on one door only.
+    #[test]
+    fn a_failed_write_trips_an_error_keyed_rule_through_either_door() {
+        const TRIPWIRE: &str = r#"permit(principal, action, resource);
+forbid(principal, action == Box::Action::"fs:write", resource)
+when temporal { formerly within 3600s ( Box::Action::"fs:write"::error{ input.path: _ } ) };"#;
+
+        for door in ["python", "shell"] {
+            let (root, reach) = fixture();
+            let home = home(&root);
+            let policy = Arc::new(open_policy(vec![Policy {
+                origin: PathBuf::from("door-parity.dw"),
+                text: TRIPWIRE.to_string(),
+            }]));
+            std::fs::create_dir(home.join("a_directory")).expect("the directory");
+            let python = interceptor(&policy);
+            let write_to = |name: &str| {
+                admit_and_perform(
+                    &python,
+                    OsFunctionCall::WriteText(PathStringDataArgs {
+                        path: MontyPath::new(home.join(name).to_string_lossy().into_owned()),
+                        data: "x".to_string(),
+                    }),
+                    &reach,
+                )
+            };
+            write_to("control.txt").expect("no failure is in history, so a write is permitted");
+
+            match door {
+                "python" => {
+                    let failed = write_to("a_directory").expect("the write is admitted");
+                    assert!(
+                        !matches!(failed, ExtFunctionResult::Return(_)),
+                        "a write onto a directory fails"
+                    );
+                }
+                _ => {
+                    let source = home.to_string_lossy().into_owned();
+                    let filesystem = Arc::new(
+                        box_shell::Filesystem::serving(
+                            crate::run::broker::shell::shell_filesystem().expect("a filesystem"),
+                            &[(source.as_str(), "/work")],
+                        )
+                        .expect("a filesystem"),
+                    );
+                    let adapter = policy::ShellPolicyInterceptor::into_handle(
+                        Arc::clone(&policy),
+                        Principal::agent(),
+                        GovernedBox::assigned("codex"),
+                    );
+                    let mut shell = box_shell::ShellKernel::over(filesystem, adapter).shell();
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("a runtime");
+                    let output = tokio::task::LocalSet::new().block_on(&runtime, async {
+                        shell.run("echo x > /work/a_directory").await
+                    });
+                    assert_ne!(output.status, 0, "{}", output.stderr);
+                }
+            }
+
+            let refusal = write_to("after.txt").expect_err(&format!(
+                "a failed {door} write must trip the error-keyed rule"
+            ));
+            assert_eq!(refusal.exc_type(), ExcType::PermissionError, "{door}");
+        }
     }
 
     /// An open for writing that cannot open its path records `Failed` and raises at the open.
