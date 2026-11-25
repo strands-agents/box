@@ -18,20 +18,25 @@ use support::fixture::{BOX_HOME, Request, box_binary, namespace_launcher_is_usab
 ///
 /// No `--name`: the verb has to settle the box itself, which is what is under test.
 fn run_in(home: &Path, working: &Path, argv: &[&str]) -> std::process::Output {
+    let mut command = run_command_in(home, working);
+    if !argv.is_empty() {
+        command.arg("--").args(argv);
+    }
+    command.output().expect("spawn strands-box run")
+}
+
+/// The `strands-box run` of [`run_in`] before its workload arguments, for a test that sets a
+/// variable or passes an argument that is not text.
+fn run_command_in(home: &Path, working: &Path) -> Command {
     let mut command = Command::new(box_binary());
     command
         .arg("run")
         .arg("--config")
-        .arg(home.join("workspace/service/.strands-box/box.toml"));
-    if !argv.is_empty() {
-        command.arg("--").args(argv);
-    }
-    command
+        .arg(home.join("workspace/service/.strands-box/box.toml"))
         .current_dir(working)
         .env("HOME", home)
-        .env("XDG_STATE_HOME", home.join(".local/state"))
-        .output()
-        .expect("spawn strands-box run")
+        .env("XDG_STATE_HOME", home.join(".local/state"));
+    command
 }
 
 /// Seed `workspace` with the two files an operator writes, so a `run` there has authority to read.
@@ -883,6 +888,97 @@ fn a_zero_length_history_refuses_the_next_run_and_is_left_as_found() {
     );
 }
 
+/// **A history removed from a box that has run refuses the next run, which makes no new history.**
+#[test]
+fn a_removed_history_refuses_the_next_run_and_is_not_made_again() {
+    let (home, workspace, history, _intact) = a_box_that_has_run("history_removed");
+    std::fs::remove_file(&history).expect("remove the history");
+
+    let second = run_in(home.path(), &workspace, &[]);
+    refused_before_the_workload(
+        &second,
+        "strands-box: error[B0105]: policy staging failed: the box record is committed, but the \
+         history ",
+    );
+    assert!(
+        text(&second).contains(" is absent. Wipe the box directory to start again."),
+        "the refusal must say that the history is absent: {}",
+        text(&second)
+    );
+    assert!(
+        !history.exists(),
+        "the refused run must not make a new history"
+    );
+}
+
+/// Each control-plane record in the box's own records file, in file order, as
+/// `(operation, outcome)`.
+fn control_records(box_directory: &Path) -> Vec<(String, String)> {
+    let text = std::fs::read_to_string(box_directory.join("private/telemetry/records.jsonl"))
+        .expect("the box's own records file");
+    let mut found = Vec::new();
+    for line in text.lines() {
+        let parsed: serde_json::Value =
+            serde_json::from_str(line).expect("one OTLP request per line");
+        for resource in parsed["resourceLogs"].as_array().into_iter().flatten() {
+            for scope in resource["scopeLogs"].as_array().into_iter().flatten() {
+                if scope["scope"]["name"] != "strands-box.control" {
+                    continue;
+                }
+                for entry in scope["logRecords"].as_array().into_iter().flatten() {
+                    let read = |key: &str| {
+                        entry["attributes"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .find(|attribute| attribute["key"] == key)
+                            .and_then(|attribute| attribute["value"]["stringValue"].as_str())
+                            .unwrap_or_default()
+                            .to_string()
+                    };
+                    found.push((
+                        read("strands.box.control.operation"),
+                        read("strands.box.control.outcome"),
+                    ));
+                }
+            }
+        }
+    }
+    found
+}
+
+/// **A policy that does not install is recorded as `policy_refused` between `box_started` and
+/// `box_stopped`.**
+#[test]
+fn a_policy_that_does_not_install_is_recorded_between_the_start_and_the_stop_of_the_box() {
+    let name = "history_refusal_recorded";
+    let (home, workspace, history, intact) = a_box_that_has_run(name);
+    let foreign = format!("# not a history\n{}", "x".repeat(intact.len().min(4096)));
+    std::fs::write(&history, foreign).expect("replace the history");
+
+    let second = run_in(home.path(), &workspace, &[]);
+    refused_before_the_workload(&second, "strands-box: error[B0103]: policy staging failed:");
+    let records = control_records(&box_directory(home.path(), name));
+    let start = records
+        .iter()
+        .rposition(|(operation, _)| operation == "box_started")
+        .expect("the refused run records its start");
+    let recorded: Vec<(&str, &str)> = records[start..]
+        .iter()
+        .map(|(operation, outcome)| (operation.as_str(), outcome.as_str()))
+        .collect();
+    assert_eq!(
+        recorded,
+        [
+            ("box_started", "ok"),
+            ("policy_refused", "refused"),
+            ("box_stopped", "refused"),
+        ],
+        "{}",
+        text(&second)
+    );
+}
+
 /// **A history whose record commit is removed refuses the next run through the private-record
 /// validation, before the history check runs, and is left as found.**
 #[test]
@@ -908,6 +1004,208 @@ fn a_history_without_a_committed_record_refuses_the_next_run_and_is_left_as_foun
         intact,
         "the refused run must leave the history byte for byte as it found it"
     );
+}
+
+/// **A first run whose policy does not install is recorded as `policy_refused` between
+/// `box_started` and `box_stopped`**, though that run opens the history before the collector.
+#[test]
+fn a_first_run_whose_policy_does_not_install_is_recorded_between_the_start_and_the_stop_of_the_box()
+{
+    let name = "first_run_refusal_recorded";
+    let (home, workspace) = workspace();
+    seed(&workspace, name, "/bin/bash", &["-c", "printf started"]);
+    let config = workspace.join(".strands-box/box.toml");
+    let seeded = std::fs::read_to_string(&config).expect("the seeded config");
+    // A local MCP server makes the full validation run, which refuses the unknown action.
+    std::fs::write(
+        &config,
+        format!("{seeded}\n[mcp.srv]\ntype = \"stdio\"\ncommand = [\"/bin/cat\"]\n"),
+    )
+    .expect("the config with a local MCP server");
+    std::fs::write(
+        workspace.join(".strands-box/policy.dw"),
+        "permit(principal, action == Action::\"no:such\", resource);\n",
+    )
+    .expect("a policy that does not install");
+
+    let first = run_in(home.path(), &workspace, &[]);
+    refused_before_the_workload(&first, "strands-box: error[B0103]: policy staging failed:");
+    let records = control_records(&box_directory(home.path(), name));
+    let recorded: Vec<(&str, &str)> = records
+        .iter()
+        .map(|(operation, outcome)| (operation.as_str(), outcome.as_str()))
+        .collect();
+    assert_eq!(
+        recorded,
+        [
+            ("box_started", "ok"),
+            ("policy_refused", "refused"),
+            ("box_stopped", "refused"),
+        ],
+        "{}",
+        text(&first)
+    );
+}
+
+/// The text of a first run that stops after Box stores the record, checked to leave a directory
+/// that the next run accepts after `fix`.
+fn a_first_run_that_stops_after_the_record_then_the_next_run(
+    name: &str,
+    tables: &str,
+    first: impl FnOnce(&mut Command),
+    fix: impl FnOnce(&Path),
+    next: impl FnOnce(&mut Command),
+) -> String {
+    // The configuration ends with `tables`. `first` and `next` prepare the two runs, and `fix`
+    // gets the path of the configuration.
+    let (home, workspace) = workspace();
+    seed(&workspace, name, "/bin/bash", &["-c", "printf started"]);
+    let config = workspace.join(".strands-box/box.toml");
+    let seeded = std::fs::read_to_string(&config).expect("the seeded config");
+    std::fs::write(&config, format!("{seeded}\n{tables}")).expect("the config with its tables");
+
+    let mut command = run_command_in(home.path(), &workspace);
+    first(&mut command);
+    let stopped = command.output().expect("spawn the first run");
+    let reported = text(&stopped);
+    assert!(
+        !stopped.status.success() && !reported.contains("starting workload"),
+        "the first run must stop before the workload: {reported}"
+    );
+    assert!(
+        box_directory(home.path(), name)
+            .join("private/configured")
+            .exists(),
+        "the first run must stop after it stores the record: {reported}"
+    );
+
+    fix(&config);
+    let mut command = run_command_in(home.path(), &workspace);
+    next(&mut command);
+    let second = command.output().expect("spawn the next run");
+    let after = text(&second);
+    assert!(
+        !after.contains("policy staging failed") && !after.contains("Wipe the box directory"),
+        "the next run must accept the box directory that the first run left: {after}"
+    );
+    if namespace_launcher_is_usable() {
+        assert!(
+            second.status.success() && after.contains("started"),
+            "the next run must start the workload: {after}"
+        );
+    }
+    reported
+}
+
+/// The variable that names the secret of a telemetry target, which no test sets in its own
+/// process.
+const FIRST_RUN_SECRET: &str = "STRANDS_BOX_E2E_FIRST_RUN_SECRET";
+
+/// **A first run that an unset telemetry secret stops leaves a box directory that the next run
+/// uses**, once the operator sets the variable.
+#[test]
+fn a_first_run_that_an_unset_telemetry_secret_stops_leaves_a_box_directory_that_starts() {
+    let reported = a_first_run_that_stops_after_the_record_then_the_next_run(
+        "first_run_telemetry_secret",
+        &format!(
+            "[telemetry.vendor]\nkind = \"otlp\"\ndestination = \"http://127.0.0.1:9\"\n\
+             secret.ref = \"env://{FIRST_RUN_SECRET}\"\n"
+        ),
+        |first| {
+            first.env_remove(FIRST_RUN_SECRET);
+        },
+        |_config| {},
+        |next| {
+            next.env(FIRST_RUN_SECRET, "a-stand-in-secret");
+        },
+    );
+    assert!(
+        reported.contains("declares a credential that did not resolve"),
+        "{reported}"
+    );
+}
+
+/// **A run of a box that has run, which stops before the collector opens, leaves the history as
+/// it was**, so no policy is installed there without a `policy_installed` record.
+#[test]
+fn a_later_run_that_stops_before_the_collector_leaves_the_history_as_it_was() {
+    let name = "later_run_history_kept";
+    let (home, workspace, history, intact) = a_box_that_has_run(name);
+    let installed = control_records(&box_directory(home.path(), name)).len();
+    // A changed policy, which an install would write into the history.
+    std::fs::write(workspace.join(".strands-box/policy.dw"), PERMITTING_POLICY)
+        .expect("a changed policy");
+    let config = workspace.join(".strands-box/box.toml");
+    let seeded = std::fs::read_to_string(&config).expect("the seeded config");
+    std::fs::write(
+        &config,
+        format!(
+            "{seeded}\n[telemetry.vendor]\nkind = \"otlp\"\n\
+             destination = \"http://127.0.0.1:9\"\nsecret.ref = \"env://{FIRST_RUN_SECRET}\"\n"
+        ),
+    )
+    .expect("the config with a telemetry target");
+
+    let mut command = run_command_in(home.path(), &workspace);
+    command.env_remove(FIRST_RUN_SECRET);
+    let stopped = command.output().expect("spawn the later run");
+    let reported = text(&stopped);
+    assert!(
+        !stopped.status.success()
+            && reported.contains("declares a credential that did not resolve")
+            && !reported.contains("starting workload"),
+        "the later run must stop at the telemetry secret: {reported}"
+    );
+    assert!(
+        std::fs::read(&history).expect("the history") == intact,
+        "a run that stops before the collector must not write the history: {reported}"
+    );
+    assert_eq!(
+        control_records(&box_directory(home.path(), name)).len(),
+        installed,
+        "the stopped run has no collector, so it records nothing: {reported}"
+    );
+}
+
+/// **A first run that a variable in the path of an absent tool program stops leaves a box
+/// directory that the next run uses.**
+#[test]
+fn a_first_run_that_a_tool_program_with_a_variable_stops_leaves_a_box_directory_that_starts() {
+    let table = "[tool.gone]\ncommand = [\"/nonexistent/${FIRST_RUN_TOOL}/tool\"]\n";
+    let reported = a_first_run_that_stops_after_the_record_then_the_next_run(
+        "first_run_tool_program",
+        table,
+        |_first| {},
+        |config| {
+            let written = std::fs::read_to_string(config).expect("the config");
+            std::fs::write(config, written.replace(table, "")).expect("the corrected config");
+        },
+        |_next| {},
+    );
+    assert!(
+        reported.contains("a program is never expanded"),
+        "{reported}"
+    );
+}
+
+/// **A first run that stops at a workload argument that is not text leaves a box directory that
+/// the next run uses.**
+#[test]
+fn a_first_run_that_an_argument_that_is_not_text_stops_leaves_a_box_directory_that_starts() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let reported = a_first_run_that_stops_after_the_record_then_the_next_run(
+        "first_run_argument",
+        "",
+        |first| {
+            first
+                .arg("--")
+                .arg(std::ffi::OsStr::from_bytes(b"not-text-\xff"));
+        },
+        |_config| {},
+        |_next| {},
+    );
+    assert!(reported.contains("is not valid UTF-8"), "{reported}");
 }
 
 /// A policy that permits one command and caps how many times it may be asked for at two.
