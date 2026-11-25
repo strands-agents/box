@@ -372,6 +372,93 @@ when temporal {
     });
 }
 
+/// `PERMIT_ALL`, plus a `forbid` on `fs:write` that fires once `clause` is in history.
+fn write_tripwire(clause: &str) -> String {
+    format!(
+        r#"{PERMIT_ALL}
+forbid(principal == Box::Agent::"self", action == Box::Action::"fs:write", resource)
+when temporal {{ formerly within 3600s ( {clause} ) }};
+"#
+    )
+}
+
+/// Whether a write is refused after `mv <from> <to>` ran under `clause`'s tripwire, and the
+/// status `mv` ended with. The write before the move is permitted in every case, so a refusal
+/// afterwards is the tripwire and not a missing permit.
+fn write_refused_after_mv(clause: &str, stage: &str, mv: &str) -> (bool, i32) {
+    let (mut shell, _policy) = shell_governed_by(&write_tripwire(clause));
+    run(async {
+        for command in stage.split(';') {
+            let staged = shell.run(command).await;
+            assert_eq!(staged.status, 0, "{command}: {}", staged.stderr);
+        }
+        shell
+            .write_file("/tmp/before.txt", b"x")
+            .await
+            .expect("no precondition is met before the move");
+        let moved = shell.run(mv).await;
+        let refused = shell.write_file("/tmp/after.txt", b"x").await.is_err();
+        (refused, moved.status)
+    })
+}
+
+#[test]
+fn a_rename_records_its_move_response_against_the_source_as_well_as_the_destination() {
+    // `fs:move::response` is the safe spelling for "once this file was moved". The destination
+    // is a name the workload picks, so a rule can only guard the move by naming the source.
+    for (path, role) in [
+        ("/tmp/secret.txt", "source"),
+        ("/tmp/loot.txt", "destination"),
+    ] {
+        let clause = format!(
+            r#"Box::Action::"fs:move"::response{{
+                input.path: "{path}",
+                input.operation: Box::FsMoveOperation::"rename"
+            }}"#
+        );
+        let (refused, status) = write_refused_after_mv(
+            &clause,
+            "echo TOPSECRET > /tmp/secret.txt",
+            "mv /tmp/secret.txt /tmp/loot.txt",
+        );
+        assert_eq!(status, 0, "the rename succeeds");
+        assert!(
+            refused,
+            "a rename must record fs:move::response against its {role} ({path})"
+        );
+    }
+}
+
+#[test]
+fn a_failed_rename_records_its_errors_against_the_source_as_well_as_the_destination() {
+    // The move cannot happen: `/tmp/dataset` is a file, so the destination's parent is not a
+    // directory. Each leg's own failure belongs in history, so a tripwire counting failed
+    // probes of a guarded name sees a probe made with `mv` as well as one made with `cat`.
+    let stage = "echo guarded > /tmp/guarded.txt; echo file > /tmp/dataset";
+    let mv = "mv /tmp/guarded.txt /tmp/dataset/x";
+    for (clause, what) in [
+        (
+            r#"Box::Action::"fs:read"::error{
+                input.path: "/tmp/guarded.txt",
+                input.operation: Box::FsReadOperation::"read_content"
+            }"#,
+            "fs:read::error against the source",
+        ),
+        (
+            r#"Box::Action::"fs:move"::error{ input.path: "/tmp/guarded.txt" }"#,
+            "fs:move::error against the source",
+        ),
+        (
+            r#"Box::Action::"fs:move"::error{ input.path: "/tmp/dataset/x" }"#,
+            "fs:move::error against the destination",
+        ),
+    ] {
+        let (refused, status) = write_refused_after_mv(clause, stage, mv);
+        assert_ne!(status, 0, "the rename fails");
+        assert!(refused, "a failed rename must record {what}");
+    }
+}
+
 #[test]
 fn an_ancestor_wildcard_cannot_enumerate_a_forbidden_directory() {
     // Regression guard. A glob authorizes the directory each match came out of, not

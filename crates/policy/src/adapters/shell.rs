@@ -429,7 +429,7 @@ impl EffectInterceptor for ShellPolicyInterceptor {
                         .map_err(|decision| denied(&decision))
                 };
                 // Stop at the first refusal. Each recorded outcome keeps its own leg's token.
-                authorize(&Request::Fs {
+                let source_move_id = authorize(&Request::Fs {
                     path: &source,
                     operation: pair_operation,
                 })?;
@@ -452,9 +452,10 @@ impl EffectInterceptor for ShellPolicyInterceptor {
                 })?;
                 return Ok(self.permit(Admitted::FilesystemPair {
                     request_id,
+                    source_move_id,
                     source_read_id,
                     removal_id,
-                    source_read_path: matches!(operation, FsPairOperation::Rename { .. })
+                    source_path: matches!(operation, FsPairOperation::Rename { .. })
                         .then(|| (*from).to_string()),
                     target_path: (*to).to_string(),
                     destination_removal: removal,
@@ -521,12 +522,14 @@ enum Admitted {
         path: String,
         operation: FsOperation,
     },
-    /// One filesystem pair whose rename source also needs a read response in history.
+    /// One filesystem pair whose rename source also owes the outcome of both its legs: the move
+    /// and the content read.
     FilesystemPair {
         request_id: RequestId,
+        source_move_id: RequestId,
         source_read_id: RequestId,
         removal_id: Option<RequestId>,
-        source_read_path: Option<String>,
+        source_path: Option<String>,
         target_path: String,
         destination_removal: Option<FsOperation>,
         operation: FsOperation,
@@ -694,24 +697,35 @@ impl PolicyEffectPermit {
                 path,
                 operation,
             } => self.record_fs_outcome(&request_id, &path, operation, result),
+            // **A rename's source owes an outcome for each leg, success or failure.** The source
+            // is the name an operator can fence; the destination is a name the workload picks. A
+            // rule keyed on the source's `fs:move::response`, `fs:move::error`, or
+            // `fs:read::error` must see the move, or the workload defeats it by renaming. A
+            // failed attempt records `::error` through the same call, so the read leg is not
+            // gated on the result the way a success-only outcome would be.
             Admitted::FilesystemPair {
                 request_id,
+                source_move_id,
                 source_read_id,
                 removal_id,
-                source_read_path,
+                source_path,
                 target_path,
                 destination_removal,
                 operation,
-            } => source_read_path
+            } => source_path
                 .as_ref()
-                .filter(|_| result.response_result().is_some())
-                .map_or(Ok(()), |source_read_path| {
-                    self.record_fs_outcome(
-                        &source_read_id,
-                        source_read_path,
-                        FsOperation::ReadContent,
-                        result,
-                    )
+                .map_or(Ok(()), |source_path| {
+                    self.record_fs_outcome(&source_move_id, source_path, operation, result)
+                })
+                .and_then(|()| {
+                    source_path.as_ref().map_or(Ok(()), |source_path| {
+                        self.record_fs_outcome(
+                            &source_read_id,
+                            source_path,
+                            FsOperation::ReadContent,
+                            result,
+                        )
+                    })
                 })
                 .and_then(|()| {
                     destination_removal
@@ -861,10 +875,10 @@ mod tests {
             .expect("rename records");
         drop(fixture.interceptor);
         let events = events(&path);
-        assert_eq!(events.len(), 7, "four requests and three existing outcomes");
-        assert_pair(&events[1], &events[4]);
-        assert_pair(&events[2], &events[5]);
-        assert_pair(&events[3], &events[6]);
+        assert_eq!(events.len(), 8, "four requests and four outcomes");
+        for leg in 0..4 {
+            assert_pair(&events[leg], &events[leg + 4]);
+        }
         assert_eq!(
             events[..4]
                 .iter()
@@ -873,10 +887,63 @@ mod tests {
                 .len(),
             4
         );
-        assert!(
-            events[4..].iter().all(|event| id(event) != id(&events[0])),
-            "the source mutation remains request-only"
-        );
+    }
+
+    /// A rename's outcome names the source under both of its legs, and a failed rename records
+    /// `::error` for each, so a tripwire counting failed probes of a source sees an `mv`.
+    #[tokio::test]
+    async fn a_rename_records_the_source_under_both_its_legs_whether_it_succeeds_or_fails() {
+        use crate::adapters::correlation_tests::events;
+        for (result, kind) in [
+            (EffectResult::Completed, "response"),
+            (EffectResult::Failed(io::ErrorKind::NotFound), "error"),
+        ] {
+            let fixture = interceptor(
+                r#"
+                permit(principal, action == Box::Action::"fs:read", resource);
+                permit(principal, action == Box::Action::"fs:move", resource);
+            "#,
+            );
+            let path = fixture._history.path().join("dogwood.redb");
+            let permit = fixture
+                .intercept(&EffectAttempt::FilesystemPair {
+                    from: "/work/source",
+                    to: "/work/target",
+                    operation: FsPairOperation::Rename {
+                        destination_exists: false,
+                        destination_is_dir: false,
+                    },
+                })
+                .await
+                .expect("all three rename legs admitted");
+            permit
+                .record_outcome(EffectOutcome::Kernel(result))
+                .await
+                .expect("rename records");
+            drop(fixture.interceptor);
+            let outcomes: Vec<(String, String, String)> = events(&path)
+                .into_iter()
+                .filter(|event| event.kind() != "request")
+                .map(|event| {
+                    let path = match event.field_path(&["input".to_string(), "path".to_string()]) {
+                        Some(dogwood_language::Value::String(path)) => path.to_string(),
+                        other => panic!("an outcome names its path: {other:?}"),
+                    };
+                    (event.kind().to_string(), event.action().to_string(), path)
+                })
+                .collect();
+            let expected =
+                |action: &str, path: &str| (kind.to_string(), action.to_string(), path.to_string());
+            assert_eq!(
+                outcomes,
+                vec![
+                    expected("fs:move", "/work/source"),
+                    expected("fs:read", "/work/source"),
+                    expected("fs:move", "/work/target"),
+                ],
+                "{result:?}"
+            );
+        }
     }
 
     /// **A home-relative `program_path` rule decides a spawn under the home**, so `shell:spawn`
