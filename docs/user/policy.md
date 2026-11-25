@@ -767,6 +767,16 @@ when { context.input.path == "secret.env" };
 policy compares an inert literal: rule @id("no_env_files") compares context.input.path with "secret.env", and a path is spelled from the root as /… or from the operator home as ~/…; write "/…" or "~/…", or compare with like "*/secret.env" to match it in any directory
 ```
 
+The check reads the literal wherever a rule compares it with the attribute: in `==`, `like`, or a
+set's `.contains`, `.containsAny`, or `.containsAll`, and around a record or a set that holds both
+sides, as in `[context.input.path] == ["/Users/dev/project/notes.md"]`. A rule that reads a path,
+program, or host attribute in a shape the check cannot read, such as comparing it with another
+attribute, does not load:
+
+```text
+policy compares an inert literal: rule @id("project_read") reads context.input.path in a condition whose spelling cannot be judged, so a literal no decision can equal would load unnoticed; compare it with a string literal using ==, !=, or like, or a set of literals using .contains, .containsAny, or .containsAll
+```
+
 A host reaches policy in lowercase and without a trailing dot:
 
 ```text

@@ -843,3 +843,70 @@ fn a_relative_or_dot_segment_forbid_is_refused_and_its_anchored_form_forbids() {
     assert!(!reads(&engine, &home.approved("project/secrets.env")));
     assert!(reads(&engine, &home.approved("project/notes.md")));
 }
+
+/// Every shape that wraps the attribute and the literal, or hands them to a set method, is the
+/// comparison `==` is: an absolute home literal in it can never equal a reported path.
+fn wrapped_comparisons(literal: &str) -> Vec<String> {
+    vec![
+        format!(r#"{{p: context.input.path}} == {{p: "{literal}"}}"#),
+        format!(r#"[context.input.path] == ["{literal}"]"#),
+        format!(r#"[context.input.path].contains("{literal}")"#),
+        format!(r#"[context.input.path].containsAny(["{literal}"])"#),
+        format!(r#"[context.input.path].containsAll(["{literal}"])"#),
+        format!(r#"["{literal}"].containsAny([context.input.path])"#),
+        format!(r#"["{literal}"].containsAll([context.input.path])"#),
+        format!(r#"["{literal}", "~/other"].contains(context.input.path)"#),
+    ]
+}
+
+#[test]
+fn a_wrapped_or_set_method_comparison_of_an_absolute_home_path_is_refused() {
+    let home = Home::new();
+    let absolute = home.canonical.join("project/secrets.env");
+    for (index, condition) in wrapped_comparisons(&absolute.display().to_string())
+        .iter()
+        .enumerate()
+    {
+        let text = format!(
+            r#"{READ_ALL}
+            @id("no_secrets")
+            forbid(principal, action == Box::Action::"fs:read", resource)
+            when {{ {condition} }};"#
+        );
+        let reason = refusal(home.open(&format!("wrapped-{index}"), &text));
+        assert!(
+            reason.contains("rule @id(\"no_secrets\")"),
+            "{condition}: {reason}"
+        );
+        assert!(
+            reason.contains("write \"~/project/secrets.env\""),
+            "{condition}: {reason}"
+        );
+    }
+}
+
+#[test]
+fn the_home_relative_spelling_of_a_wrapped_comparison_loads_and_forbids() {
+    let home = Home::new();
+    for (index, condition) in wrapped_comparisons("~/project/secrets.env")
+        .iter()
+        .enumerate()
+    {
+        let text = format!(
+            r#"{READ_ALL}
+            forbid(principal, action == Box::Action::"fs:read", resource)
+            when {{ {condition} }};"#
+        );
+        let engine = home
+            .open(&format!("wrapped-tilde-{index}"), &text)
+            .unwrap_or_else(|error| panic!("{condition} must load: {error}"));
+        assert!(
+            !reads(&engine, &home.approved("project/secrets.env")),
+            "{condition}"
+        );
+        assert!(
+            reads(&engine, &home.approved("project/notes.md")),
+            "{condition}"
+        );
+    }
+}
