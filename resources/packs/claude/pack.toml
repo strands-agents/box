@@ -15,7 +15,7 @@ command = [
     "--append-system-prompt-file",
     "${{ pack }}/box.md",
     "--append-system-prompt",
-    "This run's box profile is the folder ${{ profile }}, and its file is ${{ profile.file }}.",
+    "This run's box profile is the folder ${{ profile }}, and its file is ${{ profile.file }}. Write box feedback reports into the folder ${{ storage.tmp }}/box-feedback.",
     { slot = "agent-args" },
 ]
 

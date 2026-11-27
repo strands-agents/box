@@ -38,6 +38,8 @@ use crate::storage_sync::{
 use crate::telemetry::{InstallationId, Observations, RunContext};
 
 mod banner;
+mod feedback;
+pub use feedback::FeedbackAction;
 #[cfg(test)]
 mod completion_tests;
 #[cfg(test)]
@@ -2687,7 +2689,7 @@ pub fn confirm(
 }
 
 /// Ask `question` with a `[y/N]` and read whether the answer is yes.
-fn answer_yes(
+pub(crate) fn answer_yes(
     question: &str,
     input: &mut impl BufRead,
     output: &mut impl Write,

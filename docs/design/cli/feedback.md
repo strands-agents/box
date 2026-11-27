@@ -1,0 +1,107 @@
+# Feedback reports
+
+An agent in a box can draft a short report when Box itself gets in its way. The operator reads
+each draft and decides whether it goes to the Strands Agents team. This page says how a draft is
+made, where it waits, and what is sent. [`box feedback`](../../cli/cli.md#box-feedback) is the
+operator's side, and [`FEEDBACK.md`](../../../FEEDBACK.md) says what a report holds.
+
+Three decisions shape it:
+[a report leaves only on the operator's yes](decisions.md#a-feedback-report-leaves-only-on-the-operators-yes),
+[the agent drafts a file and gets no tool](decisions.md#the-agent-drafts-a-feedback-report-as-a-file),
+and [feedback is not telemetry](decisions.md#feedback-is-its-own-route-and-never-a-telemetry-field).
+
+## The path of a report
+
+| Step | Where | What happens |
+| --- | --- | --- |
+| Draft | The agent's temporary folder, `box-feedback/` in `${{ storage.tmp }}` | The agent writes one JSON file for each distinct failure, with its own file tool. |
+| Queue | `box run`, as it ends | `box` moves each report to `feedback/drafts/` in the Box home and says how many drafts wait. |
+| Review | `box feedback` | The operator lists, reads, edits, discards, or sends each draft. |
+| Send | `box feedback send` | `box` prints the exact body, asks, and posts it to the address in `BOX_FEEDBACK_ENDPOINT`. A copy goes to `feedback/sent/`. |
+
+Box Core takes no part. The agent needs no grant, policy rule, tool, or server: every agent pack
+already gives its agent a temporary folder that it can write.
+
+## How the agent learns to draft
+
+Each agent pack's guidance has a "Report trouble with the box" section. It says when to report,
+which fields a report holds, and their limits. The folder differs for each run, so the pack names it
+where it names the profile:
+
+- `@box/claude`, `@box/pi`, and `@box/codex` end their per-run line with the folder,
+  `${{ storage.tmp }}/box-feedback`.
+- `@box/kiro` has no per-run text, so it sets `BOX_FEEDBACK_DIR` in the agent's environment, and
+  the guidance names the variable, as it does for `BOX_PROFILE`.
+
+The guidance tells the agent to use its file tool. The box's shell does not have the agent's
+`TMPDIR`, so a shell command cannot name the folder.
+
+## What `box run` does with the folder
+
+`feedback_inbox` reads the agent's `TMPDIR` from the run's `box.toml`, and `feedback_notice` runs
+when the run ends, whatever its exit status. Only a `TMPDIR` in the profile's storage counts. A
+profile can point `TMPDIR` at the project, and a project can hold a folder named `box-feedback`
+that `box` must not empty.
+
+The agent owns the folder, so `ingest` in `strands-box-cli-feedback` trusts nothing in it. It opens
+the folder without following a link and leaves a folder that is a link alone: an agent could
+otherwise point it at any folder the operator can write, and `box` would empty that folder. It
+opens each entry in the open folder, again without following a link, and judges the open file, so
+the file it reads is the file it checked. It looks at 64 entries in one run, oldest first:
+
+| Entry | Result |
+| --- | --- |
+| A link, an empty folder, a file over 16 KiB, or anything that is not a JSON object | Removed. A folder that holds something stays. |
+| A report whose fingerprint matches a waiting draft | Removed, and that draft's `seen` goes up by one. |
+| A report whose fingerprint matches a sent report | Removed. |
+| A fourth new report in one run | Removed. |
+| A report that breaks a rule, such as a title over 80 characters or an unknown field | Queued with the rule in `problem`, and only its known text fields, cleaned and uncut. `box feedback` sends it only after an edit that passes. |
+| Any other report | Checked, cleaned, and queued with the run's box ID. |
+
+Cleaning strips control characters and replaces a token that starts with a known credential
+prefix with `[redacted]`. `box feedback` also drops control characters from each field that it
+prints, because a draft is a file and the operator reads it on a terminal. The queue is in the Box
+home, which [no profile can grant](decisions.md#a-run-cannot-write-what-a-later-run-trusts), so the
+agent cannot read or change a queued report. The draft is written before the agent's file is
+removed, so a failed write loses no report. `box run` prints how many files it removed, how many
+repeats it found, and how many drafts wait. A failure here never fails the run.
+
+A run that `box` cannot finish, such as one that is killed, leaves its files in the folder. The
+next run of the same profile queues them under its own box ID.
+
+## What is sent
+
+`box feedback send` builds the body from the draft and adds what the agent cannot know:
+
+| Field | Source |
+| --- | --- |
+| `report` | The agent's fields, after the checks above and any edit by the operator. |
+| `installation_id` | `~/.strands/box/installation.toml`, the ID that telemetry also sends. |
+| `box` | The `box` version, and the operating system and processor type. |
+| `fingerprint` | The first 16 hex characters of SHA-256 over the kind and what Box said, lowercased with runs of spaces joined. |
+| `created_at_ms`, `seen` | When the agent wrote the file, and how many times it drafted this problem when more than once. |
+| `denial` | For a refusal with a box ID: the last enforced denial in that run's records at or before the draft's time. The operator removes it in `box feedback edit`. |
+
+The body is at most 8192 bytes, and `box` refuses a larger one before it asks. The bytes that
+`box` prints are the bytes that it posts.
+
+## The service
+
+The service is outside this repository. `box` expects `POST` of the body above and reads the
+answer: `202` with an `id` moves the draft to `sent/`, and any other status keeps the draft and
+prints the status and the service's `error`. The address has no default in this version, so
+`send` stops when `BOX_FEEDBACK_ENDPOINT` is not set. It takes an `https` URL, or an `http` URL on
+this machine for a local receiver. `box` follows no redirect: the operator approved one address,
+so a redirect is an answer and the draft stays.
+
+`box feedback edit` starts the operator's editor with `sh -c`, outside `Host::command`, because an
+editor needs the terminal.
+
+## Tests
+
+| What | Where |
+| --- | --- |
+| Report rules, cleaning, fingerprint, and `ingest` | `crates/cli/feedback/src/lib.rs` |
+| `box feedback` against a temporary home and a local receiver, with the questions asked on a pseudo-terminal | `crates/cli/app/tests/feedback.rs` |
+| A real run queues the report that its agent wrote, and counts a repeat | `a_report_the_agent_leaves_in_its_temporary_folder_is_queued_when_the_run_ends` in `crates/cli/app/tests/engine.rs` |
+| Each pack's guidance and folder | `crates/cli/pack-tests/` |

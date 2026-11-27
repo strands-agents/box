@@ -162,6 +162,12 @@ holds each release that [the installer](install.md#what-the-installer-adds) put 
 [Upgrade or choose a version](install.md#upgrade-or-choose-a-version) says which old releases you
 can delete.
 
+`feedback/` holds the reports your agent drafted about trouble with Box. `drafts/` has the ones
+you have not yet sent or discarded, and `sent/` has a copy of each report you sent. The agent
+writes a report in its own temporary folder, and `box run` moves it here when the run ends, so the
+agent can't reach a report once it is queued. [`box feedback`](cli.md#box-feedback) reads and
+removes them.
+
 ## Deleting files
 
 - **A run folder** is safe to delete once the run has finished. After that, its box ID no longer
@@ -203,6 +209,7 @@ run `box telemetry off` on the new computer too.
 | Remove the runs of a profile, or every run | [`box profile clean`](cli.md#box-profile-clean) |
 | Start a profile's agent fresh, without its settings and sessions | [`box profile reset`](cli.md#box-profile-reset) |
 | Delete a profile, with its runs and storage | [`box profile delete`](cli.md#box-profile-delete) |
+| Review and send the reports your agent drafted | [`box feedback`](cli.md#box-feedback) |
 | Turn usage telemetry on or off | [`box telemetry`](cli.md#box-telemetry) |
 
 [The command reference](cli.md) has every command and flag.
@@ -234,6 +241,9 @@ The whole of `~/.strands/box`, with one of each item:
 |       `-- policy.dw
 |-- external/
 |   `-- acme/                       a collection, cloned from a team's repository
+|-- feedback/
+|   |-- drafts/                     reports your agent drafted, waiting for you
+|   `-- sent/                       a copy of each report you sent
 |-- storage/
 |   `-- claude/
 |       `-- default/                what the claude profile keeps between runs

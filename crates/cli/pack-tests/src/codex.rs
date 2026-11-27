@@ -813,10 +813,17 @@ fn a_codex_box_tells_codex_it_runs_in_a_box_and_where_its_profile_is() {
         guidance.contains("`AWS_BEARER_TOKEN_BEDROCK`"),
         "{guidance}"
     );
+    let feedback =
+        storage_root(&host.home().join(".strands/box"), "codex").join("agent/tmp/box-feedback");
     assert!(
         guidance.ends_with(&format!(
-            "This run's box profile is the folder {profile}, and its file is {profile}/profile.toml."
+            "This run's box profile is the folder {profile}, and its file is {profile}/profile.toml. Write box feedback reports into the folder {}.",
+            feedback.display()
         )),
+        "{guidance}"
+    );
+    assert!(
+        guidance.contains("## Report trouble with the box"),
         "{guidance}"
     );
 }

@@ -251,6 +251,8 @@ KIRO_NO_REMOTE_CHANGELOG = "1"
 KIRO_DISABLE_TELEMETRY = "1"
 KIRO_DISABLE_TOOLKIT_TELEMETRY = "1"
 BOX_PROFILE = "${{ profile }}"
+# Where the guidance tells Kiro to draft its reports about trouble with the box.
+BOX_FEEDBACK_DIR = "${{ storage.tmp }}/box-feedback"
 
 [filesystem]
 read = [

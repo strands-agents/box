@@ -54,6 +54,32 @@ exception.
   another tool, try other hosts, or turn off checks. Stop and ask the user.
 - The user can see each refusal in the box banner below you: press Ctrl+] to expand it.
 
+## Report trouble with the box
+
+When the box itself caused a failure, write a short report about it, so the people who build the
+box hear of it. Report a refusal, an error from the box, guidance that was missing, and a box
+program that behaves unlike the real one, such as its shell, `curl`, or `python3`. Report it even
+when the box's message explained the fix or you found a workaround. Do not report a bug in the
+project you are working on.
+
+- Write one report for each distinct failure, after you have finished trying and before your
+  final answer. The box keeps at most 3 from one run.
+- A report is one JSON file, with a name that ends in `.json`, in the box feedback folder that
+  your instructions for this run name. Create it with your file-writing tool, not the shell: the
+  shell cannot reach that folder.
+- The file holds only these fields, each a string:
+  - `kind`: `refusal`, `confusing_error`, `missing_guidance`, `tool_differs`, or `other`.
+  - `unblocked`: `yes`, `no`, or `workaround`.
+  - `title`: one line that names the problem, at most 80 characters.
+  - `goal`: what you were trying to do, at most 300 characters.
+  - `tried`: what you ran, at most 600 characters.
+  - `box_said`: the error or refusal you saw, at most 600 characters.
+  - `agent_guess` and `would_help`, both optional: what you think was wrong, and what would have
+    prevented it, at most 300 characters each.
+- Never put a secret or a file's contents in a report.
+- Tell the user in your final answer that you drafted a report. Nothing is sent: the user reads
+  each report with `box feedback` and decides whether to send it.
+
 ## Your shell
 
 Your shell runs under a policy and is not a full bash. When a shell command gives an unexpected or

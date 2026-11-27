@@ -261,6 +261,20 @@ fn a_pi_box_tells_pi_about_its_shell_and_when_a_change_takes_effect() {
     assert!(guidance.contains(OUTSIDE_FILES_NOTE), "{guidance}");
     assert!(guidance.contains(RESTART_NOTE), "{guidance}");
     assert!(guidance.contains(DNS_NOTE), "{guidance}");
+    // The guidance says how to draft a feedback report, and this run's line says where.
+    assert!(
+        guidance.contains("## Report trouble with the box"),
+        "{guidance}"
+    );
+    let feedback =
+        storage_root(&host.home().join(".strands/box"), "pi").join("agent/tmp/box-feedback");
+    assert!(
+        command[at + 3].ends_with(&format!(
+            "Write box feedback reports into the folder {}.",
+            feedback.display()
+        )),
+        "{command:?}"
+    );
     assert_eq!(
         std::fs::read_to_string(
             storage_root(&host.home().join(".strands/box"), "pi").join("agent/agent/AGENTS.md")

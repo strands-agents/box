@@ -25,12 +25,15 @@ pub(crate) fn box_guidance(host: &FakeHost) -> [String; 4] {
     let guidance = resources().join("packs/claude/box.md");
     let profile = profiles_root(&host.home().join(".strands/box")).join("claude");
     let profile = profile.display();
+    let feedback =
+        storage_root(&host.home().join(".strands/box"), "claude").join("agent/tmp/box-feedback");
+    let feedback = feedback.display();
     [
         "--append-system-prompt-file".to_string(),
         guidance.display().to_string(),
         "--append-system-prompt".to_string(),
         format!(
-            "This run's box profile is the folder {profile}, and its file is {profile}/profile.toml."
+            "This run's box profile is the folder {profile}, and its file is {profile}/profile.toml. Write box feedback reports into the folder {feedback}."
         ),
     ]
 }

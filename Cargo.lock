@@ -4899,11 +4899,13 @@ dependencies = [
  "ratatui",
  "ratatui-termion",
  "regex",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "signal-hook",
  "strands-box",
+ "strands-box-cli-feedback",
  "strands-box-cli-profile",
  "strands-box-cli-telemetry",
  "strands-box-diagnostics",
@@ -4913,6 +4915,16 @@ dependencies = [
  "toml_edit 0.25.13+spec-1.1.0",
  "unicode-segmentation",
  "vt100",
+]
+
+[[package]]
+name = "strands-box-cli-feedback"
+version = "0.1.0"
+dependencies = [
+ "nix",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
 ]
 
 [[package]]

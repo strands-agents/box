@@ -9,8 +9,8 @@ use std::time::{Instant, SystemTime};
 use chrono::{DateTime, Utc};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use strands_box_cli::{
-    CreatedProfile, Error, HeldBoxes, Launch, Launcher, NewProfile, OutputFormat, Preparation,
-    RecordsOptions, Report, Terminal, is_profile_path, json_line, validate_name,
+    CreatedProfile, Error, FeedbackAction, HeldBoxes, Launch, Launcher, NewProfile, OutputFormat,
+    Preparation, RecordsOptions, Report, Terminal, is_profile_path, json_line, validate_name,
 };
 use strands_box_cli_telemetry::{
     COMPLETION_BUDGET, ExitOutcome, Invocation, LaunchOutcome, Session,
@@ -98,6 +98,22 @@ Examples:
         #[command(subcommand)]
         command: TelemetryCommand,
     },
+    /// Review the reports your agent drafted about trouble with Box, and send the ones you approve.
+    #[command(
+        after_help = "Nothing leaves this machine until you run box feedback send and answer yes.
+
+Examples:
+  box feedback             List the drafts that are waiting
+  box feedback show 1      Read draft 1, and see exactly what would be sent
+  box feedback edit 1      Change draft 1 in your editor
+  box feedback discard 1   Delete draft 1
+  box feedback send 1      Send draft 1, after asking you
+  box feedback send        Go through every draft: send, keep, or discard each"
+    )]
+    Feedback {
+        #[command(subcommand)]
+        command: Option<FeedbackCommand>,
+    },
     /// Show what a Box message code means and what to do about it.
     #[command(after_help = "Examples:
   box explain B0102                 Explain strands-box: error[B0102]
@@ -109,6 +125,32 @@ Examples:
         /// Print text or one JSON object.
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum FeedbackCommand {
+    /// List the drafts that are waiting, oldest first.
+    List,
+    /// Print one draft and exactly what sending it would send.
+    Show {
+        /// The draft's number in `box feedback`.
+        number: usize,
+    },
+    /// Open one draft in `$VISUAL` or `$EDITOR`, and keep the change if it passes the report's limits.
+    Edit {
+        /// The draft's number in `box feedback`.
+        number: usize,
+    },
+    /// Delete one draft.
+    Discard {
+        /// The draft's number in `box feedback`.
+        number: usize,
+    },
+    /// Show a draft, ask, and send it to the address in `BOX_FEEDBACK_ENDPOINT`.
+    Send {
+        /// The draft's number in `box feedback`. Without it, go through every draft in turn.
+        number: Option<usize>,
     },
 }
 
@@ -528,6 +570,20 @@ fn main() -> ExitCode {
         )
         .map(|()| None),
         Command::Profile { command } => profile_action(command, context),
+        Command::Feedback { command } => Launcher::from_host()
+            .feedback(
+                match command {
+                    None | Some(FeedbackCommand::List) => FeedbackAction::List,
+                    Some(FeedbackCommand::Show { number }) => FeedbackAction::Show(number),
+                    Some(FeedbackCommand::Edit { number }) => FeedbackAction::Edit(number),
+                    Some(FeedbackCommand::Discard { number }) => FeedbackAction::Discard(number),
+                    Some(FeedbackCommand::Send { number }) => FeedbackAction::Send(number),
+                },
+                std::io::stdin().is_terminal(),
+                &mut std::io::stdin().lock(),
+                &mut std::io::stdout().lock(),
+            )
+            .map(|()| None),
         Command::Telemetry { command } => telemetry(match command {
             TelemetryCommand::On => Some(true),
             TelemetryCommand::Off => Some(false),
@@ -927,7 +983,11 @@ fn run(
         create_from_starter,
         Session::delivering,
     )?;
-    launch.run_with_telemetry(args, session)
+    let id = launch.name().to_owned();
+    let config = launch.config().to_path_buf();
+    let result = launch.run_with_telemetry(args, session);
+    launcher.feedback_notice(&id, &config);
+    result
 }
 
 fn capture_preparation(

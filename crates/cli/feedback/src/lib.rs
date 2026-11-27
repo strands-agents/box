@@ -1,0 +1,722 @@
+//! The rules for an agent's struggle report: its fields, limits, redaction, inbox, queue files, and fingerprint.
+
+use nix::dir::Dir;
+use nix::fcntl::{OFlag, openat};
+use nix::sys::stat::Mode;
+use nix::unistd::{UnlinkatFlags, unlinkat};
+use serde_json::{Map, Value};
+use sha2::{Digest as _, Sha256};
+use std::collections::HashSet;
+use std::fs::OpenOptions;
+use std::io::{self, Write as _};
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+/// The most reports one ingest takes from the inbox.
+pub const RUN_CAP: usize = 3;
+/// The largest inbox file an ingest reads, in bytes.
+const INBOX_FILE_CAP: u64 = 16 * 1024;
+
+/// The kinds of struggle a report can name.
+pub const KINDS: &[&str] = &[
+    "refusal",
+    "confusing_error",
+    "missing_guidance",
+    "tool_differs",
+    "other",
+];
+/// Whether the agent got past the problem.
+pub const UNBLOCKED: &[&str] = &["yes", "no", "workaround"];
+/// A report's text fields: name, character limit, and whether it is required.
+pub const TEXT_FIELDS: &[(&str, usize, bool)] = &[
+    ("title", 80, true),
+    ("goal", 300, true),
+    ("tried", 600, true),
+    ("box_said", 600, true),
+    ("agent_guess", 300, false),
+    ("would_help", 300, false),
+];
+/// Credential prefixes and the shortest token length that counts as one.
+const SECRET_PREFIXES: &[(&str, usize)] = &[
+    ("AKIA", 20),
+    ("ASIA", 20),
+    ("ghp_", 20),
+    ("gho_", 20),
+    ("github_pat_", 20),
+    ("sk-", 20),
+    ("xoxb-", 20),
+    ("xoxp-", 20),
+];
+fn is_token_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '-'
+}
+
+/// Replace tokens that start with a known credential prefix with `[redacted]`.
+fn scrub(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut prev_is_token = false;
+    while let Some(c) = rest.chars().next() {
+        if !prev_is_token {
+            let hit = SECRET_PREFIXES.iter().find(|(p, _)| rest.starts_with(p));
+            if let Some((_, min)) = hit {
+                let len: usize = rest
+                    .chars()
+                    .take_while(|c| is_token_char(*c))
+                    .map(char::len_utf8)
+                    .sum();
+                if len >= *min {
+                    out.push_str("[redacted]");
+                    rest = &rest[len..];
+                    prev_is_token = true;
+                    continue;
+                }
+            }
+        }
+        out.push(c);
+        prev_is_token = is_token_char(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    out
+}
+
+/// Drop control characters, so a report cannot carry terminal escape sequences.
+fn clean(text: &str) -> String {
+    let kept: String = text
+        .chars()
+        .filter(|c| *c == '\n' || !c.is_control())
+        .collect();
+    scrub(kept.trim())
+}
+
+/// Check a `send_feedback` input against the schema and return the cleaned report.
+pub fn validate(args: &Value) -> Result<Map<String, Value>, String> {
+    let input = args.as_object().ok_or("arguments must be an object")?;
+    let known =
+        |k: &str| k == "kind" || k == "unblocked" || TEXT_FIELDS.iter().any(|(n, _, _)| *n == k);
+    if let Some(key) = input.keys().find(|k| !known(k)) {
+        return Err(format!("unknown field `{key}`"));
+    }
+    let mut report = Map::new();
+    for (name, allowed) in [("kind", KINDS), ("unblocked", UNBLOCKED)] {
+        let value = input
+            .get(name)
+            .and_then(Value::as_str)
+            .ok_or(format!("`{name}` is required"))?;
+        if !allowed.contains(&value) {
+            return Err(format!("`{name}` must be one of: {}", allowed.join(", ")));
+        }
+        report.insert(name.into(), value.into());
+    }
+    for (name, limit, required) in TEXT_FIELDS {
+        let Some(value) = input.get(*name) else {
+            if *required {
+                return Err(format!("`{name}` is required"));
+            }
+            continue;
+        };
+        let text = clean(value.as_str().ok_or(format!("`{name}` must be a string"))?);
+        if text.chars().count() > *limit {
+            return Err(format!("`{name}` exceeds {limit} characters"));
+        }
+        if text.is_empty() {
+            if *required {
+                return Err(format!("`{name}` must not be empty"));
+            }
+            continue;
+        }
+        report.insert((*name).into(), text.into());
+    }
+    Ok(report)
+}
+
+/// A stable short name for a report's problem: 16 hex characters from its `kind` and what Box said.
+pub fn fingerprint(report: &Map<String, Value>) -> String {
+    let text = |name: &str| report.get(name).and_then(Value::as_str).unwrap_or_default();
+    let said = text("box_said").to_lowercase();
+    let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut hash = Sha256::new();
+    hash.update(text("kind"));
+    hash.update([0]);
+    hash.update(said);
+    hash.finalize()
+        .iter()
+        .take(8)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// One queued draft: its file and the JSON it holds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Draft {
+    pub path: PathBuf,
+    pub value: Value,
+}
+
+/// The drafts waiting in `queue`, oldest first; a missing folder holds none, and an unreadable file is skipped.
+pub fn drafts(queue: &Path) -> io::Result<Vec<Draft>> {
+    let entries = match std::fs::read_dir(queue) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+        })
+        .collect();
+    paths.sort();
+    Ok(paths
+        .into_iter()
+        .filter_map(|path| {
+            let value: Value = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
+            value.get("report")?.as_object()?;
+            Some(Draft { path, value })
+        })
+        .collect())
+}
+
+/// Write `value` to a new private file at `path`, refusing to replace one that exists.
+pub fn create(path: &Path, value: &Value) -> io::Result<()> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(value.to_string().as_bytes())
+}
+
+/// Replace the file at `path` with `value`, so a reader sees the old draft or the new one.
+pub fn replace(path: &Path, value: &Value) -> io::Result<()> {
+    let temporary = path.with_extension("tmp");
+    let _ = std::fs::remove_file(&temporary);
+    create(&temporary, value)?;
+    std::fs::rename(&temporary, path)
+}
+
+/// What one [`ingest`] did with the files in the inbox.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Ingested {
+    /// Reports moved into the queue.
+    pub queued: usize,
+    /// Reports of a problem that is already waiting or was already sent, counted on the first one.
+    pub repeats: usize,
+    /// Files removed because they were not a report, or were past the limit for one run.
+    pub discarded: usize,
+}
+
+/// The fingerprint of each report already sent, read from the `sent` folder beside `drafts`.
+fn sent_fingerprints(drafts: &Path) -> HashSet<String> {
+    let Ok(entries) = std::fs::read_dir(drafts.with_file_name("sent")) else {
+        return HashSet::new();
+    };
+    entries
+        .filter_map(|entry| {
+            let copy: Value =
+                serde_json::from_slice(&std::fs::read(entry.ok()?.path()).ok()?).ok()?;
+            Some(copy["body"]["fingerprint"].as_str()?.to_owned())
+        })
+        .collect()
+}
+
+/// The most entries of the inbox that one ingest looks at; the rest wait for the next run.
+const INBOX_ENTRY_CAP: usize = 64;
+
+/// One entry of the inbox: when it was written, its name, and its bytes when it is a small regular file.
+type Entry = (u64, std::ffi::OsString, Option<Vec<u8>>);
+
+/// Open `name` in the open folder `inbox` without following a link, and read it when it is a small regular file.
+fn read_entry(inbox: std::os::fd::RawFd, name: &std::ffi::OsStr) -> (u64, Option<Vec<u8>>) {
+    use std::io::Read as _;
+    use std::os::fd::FromRawFd as _;
+    let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
+    let Ok(fd) = openat(Some(inbox), name, flags, Mode::empty()) else {
+        return (0, None);
+    };
+    // SAFETY: openat returned a new descriptor that nothing else owns.
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    // The handle is checked, not the name, so the file that is read is the file that was judged.
+    let Ok(metadata) = file.metadata() else {
+        return (0, None);
+    };
+    let written = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |since| since.as_millis() as u64);
+    if !metadata.is_file() || metadata.len() > INBOX_FILE_CAP {
+        return (written, None);
+    }
+    let mut bytes = Vec::new();
+    let read = file.take(INBOX_FILE_CAP + 1).read_to_end(&mut bytes);
+    (
+        written,
+        read.ok()
+            .filter(|count| *count as u64 <= INBOX_FILE_CAP)
+            .map(|_| bytes),
+    )
+}
+
+/// The text fields of a report that broke a rule, cleaned, so that nothing else an agent wrote is kept.
+fn known_text(raw: &Value) -> Map<String, Value> {
+    ["kind", "unblocked"]
+        .into_iter()
+        .chain(TEXT_FIELDS.iter().map(|(name, _, _)| *name))
+        .filter_map(|name| Some((name.to_owned(), clean(raw.get(name)?.as_str()?).into())))
+        .collect()
+}
+
+/// Move the reports an agent wrote into `inbox` to the queue in `drafts`, which the agent cannot reach.
+///
+/// The agent owns `inbox`, so nothing in it is trusted. An `inbox` that is a link is left alone,
+/// and each entry is opened in the open folder without following a link. An entry that is not a
+/// small regular JSON object is removed, as is anything past [`RUN_CAP`]. A report whose
+/// fingerprint matches a waiting draft adds one to that draft's `seen`, and one that matches a
+/// sent report is dropped. A report that breaks a rule is queued with the rule in `problem` and
+/// only its known text fields, cleaned and uncut. `drafts` must exist.
+pub fn ingest(inbox: &Path, drafts: &Path, box_id: Option<&str>) -> io::Result<Ingested> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::ffi::OsStrExt as _;
+    let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let Ok(mut folder) = Dir::open(inbox, flags, Mode::empty()) else {
+        return Ok(Ingested::default());
+    };
+    let names: Vec<std::ffi::OsString> = folder
+        .iter()
+        .filter_map(Result::ok)
+        .map(|entry| std::ffi::OsStr::from_bytes(entry.file_name().to_bytes()).to_owned())
+        .filter(|name| name != "." && name != "..")
+        .take(INBOX_ENTRY_CAP)
+        .collect();
+    let inbox = folder.as_raw_fd();
+    let mut entries: Vec<Entry> = names
+        .into_iter()
+        .map(|name| {
+            let (written, bytes) = read_entry(inbox, &name);
+            (written, name, bytes)
+        })
+        .collect();
+    entries.sort();
+    // A file goes first, then an empty folder; a folder that holds something stays.
+    let remove = |name: &std::ffi::OsStr| {
+        unlinkat(Some(inbox), name, UnlinkatFlags::NoRemoveDir)
+            .or_else(|_| unlinkat(Some(inbox), name, UnlinkatFlags::RemoveDir))
+            .is_ok()
+    };
+    let sent = sent_fingerprints(drafts);
+    let mut waiting: std::collections::HashMap<String, PathBuf> = self::drafts(drafts)?
+        .into_iter()
+        .filter(|draft| draft.value.get("problem").is_none())
+        .filter_map(|draft| Some((fingerprint(draft.value["report"].as_object()?), draft.path)))
+        .collect();
+    let mut done = Ingested::default();
+    let mut broken = HashSet::new();
+    for (written, name, bytes) in entries {
+        let raw = bytes
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .filter(Value::is_object);
+        let Some(raw) = raw else {
+            done.discarded += usize::from(remove(&name));
+            continue;
+        };
+        let report = validate(&raw);
+        match &report {
+            Ok(report) => {
+                let fingerprint = fingerprint(report);
+                if sent.contains(&fingerprint) {
+                    remove(&name);
+                    done.repeats += 1;
+                    continue;
+                }
+                if let Some(first) = waiting.get(&fingerprint) {
+                    if let Ok(bytes) = std::fs::read(first)
+                        && let Ok(mut draft) = serde_json::from_slice::<Value>(&bytes)
+                    {
+                        draft["seen"] = (draft["seen"].as_u64().unwrap_or(1) + 1).into();
+                        replace(first, &draft)?;
+                    }
+                    remove(&name);
+                    done.repeats += 1;
+                    continue;
+                }
+            }
+            Err(_) => {
+                let field = |name: &str| {
+                    raw.get(name)
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_lowercase()
+                };
+                if !broken.insert((field("kind"), field("box_said"))) {
+                    remove(&name);
+                    continue;
+                }
+            }
+        }
+        if done.queued >= RUN_CAP {
+            done.discarded += usize::from(remove(&name));
+            continue;
+        }
+        let mut draft = Map::new();
+        draft.insert("schema_version".into(), 1.into());
+        draft.insert("source".into(), "agent".into());
+        draft.insert("created_at_ms".into(), written.into());
+        let file = format!("{written:016}-{}-{}.json", std::process::id(), done.queued);
+        match report {
+            Ok(report) => {
+                waiting.insert(fingerprint(&report), drafts.join(&file));
+                draft.insert("report".into(), report.into());
+            }
+            Err(problem) => {
+                // The rule can name a field that the agent chose, so it is cleaned like the rest.
+                draft.insert("problem".into(), clean(&problem).into());
+                draft.insert("report".into(), known_text(&raw).into());
+            }
+        }
+        if let Some(id) = box_id {
+            draft.insert("run".into(), serde_json::json!({"box_id": id}));
+        }
+        // The draft is written before the agent's file goes, so a failure here loses no report.
+        create(&drafts.join(file), &Value::Object(draft))?;
+        remove(&name);
+        done.queued += 1;
+    }
+    Ok(done)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn report() -> Value {
+        json!({"kind": "refusal", "unblocked": "no", "title": "npm global install fails",
+            "goal": "run tsx", "tried": "npm i -g tsx", "box_said": "command not found"})
+    }
+
+    #[test]
+    fn an_over_limit_field_is_rejected_by_name() {
+        let mut input = report();
+        input["title"] = "x".repeat(81).into();
+        let error = validate(&input).unwrap_err();
+        assert!(error.contains("`title` exceeds 80 characters"), "{error}");
+    }
+
+    #[test]
+    fn a_field_at_its_limit_is_accepted() {
+        let mut input = report();
+        input["title"] = "x".repeat(80).into();
+        assert!(validate(&input).is_ok());
+    }
+
+    #[test]
+    fn unknown_missing_and_wrong_enum_fields_are_rejected() {
+        let mut unknown = report();
+        unknown["transcript"] = "all of it".into();
+        assert!(
+            validate(&unknown)
+                .unwrap_err()
+                .contains("unknown field `transcript`")
+        );
+        let mut missing = report();
+        missing.as_object_mut().unwrap().remove("goal");
+        assert!(
+            validate(&missing)
+                .unwrap_err()
+                .contains("`goal` is required")
+        );
+        let mut wrong = report();
+        wrong["kind"] = "praise".into();
+        assert!(
+            validate(&wrong)
+                .unwrap_err()
+                .contains("`kind` must be one of")
+        );
+    }
+
+    #[test]
+    fn a_tool_that_differs_from_the_real_program_has_its_own_kind() {
+        let mut input = report();
+        input["kind"] = "tool_differs".into();
+        assert_eq!(validate(&input).unwrap()["kind"], "tool_differs");
+    }
+
+    #[test]
+    fn credentials_and_control_characters_are_removed() {
+        let mut input = report();
+        input["tried"] =
+            "export KEY=AKIAABCDEFGHIJKLMNOP \u{1b}[31mthen ghp_abcdefghijklmnopqrstuvwxyz".into();
+        let cleaned = validate(&input).unwrap();
+        assert_eq!(
+            cleaned["tried"],
+            "export KEY=[redacted] [31mthen [redacted]"
+        );
+    }
+
+    #[test]
+    fn a_word_that_only_contains_a_prefix_is_kept() {
+        assert_eq!(scrub("task-list and risk-free"), "task-list and risk-free");
+        // A long word that holds a prefix in its middle is a word, and a short one that starts
+        // with a prefix is too short to be a credential.
+        let long = "task-0123456789abcdefghijklmnop mask-0123456789abcdefghijklmnop";
+        assert_eq!(scrub(long), long);
+        assert_eq!(scrub("sk-short ghp_abc"), "sk-short ghp_abc");
+        assert_eq!(scrub("sk-0123456789abcdefghij"), "[redacted]");
+    }
+
+    #[test]
+    fn a_fingerprint_ignores_case_and_spacing_but_not_kind() {
+        let one = validate(&report()).unwrap();
+        let mut input = report();
+        input["box_said"] = "Command   NOT\nfound".into();
+        let same = validate(&input).unwrap();
+        input["kind"] = "other".into();
+        let other = validate(&input).unwrap();
+        assert_eq!(fingerprint(&one).len(), 16);
+        assert_eq!(fingerprint(&one), fingerprint(&same));
+        assert_ne!(fingerprint(&one), fingerprint(&other));
+    }
+
+    #[test]
+    fn drafts_are_listed_oldest_first_and_a_missing_queue_is_empty() {
+        let queue = std::env::temp_dir().join(format!("box-feedback-lib-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&queue);
+        assert_eq!(drafts(&queue).unwrap(), Vec::new());
+        std::fs::create_dir_all(&queue).unwrap();
+        for name in ["0002-1-0.json", "0001-1-0.json"] {
+            create(&queue.join(name), &json!({"report": {"title": name}})).unwrap();
+        }
+        std::fs::write(queue.join("0003-1-0.json"), "not json").unwrap();
+        assert!(
+            create(&queue.join("0001-1-0.json"), &json!({})).is_err(),
+            "an existing draft is kept"
+        );
+        let mode = std::os::unix::fs::PermissionsExt::mode(
+            &std::fs::metadata(queue.join("0001-1-0.json"))
+                .unwrap()
+                .permissions(),
+        );
+        assert_eq!(mode & 0o777, 0o600, "a draft is private to the operator");
+        replace(
+            &queue.join("0002-1-0.json"),
+            &json!({"report": {"title": "edited"}}),
+        )
+        .unwrap();
+        let titles: Vec<_> = drafts(&queue)
+            .unwrap()
+            .iter()
+            .map(|d| d.value["report"]["title"].clone())
+            .collect();
+        assert_eq!(titles, [json!("0001-1-0.json"), json!("edited")]);
+        std::fs::remove_dir_all(&queue).unwrap();
+    }
+
+    /// An empty folder with an `inbox` the test writes into, as the agent would.
+    fn state(_name: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        let (inbox, drafts) = (root.path().join("inbox"), root.path().join("drafts"));
+        std::fs::create_dir_all(&inbox).unwrap();
+        std::fs::create_dir_all(&drafts).unwrap();
+        (root, inbox, drafts)
+    }
+
+    #[test]
+    fn a_report_in_the_inbox_moves_to_the_queue_cleaned_and_stamped() {
+        let (_root, inbox, queue) = state("moves");
+        let mut input = report();
+        input["tried"] = "export KEY=AKIAABCDEFGHIJKLMNOP".into();
+        std::fs::write(inbox.join("one.json"), input.to_string()).unwrap();
+        assert_eq!(
+            ingest(&inbox, &queue, Some("b-1")).unwrap(),
+            Ingested {
+                queued: 1,
+                repeats: 0,
+                discarded: 0
+            }
+        );
+        assert_eq!(std::fs::read_dir(&inbox).unwrap().count(), 0);
+        let queued = drafts(&queue).unwrap();
+        assert_eq!(queued.len(), 1);
+        let draft = &queued[0].value;
+        assert_eq!(draft["report"]["tried"], "export KEY=[redacted]");
+        assert_eq!(draft["run"]["box_id"], "b-1");
+        assert_eq!(draft["source"], "agent");
+        assert!(draft["created_at_ms"].as_u64().unwrap() > 0);
+        assert!(draft.get("problem").is_none());
+        assert_eq!(ingest(&inbox, &queue, None).unwrap(), Ingested::default());
+    }
+
+    #[test]
+    fn a_report_that_breaks_a_rule_is_queued_with_its_problem() {
+        let (_root, inbox, queue) = state("problem");
+        let mut input = report();
+        input["title"] = "x".repeat(81).into();
+        std::fs::write(inbox.join("long.json"), input.to_string()).unwrap();
+        assert_eq!(ingest(&inbox, &queue, None).unwrap().queued, 1);
+        let draft = &drafts(&queue).unwrap()[0].value;
+        assert_eq!(draft["problem"], "`title` exceeds 80 characters");
+        assert_eq!(draft["report"]["title"], "x".repeat(81), "nothing is cut");
+        assert!(draft.get("run").is_none());
+    }
+
+    #[test]
+    fn what_is_not_a_report_is_removed_and_never_followed() {
+        let (_root, inbox, queue) = state("removed");
+        let secret = inbox.with_file_name("secret.json");
+        std::fs::write(&secret, report().to_string()).unwrap();
+        std::os::unix::fs::symlink(&secret, inbox.join("link.json")).unwrap();
+        std::fs::write(inbox.join("text.json"), "not json").unwrap();
+        std::fs::write(inbox.join("list.json"), "[1]").unwrap();
+        std::fs::write(
+            inbox.join("big.json"),
+            format!("{{\"a\":\"{}\"}}", "x".repeat(17_000)),
+        )
+        .unwrap();
+        std::fs::create_dir(inbox.join("folder")).unwrap();
+        assert_eq!(
+            ingest(&inbox, &queue, None).unwrap(),
+            Ingested {
+                queued: 0,
+                repeats: 0,
+                discarded: 5
+            }
+        );
+        assert_eq!(std::fs::read_dir(&inbox).unwrap().count(), 0);
+        assert!(secret.exists(), "the link is removed, not its target");
+        assert!(drafts(&queue).unwrap().is_empty());
+    }
+
+    #[test]
+    fn one_ingest_takes_three_distinct_reports() {
+        let (_root, inbox, queue) = state("cap");
+        for n in 0..5 {
+            let mut input = report();
+            input["box_said"] = format!("error {}", n.min(3)).into();
+            std::fs::write(inbox.join(format!("{n}.json")), input.to_string()).unwrap();
+        }
+        // Five files, four distinct messages. Three are taken; the fourth message and its repeat are
+        // both past the cap.
+        assert_eq!(
+            ingest(&inbox, &queue, None).unwrap(),
+            Ingested {
+                queued: RUN_CAP,
+                repeats: 0,
+                discarded: 2
+            }
+        );
+        assert_eq!(drafts(&queue).unwrap().len(), RUN_CAP);
+        assert_eq!(std::fs::read_dir(&inbox).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_repeat_of_a_waiting_or_sent_report_is_counted_and_not_queued_again() {
+        let (_root, inbox, queue) = state("repeat");
+        let write = |name: &str, said: &str| {
+            let mut input = report();
+            input["box_said"] = said.into();
+            input["title"] = name.into();
+            std::fs::write(inbox.join(format!("{name}.json")), input.to_string()).unwrap();
+        };
+        write("first", "curl: invalid option");
+        assert_eq!(ingest(&inbox, &queue, Some("b-1")).unwrap().queued, 1);
+        write("again", "CURL:  invalid option");
+        write("thrice", "curl: invalid option");
+        assert_eq!(
+            ingest(&inbox, &queue, Some("b-2")).unwrap(),
+            Ingested {
+                queued: 0,
+                repeats: 2,
+                discarded: 0
+            }
+        );
+        let queued = drafts(&queue).unwrap();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].value["seen"], 3);
+        assert_eq!(
+            queued[0].value["report"]["title"], "first",
+            "the first report is the one kept"
+        );
+
+        // Once the operator has sent it, the same problem is not drafted again.
+        let sent = queue.with_file_name("sent");
+        std::fs::create_dir_all(&sent).unwrap();
+        let body = json!({"body": {"fingerprint": fingerprint(queued[0].value["report"].as_object().unwrap())}});
+        std::fs::write(sent.join("one.json"), body.to_string()).unwrap();
+        std::fs::remove_file(&queued[0].path).unwrap();
+        write("after sending", "curl: invalid option");
+        assert_eq!(
+            ingest(&inbox, &queue, None).unwrap(),
+            Ingested {
+                queued: 0,
+                repeats: 1,
+                discarded: 0
+            }
+        );
+        assert!(drafts(&queue).unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_inbox_that_is_a_link_is_left_alone_with_everything_it_points_at() {
+        let (_root, inbox, queue) = state("linked");
+        let victim = inbox.with_file_name("victim");
+        std::fs::create_dir_all(victim.join("folder")).unwrap();
+        std::fs::write(victim.join("notes.txt"), "keep me").unwrap();
+        std::fs::write(victim.join("secret.json"), r#"{"token":"hunter2"}"#).unwrap();
+        std::fs::remove_dir(&inbox).unwrap();
+        std::os::unix::fs::symlink(&victim, &inbox).unwrap();
+        assert_eq!(ingest(&inbox, &queue, None).unwrap(), Ingested::default());
+        assert_eq!(
+            std::fs::read_dir(&victim).unwrap().count(),
+            3,
+            "nothing was removed"
+        );
+        assert!(drafts(&queue).unwrap().is_empty(), "nothing was copied");
+    }
+
+    #[test]
+    fn a_report_that_breaks_a_rule_keeps_only_its_known_text_without_control_characters() {
+        let (_root, inbox, queue) = state("raw");
+        let mut input = report();
+        input["kind"] = "\u{1b}[2Jrefusal".into();
+        input["title"] = "\u{1b}]0;pwn\u{7}a title".into();
+        input["token"] = "hunter2".into();
+        input["goal"] = 7.into();
+        std::fs::write(inbox.join("raw.json"), input.to_string()).unwrap();
+        assert_eq!(ingest(&inbox, &queue, None).unwrap().queued, 1);
+        let draft = &drafts(&queue).unwrap()[0].value;
+        assert_eq!(draft["problem"], "unknown field `token`");
+        assert_eq!(draft["report"]["kind"], "[2Jrefusal");
+        assert_eq!(draft["report"]["title"], "]0;pwna title");
+        let report = draft["report"].as_object().unwrap();
+        assert!(
+            !report.contains_key("token") && !report.contains_key("goal"),
+            "{report:?}"
+        );
+    }
+
+    #[test]
+    fn a_folder_with_content_stays_and_an_entry_older_than_the_clock_is_still_taken() {
+        let (_root, inbox, queue) = state("odd");
+        std::fs::create_dir_all(inbox.join("full/inner")).unwrap();
+        std::fs::write(inbox.join("old.json"), report().to_string()).unwrap();
+        let old = std::fs::File::options()
+            .write(true)
+            .open(inbox.join("old.json"))
+            .unwrap();
+        old.set_modified(UNIX_EPOCH - std::time::Duration::from_secs(86_400))
+            .unwrap();
+        assert_eq!(
+            ingest(&inbox, &queue, None).unwrap(),
+            Ingested {
+                queued: 1,
+                repeats: 0,
+                discarded: 0
+            }
+        );
+        assert!(inbox.join("full/inner").is_dir());
+        assert_eq!(drafts(&queue).unwrap()[0].value["created_at_ms"], 0);
+    }
+}

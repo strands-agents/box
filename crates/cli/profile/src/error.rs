@@ -516,6 +516,10 @@ pub enum Error {
     #[error("nothing was removed")]
     Kept,
 
+    /// `box feedback` could not do what was asked.
+    #[error("{0}")]
+    Feedback(String),
+
     /// A removal needs a yes, and there is no terminal to ask on.
     #[error("box asks before it removes anything; pass --no-ask to remove without a terminal")]
     Unconfirmed,

@@ -1,0 +1,51 @@
+# Feedback reports
+
+An agent working in a box can draft a short report when Box itself gets in its way: a refusal, an
+error it could not act on, missing guidance, or a Box program that behaves unlike the real one.
+You review each draft, and it is sent to the Strands Agents team only when you approve it.
+[`box feedback`](docs/cli/cli.md#box-feedback) is the command that lists, shows, edits, discards,
+and sends them.
+
+Feedback is separate from [usage telemetry](CLI_TELEMETRY.md). Telemetry never holds command text
+or paths. A feedback report can, because the agent writes it in its own words, so you see every
+report in full before it leaves your machine.
+
+## How it works
+
+- The agent drafts a report by writing a small file into its own temporary folder, which every
+  profile already lets it write. It gets no new tool and no new access, and it cannot send anything.
+- When the run ends, `box` checks each file against the report's limits and moves it into a queue
+  outside the box. It removes a file that is not a report, keeps at most 3 reports from one
+  run, and counts a repeat of a report that is waiting or sent in place of queuing it again. A report that breaks a limit is kept for you to fix or discard, never cut.
+- The queue is in your Box folder, which `box` lets no profile give to an agent, so the agent
+  cannot list, read, or change it.
+- `box run` tells you at the end when drafts are waiting.
+- `box feedback send <number>` prints exactly what will be sent, asks, and sends it on a yes. It
+  asks on a terminal, so the agent in the box, which has none, cannot approve a report.
+- Nothing is sent in the background, and turning telemetry off does not change any of this.
+
+## What a report holds
+
+| What | Detail |
+| --- | --- |
+| The agent's report | A kind (`refusal`, `confusing_error`, `missing_guidance`, `tool_differs`, or `other`), whether the agent got past the problem, a title, what it was trying to do, what it tried, and what Box said. It can add its guess at the cause and what would have helped. Each field has a length limit. A report over a limit is not cut: `box feedback` will not send it until you shorten it. From a report that breaks a rule, `box` keeps only these fields. |
+| Installation ID | The random ID in `~/.strands/box/installation.toml`, the same one usage telemetry sends. |
+| Build | The `box` version, and the operating system and processor type. |
+| Fingerprint | A short hash of the kind and of what Box said, so the team can group reports of one problem. |
+| When | The time the agent drafted the report. |
+| Seen | How many times the agent drafted a report of this same problem, when more than once. |
+| Denial, for a refusal | The matching row of the run's policy history: the action, the file or host, the rule, and the reason. You can remove it in `box feedback edit`. |
+
+## What a report does not hold
+
+`box` adds nothing else: no prompts, agent output, file contents, profile or policy text, or
+environment. The agent is told to leave secrets and file contents out, and `box` replaces text
+that looks like a known kind of credential with `[redacted]`. The agent writes the rest freely,
+so read a draft before you send it, and edit or discard it when it says more than you want to
+share.
+
+## How long we keep the data
+
+Reports go to the address in `BOX_FEEDBACK_ENDPOINT`, and this version has no address of its own.
+The service at that address decides how long it keeps a report.
+deletes each report 90 days after it arrives.

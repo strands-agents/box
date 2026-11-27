@@ -160,6 +160,7 @@ fn a_kiro_run_puts_the_box_guidance_beside_the_hosts_steering() {
     assert!(guidance.contains(DNS_NOTE), "{guidance}");
     for line in [
         "`echo \"$BOX_PROFILE\"`",
+        "`echo \"$BOX_FEEDBACK_DIR\"`",
         "## Programs you install",
         "[tool.jq]",
     ] {
@@ -377,6 +378,13 @@ fn a_kiro_box_names_its_profile_for_the_guidance() {
     assert_eq!(
         file["agent"]["env"]["BOX_PROFILE"].as_str(),
         profile.to_str()
+    );
+    // The guidance tells Kiro to draft its feedback reports in this folder of its temporary storage.
+    let feedback =
+        storage_root(&host.home().join(".strands/box"), "kiro").join("agent/tmp/box-feedback");
+    assert_eq!(
+        file["agent"]["env"]["BOX_FEEDBACK_DIR"].as_str(),
+        feedback.to_str()
     );
 }
 
