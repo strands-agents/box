@@ -245,7 +245,7 @@ See [Shell timeouts](shell.md#limitsshelltimeout) for the call scope and
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `upgrade_http` | string array | empty | Host names whose plain `http://` request to port 80 the gateway decides and sends as `https://` on port 443. A host name alone: no scheme, port, path, `*` wildcard, or IP address. |
+| `upgrade_http` | string array | empty | Host names whose plain `http://` request to port 80 the gateway decides and sends as `https://` on port 443. A host name alone: no scheme, port, path, `*` wildcard, or IP address, and no name that ends in a number, such as `0x7f.1`. |
 
 ```toml
 [gateway]
@@ -341,8 +341,12 @@ by default.
 `ingress = true` turns on [`[[agent.ingress]]`](#agentingress), which is experimental and off by
 default.
 
-`secret-sources = true` turns on [`[secret-source.<scheme>]`](#secret-sourcescheme) and the
-`secret.env` key of a route or a remote MCP server, which are experimental and off by default.
+`secret-sources = true` turns on [`[secret-source.<scheme>]`](#secret-sourcescheme), which is
+experimental and off by default.
+
+The former `linux-storage-mounts` key is rejected even when its value is `false`.
+Remove that key. On Linux, use the per-process `filesystem.receive_mounts` setting described in
+[incoming mount declarations](#incoming-mount-declarations).
 
 ## `[agent]` and `[tool.<name>]`
 
@@ -681,6 +685,86 @@ A permission change also fails if its requested mode keeps a set-user-ID or set-
 that the file or directory already has. The request must clear both bits to succeed.
 This includes directories that inherited their group bit: GNU `chmod g+w` and even
 `chmod 755` preserve that bit and fail. A refused request leaves the existing permissions unchanged.
+
+### Incoming mount declarations
+
+On Linux, `receive_mounts` in `[agent.filesystem]`, `[tool.<name>.filesystem]`, or a local
+`[mcp.<name>.filesystem]` selects directories where that process receives filesystems attached
+by the surrounding host. Box establishes each connection before the process starts. Later mounts
+arrive through Linux mount propagation; Box does not poll for them or run a background mount helper.
+This setting does not create storage, start a filesystem service, or wait for remote files to download.
+
+Each process selects its own directories. Tools and local servers do not inherit the agent's
+entries. An empty or omitted array keeps ordinary, private mount behavior. Linux requires no
+experimental feature flag. On macOS, any `receive_mounts` key rejects configuration loading,
+including `receive_mounts = []`; omit the key to start Box.
+
+Agent selections also extend [hosted filesystem access](#hosted-filesystem-roots). Native grants
+and hosted policy permissions remain separate.
+
+Selection adds no native grant or hosted policy permission. The agent must separately grant the
+whole directory read, write, and execution access. Tools and local servers need whole-directory read and write grants;
+their existing execution rules already permit code in those grants. A covering parent grant works;
+child and exact-file grants do not. For an existing connected mount at `/mnt/data`, add:
+
+```toml
+[agent.filesystem]
+read = ["/mnt/data"]
+write = ["/mnt/data"]
+exec = ["/mnt/data"]
+receive_mounts = ["/mnt/data"]
+```
+
+The process still needs the grants required by its application and runtime. Before launch, each
+selected directory must exist as a dedicated mount point with an upstream propagation connection.
+A shared parent alone does not satisfy Box's check. The trusted host or storage provider prepares
+this mount connection; Box prepares the receiving side inside the sandbox. Box refuses process
+startup if the connection or approved directory identity cannot be verified.
+
+**Select a directory only when the process may read, write, and execute throughout it.** Box rejects
+selections that intersect `deny`, `deny_write`, its state directory, or loaded configuration and
+policy sources. Existing command and installed-program protections still apply. These checks also
+reject restrictions on absent descendants that later mounts could introduce. A nonempty selection
+cannot be combined with [native filesystem policy checks](native-filesystem-policy.md).
+
+Existing source read-only and execution restrictions remain effective. Future mounts keep the
+trusted publisher's options and contents. Box does not add read-only, `noexec`, `nosuid`, or `nodev`
+options to those arrivals. These options respectively block writes, executable mappings, privilege
+gains through executable attributes, and device-node use. Keep publishing under trusted control.
+Box prints the selected paths and this whole-directory permission contract at startup, including
+local servers that start on demand.
+
+Paths must be absolute and literal, other than `/`. They cannot be home-relative, contain patterns,
+control characters, or `..`. Within one process, selections cannot repeat or contain one another:
+`/mnt/data` and `/mnt/data/child` conflict. Different processes may select the same directory.
+
+### Hosted filesystem roots
+
+Strands Shell and Monty, the hosted Python interpreter, can access the operator home, agent home,
+and workspace under policy. On Linux, the agent's approved `receive_mounts` directories also join
+this set, using their canonical paths: the paths after symbolic links are resolved. Tool and local
+server selections add no hosted roots. Ordinary native grants do not expand this set.
+
+Every hosted file operation still needs a policy permit and must pass Box's protected-state,
+configured-command, and file-identity checks. Selecting a directory supplies no policy permission.
+
+Use the canonical path in hosted commands and policy rules. For example, if `/data` is a symbolic
+link to `/mnt/storage`, the native mount selection may name `/data`, but hosted commands must use
+`/mnt/storage`. A policy rule for `/data/*` does not restrict `/mnt/storage/*`. Below the operator
+home, policy uses `~/<relative path>` instead of the absolute canonical path.
+
+Assume the agent selects `/mnt/storage`, the mounted filesystem contains `input.txt`, and policy
+permits the commands and reads. Inside the agent, run these commands from its workspace to read
+the same host file through Shell and Monty:
+
+```sh
+sh -c 'cat /mnt/storage/input.txt'
+python3 -c 'from pathlib import Path; print(Path("/mnt/storage/input.txt").read_text())'
+```
+
+An alias outside the hosted roots does not expose that host file. Monty refuses the path. Shell
+treats it as an in-memory path: an operation can fail or affect only that command's temporary
+filesystem. Use the canonical path to access the mounted storage.
 
 ### Direct access by operating system
 
@@ -1060,17 +1144,28 @@ requests out. The current reference for this table is
 |---|---|---|
 | `destinations` | string array | A host, `host:port`, a path prefix or `/*` suffix, or a `*.` wildcard. A pattern that matches every host is refused, and two entries may not overlap. |
 | `protocol` | string | `http`, the default and the only accepted value. |
-| `secret.ref` | string | `env://NAME` for a variable on the operator's side, `aws://PROFILE` to SigV4-sign as a named profile (resolved through the AWS SDK), a bare `aws://` to sign with the AWS SDK default credential provider chain (the host's ambient identity), or a reference in a scheme that a [`[secret-source.<scheme>]`](#secret-sourcescheme) table declares, such as `op://Personal/GitHub/token`. Required. A literal value, or any other scheme, is refused. |
-| `secret.env` | string | Experimental: needs `secret-sources = true` in [`[experimental-features]`](#experimental-features). The variable that holds the placeholder in the workload. Required with a reference in a declared scheme. Optional with `env://NAME`, where it must equal `NAME`. Refused with `aws://`. |
+| `secret.ref` | string | `env://NAME` for a variable on the operator's side, `aws://PROFILE` to SigV4-sign as a named profile (resolved through the AWS SDK), a bare `aws://` to sign with the AWS SDK default credential provider chain (the host's ambient identity), `credsd://NAME` for a credential that the credsd daemon serves, or a reference in a scheme that a [`[secret-source.<scheme>]`](#secret-sourcescheme) table declares, such as `op://Personal/GitHub/token`. Required. A literal value, or any other scheme, is refused. |
+| `secret.type` | string | For a `credsd://` reference only: `aws`, which signs each request with SigV4, or `token`, which attaches the credential's access token at the placement below, behind a placeholder. Without the key the route signs as `aws`, and the box warns when it starts. Refused with any other scheme. See [Credential sources](egress.md#credential-sources). |
+| `secret.env` | string | The variable that holds the placeholder in the workload. Required with a reference in a declared scheme. Optional with `env://NAME`, where it must equal `NAME`, and with a credsd token. Refused with `aws://` and a credsd AWS route. |
 | `secret.placement` | string | `header` (default), `basic_auth`, or `query_param`. |
 | `secret.header` | string | The header the secret lands in. Defaults to `Authorization`. |
 | `secret.prefix` | string | Text before the secret in the header value. Defaults to `Bearer ` on `Authorization`, and empty elsewhere. |
 | `secret.param` | string | The query-parameter name. Required by, and only valid for, `placement = "query_param"`. |
-| `secret.inject` | string | `phantom` (default) or `always`. `phantom` attaches the real secret only to a request that presents the box's placeholder, and rejects any other. `always` attaches the real secret to every request to the destinations, with or without a placeholder, and the decision record carries an advisory note. Valid only for an `env://` route or a route in a declared scheme. |
-| `secret.phantom_prefix` | string | The literal prefix of the minted placeholder, before its random suffix. Defaults to `strands_box_`. Set it, such as `sk-ant-`, so a harness that checks its key format accepts the placeholder. At most 64 characters from `A-Z`, `a-z`, `0-9`, `-`, `_`, `.`, `~`. Valid only for an `env://` route or a route in a declared scheme. |
+| `secret.inject` | string | `phantom` (default) or `always`. `phantom` attaches the real secret only to a request that presents the box's placeholder, and rejects any other. `always` attaches the real secret to every request to the destinations, with or without a placeholder, and the decision record carries an advisory note. Valid only for an `env://` route, a route in a declared scheme, or a credsd token. |
+| `secret.phantom_prefix` | string | The literal prefix of the minted placeholder, before its random suffix. Defaults to `strands_box_`. Set it, such as `sk-ant-`, so a harness that checks its key format accepts the placeholder. At most 64 characters from `A-Z`, `a-z`, `0-9`, `-`, `_`, `.`, `~`. Valid only for an `env://` route, a route in a declared scheme, or a credsd token. |
 
 The example takes every default: the key lands in the `Authorization` header with a `Bearer `
 prefix, and only a request that carries the placeholder gets it.
+
+A destination host, and a backend `url` host, must be a spelling that a connection can match. The
+loader removes a trailing dot, so `api.example.com.` loads as `api.example.com`. It refuses a host
+with an empty label, a character other than an ASCII letter, a digit, `.`, `-`, or `_`, a label over
+63 bytes, or a name over 253 bytes. It also refuses a name that ends in a number, such as `10.5` or
+`0x7f.1`, because a resolver reads it as an IPv4 address; write the address as four decimal
+numbers, such as `10.0.0.5`. The message names the host as written: `` destination host "10.5" is
+not the spelling the gateway matches a connection against: <reason> ``. A backend `url` host may not
+be a host that another entry re-routes, or a remote MCP server's host. See
+[destinations](egress.md#destinations).
 
 An entry needs a `secret` or a backend. One with neither is refused: `an entry with no secret
 declares only a destination, which policy already decides; give it a secret, add a backend, or set
@@ -1096,8 +1191,8 @@ refuses more than one backend, a destination that is not one exact host, a host 
 another entry also names (on any port), a `url` with a query,
 fragment, or a non-`http(s)` scheme, a `credsd://` `auth`, an `aws://` `auth` without a valid
 `auth.aws.service`/`auth.aws.region` (each non-empty and only lowercase `[a-z0-9-]`, or those keys on
-a non-`aws://` auth), a signed (`aws://` or `credsd://`) destination `secret`, a destination `secret`
-in a declared scheme, a destination `secret`
+a non-`aws://` auth), a signed (`aws://` or `credsd://`) destination `secret`, a credsd token
+destination `secret`, a destination `secret` in a declared scheme, a destination `secret`
 beside an `http` backend, a destination `secret.inject` beside a backend (the re-routed secret is
 phantom-only, so `inject` has no effect), and an `auth` on an `http` backend.
 [The egress table](egress.md#backends) describes the backend, and
@@ -1177,10 +1272,6 @@ Each of these is refused when the configuration loads:
   route, a remote MCP server, and a backend `auth` get ``credential locator "op://" is invalid``,
   and a telemetry target gets ``names no scheme this box reads``. Name the secret after `://`.
 - A route or a remote MCP server in a declared scheme with no `secret.env`.
-- A `secret.env` key while `secret-sources` is off. With `env://NAME`
-  the key has no effect, so you can also remove it: ``secret.env is experimental: set
-  `secret-sources = true` in `[experimental-features]` to load it, or remove secret.env, because
-  an env:// reference already names its variable``.
 - An `env://NAME` or `secret://NAME` reference whose `NAME` a `pass-secret-env` entry names, on a
   route, a remote MCP server, a backend `auth`, or a telemetry target: ``the variable
   OP_SERVICE_ACCOUNT_TOKEN is a credential of the secret source `op` (its `pass-secret-env` names
@@ -1362,7 +1453,8 @@ read = ["~/.local/share/uv/tools/mcp-server-fetch", "~/.local/share/uv/python"]
 | `file-watching` | boolean | For `stdio`: `false` by default. Permit macOS FSEvents with the [limitations](#file-watching). Linux ignores this setting. Remote `http` entries refuse this field. |
 | `destinations` | string array | For `http`: the hosts the server answers on. |
 | `secret.ref` | string | For `http`: the credential the gateway attaches on the way out. |
-| `secret.env` | string | For `http`, and experimental: needs `secret-sources = true` in [`[experimental-features]`](#experimental-features). The variable that holds the placeholder in the workload. Required with a reference in a [declared scheme](#secret-sourcescheme). |
+| `secret.type` | string | For `http`, with a `credsd://` reference: `aws` or `token`, as on [`[egress.<name>]`](#egressname). |
+| `secret.env` | string | For `http`: the variable that holds the placeholder in the workload. Required with a reference in a [declared scheme](#secret-sourcescheme). |
 | `backends` | table array | For `http`: a backend to re-route the server's requests to, at most one. The same shape and rules as an `[egress.<name>]` backend; a `stdio` table refuses it. See [Backends](mcp.md#backends). |
 
 Without native filesystem mediation, no `fs:*` decision covers a `stdio` server's direct file operations.
@@ -1385,7 +1477,7 @@ started reads with `jq`.
 | `include` | string array | Which records reach this target: `deny`, `permit`, `trace`, `logs`, `metrics`, or `mcp_tool_calls`. `trace` names the agent's own spans and the box's control-plane records. `logs` includes unmatched MCP routing diagnostics. `mcp_tool_calls` names each MCP tool call's arguments and output in clear text, and how it ended. **Absent means every signal except `mcp_tool_calls`**, which a target receives only when it names it. An empty list is refused, and so is a repeated word. |
 | `accepts` | string array | For `otlp`: which OTLP payloads the endpoint takes, from `traces`, `logs`, and `metrics`. Absent means all three. The box sends no batch of a payload the list leaves out. |
 | `headers` | table | For `otlp`: fixed headers sent on every request. A header that carries a credential or a signature is refused here. |
-| `secret.ref` | string | `env://NAME`, `secret://NAME`, `aws://PROFILE`, `credsd://ENVIRONMENT`, or a reference in a [declared scheme](#secret-sourcescheme). `aws://` and `credsd://` sign each request with SigV4. A literal value is refused. The box attaches this secret itself, so the target takes no `secret.env`. |
+| `secret.ref` | string | `env://NAME`, `secret://NAME`, `aws://PROFILE`, `credsd://NAME`, or a reference in a [declared scheme](#secret-sourcescheme). `aws://` and `credsd://` sign each request with SigV4. A literal value is refused. The box attaches this secret itself, so the target takes no `secret.env`. |
 | `secret.placement` | string | For `otlp`: `header` (default) or `basic_auth`. `basic_auth` sends a `user:password` secret as `Authorization: Basic`. |
 | `secret.header` | string | For `otlp`: the header the secret lands in. Defaults to `Authorization`. |
 | `secret.prefix` | string | For `otlp`: text before the secret in the header. Defaults to `Bearer ` on `Authorization`, and empty elsewhere. |
@@ -1440,8 +1532,8 @@ target it stands for. For a vendor Box does not know, write `kind = "otlp"` with
 `headers`, and `secret` yourself.
 
 A secret needs an `https://` destination unless the destination is loopback. Box checks each
-`aws://` and `credsd://` telemetry credential before the workload starts, so a profile that cannot
-sign or a daemon that does not answer stops the run.
+`aws://` and `credsd://` telemetry credential before the workload starts. A profile that can't
+sign, a daemon that doesn't answer, or a credential the daemon doesn't list stops the run.
 
 When the run ends, Box prints one stderr line if an export to a configured target failed, or if the
 final export did not finish in time. Set `STRANDS_BOX_TELEMETRY_DEBUG` to any non-empty value in the
@@ -1545,6 +1637,13 @@ five `[[agent.ingress]]` entries, an `[[agent.ingress]] listen` that is not an I
 port of 0, two entries with one `listen` port or one `workload_port`, and on macOS a `listen` port
 equal to any entry's `workload_port`.
 An invalid `limits.shell.timeout`, `limits.shell.max_input`, `limits.shell.max_output`, or `limits.shell.max_stdin` is also a parse error.
+
+[Incoming mount declarations](#incoming-mount-declarations) also fail before Box creates state:
+invalid or overlapping `receive_mounts` paths, or a nonempty array combined with native filesystem
+policy for that process. On macOS, any `receive_mounts` key is rejected, including
+`receive_mounts = []`. Directory identity, permissions, and mount connections are checked later,
+before the selected process runs; those failures do not promise that Box state remains uncreated.
+The removed `[experimental-features] linux-storage-mounts` key is an error regardless of its value.
 
 A `box_dir` whose parent does not exist is refused before anything is created. Every other refusal
 that needs the surrounding OS happens after `run` has created `box_dir`, and before the workload
