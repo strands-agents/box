@@ -164,7 +164,7 @@ An object argument exposes its declared properties to policy. If its schema allo
 from policy input and per-tool history. For a free-form object with no declared properties, a rule
 can check that the argument is present with `has`, but cannot inspect its contents. Box refuses extra
 fields when the object declares `additionalProperties: false`. Required fields and the types of
-declared fields remain checked.
+declared fields remain checked. Box reports `internal_fault` when arguments fail these checks.
 These objects are records, so policies using entity tag operations such as `hasTag` fail validation.
 Box refuses an argument schema that combines `additionalProperties: false` with `$ref`, `anyOf`, or
 `oneOf` without a `type` field. Put the restriction on the object schema itself.

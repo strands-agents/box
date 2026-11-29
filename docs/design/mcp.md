@@ -337,8 +337,9 @@ and an optional argument becomes an optional field. The rule therefore tests `ha
 
 An open object becomes a record of its declared properties. Before the per-tool check, Box removes
 permitted extra fields from the policy input, including inside arrays and union members. The
-generated schema retains which records are open, so objects with `additionalProperties: false`
-still reject extra fields. Declared fields retain their required status and types.
+generated schema marks open records with `@box_open_record("true")`, so objects with
+`additionalProperties: false` still reject extra fields. Declared fields retain their required
+status and types.
 An argument schema that combines `additionalProperties: false` with a reference or union without a
 `type` field is refused during generation because the generator cannot preserve that combination.
 

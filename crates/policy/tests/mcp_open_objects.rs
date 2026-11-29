@@ -180,6 +180,32 @@ fn declared_fields_and_object_presence_still_enforce_forbids() {
 }
 
 #[test]
+fn an_undeclared_field_is_not_checked_as_an_alias_of_a_declared_field() {
+    let (_directory, authority) = engine(
+        json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+        r#"forbid(principal, action == desk::Action::"ticket", resource)
+           when { context.input has path && context.input.path like "/etc/*" };"#,
+    );
+    assert!(
+        call(
+            &authority,
+            json!({"path": "/work", "file_path": "/etc/passwd"})
+        )
+        .is_allow()
+    );
+    assert!(matches!(
+        call(
+            &authority,
+            json!({"path": "/etc/passwd", "file_path": "/work"})
+        ),
+        Decision::Deny {
+            reason: DenyReason::Forbidden,
+            ..
+        }
+    ));
+}
+
+#[test]
 fn closed_objects_and_invalid_declared_fields_remain_refused() {
     let (_directory, authority) = engine(
         json!({"type": "object", "properties": {
@@ -211,9 +237,16 @@ fn closed_objects_and_invalid_declared_fields_remain_refused() {
         json!({"open": "not an object"}),
         json!({"choices": [{"name": "x", "extra": 3}]}),
     ] {
+        let decision = call(&authority, arguments.clone());
         assert!(
-            !call(&authority, arguments.clone()).is_allow(),
-            "{arguments}"
+            matches!(
+                decision,
+                Decision::Deny {
+                    reason: DenyReason::InternalFault,
+                    ..
+                }
+            ),
+            "{arguments}: {decision:?}"
         );
     }
 }
