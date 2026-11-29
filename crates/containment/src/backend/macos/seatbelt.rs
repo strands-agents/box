@@ -862,6 +862,24 @@ pub(crate) fn render_profile_with_streams(
             "(allow sysctl-read (sysctl-name-prefix \"net.\"))\n\
              (allow system-socket (socket-domain AF_ROUTE))\n",
         );
+        // Leaf-only: Chromium's browser process stops at startup without these. It reads the OS
+        // version and the physical memory size, and stops on a CHECK when either read fails. Both
+        // are public host facts, like the uname names the profile already grants, and neither
+        // reaches another process.
+        //
+        // It then publishes a Mach rendezvous service, named for its own pid, that its renderer,
+        // GPU, and network children look up to receive their ports. Seatbelt cannot scope a name
+        // to the caller's pid, so the grant is the prefix. That lets a box publish or look up any
+        // name under it in the operator's bootstrap namespace. A box that takes a name before a
+        // host Chromium with that pid starts makes that Chromium's own check-in fail, and it
+        // stops: a denial of service, never a hijack, because the browser checks in before it
+        // starts any child, and the server answers only the children it launched. Google Chrome
+        // and Electron apps use other prefixes.
+        cells.entry(RUNTIME_SERVICES).or_default().push_str(
+            "(allow sysctl-read (sysctl-name \"kern.osproductversion\") (sysctl-name \"hw.memsize\"))\n\
+             (allow mach-register (global-name-prefix \"org.chromium.Chromium.MachPortRendezvousServer.\"))\n\
+             (allow mach-lookup (global-name-prefix \"org.chromium.Chromium.MachPortRendezvousServer.\"))\n",
+        );
     }
     if !config.broad_exec() || config.runtime_services() {
         // Agents and opted-in leaves call `getpwuid` through this service. Keep the identity lookup

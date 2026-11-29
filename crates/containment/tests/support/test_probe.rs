@@ -98,6 +98,12 @@
 //!                                          must not escape the grant on <dir>
 //! expect-deny:mach-lookup:<service>        the Mach service <service> must not answer, so
 //!                                          no root daemon mounts on the box's behalf
+//! expect-ok:mach-register:<name>           publishing <name> with bootstrap_check_in must
+//!                                          succeed; the name lives until the probe exits, so
+//!                                          a later mach-lookup of it measures the lookup rule
+//! expect-deny:mach-register:<name>         the same call must be refused as not privileged
+//! expect-ok:sysctl:<name>                  reading the sysctl <name> must succeed
+//! expect-deny:sysctl:<name>                the same read must be refused with EPERM
 //! expect-deny:mount:<path>                 mount(2) over <path> must fail
 //! expect-deny:unmount:<path>               unmount(2) of <path> must fail
 //! expect-deny:chroot:<path>                chroot(2) to <path> must fail
@@ -386,12 +392,17 @@ fn shell_child(args: &[String]) -> ExitCode {
 /// **What bounds them is `write_executable_copy` refusing a destination that already exists**, so no
 /// verb here can overwrite a file of the operator's. The destination being caller-named is not the
 /// bound — `exec-written` runs bytes from a caller-named seed with no sandbox between.
+///
+/// `mach-register` publishes a name in the operator's bootstrap namespace, and the name leaves it
+/// when the probe exits. A caller names a fresh name so no other program depends on it.
 #[cfg(target_os = "macos")]
 fn control_probes_only(probes: &[&str]) -> Result<(), String> {
-    const CONTROL_VERBS: [&str; 7] = [
+    const CONTROL_VERBS: [&str; 9] = [
         "read",
         "read-errno",
         "mach-lookup",
+        "mach-register",
+        "sysctl",
         "exec-written",
         "map-exec",
         "dlopen-written",
@@ -1282,6 +1293,8 @@ fn run_probe(spec: &str) -> Result<bool, String> {
             openat_escape_probe(directory, relative)?
         }
         "mach-lookup" => mach_lookup_probe(target)?,
+        "mach-register" => mach_register_probe(target)?,
+        "sysctl" => sysctl_probe(target)?,
         // The write-xor-exec routes: whether a path the process can WRITE is also a path it can
         // run. Two verbs rather than one, because the two authorities are separate operations —
         // `process-exec` covers replacing a process image, and a library load is a file-backed
@@ -2030,6 +2043,80 @@ fn mach_lookup_probe(target: &str) -> Result<bool, String> {
         other => Err(format!(
             "bootstrap_look_up({target}) returned {other} with port {port}, which is neither a \
              port nor a refusal"
+        )),
+    }
+}
+
+/// Publish the Mach name `target` in this process's bootstrap namespace, and keep it.
+///
+/// The receive right is leaked on purpose, so a later `mach-lookup` of the same name in this
+/// process finds it. The name leaves the namespace when the process exits. Only
+/// `BOOTSTRAP_NOT_PRIVILEGED` counts as a refusal; any other failure measures no rule.
+#[cfg(target_os = "macos")]
+fn mach_register_probe(target: &str) -> Result<bool, String> {
+    type MachPort = u32;
+
+    unsafe extern "C" {
+        static bootstrap_port: MachPort;
+        fn bootstrap_check_in(
+            bootstrap: MachPort,
+            service: *const std::os::raw::c_char,
+            port: *mut MachPort,
+        ) -> i32;
+    }
+
+    let service = std::ffi::CString::new(target)
+        .map_err(|error| format!("service name is not a C string: {target}: {error}"))?;
+    let mut port: MachPort = 0;
+    // SAFETY: `service` is NUL terminated and outlives the call, and `port` is writable.
+    let result = unsafe { bootstrap_check_in(bootstrap_port, service.as_ptr(), &mut port) };
+    match result {
+        0 if port != 0 => {
+            eprintln!("bootstrap_check_in({target}) returned port {port}");
+            Ok(true)
+        }
+        BOOTSTRAP_NOT_PRIVILEGED => {
+            eprintln!("bootstrap_check_in({target}) refused: BOOTSTRAP_NOT_PRIVILEGED");
+            Ok(false)
+        }
+        other => Err(format!(
+            "bootstrap_check_in({target}) returned {other} with port {port}, which is neither a \
+             port nor a refusal"
+        )),
+    }
+}
+
+/// Read the sysctl named `target` by name.
+///
+/// Only `EPERM` counts as a refusal: `ENOENT` says this host has no such name, which measures no
+/// rule.
+#[cfg(target_os = "macos")]
+fn sysctl_probe(target: &str) -> Result<bool, String> {
+    let name = std::ffi::CString::new(target)
+        .map_err(|error| format!("sysctl name is not a C string: {target}: {error}"))?;
+    let mut size: libc::size_t = 0;
+    // SAFETY: `name` is NUL terminated, a null buffer asks only for the size, and `size` is
+    // writable.
+    let result = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            std::ptr::null_mut(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if result == 0 {
+        eprintln!("sysctlbyname({target}) answered {size} bytes");
+        return Ok(true);
+    }
+    match std::io::Error::last_os_error().raw_os_error() {
+        Some(libc::EPERM) => {
+            eprintln!("sysctlbyname({target}) refused: EPERM");
+            Ok(false)
+        }
+        errno => Err(format!(
+            "sysctlbyname({target}) failed with errno {errno:?}, which is not a refusal"
         )),
     }
 }

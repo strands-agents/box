@@ -1240,6 +1240,116 @@ fn account_lookup_is_allowed_but_preferences_services_remain_denied() {
     }
 }
 
+/// The `probe_box` grants, written as a leaf with runtime services when `leaf` holds.
+fn probe_box_as(leaf: bool) -> (tempfile::TempDir, std::path::PathBuf) {
+    let (fixtures, _home, config_path) = probe_box();
+    if leaf {
+        let config = ContainmentConfig::from_json(
+            &std::fs::read_to_string(&config_path).expect("the agent config"),
+        )
+        .expect("the agent config parses")
+        .allow_broad_exec()
+        .allow_runtime_services();
+        std::fs::write(&config_path, config.to_json().expect("config JSON"))
+            .expect("write the leaf config");
+    }
+    (fixtures, config_path)
+}
+
+/// Assert each probe matches its expectation, first outside any box and then in `config_path`.
+fn assert_contained_against_control(config_path: &Path, probes: &[(&str, String)]) {
+    for (expected, probe) in probes {
+        let control = run_uncontained(&[format!("expect-ok:{probe}")]);
+        assert_eq!(
+            control.status.code(),
+            Some(0),
+            "{probe} must succeed outside a box, or this measures nothing: {}",
+            String::from_utf8_lossy(&control.stderr)
+        );
+        let output = run_probe(config_path, &[format!("{expected}:{probe}")]);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{probe} did not match {expected}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+/// A leaf reads the OS version and memory size Chromium needs, and another hardware name stays refused.
+#[test]
+fn a_leaf_reads_chromiums_startup_sysctls_and_the_agent_does_not() {
+    let (_leaf_fixtures, leaf) = probe_box_as(true);
+    assert_contained_against_control(
+        &leaf,
+        &[
+            ("expect-ok", "sysctl:kern.osproductversion".to_string()),
+            ("expect-ok", "sysctl:hw.memsize".to_string()),
+            ("expect-deny", "sysctl:hw.model".to_string()),
+        ],
+    );
+    let (_agent_fixtures, agent) = probe_box_as(false);
+    assert_contained_against_control(
+        &agent,
+        &[
+            ("expect-deny", "sysctl:kern.osproductversion".to_string()),
+            ("expect-deny", "sysctl:hw.memsize".to_string()),
+        ],
+    );
+}
+
+/// A leaf publishes and finds a name under Chromium's rendezvous prefix, and no other name.
+#[test]
+fn a_leaf_publishes_only_chromiums_rendezvous_names_and_the_agent_publishes_none() {
+    let pid = std::process::id();
+    let inside = format!("org.chromium.Chromium.MachPortRendezvousServer.box-test-{pid}");
+    let outside = format!("org.chromium.Chromium.BoxTest.box-test-{pid}");
+    // The control publishes names of its own, so a slow release of its names after it exits
+    // cannot answer for the box.
+    let (inside_control, outside_control) =
+        (format!("{inside}-control"), format!("{outside}-control"));
+
+    let (_leaf_fixtures, leaf) = probe_box_as(true);
+    let control = run_uncontained(&[
+        format!("expect-ok:mach-register:{inside_control}"),
+        format!("expect-ok:mach-lookup:{inside_control}"),
+        format!("expect-ok:mach-register:{outside_control}"),
+    ]);
+    assert_eq!(
+        control.status.code(),
+        Some(0),
+        "both names must publish and the first must answer outside a box: {}",
+        String::from_utf8_lossy(&control.stderr)
+    );
+    let output = run_probe(
+        &leaf,
+        &[
+            format!("expect-ok:mach-register:{inside}"),
+            format!("expect-ok:mach-lookup:{inside}"),
+            format!("expect-deny:mach-register:{outside}"),
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "a leaf publishes and finds the rendezvous name and nothing outside the prefix: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let (_agent_fixtures, agent) = probe_box_as(false);
+    // A name of its own, so the leaf's name being released late cannot answer for the agent.
+    let output = run_probe(
+        &agent,
+        &[format!("expect-deny:mach-register:{inside}-agent")],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the agent publishes no rendezvous name: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 /// A native image inside `home`, for the box to copy and then try to run.
 ///
 /// **Planted from outside the box, and that is not a weakening of the measurement.** An exec grant

@@ -717,6 +717,9 @@ under the home. On macOS, it has the following access:
   runtime needs these to list network interfaces. Neither is outbound network access. The account
   lookup the same runtime needs is granted to the agent too. See [startup runtime
   services](decisions.md#a-leaf-reaches-the-host-startup-runtime-services).
+- It can read the macOS version and memory size, and publish and look up Chromium's Mach
+  rendezvous names, so a headless Chromium starts. [How the profile for a tool or local MCP server
+  differs](macos-enforcement.md#how-a-leaf-boxs-profile-differs) states what that reaches.
 
 That's also why a `[tool.<name>.filesystem]` table holds six lists: `read`, `write`, `read_file`,
 `write_file`, `list`, and `deny`. Box refuses `exec` and `metadata` there, because the tool's

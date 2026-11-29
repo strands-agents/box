@@ -1532,6 +1532,57 @@ fn agent_account_lookup_does_not_grant_leaf_network_runtime_services() {
     }
 }
 
+/// Chromium's three startup rules render once in a leaf with runtime services, and nowhere else.
+#[test]
+fn only_a_leaf_with_runtime_services_renders_the_chromium_startup_rules() {
+    const CHROMIUM_RULES: [&str; 3] = [
+        "(allow sysctl-read (sysctl-name \"kern.osproductversion\") (sysctl-name \"hw.memsize\"))",
+        "(allow mach-register (global-name-prefix \"org.chromium.Chromium.MachPortRendezvousServer.\"))",
+        "(allow mach-lookup (global-name-prefix \"org.chromium.Chromium.MachPortRendezvousServer.\"))",
+    ];
+
+    let (_leaf_dir, leaf) = fixed_config_with_write(false);
+    let leaf_profile = generate_seatbelt_profile(&leaf.allow_broad_exec().allow_runtime_services())
+        .expect("the leaf renders");
+    let leaf_rules = rules(&leaf_profile);
+    for rule in CHROMIUM_RULES {
+        assert_eq!(
+            leaf_rules.matches(rule).count(),
+            1,
+            "a leaf with runtime services renders {rule} once: {leaf_profile}"
+        );
+    }
+    assert_eq!(
+        leaf_rules.matches("(allow mach-register").count(),
+        1,
+        "the rendezvous prefix is the only name a leaf may publish: {leaf_profile}"
+    );
+
+    let (_agent_dir, agent) = fixed_config_with_write(false);
+    let (_unopted_dir, unopted) = fixed_config_with_write(false);
+    for (shape, config) in [
+        ("the agent", agent),
+        (
+            "a leaf without runtime services",
+            unopted.allow_broad_exec(),
+        ),
+    ] {
+        let profile = generate_seatbelt_profile(&config).expect("the profile renders");
+        let rules = rules(&profile);
+        for needle in [
+            "kern.osproductversion",
+            "hw.memsize",
+            "mach-register",
+            "org.chromium.Chromium",
+        ] {
+            assert!(
+                !rules.contains(needle),
+                "{shape} carries no Chromium startup rule, but names {needle}: {profile}"
+            );
+        }
+    }
+}
+
 #[test]
 fn file_watching_adds_only_the_exact_fsevents_lookup() {
     for leaf in [false, true] {
