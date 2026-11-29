@@ -213,7 +213,7 @@ A positive process ID, `-1`, or a negated process group ID names a process insid
 The filter refuses `kill` with process ID `0`, which signals the caller's process group without that lookup.
 The workload shares its process group with the trampoline, which supervises the box from outside the namespace.
 The filter cannot see the caller's group, so it refuses process ID `0` even after the caller makes its own group with `setpgid`.
-`timeout` and a shell's `kill 0` therefore stop only the direct child, and its other descendants run until the box ends.
+`timeout` therefore stops only its direct child, a shell's `kill 0` stops nothing, and the other descendants run until the box ends.
 The kernel drops a signal to the namespace reaper unless the reaper handles it, and the reaper forwards only `SIGTERM` and `SIGINT`, to the workload.
 
 The permit set includes `sendmsg` and `recvmsg`, which Chromium's processes use to pass open files to each other over Unix sockets.
