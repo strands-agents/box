@@ -107,9 +107,13 @@ then publishes a Mach service named for its own process ID, and its renderer, GP
 processes look that service up to receive their ports. Seatbelt can't limit a name to the caller's
 process ID, so the rules cover the whole prefix in the operator's bootstrap namespace. A box can
 therefore publish a name that a Chromium outside the box will want later. That Chromium's own
-publish then fails and it stops. This is a denial of service and not a takeover: the browser
-publishes before it starts any child, and its service answers only the children it started. Google
-Chrome and Electron apps use other prefixes. Playwright's headless shell was measured on macOS
+publish then fails and it stops. Nothing limits the box to one name: one process published 32,765
+names under the prefix before launchd refused more, and a few processes cover every process ID. So
+while a box runs, it can stop every Chromium with this prefix that the same user starts, in another
+box or on the host, and the names go away when the box's processes exit. A program the agent starts
+through a `shell:spawn` permit runs in a tool's sandbox and gets the same rules. This is a denial of
+service and not a takeover: the browser publishes before it starts any child, and its service
+answers only the children it started. Google Chrome and Electron apps use other prefixes. Playwright's headless shell was measured on macOS
 27.0.1. `only_a_leaf_with_runtime_services_renders_the_chromium_startup_rules`,
 `a_leaf_reads_chromiums_startup_sysctls_and_the_agent_does_not`, and
 `a_leaf_publishes_only_chromiums_rendezvous_names_and_the_agent_publishes_none` hold the rules.

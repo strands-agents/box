@@ -872,9 +872,11 @@ pub(crate) fn render_profile_with_streams(
         // to the caller's pid, so the grant is the prefix. That lets a box publish or look up any
         // name under it in the operator's bootstrap namespace. A box that takes a name before a
         // host Chromium with that pid starts makes that Chromium's own check-in fail, and it
-        // stops: a denial of service, never a hijack, because the browser checks in before it
-        // starts any child, and the server answers only the children it launched. Google Chrome
-        // and Electron apps use other prefixes.
+        // stops. One process held 32,765 such names before launchd refused more, so a few
+        // processes can hold every pid's name and stop every Chromium with this prefix that the
+        // user starts while the box runs. That is a denial of service, never a hijack, because the
+        // browser checks in before it starts any child, and the server answers only the children
+        // it launched. Google Chrome and Electron apps use other prefixes.
         cells.entry(RUNTIME_SERVICES).or_default().push_str(
             "(allow sysctl-read (sysctl-name \"kern.osproductversion\") (sysctl-name \"hw.memsize\"))\n\
              (allow mach-register (global-name-prefix \"org.chromium.Chromium.MachPortRendezvousServer.\"))\n\
