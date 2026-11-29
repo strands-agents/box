@@ -211,16 +211,17 @@ A call that names any other id is refused, and `setuid` and `setgid` stay refuse
 The permit set includes `kill`, so a harness can stop a program it started, as Node's `child.kill()` does.
 A positive process ID, `-1`, or a negated process group ID names a process inside the process namespace, so the signal reaches no process outside it.
 The filter refuses `kill` with process ID `0`, which signals the caller's process group without that lookup.
-This applies even when the caller has made its own group inside the namespace with `setpgid`, so `timeout` and a shell's `kill 0` stop only the direct child.
-The workload shares its initial process group with the trampoline, which supervises the box from outside the namespace.
+The workload shares its process group with the trampoline, which supervises the box from outside the namespace.
+The filter cannot see the caller's group, so it refuses process ID `0` even after the caller makes its own group with `setpgid`.
+`timeout` and a shell's `kill 0` therefore stop only the direct child, and its other descendants run until the box ends.
 The kernel drops a signal to the namespace reaper unless the reaper handles it, and the reaper forwards only `SIGTERM` and `SIGINT`, to the workload.
 
 The permit set includes `sendmsg` and `recvmsg`, which Chromium's processes use to pass open files to each other over Unix sockets.
 A message reaches only a socket that the workload can already reach, and carries only files that the sender already has open.
 A peer outside the box that the workload reaches, such as a socket in a granted directory or an abstract socket under the network exception, can also hand the workload an open file.
 The workload can then use that file, though the filesystem view does not show it.
-The kernel limits how many files one user can have in flight in such messages, counted on the host user's `user_struct` and shared by every process that maps to that uid.
-A workload that holds many in flight can make Box's own descriptor transfers fail, and can also exhaust the limit for other same-uid processes on the host.
+The kernel limits how many files one host user can have in flight in such messages, and every process of that user shares the count, Box and the workload included.
+A workload that holds many in flight can make the descriptor transfers fail for Box's later sandboxes and for any other process of that user on the host.
 On an IPv4 socket, `sendmsg` sends what `sendto` sends, under the same [network restrictions](#network-access).
 
 The permit set includes `capset`, which each Chromium helper calls to drop its capabilities.
