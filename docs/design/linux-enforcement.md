@@ -208,6 +208,23 @@ The user namespace maps one user and one group, both `0`, so these calls leave e
 glibc's `posix_spawn` makes them to reset a child's ids, as GNU make does for each recipe.
 A call that names any other id is refused, and `setuid` and `setgid` stay refused.
 
+The permit set includes `kill`, so a harness can stop a program it started, as Node's `child.kill()` does.
+A positive process ID, `-1`, or a negated process group ID names a process inside the process namespace, so the signal reaches no process outside it.
+The filter refuses `kill` with process ID `0`, which signals the caller's process group without that lookup.
+The workload shares its process group with the trampoline, which supervises the box from outside the namespace.
+The kernel drops a signal to the namespace reaper unless the reaper handles it, and the reaper forwards only `SIGTERM` and `SIGINT`, to the workload.
+
+The permit set includes `sendmsg` and `recvmsg`, which Chromium's processes use to pass open files to each other over Unix sockets.
+A message reaches only a socket that the workload can already reach, and carries only files that the sender already has open.
+A peer outside the box that the workload reaches, such as a socket in a granted directory or an abstract socket under the network exception, can also hand the workload an open file.
+The workload can then use that file, though the filesystem view does not show it.
+The kernel limits how many files one user can have in flight in such messages, and the workload shares its host user with Box, so a workload that holds many can make Box's own transfers fail.
+On an IPv4 socket, `sendmsg` sends what `sendto` sends, under the same [network restrictions](#network-access).
+
+The permit set includes `capset`, which each Chromium helper calls to drop its capabilities.
+`capset` cannot add a capability to the permitted set, which Box empties before the workload starts.
+A process in a [nested user namespace](#capabilities-inside-nested-namespaces) already holds the capabilities that namespace grants.
+
 The `mprotect` and `pkey_mprotect` system calls change memory access permissions.
 Writable-and-executable `mmap` and `mprotect` with `PROT_EXEC` are permitted on Linux, so a JIT runtime runs the code it compiles.
 The permit set omits `pkey_mprotect`, so the filter refuses it.
