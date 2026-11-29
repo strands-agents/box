@@ -335,6 +335,18 @@ changed to `_`, so `my-server` becomes `my_server`. Each tool becomes one action
 server spells it. Box simplifies argument types so a rule compares plain values. A JSON `integer` becomes `Long`,
 and an optional argument becomes an optional field. The rule therefore tests `has perPage` first.
 
+An open object becomes a record of its declared properties. Before the per-tool check, Box removes
+permitted extra fields from the policy input, including inside arrays and union members. The
+generated schema retains which records are open, so objects with `additionalProperties: false`
+still reject extra fields. Declared fields retain their required status and types.
+An argument schema that combines `additionalProperties: false` with a reference or union without a
+`type` field is refused during generation because the generator cannot preserve that combination.
+
+The server receives the original arguments. Policy and per-tool history see only the declared
+fields, so a rule cannot restrict arbitrary keys inside a free-form object. A rule can still
+restrict declared sibling fields or test whether the object is present. Generated input objects are
+records, so policies that use entity tag operations on these arguments fail validation.
+
 During staging, Box adds the schema to the policy engine and validates the policy against it.
 The engine then loads and enforces the rule above. A later list that changes the
 tools replaces them, and a list that does not change them commits nothing. Box writes no schema file, so each run learns the tools again. To read a server's action names and argument types before

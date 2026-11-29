@@ -159,6 +159,16 @@ per-tool actions and their argument types:
 arguments of each tool. A JSON `integer` or `number` is a `Long`, and an `enum` is its base type.
 A `type` list of one type and `null` is that type.
 
+An object argument exposes its declared properties to policy. If its schema allows extra fields
+(`additionalProperties` is absent, `true`, or a schema), those fields reach the server but are absent
+from policy input and per-tool history. For a free-form object with no declared properties, a rule
+can check that the argument is present with `has`, but cannot inspect its contents. Box refuses extra
+fields when the object declares `additionalProperties: false`. Required fields and the types of
+declared fields remain checked.
+These objects are records, so policies using entity tag operations such as `hasTag` fail validation.
+Box refuses an argument schema that combines `additionalProperties: false` with `$ref`, `anyOf`, or
+`oneOf` without a `type` field. Put the restriction on the object schema itself.
+
 Box can't read some input schemas, for example a `$defs` name with a hyphen. Box leaves such a tool
 out and prints a warning that names it. The other tools of the server work as usual. The agent
 still sees the left-out tool in `tools/list`, but Box refuses each call to it, and a rule that names

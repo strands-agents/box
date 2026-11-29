@@ -136,7 +136,10 @@ three kinds of event:
 - `::error` for an operation that definitely didn't happen.
 
 An MCP call records only `::response`, both as `mcp:call` and, for a `tools/call` a per-tool action
-decided, as that tool's action with the request's `input`. A completed call is a response whatever
+decided, as that tool's action with the request's `input`. This input contains only the tool's declared
+fields; permitted extra fields in open objects are absent from both per-tool requests and responses.
+See [MCP argument projection](mcp.md#per-tool-actions-and-their-arguments).
+A completed call is a response whatever
 the server replied, and so is a cancelled or uncertain one, so a budget over responses can't be
 escaped by making calls fail. The tool's response carries `output.reply`, a string that says how the
 call ended, so a precondition can require `result` and exclude a failed or abandoned call. For a tool
