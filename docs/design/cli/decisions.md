@@ -507,9 +507,10 @@ no read.
 while a pack that only names a layout repeats its name. Per-package grants from manifests:
 narrower reads require more dependency resolution logic.
 
-**Cost.** A new layout needs a `box` change, and a reviewer audits its grants in Rust. A native
-npm package resolves only when its platform package has a `bin` entry or a Codex package manifest;
-other package managers' launchers are refused by name. An npm
+**Cost.** A new layout needs a `box` change, and a reviewer audits its grants in Rust. The npm
+resolution follows npm's own metadata for any package, but finds the program only through a `bin`
+entry of the platform package or the one package-specific manifest it knows, Codex's; other
+package managers' launchers are refused by name. An npm
 read grant includes unrelated packages in that tree. An unmatched server reads its program's
 whole folder through `directory`, and a profile cannot narrow a server's layouts.
 

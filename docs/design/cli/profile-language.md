@@ -777,6 +777,12 @@ is a node script, `install_layout::resolve_program` reads which native program i
    `vendor/<target>/codex-package.json` with `layoutVersion` 1 and a `target` that names its
    folder. No other file is the program.
 
+Steps 1 to 3 and the `bin` entry of step 4 are npm's own rules, so they apply to any package that
+ships its program in platform packages. The `codex-package.json` manifest is the one entry point
+that a single package defines; another package with no `bin` in its platform package needs its
+own entry point added here. A package whose install script replaces its `bin` file with the
+native program needs no resolution, because the candidate is not a node script.
+
 Each folder and file is opened by descriptor below the installation, and a link, a special file,
 a file over 1 MiB, or a folder of over 1024 entries stops the resolution with the reason. The
 launcher, each `package.json`, the manifest, each folder that the lookup tried, and the program
@@ -786,7 +792,10 @@ process that replaces a file after the check and before the box starts is not de
 
 These launchers are not resolved, and the search names each one's manager: a pnpm `#!/bin/sh`
 wrapper or a path in a pnpm store, a Volta shim, a Yarn Classic global, and a Bun global. A Yarn
-Plug'n'Play launcher is a node script outside `node_modules`, and the search passes over it.
+Plug'n'Play launcher is a node script outside `node_modules`, and the search passes over it. A
+native program inside any of these installations passes as on any other path. To resolve another
+manager's launcher, the resolver needs only that manager's step 1: where its launcher's package
+folder lies and where its dependencies sit. Steps 2 to 4 stay the same.
 
 A Homebrew receipt stays below the keg's physical root. Each dependency name consists of safe path
 components, and its last component names the formula. `<prefix>/opt/<formula>` must resolve below
