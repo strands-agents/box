@@ -198,23 +198,34 @@ fn an_edit_is_kept_only_when_it_passes_the_limits() {
         )
     };
 
-    let (ok, said, error) = edit("sed -i s/npm/pnpm/");
+    let (ok, said, error) = edit("perl -pi -e s/npm/pnpm/");
     assert!(ok, "{error}");
     assert_eq!(said, "Saved draft 1.\n");
     assert_eq!(home.read(1)["report"]["title"], "pnpm fails");
     assert_eq!(home.read(1)["created_at_ms"], 1);
 
-    let (ok, _, error) = edit(r#"sed -i 's/^title = .*/title = ""/'"#);
+    let (ok, _, error) = edit(r#"perl -pi -e 's/^title = .*/title = ""/'"#);
     assert!(
         !ok && error.contains("`title` must not be empty") && error.contains("unchanged"),
         "{error}"
     );
-    let (ok, _, error) = edit("sed -i '$ a transcript = \"all\"'");
+    let (ok, _, error) = edit(r#"perl -pi -e '$_ .= qq(transcript = "all"\n) if eof'"#);
     assert!(
         !ok && error.contains("unknown field `transcript`"),
         "{error}"
     );
     assert_eq!(home.read(1)["report"]["title"], "pnpm fails");
+
+    // `VISUAL` is asked first.
+    let visual = output(
+        home.command(&["edit", "1"])
+            .env("VISUAL", "perl -pi -e s/pnpm/yarn/")
+            .env("EDITOR", "false")
+            .output()
+            .unwrap(),
+    );
+    assert!(visual.0, "{}", visual.2);
+    assert_eq!(home.read(1)["report"]["title"], "yarn fails");
 
     let (ok, _, error) = home.run(&["edit", "1"]);
     assert!(!ok && error.contains("set EDITOR"), "{error}");
@@ -325,7 +336,7 @@ fn a_draft_that_breaks_a_rule_waits_for_an_edit_before_it_can_be_sent() {
 
     let fixed = output(
         home.command(&["edit", "1"])
-            .env("EDITOR", r#"sed -i 's/^title = .*/title = "short"/'"#)
+            .env("EDITOR", r#"perl -pi -e 's/^title = .*/title = "short"/'"#)
             .output()
             .unwrap(),
     );
@@ -441,7 +452,10 @@ fn a_refusal_carries_the_runs_matching_denial_until_the_operator_removes_it() {
 
     let edited = output(
         home.command(&["edit", "1"])
-            .env("EDITOR", r"sed -i '/^\[denial\]/,$d'")
+            .env(
+                "EDITOR",
+                r"perl -ni -e '$gone = 1 if /^\[denial\]/; print unless $gone'",
+            )
             .output()
             .unwrap(),
     );
