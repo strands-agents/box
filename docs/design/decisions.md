@@ -1165,7 +1165,7 @@ differ in punctuation.
 
 The generator lowers JSON schema types that the policy language cannot represent directly: an `enum`
 field drops the enum and keeps its base type, a number or float becomes an integer, and a nullable
-`["X","null"]` collapses to `X`. The runtime then types the raw JSON against the lowered fragment,
+`["X","null"]` collapses to `X`. The runtime types the declared argument fields against the lowered fragment,
 so a rule writes a normal comparison on a plain value. Wrapping the value into an enum entity at
 runtime was rejected, because an enum entity cannot be compared to a string. Lowering loses
 information. The schema no longer enforces an enum's allowed-value set, so a rule must restrict

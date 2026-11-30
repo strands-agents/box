@@ -248,6 +248,9 @@ tool grammar, and `events.dwschema`, with what a `when temporal` clause observes
 than a letter, a digit, or `_` changed to `_`. A leading digit gets a `_` prefix. Server `demo-mcp`
 and tool `lookup` give `demo_mcp::Action::"lookup"`.
 
+See [generated argument types](../mcp-policy.md#step-3-find-the-tool-and-argument-names) for object
+fields, free-form arguments, and schema refusals.
+
 A `tools/call` is two decisions: `mcp:call` first, then the tool's generated action when one exists.
 A per-tool `forbid` refuses the call. When no per-tool rule matches, the `mcp:call` verdict stands.
 
