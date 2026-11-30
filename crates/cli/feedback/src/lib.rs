@@ -426,7 +426,7 @@ pub fn ingest(
             done.discarded += usize::from(remove(&name));
             continue;
         };
-        // The home folder goes before the fingerprint, so one problem is one fingerprint for every user.
+        // The home folder goes before the fingerprint, so errors that differ only in it share one.
         let report = validate(&raw).map(|mut report| {
             home_as_tilde(&mut report, homes);
             report

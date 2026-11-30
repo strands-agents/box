@@ -65,8 +65,9 @@ in one run, and takes those oldest first:
 
 Cleaning strips control characters and replaces a token that starts with a known credential
 prefix with `[redacted]`. It also writes the operator's home folder as `~`, in both the form
-`box` resolves and the form `HOME` holds, before the fingerprint is taken, so a path holds no user
-name and one problem has one fingerprint for every user. `box feedback` also drops control characters from each field that it
+`box` resolves and the form `HOME` holds, before the fingerprint is taken. A path under it then
+holds no user name, and errors from different users that differ only in the home folder share a
+fingerprint. `box feedback` also drops control characters from each field that it
 prints, because a draft is a file and the operator reads it on a terminal. The queue is in the Box
 home, which [no profile can grant](decisions.md#a-run-cannot-write-what-a-later-run-trusts), so the
 agent cannot change a queued report. A profile can still grant a read there, and no shipped pack
