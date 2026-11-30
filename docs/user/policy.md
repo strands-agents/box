@@ -762,7 +762,7 @@ when { context.input.path == "secret.env" };
 ```
 
 ```text
-policy compares an inert literal: rule @id("no_env_files") compares context.input.path with "secret.env", and a path is spelled from the root as /… or from the operator home as ~/…; spell "secret.env" that way
+policy compares an inert literal: rule @id("no_env_files") compares context.input.path with "secret.env", and a path is spelled from the root as /… or from the operator home as ~/…; write "/…" or "~/…", or compare with like "*/secret.env" to match it in any directory
 ```
 
 A host reaches policy in lowercase and without a trailing dot:

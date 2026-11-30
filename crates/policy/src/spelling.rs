@@ -397,7 +397,7 @@ enum Scope {
 /// Which judgements apply to one attribute under one scope.
 #[derive(Debug, Clone, Copy)]
 struct Checks {
-    trailing_slash: bool,
+    path: bool,
 }
 
 impl Scope {
@@ -438,13 +438,9 @@ impl Scope {
     fn checks(self, attribute: &str) -> Option<Checks> {
         match (self, attribute) {
             (Self::Filesystem, PATH) | (Self::Shell, PROGRAM | PROGRAM_PATH | CWD) => {
-                Some(Checks {
-                    trailing_slash: true,
-                })
+                Some(Checks { path: true })
             }
-            (Self::Network, HOST | IP4 | IP6) => Some(Checks {
-                trailing_slash: false,
-            }),
+            (Self::Network, HOST | IP4 | IP6) => Some(Checks { path: false }),
             _ => None,
         }
     }
@@ -464,6 +460,20 @@ fn judge_literal(attribute: &str, literal: &str, homes: &[String], checks: Check
             Finding::Sound
         };
     }
+    if checks.path && !is_anchored(literal) {
+        return Finding::Inert(format!(
+            "compares context.input.{attribute} with \"{literal}\", and a path is spelled from \
+             the root as /… or from the operator home as ~/…; {}",
+            relative_advice(literal)
+        ));
+    }
+    if checks.path && has_dot_segment(literal, true, true) {
+        return Finding::Inert(format!(
+            "compares context.input.{attribute} with \"{literal}\", and a path is spelled \
+             without \"//\", \".\", or \"..\" segments; {}",
+            canonical_advice(literal, homes)
+        ));
+    }
     if let Some(home) = home_prefix(literal, homes) {
         let corrected = home_relative(literal, home, false);
         return Finding::Inert(format!(
@@ -471,20 +481,7 @@ fn judge_literal(attribute: &str, literal: &str, homes: &[String], checks: Check
              operator home is spelled ~/…; write \"{corrected}\""
         ));
     }
-    if checks.trailing_slash && !is_anchored(literal) {
-        return Finding::Inert(format!(
-            "compares context.input.{attribute} with \"{literal}\", and a path is spelled from \
-             the root as /… or from the operator home as ~/…; spell \"{literal}\" that way"
-        ));
-    }
-    if checks.trailing_slash && has_dot_segment(literal, true, true) {
-        return Finding::Inert(format!(
-            "compares context.input.{attribute} with \"{literal}\", and a path is spelled \
-             without \"//\", \".\", or \"..\" segments; {}",
-            canonical_advice(literal)
-        ));
-    }
-    if checks.trailing_slash && has_trailing_slash(literal) {
+    if checks.path && has_trailing_slash(literal) {
         let corrected = literal.trim_end_matches('/');
         return Finding::Inert(format!(
             "compares context.input.{attribute} with \"{literal}\", and a directory is spelled \
@@ -522,20 +519,7 @@ fn judge_pattern(
             Finding::Sound
         };
     }
-    if let Some(PatternElement::Literal(first)) = elements.first()
-        && let Some(home) = home_prefix(first, homes)
-    {
-        let corrected = format!(
-            "{}{}",
-            home_relative(first, home, true),
-            render(&elements[1..])
-        );
-        return Finding::Inert(format!(
-            "compares context.input.{attribute} with the pattern \"{pattern}\", and a path under \
-             the operator home is spelled ~/…; write \"{corrected}\""
-        ));
-    }
-    if checks.trailing_slash
+    if checks.path
         && let Some(PatternElement::Literal(first)) = elements.first()
         && !is_anchored_prefix(first)
     {
@@ -545,7 +529,7 @@ fn judge_pattern(
              with / or ~/, or with */ to match it in any directory"
         ));
     }
-    if checks.trailing_slash
+    if checks.path
         && elements.iter().enumerate().any(|(index, element)| {
             matches!(element, PatternElement::Literal(text) if has_dot_segment(
                 text,
@@ -560,7 +544,20 @@ fn judge_pattern(
             pattern_advice(elements)
         ));
     }
-    if checks.trailing_slash
+    if let Some(PatternElement::Literal(first)) = elements.first()
+        && let Some(home) = home_prefix(first, homes)
+    {
+        let corrected = format!(
+            "{}{}",
+            home_relative(first, home, true),
+            render(&elements[1..])
+        );
+        return Finding::Inert(format!(
+            "compares context.input.{attribute} with the pattern \"{pattern}\", and a path under \
+             the operator home is spelled ~/…; write \"{corrected}\""
+        ));
+    }
+    if checks.path
         && let Some(PatternElement::Literal(last)) = elements.last()
         && last.ends_with('/')
         && pattern != "/"
@@ -960,13 +957,33 @@ fn has_dot_segment(text: &str, starts: bool, ends: bool) -> bool {
     })
 }
 
-/// What to write in place of a non-canonical path literal.
-fn canonical_advice(literal: &str) -> String {
+/// What to write in place of a relative path literal.
+fn relative_advice(literal: &str) -> String {
+    let named = !literal.is_empty()
+        && literal
+            .split('/')
+            .all(|segment| !matches!(segment, "" | "." | ".."));
+    if named {
+        format!(
+            "write \"/…\" or \"~/…\", or compare with like \"*/{literal}\" to match it in any \
+             directory"
+        )
+    } else {
+        "write \"/…\" or \"~/…\"".to_string()
+    }
+}
+
+/// What to write in place of a non-canonical path literal, resolved and then spelled `~/…` when it
+/// falls under the operator home.
+fn canonical_advice(literal: &str, homes: &[String]) -> String {
     if literal.starts_with('/') {
-        return format!(
-            "write \"{}\"",
-            crate::path::normalize_virtual(literal).display()
-        );
+        let normalized = crate::path::normalize_virtual(literal);
+        let normalized = normalized.to_string_lossy();
+        let corrected = match home_prefix(&normalized, homes) {
+            Some(home) => home_relative(&normalized, home, false),
+            None => normalized.into_owned(),
+        };
+        return format!("write \"{corrected}\"");
     }
     let rest = literal.strip_prefix('~').unwrap_or(literal);
     match resolved_under_home(rest) {
@@ -1239,7 +1256,12 @@ mod tests {
     #[test]
     fn a_relative_path_is_refused_in_a_literal_and_in_a_pattern() {
         for (rule, expected) in [
-            (r#"context.input.path == "secret.env""#, "\"secret.env\""),
+            (
+                r#"context.input.path == "secret.env""#,
+                "compares context.input.path with \"secret.env\", and a path is spelled from \
+                 the root as /… or from the operator home as ~/…; write \"/…\" or \"~/…\", or \
+                 compare with like \"*/secret.env\" to match it in any directory",
+            ),
             (r#"context.input.path like ".ssh/*""#, "\".ssh/*\""),
             (r#"context.input.path == "~user/notes""#, "\"~user/notes\""),
             (r#"context.input.path like "~user/*""#, "\"~user/*\""),
@@ -1303,6 +1325,36 @@ mod tests {
                 "{rule}: {error}"
             );
         }
+    }
+
+    /// An absolute literal under the home with a `..` segment is resolved before it is spelled
+    /// `~/…`, so the advice names a spelling that loads.
+    #[test]
+    fn a_dot_segment_under_the_home_is_resolved_before_it_is_spelled_from_the_home() {
+        let operator = Operator::unanchored().anchored_at("/home/dev");
+        for (rule, expected) in [
+            (
+                r#"context.input.path == "/home/dev/project/../secrets.env""#,
+                "write \"~/secrets.env\"",
+            ),
+            (
+                r#"context.input.path == "/home/dev/../other/x""#,
+                "write \"/home/other/x\"",
+            ),
+        ] {
+            let policies = parsed(&format!(
+                r#"forbid(principal, action == Box::Action::"fs:read", resource)
+                when {{ {rule} }};"#
+            ));
+            let error = judge(&policies, &operator).unwrap_err().to_string();
+            assert!(error.contains(expected), "{rule}: {error}");
+        }
+        let pattern = parsed(
+            r#"forbid(principal, action == Box::Action::"fs:read", resource)
+            when { context.input.path like "/home/dev/a/../*" };"#,
+        );
+        let error = judge(&pattern, &operator).unwrap_err().to_string();
+        assert!(error.contains("resolve each .."), "{error}");
     }
 
     /// A wildcard may complete a name that starts or ends with dots, and a leading wildcard matches
