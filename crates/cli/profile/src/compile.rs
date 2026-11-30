@@ -6,7 +6,9 @@ use serde::Serialize;
 
 use crate::error::Error;
 use crate::host::unique;
-use crate::host::{expand_home, find_on, is_executable_file, tilde, utf8, within};
+use crate::host::{
+    drop_files_in_folders, expand_home, find_on, is_executable_file, tilde, utf8, within,
+};
 use crate::lang::Storage;
 use crate::mcp::Servers;
 use crate::profile::{PROJECT_CONFIGURATION, Process, ProjectAccess, RECORDS, Resolved};
@@ -192,6 +194,7 @@ pub fn compile(run: &Run<'_>) -> Result<Compiled, Error> {
     }
     for (name, tool) in &mut profile.tool {
         let lists = &mut tool.filesystem;
+        drop_files_in_folders(&mut lists.read_file, &lists.read, run.home, &resolve);
         drop_files_in_folders(&mut lists.write_file, &lists.write, run.home, &resolve);
         refuse_file_protections(
             &format!("[tool.{name}.filesystem] deny_write"),
@@ -271,6 +274,28 @@ pub fn compile(run: &Run<'_>) -> Result<Compiled, Error> {
             });
             if list.is_empty() {
                 filesystem.remove("deny_write");
+            }
+        }
+        for (files, folders) in [("read_file", "read"), ("write_file", "write")] {
+            let folders: Vec<String> = strings_in(filesystem.get(folders))
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+            let Some(toml::Value::Array(list)) = filesystem.get_mut(files) else {
+                continue;
+            };
+            let mut kept: Vec<String> = list
+                .iter()
+                .filter_map(toml::Value::as_str)
+                .map(str::to_string)
+                .collect();
+            if kept.len() != list.len() {
+                continue;
+            }
+            drop_files_in_folders(&mut kept, &folders, run.home, &resolve);
+            *list = kept.into_iter().map(toml::Value::String).collect();
+            if list.is_empty() {
+                filesystem.remove(files);
             }
         }
         let list = filesystem
@@ -961,26 +986,6 @@ fn first(workspace: Option<&String>, entries: &[String]) -> Vec<String> {
         .into_iter()
         .map(|path| path.display().to_string())
         .collect()
-}
-
-/// `files` without each existing entry that lies inside one of `folders` by its name and its target.
-fn drop_files_in_folders(
-    files: &mut Vec<String>,
-    folders: &[String],
-    home: &Path,
-    resolve: &impl Fn(&str) -> PathBuf,
-) {
-    let folders: Vec<PathBuf> = folders.iter().map(|folder| resolve(folder)).collect();
-    files.retain(|file| {
-        let name = expand_home(home, Path::new(file));
-        if std::fs::metadata(&name).is_err() {
-            return true;
-        }
-        let target = resolve(file);
-        !folders
-            .iter()
-            .any(|folder| within(&name, folder) && within(&target, folder))
-    });
 }
 
 fn add(list: &mut Vec<String>, entry: &str) {

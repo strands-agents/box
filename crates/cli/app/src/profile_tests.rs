@@ -2494,6 +2494,35 @@ fn a_file_entry_inside_a_folder_entry_is_dropped_unless_it_links_out() {
     );
 }
 
+#[test]
+fn a_file_entry_inside_a_folder_entry_of_an_mcp_server_is_dropped() {
+    let scene = Scene::new();
+    let folder = scene.root.join("notes");
+    std::fs::create_dir_all(&folder).expect("a folder");
+    std::fs::write(folder.join("a.md"), "a").expect("a file");
+    let folder = folder.display().to_string();
+    let text = format!(
+        "[agent]\ncommand = [\"/usr/bin/true\"]\n[mcp.local]\ntype = \"stdio\"\n\
+         command = [\"/usr/bin/true\"]\nfilesystem.read = [\"{folder}\"]\n\
+         filesystem.read_file = [\"{folder}/a.md\"]"
+    );
+    let compiled = scene.compile(&profile(&text), None).expect("a compile");
+    let config: toml::Table = toml::from_str(&compiled.box_toml).expect("box.toml");
+    let filesystem = &config["mcp"]["local"]["filesystem"];
+    assert!(
+        filesystem.get("read_file").is_none(),
+        "{}",
+        compiled.box_toml
+    );
+    assert!(
+        filesystem["read"]
+            .as_array()
+            .is_some_and(|read| !read.is_empty()),
+        "{}",
+        compiled.box_toml
+    );
+}
+
 /// **A `deny_write` on a tool alone reaches `box.toml` with no switch**, and a `deny_write` entry that
 /// names a file is refused before Box Core sees it.
 #[test]
