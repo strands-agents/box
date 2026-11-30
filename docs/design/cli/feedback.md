@@ -41,7 +41,9 @@ variables, so a shell command cannot read `TMPDIR`.
 ## What `box run` does with the folder
 
 `feedback_inbox` reads the agent's `TMPDIR` from the run's `box.toml`, and `feedback_notice` runs
-when the run ends, whatever its exit status. Only a `TMPDIR` in the profile's storage counts. A
+when the run ends, whatever its exit status. Only a `TMPDIR` whose real path is in the profile's
+storage counts, and that real path is the one opened, so `..` or a link in the spelling changes
+nothing. A
 profile can point `TMPDIR` at the project, and a project can hold a folder named `box-feedback`
 that `box` must not empty.
 
@@ -49,7 +51,8 @@ The agent owns the folder, so `ingest` in `strands-box-cli-feedback` trusts noth
 the folder without following a link and leaves a folder that is a link alone: an agent could
 otherwise point it at any folder the operator can write, and `box` would empty that folder. It
 opens each entry in the open folder, again without following a link, and judges the open file, so
-the file it reads is the file it checked. It looks at 64 entries in one run, oldest first:
+the file it reads is the file it checked. It looks at the first 64 entries that the folder lists
+in one run, and takes those oldest first:
 
 | Entry | Result |
 | --- | --- |
@@ -66,12 +69,19 @@ prefix with `[redacted]`. It also writes the operator's home folder as `~`, in b
 name and one problem has one fingerprint for every user. `box feedback` also drops control characters from each field that it
 prints, because a draft is a file and the operator reads it on a terminal. The queue is in the Box
 home, which [no profile can grant](decisions.md#a-run-cannot-write-what-a-later-run-trusts), so the
-agent cannot read or change a queued report. The draft is written before the agent's file is
+agent cannot change a queued report. A profile can still grant a read there, and no shipped pack
+does. The draft is written before the agent's file is
 removed, so a failed write loses no report. `box run` prints how many files it removed, how many
 repeats it found, and how many drafts wait. A failure here never fails the run.
 
 A run that `box` cannot finish, such as one that is killed, leaves its files in the folder. The
 next run of the same profile queues them under its own box ID.
+
+`expire` runs before each ingest and before `box feedback` reads the queue. It removes a draft,
+and the copy of a sent report, that `box` last wrote more than 7 days ago. A draft that old may be
+about a problem that is fixed, and once the copy of a sent report is gone the same problem can be
+drafted again. The age is the file's own time, which `box` sets when it queues a report, counts a
+repeat on it, or saves an edit. It is never the time the agent wrote.
 
 ## What is sent
 
@@ -92,11 +102,12 @@ The body is at most 8192 bytes, and `box` refuses a larger one before it asks. T
 ## The service
 
 The service is outside this repository. `box` expects `POST` of the body above and reads the
-answer: `202` with an `id` moves the draft to `sent/`, and any other status keeps the draft and
+answer: `202` moves the draft to `sent/` with the `id` that the answer holds, and any other status keeps the draft and
 prints the status and the service's `error`. The address has no default in this version, so
 `send` stops when `BOX_FEEDBACK_ENDPOINT` is not set. It takes an `https` URL, or an `http` URL on
 this machine for a local receiver. `box` follows no redirect: the operator approved one address,
-so a redirect is an answer and the draft stays.
+so a redirect is an answer and the draft stays. A plain `http` address is on this machine, so `box`
+uses no proxy for it.
 
 `box feedback edit` starts the operator's editor with `sh -c`, outside `Host::command`, because an
 editor needs the terminal.

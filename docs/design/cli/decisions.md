@@ -2002,8 +2002,8 @@ The agent writes a report as a JSON file in `box-feedback/` in its temporary fol
 moves it to the operator's queue when the run ends. `box` gives the agent no tool, server, grant,
 or policy rule for feedback, so a profile that does not want reports loses nothing, and the same
 few lines of guidance work for every agent. The queue is in the Box home, which
-[no profile can grant](#a-run-cannot-write-what-a-later-run-trusts), so the agent cannot read or
-change a report once it is queued.
+[no profile can grant](#a-run-cannot-write-what-a-later-run-trusts), so the agent cannot change
+a report once it is queued.
 
 **Rejected.** A stdio MCP server with one tool, in its own sandbox: built first. It adds a process
 and an entry in the agent's MCP settings, the wiring differs for each agent, and the agent used
@@ -2014,8 +2014,9 @@ under the operator's home: it needs a grant and a policy rule in every profile.
 **Cost.** A report that breaks a limit is not returned to the agent to shorten. It waits with the
 reason, and the operator edits or discards it. The box's shell lacks the agent's `TMPDIR`, so each
 pack names the folder for the run. A run that is killed leaves its reports for the next run of the
-profile. A repeat is judged by the report's kind and Box's message, so after one report is sent,
-a later problem with the same message is dropped even when it concerns another file.
+profile. A repeat is judged by the report's kind and Box's message, so for the 7 days that
+`box` keeps the copy of a sent report, a later problem with the same message is dropped even when
+it concerns another file.
 
 <a id="feedback-is-its-own-route-and-never-a-telemetry-field"></a>
 ### Feedback is its own route, and never a telemetry field

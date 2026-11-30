@@ -574,7 +574,10 @@ A report about a refusal can carry a `denial` block: the row of that run's
 or host, so `box` leaves it out unless you pass `--with-denial` to `show` or `send`. Without the
 flag, `show` and `send` say when a row is available.
 
-A report writes your home folder as `~`, so a path in it does not hold your user name.
+A report writes your home folder as `~`, so a path under it does not hold your user name.
+
+`box` deletes a draft 7 days after it was queued or last counted, and says so. It also deletes the
+copy of a sent report after 7 days, and the same problem can then be drafted again.
 
 `send` posts the report to the address in `BOX_FEEDBACK_ENDPOINT`, and stops when that is not
 set. When the service takes the report, the draft moves from `feedback/drafts/` to `feedback/sent/` in your Box folder, with

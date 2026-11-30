@@ -157,16 +157,18 @@ A new run that fails before the box starts leaves no folder. Every other run fol
 clean it up, and storage stays until you delete it.
 
 Two more items in `~/.strands/box` need no edits. `installation.toml` holds the choice made with
-`box telemetry` and the random ID that [usage telemetry](../../CLI_TELEMETRY.md) sends. `packages/`
+`box telemetry` and the random ID that [usage telemetry](../../CLI_TELEMETRY.md) sends. A
+[feedback report](../../FEEDBACK.md) carries the same ID, and `box feedback` makes the file when it
+is missing. `packages/`
 holds each release that [the installer](install.md#what-the-installer-adds) put on this computer.
 [Upgrade or choose a version](install.md#upgrade-or-choose-a-version) says which old releases you
 can delete.
 
 `feedback/` holds the reports your agent drafted about trouble with Box. `drafts/` has the ones
-you have not yet sent or discarded, and `sent/` has a copy of each report you sent. The agent
-writes a report in its own temporary folder, and `box run` moves it here when the run ends, so the
-agent can't reach a report once it is queued. [`box feedback`](cli.md#box-feedback) reads and
-removes them.
+you have not yet sent or discarded, and `sent/` has a copy of each report you sent. `box` deletes a
+file in either folder after 7 days. The agent writes a report in its own temporary folder, and
+`box run` moves it here when the run ends, so the agent can't change a report once it is queued.
+[`box feedback`](cli.md#box-feedback) reads and removes them.
 
 ## Deleting files
 

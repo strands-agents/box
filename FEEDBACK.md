@@ -16,9 +16,11 @@ report in full before it leaves your machine.
   profile already lets it write. It gets no new tool and no new access, and it cannot send anything.
 - When the run ends, `box` checks each file against the report's limits and moves it into a queue
   outside the box. It removes a file that is not a report, keeps at most 3 reports from one
-  run, and counts a repeat of a report that is waiting or sent in place of queuing it again. A report that breaks a limit is kept for you to fix or discard, never cut.
-- The queue is in your Box folder, which `box` lets no profile give to an agent, so the agent
-  cannot list, read, or change it.
+  run, and counts a repeat of a report that is waiting or sent in place of queuing it again. A
+  draft that you leave for 7 days is deleted, and so is the copy of a sent report, after which the
+  same problem can be drafted again. A report that breaks a limit is kept for you to fix or discard, never cut.
+- The queue is in your Box folder. `box` refuses a profile that would let an agent write there, so
+  the agent cannot change a queued report. No pack that comes with `box` lets it read there.
 - `box run` tells you at the end when drafts are waiting.
 - `box feedback send <number>` prints exactly what will be sent, asks, and sends it on a yes. It
   asks on a terminal, so the agent in the box, which has none, cannot approve a report.
@@ -38,7 +40,8 @@ report in full before it leaves your machine.
 
 ## What a report does not hold
 
-`box` writes your home folder as `~` in every field, so a path does not hold your user name.
+`box` writes your home folder as `~` in every field, so a path under it does not hold your user
+name.
 `box` adds nothing else: no prompts, agent output, file contents, profile or policy text, or
 environment. The agent is told to leave secrets and file contents out, and `box` replaces text
 that looks like a known kind of credential with `[redacted]`. The agent writes the rest freely,
@@ -49,4 +52,6 @@ share.
 
 Reports go to the address in `BOX_FEEDBACK_ENDPOINT`, and this version has no address of its own.
 The service at that address decides how long it keeps a report.
-deletes each report 90 days after it arrives.
+
+On your machine, `box` deletes a waiting draft, and the copy of a report you sent, 7 days after
+it last wrote it.

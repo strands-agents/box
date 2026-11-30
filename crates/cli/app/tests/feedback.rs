@@ -363,7 +363,7 @@ fn send_without_a_number_goes_through_every_draft_until_the_operator_stops() {
     command.env("BOX_FEEDBACK_ENDPOINT", &endpoint);
     let pair = nix::pty::openpty(None, None).unwrap();
     File::from(pair.master.try_clone().unwrap())
-        .write_all(b"y\nd\nn\nq\n")
+        .write_all(b"y\nd\nn\nq\nn\n")
         .unwrap();
     let (ok, said, error) = output(command.stdin(File::from(pair.slave)).output().unwrap());
     assert!(ok, "{error}");
@@ -587,7 +587,128 @@ fn a_report_over_the_size_the_service_takes_is_refused_before_the_question() {
         draft["report"][name] = "\u{1f600}".repeat(limit).into();
     }
     std::fs::write(home.draft(1), draft.to_string()).unwrap();
-    let (ok, _, error) = home.send("1", Some("http://127.0.0.1:9/box/feedback"), "y\n");
+    let (ok, said, error) = home.send("1", Some("http://127.0.0.1:9/box/feedback"), "y\n");
     assert!(!ok && error.contains("the limit is 8192"), "{error}");
+    assert!(
+        !said.contains("Report this issue"),
+        "refused before the question: {said}"
+    );
     assert!(home.draft(1).exists());
+}
+
+#[test]
+fn a_denial_row_is_matched_by_its_file_name_and_never_carries_what_it_should_not() {
+    let home = Home::with(&["refused"]);
+    let real = home.directory.path().canonicalize().unwrap();
+    let run = home.directory.path().join(".strands/box/r/b-1");
+    std::fs::create_dir_all(&run).unwrap();
+    let mut draft = home.read(1);
+    draft["report"]["kind"] = "refusal".into();
+    draft["created_at_ms"] = 1_735_689_601_000_u64.into();
+    draft["run"] = json!({"box_id": "b-1"});
+    let show = |records: String, said: &str| -> (Value, String) {
+        std::fs::write(run.join("records.jsonl"), records).unwrap();
+        let mut draft = draft.clone();
+        draft["report"]["box_said"] = said.into();
+        std::fs::write(home.draft(1), draft.to_string()).unwrap();
+        let (ok, shown, error) = home.run(&["show", "1", "--with-denial"]);
+        assert!(ok, "{error}");
+        (serde_json::from_str(printed_body(&shown)).unwrap(), shown)
+    };
+
+    // The agent wrote only the file's name, and the row holds the whole path under the home
+    // folder, which the report writes as `~`.
+    let path = format!("{}/notes/secret-notes.txt", real.display());
+    let (body, _) = show(denial_record(&path), "cat: secret-notes.txt was denied");
+    assert_eq!(body["denial"]["resource"], "~/notes/secret-notes.txt");
+
+    // A row with control characters, which JSON printing would leave as they are.
+    let (body, shown) = show(
+        denial_record("/x/\u{9b}31mRED\u{7f}/odd-name.txt"),
+        "odd-name.txt denied",
+    );
+    assert_eq!(body["denial"]["resource"], "/x/31mRED/odd-name.txt");
+    assert!(
+        !shown.contains('\u{9b}') && !shown.contains('\u{7f}'),
+        "{shown:?}"
+    );
+
+    // A row with a field the service would refuse is not sent, and `show` says why.
+    let long = format!("/x/{}/long-name.txt", "d".repeat(600));
+    let (body, shown) = show(denial_record(&long), "long-name.txt denied");
+    assert!(body.get("denial").is_none(), "{shown}");
+    assert!(
+        shown.contains("over 600 characters, so it cannot be sent"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn an_edit_writes_the_home_folder_as_a_tilde() {
+    let home = Home::with(&["first"]);
+    let real = home.directory.path().canonicalize().unwrap();
+    let editor = format!(
+        r#"perl -pi -e 's{{^tried = .*}}{{tried = "cat {}/notes.txt"}}'"#,
+        real.display()
+    );
+    let edited = output(
+        home.command(&["edit", "1"])
+            .env("EDITOR", editor)
+            .output()
+            .unwrap(),
+    );
+    assert!(edited.0, "{}", edited.2);
+    assert_eq!(home.read(1)["report"]["tried"], "cat ~/notes.txt");
+}
+
+#[test]
+fn a_report_to_this_machine_does_not_go_through_a_proxy() {
+    let home = Home::with(&["first"]);
+    let proxy = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    proxy.set_nonblocking(true).unwrap();
+    let (endpoint, bodies) = receiver(202, r#"{"id":"7c1e"}"#);
+    let pair = nix::pty::openpty(None, None).unwrap();
+    File::from(pair.master.try_clone().unwrap())
+        .write_all(b"y\n")
+        .unwrap();
+    let sent = output(
+        home.command(&["send", "1"])
+            .env(
+                "BOX_FEEDBACK_ENDPOINT",
+                endpoint.replace("127.0.0.1", "localhost"),
+            )
+            .env(
+                "HTTP_PROXY",
+                format!("http://{}", proxy.local_addr().unwrap()),
+            )
+            .env(
+                "http_proxy",
+                format!("http://{}", proxy.local_addr().unwrap()),
+            )
+            .stdin(File::from(pair.slave))
+            .output()
+            .unwrap(),
+    );
+    assert!(sent.0, "{}", sent.2);
+    bodies
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .unwrap();
+    assert!(proxy.accept().is_err(), "the report went to the proxy");
+}
+
+#[test]
+fn a_draft_older_than_a_week_is_removed_and_box_says_so() {
+    let home = Home::with(&["old", "new"]);
+    let week = std::time::Duration::from_secs(8 * 24 * 60 * 60);
+    let file = File::options().write(true).open(home.draft(1)).unwrap();
+    file.set_modified(std::time::SystemTime::now() - week)
+        .unwrap();
+    let (ok, list, error) = home.run(&[]);
+    assert!(ok, "{error}");
+    assert!(
+        error.contains("box: removed 1 feedback draft(s) older than 7 days"),
+        "{error}"
+    );
+    assert!(list.contains("new") && !list.contains("old\n"), "{list}");
+    assert!(!home.draft(1).exists());
 }

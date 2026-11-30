@@ -13,6 +13,8 @@ use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+/// How long a waiting draft and the copy of a sent report are kept.
+pub const KEEP: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
 /// The most reports one ingest takes from the inbox.
 pub const RUN_CAP: usize = 3;
 /// The largest inbox file an ingest reads, in bytes.
@@ -131,8 +133,15 @@ pub fn validate(args: &Value) -> Result<Map<String, Value>, String> {
     Ok(report)
 }
 
-/// `text` with each of `homes` written as `~` where it starts a path, so a report names no user
-/// through a home folder.
+/// Whether `character` can be part of a file or folder name, for telling a home folder from a
+/// longer path that only starts with the same letters.
+fn in_name(character: char) -> bool {
+    character.is_alphanumeric() || character == '_' || character == '-'
+}
+
+/// `text` with each of `homes` written as `~` where it is a whole path prefix, so a report names
+/// no user through a home folder. `/home/ann` is not part of `/home/annabel`, `/home/ann.bak` or
+/// `/mnt/home/ann`, and it is the home folder at the end of a sentence.
 fn home_as_tilde_in(text: &str, homes: &[String]) -> String {
     let mut out = text.to_owned();
     for home in homes.iter().filter(|home| home.len() > 1) {
@@ -140,11 +149,16 @@ fn home_as_tilde_in(text: &str, homes: &[String]) -> String {
         let mut rest = out.as_str();
         while let Some(at) = rest.find(home.as_str()) {
             let after = &rest[at + home.len()..];
-            // `/home/ann` is not the start of `/home/annabel`.
-            let whole =
-                !after.starts_with(|next: char| next.is_alphanumeric() || "_-.".contains(next));
+            let mut next = after.chars();
+            let ends = match next.next() {
+                None => true,
+                Some('.') => !next.next().is_some_and(in_name),
+                Some(character) => !in_name(character),
+            };
+            let before = done.chars().chain(rest[..at].chars()).next_back();
+            let starts = !before.is_some_and(|character| in_name(character) || character == '.');
             done.push_str(&rest[..at]);
-            done.push_str(if whole { "~" } else { home });
+            done.push_str(if ends && starts { "~" } else { home });
             rest = after;
         }
         done.push_str(rest);
@@ -226,6 +240,44 @@ pub fn replace(path: &Path, value: &Value) -> io::Result<()> {
     let _ = std::fs::remove_file(&temporary);
     create(&temporary, value)?;
     std::fs::rename(&temporary, path)
+}
+
+/// Remove each waiting draft and each copy of a sent report that `box` last wrote more than
+/// [`KEEP`] before `now`, and return how many drafts went.
+///
+/// A draft that is old may be about a problem that is fixed. Removing the copy of a sent report
+/// lets the same problem be drafted again, so a problem that is still there is heard about again.
+/// The age is the file's own time, which `box` sets, never a time the agent wrote.
+pub fn expire(drafts: &Path, now: std::time::SystemTime) -> usize {
+    let old = |path: &Path| {
+        std::fs::symlink_metadata(path).is_ok_and(|file| {
+            file.is_file()
+                && file
+                    .modified()
+                    .is_ok_and(|written| now.duration_since(written).is_ok_and(|age| age > KEEP))
+        })
+    };
+    let mut removed = 0;
+    for (folder, counted) in [
+        (drafts.to_path_buf(), true),
+        (drafts.with_file_name("sent"), false),
+    ] {
+        let Ok(entries) = std::fs::read_dir(&folder) else {
+            continue;
+        };
+        for path in entries.filter_map(|entry| Some(entry.ok()?.path())) {
+            if path
+                .extension()
+                .is_some_and(|extension| extension == "json")
+                && old(&path)
+                && std::fs::remove_file(&path).is_ok()
+                && counted
+            {
+                removed += 1;
+            }
+        }
+    }
+    removed
 }
 
 /// What one [`ingest`] did with the files in the inbox.
@@ -350,7 +402,22 @@ pub fn ingest(
         .filter_map(|draft| Some((fingerprint(draft.value["report"].as_object()?), draft.path)))
         .collect();
     let mut done = Ingested::default();
-    let mut broken = HashSet::new();
+    // A report that breaks a rule has no fingerprint to trust, so it repeats by its raw fields.
+    let raw_key = |report: &Value| {
+        let field = |name: &str| {
+            report
+                .get(name)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_lowercase()
+        };
+        (field("kind"), field("box_said"))
+    };
+    let mut broken: HashSet<(String, String)> = self::drafts(drafts)?
+        .iter()
+        .filter(|draft| draft.value.get("problem").is_some())
+        .map(|draft| raw_key(&draft.value["report"]))
+        .collect();
     for (written, name, bytes) in entries {
         let raw = bytes
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
@@ -385,13 +452,9 @@ pub fn ingest(
                 }
             }
             Err(_) => {
-                let field = |name: &str| {
-                    raw.get(name)
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_lowercase()
-                };
-                if !broken.insert((field("kind"), field("box_said"))) {
+                let mut kept = known_text(&raw);
+                home_as_tilde(&mut kept, homes);
+                if !broken.insert(raw_key(&Value::Object(kept))) {
                     remove(&name);
                     continue;
                 }
@@ -798,5 +861,106 @@ mod tests {
                 discarded: 0
             }
         );
+    }
+
+    #[test]
+    fn a_home_folder_is_a_whole_path_prefix_or_it_is_left_alone() {
+        let homes = ["/home/ann".to_owned()];
+        let tilde = |text: &str| home_as_tilde_in(text, &homes);
+        assert_eq!(
+            tilde("I listed /home/ann. Then /home/ann/x"),
+            "I listed ~. Then ~/x"
+        );
+        assert_eq!(tilde("'/home/ann'"), "'~'");
+        assert_eq!(
+            tilde("/home/ann.bak and /home/ann-old"),
+            "/home/ann.bak and /home/ann-old"
+        );
+        assert_eq!(tilde("/mnt/home/ann/x"), "/mnt/home/ann/x");
+    }
+
+    #[test]
+    fn an_old_draft_and_an_old_sent_copy_expire_and_the_problem_can_be_drafted_again() {
+        let (_root, inbox, queue) = state("expire");
+        let sent = queue.with_file_name("sent");
+        std::fs::create_dir_all(&sent).unwrap();
+        let now = std::time::SystemTime::now();
+        let age = |path: &Path, days: u64| {
+            let file = std::fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(now - std::time::Duration::from_secs(days * 24 * 60 * 60))
+                .unwrap();
+        };
+        let report = validate(&report()).unwrap();
+        for (name, days) in [("old.json", 8), ("new.json", 6)] {
+            create(&queue.join(name), &json!({"report": {"title": name}})).unwrap();
+            age(&queue.join(name), days);
+        }
+        create(
+            &sent.join("was-sent.json"),
+            &json!({"body": {"fingerprint": fingerprint(&report)}}),
+        )
+        .unwrap();
+
+        // The copy of a sent report stops the same problem from being drafted again.
+        std::fs::write(
+            inbox.join("a.json"),
+            Value::Object(report.clone()).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            expire(&queue, now),
+            1,
+            "only the draft older than a week goes"
+        );
+        assert_eq!(ingest(&inbox, &queue, None, &[]).unwrap().repeats, 1);
+        // Once that copy is older than a week it goes, and the problem is heard about again.
+        age(&sent.join("was-sent.json"), 8);
+        assert_eq!(
+            expire(&queue, now),
+            0,
+            "a sent copy is not counted as a draft"
+        );
+        assert!(!sent.join("was-sent.json").exists());
+        std::fs::write(inbox.join("b.json"), Value::Object(report).to_string()).unwrap();
+        assert_eq!(ingest(&inbox, &queue, None, &[]).unwrap().queued, 1);
+        assert!(queue.join("new.json").exists() && !queue.join("old.json").exists());
+    }
+
+    #[test]
+    fn one_ingest_looks_at_sixty_four_entries_and_leaves_the_rest() {
+        let (_root, inbox, queue) = state("entries");
+        for n in 0..70 {
+            std::fs::write(inbox.join(format!("{n}.txt")), "not a report").unwrap();
+        }
+        assert_eq!(
+            ingest(&inbox, &queue, None, &[]).unwrap().discarded,
+            INBOX_ENTRY_CAP
+        );
+        assert_eq!(
+            std::fs::read_dir(&inbox).unwrap().count(),
+            70 - INBOX_ENTRY_CAP
+        );
+    }
+
+    #[test]
+    fn a_report_that_breaks_a_rule_is_cleaned_all_through_and_queued_once() {
+        let (_root, inbox, queue) = state("broken");
+        let homes = ["/home/ann".to_owned()];
+        let mut input = report();
+        input["tried"] = "cat /home/ann/notes.txt".into();
+        input["\u{1b}[2Jtoken"] = "x".into();
+        std::fs::write(inbox.join("a.json"), input.to_string()).unwrap();
+        assert_eq!(ingest(&inbox, &queue, None, &homes).unwrap().queued, 1);
+        let draft = drafts(&queue).unwrap().remove(0).value;
+        // The rule names the field the agent chose, so it is cleaned too.
+        assert_eq!(draft["problem"], "unknown field `[2Jtoken`");
+        assert_eq!(draft["report"]["tried"], "cat ~/notes.txt");
+        // The same broken report in a later run is not queued a second time.
+        std::fs::write(inbox.join("b.json"), input.to_string()).unwrap();
+        assert_eq!(
+            ingest(&inbox, &queue, None, &homes).unwrap(),
+            Ingested::default()
+        );
+        assert_eq!(drafts(&queue).unwrap().len(), 1);
     }
 }

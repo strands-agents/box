@@ -1292,6 +1292,37 @@ fn an_agent_that_links_its_feedback_folder_elsewhere_removes_nothing_there() {
 }
 
 #[test]
+fn a_temporary_folder_spelled_out_of_storage_is_not_the_agents_inbox() {
+    let scene = Scene::new();
+    // The spelling starts in the profile's storage and leaves it.
+    let text = PROBE.replace(
+        r#"env.TMPDIR = "${{ workspace }}""#,
+        r#"env.TMPDIR = "${{ storage.tmp }}/../../../../../../../victim""#,
+    );
+    scene.profile(
+        "escaper",
+        &format!("{text}\n[storage]\ndirectories = [\"tmp\"]\n"),
+        PROBE_POLICY,
+    );
+    let folder = scene.home().join("victim/box-feedback");
+    std::fs::create_dir_all(&folder).expect("a folder");
+    std::fs::write(folder.join("report.json"), FEEDBACK_REPORT).expect("a file");
+    std::fs::write(folder.join("notes.txt"), "keep me").expect("a file");
+    let output = scene
+        .command(&scene.workspace(), "escaper", &["-c", "true"])
+        .output()
+        .expect("box runs");
+    succeeded(&output);
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("feedback"));
+    assert_eq!(
+        std::fs::read_dir(&folder).expect("the folder").count(),
+        2,
+        "nothing was removed"
+    );
+    assert!(feedback_drafts(&scene).is_empty(), "nothing was copied");
+}
+
+#[test]
 fn a_feedback_folder_in_the_project_is_not_the_agents_inbox() {
     let scene = Scene::new();
     // The probe's temporary folder is its workspace. A project can hold a folder of this name.

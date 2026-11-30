@@ -6,7 +6,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
 use strands_box_cli_feedback::{
-    Draft, TEXT_FIELDS, create, drafts, fingerprint, home_as_tilde, ingest, replace, validate,
+    Draft, TEXT_FIELDS, create, drafts, expire, fingerprint, home_as_tilde, ingest, replace,
+    validate,
 };
 
 use super::{Launcher, RUNS, answer_yes, create_real_directory};
@@ -47,6 +48,20 @@ struct Body {
 fn problem(draft: &Value) -> Option<String> {
     draft.get("problem")?.as_str()?;
     Some(plain(draft, "problem", 200))
+}
+
+/// Drop control characters from every text value of `table`, keeping line breaks. A draft and a
+/// run's records are files, and JSON printing leaves some control characters as they are.
+fn without_controls(table: &mut Map<String, Value>) {
+    for value in table.values_mut() {
+        if let Some(text) = value.as_str() {
+            let kept: String = text
+                .chars()
+                .filter(|character| *character == '\n' || !character.is_control())
+                .collect();
+            *value = kept.into();
+        }
+    }
 }
 
 fn failed(message: impl Into<String>) -> Error {
@@ -119,7 +134,7 @@ fn allowed_endpoint(endpoint: &str) -> bool {
 
 impl Launcher {
     /// The folder that holds the drafts waiting for the operator. It is in the Box home, which
-    /// `box` lets no profile grant, so no agent reaches a queued report.
+    /// `box` lets no profile grant for writing, so no agent changes a queued report.
     fn feedback_queue(&self) -> PathBuf {
         self.host.box_home.join("feedback/drafts")
     }
@@ -135,6 +150,10 @@ impl Launcher {
 
     fn feedback_drafts(&self) -> Result<Vec<Draft>, Error> {
         let queue = self.feedback_queue();
+        let expired = expire(&queue, SystemTime::now());
+        if expired > 0 {
+            eprintln!("box: removed {expired} feedback draft(s) older than 7 days");
+        }
         drafts(&queue).map_err(io("read", &queue))
     }
 
@@ -203,6 +222,7 @@ impl Launcher {
         let homes = self.feedback_homes();
         let mut report = draft["report"].as_object().cloned().unwrap_or_default();
         home_as_tilde(&mut report, &homes);
+        without_controls(&mut report);
         let mut value = json!({
             "schema_version": 1,
             "installation_id": installation,
@@ -221,6 +241,7 @@ impl Launcher {
         if let Some(mut denial) = self.feedback_denial(draft) {
             if let Some(row) = denial.as_object_mut() {
                 home_as_tilde(row, &homes);
+                without_controls(row);
             }
             let fits = |field: &Value| {
                 field
@@ -442,7 +463,11 @@ impl Launcher {
     ) -> Result<(), Error> {
         let kept =
             |why: String| failed(format!("the report was not sent: {why}; the draft is kept"));
-        let response = reqwest::blocking::Client::builder()
+        // Plain http is allowed only to this machine, so it never goes through a proxy.
+        let local = endpoint.starts_with("http://");
+        let client = reqwest::blocking::Client::builder();
+        let client = if local { client.no_proxy() } else { client };
+        let response = client
             .timeout(Duration::from_secs(10))
             // The operator approved one address, so a redirect is an answer, never a second request.
             .redirect(reqwest::redirect::Policy::none())
@@ -470,7 +495,7 @@ impl Launcher {
                     .to_owned(),
             ));
         }
-        let id = text(&answer, "id").to_owned();
+        let id = plain(&answer, "id", 80);
         let sent = self.host.box_home.join("feedback/sent");
         create_real_directory(
             &sent,
@@ -575,6 +600,11 @@ impl Launcher {
     pub fn feedback_notice(&self, box_id: &str, config: &Path) {
         let queue = self.feedback_queue();
         let base = super::box_home_base(&self.host.home, &self.host.box_home);
+        // Before the inbox is read, so a report sent more than 7 days ago can be drafted again.
+        let expired = expire(&queue, SystemTime::now());
+        if expired > 0 {
+            eprintln!("box: removed {expired} feedback draft(s) older than 7 days");
+        }
         let taken = self
             .feedback_inbox(config)
             .filter(|inbox| inbox.symlink_metadata().is_ok_and(|inbox| inbox.is_dir()))
@@ -608,8 +638,11 @@ impl Launcher {
     fn feedback_inbox(&self, config: &Path) -> Option<PathBuf> {
         let config: toml::Value = toml::from_str(&std::fs::read_to_string(config).ok()?).ok()?;
         let temporary = Path::new(config.get("agent")?.get("env")?.get("TMPDIR")?.as_str()?);
+        // The real path is judged and then used, so `..` or a link in the spelling changes nothing.
+        let temporary = std::fs::canonicalize(temporary).ok()?;
+        let storage = std::fs::canonicalize(self.host.box_home.join("storage")).ok()?;
         temporary
-            .starts_with(self.host.box_home.join("storage"))
+            .starts_with(storage)
             .then(|| temporary.join("box-feedback"))
     }
 }
