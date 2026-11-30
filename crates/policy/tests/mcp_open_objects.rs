@@ -646,10 +646,112 @@ fn constraint_only_root_unions_preserve_declared_policy_fields() {
 }
 
 #[test]
+fn root_union_discriminators_preserve_declared_property_paths() {
+    for keyword in ["anyOf", "oneOf"] {
+        for restriction in ["const", "enum"] {
+            let value = |name: &str| {
+                if restriction == "enum" {
+                    json!([name])
+                } else {
+                    json!(name)
+                }
+            };
+            let input = json!({"type": "object", "properties": {
+                "kind": {"type": "string", "enum": ["file", "url"]},
+                "path": {"type": "string"}, "url": {"type": "string"},
+                "nested": {"type": "object", "properties": {"kind": {"type": "string"}},
+                    "required": ["kind"]}
+            }, "required": ["kind", "nested"], keyword: [
+                {"type": "object", "properties": {
+                    "kind": {"type": "string", restriction: value("file")},
+                    "nested": {"properties": {"kind": {restriction: value("file")}}}
+                }, "required": ["path"],
+                    "not": {"properties": {"nested": {"properties": {"kind": {"const": "bad"}}}}}},
+                {"properties": {
+                    "kind": {restriction: value("url")},
+                    "nested": {"properties": {"kind": {restriction: value("url")}}}
+                }, "required": ["url"]}
+            ]});
+            let (_directory, authority) = engine(
+                input,
+                r#"forbid(principal, action == desk::Action::"ticket", resource)
+                   when { context.input.nested.kind == "bad"
+                       || (context.input.kind == "file"
+                           && context.input has path && context.input.path == "bad")
+                       || (context.input.kind == "url"
+                           && context.input has url && context.input.url == "bad") };"#,
+            );
+            for arguments in [
+                json!({"kind": "file", "nested": {"kind": "file"}, "path": "ok"}),
+                json!({"kind": "url", "nested": {"kind": "url"}, "url": "ok"}),
+            ] {
+                let decision = call(&authority, arguments.clone());
+                assert!(
+                    decision.is_allow(),
+                    "{keyword}, {restriction}, {arguments}: {decision:?}"
+                );
+            }
+            for arguments in [
+                json!({"kind": "file", "nested": {"kind": "file"}, "path": "bad"}),
+                json!({"kind": "url", "nested": {"kind": "url"}, "url": "bad"}),
+                json!({"kind": "file", "nested": {"kind": "bad"}}),
+            ] {
+                let decision = call(&authority, arguments.clone());
+                assert!(
+                    matches!(
+                        decision,
+                        Decision::Deny {
+                            reason: DenyReason::Forbidden,
+                            ..
+                        }
+                    ),
+                    "{keyword}, {restriction}, {arguments}: {decision:?}"
+                );
+            }
+            let decision = call(&authority, json!({"kind": "file", "nested": {"kind": 42}}));
+            assert!(
+                matches!(
+                    decision,
+                    Decision::Deny {
+                        reason: DenyReason::InternalFault,
+                        ..
+                    }
+                ),
+                "{keyword}, {restriction}: {decision:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn root_union_constraints_do_not_trust_hidden_nested_properties() {
+    for declared in [
+        json!({"properties": {"kind": {"type": "string"}}}),
+        json!({"type": "string", "properties": {"kind": {"type": "string"}}}),
+        json!({"type": "object", "$ref": "https://example.invalid/schema",
+            "properties": {"kind": {"type": "string"}}}),
+        json!({"$ref": "#/$defs/Other", "properties": {"kind": {"type": "string"}}}),
+        json!({"anyOf": [{"type": "string"}, {"type": "boolean"}],
+            "properties": {"kind": {"type": "string"}}}),
+    ] {
+        let input = json!({"type": "object", "properties": {"nested": declared},
+            "oneOf": [{"properties": {"nested": {"properties": {"kind": {"const": "file"}}}}}]});
+        let tools = json!({"result": {"tools": [{"name": "ticket", "inputSchema": input}]}});
+        let error = generate_mcp_schema("desk", &tools.to_string())
+            .expect_err("raw sibling properties do not establish policy-visible fields");
+        assert!(
+            error.to_string().contains("root anyOf or oneOf"),
+            "{input}: {error}"
+        );
+    }
+}
+
+#[test]
 fn root_union_constraints_cannot_hide_fields_or_erase_root_properties() {
     for keyword in ["anyOf", "oneOf"] {
         let root = json!({"type": "object",
-            "properties": {"a": {"type": "string"}, "b": {"type": "string"}},
+            "properties": {"a": {"type": "string"}, "b": {"type": "string"},
+                "nested": {"type": "object", "properties": {"a": {"type": "string"}}}},
             keyword: [{"required": ["a"]}, {"required": ["b"]}]});
         for (field, value) in [
             ("$ref", json!("https://example.invalid/schema")),
@@ -668,6 +770,23 @@ fn root_union_constraints_cannot_hide_fields_or_erase_root_properties() {
             (keyword, json!([{"anyOf": [{"required": ["a"]}]}])),
             (keyword, json!([{"oneOf": [{"required": ["a"]}]}])),
             (keyword, json!([{"allOf": [{"required": ["a"]}]}])),
+            (keyword, json!([{"properties": true}])),
+            (
+                keyword,
+                json!([{"properties": {"a": {"$ref": "#/$defs/Other"}}}]),
+            ),
+            (
+                keyword,
+                json!([{"properties": {"nested": {"properties": {"b": {"const": "x"}}}}}]),
+            ),
+            (
+                keyword,
+                json!([{"not": {"properties": {"nested": {"properties": {"b": {"const": "x"}}}}}}]),
+            ),
+            (
+                keyword,
+                json!([{"properties": {"a": {"properties": {"hidden": {"const": "x"}}}}}]),
+            ),
             (
                 "oneOf",
                 json!([{"type": "object", "properties": {"hidden": {"type": "string"}}}]),

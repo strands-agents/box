@@ -168,11 +168,15 @@ declared fields remain checked. Box reports `internal_fault` when arguments fail
 These objects are records, so policies using entity tag operations such as `hasTag` fail validation.
 Box refuses an argument schema that combines `additionalProperties: false` with `$ref`, `anyOf`, or
 `oneOf` without a `type` field. Put the restriction on the object schema itself.
-Box refuses root `anyOf` and `oneOf` alternatives that declare fields or types; put these unions
-inside object properties. A root without `$ref` can keep alternatives that only use `required`,
-`minProperties`, `maxProperties`, or `not` over those constraints, plus `title`, `description`, and
-`$comment`, when the root's `properties` declares fields. Box checks those declared fields but does
-not evaluate the alternatives' constraints.
+Box refuses root `anyOf` and `oneOf` alternatives that introduce fields absent from the root's
+declarations; put these unions inside object properties. A root with declared properties and no
+`$ref` can keep alternatives using `required`, `minProperties`, `maxProperties`, `type`, `const`,
+`enum`, or `not` over those constraints, plus `title`, `description`, and `$comment`. Alternatives may
+also constrain declared
+fields through `properties`, including nested fields declared in objects with `type: "object"` and
+no `$ref`. For example, a root that declares `kind` and `path` can keep an alternative with
+`properties: {"kind": {"const": "file"}}` and `required: ["path"]`. Other alternative keywords are
+refused. Box checks the root's declared fields but does not evaluate the alternatives' constraints.
 
 Box can't read some input schemas, for example a `$defs` name with a hyphen. Box leaves such a tool
 out and prints a warning that names it. The other tools of the server work as usual. The agent

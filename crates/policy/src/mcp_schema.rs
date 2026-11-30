@@ -1252,8 +1252,8 @@ fn make_unsupported_schema_references_opaque(
             && !root_union_preserves_fields(input)
         {
             return Err(
-                "root anyOf or oneOf must only constrain fields declared in root properties; \
-                 put other unions in an object property",
+                "root anyOf or oneOf uses unsupported alternatives; put the union in an \
+                 object property",
             );
         }
     }
@@ -1264,28 +1264,57 @@ fn make_unsupported_schema_references_opaque(
 }
 
 fn root_union_preserves_fields(input: &serde_json::Value) -> bool {
+    let Some(properties) = input
+        .get("properties")
+        .and_then(serde_json::Value::as_object)
+        .filter(|properties| !properties.is_empty())
+    else {
+        return false;
+    };
     input.get("$ref").is_none()
-        && input
-            .get("properties")
-            .and_then(serde_json::Value::as_object)
-            .is_some_and(|properties| !properties.is_empty())
         && ["anyOf", "oneOf"].iter().all(|keyword| {
             input.get(keyword).is_none_or(|alternatives| {
                 alternatives.as_array().is_some_and(|alternatives| {
-                    !alternatives.is_empty() && alternatives.iter().all(is_constraint_only_schema)
+                    !alternatives.is_empty()
+                        && alternatives
+                            .iter()
+                            .all(|schema| is_constraint_only_schema(schema, Some(properties)))
                 })
             })
         })
 }
 
-fn is_constraint_only_schema(schema: &serde_json::Value) -> bool {
+fn is_constraint_only_schema(
+    schema: &serde_json::Value,
+    declared_properties: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> bool {
     schema.as_object().is_some_and(|schema| {
         schema
             .iter()
             .all(|(keyword, value)| match keyword.as_str() {
                 "required" | "minProperties" | "maxProperties" | "title" | "description"
-                | "$comment" => true,
-                "not" => is_constraint_only_schema(value),
+                | "$comment" | "const" | "enum" | "type" => true,
+                "not" => is_constraint_only_schema(value, declared_properties),
+                "properties" => value.as_object().is_some_and(|properties| {
+                    properties.iter().all(|(name, constraint)| {
+                        declared_properties
+                            .and_then(|properties| properties.get(name))
+                            .is_some_and(|declared| {
+                                // A reference or unknown type can hide sibling properties from the SDK.
+                                let nested = if declared.get("$ref").is_none()
+                                    && declared.get("type").and_then(serde_json::Value::as_str)
+                                        == Some("object")
+                                {
+                                    declared
+                                        .get("properties")
+                                        .and_then(serde_json::Value::as_object)
+                                } else {
+                                    None
+                                };
+                                is_constraint_only_schema(constraint, nested)
+                            })
+                    })
+                }),
                 _ => false,
             })
     })

@@ -349,11 +349,15 @@ selects an object member, its nested open records use the ordinary projection.
 An argument schema that combines `additionalProperties: false` with a reference or union without a
 `type` field is refused during generation because the generator cannot preserve that combination.
 The generator reads only root properties, so Box refuses root `anyOf` and `oneOf` alternatives
-that declare fields or types. It preserves a root with nonempty `properties` and no `$ref` when
-each alternative only uses `required`, `minProperties`, `maxProperties`, or `not` over those
-constraints, plus `title`, `description`, and `$comment`. Those alternatives add no fields to
-discard; their constraints are not evaluated by Box. Root unions with `$ref` remain refused because
-reference normalization can erase the root properties.
+that introduce fields absent from the root's declarations. It preserves a root with nonempty
+`properties` and no `$ref` when each alternative only uses `required`, `minProperties`,
+`maxProperties`, `type`, `const`, `enum`, or `not` over those constraints, plus `title`, `description`,
+and `$comment`. An alternative's `properties` may constrain fields already declared at the same
+path. Below the root, Box trusts those declarations only in explicit `type: "object"` schemas
+without `$ref`; references and unknown types can hide sibling properties from the generator.
+Other alternative keywords are refused. These alternatives add no fields to discard; their
+constraints are not evaluated by Box. Root unions with `$ref` remain refused because reference
+normalization can erase the root properties.
 
 The server receives the original arguments. Policy and per-tool history see only the declared
 fields, so a rule cannot restrict arbitrary keys inside a free-form object. A rule can still
