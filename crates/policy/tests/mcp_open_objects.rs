@@ -594,6 +594,109 @@ fn open_union_members_keep_empty_free_form_and_nested_objects() {
 }
 
 #[test]
+fn constraint_only_root_unions_preserve_declared_policy_fields() {
+    for keyword in ["anyOf", "oneOf"] {
+        for alternatives in [
+            json!([{"required": ["a"]}, {"required": ["b"]}]),
+            json!([{"not": {"required": ["b"]}}, {"required": ["b"]}]),
+            json!([
+                {"minProperties": 1, "title": "one or more"},
+                {"maxProperties": 0, "description": "empty", "$comment": "metadata"}
+            ]),
+        ] {
+            let input = json!({"type": "object",
+                "properties": {"a": {"type": "string"}, "b": {"type": "string"}},
+                keyword: alternatives});
+            let (_directory, authority) = engine(
+                input,
+                r#"forbid(principal, action == desk::Action::"ticket", resource)
+                   when { (context.input has a && context.input.a == "bad")
+                       || (context.input has b && context.input.b == "bad") };"#,
+            );
+            for arguments in [json!({"a": "x"}), json!({"b": "x"}), json!({})] {
+                let decision = call(&authority, arguments.clone());
+                assert!(decision.is_allow(), "{keyword}, {arguments}: {decision:?}");
+            }
+            for arguments in [json!({"a": "bad"}), json!({"b": "bad"})] {
+                let decision = call(&authority, arguments.clone());
+                assert!(
+                    matches!(
+                        decision,
+                        Decision::Deny {
+                            reason: DenyReason::Forbidden,
+                            ..
+                        }
+                    ),
+                    "{keyword}, {arguments}: {decision:?}"
+                );
+            }
+            let decision = call(&authority, json!({"a": 42}));
+            assert!(
+                matches!(
+                    decision,
+                    Decision::Deny {
+                        reason: DenyReason::InternalFault,
+                        ..
+                    }
+                ),
+                "{keyword}: {decision:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn root_union_constraints_cannot_hide_fields_or_erase_root_properties() {
+    for keyword in ["anyOf", "oneOf"] {
+        let root = json!({"type": "object",
+            "properties": {"a": {"type": "string"}, "b": {"type": "string"}},
+            keyword: [{"required": ["a"]}, {"required": ["b"]}]});
+        for (field, value) in [
+            ("$ref", json!("https://example.invalid/schema")),
+            ("$ref", json!("#/properties/other")),
+            ("$ref", json!("#/$defs/Other")),
+            ("properties", json!({})),
+            ("properties", Value::Null),
+            (keyword, json!([])),
+            (keyword, json!({})),
+            (keyword, json!([true])),
+            (
+                keyword,
+                json!([{"not": {"properties": {"hidden": {"type": "string"}}}}]),
+            ),
+            (keyword, json!([{"not": {"$ref": "#/$defs/Other"}}])),
+            (keyword, json!([{"anyOf": [{"required": ["a"]}]}])),
+            (keyword, json!([{"oneOf": [{"required": ["a"]}]}])),
+            (keyword, json!([{"allOf": [{"required": ["a"]}]}])),
+            (
+                "oneOf",
+                json!([{"type": "object", "properties": {"hidden": {"type": "string"}}}]),
+            ),
+        ] {
+            let mut input = root.clone();
+            input[field] = value;
+            let tools = json!({"result": {"tools": [
+                {"name": "ticket", "inputSchema": input},
+                {"name": "ordinary", "inputSchema": {"type": "object",
+                    "properties": {"path": {"type": "string"}}}}
+            ]}});
+            let error = generate_mcp_schema("desk", &tools.to_string())
+                .expect_err("the exception must preserve root fields without hiding alternatives");
+            assert!(
+                error.to_string().contains("root anyOf or oneOf"),
+                "{input}: {error}"
+            );
+            let (schema, omitted) = generate_mcp_schema_with_omissions("desk", &tools.to_string())
+                .expect("the ordinary tool still generates");
+            assert_eq!(omitted.len(), 1, "{input}: {omitted:?}");
+            assert_eq!(omitted[0].tool, "ticket");
+            assert!(schema.contains(r#"action "ordinary""#), "{schema}");
+            assert!(!schema.contains(r#"action "ticket""#), "{schema}");
+        }
+    }
+}
+
+#[test]
 fn unsupported_root_unions_are_omitted_instead_of_erasing_their_arguments() {
     for keyword in ["anyOf", "oneOf"] {
         let union = json!({keyword: [

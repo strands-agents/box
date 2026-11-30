@@ -1248,10 +1248,12 @@ fn make_unsupported_schema_references_opaque(
         };
         let input = input.get("json").unwrap_or(input);
         // The SDK reads only root properties; refuse alternatives before a $ref can erase them.
-        if input.get("anyOf").is_some() || input.get("oneOf").is_some() {
+        if (input.get("anyOf").is_some() || input.get("oneOf").is_some())
+            && !root_union_preserves_fields(input)
+        {
             return Err(
-                "root anyOf or oneOf input schemas are unsupported; put the union in an \
-                 object property",
+                "root anyOf or oneOf must only constrain fields declared in root properties; \
+                 put other unions in an object property",
             );
         }
     }
@@ -1259,6 +1261,34 @@ fn make_unsupported_schema_references_opaque(
         return Ok(Cow::Borrowed(tools_list));
     }
     Ok(Cow::Owned(response.to_string()))
+}
+
+fn root_union_preserves_fields(input: &serde_json::Value) -> bool {
+    input.get("$ref").is_none()
+        && input
+            .get("properties")
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(|properties| !properties.is_empty())
+        && ["anyOf", "oneOf"].iter().all(|keyword| {
+            input.get(keyword).is_none_or(|alternatives| {
+                alternatives.as_array().is_some_and(|alternatives| {
+                    !alternatives.is_empty() && alternatives.iter().all(is_constraint_only_schema)
+                })
+            })
+        })
+}
+
+fn is_constraint_only_schema(schema: &serde_json::Value) -> bool {
+    schema.as_object().is_some_and(|schema| {
+        schema
+            .iter()
+            .all(|(keyword, value)| match keyword.as_str() {
+                "required" | "minProperties" | "maxProperties" | "title" | "description"
+                | "$comment" => true,
+                "not" => is_constraint_only_schema(value),
+                _ => false,
+            })
+    })
 }
 
 fn make_unsupported_schema_references_opaque_in(value: &mut serde_json::Value) -> bool {
