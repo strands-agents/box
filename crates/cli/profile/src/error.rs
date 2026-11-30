@@ -370,6 +370,18 @@ pub enum Error {
         /// Whether the path is a folder that holds the grant, and does not lie under it.
         holds: bool,
     },
+    /// An incoming selection requires its own exact executable directory entry.
+    #[error(
+        "the `[{table}.filesystem] exec` folder {exec} contains incoming mount selection {selected}; replace that exec entry with the exact selected directory and list any other executable directories separately"
+    )]
+    IncomingMountExecAncestor {
+        /// The process table that selects the incoming directory.
+        table: String,
+        /// The executable ancestor that must retain its ordinary restrictions.
+        exec: PathBuf,
+        /// The selected directory that needs its own executable entry.
+        selected: PathBuf,
+    },
     /// An `exec` folder holds a write grant, where the workload can write a program and run it.
     #[error(
         "the `exec` folder {exec} holds the write grant {grant}, so the workload can run a file it writes"
@@ -555,6 +567,27 @@ pub enum Error {
     /// The saved-run list could not be written.
     #[error("cannot write run list to stdout: {source}")]
     RunListOutput {
+        /// The write failure.
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// `box explain` named a well-formed code that this `box` does not know.
+    #[error(
+        "{code} is not a message code that box {version} knows. A newer box may know it; see:\n  {page}"
+    )]
+    UnknownCode {
+        /// The code as given, in capitals.
+        code: String,
+        /// The version of this `box`.
+        version: &'static str,
+        /// The message codes page on `main`.
+        page: String,
+    },
+
+    /// An explanation could not be written.
+    #[error("cannot write the explanation to stdout: {source}")]
+    ExplainOutput {
         /// The write failure.
         #[source]
         source: std::io::Error,
