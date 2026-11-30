@@ -30,11 +30,13 @@ where it names the profile:
 
 - `@box/claude`, `@box/pi`, and `@box/codex` end their per-run line with the folder,
   `${{ storage.tmp }}/box-feedback`.
-- `@box/kiro` has no per-run text, so it sets `BOX_FEEDBACK_DIR` in the agent's environment, and
-  the guidance names the variable, as it does for `BOX_PROFILE`.
+- `@box/kiro` has no per-run text, and the box's shell has none of the agent's variables. Its
+  guidance places the folder from the home folder, which the shell knows: Kiro CLI's home and
+  temporary folders are `home` and `tmp` in the same storage, so the folder is
+  `$HOME/../tmp/box-feedback`.
 
 The guidance tells the agent to use its file tool. The box's shell does not have the agent's
-`TMPDIR`, so a shell command cannot name the folder.
+variables, so a shell command cannot read `TMPDIR`.
 
 ## What `box run` does with the folder
 

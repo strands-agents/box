@@ -288,8 +288,7 @@ placeholder.
   operator's steering copy moves to `home/.kiro/steering/host`, because two copies cannot share a
   folder, and Kiro CLI reads every file below `steering`. A copy holds no placeholder, so the pack
   sets `BOX_PROFILE` to `${{ profile }}` in the agent's environment, and the text names the
-  variable. It sets `BOX_FEEDBACK_DIR` the same way, for the folder that
-  [feedback reports](feedback.md) are drafted in.
+  variable.
 
 Each pack keeps its own text. The texts name the agent's own stand-in keys and settings folder. All four texts hold the same `## Your shell` section and the same sentences about when a change
 takes effect. The shell section tells the agent that its shell runs under a policy and is not a full

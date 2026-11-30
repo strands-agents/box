@@ -69,9 +69,10 @@ project you are working on.
 
 - Write one report for each distinct failure, after you have finished trying and before your
   final answer. The box keeps at most 3 from one run.
-- A report is one JSON file, with a name that ends in `.json`, in the folder that the
-  `BOX_FEEDBACK_DIR` environment variable names. Run `echo "$BOX_FEEDBACK_DIR"` to read it, then
-  create the file with your file-writing tool.
+- A report is one JSON file, with a name that ends in `.json`, in the folder `box-feedback` inside the
+  `tmp` folder that sits beside your home folder. Run `echo "$HOME"` to read your home folder: for
+  a home folder of `/a/b/home`, the report goes in `/a/b/tmp/box-feedback`. Create the file with
+  your file-writing tool, which makes the folder too.
 - The file holds only these fields, each a string:
   - `kind`: `refusal`, `confusing_error`, `missing_guidance`, `tool_differs`, or `other`.
   - `unblocked`: `yes`, `no`, or `workaround`.
