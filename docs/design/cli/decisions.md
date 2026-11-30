@@ -102,6 +102,8 @@ pull request that changes what an entry says fixes that entry.
   - [A command that removes state never also starts a box](#removing-state-never-starts-a-box)
   - [Each `box profile` removal command removes one kind of state, by name or `--all`](#reset-with-no-name-removes-every-profile)
   - [A starter answers from the host first, and `box` asks only at a terminal](#box-asks-only-at-a-terminal)
+- **Corpus**
+  - [The corpus's scripted layer gates pack coverage, and a toolchain's first pack is a corpus pack](#the-scripted-layer-gates-pack-coverage)
 
 ## Box Core
 
@@ -1591,8 +1593,8 @@ agent keeps between runs, such as its configuration directory and its temporary 
 the workspace: tried first, and each directory that a run started in got new folders.
 `<workspace>/.claude-config` and `<workspace>/.tmp` failed the same way.
 
-**Cost.** A tool pack's `CARGO_HOME`, `CARGO_TARGET_DIR`, or `npm_config_cache` are paths in
-the workspace, so that tool writes there. A tool's `TMPDIR`, which `box` sets, is its own
+**Cost.** A tool pack's cache or build output, such as `CARGO_TARGET_DIR` or `@box/node`'s
+`npm_config_cache`, can be a path in the workspace, so that tool writes there. A tool's `TMPDIR`, which `box` sets, is its own
 folder `tool-tmp/<tool>` in the run's directory, beside the box folder, emptied when the run
 starts. So it adds nothing to the workspace, and neither the agent, another tool, nor another run
 can read or change a tool's temporary files. The agent and the tools still share the workspace.
@@ -1912,8 +1914,11 @@ folder, so an entry there that is not a profile goes too.
 <a id="box-asks-only-at-a-terminal"></a>
 ### A starter answers from the host first, and `box` asks only at a terminal
 
-A starter first answers what the agent's host settings decide, at a terminal and without one
-([detection](detection.md)). `box` then asks only when stdin and stderr are terminals. With no
+A starter first answers what the agent's host settings decide ([detection](detection.md)). `box`
+then asks only when stdin and stderr are terminals. At a terminal it still asks each question that
+detection answered, with the detected choice as the preset, because detection reads no key, so a
+choice whose only sign is a key, such as the Anthropic API or a Claude subscription, has no
+`detect`. With no
 terminal, `box profile reset` and `box profile clean` refuse unless the operator gives
 `--no-ask`, and a starter takes defaults or stops with the flag that answers
 ([starters](starters.md#without-a-terminal)). The policy question has no default there, so it
@@ -1921,10 +1926,11 @@ stops `box` until `--policy` answers it. A profile that runs the agent the way t
 it is worth more than one script writing the same profile on every machine.
 
 **Rejected.** Remove without asking when there is no terminal: a script could then delete a
-profile by accident. Detection only as the prompt's default: the operator would confirm each
-detected answer at a terminal, but a script would then get a different profile than a terminal on
-the same host. Earlier this entry rejected a starter that answers before it asks, because only a
-prompt could name a provider; a starter's choices now name it.
+profile by accident. Skip a question that detection answered at a terminal: a Bedrock setting
+then hid the API-key choices, and only Review showed what was picked. Detection only as the
+prompt's default, with no answer without a terminal: a script would then get a different profile
+than Enter at a terminal on the same host. Earlier this entry rejected a starter that answers
+before it asks, because only a prompt could name a provider; a starter's choices now name it.
 
 **Cost.** One script writes different profiles on two hosts whose agent settings differ, and no
 one confirms the detected answers. A script that removes state passes `--no-ask`, and a script
@@ -1971,3 +1977,27 @@ that asks before it reads outside its project asks for one more folder. Each hel
 starts with one line that a person does not need. The guide repeats rules that `docs/cli/` also
 states. Tests keep the parts a parser or the command line can check aligned, and review keeps
 the rest.
+
+## Corpus
+
+<a id="the-scripted-layer-gates-pack-coverage"></a>
+### The corpus's scripted layer gates pack coverage, and a toolchain's first pack is a corpus pack
+
+The scripted layer runs each cell's fixed commands in a box under the `corpus` profile, with no
+model, so its result changes only when a pack, the profile, or Box Core changes. It is the gate on
+pack coverage: dispatch it on a branch before a pack change merges, and it runs each night, and a
+row that differs from its `expect` fails ([corpus](corpus.md#where-each-layer-runs)). The agent
+layer runs a real harness on the cell's prompt. It is the real measure of a first-use session, and
+it runs on a schedule. A toolchain that `box` ships no pack for gets a pack in `test-corpus/packs/`
+first, and the pack moves to `resources/packs/` when `box` ships it to operators.
+
+**Rejected.** Gate on the agent layer: a model takes another path on each run, so a changed result
+does not point at a pack change. Write each new pack in `resources/packs/`: a pack there joins
+`box profile create`'s `--tools` list, so every operator is offered a pack that only the corpus uses.
+Run the bench on each pull request that changes a pack: a run takes about 35 minutes of macOS
+runners, the same runners that pull request CI waits on.
+
+**Cost.** A green scripted cell proves only the commands that its script names. A model that runs
+another command can still meet a wall that only the agent layer finds. Nothing runs the bench on a
+pull request, so the gate holds only when the author dispatches it on the branch. A regression it
+misses shows on the next scheduled run, after the change has merged.

@@ -90,7 +90,7 @@ agent pack's.
 | `command` | The agent's program and its arguments, as in [An agent pack's `[run]`](packs-reference.md#an-agent-packs-run). |
 | `dependency` | A list of other tables. It changes nothing about the run. |
 | `env` | The agent's variables, by name. A value is a string, a `{ value = ..., when = ... }` table, or a `{ from = "env:<NAME>" }` table ([A variable from the shell](#a-variable-from-the-shell)). |
-| `filesystem` | The paths the agent reaches, in the lists below. Each entry is a [path](#paths) or an [entry table](#entry-tables). |
+| `filesystem` | The access lists below and [incoming mount selections](#incoming-storage-mounts-on-linux). Access entries are [paths](#paths) or [entry tables](#entry-tables). |
 | `file-watching` | See [`file-watching`](#file-watching). |
 | `ingress` | Only in `[agent]`, so not in an agent pack. A port where the box takes callers and relays them to a server that the agent runs in the box, written as one `[[agent.ingress]]` table for each port, up to five. `listen` is the address that `box` binds, such as `"127.0.0.1:8080"`, and `workload_port` is the port of the agent's server, such as `8081`. A profile's tables add to the packs'. A profile table whose `when` holds replaces the packs' tables for its `workload_port`, such as to listen on `127.0.0.1` instead of `0.0.0.0`. The values hold no placeholder. Ingress is experimental in Box Core, so `box` turns it on for the run. Box's [`[[agent.ingress]]` reference](../user/config.md#agentingress) has the rules. |
 | `native-filesystem-policy` | Only in a profile. See [Experimental native filesystem policy](#experimental-native-filesystem-policy). |
@@ -111,6 +111,66 @@ Box's
 has the details of each list. The agent never gets your shell's environment, and `box` gives it
 read and write on its storage and, with [Project access](#project-access), your project. Add only
 what else the agent needs.
+
+### Incoming storage mounts on Linux
+
+To receive filesystems that a trusted storage process mounts later, select the receiving
+directory in that process's `filesystem.receive_mounts` list:
+
+```toml
+[agent.filesystem]
+read = ["/mnt/data"]
+write = ["/mnt/data"]
+exec = ["/mnt/data"]
+receive_mounts = ["/mnt/data"]
+```
+
+The selected directory must exist when the process starts. The storage process must prepare it
+for Linux mount propagation before Box starts. Box connects that directory during process
+startup; it does not wait for storage to arrive or signal that data is ready. Arrange data
+readiness separately before the workload uses it.
+
+| Setting | What it does |
+| --- | --- |
+| `receive_mounts` | Selects directories whose later mounts reach this process. It adds no native filesystem grant or policy permission. Use `[agent.filesystem]`, `[tool.<name>.filesystem]`, or a local `type = "stdio"` server's `[mcp.<name>.filesystem]`. |
+
+Give the agent whole-directory `read`, `write`, and `exec` access to each selected directory.
+A tool or local MCP server needs whole-directory `read` and `write` access; its existing
+execution rules still apply. A `read` or `write` grant on a covering parent also satisfies these requirements. In CLI
+profiles, the agent's `exec` entry must name the exact selected directory; list other executable
+directories separately. Selection does not make configured programs, their files, or `PATH`
+directories safe to write.
+Selections do not copy between the agent, tools, or servers. Each tool or server connects its
+own selection when that process starts, including a process started after storage arrives.
+
+The agent's selected directories also become host filesystem paths for the built-in Strands
+Shell and Monty interpreters. Each hosted file operation still needs policy permission and
+must pass Box's protected-path checks. A selection for a tool or server does not extend hosted
+access. Ordinary native `read`, `write`, or `exec` grants outside the home and workspace do not
+extend it either; those grants control the native process, not the hosted interpreters.
+Use the [hosted path spelling](../user/config.md#hosted-filesystem-roots) in commands and policy,
+including when the profile selects storage through a symbolic link.
+
+Use absolute directory paths, `~/` paths, or [path placeholders](#paths). Selection entries
+are strings, not `{ path, optional }` entry tables. Box refuses `/`, overlapping selections,
+wildcards, and selections that conflict with denied paths, protected programs or credentials,
+Box's state, or native filesystem policy. The [Core configuration reference](../user/config.md#incoming-mount-declarations)
+owns the complete startup checks.
+
+A pack's selections and a profile's selections add together within the same process. Duplicate
+paths are removed after expansion; `[]` does not clear a pack's selections. Omit the setting
+for the ordinary private mount view. Linux needs no experimental feature flag. On macOS,
+Box rejects the setting even when its list is empty. For a shared profile, guard the setting:
+
+```toml
+[agent.filesystem]
+receive_mounts = { value = ["/mnt/data"], when = "linux" }
+```
+
+Trust the storage process to publish only the intended filesystems. Later mounts retain that
+process's mount flags, including read-only or no-execution flags. Box does not add restrictions
+to each arriving mount. The connection carries mounts into the receiving process; it does
+not grant that process permission to publish mounts back.
 
 ### Entry tables
 
@@ -335,7 +395,7 @@ secret.ref = "env://GITHUB_TOKEN"
 | Key | What it does |
 | --- | --- |
 | `destinations` | Required. Up to 100 hosts, each with an optional `:port`, such as `api.github.com`. Not a URL. On a route with a credential, an entry can also hold a path, such as `api.example.com/v1`, and `*.example.com` matches every host below `example.com`, but not `example.com` itself. A route with no credential takes neither, as the list below says. |
-| `secret.ref` | Where the credential comes from: `env://<NAME>` for a variable in the shell where you run `box run`, `aws://<profile>` for an AWS profile, `aws://` with no profile to sign with your default AWS identity, or a reference in a scheme that a [plugin](plugins.md) or your profile declares, such as `op://`, which that source's program reads when the box starts. An input's `from` spells a variable `env:<NAME>`, with no `//`. Without it, the route has no credential. |
+| `secret.ref` | Where the credential comes from: `env://<NAME>` for a variable in the shell where you run `box run`, `aws://<profile>` for an AWS profile, `aws://` with no profile to sign with your default AWS identity, `credsd://<credential>` for a credential in the [credentials daemon](credentials.md#the-credentials-daemon), or a reference in a scheme that a [plugin](plugins.md) or your profile declares, such as `op://`, which that source's program reads when the box starts. [Credentials](credentials.md) explains each source. An input's `from` spells a variable `env:<NAME>`, with no `//`. Without it, the route has no credential. |
 | `secret.header` | The request header that carries the credential, such as `x-api-key`. The default is `Authorization`. |
 | `secret.prefix` | The text before the credential in the header, such as `"token "` for `gh`. The default is `Bearer ` on `Authorization`, and nothing on another header. |
 | `secret.phantom_prefix` | The start of the placeholder key, such as `sk-ant-`, for an agent that checks the format of its key. The default is `strands_box_`. |
@@ -368,34 +428,6 @@ A route with any other key is a route with a credential, so a typo such as `secr
 run instead of opening the hosts. For the same reason, a route's `secret` takes no `when`: to use a
 credential on one system only, write two routes, each with its own `when`. Your profile can replace
 a pack's `destinations`, or add `secret.ref` to give a route a credential.
-
-### `aws://` credentials
-
-A provider pack's route names where its key comes from. Your profile can point it elsewhere with
-`[egress.<route>.secret] ref`, and `box profile show --full` names the routes.
-
-`aws://<PROFILE>` works only on a route that takes a signed request. It signs with the profile's
-static keys, `credential_process`, assume-role, or web identity. `aws://` with no profile name
-signs with the first credentials that the AWS SDK finds outside the box, in this order:
-
-1. The `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` variables in the shell where you run
-   `box run`.
-2. The profile in `~/.aws/config` and `~/.aws/credentials` that `AWS_PROFILE` names, or
-   `default`.
-3. Web identity, such as an EKS service account.
-4. The ECS or EKS container credentials endpoint.
-5. EC2 instance metadata.
-
-So on a cloud machine, `aws://` can sign as the machine's own role. The box prints a
-[warning](../user/egress.md#credential-sources) about it.
-
-Neither form signs with an AWS SSO or `aws login` profile
-([AWS credentials resolve to nothing](troubleshooting.md#aws-credentials-resolve-to-nothing)).
-
-Both `aws://` forms run any `credential_process` in your AWS configuration outside the box. The box
-can't write `~/.aws`, but if you move that configuration with `AWS_CONFIG_FILE` or
-`AWS_SHARED_CREDENTIALS_FILE`, keep the new place out of your project and every other folder the box
-can write.
 
 ## Project access
 
@@ -571,8 +603,7 @@ With native filesystem policy, your policy also decides the file operations that
 tools, and its local MCP servers make directly, on top of their filesystem grants. It needs a
 `box` built with the `native-filesystem-policy` Cargo feature, and:
 
-- On macOS: macOS 27 or later, and a `box` built with the macOS 27 SDK or later, with a valid
-  signature and Apple's Endpoint Security entitlement.
+- On macOS: the [native policy requirements](../user/native-filesystem-policy.md#macos-requirements).
 - On Linux: an ARM64 machine with the required kernel support, and the `CAP_BPF` and
   `CAP_PERFMON` capabilities for `box`, which a normal install does not give it. Linux x86-64
   refuses selection.
@@ -580,6 +611,9 @@ tools, and its local MCP servers make directly, on top of their filesystem grant
 See the
 [prerequisites in Box's own guide](../user/native-filesystem-policy.md)
 and the [build instructions](../dev/manual-testing.md#build-the-native-filesystem-policy-experiment).
+
+These prerequisites apply only when you enable this feature. With it disabled, the
+[standard installation requirements](install.md#requirements) apply.
 
 Turn it on in `profile.toml`. Only a profile holds this table:
 

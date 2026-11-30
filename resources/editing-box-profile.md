@@ -247,6 +247,7 @@ when { context.input.host like "*dynamodb*" };
 | `fs:move` | `path`, and `operation`: `rename` |
 | `net:connect` | `host`, `port`, and optional `ip4`, `ip6` |
 | `http:request` | `host`, `port`, `method`, `path` (the URL path), `body_bytes`, `intercepted` |
+| `websocket:connect` | The `http:request` fields without `body_bytes`, for a WebSocket handshake |
 | `shell:exec` | `program`, `command`, `arg_count`, `cwd`, and optional `arg1`, `arg2` |
 | `shell:spawn` | The `shell:exec` fields, `program_path`, and optional `credential_reads` |
 | `mcp:call` | `server`, `method`, and optional `tool`, `prompt`, `uri` |
@@ -273,7 +274,8 @@ is 2. The box decides a program that a tool table declares, such as `npm` from `
 5. To refuse one case of something that is permitted, write a `forbid`. A narrow `permit` does not
    limit a broad one.
 6. A host needs both `net:connect` and `http:request`. A route in `profile.toml` writes both, so
-   prefer a route to hand-written network permits.
+   prefer a route to hand-written network permits. A WebSocket also needs a permit on
+   `websocket:connect`, which a route does not write.
 7. Keep the `shell_commands` and `dev_null` rules of the copied `policy.dw` unless the operator
    asks to change them.
 8. An `fs:*` rule decides only the Shell and Monty. The agent's own file tools, each tool, and
@@ -328,6 +330,43 @@ by its `@id`, action, or field.
 
 Repair the cause in the file that owns it. Do not delete a rule or a grant only to make the
 message go away. Then do [Check a change](#check-a-change).
+
+## Select incoming storage mounts
+
+In `profile.toml`, set `filesystem.receive_mounts` only for the agent, tool, or local stdio MCP
+server that needs incoming Linux mounts. The setting adds no native filesystem grant or policy
+permission and does not inherit between processes. Give the agent whole-directory `read`,
+`write`, and `exec` access, or give a tool or server whole-directory `read` and `write` access. A covering parent `read` or `write`
+grant is enough, but the agent's `exec` entry must name the exact selected directory. Keep
+configured programs, their files, and `PATH` directories outside writable selections.
+
+```toml
+[agent.filesystem]
+read = ["/mnt/data"]
+write = ["/mnt/data"]
+exec = ["/mnt/data"]
+receive_mounts = { value = ["/mnt/data"], when = "linux" }
+```
+
+Use existing absolute directories prepared by the trusted storage process for Linux mount
+propagation. `~/` and path placeholders expand; entry tables, wildcards, and overlapping
+selections are not supported. Pack selections append within the same process and duplicates
+are removed; `[]` cannot remove a pack selection. Omission keeps the ordinary private view.
+On macOS the setting is refused even as `[]`, so guard it with `when = "linux"` for shared profiles.
+No experimental feature flag is required.
+
+The agent's selected directories also become host filesystem paths for Strands Shell and
+Monty. Hosted operations still need policy permission and must pass protected-path checks.
+Tool or server selections and ordinary native grants do not extend hosted access outside the
+home and workspace.
+Hosted commands and policy use the canonical path after symbolic links are resolved. Policy names
+paths below the operator home as `~/<relative path>`. A rule naming a symbolic link does not
+restrict operations that name its canonical target.
+
+Box connects mounts during each process's startup. It does not wait for data or report storage
+readiness. Later mounts keep the publisher's flags; Box adds no restrictions to each arrival.
+Keep selections separate from denied paths, protected programs or credentials, Box state, and
+native filesystem policy. Check the complete rules in the profile reference before adding one.
 
 ## File boundaries and merge rules
 
@@ -945,6 +984,7 @@ host source alone does not update an existing ordinary copy.
 | `kind` | `json` or `toml` when selecting or rewriting structured values |
 | `keep` | Array of key paths to retain, such as `[["theme"], ["spinnerVerbs", "mode"]]`; requires `kind` |
 | `sync` | Copy changed host files on every run; cannot combine with `kind`, `keep`, `set`, or `fill` |
+| `exclude` | File or folder names a folder copy leaves out at any depth, such as `["mcp.json"]`, also on each `sync`; one whole name each, matched without regard to case, no `/` and no `*`, `?`, or `[`; needs `sync = true`; cannot combine with `kind`, `keep`, `set`, or `fill`, and refused for a source that is one file |
 | `fill` | Add missing selected values on every run; requires `keep` and `kind = "json"` or `"toml"`, and cannot have `set` |
 
 Active rows cannot have equal or nested targets. A profile row does not replace an inherited

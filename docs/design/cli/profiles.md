@@ -177,6 +177,12 @@ turns each server that the box can run into an `[mcp.<name>]` table (see [MCP se
 each launcher's cache, environment, and registry hosts. It reports each omitted automatic
 declaration and its reason. Each selected host entry remains in the configuration import.
 
+Incoming mount selections follow a separate path from access grants. The resolver expands
+`filesystem.receive_mounts` for each process without reading the selected directory's contents.
+The compiler preserves those selections in `box.toml`; Core validates their authority and
+connects incoming mounts during each process's startup. No storage watcher or data-readiness
+signal is part of CLI startup. See [incoming mount selections](profile-language.md#incoming-mount-selections).
+
 ### Compile
 
 `box` builds the run's `box.toml` and `policy.dw` (see
@@ -415,7 +421,7 @@ Compared with the merged profile and packs, `box run` made these changes:
 | --- | --- |
 | Set `name` and `box_dir` to the new instance, and `policy` to the run's own `policy.dw`. | Top level. |
 | Set `file-attributes` to the profile's value, or to `true` when `box` does not run as root ([decisions.md](decisions.md#file-times-follow-the-user-id)). | Top level. |
-| Replaced each placeholder with its value, each existing filesystem entry with its real path, dropped each `optional` entry that does not exist, dropped each entry, table, and `{ value, when }` value whose `when` does not hold, and put `value` in place of each other `{ value, when }` table. | Every template field. |
+| Replaced each placeholder with its value, each existing filesystem access entry with its real path, dropped each `optional` entry that does not exist, dropped each entry, table, and `{ value, when }` value whose `when` does not hold, and put `value` in place of each other `{ value, when }` table. | Every template field. |
 | Replaced `program`, `helpers`, and `hosts` with the real file as `command`, set the base `PATH` and `TMPDIR` that the table does not set (with read and write on the default `TMPDIR`, the tool's own folder `tool-tmp/<tool>` in the run's directory), added the interpreter's reads and deny entries and the helpers, added the variables, filesystem, and program folder of each kept tool that the tool's tool pack extends, left out each tool that only a tool pack's `extend` brings in, and put the workspace first in `read`, and in `write`, as far as `[project] access` allows. | Each `[tool.<name>]` that names a `program`. |
 | Set the workspace, put it first in `read` and `write` as far as `[project] access` allows, and added each storage directory. | `[agent]`, `[agent.filesystem]`. |
 | Added an `[mcp.<name>]` table for each server that the packs' `[[mcp-servers]]` rows name and the box can run. | `[mcp]`. |
@@ -457,13 +463,13 @@ work in this order:
    `env` holds the operator's value of a variable that a `pass-secret-env` entry covers, or sets
    such a variable, and it loses `args` when an argument, as written, holds that value, even when a declaration matches, so the agent starts no declared server with it. A profile table with a `type`
    that replaces an entry that keeps environment fields and does not match it adds that to the skip line.
-2. **Check each server.** `box` reads `type`, `command`, `args`, `env`, `url`, `enabled`, and
-   each field the row's `env-var-locations` gives a role. Every other field passes through: it
-   stays in the agent's configuration, `box.toml` never holds it, and it keeps no server out
-   ([decisions.md](decisions.md#a-pack-names-where-its-agents-mcp-servers-are)). An explicit
-   `type` of `stdio` or `http` wins, else `command` means stdio and `url` means http. A server
-   with `enabled = false`, or with a field of the other transport (`url` on stdio, `command`,
-   `args`, or `env` on http), is skipped. A field with a local role on a remote server also
+2. **Check each server.** `box` reads `type`, `command`, `args`, `env`, `url`, `enabled`,
+   `disabled`, and each field the row's `env-var-locations` gives a role. Every other field passes
+   through: it stays in the agent's configuration, `box.toml` never holds it, and it keeps no
+   server out ([decisions.md](decisions.md#a-pack-names-where-its-agents-mcp-servers-are)). An
+   explicit `type` of `stdio` or `http` wins, else `command` means stdio and `url` means http. A
+   server with `enabled = false` or `disabled = true`, or with a field of the other transport
+   (`url` on stdio, `command`, `args`, or `env` on http), is skipped. A field with a local role on a remote server also
    skips it. `Role::is_local` identifies local roles. A field with a remote role on a stdio
    server skips it when `mcp::keys` reads a variable in that field or cannot read it. A field
    with a remote role and no variable passes through
@@ -550,10 +556,11 @@ work in this order:
    `header-references` value with no variable is left to the agent, which sends it as on the
    host ([decisions.md](decisions.md#a-detected-server-carries-no-credential)). Its header name
    is not checked because it never becomes `secret.header`. Header names that carry a variable
-   must contain only letters, digits, and `-`, and must not be empty. A
+   must be RFC 7230 tokens, the rule Core checks `secret.header` by: letters, digits, and
+   `` !#$%&'*+-.^_`|~ ``, and not empty. A
    `header-references` value with a variable must end in one variable written in the
    row's `env-var-syntax`
-   (`${NAME}` for `@box/claude`, `${NAME}` or `$NAME` for `@box/pi`), and the text before it becomes
+   (`${NAME}` for `@box/claude` and `@box/kiro`, `${NAME}` or `$NAME` for `@box/pi`), and the text before it becomes
    `secret.prefix`. A reference can
    include a literal `:-default`, except in a form with no closing text, such as `$NAME`. If the variable is unset, the reference creates no credential
    binding; the harness uses the fallback in its own configuration. A variable that a route or a

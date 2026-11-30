@@ -35,15 +35,15 @@ scheme determines how Box reads and uses the secret.
 | A process in the box gets | A placeholder in `NAME` | Placeholder `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` | The same placeholder AWS keys |
 | The gateway | Swaps the placeholder for the secret | Signs the request with SigV4 | Signs with SigV4, with a [warning](../user/egress.md#credential-sources) that it uses the ambient identity |
 | Where the secret goes | A header, HTTP basic auth, or a query parameter | The SigV4 headers | The SigV4 headers |
-| The response | Every copy of the secret is redacted | Not scanned | Not scanned |
+| The response | Every copy of the secret in an HTTP reply, and in a WebSocket's `101`, is redacted | Not scanned | Not scanned |
 | The usual failure | A request without the placeholder gets a 403 | The host names no AWS service and region | The chain resolves no credentials |
 
 An HTTP MCP server, `[mcp.<name>] type = "http"`, takes the same `secret` keys. Its credential uses
 the same route, and everything on this page applies to it as described in [the `[mcp.<name>]`
 table](../user/mcp.md).
 
-Box accepts the `env://` and `aws://` schemes, and a scheme that a `[secret-source.<scheme>]` table
-declares. A route that names any other scheme is refused when the configuration loads. See [a
+Box accepts the `env://`, `aws://`, and `credsd://` schemes, and a scheme that a
+`[secret-source.<scheme>]` table declares. A route that names any other scheme is refused when the configuration loads. See [a
 credential the box can't deliver is refused at
 load](./decisions.md#an-undeliverable-credential-is-refused-at-load).
 
@@ -136,6 +136,50 @@ flowchart LR
 The vault rejects empty secrets, whitespace-only secrets, and secrets containing control characters
 when it reads them. Every source must pass this check. See [an unusable secret value is
 unrepresentable](./decisions.md#an-unusable-secret-value-is-unrepresentable).
+
+## `credsd://`: credentials from the daemon
+
+A `credsd://NAME` route reads one credential from the credsd daemon, by its name in `creds list`,
+over the daemon's Unix socket. `secret.type` says what kind of credential it is, and
+[a credsd route declares its credential type](./decisions.md#a-credsd-route-declares-its-credential-type)
+states why the configuration names it rather than Box asking the daemon.
+
+| | `secret.type = "aws"`, or none | `secret.type = "token"` |
+|---|---|---|
+| Box reads it | On each request, as `aws://` | When the vault opens, and again near the expiry the daemon names |
+| A process in the box gets | Placeholder AWS keys | A placeholder in `secret.env`, or nothing with `secret.inject = "always"` |
+| The gateway | Signs the request with SigV4 | Attaches the token at the route's placement |
+| Takes `placement`, `header`, `prefix`, `param`, `inject`, `phantom_prefix`, `secret.env` | No | Yes, as `env://` |
+
+A token route reads the token before the workload starts. If the daemon names an expiry, the first
+request near or past it reads the token again, and the workload keeps the same placeholder; a token
+with no expiry is held for the run, as a declared secret source holds its secret
+([a credsd token is read at startup and again near its expiry](./decisions.md#a-credsd-token-is-read-at-startup-and-near-its-expiry)).
+A refresh before expiry runs in the background while requests keep the old token; after expiry,
+concurrent requests wait for one shared refresh. A failed refresh keeps serving the old token until
+it expires, and only then refuses the request. Box waits longer after each failed refresh, from 1
+to 10 seconds, so a failing daemon is not called on every request. Each response is
+scrubbed with the token its request carried, even after another request has refreshed it. Two
+routes can read one token under two placeholder variables, with one read for each variable. A
+`token_type` other than `Bearer` is refused, because Box cannot make a DPoP proof.
+
+`secret.env` is stable, not experimental. It only names the variable that holds a placeholder, and
+it runs no program. The `[experimental-features] secret-sources` switch guards a
+`[secret-source.<scheme>]` table, which runs a host program outside every sandbox. A record that
+holds `secret.env` still stores its own record version, so an older build refuses it.
+
+Before either read, the credential preflight lists the caller's credentials once and checks that
+each named one exists with the kind its routes name. A telemetry target always signs, so it needs a
+`session_credentials` credential. A route with no `secret.type` warns with `B0214`.
+
+Three limits stay, each with a follow-up. `policy generate-schema` cannot read a credsd secret,
+because its backend has no credsd source, so it refuses that server by name. A token route with no
+placeholder logs an advisory line on each request, as an `env://` route with `inject = "always"`
+does. With `basic_auth`, response redaction matches only the whole `user:password` credential.
+
+A credsd plugin, a `[secret-source]` table that runs `creds get`, could later replace the built-in
+token reader. Today a plugin reads text once, can't say which kind of credential it returned, and
+runs with a stripped environment that must be told where the socket is.
 
 ## At startup
 
@@ -290,7 +334,9 @@ reads that profile's static keys, `credential_process`, assume-role, or web iden
 ambient `AWS_*` keys or instance metadata, and a missing profile is refused rather than falling
 through to the ambient identity. The worker owns a current-thread runtime and a refresh
 cache keyed by profile: it serves a cached credential while valid, resolves again near expiry, and
-on a failed refresh serves a still-valid cached one rather than dropping it. Each resolve is bounded
+on a failed refresh serves a still-valid cached one rather than dropping it. When the host was
+restored from a snapshot or cloned since a resolve, the cache drops that credential and resolves
+again, because the old one belongs to the identity of the machine that took the snapshot. Each resolve is bounded
 by a timeout, so a stuck `credential_process` helper cannot wedge the worker. The identity each form
 signs with, the SSO exclusion, and the writable-`~/.aws` cost are stated in
 [the decision](./decisions.md#a-bare-aws-resolves-the-default-credential-chain); the operator view is
@@ -344,7 +390,7 @@ instead. With `always`, a plain `git ls-remote` works.
 | No process in a box can read a real `env://` or `aws://` secret | A secret an operator writes into an `env` table |
 | A secret goes only to its route's destinations | A credential file a filesystem grant exposes, such as `~/.aws/credentials`. See [containment](./containment.md) |
 | A secret goes only over TLS, except to `host.box.internal` | Keeping one route from one process in the box. Every process gets every route. |
-| A copy of an `env://` secret in a response is redacted | A server that returns the secret in a form the scrub can't match, for example re-encoded |
+| A copy of an `env://` secret in a response is redacted | A server that returns the secret in a form the scrub can't match, for example re-encoded, or inside a [WebSocket](./egress.md#websocket) message after its `101` |
 | A request goes out only if policy permits it | What a permitted request does with the credential at the server |
 
 ## Failures

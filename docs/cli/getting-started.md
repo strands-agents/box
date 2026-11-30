@@ -19,17 +19,20 @@ listen only on localhost.
 
 - An AWS account that can call Claude models on Amazon Bedrock, and an AWS profile for it on this
   machine. If the model refuses you, [Every model request fails with 403](../../resources/packs/bedrock/README.md#every-model-request-fails-with-403)
-  lists what an account needs.
+  lists what an account needs. With a claude.ai Pro or Max plan instead, you need neither AWS nor
+  the AWS CLI: in step 2, make the profile as
+  [`@box/claude-subscription`](../../resources/packs/claude-subscription/README.md) shows, then
+  skip step 3.
 
 ## 1. Install Box
 
 Download the installer and run it:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/strands-agents/box/main/install.sh | BOX_VERSION=0.3.0-preview.1 sh
+curl -fsSL https://raw.githubusercontent.com/strands-agents/box/main/install.sh | sh
 ```
 
-It installs the `0.3.0-preview.1` release, puts `box` on your `PATH`, and ends with example next
+It installs the latest stable release, puts `box` on your `PATH`, and ends with example next
 steps. Usage telemetry is on by default, and the installer says how to turn it off
 ([Usage telemetry](../../CLI_TELEMETRY.md)).
 
@@ -38,7 +41,7 @@ earlier ones set. Check that `box` runs:
 
 ```console
 $ box --version
-box 0.3.0-preview.1
+box 0.3.0
 ```
 
 If the installer stops instead, it says why. [Install Box](install.md) covers what it adds,
@@ -56,7 +59,9 @@ box profile create claude --with bedrock
 `box` asks for the region, how the box signs in to Bedrock, whether to bring in your MCP servers
 and hooks, and the policy. Press Enter to accept each default: `us-west-2`, your AWS credentials
 (`aws`), no MCP servers or hooks, and the Open policy, which lets the agent search the web and read
-docs. If your Claude Code settings or your shell
+docs. To pick another region, type part of its name to narrow the list of regions that serve
+Bedrock, then press Tab or Enter on the highlighted one. For a region that isn't listed, type its full
+name and press Enter twice. If your Claude Code settings or your shell
 (`AWS_REGION` or `AWS_DEFAULT_REGION`) already name a region, `box` doesn't ask, and the Review
 tab lists it under **DETECTED OPTIONS**. To pick another policy later, see
 [Pick the agent's policy](starters.md#pick-the-agents-policy).
@@ -113,7 +118,9 @@ eval "$(aws configure export-credentials --format env)"
 ```
 
 The keys end with the sign-in session, so run this again in each new terminal and after you sign
-in again. [Which AWS profiles work](profiles-reference.md#aws-credentials) is in the reference. To
+in again. To skip the export, keep the sign-in in
+[the credentials daemon](credentials.md#the-credentials-daemon) instead.
+[AWS credentials](credentials.md#aws-credentials) says which AWS profiles work. To
 sign in with a Bedrock API key instead, see
 [Sign in with a Bedrock API key](../../resources/packs/bedrock/README.md#sign-in-with-a-bedrock-api-key).
 

@@ -1,8 +1,8 @@
 # Install Box
 
-The installer downloads a Box release from `strands-agents/box` on GitHub, checks it, and puts
-`box` on your `PATH`. On macOS, the checks include Apple's signing and notarization. To build
-`box` yourself instead, see [Build from source](#build-from-source).
+Install Box with [Homebrew](#install-with-homebrew), or with the installer. Each downloads a Box
+release from `strands-agents/box` on GitHub, checks it, and puts `box` on your `PATH`. To build
+`box` yourself, see [Build from source](#build-from-source).
 
 ## Requirements
 
@@ -20,18 +20,27 @@ neither.
 
 ## Install
 
-The first release of `box` is a pre-release, so name it in `BOX_VERSION`:
+Install `box` with Homebrew:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/strands-agents/box/main/install.sh | BOX_VERSION=0.3.0-preview.1 sh
+brew install --cask strands-agents/tap/box
 ```
 
-Example output on a Mac:
+[Install with Homebrew](#install-with-homebrew) says what this adds and how to upgrade and
+uninstall.
+
+Or download the installer and run it:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/strands-agents/box/main/install.sh | sh
+```
+
+Example output of the installer on a Mac:
 
 ```text
-Downloading box-cli-v0.3.0-preview.1-aarch64-apple-darwin.tar.gz...
+Downloading box-cli-v0.3.0-aarch64-apple-darwin.tar.gz...
 Verified checksum, archive, and Apple signature
-Installed box 0.3.0-preview.1.
+Installed box 0.3.0.
 Added box to $PATH in /Users/you/.zshrc
 Open a new terminal, or run: export PATH="$HOME/.local/bin:$PATH"
 
@@ -57,7 +66,7 @@ Open a new terminal as it says, and check that `box` runs:
 
 ```console
 $ box --version
-box 0.3.0-preview.1
+box 0.3.0
 ```
 
 The installer checks the download before it changes your installed release. If a check fails,
@@ -86,21 +95,21 @@ on Linux.
 
 ## Upgrade or choose a version
 
-To install another release, run the installer again with its number in `BOX_VERSION`:
+To upgrade to the latest release, run the install command again. To install another release, run
+the installer again with its number in `BOX_VERSION`:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/strands-agents/box/main/install.sh | BOX_VERSION=0.3.0-preview.2 sh
+curl -fsSL https://raw.githubusercontent.com/strands-agents/box/main/install.sh | BOX_VERSION=0.3.1 sh
 ```
 
-It switches `current` to that release, prints `Updated box 0.3.0-preview.1 to 0.3.0-preview.2.`,
+It switches `current` to that release, prints `Updated box 0.3.0 to 0.3.1.`,
 and then shows the same welcome as a first install. When you have that release already, it prints
-`box 0.3.0-preview.2 is already installed.` and keeps your release, without the welcome. If you installed with any
+`box 0.3.1 is already installed.` and keeps your release, without the welcome. If you installed with any
 of the other [installer variables](#installer-variables), set them again.
 
 Without `BOX_VERSION`, the installer takes the latest stable release. A pre-release, such as
 `0.3.0-preview.1` or `0.3.0-linux-preview.1`, is never the latest, so the installer picks one only
-when `BOX_VERSION` names it. Until a stable release includes `box`, the installer can't find one on
-its own, and it stops and tells you to set `BOX_VERSION`.
+when `BOX_VERSION` names it.
 
 A release with no `box` archive for your computer stops the installer, which names the archive it
 couldn't find. Releases before `0.3.0-preview.1` have no `box` archive at all.
@@ -128,7 +137,7 @@ macOS, a release that isn't signed by the Box publisher, such as a fork's own bu
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/strands-agents/box/main/install.sh |
-  BOX_GITHUB_REPO=your-account/box BOX_ALLOW_UNSIGNED=1 BOX_VERSION=0.3.0-preview.1 sh
+  BOX_GITHUB_REPO=your-account/box BOX_ALLOW_UNSIGNED=1 sh
 ```
 
 `BOX_ALLOW_UNSIGNED=1` skips Apple's signature and Gatekeeper checks, and the installer says so
@@ -140,11 +149,63 @@ binary version.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/strands-agents/box/main/install.sh |
-  BOX_NO_MODIFY_PATH=1 BOX_VERSION=0.3.0-preview.1 sh
+  BOX_NO_MODIFY_PATH=1 sh
 ```
 
 This leaves your shell's startup files alone, so put `~/.local/bin` on your `PATH` in your own
 setup.
+
+## Install with Homebrew
+
+On macOS and Linux, install `box` from the
+[Strands Homebrew tap](https://github.com/strands-agents/homebrew-tap):
+
+```sh
+brew install --cask strands-agents/tap/box
+```
+
+This adds the tap, trusts the `box` cask, and puts `box` in Homebrew's `bin` folder. For Linux, see
+[Linux requirements](../user/linux-requirements.md). To install by the short name `box`, see the
+tap's [Install by short name](https://github.com/strands-agents/homebrew-tap#install-by-short-name).
+
+`box` keeps a box from changing the release folder of the `box` you run, in Homebrew's Caskroom,
+but not the rest of Homebrew's prefix. The default prefix (`/opt/homebrew`, `/usr/local`, or
+`/home/linuxbrew/.linuxbrew`) is outside your home, so a write rule over your home doesn't reach
+it. A prefix inside your home, such as `~/.linuxbrew`, is reached by such a rule too. Either way,
+keep your write grants and `permit` rules out of `$(brew --prefix)`
+([Keep write rules narrow](policies.md#keep-write-rules-narrow)).
+
+Check that `box` runs:
+
+```console
+$ box --version
+box 0.3.1
+```
+
+`box` sends usage telemetry. To opt out, run `box telemetry off`.
+[Usage telemetry](../../CLI_TELEMETRY.md) says what it sends. Next,
+[create a Claude Code profile](getting-started.md#2-create-a-claude-code-profile), and skip that
+page's install step.
+
+### Upgrade with Homebrew
+
+```sh
+brew update
+brew upgrade --cask box
+```
+
+The cask follows Box's stable releases and skips pre-releases. A new release reaches the tap when
+the tap's bump pull request for it is merged. The installer variables, such as `BOX_VERSION`, don't
+apply.
+
+### Uninstall with Homebrew
+
+```sh
+brew uninstall --cask box
+```
+
+This removes `box` and its release files. Your profiles, packs, storage, and run records stay in
+`~/.strands/box`. To remove them too, delete that folder.
 
 ## Build from source
 
@@ -183,7 +244,7 @@ from `# >>> Box PATH >>>` to `# <<< Box PATH <<<`. For fish, delete
 
 | Variable | What it does |
 | --- | --- |
-| `BOX_VERSION` | The release to install, such as `0.3.0-preview.1` or its tag `v0.3.0-preview.1`. Without it, the latest stable release. |
+| `BOX_VERSION` | The release to install, such as `0.3.0` or its tag `v0.3.0`. Without it, the latest stable release. |
 | `BOX_GITHUB_REPO` | The public GitHub repository that supplies releases, as `owner/repo`. Without it, `strands-agents/box`. |
 | `BOX_ALLOW_UNSIGNED` | `1` skips Apple's signature and Gatekeeper checks on macOS. It has no effect on Linux. |
 | `BOX_NO_MODIFY_PATH` | `1` leaves your shell's startup files alone. |
