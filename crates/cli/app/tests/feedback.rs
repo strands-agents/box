@@ -178,7 +178,28 @@ fn the_list_numbers_drafts_oldest_first_and_show_prints_what_would_be_sent() {
     assert_eq!(body["schema_version"], 1);
     assert_eq!(body["source"], "agent");
     assert_eq!(body["fingerprint"].as_str().unwrap().len(), 16);
-    assert_eq!(body["installation_id"].as_str().unwrap().len(), 36);
+    // The report carries an ID of its own, made once, and never the one that telemetry sends.
+    let id = body["feedback_id"].as_str().unwrap().to_owned();
+    assert_eq!(id.len(), 36);
+    assert!(body.get("installation_id").is_none());
+    let box_home = home.directory.path().join(".strands/box");
+    assert_eq!(
+        std::fs::read_to_string(box_home.join("feedback/id"))
+            .unwrap()
+            .trim(),
+        id
+    );
+    assert!(
+        !box_home.join("installation.toml").exists(),
+        "feedback makes no telemetry ID"
+    );
+    let (_, again, _) = home.run(&["show", "1"]);
+    let again: Value = serde_json::from_str(printed_body(&again)).unwrap();
+    assert_eq!(
+        again["feedback_id"],
+        id.as_str(),
+        "the ID is the same on every report"
+    );
     assert_eq!(body["box"]["os"], std::env::consts::OS);
     assert!(body.get("denial").is_none(), "{shown}");
 

@@ -11,7 +11,7 @@ use strands_box_cli_feedback::{
 };
 
 use super::{Launcher, RUNS, answer_yes, create_real_directory};
-use crate::{Error, InstallationId};
+use crate::Error;
 
 const ENDPOINT: &str = "BOX_FEEDBACK_ENDPOINT";
 /// The largest body the service takes, in bytes.
@@ -148,6 +148,58 @@ impl Launcher {
         homes
     }
 
+    /// The random ID that this installation's reports carry, made on first use. It is not the ID
+    /// that telemetry sends, so the service can limit reports from one installation and cannot
+    /// join a report to that installation's telemetry.
+    fn feedback_id(&self) -> Result<String, Error> {
+        use std::io::Read as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let folder = self.host.box_home.join("feedback");
+        let path = folder.join("id");
+        let is_id = |text: &str| {
+            text.len() == 36
+                && text.bytes().enumerate().all(|(at, byte)| match at {
+                    8 | 13 | 18 | 23 => byte == b'-',
+                    _ => byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase(),
+                })
+        };
+        if let Ok(saved) = std::fs::read_to_string(&path)
+            && is_id(saved.trim())
+        {
+            return Ok(saved.trim().to_owned());
+        }
+        let mut bytes = [0_u8; 16];
+        let random = Path::new("/dev/urandom");
+        std::fs::File::open(random)
+            .and_then(|mut source| source.read_exact(&mut bytes))
+            .map_err(io("read", random))?;
+        // The version and variant bits of a random UUID.
+        bytes[6] = (bytes[6] & 0x0f) | 0x40;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        let id = format!(
+            "{}-{}-{}-{}-{}",
+            &hex[..8],
+            &hex[8..12],
+            &hex[12..16],
+            &hex[16..20],
+            &hex[20..]
+        );
+        create_real_directory(
+            &folder,
+            super::box_home_base(&self.host.home, &self.host.box_home),
+        )?;
+        let _ = std::fs::remove_file(&path);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .and_then(|mut file| file.write_all(format!("{id}\n").as_bytes()))
+            .map_err(io("write", &path))?;
+        Ok(id)
+    }
+
     fn feedback_drafts(&self) -> Result<Vec<Draft>, Error> {
         let queue = self.feedback_queue();
         let expired = expire(&queue, SystemTime::now());
@@ -216,16 +268,14 @@ impl Launcher {
                 "this draft can't be sent as it is: {problem}; fix it with box feedback edit"
             )));
         }
-        let home = self.installation_dir().ok_or(Error::NoHome)?;
-        let installation = InstallationId::load_or_create(&home)
-            .map_err(io("read", &home.join("installation.toml")))?;
+        let id = self.feedback_id()?;
         let homes = self.feedback_homes();
         let mut report = draft["report"].as_object().cloned().unwrap_or_default();
         home_as_tilde(&mut report, &homes);
         without_controls(&mut report);
         let mut value = json!({
             "schema_version": 1,
-            "installation_id": installation,
+            "feedback_id": id,
             "source": "agent",
             "created_at_ms": draft["created_at_ms"].as_u64().unwrap_or_default(),
             "fingerprint": fingerprint(&report),

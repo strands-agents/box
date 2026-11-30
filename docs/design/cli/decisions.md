@@ -1987,8 +1987,8 @@ other command and no background work sends a report. [Feedback reports](feedback
 steps.
 
 **Rejected.** The agent posts the report itself, with `curl` from the box: no person reads it
-first, each policy needs a permit for the feedback host, and the agent cannot read the
-installation ID. `send --yes` for scripts: an agent that reaches a shell outside the box could
+first, each policy needs a permit for the feedback host, and the agent cannot read the ID that a
+report carries. `send --yes` for scripts: an agent that reaches a shell outside the box could
 approve its own report. One question for every waiting draft: the operator approves text that
 they did not read.
 
@@ -2024,14 +2024,14 @@ it concerns another file.
 A feedback report goes to its own address, and no telemetry event holds any part of one.
 [Usage telemetry](../../../CLI_TELEMETRY.md) promises no paths and no command text, and a report can
 hold both. `BOX_TELEMETRY` and `DO_NOT_TRACK` do not change feedback, because each report is sent
-by hand. A report carries the installation ID, so the service can limit reports from one
-installation.
+by hand. A report carries a random ID of its own, kept in `feedback/id`, so the service can limit
+reports from one installation and cannot join a report to that installation's telemetry.
 
 **Rejected.** A feedback field on `/box/ping`: it breaks the promise that `CLI_TELEMETRY.md`
 makes, and it sends without a question.
 
-**Cost.** A second service route, bucket, and retention rule to run. The shared installation ID
-lets the service join a report to that installation's telemetry.
+**Cost.** A second service route, bucket, and retention rule to run. The service cannot read a
+report beside that installation's usage.
 
 ## Corpus
 

@@ -31,7 +31,7 @@ report in full before it leaves your machine.
 | What | Detail |
 | --- | --- |
 | The agent's report | A kind (`refusal`, `confusing_error`, `missing_guidance`, `tool_differs`, or `other`), whether the agent got past the problem, a title, what it was trying to do, what it tried, and what Box said. It can add its guess at the cause and what would have helped. Each field has a length limit. A report over a limit is not cut: `box feedback` will not send it until you shorten it. From a report that breaks a rule, `box` keeps only these fields. |
-| Installation ID | The random ID in `~/.strands/box/installation.toml`, the same one usage telemetry sends. |
+| Feedback ID | A random ID in `~/.strands/box/feedback/id`, made the first time you look at a report. It is not the ID that usage telemetry sends, so a report cannot be matched to your telemetry. The service uses it to limit how many reports one installation sends. |
 | Build | The `box` version, and the operating system and processor type. |
 | Fingerprint | A short hash of the kind and of what Box said, so the team can group reports of one problem. |
 | When | The time the agent drafted the report. |

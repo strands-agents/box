@@ -90,7 +90,7 @@ repeat on it, or saves an edit. It is never the time the agent wrote.
 | Field | Source |
 | --- | --- |
 | `report` | The agent's fields, after the checks above and any edit by the operator. |
-| `installation_id` | `~/.strands/box/installation.toml`, the ID that telemetry also sends. |
+| `feedback_id` | A random ID in `feedback/id` in the Box home, made on first use. It is not the installation ID that telemetry sends, so the service can limit reports from one installation and cannot join a report to that installation's telemetry. |
 | `box` | The `box` version, and the operating system and processor type. |
 | `fingerprint` | The first 16 hex characters of SHA-256 over the kind and what Box said, lowercased with runs of spaces joined. |
 | `created_at_ms`, `seen` | When the agent wrote the file, and how many times it drafted this problem when more than once. |
