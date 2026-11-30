@@ -973,7 +973,11 @@ impl HostedBox {
             },
             capabilities,
             // The box every request is judged as, taken from the root this process opened.
-            telemetry::EgressDecisionInterceptor::over(egress_policy, Arc::clone(&recorder)),
+            telemetry::EgressDecisionInterceptor::over_reporting(
+                egress_policy,
+                Arc::clone(&recorder),
+                Arc::clone(&catalogs),
+            ),
             Box::new(telemetry::EgressDecisionRecorder::over(Arc::clone(
                 &recorder,
             ))),
@@ -1130,6 +1134,7 @@ impl HostedBox {
             protected_sources,
             std::sync::Arc::clone(approved.commands()),
             std::sync::Arc::clone(approved.installation()),
+            approved.hosted_mount_roots(),
         )?;
         BoxLive::publish(root, proxy_port)?;
         let published = PublishedRecord(root.clone());
