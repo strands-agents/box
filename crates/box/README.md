@@ -139,17 +139,27 @@ one. A directory entry is recursive, and a file entry is exact. `write` does not
 is the residual: a writable bind reads there, and the startup disclosure says so on that entry's
 line.
 
-In `box.toml`, the separate `filesystem.receive_mounts` array selects paths where the agent, a tool,
-or a local MCP server would receive externally attached filesystems. Each process has its own
-array, and listing a path grants no filesystem access. Linux requires no additional experimental
-setting, but this build still rejects nonempty arrays because incoming mount forwarding is
-unavailable. On Linux, an empty or omitted array leaves ordinary filesystem behavior unchanged.
+On Linux, `filesystem.receive_mounts` in `box.toml` selects directories where the agent, a tool,
+or a local MCP server receives host-mounted filesystems. Each process has its own selection.
+Selection adds no native grant or hosted policy permission. The agent needs whole-directory read,
+write, and execution grants; tools and servers need read and write grants under their existing
+execution rules.
+Box rejects intersecting denied or protected paths and incompatible native filesystem policy.
 
-On macOS, any `receive_mounts` key rejects configuration loading, including an explicit empty
-array. Omit the key on macOS. Both platform refusals happen before Box creates state or starts a
-workload. The removed `[experimental-features] linux-storage-mounts` key is also an error, including
-when `false`. See [incoming mount declarations](../../docs/user/config.md#incoming-mount-declarations)
-for the per-process path checks.
+For Shell and Monty, see [hosted filesystem roots](../../docs/user/config.md#hosted-filesystem-roots).
+That section defines which selections extend hosted access, the required path spelling, and the
+separate policy and protected-path checks.
+
+Each selected directory must already be a dedicated mount point connected to an upstream publisher.
+Box verifies the approved directory identity and prepares the receiving connection before the process
+starts. Linux delivers later mounts directly. Future arrivals keep the trusted publisher's options;
+Box does not add restrictions to them. No experimental feature flag is required.
+
+An empty or omitted selection keeps private mount behavior on Linux. On macOS, any `receive_mounts`
+key rejects configuration loading, including an empty array. The removed
+`[experimental-features] linux-storage-mounts` key is an error at either value. See
+[incoming mount declarations](../../docs/user/config.md#incoming-mount-declarations) for setup
+requirements and the permission contract.
 
 Without experimental native filesystem policy, no `fs:*` decision records these operations, so the box prints each grant
 on stderr when it starts. A grant that would expose the box's own directory is refused, which
@@ -387,7 +397,7 @@ secret.ref   = "aws://prod"
 | `protocol` | `http` | What the destination speaks. `mcp` makes the gateway parse JSON-RPC frames and raise `mcp:call`; `http` is an ordinary request. |
 | `secret.ref` | required unless a backend is declared | `env://NAME`, `aws://profile` (static keys), a bare `aws://` (the AWS default credential chain), `credsd://credential` (a credential the credsd daemon serves by that name), or a reference in a scheme that a `[secret-source.<scheme>]` table declares. No other scheme. See below. Beside a backend it must be `env://`, and it is phantom-only: the box provisions the placeholder and strips it, and never injects the real destination credential (the backend handles the destination's auth). |
 | `secret.env` | `NAME` for `env://NAME` | The workload variable that holds the phantom. Required with a declared scheme. With `env://NAME` it is optional and equals `NAME`. Optional with a credsd token; without it the token route needs `secret.inject = "always"`. A signed route and a backend `auth` take none. Two entries with one variable and different references are refused. |
-| `secret.type` | `aws`, with a warning | `credsd://` only: `aws` signs in the boundary, and `token` attaches the credential's access token, read once at start, behind a phantom, with the placement keys of an `env://` route. Refused with every other scheme. A token route needs `secret.env` or `secret.inject = "always"`. |
+| `secret.type` | `aws`, with a warning | `credsd://` only: `aws` signs in the boundary, and `token` attaches the credential's access token behind a phantom and refreshes it near expiry. It accepts the placement keys of an `env://` route. Refused with every other scheme. A token route needs `secret.env` or `secret.inject = "always"`. |
 | `backends.url` | — | A single backend this destination re-routes to, as `scheme://host[:port][/prefix]` (`https` or `http`; a path prefix is allowed, a query or fragment is not). Box dials the backend, presents the backend host (SNI, certificate, and `Host`), prepends the `url`'s path prefix to the agent's path, and keeps the original destination and path in policy and audit. At most one. |
 | `backends.auth.ref` | — | `env://NAME`, or a reference in a declared scheme, for the backend's own token. The box attaches it (no phantom; it takes `backends.auth.header`, `backends.auth.placement`, `backends.auth.prefix`, `backends.auth.param`, but no `env`, `inject`, or `phantom_prefix`). A signed (`aws://` or `credsd://`) auth is refused, and an auth needs an `https` backend. |
 | `secret.placement` | `header` | Where the credential lands: `header`, `basic_auth`, or `query_param`. |

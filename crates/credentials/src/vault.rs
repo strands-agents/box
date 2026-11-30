@@ -1,11 +1,12 @@
 //! The tenant-keyed [`Vault`] for credential attachment and response redaction.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::attach::{Attachment, Inbound, Outbound, Redactions};
 use crate::config::MissingRoutePolicy;
 use crate::model::RouteKind;
-use std::sync::Arc;
+use crate::rotating::{CachedToken, Clock, RotatingToken, TokenSource};
 
 use crate::sources::{
     AmbientFallbackPolicy, AwsCredentialProvider, CREDSD_SCHEME, CredsdClient, credsd_access_token,
@@ -26,6 +27,48 @@ pub(crate) const CMD_SCHEME: &str = "cmd";
 /// The deferred-mint scheme an operator config could once name.
 pub(crate) const OAUTH2_SCHEME: &str = "oauth2";
 
+/// Bindings of one credsd reference share its current acquisition within this vault.
+#[derive(Clone)]
+enum BoundSecret {
+    Fixed(Secret),
+    Rotating(Arc<RotatingToken>),
+}
+
+impl BoundSecret {
+    fn attach(
+        &self,
+        inject: &InjectMode,
+        attachment: &mut Attachment,
+        paired: bool,
+    ) -> Result<Option<ResponseRedactor>> {
+        let acquired;
+        let secret = match self {
+            Self::Fixed(secret) => secret,
+            Self::Rotating(_) if !paired => {
+                return Err(CredentialError::Credential(
+                    "a rotating credential requires a paired response redactor".into(),
+                ));
+            }
+            Self::Rotating(token) => {
+                acquired = token.acquire()?;
+                acquired.as_ref()
+            }
+        };
+        Ok(attach_fixed(secret, inject, attachment, paired))
+    }
+}
+
+/// Attach `secret`, with a scrubber for it when the caller keeps one.
+fn attach_fixed(
+    secret: &Secret,
+    inject: &InjectMode,
+    attachment: &mut Attachment,
+    paired: bool,
+) -> Option<ResponseRedactor> {
+    crate::legs::attach_secret(inject, secret.as_str(), attachment);
+    paired.then(|| ResponseRedactor::new(secret))
+}
+
 /// One resolved opaque binding: the secret, how it attaches, and the phantom standing in for it.
 pub(crate) struct OpaqueBinding {
     /// How the real secret attaches to the outbound request.
@@ -34,7 +77,7 @@ pub(crate) struct OpaqueBinding {
     harness: InjectMode,
     /// The resolved secret, wiped on drop and validated at construction
     /// (docs/design/decisions.md#an-unusable-secret-value-is-unrepresentable).
-    secret: Secret,
+    secret: BoundSecret,
     /// The phantom minted to stand in for this secret.
     phantom: PhantomToken,
     /// How strictly `swap_phantom` checks the placeholder before it attaches the secret.
@@ -42,25 +85,17 @@ pub(crate) struct OpaqueBinding {
 }
 
 impl OpaqueBinding {
-    /// How the real secret attaches to the outbound request.
-    pub(crate) fn inject(&self) -> &InjectMode {
-        &self.inject
+    pub(crate) fn attach(
+        &self,
+        attachment: &mut Attachment,
+        paired: bool,
+    ) -> Result<Option<ResponseRedactor>> {
+        self.secret.attach(&self.inject, attachment, paired)
     }
 
     /// Where the harness placed the phantom, so it can be recognised and stripped.
     pub(crate) fn harness(&self) -> &InjectMode {
         &self.harness
-    }
-
-    /// The resolved plaintext. `pub(crate)` and nothing more, so no accessor for it exists
-    /// outside the crate.
-    pub(crate) fn secret(&self) -> &str {
-        self.secret.as_str()
-    }
-
-    /// The resolved secret itself, for the response leg's scan.
-    pub(crate) fn secret_value(&self) -> &Secret {
-        &self.secret
     }
 
     /// The phantom minted to stand in for this secret (non-secret, unguessable).
@@ -90,25 +125,12 @@ impl std::fmt::Debug for OpaqueBinding {
 
 /// One resolved box-owned binding: the real secret and where the box attaches it. No phantom is
 /// minted, because the workload never presents a placeholder for it.
-pub(crate) struct BoxOwnedBinding {
+struct BoxOwnedBinding {
     /// How the real secret attaches to the outbound request.
     inject: InjectMode,
-    /// The resolved secret, wiped on drop and validated at construction.
+    /// The resolved secret, wiped on drop and validated at construction. A box-owned route never
+    /// reads a credsd token, so it holds a fixed secret.
     secret: Secret,
-}
-
-impl BoxOwnedBinding {
-    pub(crate) fn inject(&self) -> &InjectMode {
-        &self.inject
-    }
-
-    pub(crate) fn secret(&self) -> &str {
-        self.secret.as_str()
-    }
-
-    pub(crate) fn secret_value(&self) -> &Secret {
-        &self.secret
-    }
 }
 
 impl std::fmt::Debug for BoxOwnedBinding {
@@ -152,8 +174,7 @@ pub struct Vault {
     strip: Vec<(DestinationPattern, StripBinding)>,
     /// destination pattern → the structured AWS config a signed route signs with.
     signed_aws: Vec<(DestinationPattern, SignedAwsRoute)>,
-    /// The backend, retained because a signed route resolves its credentials per request (they
-    /// expire), unlike an opaque secret which is resolved once at open.
+    /// The backend that resolves fixed secrets at open.
     backend: Backend,
     /// Whether a signed route may fall back to the ambient AWS provider chain when it declares no
     /// scoped profile. Held here because the resolve happens per request, so the policy has to outlive
@@ -166,7 +187,7 @@ pub struct Vault {
     aws_provider: Arc<dyn AwsCredentialProvider>,
     /// The acquisition-audit sink. Every resolve emits one record through it, success or
     /// failure; the default discards, since the shared L2 lane does not exist yet.
-    emitter: Box<dyn crate::Emitter>,
+    emitter: Arc<dyn crate::Emitter>,
     /// The resolved absolute `credsd` socket a `credsd://` route connects to, retained because the
     /// resolve happens per request. `Some` only when a `credsd://` route was declared.
     credsd_socket: Option<PathBuf>,
@@ -221,7 +242,7 @@ impl Vault {
             backend,
             ambient_policy,
             aws_provider,
-            emitter,
+            emitter: Arc::from(emitter),
             credsd_socket: None,
         };
         // A `credsd://` route needs a socket, resolved and validated absolute once here — a relative
@@ -244,7 +265,7 @@ impl Vault {
         let mut minted: Vec<(Locator, String, PhantomToken)> = Vec::new();
         // Each `credsd://` token this open read, keyed by its reference, so every route that names
         // one token reads it once.
-        let mut credsd_tokens: Vec<(Locator, Secret)> = Vec::new();
+        let mut credsd_tokens: Vec<(Locator, BoundSecret)> = Vec::new();
 
         // Mint a unique phantom, failing closed on a vault-wide collision. The caller records the
         // per-destination `phantoms` mapping, so a shared phantom is recorded at each host it serves.
@@ -394,12 +415,12 @@ impl Vault {
     /// Classify a secret resolution: `Ok(Some)` is a resolved secret, `Ok(None)` a soft miss under
     /// the skip policy (recorded in `skipped`), and `Err` a hard failure. Shared by the opaque and
     /// box-owned routes, which both resolve a real secret.
-    fn classify_resolve(
-        result: Result<Secret>,
+    fn classify_resolve<T>(
+        result: Result<T>,
         route: &RouteSpec,
         missing: MissingRoutePolicy,
         skipped: &mut Vec<Skipped>,
-    ) -> Result<Option<Secret>> {
+    ) -> Result<Option<T>> {
         match result {
             Ok(secret) => Ok(Some(secret)),
             // A genuinely absent secret is the one soft failure — unless the caller asked for no soft
@@ -443,77 +464,78 @@ impl Vault {
         Ok(())
     }
 
-    /// Resolve one opaque route's secret, reading a `credsd://` token once for every route that names it:
-    /// the first route reads the daemon and records the read, and each later one takes a copy.
+    /// Resolve an opaque route at open, sharing one acquisition and refresh lock per credsd reference.
     fn resolve_secret_once(
         &self,
         route: &RouteSpec,
-        read: &mut Vec<(Locator, Secret)>,
-    ) -> Result<Secret> {
+        read: &mut Vec<(Locator, BoundSecret)>,
+    ) -> Result<BoundSecret> {
         let locator = route.credential_ref();
-        if locator.scheme() != CREDSD_SCHEME {
-            return self.resolve_secret(route);
-        }
-        let copy = |secret: &Secret| {
-            Secret::new(
-                zeroize::Zeroizing::new(secret.as_str().to_owned()),
-                &route.reference_display(),
-            )
-        };
         if let Some((_, secret)) = read.iter().find(|(earlier, _)| earlier == locator) {
-            return copy(secret);
+            return Ok(secret.clone());
         }
-        let request_id = RequestId::new(LOAD_CORRELATION);
-        let secret = crate::audit_resolve(
+        crate::audit_resolve(
             self.emitter.as_ref(),
             &self.tenant,
             locator.scheme(),
             &route.reference_display(),
-            &request_id,
-            || self.resolve_credsd_token(route),
-        )?;
-        read.push((locator.clone(), copy(&secret)?));
-        Ok(secret)
+            &RequestId::new(LOAD_CORRELATION),
+            || {
+                if locator.scheme() != CREDSD_SCHEME {
+                    let secret = self.backend.resolve_secret(locator)?;
+                    return Ok(BoundSecret::Fixed(secret));
+                }
+                let credential = crate::legs::credsd_credential(locator)?;
+                let (secret, expires_at) = self.read_credsd_token(credential)?;
+                let binding = match expires_at {
+                    Some(expiry) => {
+                        let source = TokenSource {
+                            credential: credential.to_owned(),
+                            socket: self.credsd_socket().map(Path::to_path_buf).ok_or_else(|| {
+                                CredentialError::KeystoreAccess(format!(
+                                    "no credsd socket was resolved for credential {credential:?}"
+                                ))
+                            })?,
+                            tenant: self.tenant.clone(),
+                            emitter: Arc::clone(&self.emitter),
+                            clock: Clock::current(),
+                            read_wait: crate::rotating::read_wait_limit(),
+                        };
+                        let first = CachedToken::new(secret, &expiry, source.clock.now()).map_err(
+                            |failure| CredentialError::Credential(failure.message(credential)),
+                        )?;
+                        BoundSecret::Rotating(RotatingToken::new(source, first))
+                    }
+                    None => BoundSecret::Fixed(secret),
+                };
+                read.push((locator.clone(), binding.clone()));
+                Ok(binding)
+            },
+        )
     }
 
     /// Resolve one route's secret through the backend, auditing the attempt. The backend has no
     /// credsd source, so a box-owned `credsd://` route is refused here.
     fn resolve_secret(&self, route: &RouteSpec) -> Result<Secret> {
         let locator = route.credential_ref();
-        let request_id = RequestId::new(LOAD_CORRELATION);
         crate::audit_resolve(
             self.emitter.as_ref(),
             &self.tenant,
             locator.scheme(),
             &route.reference_display(),
-            &request_id,
+            &RequestId::new(LOAD_CORRELATION),
             || self.backend.resolve_secret(locator),
         )
     }
 
-    /// Read a `credsd://<credential>` route's access token once, for the run.
-    ///
-    /// A declared secret source reads its secret once before the workload starts, and a credsd token
-    /// follows the same model: the vault holds it for the run and does not refresh it. A token that
-    /// names an expiry warns once at open, so an operator learns why a long run stops working.
-    fn resolve_credsd_token(&self, route: &RouteSpec) -> Result<Secret> {
-        let credential = crate::legs::credsd_credential(route.credential_ref())?;
+    fn read_credsd_token(&self, credential: &str) -> Result<(Secret, Option<String>)> {
         let socket = self.credsd_socket().ok_or_else(|| {
             CredentialError::KeystoreAccess(format!(
                 "no credsd socket was resolved for credential {credential:?}"
             ))
         })?;
         let token = credsd_access_token(&CredsdClient::new(socket.to_path_buf()), credential)?;
-        // The expiry is the daemon's text, so it is quoted like every other daemon value.
-        if let Some(expires_at) = &token.expires_at {
-            self.warn_at_open(&format!(
-                "credsd://{credential} for {destination} reads a token that expires at \
-                 {expires_at:?}; the box reads it when the box starts and does not refresh it \
-                 during the run",
-                destination = route.destination_display(),
-            ));
-        }
-        Ok(token.token)
+        Ok((token.token, token.expires_at))
     }
 
     /// The tenant this vault is bound to. Read by the acquisition audit, which is what makes a record
@@ -547,11 +569,7 @@ impl Vault {
 
     /// Report a non-fatal operator-facing condition.
     pub(crate) fn warn(&self, message: &str) {
-        diagnostics::diag!(
-            B0602,
-            "credentials [{tenant}]: {message}",
-            tenant = self.tenant
-        );
+        warn_operator(&self.tenant, message);
         #[cfg(test)]
         CAPTURED_WARNINGS.with(|warnings| warnings.borrow_mut().push(message.to_string()));
     }
@@ -567,13 +585,33 @@ impl Vault {
         CAPTURED_WARNINGS.with(|warnings| warnings.borrow_mut().push(line.trim_end().to_string()));
     }
 
-    /// What must be edited on `req` before it goes upstream, or `None` when this vault governs no
-    /// credential for its destination.
+    /// Return request edits, refusing rotating credentials that require [`Self::attach_with_redactor`].
     pub fn attach_for(&self, req: Outbound<'_>) -> Result<Option<Attachment>> {
+        Ok(self.attach(req, false)?.map(|(attachment, _)| attachment))
+    }
+
+    /// Return edits with a scrubber for the attached token or a matching fixed secret.
+    pub fn attach_with_redactor(
+        &self,
+        req: Outbound<'_>,
+    ) -> Result<Option<(Attachment, Option<ResponseRedactor>)>> {
+        let Some((attachment, redactor)) = self.attach(req, true)? else {
+            return Ok(None);
+        };
+        // Signing and stripping can take precedence over a fixed secret that still needs scrubbing.
+        let redactor = redactor.or_else(|| self.response_redactor(req.destination));
+        Ok(Some((attachment, redactor)))
+    }
+
+    fn attach(
+        &self,
+        req: Outbound<'_>,
+        paired: bool,
+    ) -> Result<Option<(Attachment, Option<ResponseRedactor>)>> {
         // A signed AWS binding first: it is signed in-boundary and never phantom-swapped, because
         // nothing was minted to match.
         if let Some((config, scope)) = Self::first_match(&self.signed_aws, &req.destination) {
-            return self.sign_aws(config, scope.as_ref(), &req).map(Some);
+            return Ok(Some((self.sign_aws(config, scope.as_ref(), &req)?, None)));
         }
         // A re-route composes two edits on one destination (one credential authority, so one control):
         // a strip-phantom binding removes the workload's placeholder, and a box-owned binding attaches
@@ -586,41 +624,35 @@ impl Vault {
             if let Some(binding) = strip {
                 crate::legs::strip_phantom(binding, &mut attachment)?;
             }
-            if let Some(binding) = box_owned {
-                crate::legs::attach_box_owned(binding, &mut attachment);
-            }
-            return Ok(Some(attachment));
+            let redactor = box_owned.and_then(|binding| {
+                attach_fixed(&binding.secret, &binding.inject, &mut attachment, paired)
+            });
+            return Ok(Some((attachment, redactor)));
         }
         match self.resolve_opaque(&req.destination)? {
-            Some(binding) => self.swap_phantom(binding, &req).map(Some),
+            Some(binding) => self.swap_phantom(binding, &req, paired).map(Some),
             None => Ok(None),
         }
     }
 
-    /// Scan `res` for an injected secret and return the redactions needed, or `None` when nothing is
-    /// bound for its destination or nothing leaked.
+    /// Scan for the fixed secret bound to this destination, if any.
     pub fn redact_leaks(&self, res: Inbound<'_>) -> Option<Redactions> {
-        // A box-owned credential is really attached, so an echo of it is scrubbed like any other.
-        if let Some(binding) = Self::first_match(&self.box_owned, &res.destination) {
-            return Redactions::scan(&res, binding.secret_value());
-        }
-        // An ambiguous binding is not a fault on the response leg: there is nothing to attach, so the
-        // conservative move is to scan nothing rather than fail a response already received.
-        let binding = self.resolve_opaque(&res.destination).ok()??;
-        Redactions::scan(&res, binding.secret_value())
+        Redactions::scan(&res, self.response_secret(&res.destination)?)
     }
 
-    /// Create an owned response scrubber, or `None` when no box-owned or unique opaque binding
-    /// matches the destination.
+    /// Create a scrubber for a fixed secret, or use [`Self::attach_with_redactor`] for a rotating token.
     pub fn response_redactor(&self, destination: Destination<'_>) -> Option<ResponseRedactor> {
-        // A box-owned credential (a re-route's backend token) is really attached, so an echo of it in
-        // a streamed response is scrubbed like any opaque secret. Match it first, as `redact_leaks`
-        // does, or a backend that echoes `Authorization` returns the backend token to the workload.
-        if let Some(binding) = Self::first_match(&self.box_owned, &destination) {
-            return Some(ResponseRedactor::new(binding.secret_value()));
+        Some(ResponseRedactor::new(self.response_secret(&destination)?))
+    }
+
+    fn response_secret(&self, destination: &Destination<'_>) -> Option<&Secret> {
+        if let Some(owner) = Self::first_match(&self.box_owned, destination) {
+            return Some(&owner.secret);
         }
-        let binding = self.resolve_opaque(&destination).ok()??;
-        Some(ResponseRedactor::new(binding.secret_value()))
+        match &self.resolve_opaque(destination).ok()??.secret {
+            BoundSecret::Fixed(secret) => Some(secret),
+            BoundSecret::Rotating(_) => None,
+        }
     }
 
     /// Resolve the opaque binding for `dest`, failing closed on ambiguity.
@@ -657,6 +689,21 @@ impl Vault {
     }
 }
 
+/// Report a non-fatal condition to the operator, naming the vault's tenant.
+pub(crate) fn warn_operator(tenant: &str, message: &str) {
+    diagnostics::diag!(B0602, "credentials [{tenant}]: {message}");
+    #[cfg(test)]
+    CAPTURED_OPERATOR_WARNINGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((tenant.to_string(), message.to_string()));
+}
+
+/// Every operator warning this test process reported, with its tenant, from any thread.
+#[cfg(test)]
+pub(crate) static CAPTURED_OPERATOR_WARNINGS: std::sync::Mutex<Vec<(String, String)>> =
+    std::sync::Mutex::new(Vec::new());
+
 /// Whether `line` is the first time this process prints it.
 fn first_warning(line: &str) -> bool {
     static PRINTED: std::sync::Mutex<std::collections::BTreeSet<String>> =
@@ -685,6 +732,7 @@ pub(crate) fn drain_captured_warnings() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::time::Duration;
 
     use super::*;
     use crate::sources::SecretSource;
@@ -1244,19 +1292,34 @@ mod tests {
 
     // --- credsd token routes -------------------------------------------------
 
-    /// A fake credsd that answers one connection with `response`, at a socket unique to the test.
     fn credsd_answering_once(name: &str, response: String) -> PathBuf {
+        credsd_answering(name, [response])
+    }
+
+    fn credsd_answering<const N: usize>(name: &str, responses: [String; N]) -> PathBuf {
+        credsd_answering_with(name, responses, |_| {})
+    }
+
+    /// A fake daemon returning successive acquisitions at a socket unique to this test.
+    fn credsd_answering_with<const N: usize>(
+        name: &str,
+        responses: [String; N],
+        mut before_reply: impl FnMut(usize) + Send + 'static,
+    ) -> PathBuf {
         use std::io::{BufRead, Write};
         let path =
             std::env::temp_dir().join(format!("credsd-vault-{name}-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind the socket");
         std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept one connection");
-            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
-            let mut request = Vec::new();
-            let _ = reader.read_until(b'\n', &mut request);
-            let _ = stream.write_all(response.as_bytes());
+            for (index, response) in responses.into_iter().enumerate() {
+                let (mut stream, _) = listener.accept().expect("accept one connection");
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut request = Vec::new();
+                let _ = reader.read_until(b'\n', &mut request);
+                before_reply(index);
+                stream.write_all(response.as_bytes()).unwrap();
+            }
         });
         path
     }
@@ -1277,42 +1340,502 @@ mod tests {
         )
     }
 
-    /// An opaque `credsd://` route reads its token at open, with one audit record, and a token that
-    /// names an expiry warns that the box does not refresh it.
+    fn token_request(headers: &[(String, String)]) -> Outbound<'_> {
+        Outbound {
+            destination: dest("first.example.com", 443, "/"),
+            method: "GET",
+            url: "https://first.example.com/",
+            query: "",
+            headers,
+            body: &[],
+        }
+    }
+
     #[test]
-    fn a_credsd_token_route_reads_at_open_and_warns_on_an_expiry() {
-        drain_captured_warnings();
-        let socket = credsd_answering_once("expiring", token_reply("\"2027-01-01T00:00:00Z\""));
+    fn stripping_preserves_the_response_check_for_an_overlapping_fixed_secret() {
+        let host = "first.example.com";
+        let vault = Vault::open(
+            VaultConfig::new(backend_with(Box::new(FixedSource("fixed-token"))), "t")
+                .route(opaque_route(host))
+                .route(RouteSpec::strip_phantom(
+                    DestinationPattern::parse(host).unwrap(),
+                    header_mode(),
+                )),
+        )
+        .unwrap()
+        .into_vault();
+        let (attachment, redactor) = vault
+            .attach_with_redactor(token_request(&[]))
+            .unwrap()
+            .unwrap();
+        assert!(attachment.set_headers().next().is_none());
+        assert_eq!(
+            redactor.unwrap().redact_header("fixed-token").as_deref(),
+            Some("[REDACTED]")
+        );
+    }
+
+    /// A JSON-RPC error reply carrying the credsd domain `code`.
+    fn error_reply(code: &str) -> String {
+        format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{{\"code\":-32000,\"message\":\"sensitive\",\"data\":{{\"code\":\"{code}\"}}}}}}\n"
+        )
+    }
+
+    /// The token-route binding a vault holds for `host`.
+    fn rotating_token(vault: &Vault, host: &str) -> Arc<RotatingToken> {
+        match &vault
+            .resolve_opaque(&dest(host, 443, "/"))
+            .unwrap()
+            .unwrap()
+            .secret
+        {
+            BoundSecret::Rotating(token) => Arc::clone(token),
+            BoundSecret::Fixed(_) => panic!("an expiring token rotates"),
+        }
+    }
+
+    fn attached(vault: &Vault, request: Outbound<'_>) -> String {
+        let (attachment, _) = vault.attach_with_redactor(request).unwrap().unwrap();
+        attachment
+            .set_headers()
+            .next()
+            .unwrap()
+            .1
+            .as_str()
+            .to_owned()
+    }
+
+    #[test]
+    fn credsd_refresh_is_shared_audited_backed_off_and_pins_each_response() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let second =
+            token_reply(r#""2099-01-01T00:00:00Z""#).replace("ghp_vault_example", "second-token");
+        let socket = credsd_answering(
+            "rotate",
+            [
+                token_reply(r#""1970-01-01T00:01:40Z""#),
+                token_reply("null").replace("Bearer", "sensitive-token-type"),
+                token_reply(r#""invalid-sensitive-expiry""#),
+                token_reply("null"),
+                token_reply(r#""1970-01-01T00:00:00Z""#),
+                error_reply("CREDENTIAL_NOT_FOUND"),
+                error_reply("CONFIG_DRIFTED"),
+                error_reply("PROVIDER_UNAVAILABLE"),
+                // The daemon closes the connection with no answer.
+                String::new(),
+                second,
+            ],
+        );
         let recorder = Recorder::new();
         let opened = Vault::open_with_emitter(
             VaultConfig::new(Backend::local(), "t")
                 .credsd_socket(socket.clone())
-                .route(credsd_token_route("expiring.example.com"))
-                .require_every_route(),
+                .route(credsd_token_route("first.example.com"))
+                .route(credsd_token_route("second.example.com")),
             Box::new(recorder.clone()),
         )
-        .expect("the token route opens");
-        assert_eq!(opened.phantoms().len(), 1, "a token route mints a phantom");
-
-        let records = recorder.records();
-        assert_eq!(records.len(), 1, "one read, one record");
-        assert!(records[0].ok);
-        assert_eq!(records[0].source, "credsd");
+        .unwrap();
+        let phantom = opened.phantoms()[0].token().to_owned();
+        let vault = opened.into_vault();
+        let headers = [("authorization".into(), format!("Bearer {phantom}"))];
+        let request = token_request(&headers);
+        let (original, redactor) = vault.attach_with_redactor(request).unwrap().unwrap();
         assert_eq!(
-            records[0].credential_ref, "credsd://github",
-            "the record names the environment, as a signed credsd route's does"
+            original.set_headers().next().unwrap().1.as_str(),
+            "Bearer ghp_vault_example"
         );
-
-        let warnings = drain_captured_warnings();
+        // Past the first token's expiry, so each failed refresh refuses rather than serving it.
+        clock.set(100);
         assert!(
-            warnings
-                .iter()
-                .any(|warning| warning.contains("credsd://github")
-                    && warning.contains("expiring.example.com")
-                    && warning.contains("2027-01-01T00:00:00Z")
-                    && warning.contains("does not refresh")),
-            "{warnings:?}"
+            vault
+                .attach_for(request)
+                .unwrap_err()
+                .to_string()
+                .contains("paired")
         );
+        assert!(vault.response_redactor(request.destination).is_none());
+
+        // A missing placeholder cannot provoke an acquisition.
+        assert!(
+            vault
+                .attach_with_redactor(Outbound {
+                    headers: &[],
+                    ..request
+                })
+                .is_err()
+        );
+        assert_eq!(recorder.records().len(), 1);
+        // Each failure keeps its reason, and the next read waits 1, 2, 4, 8, then at most 10 seconds.
+        for (at, next, reason) in [
+            (100, 101, "no usable bearer token"),
+            (101, 103, "invalid expires_at"),
+            (103, 107, "no expires_at"),
+            (107, 115, "expired token"),
+            (115, 125, "has no credential"),
+            (125, 135, "`creds revalidate`"),
+            (135, 145, "provider is unavailable"),
+            (145, 155, "closed the connection"),
+        ] {
+            clock.set(at);
+            let refusal = vault.attach_with_redactor(request).unwrap_err().to_string();
+            assert!(refusal.contains(reason), "at {at}: {refusal}");
+            assert!(!refusal.contains("ghp_vault_example"));
+            assert!(!refusal.contains("sensitive"), "{refusal}");
+            let reads = recorder.records().len();
+            // Until the wait ends, a request is refused without reaching the daemon.
+            for during in [at, next - 1] {
+                clock.set(during);
+                assert!(vault.attach_with_redactor(request).is_err());
+                assert_eq!(recorder.records().len(), reads, "backed off at {during}");
+            }
+        }
+
+        clock.set(155);
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for index in 0..8 {
+                let req = if index % 2 == 0 {
+                    request
+                } else {
+                    Outbound {
+                        destination: dest("second.example.com", 443, "/"),
+                        url: "https://second.example.com/",
+                        ..request
+                    }
+                };
+                let (vault, start) = (&vault, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    let (next, scrubber) = vault.attach_with_redactor(req).unwrap().unwrap();
+                    assert_eq!(
+                        next.set_headers().next().unwrap().1.as_str(),
+                        "Bearer second-token"
+                    );
+                    assert_eq!(
+                        scrubber.unwrap().redact_header("second-token").as_deref(),
+                        Some("[REDACTED]")
+                    );
+                });
+            }
+        });
+        let records = recorder.records();
+        assert_eq!(
+            records.iter().map(|r| r.ok).collect::<Vec<_>>(),
+            [
+                true, false, false, false, false, false, false, false, false, true
+            ]
+        );
+        assert!(
+            records
+                .iter()
+                .all(|r| r.source == "credsd" && r.credential_ref == "credsd://github")
+        );
+        assert_eq!(records[0].request_id, RequestId::new(LOAD_CORRELATION));
+        assert!(
+            records[1..]
+                .iter()
+                .all(|r| r.request_id == RequestId::new("credential-store-refresh"))
+        );
+        // Rotation cannot affect a response still in flight.
+        let mut redactor = redactor.unwrap();
+        let mut body = redactor.push(b"ghp_vault");
+        body.extend(redactor.push(b"_example"));
+        body.extend(redactor.finish());
+        assert_eq!(body, b"[REDACTED]");
+        std::fs::remove_file(&socket).unwrap();
+    }
+
+    /// An early refresh runs off the request path: a request in the refresh window attaches the
+    /// still-valid token while the read is outstanding, and a failed read only delays the next one.
+    #[test]
+    fn early_credsd_refresh_runs_in_the_background_and_keeps_serving() {
+        use std::sync::mpsc::channel;
+
+        let timeout = Duration::from_secs(5);
+        let (refresh_started, refresh_seen) = channel();
+        let (reply_to_refresh, await_reply) = channel();
+        let socket = credsd_answering_with(
+            "refresh-overlap",
+            [
+                token_reply(r#""1970-01-01T01:00:00Z""#),
+                error_reply("PROVIDER_UNAVAILABLE"),
+                token_reply(r#""1970-01-01T02:00:00Z""#)
+                    .replace("ghp_vault_example", "replacement-token"),
+            ],
+            move |index| {
+                if index == 1 {
+                    refresh_started.send(()).unwrap();
+                    await_reply
+                        .recv_timeout(timeout)
+                        .expect("release failed reply");
+                }
+            },
+        );
+        let clock = crate::rotating::tests::ManualClock::install();
+        let recorder = Recorder::new();
+        let opened = Vault::open_with_emitter(
+            VaultConfig::new(Backend::local(), "t")
+                .credsd_socket(socket.clone())
+                .route(credsd_token_route("first.example.com")),
+            Box::new(recorder.clone()),
+        )
+        .unwrap();
+        let headers = [(
+            "authorization".into(),
+            format!("Bearer {}", opened.phantoms()[0].token()),
+        )];
+        let vault = opened.into_vault();
+        let token = rotating_token(&vault, "first.example.com");
+        let request = token_request(&headers);
+        clock.set(3539);
+        assert_eq!(attached(&vault, request), "Bearer ghp_vault_example");
+        assert_eq!(recorder.records().len(), 1, "no read before the window");
+
+        // The first request in the window starts the read and still attaches at once.
+        clock.set(3540);
+        assert_eq!(attached(&vault, request), "Bearer ghp_vault_example");
+        refresh_seen
+            .recv_timeout(timeout)
+            .expect("refresh reaches daemon");
+        // While the daemon has not answered, another request attaches without waiting on it.
+        assert_eq!(attached(&vault, request), "Bearer ghp_vault_example");
+        reply_to_refresh.send(()).unwrap();
+        token.wait_settled();
+        assert_eq!(recorder.records().len(), 2);
+
+        // Within the retry delay the original token serves with no daemon read.
+        clock.set(3540);
+        assert_eq!(attached(&vault, request), "Bearer ghp_vault_example");
+        token.wait_settled();
+        assert_eq!(recorder.records().len(), 2);
+
+        // After it, the next request starts another read and gets the replacement once it lands.
+        clock.set(3541);
+        assert_eq!(attached(&vault, request), "Bearer ghp_vault_example");
+        token.wait_settled();
+        assert_eq!(attached(&vault, request), "Bearer replacement-token");
+        assert_eq!(
+            recorder
+                .records()
+                .iter()
+                .map(|record| record.ok)
+                .collect::<Vec<_>>(),
+            [true, false, true]
+        );
+        drop(clock);
+        let _ = std::fs::remove_file(&socket);
+    }
+
+    /// Every request with no valid token, including the one that starts the read, waits for it only
+    /// up to its limit, so a daemon that never answers hangs no request.
+    #[test]
+    fn a_request_waiting_on_a_stuck_read_is_refused_at_its_limit() {
+        use std::sync::mpsc::channel;
+
+        let timeout = Duration::from_secs(5);
+        let (read_started, read_seen) = channel();
+        let (release_read, await_release) = channel::<()>();
+        let socket = credsd_answering_with(
+            "stuck-read",
+            [
+                token_reply(r#""1970-01-01T00:01:40Z""#),
+                token_reply(r#""2099-01-01T00:00:00Z""#).replace("ghp_vault_example", "late-token"),
+            ],
+            move |index| {
+                if index == 1 {
+                    read_started.send(()).unwrap();
+                    let _ = await_release.recv_timeout(timeout);
+                }
+            },
+        );
+        let clock = crate::rotating::tests::ManualClock::install();
+        crate::rotating::tests::TEST_READ_WAIT.set(Some(Duration::from_millis(200)));
+        let opened = Vault::open(
+            VaultConfig::new(Backend::local(), "t")
+                .credsd_socket(socket.clone())
+                .route(credsd_token_route("first.example.com")),
+        )
+        .unwrap();
+        crate::rotating::tests::TEST_READ_WAIT.set(None);
+        let headers = [(
+            "authorization".into(),
+            format!("Bearer {}", opened.phantoms()[0].token()),
+        )];
+        let vault = opened.into_vault();
+        let request = token_request(&headers);
+        clock.set(100);
+        let shared = &vault;
+        let rotating = rotating_token(&vault, "first.example.com");
+        std::thread::scope(|scope| {
+            let (answered, answer) = channel();
+            // The first request after expiry starts the read; it and a second request that joins it
+            // are both refused at the limit while credsd holds the read.
+            for _ in 0..2 {
+                let answered = answered.clone();
+                scope.spawn(move || {
+                    let _ = answered.send(shared.attach_with_redactor(request).map(|_| ()));
+                });
+            }
+            read_seen
+                .recv_timeout(timeout)
+                .expect("the read reaches credsd");
+            for _ in 0..2 {
+                let refusal = answer
+                    .recv_timeout(timeout)
+                    .expect("each request is answered at its limit")
+                    .unwrap_err()
+                    .to_string();
+                assert!(refusal.contains("did not answer"), "{refusal}");
+            }
+            release_read.send(()).unwrap();
+        });
+        rotating.wait_settled();
+        assert_eq!(attached(&vault, request), "Bearer late-token");
+        drop(clock);
+        let _ = std::fs::remove_file(&socket);
+    }
+
+    /// A failed read is retried no later than the token's expiry, however long the backoff has
+    /// grown, and a success restarts the backoff at its first wait.
+    #[test]
+    fn a_failed_read_is_due_by_expiry_and_backoff_restarts_after_success() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let token = |expires_at: &str, value: &str| {
+            token_reply(&format!("\"{expires_at}\"")).replace("ghp_vault_example", value)
+        };
+        let socket = credsd_answering(
+            "retry-by-expiry",
+            [
+                token("1970-01-01T00:01:40Z", "first-token"),
+                error_reply("PROVIDER_UNAVAILABLE"),
+                error_reply("PROVIDER_UNAVAILABLE"),
+                error_reply("PROVIDER_UNAVAILABLE"),
+                error_reply("PROVIDER_UNAVAILABLE"),
+                error_reply("PROVIDER_UNAVAILABLE"),
+                token("1970-01-01T00:16:40Z", "second-token"),
+                error_reply("PROVIDER_UNAVAILABLE"),
+                token("2099-01-01T00:00:00Z", "third-token"),
+            ],
+        );
+        let recorder = Recorder::new();
+        let opened = Vault::open_with_emitter(
+            VaultConfig::new(Backend::local(), "t")
+                .credsd_socket(socket.clone())
+                .route(credsd_token_route("first.example.com")),
+            Box::new(recorder.clone()),
+        )
+        .unwrap();
+        let headers = [(
+            "authorization".into(),
+            format!("Bearer {}", opened.phantoms()[0].token()),
+        )];
+        let vault = opened.into_vault();
+        let rotating = rotating_token(&vault, "first.example.com");
+        let request = token_request(&headers);
+        // Early reads fail at 80, 81, 83, 87, and 95; the fifth backoff, 10 s, would end past expiry
+        // at 100.
+        for at in [80, 81, 83, 87, 95] {
+            clock.set(at);
+            assert_eq!(attached(&vault, request), "Bearer first-token");
+            rotating.wait_settled();
+        }
+        assert_eq!(recorder.records().len(), 6);
+        clock.set(100);
+        assert_eq!(attached(&vault, request), "Bearer second-token");
+        // The next failure waits the first 1 s again, not the grown backoff.
+        clock.set(1000);
+        assert!(vault.attach_with_redactor(request).is_err());
+        clock.set(1001);
+        assert_eq!(attached(&vault, request), "Bearer third-token");
+        assert_eq!(recorder.records().len(), 9);
+        drop(clock);
+        let _ = std::fs::remove_file(&socket);
+    }
+
+    /// A daemon that needs the operator to sign in again is reported once for each run of failed
+    /// reads, and each refusal names the remedy.
+    #[test]
+    fn credsd_reauthentication_is_reported_once_per_failure_run() {
+        let clock = crate::rotating::tests::ManualClock::install();
+        let socket = credsd_answering(
+            "reauth",
+            [
+                token_reply(r#""1970-01-01T00:01:40Z""#),
+                error_reply("REAUTH_REQUIRED"),
+                error_reply("REAUTH_REQUIRED"),
+                token_reply(r#""1970-01-01T00:16:40Z""#),
+                error_reply("REAUTH_REQUIRED"),
+            ],
+        );
+        let tenant = "reauth-tenant";
+        let opened = Vault::open(
+            VaultConfig::new(Backend::local(), tenant)
+                .credsd_socket(socket.clone())
+                .route(credsd_token_route("first.example.com")),
+        )
+        .unwrap();
+        let headers = [(
+            "authorization".into(),
+            format!("Bearer {}", opened.phantoms()[0].token()),
+        )];
+        let vault = opened.into_vault();
+        let rotating = rotating_token(&vault, "first.example.com");
+        let request = token_request(&headers);
+        let reports = || {
+            CAPTURED_OPERATOR_WARNINGS
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(from, message)| from == tenant && message.contains("re-authentication"))
+                .count()
+        };
+
+        // While the first report is blocked on stderr, another request is still answered.
+        clock.set(100);
+        let (report_started, report_seen) = std::sync::mpsc::channel();
+        let (release_report, await_release) = std::sync::mpsc::channel::<()>();
+        let shared = &vault;
+        *crate::rotating::tests::BEFORE_REPORT.lock().unwrap() = Some((
+            tenant.to_string(),
+            Box::new(move || {
+                report_started.send(()).unwrap();
+                let _ = await_release.recv_timeout(Duration::from_secs(5));
+            }),
+        ));
+        std::thread::scope(|scope| {
+            let reporting = scope.spawn(move || shared.attach_with_redactor(request).map(|_| ()));
+            report_seen
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the re-authentication report starts");
+            let (answered, answer) = std::sync::mpsc::channel();
+            scope.spawn(move || answered.send(shared.attach_with_redactor(request).is_err()));
+            assert_eq!(
+                answer.recv_timeout(Duration::from_secs(2)),
+                Ok(true),
+                "a request waits on no report"
+            );
+            release_report.send(()).unwrap();
+            assert!(reporting.join().unwrap().is_err());
+        });
+        for (at, reported) in [(100, 1), (105, 1)] {
+            clock.set(at);
+            let refusal = vault.attach_with_redactor(request).unwrap_err().to_string();
+            assert!(
+                refusal.contains("`creds login --credential github`"),
+                "{refusal}"
+            );
+            rotating.wait_settled();
+            assert_eq!(reports(), reported, "at {at}");
+        }
+        clock.set(115);
+        assert_eq!(attached(&vault, request), "Bearer ghp_vault_example");
+        // A success ends the run, so the next failure is reported again.
+        clock.set(1000);
+        assert!(vault.attach_with_redactor(request).is_err());
+        rotating.wait_settled();
+        assert_eq!(reports(), 2);
+        drop(clock);
         let _ = std::fs::remove_file(&socket);
     }
 
