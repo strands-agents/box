@@ -2105,9 +2105,12 @@ mod tests {
     /// profile and for a `credsd://` source alike, since a credsd route always signs.
     #[test]
     fn inject_is_refused_beside_a_signed_route() {
-        for reference in ["aws://default", "credsd://prod"] {
+        for (reference, kind) in [
+            ("aws://default", ""),
+            ("credsd://prod", "secret.type = \"aws\"\n"),
+        ] {
             let error = load(&format!(
-                "[egress.a]\ndestinations = [\"bedrock.us-east-1.amazonaws.com\"]\nsecret.ref = {reference:?}\nsecret.inject = \"always\"\n"
+                "[egress.a]\ndestinations = [\"bedrock.us-east-1.amazonaws.com\"]\nsecret.ref = {reference:?}\nsecret.inject = \"always\"\n{kind}"
             ))
             .expect_err("a signed route mints no placeholder to check");
             assert!(
