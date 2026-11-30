@@ -412,7 +412,7 @@ fn a_refusal_carries_the_runs_matching_denial_until_the_operator_removes_it() {
     // Two denials before the agent wrote anything: the report is about the first.
     let records =
         denial_record("/private/file") + &denial_record_of("net:connect", "example.com:443");
-    std::fs::write(run.join("records.jsonl"), records).unwrap();
+    std::fs::write(run.join("records.jsonl"), &records).unwrap();
     let mut draft = home.read(1);
     draft["report"]["kind"] = "refusal".into();
     draft["report"]["box_said"] = "cat: policy denied this operation on '/private/file'".into();
@@ -463,6 +463,21 @@ fn a_refusal_carries_the_runs_matching_denial_until_the_operator_removes_it() {
             .get("denial")
             .is_none()
     );
+    std::fs::write(home.draft(1), draft.to_string()).unwrap();
+
+    // A report can name a later denial in what it tried: what Box said decides.
+    let later =
+        denial_record_of("net:connect", "example.com:443") + &denial_record("/example.html");
+    std::fs::write(run.join("records.jsonl"), later).unwrap();
+    let mut both = home.read(1);
+    both["report"]["tried"] = r#"curl -sS https://example.com -o "$TMPDIR/example.html""#.into();
+    both["report"]["box_said"] =
+        "curl: policy denied this operation on 'example.com:443' [default-deny]".into();
+    std::fs::write(home.draft(1), both.to_string()).unwrap();
+    let (_, shown, _) = home.run(&["show", "1"]);
+    let body: Value = serde_json::from_str(printed_body(&shown)).unwrap();
+    assert_eq!(body["denial"]["resource"], "example.com:443");
+    std::fs::write(run.join("records.jsonl"), records).unwrap();
     std::fs::write(home.draft(1), draft.to_string()).unwrap();
 
     // Only a refusal carries one.

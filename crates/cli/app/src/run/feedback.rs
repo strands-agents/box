@@ -161,22 +161,27 @@ impl Launcher {
         }
         let journal = self.host.box_home.join(RUNS).join(id).join("records.jsonl");
         let written = UNIX_EPOCH + Duration::from_millis(draft["created_at_ms"].as_u64()?);
+        let said = text(&draft["report"], "box_said");
         let report = ["title", "goal", "tried", "box_said"]
             .map(|name| text(&draft["report"], name))
             .join("\n");
-        let mut last = None;
+        // What Box said names the refused resource. The rest of the report can also name a later
+        // denial, such as a file that the refused command would have written.
+        let (mut in_said, mut last) = (None, None);
         crate::records::saved(&self.host.home, &journal)?.each(|decision| {
             if !decision.permitted
                 && decision.time.is_some_and(|time| time <= written)
                 && names_resource(&report, decision.resource)
             {
-                last = Some(
-                    json!({"action": decision.action, "resource": decision.resource,
-                    "rule": decision.rule, "reason": decision.reason.unwrap_or_default()}),
-                );
+                let denial = json!({"action": decision.action, "resource": decision.resource,
+                    "rule": decision.rule, "reason": decision.reason.unwrap_or_default()});
+                if names_resource(said, decision.resource) {
+                    in_said = Some(denial.clone());
+                }
+                last = Some(denial);
             }
         });
-        last
+        in_said.or(last)
     }
 
     fn feedback_body(&self, draft: &Value) -> Result<Body, Error> {
