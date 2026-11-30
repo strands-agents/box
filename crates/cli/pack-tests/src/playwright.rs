@@ -1,7 +1,7 @@
 use crate::support::*;
 
-/// A host with Node, `npx`, the browser caches of both OSes, and the server's own folder, whose
-/// `~/.claude.json` holds a Playwright server that `npx` starts.
+/// A host with Node, `npx`, and the browser caches of both OSes, whose `~/.claude.json` holds a
+/// Playwright server that `npx` starts.
 fn host_with() -> (FakeHost, Trees, String) {
     let host = FakeHost::new();
     let trees = Trees::new();
@@ -12,7 +12,6 @@ fn host_with() -> (FakeHost, Trees, String) {
     for folder in [
         host.home().join(".cache/ms-playwright"),
         host.home().join("Library/Caches/ms-playwright"),
-        host.home().join(".box-playwright"),
     ] {
         std::fs::create_dir_all(folder).expect("a folder");
     }
@@ -55,7 +54,7 @@ const PLAYWRIGHT: &str =
     r#"{"mcpServers":{"playwright":{"command":"npx","args":["@playwright/mcp@0.0.86"]}}}"#;
 
 #[test]
-fn the_playwright_server_reads_this_oss_browsers_and_owns_its_short_folder() {
+fn the_playwright_server_reads_only_this_oss_browsers() {
     let (host, _trees, search) = host_with();
     let config = prepared(&host, &search);
     let filesystem = &config["mcp"]["playwright"]["filesystem"];
@@ -76,9 +75,13 @@ fn the_playwright_server_reads_this_oss_browsers_and_owns_its_short_folder() {
         !write.iter().any(|path| path.ends_with("ms-playwright")),
         "the server can't change the browsers it runs: {write:?}"
     );
-    let own = text(&resolved(&host.home().join(".box-playwright")));
-    assert!(read.contains(&own), "{read:?}");
-    assert!(write.contains(&own), "{write:?}");
+    assert!(
+        !write
+            .iter()
+            .chain(&read)
+            .any(|path| path.ends_with(".box-playwright")),
+        "the profile, not the pack, grants the server's own folder: {read:?} {write:?}"
+    );
 }
 
 #[test]

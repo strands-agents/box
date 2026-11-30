@@ -2,7 +2,9 @@
 # Tested with @playwright/mcp 0.0.86 and its Chromium revision 1255, started by npx, with Claude
 # Code, on Linux aarch64 (Amazon Linux 2023) and on macOS 27 arm64.
 # A pack can't set a server's command, arguments, or variables, so the operator writes those in
-# the agent's MCP settings and in the profile's [mcp.playwright.env] (README.md).
+# the agent's MCP settings and in the profile's [mcp.playwright.env] (README.md). The profile also
+# grants the server's own HOME and TMPDIR folder, because that folder is one per profile and a
+# pack can't name the profile.
 [pack]
 name = "@box/playwright"
 version = 1
@@ -19,10 +21,4 @@ read = [
   # on Linux. macOS needs no grant for its fonts.
   { path = "/etc/fonts", optional = true, when = "linux" },
   { path = "/usr/share/fonts", optional = true, when = "linux" },
-  # Linux grants no write without a read of the same folder.
-  "${{ home }}/.box-playwright",
 ]
-# The server's TMPDIR, which the profile points here. Chromium and Playwright put Unix sockets
-# under TMPDIR, and a socket path stops near 104 bytes, which the server's own cache in the
-# profile's storage can pass. The agent can't write here.
-write = ["${{ home }}/.box-playwright"]

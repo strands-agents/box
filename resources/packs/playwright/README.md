@@ -22,11 +22,12 @@ need `box` set up for Claude Code
    This puts Chromium and its headless shell in `~/.cache/ms-playwright` on Linux, or in
    `~/Library/Caches/ms-playwright` on macOS.
 
-2. Make a folder for the browser's temporary files and sockets. The server writes there, and
-   the agent can't:
+2. Make a folder for the server's settings, temporary files, and sockets. Name it after the
+   profile you'll make in step 4, so each profile gets its own. The server writes there, and the
+   agent can't:
 
    ```sh
-   mkdir -m 700 ~/.box-playwright
+   mkdir -p -m 700 ~/.box-playwright/playwright
    ```
 
 3. Add the server to Claude Code. Keep the version and the `--proxy-server` argument exactly as
@@ -50,8 +51,8 @@ need `box` set up for Claude Code
 
 5. Add the server's settings for the box to the end of
    `~/.strands/box/profiles/playwright/profile.toml`. They apply only in the box, so the server
-   runs as usual outside it, and `${{ home }}` stands for your home folder. `HOME` is a folder in
-   the profile's own storage, so put your profile's name in place of `playwright` there. If the file already has an `[agent.env]` table, add the
+   runs as usual outside it, and `${{ home }}` stands for your home folder. With another profile
+   name, put it in place of `playwright` in the folder's path, here and in step 2. If the file already has an `[agent.env]` table, add the
    `MCP_TIMEOUT` line to that table instead. On Linux:
 
    ```toml
@@ -64,9 +65,13 @@ need `box` set up for Claude Code
    PLAYWRIGHT_MCP_ISOLATED = "true"
    PLAYWRIGHT_MCP_SANDBOX = "false"
    PLAYWRIGHT_MCP_IGNORE_HTTPS_ERRORS = "true"
-   HOME = "${{ home }}/.strands/box/storage/playwright/default/mcp-cache/npx/home"
-   TMPDIR = "${{ home }}/.box-playwright"
+   HOME = "${{ home }}/.box-playwright/playwright"
+   TMPDIR = "${{ home }}/.box-playwright/playwright"
    PLAYWRIGHT_BROWSERS_PATH = "${{ home }}/.cache/ms-playwright"
+
+   [mcp.playwright.filesystem]
+   read = ["${{ home }}/.box-playwright/playwright"]
+   write = ["${{ home }}/.box-playwright/playwright"]
    ```
 
    On macOS, the browsers are in another folder, and the server needs the path to Chromium's
@@ -82,10 +87,14 @@ need `box` set up for Claude Code
    PLAYWRIGHT_MCP_ISOLATED = "true"
    PLAYWRIGHT_MCP_SANDBOX = "false"
    PLAYWRIGHT_MCP_IGNORE_HTTPS_ERRORS = "true"
-   HOME = "${{ home }}/.strands/box/storage/playwright/default/mcp-cache/npx/home"
-   TMPDIR = "${{ home }}/.box-playwright"
+   HOME = "${{ home }}/.box-playwright/playwright"
+   TMPDIR = "${{ home }}/.box-playwright/playwright"
    PLAYWRIGHT_BROWSERS_PATH = "${{ home }}/Library/Caches/ms-playwright"
    PLAYWRIGHT_MCP_EXECUTABLE_PATH = "${{ home }}/Library/Caches/ms-playwright/chromium_headless_shell-1255/chrome-headless-shell-mac-arm64/chrome-headless-shell"
+
+   [mcp.playwright.filesystem]
+   read = ["${{ home }}/.box-playwright/playwright"]
+   write = ["${{ home }}/.box-playwright/playwright"]
    ```
 
    Check that the file exists with `ls ~/Library/Caches/ms-playwright`. If its
@@ -111,8 +120,9 @@ need `box` set up for Claude Code
 | `PLAYWRIGHT_MCP_IGNORE_HTTPS_ERRORS = "true"` | Chromium doesn't trust the certificate that the box makes for each run. |
 | `PLAYWRIGHT_MCP_HEADLESS` | The box has no screen. |
 | `PLAYWRIGHT_MCP_ISOLATED` | The browser starts with a fresh profile each time, so one run's cookies and logins don't carry into the next. |
-| `HOME` | Chromium writes its settings and crash reports under `HOME`, and the box gives the server no home of its own. This one is in the profile's storage, where the agent can't write. |
+| `HOME` | Chromium writes its settings and crash reports under `HOME`, and the box gives the server no home of its own. |
 | `TMPDIR` | Chromium and Playwright put their sockets under `TMPDIR`. The folder the box would give the server otherwise has a path too long for a socket. |
+| `[mcp.playwright.filesystem]` | The server's own folder, one per profile, so one profile's server can't reach another's browser. |
 | `PLAYWRIGHT_BROWSERS_PATH` | Playwright looks for the browsers under `HOME`, which now points somewhere else. |
 
 ## Update Playwright
@@ -131,13 +141,11 @@ When you move to a newer `@playwright/mcp`:
 ## Limitations
 
 - Chromium's own sandbox is off, so the box's sandbox is all that holds its renderers. A page
-  that breaks out of a renderer gets what the server has: your project, `~/.box-playwright`, and
-  the sites your policy allows.
+  that breaks out of a renderer gets what the server has: your project, its folder in
+  `~/.box-playwright`, and the sites your policy allows.
 - Chromium accepts any certificate, so it can't warn you about a bad one. The box still checks
   each site's certificate against your machine's trusted certificates before it passes the page
   on, and the request fails when that check does.
-- Every profile that uses this pack shares `~/.box-playwright` for its temporary files and
-  sockets, in every project.
 - With its own `HOME`, `npx` doesn't read your `~/.npmrc`. For a private registry, see
   [Install an MCP server from a private npm registry](../../../docs/cli/profiles-reference.md#install-an-mcp-server-from-a-private-npm-registry).
 - The server can write anywhere in your project, not only `.playwright-mcp/`.
@@ -158,10 +166,10 @@ won't start, run `npx @playwright/mcp@0.0.86` on your machine.
 The run stops with:
 
 ```text
-strands-box: error[B0102]: `[mcp.playwright]` filesystem entry "/home/you/.box-playwright" is refused: /home/you/.box-playwright is not there
+strands-box: error[B0102]: `[mcp.playwright]` filesystem entry "/home/you/.box-playwright/playwright" is refused: /home/you/.box-playwright/playwright is not there
 ```
 
-Make `~/.box-playwright` as in step 2. When the message names `ms-playwright`, download the
+Make the folder as in step 2, with the same profile name as in step 5. When the message names `ms-playwright`, download the
 browsers as in step 1.
 
 ### The server never connects
@@ -177,7 +185,7 @@ Each of these messages means that one setting from step 5 is missing:
 
 | Message | Setting |
 | --- | --- |
-| `chrome_crashpad_handler: --database is required` | `HOME`, with your profile's name in it |
+| `chrome_crashpad_handler: --database is required` | `HOME` |
 | `Socket directory path is too long` or `Socket path too long` | `TMPDIR` |
 | `ERR_CERT_AUTHORITY_INVALID` | `PLAYWRIGHT_MCP_IGNORE_HTTPS_ERRORS` |
 
