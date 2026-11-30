@@ -168,6 +168,8 @@ declared fields remain checked. Box reports `internal_fault` when arguments fail
 These objects are records, so policies using entity tag operations such as `hasTag` fail validation.
 Box refuses an argument schema that combines `additionalProperties: false` with `$ref`, `anyOf`, or
 `oneOf` without a `type` field. Put the restriction on the object schema itself.
+Box also refuses a tool whose `inputSchema` has `anyOf` or `oneOf` at its root, including one with
+`type: "object"`. Unions are supported inside object properties.
 
 Box can't read some input schemas, for example a `$defs` name with a hyphen. Box leaves such a tool
 out and prints a warning that names it. The other tools of the server work as usual. The agent
@@ -181,7 +183,11 @@ strands-box: warning[B0403]: MCP server "repro" tool "create_account" is left ou
 An argument that can have more than one type, from `anyOf`, `oneOf`, or a `type` list, is a record
 with one optional field for each type: `typeChoice0`, `typeChoice1`, and so on, in the server's
 order. Box puts the value in every field whose type matches, and refuses a call whose value
-matches none. Test the field with `has` before you compare it:
+matches none. For an open object member that declares properties, a nonempty value must contain at
+least one of those properties. Undeclared fields alone cannot select that member. An empty object
+still matches a member with no required fields, and a free-form member accepts any object.
+For array members, the same check applies to their object elements, including through nested arrays.
+Test the field with `has` before you compare it:
 
 ```cedar
 forbid (principal, action == deepwiki::Action::"ask_wiki_question", resource)

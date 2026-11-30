@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use policy::{
     Decision, DenyReason, GovernedBox, Policy, PolicyEngine, Principal, Request, SchemaStage,
-    generate_mcp_schema,
+    generate_mcp_schema, generate_mcp_schema_with_omissions,
 };
 use serde_json::{Value, json};
 
@@ -375,5 +375,273 @@ fn tool_history_keeps_only_declared_fields_of_open_objects() {
             !input.contains("secretExtra") && !input.contains("hidden"),
             "{input}"
         );
+    }
+}
+
+#[test]
+fn open_union_members_do_not_match_only_by_dropping_every_field() {
+    use dogwood_local_engine::{DurableLog, Record};
+
+    for keyword in ["anyOf", "oneOf"] {
+        let alternatives = json!({keyword: [
+            {"$ref": "#/$defs/Read"},
+            {"type": "object", "properties": {"write": {"type": "string"}},
+             "required": ["write"]}
+        ]});
+        let (directory, authority) = engine(
+            json!({"type": "object",
+            "$defs": {"Read": {"type": "object",
+                "properties": {"read": {"type": "string"}}}},
+            "properties": {
+                "op": alternatives,
+                "ops": {"type": "array", "items": alternatives}
+            }}),
+            r#"forbid(principal, action == desk::Action::"ticket", resource)
+               when { context.input has op && context.input.op has typeChoice0 };"#,
+        );
+        for arguments in [
+            json!({"op": {"write": "x"}}),
+            json!({"op": {"write": "x", "noise": true}}),
+        ] {
+            let decision = call(&authority, arguments.clone());
+            assert!(decision.is_allow(), "{keyword}: {arguments}: {decision:?}");
+        }
+        for arguments in [
+            json!({"op": {"read": "x"}}),
+            json!({"op": {"read": "x", "write": "x"}}),
+            json!({"op": {}}),
+        ] {
+            let decision = call(&authority, arguments.clone());
+            assert!(
+                matches!(
+                    decision,
+                    Decision::Deny {
+                        reason: DenyReason::Forbidden,
+                        ..
+                    }
+                ),
+                "{keyword}: {arguments}: {decision:?}"
+            );
+        }
+        for arguments in [
+            json!({"op": {"noise": true}}),
+            json!({"op": {"write": 42}}),
+            json!({"ops": [{"noise": true}]}),
+        ] {
+            let decision = call(&authority, arguments.clone());
+            assert!(
+                matches!(
+                    decision,
+                    Decision::Deny {
+                        reason: DenyReason::InternalFault,
+                        ..
+                    }
+                ),
+                "{keyword}: {arguments}: {decision:?}"
+            );
+        }
+        drop(authority);
+        let log = DurableLog::open(directory.path().join("history.redb")).expect("history opens");
+        let mut writes = Vec::new();
+        log.scan_from(0, |_, bytes| {
+            if let Record::Event(event) = Record::decode(bytes).expect("record decodes")
+                && event.action() == "ticket"
+            {
+                writes.push(format!("{:?}", event.field_path(&["input".to_string()])));
+            }
+        })
+        .expect("history scans");
+        assert!(writes.len() >= 4, "{writes:?}");
+        for input in &writes[..4] {
+            assert!(
+                input.contains("typeChoice1") && input.contains("write"),
+                "{input}"
+            );
+            assert!(
+                !input.contains("typeChoice0") && !input.contains("noise"),
+                "{input}"
+            );
+        }
+        assert!(
+            writes.iter().any(|input| input.contains("read")
+                && input.contains("write")
+                && input.contains("typeChoice0")
+                && input.contains("typeChoice1")),
+            "both populated alternatives remain in history: {writes:?}"
+        );
+    }
+}
+
+#[test]
+fn array_union_members_do_not_match_by_dropping_their_elements_fields() {
+    for keyword in ["anyOf", "oneOf"] {
+        for depth in [1, 2] {
+            let array_schema = |mut item| {
+                for _ in 0..depth {
+                    item = json!({"type": "array", "items": item});
+                }
+                item
+            };
+            let array_value = |mut item| {
+                for _ in 0..depth {
+                    item = json!([item]);
+                }
+                item
+            };
+            let (_directory, authority) = engine(
+                json!({"type": "object", "properties": {"op": {keyword: [
+                    array_schema(json!({"type": "object",
+                        "properties": {"read": {"type": "string"}}})),
+                    array_schema(json!({"type": "object",
+                        "properties": {"write": {"type": "string"}}, "required": ["write"]}))
+                ]}}, "required": ["op"]}),
+                r#"forbid(principal, action == desk::Action::"ticket", resource)
+                   when { context.input.op has typeChoice0
+                       || !(context.input.op has typeChoice1) };"#,
+            );
+            let decision = call(
+                &authority,
+                json!({"op": array_value(json!({"write": "x", "noise": true}))}),
+            );
+            assert!(
+                decision.is_allow(),
+                "{keyword}, depth {depth}: {decision:?}"
+            );
+            for item in [json!({"noise": true}), json!({"write": 42})] {
+                let decision = call(&authority, json!({"op": array_value(item)}));
+                assert!(
+                    matches!(
+                        decision,
+                        Decision::Deny {
+                            reason: DenyReason::InternalFault,
+                            ..
+                        }
+                    ),
+                    "{keyword}, depth {depth}: {decision:?}"
+                );
+            }
+            for value in [json!([]), array_value(json!({}))] {
+                let decision = call(&authority, json!({"op": value}));
+                assert!(
+                    matches!(
+                        decision,
+                        Decision::Deny {
+                            reason: DenyReason::Forbidden,
+                            ..
+                        }
+                    ),
+                    "{keyword}, depth {depth}: {decision:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn open_union_members_keep_empty_free_form_and_nested_objects() {
+    use dogwood_local_engine::{DurableLog, Record};
+
+    let (directory, authority) = engine(
+        json!({"type": "object", "properties": {"op": {"anyOf": [
+            {"type": "object", "properties": {"read": {"type": "string"}}},
+            {"type": "object", "additionalProperties": {}},
+            {"type": "object", "properties": {"filter": {
+                "type": "object", "properties": {"path": {"type": "string"}}
+            }}, "required": ["filter"]}
+        ]}}, "required": ["op"]}),
+        r#"forbid(principal, action == desk::Action::"ticket", resource)
+           when { !(context.input.op has typeChoice1)
+               || (context.input.op has typeChoice0 && context.input.op has typeChoice2) };"#,
+    );
+    for arguments in [
+        json!({"op": {}}),
+        json!({"op": {"noise": true}}),
+        json!({"op": {"read": "x", "noise": true}}),
+        json!({"op": {"filter": {"noise": true}}}),
+    ] {
+        let decision = call(&authority, arguments.clone());
+        assert!(decision.is_allow(), "{arguments}: {decision:?}");
+    }
+    drop(authority);
+    let log = DurableLog::open(directory.path().join("history.redb")).expect("history opens");
+    let mut inputs = Vec::new();
+    log.scan_from(0, |_, bytes| {
+        if let Record::Event(event) = Record::decode(bytes).expect("record decodes")
+            && event.action() == "ticket"
+            && event.kind() == "request"
+        {
+            inputs.push(format!("{:?}", event.field_path(&["input".to_string()])));
+        }
+    })
+    .expect("history scans");
+    assert_eq!(inputs.len(), 4, "{inputs:?}");
+    for (input, expected) in inputs.iter().zip([
+        [true, true, false],
+        [false, true, false],
+        [true, true, false],
+        [false, true, true],
+    ]) {
+        for (index, present) in expected.into_iter().enumerate() {
+            assert_eq!(
+                input.contains(&format!("typeChoice{index}")),
+                present,
+                "{input}"
+            );
+        }
+        assert!(!input.contains("noise"), "{input}");
+    }
+    assert!(inputs[3].contains("filter"), "{inputs:?}");
+}
+
+#[test]
+fn unsupported_root_unions_are_omitted_instead_of_erasing_their_arguments() {
+    for keyword in ["anyOf", "oneOf"] {
+        let union = json!({keyword: [
+            {"type": "object", "properties": {"read": {"type": "string"}},
+             "required": ["read"]},
+            {"type": "object", "properties": {"write": {"type": "string"}},
+             "required": ["write"]}
+        ]});
+        for shape in 0..6 {
+            let mut root = union.clone();
+            if shape >= 1 {
+                root["type"] = json!("object");
+            }
+            if shape >= 2 {
+                root["properties"] = json!({"label": {"type": "string"}});
+            }
+            if shape == 3 {
+                root["additionalProperties"] = json!(false);
+            }
+            if shape == 4 {
+                root["$ref"] = json!("https://example.invalid/schema");
+            }
+            if shape == 5 {
+                root["$ref"] = json!("#/properties/other");
+            }
+            let mut root_with_json = root.clone();
+            root_with_json["json"] = json!({});
+            for input in [
+                root.clone(),
+                json!({"json": root}),
+                json!({"json": root_with_json}),
+            ] {
+                let tools = json!({"result": {"tools": [
+                    {"name": "ticket", "inputSchema": input},
+                    {"name": "ordinary", "inputSchema": {"type": "object",
+                        "properties": {"path": {"type": "string"}}}}
+                ]}});
+                let error = generate_mcp_schema("desk", &tools.to_string())
+                    .expect_err("root alternatives cannot become an empty record");
+                assert!(error.to_string().contains("root anyOf or oneOf"), "{error}");
+                let (schema, omitted) =
+                    generate_mcp_schema_with_omissions("desk", &tools.to_string())
+                        .expect("the ordinary tool still generates");
+                assert_eq!(omitted.len(), 1, "{omitted:?}");
+                assert_eq!(omitted[0].tool, "ticket");
+                assert!(schema.contains(r#"action "ordinary""#), "{schema}");
+                assert!(!schema.contains(r#"action "ticket""#), "{schema}");
+            }
+        }
     }
 }

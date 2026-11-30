@@ -292,7 +292,13 @@ fn generate_from_tools(server: &str, tools_list: &str) -> Result<String, McpSche
     // *entity* and a JSON `number` to an opaque `Number` entity — neither of which the raw value a
     // tool call carries can satisfy, so the request fails schema conformance. See `lower_arg_types`.
     let tools_with_output = tools_declaring_output(tools_list);
-    let compatible_tools_list = make_unsupported_schema_references_opaque(tools_list);
+    let compatible_tools_list =
+        make_unsupported_schema_references_opaque(tools_list).map_err(|reason| {
+            McpSchemaError::Generate {
+                server: server.to_string(),
+                reason: reason.to_string(),
+            }
+        })?;
     let tools_list = lower_arg_types(&compatible_tools_list);
     let (tools_list, open_record_marker) =
         mark_open_records(&tools_list).map_err(|reason| McpSchemaError::Generate {
@@ -1218,14 +1224,41 @@ pub fn compose_action_schema(generated: &[(&str, &str)]) -> Result<String, McpSc
     crate::ToolGrammars::default().compose_action_schema(generated)
 }
 
-fn make_unsupported_schema_references_opaque(tools_list: &str) -> Cow<'_, str> {
+fn make_unsupported_schema_references_opaque(
+    tools_list: &str,
+) -> Result<Cow<'_, str>, &'static str> {
     let Ok(mut response) = serde_json::from_str::<serde_json::Value>(tools_list) else {
-        return Cow::Borrowed(tools_list);
+        return Ok(Cow::Borrowed(tools_list));
     };
-    if !make_unsupported_schema_references_opaque_in(&mut response) {
-        return Cow::Borrowed(tools_list);
+    let tools = match &response {
+        serde_json::Value::Array(tools) => tools.iter().collect::<Vec<_>>(),
+        serde_json::Value::Object(object) => match object.get("result") {
+            Some(result) => result
+                .get("tools")
+                .and_then(serde_json::Value::as_array)
+                .map(|tools| tools.iter().collect())
+                .unwrap_or_default(),
+            None => vec![&response],
+        },
+        _ => Vec::new(),
+    };
+    for tool in tools {
+        let Some(input) = tool.get("parameters").or_else(|| tool.get("inputSchema")) else {
+            continue;
+        };
+        let input = input.get("json").unwrap_or(input);
+        // The SDK reads only root properties; refuse alternatives before a $ref can erase them.
+        if input.get("anyOf").is_some() || input.get("oneOf").is_some() {
+            return Err(
+                "root anyOf or oneOf input schemas are unsupported; put the union in an \
+                 object property",
+            );
+        }
     }
-    Cow::Owned(response.to_string())
+    if !make_unsupported_schema_references_opaque_in(&mut response) {
+        return Ok(Cow::Borrowed(tools_list));
+    }
+    Ok(Cow::Owned(response.to_string()))
 }
 
 fn make_unsupported_schema_references_opaque_in(value: &mut serde_json::Value) -> bool {

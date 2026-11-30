@@ -284,11 +284,40 @@ impl ResolvedInputs {
         }
     }
 
+    /// Match a union member through array wrappers before projecting its record fields.
+    fn union_member_value(&self, value: &Value, member: &Value) -> Option<Value> {
+        let member = self.resolve(member);
+        if member.get("type").and_then(Value::as_str) == Some("Set")
+            && let Value::Array(items) = value
+        {
+            let element = member.get("element")?;
+            return items
+                .iter()
+                .map(|item| self.union_member_value(item, element))
+                .collect::<Option<Vec<_>>>()
+                .map(Value::Array);
+        }
+        // Extra fields cannot select a named object alternative on their own.
+        // Empty objects and alternatives with no declared fields still match.
+        if is_open_record(member)
+            && let (Some(fields), Some(attributes)) = (
+                value.as_object(),
+                member.get("attributes").and_then(Value::as_object),
+            )
+            && !fields.is_empty()
+            && !attributes.is_empty()
+            && !fields.keys().any(|name| attributes.contains_key(name))
+        {
+            return None;
+        }
+        self.member_value(value, member)
+    }
+
     fn union_value(&self, value: &Value, members: Vec<(&String, &Value)>) -> Option<Value> {
         let placed = members
             .into_iter()
             .filter_map(|(name, member)| {
-                self.member_value(value, member)
+                self.union_member_value(value, member)
                     .map(|member_value| (name.clone(), member_value))
             })
             .collect::<Map<_, _>>();

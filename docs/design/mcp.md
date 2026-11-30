@@ -340,8 +340,16 @@ permitted extra fields from the policy input, including inside arrays and union 
 generated schema marks open records with `@box_open_record("true")`, so objects with
 `additionalProperties: false` still reject extra fields. Declared fields retain their required
 status and types.
+Before selecting an open object union member with declared properties, Box requires a nonempty
+value to contain at least one of them. Otherwise projection would turn an unrelated object into an
+empty match and make policy see a union member that the value does not match. Empty objects still
+match members with no required fields, and free-form members still accept any object.
+Array members apply this check to their elements through each array wrapper. Once a declared field
+selects an object member, its nested open records use the ordinary projection.
 An argument schema that combines `additionalProperties: false` with a reference or union without a
 `type` field is refused during generation because the generator cannot preserve that combination.
+Box also refuses root `anyOf` and `oneOf` input schemas. The generator reads only root properties
+and would discard the alternatives.
 
 The server receives the original arguments. Policy and per-tool history see only the declared
 fields, so a rule cannot restrict arbitrary keys inside a free-form object. A rule can still
