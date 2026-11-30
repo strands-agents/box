@@ -405,7 +405,7 @@ fn denial_record_of(action: &str, resource: &str) -> String {
 }
 
 #[test]
-fn a_refusal_carries_the_runs_matching_denial_until_the_operator_removes_it() {
+fn a_refusal_carries_the_runs_denial_only_when_the_operator_asks_for_it() {
     let home = Home::with(&["refused"]);
     let run = home.directory.path().join(".strands/box/r/b-1");
     std::fs::create_dir_all(&run).unwrap();
@@ -419,98 +419,92 @@ fn a_refusal_carries_the_runs_matching_denial_until_the_operator_removes_it() {
     draft["created_at_ms"] = 1_735_689_601_000_u64.into();
     draft["run"] = json!({"box_id": "b-1"});
     std::fs::write(home.draft(1), draft.to_string()).unwrap();
+    let body = |args: &[&str]| -> (Value, String) {
+        let (ok, shown, error) = home.run(args);
+        assert!(ok, "{error}");
+        (serde_json::from_str(printed_body(&shown)).unwrap(), shown)
+    };
 
-    let (ok, shown, error) = home.run(&["show", "1"]);
-    assert!(ok, "{error}");
-    let body: Value = serde_json::from_str(printed_body(&shown)).unwrap();
+    // The row names a file, so it stays out until the operator asks, and `show` says it exists.
+    let (plain, shown) = body(&["show", "1"]);
+    assert!(plain.get("denial").is_none(), "{shown}");
+    assert!(
+        shown.contains("fs:read on /private/file") && shown.contains("--with-denial"),
+        "{shown}"
+    );
+
+    let (asked, _) = body(&["show", "1", "--with-denial"]);
     assert_eq!(
-        body["denial"],
+        asked["denial"],
         json!({"action": "fs:read", "resource": "/private/file", "rule": "private_files",
             "reason": "outside the project"})
-    );
-    assert!(
-        shown.contains("To leave it out, delete it in box feedback edit 1"),
-        "{shown}"
     );
 
     // A denial recorded after the draft was written is not this report's denial.
     let mut earlier = home.read(1);
     earlier["created_at_ms"] = 1_735_689_599_000_u64.into();
     std::fs::write(home.draft(1), earlier.to_string()).unwrap();
-    let (_, shown, _) = home.run(&["show", "1"]);
     assert!(
-        serde_json::from_str::<Value>(printed_body(&shown))
-            .unwrap()
+        body(&["show", "1", "--with-denial"])
+            .0
             .get("denial")
             .is_none()
     );
-    std::fs::write(home.draft(1), draft.to_string()).unwrap();
 
     // A report about the host gets the host's denial, and one that names neither gets none.
     let mut host = home.read(1);
+    host["created_at_ms"] = draft["created_at_ms"].clone();
     host["report"]["box_said"] = "curl: connection to example.com refused by policy".into();
     std::fs::write(home.draft(1), host.to_string()).unwrap();
-    let (_, shown, _) = home.run(&["show", "1"]);
-    let body: Value = serde_json::from_str(printed_body(&shown)).unwrap();
-    assert_eq!(body["denial"]["action"], "net:connect");
-    assert_eq!(body["denial"]["resource"], "example.com:443");
+    let (asked, _) = body(&["show", "1", "--with-denial"]);
+    assert_eq!(asked["denial"]["action"], "net:connect");
+    assert_eq!(asked["denial"]["resource"], "example.com:443");
     host["report"]["box_said"] = "something else was refused".into();
     std::fs::write(home.draft(1), host.to_string()).unwrap();
-    let (_, shown, _) = home.run(&["show", "1"]);
+    let (asked, shown) = body(&["show", "1", "--with-denial"]);
     assert!(
-        serde_json::from_str::<Value>(printed_body(&shown))
-            .unwrap()
-            .get("denial")
-            .is_none()
+        asked.get("denial").is_none() && !shown.contains("--with-denial"),
+        "{shown}"
     );
-    std::fs::write(home.draft(1), draft.to_string()).unwrap();
 
     // A report can name a later denial in what it tried: what Box said decides.
     let later =
         denial_record_of("net:connect", "example.com:443") + &denial_record("/example.html");
     std::fs::write(run.join("records.jsonl"), later).unwrap();
-    let mut both = home.read(1);
+    let mut both = draft.clone();
     both["report"]["tried"] = r#"curl -sS https://example.com -o "$TMPDIR/example.html""#.into();
     both["report"]["box_said"] =
         "curl: policy denied this operation on 'example.com:443' [default-deny]".into();
     std::fs::write(home.draft(1), both.to_string()).unwrap();
-    let (_, shown, _) = home.run(&["show", "1"]);
-    let body: Value = serde_json::from_str(printed_body(&shown)).unwrap();
-    assert_eq!(body["denial"]["resource"], "example.com:443");
+    assert_eq!(
+        body(&["show", "1", "--with-denial"]).0["denial"]["resource"],
+        "example.com:443"
+    );
     std::fs::write(run.join("records.jsonl"), records).unwrap();
-    std::fs::write(home.draft(1), draft.to_string()).unwrap();
 
     // Only a refusal carries one.
-    let mut other = home.read(1);
+    let mut other = draft.clone();
     other["report"]["kind"] = "other".into();
     std::fs::write(home.draft(1), other.to_string()).unwrap();
-    let (_, shown, _) = home.run(&["show", "1"]);
     assert!(
-        serde_json::from_str::<Value>(printed_body(&shown))
-            .unwrap()
+        body(&["show", "1", "--with-denial"])
+            .0
             .get("denial")
             .is_none()
     );
-    std::fs::write(home.draft(1), draft.to_string()).unwrap();
+}
 
-    let edited = output(
-        home.command(&["edit", "1"])
-            .env(
-                "EDITOR",
-                r"perl -ni -e '$gone = 1 if /^\[denial\]/; print unless $gone'",
-            )
-            .output()
-            .unwrap(),
-    );
-    assert!(edited.0, "{}", edited.2);
-    assert_eq!(home.read(1)["denial"], false);
+#[test]
+fn a_report_writes_the_operators_home_folder_as_a_tilde() {
+    let home = Home::with(&["refused"]);
+    let real = home.directory.path().canonicalize().unwrap();
+    let mut draft = home.read(1);
+    draft["report"]["tried"] = format!("cat {}/notes/todo.txt", real.display()).into();
+    std::fs::write(home.draft(1), draft.to_string()).unwrap();
     let (_, shown, _) = home.run(&["show", "1"]);
-    assert!(
-        serde_json::from_str::<Value>(printed_body(&shown))
-            .unwrap()
-            .get("denial")
-            .is_none()
-    );
+    let body: Value = serde_json::from_str(printed_body(&shown)).unwrap();
+    assert_eq!(body["report"]["tried"], "cat ~/notes/todo.txt");
+    assert!(!shown.contains(real.to_str().unwrap()), "{shown}");
 }
 
 #[test]

@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
 use strands_box_cli_feedback::{
-    Draft, TEXT_FIELDS, create, drafts, fingerprint, ingest, replace, validate,
+    Draft, TEXT_FIELDS, create, drafts, fingerprint, home_as_tilde, ingest, replace, validate,
 };
 
 use super::{Launcher, RUNS, answer_yes, create_real_directory};
@@ -17,29 +17,29 @@ const ENDPOINT: &str = "BOX_FEEDBACK_ENDPOINT";
 const BODY_CAP: usize = 8192;
 /// The longest field of a denial row the service takes, in characters.
 const DENIAL_CAP: usize = 600;
-const EDIT_HELP: &str = "# Edit the report, save, and quit. To leave the [denial] row out, delete its table: a change inside it is ignored.\n";
+const EDIT_HELP: &str = "# Edit the report, save, and quit.\n";
 
 /// What `box feedback` was asked to do, with the draft's number in the list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FeedbackAction {
     /// List the waiting drafts.
     List,
-    /// Print one draft and what sending it would send.
-    Show(usize),
+    /// Print one draft and what sending it would send, with the run's denial row when asked.
+    Show(usize, bool),
     /// Open one draft in the operator's editor.
     Edit(usize),
     /// Delete one draft.
     Discard(usize),
     /// Ask, then send one draft; or, with no number, go through every draft in turn.
-    Send(Option<usize>),
+    Send(Option<usize>, bool),
 }
 
 /// What `box feedback send` would send for one draft.
 struct Body {
     value: Value,
     text: String,
-    /// Why the matching denial row was left out, when it was.
-    note: Option<&'static str>,
+    /// What the operator should know about the run's denial row, when there is one.
+    note: Option<String>,
 }
 
 /// Why a draft cannot be sent as it is, without control characters: the rule can name a field that
@@ -124,6 +124,15 @@ impl Launcher {
         self.host.box_home.join("feedback/drafts")
     }
 
+    /// The operator's home folder as `box` knows it and as the shell names it, longest first. A
+    /// report writes each as `~`.
+    fn feedback_homes(&self) -> Vec<String> {
+        let mut homes = vec![self.host.home.display().to_string()];
+        homes.extend(self.host.variable("HOME").filter(|home| *home != homes[0]));
+        homes.sort_by_key(|home| std::cmp::Reverse(home.len()));
+        homes
+    }
+
     fn feedback_drafts(&self) -> Result<Vec<Draft>, Error> {
         let queue = self.feedback_queue();
         drafts(&queue).map_err(io("read", &queue))
@@ -146,9 +155,7 @@ impl Launcher {
     /// written and that the report is about. A run can hold several denials before the agent
     /// writes anything, so the time alone does not say which one a report means.
     fn feedback_denial(&self, draft: &Value) -> Option<Value> {
-        if draft.get("denial") == Some(&Value::Bool(false))
-            || text(&draft["report"], "kind") != "refusal"
-        {
+        if text(&draft["report"], "kind") != "refusal" {
             return None;
         }
         let id = draft["run"]["box_id"].as_str()?;
@@ -184,7 +191,7 @@ impl Launcher {
         in_said.or(last)
     }
 
-    fn feedback_body(&self, draft: &Value) -> Result<Body, Error> {
+    fn feedback_body(&self, draft: &Value, with_denial: bool) -> Result<Body, Error> {
         if let Some(problem) = problem(draft) {
             return Err(failed(format!(
                 "this draft can't be sent as it is: {problem}; fix it with box feedback edit"
@@ -193,7 +200,9 @@ impl Launcher {
         let home = self.installation_dir().ok_or(Error::NoHome)?;
         let installation = InstallationId::load_or_create(&home)
             .map_err(io("read", &home.join("installation.toml")))?;
-        let report = draft["report"].as_object().cloned().unwrap_or_default();
+        let homes = self.feedback_homes();
+        let mut report = draft["report"].as_object().cloned().unwrap_or_default();
+        home_as_tilde(&mut report, &homes);
         let mut value = json!({
             "schema_version": 1,
             "installation_id": installation,
@@ -207,19 +216,35 @@ impl Launcher {
         if let Some(seen) = draft["seen"].as_u64().filter(|seen| *seen > 1) {
             value["seen"] = seen.into();
         }
+        // The row names a file or a host, so it goes only when the operator asks for it.
         let mut note = None;
-        if let Some(denial) = self.feedback_denial(draft) {
+        if let Some(mut denial) = self.feedback_denial(draft) {
+            if let Some(row) = denial.as_object_mut() {
+                home_as_tilde(row, &homes);
+            }
             let fits = |field: &Value| {
                 field
                     .as_str()
                     .is_some_and(|text| text.chars().count() <= DENIAL_CAP)
             };
-            if denial.as_object().is_some_and(|row| row.values().all(fits)) {
+            let what = format!(
+                "{} on {}",
+                plain(&denial, "action", 40),
+                plain(&denial, "resource", 200)
+            );
+            if !denial.as_object().is_some_and(|row| row.values().all(fits)) {
+                note = Some(format!(
+                    "This run's policy history has a row for this refusal ({what}), but one of its fields is over 600 characters, so it cannot be sent."
+                ));
+            } else if with_denial {
                 value["denial"] = denial;
+                note = Some(format!(
+                    "The denial block is this run's policy-history row for this refusal ({what})."
+                ));
             } else {
-                note = Some(
-                    "The matching denial row is left out: one of its fields is over 600 characters.",
-                );
+                note = Some(format!(
+                    "This run's policy history has a row for this refusal ({what}). It is not in the report; add it with --with-denial."
+                ));
             }
         }
         let text = serde_json::to_string_pretty(&value).expect("a JSON value prints");
@@ -242,7 +267,9 @@ impl Launcher {
     ) -> Result<(), Error> {
         match action {
             FeedbackAction::List => self.feedback_list(output),
-            FeedbackAction::Show(number) => self.feedback_show(number, output),
+            FeedbackAction::Show(number, with_denial) => {
+                self.feedback_show(number, with_denial, output)
+            }
             FeedbackAction::Edit(number) => self.feedback_edit(number, output),
             FeedbackAction::Discard(number) => {
                 let (draft, _) = self.feedback_draft(number)?;
@@ -255,10 +282,12 @@ impl Launcher {
                     ),
                 )
             }
-            FeedbackAction::Send(Some(number)) => {
-                self.feedback_send(number, interactive, input, output)
+            FeedbackAction::Send(Some(number), with_denial) => {
+                self.feedback_send(number, with_denial, interactive, input, output)
             }
-            FeedbackAction::Send(None) => self.feedback_send_each(interactive, input, output),
+            FeedbackAction::Send(None, with_denial) => {
+                self.feedback_send_each(with_denial, interactive, input, output)
+            }
         }
     }
 
@@ -287,9 +316,19 @@ impl Launcher {
         say(output, &lines)
     }
 
-    fn feedback_show(&self, number: usize, output: &mut impl Write) -> Result<(), Error> {
+    fn feedback_show(
+        &self,
+        number: usize,
+        with_denial: bool,
+        output: &mut impl Write,
+    ) -> Result<(), Error> {
         let (draft, count) = self.feedback_draft(number)?;
-        let report = &draft.value["report"];
+        let mut report = draft.value["report"]
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        home_as_tilde(&mut report, &self.feedback_homes());
+        let report = &Value::Object(report);
         let mut shown = format!(
             "Draft {number} of {count}: {} (unblocked: {})\n",
             plain(report, "kind", 40),
@@ -307,17 +346,12 @@ impl Launcher {
             ));
             return say(output, &shown);
         }
-        let body = self.feedback_body(&draft.value)?;
+        let body = self.feedback_body(&draft.value, with_denial)?;
         shown.push_str(&format!(
             "\nbox feedback send {number} would send exactly this, after asking you:\n{}\n",
             body.text
         ));
-        if body.value.get("denial").is_some() {
-            shown.push_str(&format!(
-                "\nThe denial block is the matching row of this run's policy history, and it names a file or host. To leave it out, delete it in box feedback edit {number}.\n"
-            ));
-        }
-        if let Some(note) = body.note {
+        if let Some(note) = &body.note {
             shown.push_str(&format!("\n{note}\n"));
         }
         say(output, &shown)
@@ -339,10 +373,6 @@ impl Launcher {
             .cloned()
             .unwrap_or_default();
         shown.retain(|_, value| value.is_string());
-        let denial = self.feedback_denial(&draft.value);
-        if let Some(denial) = &denial {
-            shown.insert("denial".to_owned(), denial.clone());
-        }
         let page = toml::to_string_pretty(&shown).map_err(|error| failed(error.to_string()))?;
         let file = tempfile::Builder::new()
             .prefix("box-feedback-")
@@ -362,21 +392,18 @@ impl Launcher {
             )));
         }
         let edited = std::fs::read_to_string(file.path()).map_err(io("read", file.path()))?;
-        let mut edited: Map<String, Value> = toml::from_str(&edited).map_err(|error| {
+        let edited: Map<String, Value> = toml::from_str(&edited).map_err(|error| {
             failed(format!(
                 "the edit is not valid TOML, so the draft is unchanged: {error}"
             ))
         })?;
-        let kept_denial = edited.remove("denial").is_some();
-        let report = validate(&Value::Object(edited))
+        let mut report = validate(&Value::Object(edited))
             .map_err(|error| failed(format!("{error}; the draft is unchanged")))?;
+        home_as_tilde(&mut report, &self.feedback_homes());
         let mut value = draft.value.clone();
         value["report"] = Value::Object(report);
         if let Some(draft) = value.as_object_mut() {
             draft.remove("problem");
-        }
-        if denial.is_some() && !kept_denial {
-            value["denial"] = Value::Bool(false);
         }
         if value == draft.value {
             return say(output, "No change.\n");
@@ -462,15 +489,16 @@ impl Launcher {
     fn feedback_send(
         &self,
         number: usize,
+        with_denial: bool,
         interactive: bool,
         input: &mut impl BufRead,
         output: &mut impl Write,
     ) -> Result<(), Error> {
         let endpoint = self.feedback_endpoint(interactive)?;
         let (draft, _) = self.feedback_draft(number)?;
-        let body = self.feedback_body(&draft.value)?;
+        let body = self.feedback_body(&draft.value, with_denial)?;
         say(output, &format!("{}\n", body.text))?;
-        if let Some(note) = body.note {
+        if let Some(note) = &body.note {
             say(output, &format!("{note}\n"))?;
         }
         say(output, &format!("It goes to {endpoint}.\n"))?;
@@ -483,6 +511,7 @@ impl Launcher {
     /// Show each waiting draft in turn, and send, keep, or discard it as the operator answers.
     fn feedback_send_each(
         &self,
+        with_denial: bool,
         interactive: bool,
         input: &mut impl BufRead,
         output: &mut impl Write,
@@ -499,7 +528,7 @@ impl Launcher {
                 output,
                 &format!("\nDraft {} of {}\n", index + 1, waiting.len()),
             )?;
-            let body = match self.feedback_body(&draft.value) {
+            let body = match self.feedback_body(&draft.value, with_denial) {
                 Ok(body) => body,
                 Err(problem) => {
                     say(output, &format!("{problem}\nKept.\n"))?;
@@ -507,7 +536,7 @@ impl Launcher {
                 }
             };
             say(output, &format!("{}\n", body.text))?;
-            if let Some(note) = body.note {
+            if let Some(note) = &body.note {
                 say(output, &format!("{note}\n"))?;
             }
             say(
@@ -550,7 +579,7 @@ impl Launcher {
             .feedback_inbox(config)
             .filter(|inbox| inbox.symlink_metadata().is_ok_and(|inbox| inbox.is_dir()))
             .filter(|_| create_real_directory(&queue, base).is_ok())
-            .and_then(|inbox| ingest(&inbox, &queue, Some(box_id)).ok())
+            .and_then(|inbox| ingest(&inbox, &queue, Some(box_id), &self.feedback_homes()).ok())
             .unwrap_or_default();
         if taken.repeats > 0 {
             eprintln!(

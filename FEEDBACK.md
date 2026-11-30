@@ -34,10 +34,11 @@ report in full before it leaves your machine.
 | Fingerprint | A short hash of the kind and of what Box said, so the team can group reports of one problem. |
 | When | The time the agent drafted the report. |
 | Seen | How many times the agent drafted a report of this same problem, when more than once. |
-| Denial, for a refusal | The row of the run's policy history for the file or host that the report names: the action, the file or host, the rule, and the reason. You can remove it in `box feedback edit`. |
+| Denial, for a refusal, only when you ask | The row of the run's policy history for the file or host that the report names: the action, the file or host, the rule, and the reason. It is left out unless you pass `--with-denial`. |
 
 ## What a report does not hold
 
+`box` writes your home folder as `~` in every field, so a path does not hold your user name.
 `box` adds nothing else: no prompts, agent output, file contents, profile or policy text, or
 environment. The agent is told to leave secrets and file contents out, and `box` replaces text
 that looks like a known kind of credential with `[redacted]`. The agent writes the rest freely,

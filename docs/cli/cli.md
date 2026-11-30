@@ -546,7 +546,8 @@ box feedback
 ```
 
 ```text
-box feedback [list | show <number> | edit <number> | discard <number> | send [<number>]]
+box feedback [list | show <number> [--with-denial] | edit <number> | discard <number>
+    | send [<number>] [--with-denial]]
 ```
 
 | Command | What it does |
@@ -568,9 +569,12 @@ characters. `show` names the limit, and `send` refuses the draft until `edit` fi
 `<number>` is the draft's number in the list. The numbers change when a draft is sent or
 discarded, so `send` shows the whole report before it asks.
 
-A report about a refusal can carry a `denial` block: the matching row of that run's
-[policy history](#box-runs-history). The row names a file or a host. To leave it out, delete the
-`[denial]` table in `box feedback edit`.
+A report about a refusal can carry a `denial` block: the row of that run's
+[policy history](#box-runs-history) for the file or host that was refused. The row names that file
+or host, so `box` leaves it out unless you pass `--with-denial` to `show` or `send`. Without the
+flag, `show` and `send` say when a row is available.
+
+A report writes your home folder as `~`, so a path in it does not hold your user name.
 
 `send` posts the report to the address in `BOX_FEEDBACK_ENDPOINT`, and stops when that is not
 set. When the service takes the report, the draft moves from `feedback/drafts/` to `feedback/sent/` in your Box folder, with

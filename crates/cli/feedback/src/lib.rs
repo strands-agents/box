@@ -131,6 +131,37 @@ pub fn validate(args: &Value) -> Result<Map<String, Value>, String> {
     Ok(report)
 }
 
+/// `text` with each of `homes` written as `~` where it starts a path, so a report names no user
+/// through a home folder.
+fn home_as_tilde_in(text: &str, homes: &[String]) -> String {
+    let mut out = text.to_owned();
+    for home in homes.iter().filter(|home| home.len() > 1) {
+        let mut done = String::with_capacity(out.len());
+        let mut rest = out.as_str();
+        while let Some(at) = rest.find(home.as_str()) {
+            let after = &rest[at + home.len()..];
+            // `/home/ann` is not the start of `/home/annabel`.
+            let whole =
+                !after.starts_with(|next: char| next.is_alphanumeric() || "_-.".contains(next));
+            done.push_str(&rest[..at]);
+            done.push_str(if whole { "~" } else { home });
+            rest = after;
+        }
+        done.push_str(rest);
+        out = done;
+    }
+    out
+}
+
+/// Write each of `homes` as `~` in every text field of `report`. Give the longest home first.
+pub fn home_as_tilde(report: &mut Map<String, Value>, homes: &[String]) {
+    for value in report.values_mut() {
+        if let Some(text) = value.as_str() {
+            *value = home_as_tilde_in(text, homes).into();
+        }
+    }
+}
+
 /// A stable short name for a report's problem: 16 hex characters from its `kind` and what Box said.
 pub fn fingerprint(report: &Map<String, Value>) -> String {
     let text = |name: &str| report.get(name).and_then(Value::as_str).unwrap_or_default();
@@ -276,8 +307,14 @@ fn known_text(raw: &Value) -> Map<String, Value> {
 /// small regular JSON object is removed, as is anything past [`RUN_CAP`]. A report whose
 /// fingerprint matches a waiting draft adds one to that draft's `seen`, and one that matches a
 /// sent report is dropped. A report that breaks a rule is queued with the rule in `problem` and
-/// only its known text fields, cleaned and uncut. `drafts` must exist.
-pub fn ingest(inbox: &Path, drafts: &Path, box_id: Option<&str>) -> io::Result<Ingested> {
+/// only its known text fields, cleaned and uncut. Each of `homes` is written as `~`. `drafts` must
+/// exist.
+pub fn ingest(
+    inbox: &Path,
+    drafts: &Path,
+    box_id: Option<&str>,
+    homes: &[String],
+) -> io::Result<Ingested> {
     use std::os::fd::AsRawFd as _;
     use std::os::unix::ffi::OsStrExt as _;
     let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
@@ -322,7 +359,11 @@ pub fn ingest(inbox: &Path, drafts: &Path, box_id: Option<&str>) -> io::Result<I
             done.discarded += usize::from(remove(&name));
             continue;
         };
-        let report = validate(&raw);
+        // The home folder goes before the fingerprint, so one problem is one fingerprint for every user.
+        let report = validate(&raw).map(|mut report| {
+            home_as_tilde(&mut report, homes);
+            report
+        });
         match &report {
             Ok(report) => {
                 let fingerprint = fingerprint(report);
@@ -373,7 +414,9 @@ pub fn ingest(inbox: &Path, drafts: &Path, box_id: Option<&str>) -> io::Result<I
             Err(problem) => {
                 // The rule can name a field that the agent chose, so it is cleaned like the rest.
                 draft.insert("problem".into(), clean(&problem).into());
-                draft.insert("report".into(), known_text(&raw).into());
+                let mut kept = known_text(&raw);
+                home_as_tilde(&mut kept, homes);
+                draft.insert("report".into(), kept.into());
             }
         }
         if let Some(id) = box_id {
@@ -530,7 +573,7 @@ mod tests {
         input["tried"] = "export KEY=AKIAABCDEFGHIJKLMNOP".into();
         std::fs::write(inbox.join("one.json"), input.to_string()).unwrap();
         assert_eq!(
-            ingest(&inbox, &queue, Some("b-1")).unwrap(),
+            ingest(&inbox, &queue, Some("b-1"), &[]).unwrap(),
             Ingested {
                 queued: 1,
                 repeats: 0,
@@ -546,7 +589,10 @@ mod tests {
         assert_eq!(draft["source"], "agent");
         assert!(draft["created_at_ms"].as_u64().unwrap() > 0);
         assert!(draft.get("problem").is_none());
-        assert_eq!(ingest(&inbox, &queue, None).unwrap(), Ingested::default());
+        assert_eq!(
+            ingest(&inbox, &queue, None, &[]).unwrap(),
+            Ingested::default()
+        );
     }
 
     #[test]
@@ -555,7 +601,7 @@ mod tests {
         let mut input = report();
         input["title"] = "x".repeat(81).into();
         std::fs::write(inbox.join("long.json"), input.to_string()).unwrap();
-        assert_eq!(ingest(&inbox, &queue, None).unwrap().queued, 1);
+        assert_eq!(ingest(&inbox, &queue, None, &[]).unwrap().queued, 1);
         let draft = &drafts(&queue).unwrap()[0].value;
         assert_eq!(draft["problem"], "`title` exceeds 80 characters");
         assert_eq!(draft["report"]["title"], "x".repeat(81), "nothing is cut");
@@ -577,7 +623,7 @@ mod tests {
         .unwrap();
         std::fs::create_dir(inbox.join("folder")).unwrap();
         assert_eq!(
-            ingest(&inbox, &queue, None).unwrap(),
+            ingest(&inbox, &queue, None, &[]).unwrap(),
             Ingested {
                 queued: 0,
                 repeats: 0,
@@ -600,7 +646,7 @@ mod tests {
         // Five files, four distinct messages. Three are taken; the fourth message and its repeat are
         // both past the cap.
         assert_eq!(
-            ingest(&inbox, &queue, None).unwrap(),
+            ingest(&inbox, &queue, None, &[]).unwrap(),
             Ingested {
                 queued: RUN_CAP,
                 repeats: 0,
@@ -621,11 +667,11 @@ mod tests {
             std::fs::write(inbox.join(format!("{name}.json")), input.to_string()).unwrap();
         };
         write("first", "curl: invalid option");
-        assert_eq!(ingest(&inbox, &queue, Some("b-1")).unwrap().queued, 1);
+        assert_eq!(ingest(&inbox, &queue, Some("b-1"), &[]).unwrap().queued, 1);
         write("again", "CURL:  invalid option");
         write("thrice", "curl: invalid option");
         assert_eq!(
-            ingest(&inbox, &queue, Some("b-2")).unwrap(),
+            ingest(&inbox, &queue, Some("b-2"), &[]).unwrap(),
             Ingested {
                 queued: 0,
                 repeats: 2,
@@ -648,7 +694,7 @@ mod tests {
         std::fs::remove_file(&queued[0].path).unwrap();
         write("after sending", "curl: invalid option");
         assert_eq!(
-            ingest(&inbox, &queue, None).unwrap(),
+            ingest(&inbox, &queue, None, &[]).unwrap(),
             Ingested {
                 queued: 0,
                 repeats: 1,
@@ -667,7 +713,10 @@ mod tests {
         std::fs::write(victim.join("secret.json"), r#"{"token":"hunter2"}"#).unwrap();
         std::fs::remove_dir(&inbox).unwrap();
         std::os::unix::fs::symlink(&victim, &inbox).unwrap();
-        assert_eq!(ingest(&inbox, &queue, None).unwrap(), Ingested::default());
+        assert_eq!(
+            ingest(&inbox, &queue, None, &[]).unwrap(),
+            Ingested::default()
+        );
         assert_eq!(
             std::fs::read_dir(&victim).unwrap().count(),
             3,
@@ -685,7 +734,7 @@ mod tests {
         input["token"] = "hunter2".into();
         input["goal"] = 7.into();
         std::fs::write(inbox.join("raw.json"), input.to_string()).unwrap();
-        assert_eq!(ingest(&inbox, &queue, None).unwrap().queued, 1);
+        assert_eq!(ingest(&inbox, &queue, None, &[]).unwrap().queued, 1);
         let draft = &drafts(&queue).unwrap()[0].value;
         assert_eq!(draft["problem"], "unknown field `token`");
         assert_eq!(draft["report"]["kind"], "[2Jrefusal");
@@ -709,7 +758,7 @@ mod tests {
         old.set_modified(UNIX_EPOCH - std::time::Duration::from_secs(86_400))
             .unwrap();
         assert_eq!(
-            ingest(&inbox, &queue, None).unwrap(),
+            ingest(&inbox, &queue, None, &[]).unwrap(),
             Ingested {
                 queued: 1,
                 repeats: 0,
@@ -718,5 +767,36 @@ mod tests {
         );
         assert!(inbox.join("full/inner").is_dir());
         assert_eq!(drafts(&queue).unwrap()[0].value["created_at_ms"], 0);
+    }
+
+    #[test]
+    fn a_home_folder_is_written_as_a_tilde_before_the_fingerprint() {
+        let (_root, inbox, queue) = state("home");
+        let homes = ["/local/home/ann".to_owned(), "/home/ann".to_owned()];
+        let mut input = report();
+        input["tried"] = "cat /home/ann/notes/todo.txt and /home/annabel/x".into();
+        input["box_said"] = "denied on '/local/home/ann/notes/todo.txt'".into();
+        std::fs::write(inbox.join("a.json"), input.to_string()).unwrap();
+        assert_eq!(ingest(&inbox, &queue, None, &homes).unwrap().queued, 1);
+        let draft = drafts(&queue).unwrap().remove(0).value;
+        assert_eq!(
+            draft["report"]["tried"],
+            "cat ~/notes/todo.txt and /home/annabel/x"
+        );
+        assert_eq!(draft["report"]["box_said"], "denied on '~/notes/todo.txt'");
+
+        // Another user's report of the same problem has the same fingerprint, so it is a repeat.
+        let mut other = report();
+        other["box_said"] = "denied on '/Users/bob/notes/todo.txt'".into();
+        std::fs::write(inbox.join("b.json"), other.to_string()).unwrap();
+        let taken = ingest(&inbox, &queue, None, &["/Users/bob".to_owned()]).unwrap();
+        assert_eq!(
+            taken,
+            Ingested {
+                queued: 0,
+                repeats: 1,
+                discarded: 0
+            }
+        );
     }
 }

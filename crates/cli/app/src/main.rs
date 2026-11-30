@@ -136,6 +136,10 @@ enum FeedbackCommand {
     Show {
         /// The draft's number in `box feedback`.
         number: usize,
+        /// For a refusal, add the row of the run's policy history for the file or host that was
+        /// refused. The row names that file or host.
+        #[arg(long)]
+        with_denial: bool,
     },
     /// Open one draft in `$VISUAL` or `$EDITOR`, and keep the change if it passes the report's limits.
     Edit {
@@ -151,6 +155,10 @@ enum FeedbackCommand {
     Send {
         /// The draft's number in `box feedback`. Without it, go through every draft in turn.
         number: Option<usize>,
+        /// For a refusal, add the row of the run's policy history for the file or host that was
+        /// refused. The row names that file or host.
+        #[arg(long)]
+        with_denial: bool,
     },
 }
 
@@ -574,10 +582,16 @@ fn main() -> ExitCode {
             .feedback(
                 match command {
                     None | Some(FeedbackCommand::List) => FeedbackAction::List,
-                    Some(FeedbackCommand::Show { number }) => FeedbackAction::Show(number),
+                    Some(FeedbackCommand::Show {
+                        number,
+                        with_denial,
+                    }) => FeedbackAction::Show(number, with_denial),
                     Some(FeedbackCommand::Edit { number }) => FeedbackAction::Edit(number),
                     Some(FeedbackCommand::Discard { number }) => FeedbackAction::Discard(number),
-                    Some(FeedbackCommand::Send { number }) => FeedbackAction::Send(number),
+                    Some(FeedbackCommand::Send {
+                        number,
+                        with_denial,
+                    }) => FeedbackAction::Send(number, with_denial),
                 },
                 std::io::stdin().is_terminal(),
                 &mut std::io::stdin().lock(),

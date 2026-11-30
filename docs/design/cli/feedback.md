@@ -61,7 +61,9 @@ the file it reads is the file it checked. It looks at 64 entries in one run, old
 | Any other report | Checked, cleaned, and queued with the run's box ID. |
 
 Cleaning strips control characters and replaces a token that starts with a known credential
-prefix with `[redacted]`. `box feedback` also drops control characters from each field that it
+prefix with `[redacted]`. It also writes the operator's home folder as `~`, in both the form
+`box` resolves and the form `HOME` holds, before the fingerprint is taken, so a path holds no user
+name and one problem has one fingerprint for every user. `box feedback` also drops control characters from each field that it
 prints, because a draft is a file and the operator reads it on a terminal. The queue is in the Box
 home, which [no profile can grant](decisions.md#a-run-cannot-write-what-a-later-run-trusts), so the
 agent cannot read or change a queued report. The draft is written before the agent's file is
@@ -82,7 +84,7 @@ next run of the same profile queues them under its own box ID.
 | `box` | The `box` version, and the operating system and processor type. |
 | `fingerprint` | The first 16 hex characters of SHA-256 over the kind and what Box said, lowercased with runs of spaces joined. |
 | `created_at_ms`, `seen` | When the agent wrote the file, and how many times it drafted this problem when more than once. |
-| `denial` | For a refusal with a box ID: the last enforced denial in that run's records, at or before the draft's time, whose file or host the report names. When the report names several, a denial that `box_said` names wins, because the rest of the report can name a file that the refused command would have written. A run can hold several denials before the agent writes anything, so a report that names none of them gets no denial. The operator removes it in `box feedback edit`. |
+| `denial` | Only with `--with-denial`, for a refusal with a box ID: the last enforced denial in that run's records, at or before the draft's time, whose file or host the report names. When the report names several, a denial that `box_said` names wins, because the rest of the report can name a file that the refused command would have written. A report that names none of the run's denials gets none. Without the flag, `show` and `send` say that a row exists and leave it out, because the row names a file or a host. |
 
 The body is at most 8192 bytes, and `box` refuses a larger one before it asks. The bytes that
 `box` prints are the bytes that it posts.
