@@ -35,7 +35,7 @@ pub(crate) mod grammar;
 pub(crate) mod ingress;
 pub(crate) mod limits;
 pub(crate) mod mcp;
-mod mounts;
+pub(crate) mod mounts;
 pub(crate) mod process;
 pub(crate) mod secret_source;
 pub(crate) mod telemetry;
@@ -50,6 +50,7 @@ use policy::{Policy, PolicyEngine, ToolGrammars};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{BoxError, ConfigError};
+use crate::run::contain::boundary::RuntimeReach;
 
 #[cfg(test)]
 use self::egress::routes_for;
@@ -77,7 +78,7 @@ pub(super) const BEARER_PREFIX: &str = "Bearer ";
 pub(super) const AWS_SCHEME: &str = "aws";
 
 /// The locator scheme naming a credsd credential source, whose type the daemon reports per request.
-pub(super) const CREDSD_SCHEME: &str = "credsd";
+pub(crate) const CREDSD_SCHEME: &str = "credsd";
 
 /// The locator scheme that provisions a phantom into the workload's environment.
 pub(super) const ENV_SCHEME: &str = "env://";
@@ -167,10 +168,17 @@ pub(crate) fn read_remote_mcp_servers(path: &Path) -> Result<Vec<RemoteMcpServer
     Ok(servers)
 }
 
+/// One process table, with its diagnostic name and typed containment role.
+pub(crate) struct ProcessTable {
+    pub(crate) name: String,
+    pub(crate) spec: ProcessSpec,
+    pub(crate) runtime_reach: RuntimeReach,
+}
+
 /// Each process table of one configuration, with what judges its filesystem lists.
 pub(crate) struct ProcessTables {
-    /// `[agent]`, each `[tool.<name>]`, and each stdio `[mcp.<name>]`, by table name.
-    pub(crate) tables: Vec<(String, ProcessSpec)>,
+    /// `[agent]`, each `[tool.<name>]`, and each stdio `[mcp.<name>]`, with their roles.
+    pub(crate) tables: Vec<ProcessTable>,
     /// The policy file of the configuration.
     pub(crate) policy: Option<PathBuf>,
     /// Whether the configuration declares a stdio MCP server.
@@ -188,18 +196,24 @@ impl ProcessTables {
         declares_stdio_mcp: bool,
         secret_source: &BTreeMap<String, SecretSourceEntry>,
     ) -> Self {
-        let agent = agent.into_iter().map(|spec| ("[agent]".to_string(), spec));
+        let agent = agent
+            .into_iter()
+            .map(|spec| ("[agent]".to_string(), spec, RuntimeReach::Agent));
         let tools = tool
             .iter()
-            .map(|(label, spec)| (format!("[tool.{label}]"), spec));
+            .map(|(label, spec)| (format!("[tool.{label}]"), spec, RuntimeReach::Leaf));
         let servers = contained_mcp
             .iter()
-            .map(|(label, server)| (format!("[mcp.{label}]"), &server.spec));
+            .map(|(label, server)| (format!("[mcp.{label}]"), &server.spec, RuntimeReach::Leaf));
         Self {
             tables: agent
                 .chain(tools)
                 .chain(servers)
-                .map(|(table, spec)| (table, spec.clone()))
+                .map(|(name, spec, runtime_reach)| ProcessTable {
+                    name,
+                    spec: spec.clone(),
+                    runtime_reach,
+                })
                 .collect(),
             policy,
             declares_stdio_mcp,
@@ -611,6 +625,7 @@ impl RunContract {
                         .policy
                         .as_ref()
                         .map_or(Enforcement::Enforce, |key| key.enforcement),
+                    egress::holds_secret_type(&egress, &remote_mcp),
                 ),
                 experimental_features: self.file.experimental_features.clone(),
                 file_attributes: self.file.file_attributes,
@@ -839,6 +854,9 @@ const TOOL_CALLS_RECORD_VERSION: u32 = 40;
 const LOG_ONLY_RECORD_VERSION: u32 = 41;
 /// The record version that preserves nonempty incoming mount declarations.
 const MOUNTS_RECORD_VERSION: u32 = 42;
+/// The record version of a record whose egress or remote MCP secret names a `secret.type`, so an
+/// older build refuses the box rather than signing a token route's reference as AWS.
+const SECRET_TYPE_RECORD_VERSION: u32 = 43;
 
 /// Experimental mechanisms require explicit operator selection.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -906,9 +924,12 @@ fn record_version<'a>(
     targets: &BTreeMap<String, telemetry::TelemetryEntry>,
     secret_source_keys: bool,
     enforcement: Enforcement,
+    secret_type: bool,
 ) -> u32 {
     let ingress = agent.is_some_and(|agent| !agent.ingress.is_empty());
-    if specs
+    if secret_type {
+        SECRET_TYPE_RECORD_VERSION
+    } else if specs
         .clone()
         .any(|spec| !spec.filesystem.receive_mounts.is_empty())
     {
@@ -1108,7 +1129,7 @@ const REMOVED_MCP_FILESYSTEM_EXEC: RemovedKey = RemovedKey {
 /// The unpublished protected-view prototype does not have an active replacement.
 const REMOVED_LINUX_STORAGE_MOUNTS: RemovedKey = RemovedKey {
     key: "[experimental-features] linux-storage-mounts",
-    replacement: "remove this key; incoming mount forwarding is not available in this build",
+    replacement: "remove this key; select incoming mounts with filesystem.receive_mounts on Linux; no experimental feature flag is required",
 };
 
 /// The filesystem lists a leaf table no longer states, per `box.toml` section.
@@ -1257,6 +1278,7 @@ impl Record {
             TOOL_CALLS_RECORD_VERSION,
             LOG_ONLY_RECORD_VERSION,
             MOUNTS_RECORD_VERSION,
+            SECRET_TYPE_RECORD_VERSION,
         ]
         .contains(&stamped.version)
         {
@@ -1293,6 +1315,7 @@ impl Record {
             &record.telemetry,
             holds_secret_source_keys(&record.secret_source, &record.egress, &record.remote_mcp),
             record.enforcement,
+            egress::holds_secret_type(&record.egress, &record.remote_mcp),
         );
         if record.version != expected {
             return Err(ConfigError::RecordVersion {
@@ -1920,21 +1943,6 @@ impl ConfigFile {
             agent_ingress(self.agent.as_ref()),
         )?;
         validate_egress(&self.egress, &self.declared_sources()?)?;
-        let contained = mcp::contained_specs(&self.mcp);
-        if self
-            .agent
-            .iter()
-            .chain(self.tool.values())
-            .chain(contained.values().map(|server| &server.spec))
-            .any(|spec| !spec.filesystem.receive_mounts.is_empty())
-        {
-            return Err(ConfigError::Contract {
-                reason:
-                    "cannot start Box with `filesystem.receive_mounts`: incoming mount forwarding \
-                         is not available in this build"
-                        .into(),
-            });
-        }
         Ok(())
     }
 
@@ -2016,6 +2024,7 @@ mod tests {
                             &stored.telemetry,
                             false,
                             Enforcement::Enforce,
+                            false,
                         ),
                         expected_version
                     );
@@ -2073,6 +2082,7 @@ mod tests {
                 &stored.telemetry,
                 false,
                 Enforcement::Enforce,
+                false,
             ),
             MCP_ARGUMENT_WILDCARDS_RECORD_VERSION
         );
@@ -2559,6 +2569,7 @@ native-filesystem-policy = false
                                     &BTreeMap::new(),
                                     false,
                                     Enforcement::Enforce,
+                                    false,
                                 ),
                                 27
                             );
@@ -3472,6 +3483,7 @@ native-filesystem-policy = false
                         param: None,
                         inject: None,
                         phantom_prefix: None,
+                        kind: None,
                         aws: None,
                     }),
                 },
@@ -3699,6 +3711,7 @@ env = {}
                 )]),
                 false,
                 Enforcement::Enforce,
+                false,
             )
         };
         assert_eq!(version(true), TOOL_CALLS_RECORD_VERSION);
@@ -3708,7 +3721,7 @@ env = {}
     /// A foreign version refuses, and the refusal names BOTH versions.
     #[test]
     fn a_record_from_another_format_is_refused() {
-        for found in [RECORD_VERSION - 1, MOUNTS_RECORD_VERSION + 1] {
+        for found in [RECORD_VERSION - 1, SECRET_TYPE_RECORD_VERSION + 1] {
             let text = format!("version = {found}\n");
 
             let error = parsed_record(&text).expect_err("a foreign version must be refused");
@@ -3998,6 +4011,7 @@ env = {}
                             param: None,
                             inject: None,
                             phantom_prefix: None,
+                            kind: None,
                             aws: None,
                         }),
                     },
@@ -4017,6 +4031,7 @@ env = {}
                             param: None,
                             inject: None,
                             phantom_prefix: None,
+                            kind: None,
                             aws: None,
                         }),
                     },
@@ -4051,6 +4066,7 @@ env = {}
                         param: None,
                         inject: None,
                         phantom_prefix: None,
+                        kind: None,
                         aws: None,
                     }),
                 },
@@ -4108,6 +4124,7 @@ env = {}
                     param: None,
                     inject: None,
                     phantom_prefix: None,
+                    kind: None,
                     aws: None,
                 }),
             },
@@ -4650,23 +4667,28 @@ env = {}
     }
 
     /// **The process tables of a configuration are `[agent]`, each `[tool.<name>]`, and each
-    /// stdio `[mcp.<name>]`**, for a stored record and for the file that offline schema generation
-    /// reads.
+    /// stdio `[mcp.<name>]`**, with an agent or leaf role, for a stored record and for the file that
+    /// offline schema generation reads.
     #[test]
     fn the_process_tables_are_the_agent_each_tool_and_each_stdio_mcp_server() {
         const BODY: &str = "[agent]\ncommand = [\"/bin/bash\"]\n\
              [tool.build]\ncommand = [\"/usr/bin/make\"]\n\
              [mcp.local]\ntype = \"stdio\"\ncommand = [\"mcp-server-fetch\"]\n\
              [mcp.remote]\ntype = \"http\"\ndestinations = [\"mcp.example.com\"]\n";
-        let names = |tables: &ProcessTables| {
+        let roles = |tables: &ProcessTables| {
             tables
                 .tables
                 .iter()
-                .map(|(table, _)| table.clone())
+                .map(|table| (table.name.clone(), table.runtime_reach))
                 .collect::<Vec<_>>()
         };
+        let expected = [
+            ("[agent]".to_string(), RuntimeReach::Agent),
+            ("[tool.build]".to_string(), RuntimeReach::Leaf),
+            ("[mcp.local]".to_string(), RuntimeReach::Leaf),
+        ];
         let stored = pinned_record(BODY).process_tables();
-        assert_eq!(names(&stored), ["[agent]", "[tool.build]", "[mcp.local]"]);
+        assert_eq!(roles(&stored), expected);
         assert!(stored.declares_stdio_mcp);
         assert_eq!(
             stored.policy.as_deref(),
@@ -4681,12 +4703,12 @@ env = {}
         )
         .unwrap();
         let (_, _, read) = read_secret_sources(&path).unwrap();
-        assert_eq!(names(&read), ["[agent]", "[tool.build]", "[mcp.local]"]);
+        assert_eq!(roles(&read), expected);
         assert!(read.declares_stdio_mcp);
         assert_eq!(read.policy, None);
         // A configuration with no stdio server searches no program directory.
         let none = pinned_record("[agent]\ncommand = [\"/bin/bash\"]\n").process_tables();
-        assert_eq!(names(&none), ["[agent]"]);
+        assert_eq!(roles(&none), [("[agent]".to_string(), RuntimeReach::Agent)]);
         assert!(!none.declares_stdio_mcp);
 
         // Each path that a secret source protects goes with the tables, so each judgement of a
@@ -5138,7 +5160,7 @@ command = ["mcp-server-fetch"]
 
     /// Regression guard for the egress/remote-MCP field split. A remote MCP server declared ONLY in
     /// `[mcp.<name>] type = "http"` lands in `record.remote_mcp`, not `record.egress`, so EVERY
-    /// consumer of the split data must read both maps: the credsd preflight (`credsd_environments`),
+    /// consumer of the split data must read both maps: the credsd preflight (`credsd_credentials`),
     /// the gateway host set (`mcp_servers`), and the routes/credentials (`egress_routes`). Each of
     /// these was — or could regress to — a `record.egress`-only reader that silently drops remote MCP,
     /// which a review of this change found twice. If any consumer goes egress-only again, this fails.
@@ -5161,7 +5183,7 @@ command = ["mcp-server-fetch"]
 
         // credsd preflight: the credsd source is visible over the union of both maps.
         assert_eq!(
-            egress::credsd_environments(&record.egress, &record.remote_mcp),
+            egress::credsd_credentials(&record.egress, &record.remote_mcp).signed,
             vec!["prod-inference"],
             "the preflight must see a credsd source declared only on a remote MCP server"
         );
@@ -5505,6 +5527,57 @@ command = ["mcp-server-fetch"]
         assert_eq!(placeholders, [Some("GH_TOKEN"), Some("TOOLS_TOKEN")]);
     }
 
+    /// **A `secret.type` key beside log-only mode takes the higher version**, so a build that reads
+    /// log-only records but not `secret.type` refuses the box.
+    #[test]
+    fn a_secret_type_beside_log_only_mode_stores_the_secret_type_version() {
+        let record = record_from_config_with(
+            "[policy]\nsource = \"policy.dw\"\nenforcement = \"log_only\"\n",
+            "[egress.github]\ndestinations = [\"api.github.com\"]\n\
+             secret.ref = \"credsd://github\"\nsecret.type = \"token\"\nsecret.inject = \"always\"\n",
+        )
+        .expect("the configuration loads");
+        assert_eq!(record.enforcement, Enforcement::LogOnly);
+        assert_eq!(record.version, SECRET_TYPE_RECORD_VERSION);
+    }
+
+    /// **A `secret.type` key needs its own record version**, above every other, so an older build
+    /// refuses the box rather than signing a token route's reference as AWS. A credsd route with no
+    /// type keeps the version an earlier build stored.
+    #[test]
+    fn a_secret_type_key_stores_its_own_record_version() {
+        let route = |kind: &str| {
+            format!(
+                "monty = false\n[egress.github]\ndestinations = [\"api.github.com\"]\n\
+                 secret.ref = \"credsd://github\"\nsecret.inject = \"always\"\n{kind}"
+            )
+        };
+        let untyped = pinned_record(
+            "[egress.bedrock]\ndestinations = [\"bedrock-runtime.us-west-2.amazonaws.com\"]\n\
+             secret.ref = \"credsd://prod\"\n",
+        );
+        assert_eq!(untyped.version, RECORD_VERSION);
+        let stored = pinned_record(&route("secret.type = \"token\"\n"));
+        assert_eq!(stored.version, SECRET_TYPE_RECORD_VERSION);
+        assert_eq!(SECRET_TYPE_RECORD_VERSION, 43);
+        let text = stored.to_toml().unwrap();
+        assert!(text.contains("type = \"token\""), "{text}");
+        assert_eq!(
+            Record::parse(&text, Path::new("record.toml"))
+                .expect("this build reads its own record"),
+            stored
+        );
+        let mut forged = stored.clone();
+        forged.version = MONTY_OFF_RECORD_VERSION;
+        assert!(matches!(
+            Record::parse(&forged.to_toml().unwrap(), Path::new("record.toml")),
+            Err(ConfigError::RecordVersion {
+                expected: SECRET_TYPE_RECORD_VERSION,
+                ..
+            })
+        ));
+    }
+
     /// **A `secret.env` key alone needs the secret source record version**, and a configuration
     /// without one keeps the version that an earlier build stored.
     #[test]
@@ -5518,23 +5591,10 @@ command = ["mcp-server-fetch"]
         };
         let plain = pinned_record(&route(""));
         assert_eq!(plain.version, RECORD_VERSION);
-        // The key needs the switch, on each operating system.
-        let refused = load(&route(&format!("secret.env = {variable:?}\n")))
-            .expect_err("the switch is off")
-            .to_string();
-        assert!(
-            refused.contains(
-                "secret.env is experimental: set `secret-sources = true` in \
-                 `[experimental-features]` to load it"
-            ),
-            "{refused}"
-        );
-        let stored = pinned_record(&format!(
-            "{SECRET_SOURCES_ON}{}",
-            route(&format!("secret.env = {variable:?}\n"))
-        ));
+        // The key needs no switch, and still stores the version an older build refuses.
+        let stored = pinned_record(&route(&format!("secret.env = {variable:?}\n")));
         assert_eq!(stored.version, SECRET_SOURCE_RECORD_VERSION);
-        assert!(stored.experimental_features.secret_sources);
+        assert!(!stored.experimental_features.secret_sources);
         let text = stored.to_toml().unwrap();
         assert_eq!(
             Record::parse(&text, Path::new("record.toml"))
@@ -5609,10 +5669,10 @@ command = ["mcp-server-fetch"]
         );
     }
 
-    /// **A stored `secret.env` key needs the stored switch**: a record that holds the key while
-    /// its switch is off builds no route.
+    /// **A stored `secret.env` key builds its route with the stored switch off**: the key is not
+    /// part of the experimental feature.
     #[test]
-    fn a_stored_placeholder_variable_key_needs_the_stored_switch() {
+    fn a_stored_placeholder_variable_key_needs_no_stored_switch() {
         let variable = present_variable();
         let mut stored = record(
             None,
@@ -5631,22 +5691,14 @@ command = ["mcp-server-fetch"]
                         param: None,
                         inject: None,
                         phantom_prefix: None,
+                        kind: None,
                         aws: None,
                     }),
                 },
             )]),
         );
         stored.version = SECRET_SOURCE_RECORD_VERSION;
-        let error = match stored.egress_routes() {
-            Ok(_) => panic!("the stored switch is off"),
-            Err(error) => error,
-        };
-        assert!(
-            error.to_string().contains("secret.env is experimental"),
-            "{error}"
-        );
-        stored.experimental_features.secret_sources = true;
-        let routes = stored.egress_routes().expect("the stored switch is on");
+        let routes = stored.egress_routes().expect("the stored switch is off");
         assert_eq!(routes[0].provisioned_name(), Some(variable.as_str()));
     }
 
@@ -5715,6 +5767,7 @@ command = ["mcp-server-fetch"]
                         param: None,
                         inject: None,
                         phantom_prefix: None,
+                        kind: None,
                         aws: None,
                     }),
                 },
@@ -5754,7 +5807,7 @@ command = ["mcp-server-fetch"]
             "invalid credential entry for host \"api.example.com\": secret scheme \"op\" has \
              no `[secret-source.op]` table: declare the secret source that reads it, or use \
              env://NAME for a credential the workload presents as a placeholder, aws://profile \
-             for one signed in the boundary, or credsd://<environment> for a credsd-vended \
+             for one signed in the boundary, or credsd://<credential> for a credsd-vended \
              credential"
         );
     }
