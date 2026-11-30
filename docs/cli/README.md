@@ -113,6 +113,10 @@ fixes keeps them in a README, linked here.
 - [`@box/uvx`](../../resources/packs/uvx/README.md)
 - [`@box/yarn`](../../resources/packs/yarn/README.md)
 
+**MCP servers**
+
+- [`@box/playwright`](../../resources/packs/playwright/README.md): the Playwright MCP server, with a headless Chromium
+
 ## Plugins
 
 A plugin lets the box read a secret from your password manager or secret store when it starts.

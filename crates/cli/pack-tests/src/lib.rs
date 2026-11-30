@@ -14,6 +14,7 @@ mod kiro;
 mod node;
 mod npm;
 mod pi;
+mod playwright;
 mod pnpm;
 mod pnpx;
 mod rg;
