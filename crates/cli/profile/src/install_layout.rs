@@ -615,7 +615,7 @@ pub(crate) fn unsupported_launcher(real: &Path) -> Option<&'static str> {
     if text.contains("/node_modules/.pnpm/") {
         return Some("pnpm");
     }
-    if real.file_name().is_some_and(|name| name == "volta-shim") || text.contains("/.volta/") {
+    if text.contains("/.volta/") {
         return Some("Volta");
     }
     if text.contains("/yarn/global/node_modules/") {
@@ -2138,12 +2138,14 @@ mod tests {
             "#!/bin/sh\nbasedir=$(dirname \"$0\")\nexec node \"$basedir/global/5/.pnpm/node_modules/@openai/codex/bin/codex.js\" \"$@\"\n",
         );
         assert_eq!(unsupported_launcher(&shim), Some("pnpm"));
+        let volta = root.join(".volta/bin/volta-shim");
+        crate::fixtures::binary(&volta);
+        assert_eq!(unsupported_launcher(&volta), Some("Volta"));
         for (path, manager) in [
             (
                 "pnpm/global/5/node_modules/.pnpm/@openai+codex@0.171.0/node_modules/@openai/codex/bin/codex.js",
                 "pnpm",
             ),
-            (".volta/bin/volta-shim", "Volta"),
             (
                 ".config/yarn/global/node_modules/@openai/codex/bin/codex.js",
                 "Yarn Classic",
