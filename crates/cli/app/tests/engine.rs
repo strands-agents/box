@@ -1552,7 +1552,8 @@ fn a_run_refuses_an_entry_that_became_a_link_beneath_a_write_grant() {
     scene.profile(
         "notes",
         &format!(
-            "{PROBE}filesystem.read = [\"${{{{ home }}}}/notes/out\"]\n\
+            // Linux has no write-only grant, so a read covers the whole write grant.
+            "{PROBE}filesystem.read = [\"${{{{ home }}}}/notes/out\", \"${{{{ home }}}}/notes\"]\n\
              filesystem.write = [\"${{{{ home }}}}/notes\"]\n"
         ),
         PROBE_POLICY,
@@ -3910,6 +3911,11 @@ fn a_run_prints_the_box_id_that_brings_it_back() {
     );
 }
 
+/// The real path of the probe's `/bin/bash`.
+fn real_bash() -> PathBuf {
+    std::fs::canonicalize("/bin/bash").expect("bash")
+}
+
 /// **A run with redirected output still prints the startup disclosure on stderr**, before the
 /// workload's own output, because no `fs:*` decision covers a grant.
 #[test]
@@ -3922,7 +3928,9 @@ fn a_redirected_run_prints_the_startup_disclosure_on_stderr() {
     for heading in [
         "strands-box: note[B0201]: [agent] runs ",
         "strands-box: note[B0201]: [agent] runtime minimum, added by Core:",
-        "\n  exec        /bin/bash",
+        // The probe names /bin/bash, and the disclosure names the real file, which is in /usr/bin
+        // where /bin is a link.
+        &format!("\n  exec        {}", real_bash().display()),
         "strands-box: note[B0201]: [agent] HOME=",
     ] {
         let at = text
@@ -5432,11 +5440,13 @@ fn each_part_of_a_run_folder_is_checked_before_a_box_id_is_reused() {
         &workspace,
         &["box", "box.toml"],
     );
-    std::fs::rename(
+    // A copy and a removal, because the two folders can be on different file systems.
+    std::fs::copy(
         runs.join("b-0000000000000010/box.toml"),
         scene.outside().join("box.toml"),
     )
-    .expect("move box.toml");
+    .expect("copy box.toml");
+    std::fs::remove_file(runs.join("b-0000000000000010/box.toml")).expect("remove box.toml");
     std::os::unix::fs::symlink(
         scene.outside().join("box.toml"),
         runs.join("b-0000000000000010/box.toml"),
