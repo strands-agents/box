@@ -174,12 +174,20 @@ fn the_list_numbers_drafts_oldest_first_and_show_prints_what_would_be_sent() {
     let (ok, shown, _) = home.run(&["show", "2"]);
     assert!(ok, "{shown}");
     let body: Value = serde_json::from_str(printed_body(&shown)).unwrap();
-    assert_eq!(body["report"], report("second"));
-    assert_eq!(body["schema_version"], 1);
-    assert_eq!(body["source"], "agent");
-    assert_eq!(body["fingerprint"].as_str().unwrap().len(), 16);
+    let attributes = &body["attributes"];
+    for (name, field) in report("second").as_object().unwrap() {
+        assert_eq!(&attributes[format!("strands.feedback.{name}")], field);
+    }
+    assert_eq!(body["schema_version"], 2);
+    assert_eq!(body["event_name"], "strands.feedback.report");
+    assert_eq!(attributes["strands.feedback.source"], "agent");
+    let fingerprint = attributes["strands.feedback.fingerprint"].as_str();
+    assert_eq!(fingerprint.unwrap().len(), 16);
     // The report carries an ID of its own, made once, and never the one that telemetry sends.
-    let id = body["feedback_id"].as_str().unwrap().to_owned();
+    let id = body["resource"]["service.instance.id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     assert_eq!(id.len(), 36);
     assert!(body.get("installation_id").is_none());
     let box_home = home.directory.path().join(".strands/box");
@@ -196,11 +204,13 @@ fn the_list_numbers_drafts_oldest_first_and_show_prints_what_would_be_sent() {
     let (_, again, _) = home.run(&["show", "1"]);
     let again: Value = serde_json::from_str(printed_body(&again)).unwrap();
     assert_eq!(
-        again["feedback_id"],
+        again["resource"]["service.instance.id"],
         id.as_str(),
         "the ID is the same on every report"
     );
-    assert_eq!(body["box"]["os"], std::env::consts::OS);
+    assert_eq!(body["resource"]["service.name"], "strands-box");
+    let os = body["resource"]["os.type"].as_str().unwrap();
+    assert!(os == "linux" || os == "darwin", "{os}");
 
     let (ok, _, error) = home.run(&["show", "3"]);
     assert!(!ok && error.contains("no draft 3"), "{error}");
@@ -396,7 +406,7 @@ fn send_without_a_number_goes_through_every_draft_until_the_operator_stops() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(received["report"]["title"], "send me");
+    assert_eq!(received["attributes"]["strands.feedback.title"], "send me");
     assert!(!home.draft(1).exists() && !home.draft(2).exists());
     assert!(home.draft(3).exists() && home.draft(4).exists() && home.draft(5).exists());
 }
@@ -410,7 +420,10 @@ fn a_report_writes_the_operators_home_folder_as_a_tilde() {
     std::fs::write(home.draft(1), draft.to_string()).unwrap();
     let (_, shown, _) = home.run(&["show", "1"]);
     let body: Value = serde_json::from_str(printed_body(&shown)).unwrap();
-    assert_eq!(body["report"]["tried"], "cat ~/notes/todo.txt");
+    assert_eq!(
+        body["attributes"]["strands.feedback.tried"],
+        "cat ~/notes/todo.txt"
+    );
     assert!(!shown.contains(real.to_str().unwrap()), "{shown}");
 }
 
@@ -475,8 +488,12 @@ fn a_repeated_report_shows_its_count_and_sends_it() {
     let body = |number: &str| -> Value {
         serde_json::from_str(printed_body(&home.run(&["show", number]).1)).unwrap()
     };
-    assert_eq!(body("2")["seen"], 3);
-    assert!(body("1").get("seen").is_none());
+    assert_eq!(body("2")["attributes"]["strands.feedback.seen"], 3);
+    assert!(
+        body("1")["attributes"]
+            .get("strands.feedback.seen")
+            .is_none()
+    );
 }
 
 #[test]

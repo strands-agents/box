@@ -300,7 +300,7 @@ fn sent_fingerprints(drafts: &Path) -> HashSet<String> {
         .filter_map(|entry| {
             let copy: Value =
                 serde_json::from_slice(&std::fs::read(entry.ok()?.path()).ok()?).ok()?;
-            Some(copy["body"]["fingerprint"].as_str()?.to_owned())
+            Some(copy["fingerprint"].as_str()?.to_owned())
         })
         .collect()
 }
@@ -752,7 +752,8 @@ mod tests {
         // Once the operator has sent it, the same problem is not drafted again.
         let sent = queue.with_file_name("sent");
         std::fs::create_dir_all(&sent).unwrap();
-        let body = json!({"body": {"fingerprint": fingerprint(queued[0].value["report"].as_object().unwrap())}});
+        let body =
+            json!({"fingerprint": fingerprint(queued[0].value["report"].as_object().unwrap())});
         std::fs::write(sent.join("one.json"), body.to_string()).unwrap();
         std::fs::remove_file(&queued[0].path).unwrap();
         write("after sending", "curl: invalid option");
@@ -897,7 +898,7 @@ mod tests {
         }
         create(
             &sent.join("was-sent.json"),
-            &json!({"body": {"fingerprint": fingerprint(&report)}}),
+            &json!({"fingerprint": fingerprint(&report)}),
         )
         .unwrap();
 

@@ -214,19 +214,36 @@ impl Launcher {
         let mut report = draft["report"].as_object().cloned().unwrap_or_default();
         home_as_tilde(&mut report, &homes);
         without_controls(&mut report);
-        let mut value = json!({
-            "schema_version": 1,
-            "feedback_id": id,
-            "source": "agent",
-            "created_at_ms": draft["created_at_ms"].as_u64().unwrap_or_default(),
-            "fingerprint": fingerprint(&report),
-            "box": {"version": env!("CARGO_PKG_VERSION"), "os": std::env::consts::OS,
-                "arch": std::env::consts::ARCH},
-            "report": report,
-        });
+        // OpenTelemetry's names for the operating system and the processor type.
+        let os = match std::env::consts::OS {
+            "macos" => "darwin",
+            other => other,
+        };
+        let arch = match std::env::consts::ARCH {
+            "aarch64" => "arm64",
+            "x86_64" => "amd64",
+            other => other,
+        };
+        let mut attributes = Map::new();
+        attributes.insert("strands.feedback.source".into(), "agent".into());
+        attributes.insert(
+            "strands.feedback.fingerprint".into(),
+            fingerprint(&report).into(),
+        );
         if let Some(seen) = draft["seen"].as_u64().filter(|seen| *seen > 1) {
-            value["seen"] = seen.into();
+            attributes.insert("strands.feedback.seen".into(), seen.into());
         }
+        for (name, field) in report {
+            attributes.insert(format!("strands.feedback.{name}"), field);
+        }
+        let value = json!({
+            "schema_version": 2,
+            "event_name": "strands.feedback.report",
+            "time_unix_ms": draft["created_at_ms"].as_u64().unwrap_or_default(),
+            "resource": {"service.name": "strands-box", "service.version": env!("CARGO_PKG_VERSION"),
+                "service.instance.id": id, "os.type": os, "host.arch": arch},
+            "attributes": attributes,
+        });
         let text = serde_json::to_string_pretty(&value).expect("a JSON value prints");
         if text.len() > BODY_CAP {
             return Err(failed(format!(
@@ -449,7 +466,8 @@ impl Launcher {
             super::box_home_base(&self.host.home, &self.host.box_home),
         )?;
         let copy = sent.join(draft.path.file_name().unwrap_or_default());
-        let record = json!({"id": id, "sent_at_ms": millis(SystemTime::now()), "body": body.value});
+        let record = json!({"id": id, "sent_at_ms": millis(SystemTime::now()),
+            "fingerprint": body.value["attributes"]["strands.feedback.fingerprint"], "body": body.value});
         create(&copy, &record).map_err(io("write", &copy))?;
         std::fs::remove_file(&draft.path).map_err(io("remove", &draft.path))?;
         say(

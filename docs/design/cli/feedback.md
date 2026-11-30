@@ -90,11 +90,15 @@ repeat on it, or saves an edit. It is never the time the agent wrote.
 
 | Field | Source |
 | --- | --- |
-| `report` | The agent's fields, after the checks above and any edit by the operator. |
-| `feedback_id` | A random ID in `feedback/id` in the Box home, made on first use. It is not the installation ID that telemetry sends, so the service can limit reports from one installation and cannot join a report to that installation's telemetry. |
-| `box` | The `box` version, and the operating system and processor type. |
-| `fingerprint` | The first 16 hex characters of SHA-256 over the kind and what Box said, lowercased with runs of spaces joined. |
-| `created_at_ms`, `seen` | When the agent wrote the file, and how many times it drafted this problem when more than once. |
+| `event_name`, `schema_version` | `strands.feedback.report` and `2`. |
+| `time_unix_ms` | When the agent wrote the file. |
+| `resource` | `service.name` (`strands-box`), `service.version`, `os.type`, `host.arch`, and `service.instance.id`: a random ID in `feedback/id` in the Box home, made on first use. It is not the installation ID that telemetry sends, so the service can limit reports from one installation and cannot join a report to that installation's telemetry. |
+| `attributes` | The agent's fields, after the checks above and any edit by the operator, each named `strands.feedback.<field>`. `box` adds `strands.feedback.source` (`agent`), `strands.feedback.fingerprint` (the first 16 hex characters of SHA-256 over the kind and what Box said, lowercased with runs of spaces joined), and `strands.feedback.seen` when the agent drafted this problem more than once. |
+
+The body follows the OpenTelemetry data model for an event: a resource, an event name, and
+attributes, with OpenTelemetry's names where it has one. A report from another Strands product
+can then use the same shape with its own `service.name`. The body is plain JSON and not the
+OpenTelemetry wire format, so the service needs no collector.
 
 The body is at most 8192 bytes, and `box` refuses a larger one before it asks. The bytes that
 `box` prints are the bytes that it posts.
