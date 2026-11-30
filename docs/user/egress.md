@@ -64,7 +64,7 @@ when { context.input.host == "api.github.com" };
 |---|---|---|---|
 | `destinations` | string array | required | The destinations the credential goes to. See [Destinations](#destinations). |
 | `secret.ref` | string | required, unless the entry declares a backend | Where the credential comes from: `env://NAME`, `aws://PROFILE`, a bare `aws://` for the default credential chain, `credsd://NAME` for a credential in the credentials daemon, or a reference in a declared scheme. See [Credential sources](#credential-sources). |
-| `secret.type` | string | `aws`, with a warning | For `credsd://` only: the kind of credential that credsd serves under that name. `aws` signs each request with SigV4. `token` attaches an access token, as an `env://` route attaches its variable. Other schemes refuse the key, because the scheme sets the type. A later release requires the key. |
+| `secret.type` | string | `token` when the route sets a key of a token route, otherwise `aws`, with a warning | For `credsd://` only: the kind of credential that credsd serves under that name. `aws` signs each request with SigV4. `token` attaches an access token, as an `env://` route attaches its variable. Without the key, a route that sets `secret.env`, `secret.placement`, `secret.header`, `secret.prefix`, `secret.param`, `secret.inject`, or `secret.phantom_prefix` is a `token` route, because a signed route takes none of them. Other schemes refuse the key, because the scheme sets the type. A later release requires the key on a route that signs. |
 | `secret.env` | string | `NAME` for `env://NAME` | The variable that holds the placeholder in the workload. Required for a reference in a declared scheme. For `env://NAME` it is optional and must equal `NAME`. Optional for a credsd token. Refused for `aws://` and a credsd AWS route. |
 | `backends` | table array | none | A destination to re-route this entry's requests to. At most one. See [Backends](#backends). |
 | `secret.placement` | string | `header` | For `env://`, a declared scheme, and a credsd token: where the credential goes. `header`, `basic_auth`, or `query_param`. |
@@ -208,8 +208,8 @@ A remote MCP server re-routes the same way: attach `[[mcp.<name>.backends]]` to 
 | `env://NAME` | The variable `NAME` in the environment of `box run` | Once, when the box starts. The agent, each tool, each stdio MCP server, and the Shell get a placeholder in `NAME`. Every destination that names `NAME`, in one route or in several, accepts the same placeholder. |
 | `aws://PROFILE` | The named profile `PROFILE`, resolved through the AWS SDK | On each request. The gateway signs the request with SigV4. |
 | `aws://` (no profile) | The AWS SDK default credential provider chain on the host | On each request. The gateway signs the request with SigV4, under the host's ambient identity. |
-| `credsd://NAME`, with `secret.type = "aws"` or no `secret.type` | The credential `NAME` in the [AWS Credential Daemon](https://github.com/aws/credential-daemon) (credsd), over its socket: `CREDSD_SOCKET`, or the [platform default](#the-credsd-socket) | On each request. The gateway signs the request with SigV4, using the credential's AWS session credentials, and never falls back to the host's ambient identity. Before the workload starts, `box run` checks that the daemon answers and lists `NAME`, and stops the box if it doesn't. Needs credsd 0.2.0 or later. With no `secret.type`, the box warns when it starts. |
-| `credsd://NAME`, with `secret.type = "token"` | The access token that the credsd daemon serves as `NAME`, such as a token stored with `creds bootstrap --credential github static-secret` | At startup. If the token has an expiry, the first request near expiry starts a new read, and requests keep the old token until the new one arrives. If that read fails, Box keeps attaching the old token until it expires, and then refuses requests until a read succeeds. A token without an expiry stays in use for the run. With `secret.env`, the workload gets a placeholder in that variable. Without it, the workload holds none, and the route needs `secret.inject = "always"`. |
+| `credsd://NAME`, with `secret.type = "aws"`, or with no `secret.type` and no key of a token route | The credential `NAME` in the [AWS Credential Daemon](https://github.com/aws/credential-daemon) (credsd), over its socket: `CREDSD_SOCKET`, or the [platform default](#the-credsd-socket) | On each request. The gateway signs the request with SigV4, using the credential's AWS session credentials, and never falls back to the host's ambient identity. Before the workload starts, `box run` checks that the daemon answers and lists `NAME`, and stops the box if it doesn't. Needs credsd 0.2.0 or later. With no `secret.type`, the box warns when it starts. |
+| `credsd://NAME`, with `secret.type = "token"`, or with no `secret.type` and a key of a token route | The access token that the credsd daemon serves as `NAME`, such as a token stored with `creds bootstrap --credential github static-secret` | At startup. If the token has an expiry, the first request near expiry starts a new read, and requests keep the old token until the new one arrives. If that read fails, Box keeps attaching the old token until it expires, and then refuses requests until a read succeeds. A token without an expiry stays in use for the run. With `secret.env`, the workload gets a placeholder in that variable. Without it, the workload holds none, and the route needs `secret.inject = "always"`. |
 | `<scheme>://NAME[#FIELD]`, for a scheme that a [`[secret-source.<scheme>]`](config.md#secret-sourcescheme) table declares | The host program that the table names | Experimental. Once, when the box starts: Box runs the program and reads the secret from its stdout. The agent, each tool, each stdio MCP server, and the Shell get a placeholder in the variable that `secret.env` names. You don't set that variable. See [how a run reads the secrets](config.md#how-a-run-reads-the-secrets). |
 
 Box checks expiry when it attaches a token. It keeps the workload's placeholder and asks
@@ -234,6 +234,10 @@ secret.placement = "basic_auth"
 secret.inject = "always"
 ```
 
+The route works the same without `secret.type = "token"`: `secret.placement` and `secret.inject`
+are keys that only a token route takes, so the box reads the route as a token route. Before the
+workload starts it still checks that credsd serves `github` as a token.
+
 With `basic_auth`, the credential is `user:password`, so the credsd secret holds
 `x-access-token:<token>`. A credsd token route with no `secret.env` gives the workload no
 placeholder to present, so it needs `secret.inject = "always"`.
@@ -241,8 +245,8 @@ placeholder to present, so it needs `secret.inject = "always"`.
 Before the workload starts, the box checks that credsd serves each named credential, with the kind
 that its routes name. The name is the credential's name in `creds list`.
 
-An `aws://` route, or a `credsd://` route that signs, takes no placement, `header`, `prefix`, `param`, `inject`, or
-`phantom_prefix`. The gateway signs each request to the destinations. The service and region come
+An `aws://` route, or a `credsd://` route with `secret.type = "aws"`, takes no placement, `header`,
+`prefix`, `param`, `inject`, or `phantom_prefix`. The gateway signs each request to the destinations. The service and region come
 from the host, which ends in `.amazonaws.com` or `.api.aws`: `<service>.<region>.amazonaws.com`, a
 global `<service>.amazonaws.com` (signed for `us-east-1`), or an API Gateway
 `<id>.execute-api.<region>.amazonaws.com`. Any other shape, such as a PrivateLink (`vpce`) host or an
@@ -424,7 +428,7 @@ not upgrade `rust-lang.org`.
 | At startup, `credsd credential "<name>" is "<kind>", but a route that reads it expects "<kind>"` | On an egress or MCP route, set `secret.type` to the credential's kind in `creds list`: `aws` for `session_credentials`, `token` for `access_token`. A telemetry target always signs, so name a `session_credentials` credential there. |
 | At startup, a credsd token route reads a token whose type is not `Bearer` | Use a bearer token. The box can't make the proof that a DPoP token needs. |
 | An expiring credsd token fails to load or refresh | The refusal gives the same reason and remedy as a failure at startup, such as the `creds login` or `creds revalidate` command to run. For re-authentication, the box warns on stderr once, and again only after a read succeeds and later fails for that reason. Each replacement must include a future RFC 3339 `expires_at`. Box reads again within 10 seconds after the source recovers. |
-| A `credsd://` route has no `secret.type`, at startup (a warning) | Set `secret.type = "aws"`, or `"token"` for a token. A later release requires the key. |
+| A `credsd://` route has no `secret.type` and no key of a token route, at startup (a warning) | Set `secret.type = "aws"`, or `"token"` for a token. A later release requires the key. |
 | `secret.env` on an `env://NAME` route is not `NAME`, or an `aws://` route sets `secret.env` | Remove `secret.env`. |
 | Two entries hold a placeholder in one variable and name different secrets | Give one of them another variable. One placeholder variable holds one secret. |
 | An entry holds a placeholder in `AWS_ACCESS_KEY_ID` or `AWS_SECRET_ACCESS_KEY` beside a signed (`aws://`/`credsd://`) route | Give the entry another variable. A signed route fills those two variables with its own placeholders. |

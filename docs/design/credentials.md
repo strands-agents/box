@@ -140,11 +140,12 @@ unrepresentable](./decisions.md#an-unusable-secret-value-is-unrepresentable).
 ## `credsd://`: credentials from the daemon
 
 A `credsd://NAME` route reads one credential from the credsd daemon, by its name in `creds list`,
-over the daemon's Unix socket. `secret.type` says what kind of credential it is, and
+over the daemon's Unix socket. `secret.type` says what kind of credential it is, or a key that
+only a token route takes implies `token`, and
 [a credsd route declares its credential type](./decisions.md#a-credsd-route-declares-its-credential-type)
 states why the configuration names it rather than Box asking the daemon.
 
-| | `secret.type = "aws"`, or none | `secret.type = "token"` |
+| | `secret.type = "aws"`, or none and no token-route key | `secret.type = "token"`, or none and a token-route key |
 |---|---|---|
 | Box reads it | On each request, as `aws://` | When the vault opens, and again near the expiry the daemon names |
 | A process in the box gets | Placeholder AWS keys | A placeholder in `secret.env`, or nothing with `secret.inject = "always"` |
@@ -170,7 +171,8 @@ holds `secret.env` still stores its own record version, so an older build refuse
 
 Before either read, the credential preflight lists the caller's credentials once and checks that
 each named one exists with the kind its routes name. A telemetry target always signs, so it needs a
-`session_credentials` credential. A route with no `secret.type` warns with `B0214`.
+`session_credentials` credential. A route with no `secret.type` and no token-route key warns with `B0214`. A route whose keys imply
+a token is checked as a token, and its stored record names `type = "token"`.
 
 Three limits stay, each with a follow-up. `policy generate-schema` cannot read a credsd secret,
 because its backend has no credsd source, so it refuses that server by name. A token route with no

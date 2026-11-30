@@ -397,7 +397,7 @@ secret.ref   = "aws://prod"
 | `protocol` | `http` | What the destination speaks. `mcp` makes the gateway parse JSON-RPC frames and raise `mcp:call`; `http` is an ordinary request. |
 | `secret.ref` | required unless a backend is declared | `env://NAME`, `aws://profile` (static keys), a bare `aws://` (the AWS default credential chain), `credsd://credential` (a credential the credsd daemon serves by that name), or a reference in a scheme that a `[secret-source.<scheme>]` table declares. No other scheme. See below. Beside a backend it must be `env://`, and it is phantom-only: the box provisions the placeholder and strips it, and never injects the real destination credential (the backend handles the destination's auth). |
 | `secret.env` | `NAME` for `env://NAME` | The workload variable that holds the phantom. Required with a declared scheme. With `env://NAME` it is optional and equals `NAME`. Optional with a credsd token; without it the token route needs `secret.inject = "always"`. A signed route and a backend `auth` take none. Two entries with one variable and different references are refused. |
-| `secret.type` | `aws`, with a warning | `credsd://` only: `aws` signs in the boundary, and `token` attaches the credential's access token behind a phantom and refreshes it near expiry. It accepts the placement keys of an `env://` route. Refused with every other scheme. A token route needs `secret.env` or `secret.inject = "always"`. |
+| `secret.type` | `token` when the route sets `env`, `placement`, `header`, `prefix`, `param`, `inject`, or `phantom_prefix`; otherwise `aws`, with a warning | `credsd://` only: `aws` signs in the boundary, and `token` attaches the credential's access token behind a phantom and refreshes it near expiry. It accepts the placement keys of an `env://` route. A signed route takes none of those keys, so one of them on a route with no type implies `token`, and the stored record names it. Refused with every other scheme. A token route needs `secret.env` or `secret.inject = "always"`. |
 | `backends.url` | — | A single backend this destination re-routes to, as `scheme://host[:port][/prefix]` (`https` or `http`; a path prefix is allowed, a query or fragment is not). Box dials the backend, presents the backend host (SNI, certificate, and `Host`), prepends the `url`'s path prefix to the agent's path, and keeps the original destination and path in policy and audit. At most one. |
 | `backends.auth.ref` | — | `env://NAME`, or a reference in a declared scheme, for the backend's own token. The box attaches it (no phantom; it takes `backends.auth.header`, `backends.auth.placement`, `backends.auth.prefix`, `backends.auth.param`, but no `env`, `inject`, or `phantom_prefix`). A signed (`aws://` or `credsd://`) auth is refused, and an auth needs an `https` backend. |
 | `secret.placement` | `header` | Where the credential lands: `header`, `basic_auth`, or `query_param`. |
@@ -409,7 +409,8 @@ secret.ref   = "aws://prod"
 
 Only a `credsd://` reference takes `secret.type`, because only its reference does not say what it
 holds. The type is fixed when the configuration loads, before the box contacts the daemon, because a
-token route mints a phantom at open and a signed route does not.
+token route mints a phantom at open and a signed route does not. A key that only a token route takes
+fixes it as `token` when the key is absent.
 
 **A `[secret-source.<scheme>]` table declares the host program that reads a secret for a scheme.**
 It is experimental: it needs `[experimental-features] secret-sources = true`. The table takes `protocol`, `command`, `output`, `pass-env`, `pass-secret-env`, `reads`, and

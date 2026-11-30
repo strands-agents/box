@@ -2070,6 +2070,105 @@ fn a_credsd_token_with_no_placeholder_variable_is_attached_to_every_request() {
     );
 }
 
+/// **A credsd route with no `secret.type` and basic-auth keys reads a token**: the box starts with
+/// no untyped-route warning, its record names the token type, and the upstream receives the
+/// daemon's token as HTTP Basic credentials.
+#[test]
+fn an_untyped_credsd_route_with_basic_auth_keys_reads_a_token() {
+    use base64::Engine as _;
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let credsd = FakeCredsd::start("access_token");
+    let upstream = RecordingUpstream::start();
+    let host = "localhost";
+    let request = Request::with_config(
+        "credsd-inferred",
+        &permit_egress_to(host, upstream.port),
+        &format!(
+            "[egress.github]\ndestinations = [\"{host}:{port}\"]\n\
+             secret.ref = \"credsd://github\"\nsecret.placement = \"basic_auth\"\n\
+             secret.inject = \"always\"\n",
+            port = upstream.port
+        ),
+    );
+    let trust = request.operator_home().join("company-trust");
+    std::fs::create_dir_all(&trust).expect("a host trust directory");
+    let roots = trust.join("roots.pem");
+    std::fs::write(&roots, &upstream.certificate_pem).expect("the host trust file");
+    let (box_, output) = request
+        .env("CREDSD_SOCKET", &credsd.socket())
+        .env("SSL_CERT_FILE", roots.to_str().expect("UTF-8"))
+        .attempt();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "the box must start: {stderr}");
+    assert!(
+        !stderr.contains("B0214"),
+        "a route whose keys imply a token warns not: {stderr}"
+    );
+
+    let record = std::fs::read_to_string(box_.root().join("private/box.toml"))
+        .expect("the box started, so the record is stored");
+    let record: toml::Value = toml::from_str(&record).expect("the record is TOML");
+    assert_eq!(record["version"].as_integer(), Some(43));
+    assert_eq!(
+        record["egress"]["github"]["secret"]["type"].as_str(),
+        Some("token"),
+        "the record names the type the keys imply"
+    );
+
+    let output = probe(
+        &box_,
+        "HOME",
+        &format!("https://{host}:{}/v1/user", upstream.port),
+    );
+    let out = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(out.contains("status=200"), "{output:?}");
+    assert_eq!(
+        upstream.authorizations(),
+        [format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(CREDSD_TOKEN)
+        )],
+        "the upstream receives the daemon's token as Basic credentials"
+    );
+}
+
+/// **A route whose keys imply a token still has its credential's kind checked at startup**: when
+/// credsd serves AWS credentials under the name, the box stops before the workload.
+#[test]
+fn an_untyped_credsd_token_route_whose_credential_is_aws_stops_the_box() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let credsd = FakeCredsd::start("session_credentials");
+    let (_, output) = Request::with_config(
+        "credsd-inferred-kind",
+        &permit_egress_to("github.com", 443),
+        "[egress.github]\ndestinations = [\"github.com\"]\n\
+         secret.ref = \"credsd://github\"\nsecret.placement = \"basic_auth\"\n\
+         secret.inject = \"always\"\n",
+    )
+    .env("CREDSD_SOCKET", &credsd.socket())
+    .attempt();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "the run must refuse: {stderr}");
+    assert!(
+        stderr.contains(
+            r#"credsd credential "github" is "session_credentials", but a route that reads it expects "access_token""#
+        ),
+        "{stderr}"
+    );
+    assert!(
+        !credsd
+            .methods()
+            .iter()
+            .any(|method| method == "credential/get"),
+        "the box read no token: {:?}",
+        credsd.methods()
+    );
+}
+
 /// **A token route whose credsd credential is AWS credentials stops the box before the
 /// workload**, naming both kinds and the key that fixes it.
 #[test]

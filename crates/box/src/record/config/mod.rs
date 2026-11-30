@@ -747,7 +747,7 @@ pub(crate) struct Record {
     )]
     pub(crate) secret_source: BTreeMap<String, SecretSourceEntry>,
 
-    /// The credential declarations, verbatim.
+    /// The credential declarations, verbatim but for the token type a credsd route's keys imply.
     #[serde(default, rename = "egress", skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) egress: BTreeMap<String, EgressEntry>,
 
@@ -5538,7 +5538,8 @@ command = ["mcp-server-fetch"]
 
     /// **A `secret.type` key needs its own record version**, above every other, so an older build
     /// refuses the box rather than signing a token route's reference as AWS. A credsd route with no
-    /// type keeps the version an earlier build stored.
+    /// type keeps the version an earlier build stored, and one whose keys imply a token stores the
+    /// type it implies, so a later load reads the same token route.
     #[test]
     fn a_secret_type_key_stores_its_own_record_version() {
         let route = |kind: &str| {
@@ -5561,6 +5562,11 @@ command = ["mcp-server-fetch"]
             Record::parse(&text, Path::new("record.toml"))
                 .expect("this build reads its own record"),
             stored
+        );
+        assert_eq!(
+            pinned_record(&route("")),
+            stored,
+            "a route whose keys imply a token stores the record of the explicit type"
         );
         let mut forged = stored.clone();
         forged.version = MONTY_OFF_RECORD_VERSION;

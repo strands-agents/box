@@ -20,7 +20,7 @@ use crate::run::secret_sources::RouteSecrets;
 /// A box that names no `credsd` source contacts no daemon. Otherwise this confirms the daemon is
 /// reachable and speaks the protocol, and that it lists each named credential with the kind its
 /// routes read; any gap is a hard failure that stops the run before it spawns the workload. It also
-/// warns once for each `credsd://` route that names no `secret.type`.
+/// warns once for each `credsd://` route that names no `secret.type` and implies none.
 /// Every map is passed by construction: remote MCP is stored in its own map (`record.remote_mcp`),
 /// and telemetry in another, so a credsd source declared only on a `[mcp.<name>] type = "http"`
 /// server or a `[telemetry.<label>]` target is covered here rather than deferred to the first
@@ -30,8 +30,9 @@ pub(crate) fn preflight_credsd(
     remote_mcp: &BTreeMap<String, EgressEntry>,
     telemetry: &BTreeMap<String, TelemetryEntry>,
 ) -> Result<(), BoxError> {
-    // A `credsd://` route with no `secret.type` signs as AWS, as it did before the key existed. A
-    // later release requires the key, so each such route warns once per run.
+    // A `credsd://` route with no `secret.type` and no key of a token route signs as AWS, as it did
+    // before the key existed. A later release requires the key, so each such route warns once per
+    // run. A route whose keys imply a token already names the type, so it does not warn.
     for (table, reference) in untyped_credsd_routes(egress, remote_mcp) {
         let line = ::diagnostics::diag!(
             text B0214,

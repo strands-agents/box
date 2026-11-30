@@ -2704,27 +2704,35 @@ placeholder.
 
 
 <a id="a-credsd-route-declares-its-credential-type"></a>
-### A credsd route declares its credential type, because explicit is better than implicit
+### A credsd route declares its credential type, or its keys imply a token
 
 A `credsd://NAME` reference does not say what credsd holds under that name, so the route names it
 with `secret.type`: `aws` for session credentials Box signs with, or `token` for an access token
 Box attaches. The type is explicit so that a reader of `box.toml` sees how each secret is used, and
-so that AWS is not a special case that a route gets by saying nothing. A route with no type signs
-as `aws` and warns for now, and a later release requires the key. The startup preflight checks each
-declared type against the kind credsd lists, and a mismatch stops the box.
+so that AWS is not a special case that a route gets by saying nothing. A route with no type that
+sets `secret.env`, `secret.placement`, `secret.header`, `secret.prefix`, `secret.param`,
+`secret.inject`, or `secret.phantom_prefix` is a `token` route: a signed route refuses every one of
+those keys, so they leave a single reading. A route with no type and none of those keys signs as
+`aws` and warns for now, and a later release requires the key there. An explicit type always wins,
+and an explicit `aws` with one of those keys is refused. The startup preflight checks each declared
+or implied type against the kind credsd lists, and a mismatch stops the box.
 
 The type also lets Box settle a route without the daemon. When the configuration loads, Box decides
 which keys the route accepts, which `secret.env` variable the composed environment holds, and what
-the stored record says. The vault mints the placeholder later, when it opens after the preflight.
+the stored record says. A record stores an implied type as `type = "token"`, so a later load, and
+an older build that reads the record's version, sees the same route. The vault mints the
+placeholder later, when it opens after the preflight.
 
 **Rejected.** Inferring the type from the daemon's reply: a route's keys and stored record would
 depend on what credsd holds when the box starts, and `box.toml` could not be checked without the
-daemon. Inferring it from the other keys, such as `secret.env` for a token: the kind becomes a side
-effect of unrelated keys, and it fails when credsd adds a third kind. Keeping `aws` as the
-permanent default for a route with no type: AWS stays a special case.
+daemon. Refusing a token key on a route with no type, as Box first did: the refusal named the one
+fix, so it asked the operator to restate what the keys already said. Keeping `aws` as the permanent
+default for a route with no type: AWS stays a special case.
 
-**Cost.** An operator states what credsd already knows. An existing AWS route warns until it names
-its type, and a record that names it moves to version 43.
+**Cost.** An operator states what credsd already knows on a route that signs. An existing AWS
+route warns until it names its type, and a record that names a type, declared or implied, moves to
+version 43. A third credsd kind needs its own `secret.type` value, and its keys must not overlap a
+token route's without one.
 
 <a id="a-credsd-token-is-read-at-startup-and-near-its-expiry"></a>
 <a id="a-credsd-token-is-read-once-at-startup"></a>

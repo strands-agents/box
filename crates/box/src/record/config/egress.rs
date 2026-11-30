@@ -146,8 +146,9 @@ pub(crate) fn credsd_credentials<'a>(
     credsd_credentials_of(egress.values().chain(remote_mcp.values()))
 }
 
-/// The table of each `credsd://` route that declares no `secret.type`, in declaration order. Such a
-/// route signs with AWS credentials, and the run warns that it should name the type.
+/// The table of each `credsd://` route that declares no `secret.type` and holds no key that implies
+/// one, in declaration order. Such a route signs with AWS credentials, and the run warns that it
+/// should name the type.
 pub(crate) fn untyped_credsd_routes(
     egress: &BTreeMap<String, EgressEntry>,
     remote_mcp: &BTreeMap<String, EgressEntry>,
@@ -849,8 +850,8 @@ enum SecretScheme {
     Env,
     /// `aws://profile`: signed in the boundary, so nothing is placed.
     Aws,
-    /// `credsd://credential` with no `secret.type`, or `secret.type = "aws"`: credsd AWS
-    /// credentials, signed in the boundary, so nothing is placed.
+    /// `credsd://credential` with `secret.type = "aws"`, or with no type and no key of a token route:
+    /// credsd AWS credentials, signed in the boundary, so nothing is placed.
     Credsd,
     /// `credsd://credential` with `secret.type = "token"`: an access token behind a stable placeholder.
     /// Box reads it at startup and refreshes it near expiry.
@@ -861,8 +862,10 @@ enum SecretScheme {
 }
 
 /// Which secret an entry attaches, and where it lands on the request.
+// `remote = "Self"` lets the `Deserialize` impl below run `with_implied_type`, so a stored record
+// names the type of every credsd token route.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, remote = "Self")]
 pub(crate) struct EgressSecret {
     /// The secret to attach, as a URI: `env://NAME`, `aws://profile`, or a reference in a declared
     /// scheme.
@@ -904,8 +907,8 @@ pub(crate) struct EgressSecret {
     pub(crate) phantom_prefix: Option<String>,
 
     /// The credential type a `credsd://` reference reads: `aws`, signed in the boundary, or `token`,
-    /// attached at one location behind a placeholder. Refused with every other scheme, which sets
-    /// the type itself.
+    /// attached at one location behind a placeholder. A reference with no type and a key that only a
+    /// token route takes reads `token`. Refused with every other scheme, which sets the type itself.
     #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
     pub(crate) kind: Option<String>,
 
@@ -926,7 +929,43 @@ pub(crate) struct AwsScope {
     pub(crate) region: String,
 }
 
+impl Serialize for EgressSecret {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Self::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for EgressSecret {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::deserialize(deserializer).map(Self::with_implied_type)
+    }
+}
+
 impl EgressSecret {
+    /// This secret with `secret.type = "token"` when it names a `credsd://` reference, no type, and a
+    /// key that a signed route refuses, since only a token route can honor that key.
+    fn with_implied_type(self) -> Self {
+        let credsd = self
+            .reference
+            .split_once("://")
+            .is_some_and(|(scheme, _)| scheme == CREDSD_SCHEME);
+        let token_keys = self.env.is_some()
+            || self.header.is_some()
+            || self.prefix.is_some()
+            || self.placement.is_some()
+            || self.param.is_some()
+            || self.inject.is_some()
+            || self.phantom_prefix.is_some();
+        if credsd && token_keys && self.kind.is_none() {
+            Self {
+                kind: Some(SECRET_TYPE_TOKEN.to_string()),
+                ..self
+            }
+        } else {
+            self
+        }
+    }
+
     /// The scheme this secret names and the value behind it, or `None` when the box cannot deliver
     /// it.
     fn deliverable(&self) -> Option<(SecretScheme, &str)> {
@@ -1498,19 +1537,10 @@ impl EgressEntry {
                      destinations, or name the placeholder variable with secret.env",
                 )
             }
-            (Some((SecretScheme::Aws | SecretScheme::Credsd, _)), Some(_)) => {
-                let token_hint = if secret.kind.is_none()
-                    && matches!(secret.deliverable(), Some((SecretScheme::Credsd, _)))
-                {
-                    "; set secret.type = \"token\" if credsd serves a token under this name"
-                } else {
-                    ""
-                };
-                refuse(&format!(
-                    "a signed AWS secret (aws:// or a credsd:// source) takes no secret.env: the \
-                     box places the signing placeholders under the AWS variable names{token_hint}"
-                ))
-            }
+            (Some((SecretScheme::Aws | SecretScheme::Credsd, _)), Some(_)) => refuse(
+                "a signed AWS secret (aws:// or a credsd:// source) takes no secret.env: the box \
+                 places the signing placeholders under the AWS variable names",
+            ),
             _ => Ok(()),
         }
     }
@@ -1620,9 +1650,10 @@ fn validate_secret(secret: &EgressSecret, label: &str) -> Result<(), ConfigError
         ));
     }
 
-    // A `credsd://` reference does not say what the daemon serves, so `secret.type` names it. The
-    // type is fixed here, before the box contacts the daemon, because a token route mints a
-    // placeholder at open and a signed route does not. Every other scheme sets its own type.
+    // A `credsd://` reference does not say what the daemon serves, so `secret.type` names it, or a
+    // key that only a token route takes implies `token` (`with_implied_type`). The type is fixed
+    // here, before the box contacts the daemon, because a token route mints a placeholder at open
+    // and a signed route does not. Every other scheme sets its own type.
     if let Some(kind) = &secret.kind {
         if !matches!(
             secret.deliverable(),
@@ -1649,37 +1680,28 @@ fn validate_secret(secret: &EgressSecret, label: &str) -> Result<(), ConfigError
     }
 
     // A signature spans several headers, so naming one header for it describes something the
-    // mechanism cannot do.
-    // A credsd reference with no type signs, so a key of a token route is refused here; the
-    // operator may have meant a token and left out the type.
-    let token_hint = if matches!(secret.deliverable(), Some((SecretScheme::Credsd, _)))
-        && secret.kind.is_none()
-    {
-        "; set secret.type = \"token\" if credsd serves a token under this name"
-    } else {
-        ""
-    };
+    // mechanism cannot do. A credsd reference with such a key and no type already reads a token
+    // (`with_implied_type`), so only `aws://` and `secret.type = "aws"` reach this refusal.
     if EgressEntry::signs_in_boundary(secret)
         && (secret.header.is_some()
             || secret.prefix.is_some()
             || secret.placement.is_some()
             || secret.param.is_some())
     {
-        return refuse(&format!(
+        return refuse(
             "a signed AWS secret (aws:// or a credsd:// source) is signed in-boundary \
-             across several headers, so it takes no header, prefix, placement, or param\
-             {token_hint}"
-        ));
+             across several headers, so it takes no header, prefix, placement, or param",
+        );
     }
 
     // The injection mode tunes the phantom swap, which only a route with a placeholder performs.
     // A signed route mints no phantom, so the key has no meaning there.
     if secret.inject.is_some() && !secret.mints_a_phantom() {
-        return refuse(&format!(
+        return refuse(
             "inject tunes the phantom swap, so it belongs only with an env:// reference, one \
              in a declared scheme, or a credsd token; a signed route (aws:// or credsd://) mints \
-             no phantom to check{token_hint}"
-        ));
+             no phantom to check",
+        );
     }
     if let Some(mode) = &secret.inject
         && mode != INJECT_PHANTOM
@@ -1693,11 +1715,11 @@ fn validate_secret(secret: &EgressSecret, label: &str) -> Result<(), ConfigError
     // The phantom prefix shapes the minted placeholder, which only a route with a placeholder
     // mints. A signed route mints none, so the key has no meaning there.
     if secret.phantom_prefix.is_some() && !secret.mints_a_phantom() {
-        return refuse(&format!(
+        return refuse(
             "phantom_prefix sets the minted phantom's prefix, so it belongs only with an \
              env:// reference, one in a declared scheme, or a credsd token; a signed route \
-             (aws:// or credsd://) mints no phantom{token_hint}"
-        ));
+             (aws:// or credsd://) mints no phantom",
+        );
     }
     // A credsd token route with no `secret.env` places its phantom nowhere, so a prefix would
     // shape nothing.
@@ -3099,22 +3121,17 @@ mod tests {
              match env://TOKEN: an env:// reference holds its placeholder in the variable that \
              it names, so remove secret.env or write \"TOKEN\""
         );
-        for (reference, hint) in [
+        for (reference, kind) in [
             ("aws://prod", ""),
-            (
-                "credsd://prod-inference",
-                "; set secret.type = \"token\" if credsd serves a token under this name",
-            ),
+            ("credsd://prod-inference", "secret.type = \"aws\"\n"),
         ] {
             assert_eq!(
-                load(&route(reference, "TOKEN"))
+                load(&format!("{}{kind}", route(reference, "TOKEN")))
                     .expect_err("a signed route places no named placeholder")
                     .to_string(),
-                format!(
-                    "invalid credential entry for host \"api.test\": a signed AWS secret \
-                     (aws:// or a credsd:// source) takes no secret.env: the box places the \
-                     signing placeholders under the AWS variable names{hint}"
-                )
+                "invalid credential entry for host \"api.test\": a signed AWS secret \
+                 (aws:// or a credsd:// source) takes no secret.env: the box places the \
+                 signing placeholders under the AWS variable names"
             );
         }
     }
@@ -4092,34 +4109,89 @@ mod tests {
         );
     }
 
-    /// A credsd reference with no type is a signed route, so a key of a token route is refused, and
-    /// the refusal names `secret.type = "token"`, which the operator may have left out.
+    /// **A credsd reference with no type and a key only a token route takes reads a token**: the
+    /// preflight checks it as a token, and it draws no untyped-route warning. A reference with no
+    /// such key still signs and warns, and an explicit `aws` type keeps the reference signed.
     #[test]
-    fn an_untyped_credsd_route_with_a_token_key_names_the_token_type() {
-        for extra in [
-            "secret.placement = \"basic_auth\"",
-            "secret.inject = \"always\"",
-            "secret.phantom_prefix = \"ghp_\"",
-        ] {
-            let error = load(&format!(
-                "[egress.a]\ndestinations = [\"github.com\"]\nsecret.ref = \"credsd://github\"\n{extra}\n"
+    fn an_untyped_credsd_route_with_a_token_key_reads_a_token() {
+        let route = |keys: &str| {
+            parse(&format!(
+                "[egress.a]\ndestinations = [\"github.com\"]\nsecret.ref = \"credsd://github\"\n{keys}"
             ))
-            .expect_err("an untyped credsd route signs");
+            .expect("the entry parses")
+        };
+        for key in [
+            "secret.env = \"GH_TOKEN\"\n",
+            "secret.header = \"x-api-key\"\n",
+            "secret.prefix = \"token \"\n",
+            "secret.placement = \"basic_auth\"\n",
+            "secret.param = \"access_token\"\n",
+            "secret.inject = \"always\"\n",
+            "secret.phantom_prefix = \"ghp_\"\n",
+        ] {
+            let entries = route(key);
+            assert_eq!(
+                credsd_credentials(&entries, &BTreeMap::new()),
+                CredsdCredentials {
+                    signed: Vec::new(),
+                    tokens: vec!["github"],
+                },
+                "{key}"
+            );
             assert!(
-                error.to_string().contains(
-                    r#"set secret.type = "token" if credsd serves a token under this name"#
-                ),
-                "{extra}: {error}"
+                untyped_credsd_routes(&entries, &BTreeMap::new()).is_empty(),
+                "{key}"
             );
         }
-        let typed = load(
-            "[egress.a]\ndestinations = [\"github.com\"]\nsecret.ref = \"credsd://github\"\n\
-             secret.type = \"aws\"\nsecret.inject = \"always\"\n",
-        )
-        .expect_err("an aws credsd route signs");
+
+        let untyped = route("");
+        assert_eq!(
+            credsd_credentials(&untyped, &BTreeMap::new()).signed,
+            ["github"]
+        );
+        assert_eq!(
+            untyped_credsd_routes(&untyped, &BTreeMap::new()),
+            [("[egress.a]".to_string(), "credsd://github".to_string())]
+        );
+
+        let explicit = route("secret.type = \"aws\"\nsecret.inject = \"always\"\n");
+        assert_eq!(
+            credsd_credentials(&explicit, &BTreeMap::new()).signed,
+            ["github"]
+        );
         assert!(
-            !typed.to_string().contains("secret.type = \"token\""),
-            "a typed route needs no hint: {typed}"
+            load(
+                "[egress.a]\ndestinations = [\"github.com\"]\nsecret.ref = \"credsd://github\"\n\
+                 secret.type = \"aws\"\nsecret.inject = \"always\"\n"
+            )
+            .is_err_and(|error| error.to_string().contains("a signed route")),
+            "an explicit aws type still refuses a key of a token route"
+        );
+    }
+
+    /// **The basic-auth credsd route with no `secret.type` loads as a token route**: it attaches the
+    /// token at one location on every request, and the workload holds no placeholder.
+    #[test]
+    fn an_untyped_credsd_basic_auth_route_loads_as_a_token_route() {
+        let entries = load(
+            r#"
+            [egress.github]
+            destinations = ["github.com"]
+            secret.ref = "credsd://github"
+            secret.placement = "basic_auth"
+            secret.inject = "always"
+            "#,
+        )
+        .expect("the route loads with no secret.type");
+        let routes = routes_for(&entries).expect("bindings build");
+        assert!(
+            !routes[0].signs(),
+            "a token route is attached at one location"
+        );
+        assert_eq!(routes[0].provisioned_name(), None);
+        assert_eq!(
+            credsd_credentials(&entries, &BTreeMap::new()).tokens,
+            ["github"]
         );
     }
 
@@ -4331,7 +4403,7 @@ mod tests {
         );
     }
 
-    /// A credsd credential signs in-boundary, so it refuses header/prefix/placement/param.
+    /// A credsd AWS credential signs in-boundary, so it refuses header/prefix/placement/param.
     #[test]
     fn a_credsd_source_refuses_placement_keys() {
         for extra in [
@@ -4341,7 +4413,8 @@ mod tests {
             "secret.param = \"key\"",
         ] {
             let error = load(&format!(
-                "[egress.a]\ndestinations = [\"api.test\"]\nsecret.ref = \"credsd://prod\"\n{extra}"
+                "[egress.a]\ndestinations = [\"api.test\"]\nsecret.ref = \"credsd://prod\"\n\
+                 secret.type = \"aws\"\n{extra}"
             ))
             .expect_err(&format!("a credsd route must refuse {extra}"));
             assert!(
