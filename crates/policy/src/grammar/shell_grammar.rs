@@ -311,9 +311,10 @@ impl ActionGrammar {
             if let Some(pattern) = declared.and_then(|operand| {
                 let changes = &operand.effects;
                 changes
+                    .patterns
                     .like
                     .iter()
-                    .chain(changes.when.iter().flat_map(|when| &when.like))
+                    .chain(changes.when.iter().flat_map(|when| &when.patterns.like))
                     .find(|pattern| pattern.starts_with('+'))
             }) {
                 return Err(GrammarRefusal::ToolchainPattern {
