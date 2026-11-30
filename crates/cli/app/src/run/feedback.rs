@@ -10,14 +10,12 @@ use strands_box_cli_feedback::{
     validate,
 };
 
-use super::{Launcher, RUNS, answer_yes, create_real_directory};
+use super::{Launcher, answer_yes, create_real_directory};
 use crate::Error;
 
 const ENDPOINT: &str = "BOX_FEEDBACK_ENDPOINT";
 /// The largest body the service takes, in bytes.
 const BODY_CAP: usize = 8192;
-/// The longest field of a denial row the service takes, in characters.
-const DENIAL_CAP: usize = 600;
 const EDIT_HELP: &str = "# Edit the report, save, and quit.\n";
 
 /// What `box feedback` was asked to do, with the draft's number in the list.
@@ -25,22 +23,20 @@ const EDIT_HELP: &str = "# Edit the report, save, and quit.\n";
 pub enum FeedbackAction {
     /// List the waiting drafts.
     List,
-    /// Print one draft and what sending it would send, with the run's denial row when asked.
-    Show(usize, bool),
+    /// Print one draft and what sending it would send.
+    Show(usize),
     /// Open one draft in the operator's editor.
     Edit(usize),
     /// Delete one draft.
     Discard(usize),
     /// Ask, then send one draft; or, with no number, go through every draft in turn.
-    Send(Option<usize>, bool),
+    Send(Option<usize>),
 }
 
 /// What `box feedback send` would send for one draft.
 struct Body {
     value: Value,
     text: String,
-    /// What the operator should know about the run's denial row, when there is one.
-    note: Option<String>,
 }
 
 /// Why a draft cannot be sent as it is, without control characters: the rule can name a field that
@@ -103,21 +99,6 @@ fn plain(table: &Value, name: &str, limit: usize) -> String {
         .filter(|character| *character == '\n' || !character.is_control())
         .take(limit)
         .collect()
-}
-
-/// Whether `report` names the file or host of a denial: the resource as recorded, a host without
-/// its port, or the last part of a path, since the agent can write `~` where the record has the
-/// home folder.
-fn names_resource(report: &str, resource: &str) -> bool {
-    let host = resource
-        .rsplit_once(':')
-        .filter(|(_, port)| !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()))
-        .map(|(host, _)| host);
-    let file = resource.rsplit('/').next().filter(|name| name.len() >= 4);
-    [Some(resource), host, file]
-        .into_iter()
-        .flatten()
-        .any(|name| !name.is_empty() && report.contains(name))
 }
 
 /// Whether reports may go to `endpoint`: `https` anywhere, `http` only on this machine.
@@ -222,47 +203,7 @@ impl Launcher {
         Ok((waiting.swap_remove(number - 1), count))
     }
 
-    /// For a refusal, the last enforced denial that the draft's run recorded before the draft was
-    /// written and that the report is about. A run can hold several denials before the agent
-    /// writes anything, so the time alone does not say which one a report means.
-    fn feedback_denial(&self, draft: &Value) -> Option<Value> {
-        if text(&draft["report"], "kind") != "refusal" {
-            return None;
-        }
-        let id = draft["run"]["box_id"].as_str()?;
-        if id.is_empty()
-            || !id
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-        {
-            return None;
-        }
-        let journal = self.host.box_home.join(RUNS).join(id).join("records.jsonl");
-        let written = UNIX_EPOCH + Duration::from_millis(draft["created_at_ms"].as_u64()?);
-        let said = text(&draft["report"], "box_said");
-        let report = ["title", "goal", "tried", "box_said"]
-            .map(|name| text(&draft["report"], name))
-            .join("\n");
-        // What Box said names the refused resource. The rest of the report can also name a later
-        // denial, such as a file that the refused command would have written.
-        let (mut in_said, mut last) = (None, None);
-        crate::records::saved(&self.host.home, &journal)?.each(|decision| {
-            if !decision.permitted
-                && decision.time.is_some_and(|time| time <= written)
-                && names_resource(&report, decision.resource)
-            {
-                let denial = json!({"action": decision.action, "resource": decision.resource,
-                    "rule": decision.rule, "reason": decision.reason.unwrap_or_default()});
-                if names_resource(said, decision.resource) {
-                    in_said = Some(denial.clone());
-                }
-                last = Some(denial);
-            }
-        });
-        in_said.or(last)
-    }
-
-    fn feedback_body(&self, draft: &Value, with_denial: bool) -> Result<Body, Error> {
+    fn feedback_body(&self, draft: &Value) -> Result<Body, Error> {
         if let Some(problem) = problem(draft) {
             return Err(failed(format!(
                 "this draft can't be sent as it is: {problem}; fix it with box feedback edit"
@@ -286,38 +227,6 @@ impl Launcher {
         if let Some(seen) = draft["seen"].as_u64().filter(|seen| *seen > 1) {
             value["seen"] = seen.into();
         }
-        // The row names a file or a host, so it goes only when the operator asks for it.
-        let mut note = None;
-        if let Some(mut denial) = self.feedback_denial(draft) {
-            if let Some(row) = denial.as_object_mut() {
-                home_as_tilde(row, &homes);
-                without_controls(row);
-            }
-            let fits = |field: &Value| {
-                field
-                    .as_str()
-                    .is_some_and(|text| text.chars().count() <= DENIAL_CAP)
-            };
-            let what = format!(
-                "{} on {}",
-                plain(&denial, "action", 40),
-                plain(&denial, "resource", 200)
-            );
-            if !denial.as_object().is_some_and(|row| row.values().all(fits)) {
-                note = Some(format!(
-                    "This run's policy history has a row for this refusal ({what}), but one of its fields is over 600 characters, so it cannot be sent."
-                ));
-            } else if with_denial {
-                value["denial"] = denial;
-                note = Some(format!(
-                    "The denial block is this run's policy-history row for this refusal ({what})."
-                ));
-            } else {
-                note = Some(format!(
-                    "This run's policy history has a row for this refusal ({what}). It is not in the report; add it with --with-denial."
-                ));
-            }
-        }
         let text = serde_json::to_string_pretty(&value).expect("a JSON value prints");
         if text.len() > BODY_CAP {
             return Err(failed(format!(
@@ -325,7 +234,7 @@ impl Launcher {
                 text.len()
             )));
         }
-        Ok(Body { value, text, note })
+        Ok(Body { value, text })
     }
 
     /// Run `box feedback`: list the waiting drafts, or show, edit, discard, or send one.
@@ -338,9 +247,7 @@ impl Launcher {
     ) -> Result<(), Error> {
         match action {
             FeedbackAction::List => self.feedback_list(output),
-            FeedbackAction::Show(number, with_denial) => {
-                self.feedback_show(number, with_denial, output)
-            }
+            FeedbackAction::Show(number) => self.feedback_show(number, output),
             FeedbackAction::Edit(number) => self.feedback_edit(number, output),
             FeedbackAction::Discard(number) => {
                 let (draft, _) = self.feedback_draft(number)?;
@@ -353,12 +260,10 @@ impl Launcher {
                     ),
                 )
             }
-            FeedbackAction::Send(Some(number), with_denial) => {
-                self.feedback_send(number, with_denial, interactive, input, output)
+            FeedbackAction::Send(Some(number)) => {
+                self.feedback_send(number, interactive, input, output)
             }
-            FeedbackAction::Send(None, with_denial) => {
-                self.feedback_send_each(with_denial, interactive, input, output)
-            }
+            FeedbackAction::Send(None) => self.feedback_send_each(interactive, input, output),
         }
     }
 
@@ -387,12 +292,7 @@ impl Launcher {
         say(output, &lines)
     }
 
-    fn feedback_show(
-        &self,
-        number: usize,
-        with_denial: bool,
-        output: &mut impl Write,
-    ) -> Result<(), Error> {
+    fn feedback_show(&self, number: usize, output: &mut impl Write) -> Result<(), Error> {
         let (draft, count) = self.feedback_draft(number)?;
         let mut report = draft.value["report"]
             .as_object()
@@ -417,14 +317,11 @@ impl Launcher {
             ));
             return say(output, &shown);
         }
-        let body = self.feedback_body(&draft.value, with_denial)?;
+        let body = self.feedback_body(&draft.value)?;
         shown.push_str(&format!(
             "\nbox feedback send {number} would send exactly this, after asking you:\n{}\n",
             body.text
         ));
-        if let Some(note) = &body.note {
-            shown.push_str(&format!("\n{note}\n"));
-        }
         say(output, &shown)
     }
 
@@ -564,18 +461,14 @@ impl Launcher {
     fn feedback_send(
         &self,
         number: usize,
-        with_denial: bool,
         interactive: bool,
         input: &mut impl BufRead,
         output: &mut impl Write,
     ) -> Result<(), Error> {
         let endpoint = self.feedback_endpoint(interactive)?;
         let (draft, _) = self.feedback_draft(number)?;
-        let body = self.feedback_body(&draft.value, with_denial)?;
+        let body = self.feedback_body(&draft.value)?;
         say(output, &format!("{}\n", body.text))?;
-        if let Some(note) = &body.note {
-            say(output, &format!("{note}\n"))?;
-        }
         say(output, &format!("It goes to {endpoint}.\n"))?;
         if !answer_yes("Report this issue to the Box team?", input, output)? {
             return say(output, "Not sent. The draft is kept.\n");
@@ -586,7 +479,6 @@ impl Launcher {
     /// Show each waiting draft in turn, and send, keep, or discard it as the operator answers.
     fn feedback_send_each(
         &self,
-        with_denial: bool,
         interactive: bool,
         input: &mut impl BufRead,
         output: &mut impl Write,
@@ -603,7 +495,7 @@ impl Launcher {
                 output,
                 &format!("\nDraft {} of {}\n", index + 1, waiting.len()),
             )?;
-            let body = match self.feedback_body(&draft.value, with_denial) {
+            let body = match self.feedback_body(&draft.value) {
                 Ok(body) => body,
                 Err(problem) => {
                     say(output, &format!("{problem}\nKept.\n"))?;
@@ -611,9 +503,6 @@ impl Launcher {
                 }
             };
             say(output, &format!("{}\n", body.text))?;
-            if let Some(note) = &body.note {
-                say(output, &format!("{note}\n"))?;
-            }
             say(
                 output,
                 "Report this issue to the Box team? [y] send, [n] keep, [d] discard, [q] stop: ",

@@ -95,7 +95,6 @@ repeat on it, or saves an edit. It is never the time the agent wrote.
 | `box` | The `box` version, and the operating system and processor type. |
 | `fingerprint` | The first 16 hex characters of SHA-256 over the kind and what Box said, lowercased with runs of spaces joined. |
 | `created_at_ms`, `seen` | When the agent wrote the file, and how many times it drafted this problem when more than once. |
-| `denial` | Only with `--with-denial`, for a refusal with a box ID: the last enforced denial in that run's records, at or before the draft's time, whose file or host the report names. When the report names several, a denial that `box_said` names wins, because the rest of the report can name a file that the refused command would have written. A report that names none of the run's denials gets none. Without the flag, `show` and `send` say that a row exists and leave it out, because the row names a file or a host. |
 
 The body is at most 8192 bytes, and `box` refuses a larger one before it asks. The bytes that
 `box` prints are the bytes that it posts.
