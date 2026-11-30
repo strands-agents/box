@@ -82,7 +82,7 @@ next run of the same profile queues them under its own box ID.
 | `box` | The `box` version, and the operating system and processor type. |
 | `fingerprint` | The first 16 hex characters of SHA-256 over the kind and what Box said, lowercased with runs of spaces joined. |
 | `created_at_ms`, `seen` | When the agent wrote the file, and how many times it drafted this problem when more than once. |
-| `denial` | For a refusal with a box ID: the last enforced denial in that run's records at or before the draft's time. The operator removes it in `box feedback edit`. |
+| `denial` | For a refusal with a box ID: the last enforced denial in that run's records, at or before the draft's time, whose file or host the report names. A run can hold several denials before the agent writes anything, so a report that names none of them gets no denial. The operator removes it in `box feedback edit`. |
 
 The body is at most 8192 bytes, and `box` refuses a larger one before it asks. The bytes that
 `box` prints are the bytes that it posts.

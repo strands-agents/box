@@ -381,14 +381,19 @@ fn send_without_a_number_goes_through_every_draft_until_the_operator_stops() {
     assert!(home.draft(3).exists() && home.draft(4).exists() && home.draft(5).exists());
 }
 
-/// One recorded denial in a run's `records.jsonl`, in the form Box Core writes.
+/// One recorded `fs:read` denial in a run's `records.jsonl`, in the form Box Core writes.
 fn denial_record(resource: &str) -> String {
+    denial_record_of("fs:read", resource)
+}
+
+/// One recorded denial of `action` on `resource`.
+fn denial_record_of(action: &str, resource: &str) -> String {
     let attr = |name: &str, value: &str| json!({"key": format!("strands.box.policy.{name}"), "value": {"stringValue": value}});
     let span = json!({
         "traceId": format!("{:032x}", 1), "spanId": format!("{:016x}", 1),
         "name": "policy fs:read", "kind": 1,
         "startTimeUnixNano": "1735689600000000000", "endTimeUnixNano": "1735689600000000000",
-        "attributes": [attr("principal", "agent:self"), attr("action", "fs:read"),
+        "attributes": [attr("principal", "agent:self"), attr("action", action),
             attr("resource", resource), attr("verdict", "deny"), attr("cause", "forbidden"),
             attr("rule", "private_files"), attr("reason", "outside the project")]
     });
@@ -404,9 +409,13 @@ fn a_refusal_carries_the_runs_matching_denial_until_the_operator_removes_it() {
     let home = Home::with(&["refused"]);
     let run = home.directory.path().join(".strands/box/r/b-1");
     std::fs::create_dir_all(&run).unwrap();
-    std::fs::write(run.join("records.jsonl"), denial_record("/private/file")).unwrap();
+    // Two denials before the agent wrote anything: the report is about the first.
+    let records =
+        denial_record("/private/file") + &denial_record_of("net:connect", "example.com:443");
+    std::fs::write(run.join("records.jsonl"), records).unwrap();
     let mut draft = home.read(1);
     draft["report"]["kind"] = "refusal".into();
+    draft["report"]["box_said"] = "cat: policy denied this operation on '/private/file'".into();
     draft["created_at_ms"] = 1_735_689_601_000_u64.into();
     draft["run"] = json!({"box_id": "b-1"});
     std::fs::write(home.draft(1), draft.to_string()).unwrap();
@@ -428,6 +437,25 @@ fn a_refusal_carries_the_runs_matching_denial_until_the_operator_removes_it() {
     let mut earlier = home.read(1);
     earlier["created_at_ms"] = 1_735_689_599_000_u64.into();
     std::fs::write(home.draft(1), earlier.to_string()).unwrap();
+    let (_, shown, _) = home.run(&["show", "1"]);
+    assert!(
+        serde_json::from_str::<Value>(printed_body(&shown))
+            .unwrap()
+            .get("denial")
+            .is_none()
+    );
+    std::fs::write(home.draft(1), draft.to_string()).unwrap();
+
+    // A report about the host gets the host's denial, and one that names neither gets none.
+    let mut host = home.read(1);
+    host["report"]["box_said"] = "curl: connection to example.com refused by policy".into();
+    std::fs::write(home.draft(1), host.to_string()).unwrap();
+    let (_, shown, _) = home.run(&["show", "1"]);
+    let body: Value = serde_json::from_str(printed_body(&shown)).unwrap();
+    assert_eq!(body["denial"]["action"], "net:connect");
+    assert_eq!(body["denial"]["resource"], "example.com:443");
+    host["report"]["box_said"] = "something else was refused".into();
+    std::fs::write(home.draft(1), host.to_string()).unwrap();
     let (_, shown, _) = home.run(&["show", "1"]);
     assert!(
         serde_json::from_str::<Value>(printed_body(&shown))

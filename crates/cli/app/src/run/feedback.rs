@@ -90,6 +90,21 @@ fn plain(table: &Value, name: &str, limit: usize) -> String {
         .collect()
 }
 
+/// Whether `report` names the file or host of a denial: the resource as recorded, a host without
+/// its port, or the last part of a path, since the agent can write `~` where the record has the
+/// home folder.
+fn names_resource(report: &str, resource: &str) -> bool {
+    let host = resource
+        .rsplit_once(':')
+        .filter(|(_, port)| !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()))
+        .map(|(host, _)| host);
+    let file = resource.rsplit('/').next().filter(|name| name.len() >= 4);
+    [Some(resource), host, file]
+        .into_iter()
+        .flatten()
+        .any(|name| !name.is_empty() && report.contains(name))
+}
+
 /// Whether reports may go to `endpoint`: `https` anywhere, `http` only on this machine.
 fn allowed_endpoint(endpoint: &str) -> bool {
     let Ok(url) = reqwest::Url::parse(endpoint) else {
@@ -127,7 +142,9 @@ impl Launcher {
         Ok((waiting.swap_remove(number - 1), count))
     }
 
-    /// The last enforced denial the draft's run recorded before the draft was written, for a refusal.
+    /// For a refusal, the last enforced denial that the draft's run recorded before the draft was
+    /// written and that the report is about. A run can hold several denials before the agent
+    /// writes anything, so the time alone does not say which one a report means.
     fn feedback_denial(&self, draft: &Value) -> Option<Value> {
         if draft.get("denial") == Some(&Value::Bool(false))
             || text(&draft["report"], "kind") != "refusal"
@@ -144,9 +161,15 @@ impl Launcher {
         }
         let journal = self.host.box_home.join(RUNS).join(id).join("records.jsonl");
         let written = UNIX_EPOCH + Duration::from_millis(draft["created_at_ms"].as_u64()?);
+        let report = ["title", "goal", "tried", "box_said"]
+            .map(|name| text(&draft["report"], name))
+            .join("\n");
         let mut last = None;
         crate::records::saved(&self.host.home, &journal)?.each(|decision| {
-            if !decision.permitted && decision.time.is_some_and(|time| time <= written) {
+            if !decision.permitted
+                && decision.time.is_some_and(|time| time <= written)
+                && names_resource(&report, decision.resource)
+            {
                 last = Some(
                     json!({"action": decision.action, "resource": decision.resource,
                     "rule": decision.rule, "reason": decision.reason.unwrap_or_default()}),

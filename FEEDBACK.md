@@ -34,7 +34,7 @@ report in full before it leaves your machine.
 | Fingerprint | A short hash of the kind and of what Box said, so the team can group reports of one problem. |
 | When | The time the agent drafted the report. |
 | Seen | How many times the agent drafted a report of this same problem, when more than once. |
-| Denial, for a refusal | The matching row of the run's policy history: the action, the file or host, the rule, and the reason. You can remove it in `box feedback edit`. |
+| Denial, for a refusal | The row of the run's policy history for the file or host that the report names: the action, the file or host, the rule, and the reason. You can remove it in `box feedback edit`. |
 
 ## What a report does not hold
 
