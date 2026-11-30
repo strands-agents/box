@@ -1,5 +1,8 @@
 //! Process protections and repeat-run refusal through the public library entry point.
 
+// Lines a test helper writes to stderr are test output, not Box Core messages.
+#![allow(clippy::print_stderr)]
+
 #[cfg(unix)]
 #[path = "support/bounded_output.rs"]
 mod bounded_output;
@@ -9,7 +12,11 @@ mod fixture;
 
 #[cfg(unix)]
 fn main() {
-    if reload_tests::dispatch() || decision_tests::dispatch() {
+    if reload_tests::dispatch()
+        || decision_tests::dispatch()
+        || terminal_tests::dispatch()
+        || event_tests::dispatch()
+    {
         return;
     }
     #[cfg(target_os = "macos")]
@@ -150,7 +157,7 @@ fn main() {
     assert!(stderr.contains("missing.toml"), "{stderr}");
     assert!(
         stderr.lines().any(|line| {
-            line == "strands-box: refusing to run: this process already attempted to run a box"
+            line == "strands-box: error[B0106]: refusing to run: this process already attempted to run a box"
         }),
         "{stderr}"
     );
@@ -206,6 +213,8 @@ fn main() {
     reload_tests::suite(false);
     reload_tests::suite(true);
     decision_tests::suite();
+    terminal_tests::core_lines_reach_a_piped_stderr_while_a_library_terminal_runs();
+    event_tests::suite();
 }
 
 /// **A caller-supplied box ID names a new box, its record, and its telemetry, and a configured box
@@ -271,7 +280,7 @@ fn a_supplied_box_id_names_the_box_and_its_telemetry() {
     let (ok, stderr) = run(&config, Some(supplied));
     assert!(ok, "{stderr}");
     assert!(
-        stderr.contains(&format!("strands-box: box {supplied} created")),
+        stderr.contains(&format!("strands-box: note[B0301]: box {supplied} created")),
         "{stderr}"
     );
     assert_eq!(stored(supplied), supplied);
@@ -1095,5 +1104,348 @@ mod decision_tests {
                 }
             }
         }
+    }
+}
+
+/// **A library caller that gives the workload its own terminal and points stderr at a pipe reads
+/// Core's lines live and whole**, so nothing waits for the run to end or stops at 32 KiB.
+#[cfg(unix)]
+mod terminal_tests {
+    use super::fixture;
+    use std::fs::File;
+    use std::io::Read as _;
+    use std::os::fd::FromRawFd as _;
+    use std::os::unix::process::CommandExt as _;
+    use std::path::Path;
+    use std::process::{Command, ExitCode, Stdio};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    /// A URL longer than the 32 KiB Core holds while a terminal is its stderr.
+    const PATH_LENGTH: usize = 40_000;
+    const NEEDLE: &str = "monty fetch refused before transport (SSRF floor)";
+    const DISCARDED: &str = "further runtime diagnostics were discarded";
+
+    pub(super) fn dispatch() -> bool {
+        let arguments: Vec<_> = std::env::args().collect();
+        match arguments.get(1).map(String::as_str) {
+            Some("--terminal-workload") => workload(),
+            Some("--terminal-run") => running_box(Path::new(&arguments[2])),
+            _ => return false,
+        }
+        true
+    }
+
+    pub(super) fn core_lines_reach_a_piped_stderr_while_a_library_terminal_runs() {
+        if !fixture::namespace_launcher_is_usable() {
+            eprintln!("skipping: a library terminal run requires a usable containment backend");
+            return;
+        }
+        let executable = tempfile::Builder::new()
+            .prefix("box-terminal-probe-")
+            .tempfile_in(fixture::box_binary().parent().unwrap())
+            .unwrap()
+            .into_temp_path();
+        std::fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
+        let configured = fixture::Request::with_config(
+            "library-terminal",
+            "permit(principal, action, resource);",
+            "",
+        )
+        .expect();
+        configured.write_command(executable.to_str().unwrap());
+        let release = configured.box_home().join("release");
+        let mut child = Command::new(&executable)
+            .arg("--terminal-run")
+            .arg(configured.config())
+            .env("HOME", configured.operator_home())
+            .env_remove("EXPERIMENTAL_LINUX_SUPPORT")
+            .env_remove("EXPERIMENTAL_X86_SUPPORT")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut stderr = child.stderr.take().unwrap();
+        let (send, received) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut buffer = [0; 8192];
+            while let Ok(length) = stderr.read(&mut buffer) {
+                if length == 0 || send.send(buffer[..length].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+        let url = format!("http://localhost/{}", "a".repeat(PATH_LENGTH));
+        let mut bytes = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(45);
+        let live = loop {
+            let text = String::from_utf8_lossy(&bytes);
+            if text.contains(NEEDLE) && text.contains(&url) {
+                break true;
+            }
+            if Instant::now() >= deadline || child.try_wait().unwrap().is_some() {
+                break false;
+            }
+            if let Ok(chunk) = received.recv_timeout(Duration::from_millis(20)) {
+                bytes.extend(chunk);
+            }
+        };
+        // The workload still waits for its release here, so a line seen above arrived live.
+        let running = child.try_wait().unwrap().is_none();
+        std::fs::write(&release, "").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = Command::new("/bin/kill")
+                    .args(["-KILL", "--", &format!("-{}", child.id())])
+                    .status();
+                break child.wait().unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        reader.join().unwrap();
+        bytes.extend(received.try_iter().flatten());
+        let text = String::from_utf8_lossy(&bytes);
+        let shown = || text.replace(&"a".repeat(PATH_LENGTH), "<the long path>");
+        assert!(
+            live && running,
+            "Core's line must reach the pipe whole before the workload exits:\n{}",
+            shown()
+        );
+        assert!(
+            status.success(),
+            "the library run must succeed:\n{}",
+            shown()
+        );
+        assert!(
+            bytes.len() > 32 * 1024,
+            "{} bytes:\n{}",
+            bytes.len(),
+            shown()
+        );
+        assert!(!text.contains(DISCARDED), "{}", shown());
+    }
+
+    /// The library caller: the workload's terminal is a pseudo-terminal this process holds, and
+    /// stderr is the pipe of the test.
+    fn running_box(config: &Path) {
+        let (mut master, mut slave) = (-1, -1);
+        // SAFETY: openpty initializes the two descriptors and reads no size or settings.
+        let opened = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(opened, 0, "{}", std::io::Error::last_os_error());
+        // SAFETY: each descriptor openpty returned is owned once.
+        let (mut master, slave) = unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
+        // The workload's terminal output is drained, so it never blocks on a full terminal.
+        std::thread::spawn(move || {
+            let mut buffer = [0; 8192];
+            while matches!(master.read(&mut buffer), Ok(length) if length > 0) {}
+        });
+        let code = strands_box::run(
+            config.into(),
+            vec!["--terminal-workload".into()],
+            strands_box::RunOptions {
+                terminal: Some(slave),
+                ..Default::default()
+            },
+        );
+        std::process::exit(if code == ExitCode::SUCCESS { 0 } else { 1 });
+    }
+
+    /// The workload: one Monty fetch the address floor refuses with a URL longer than 32 KiB, then
+    /// a wait for the test to release it.
+    fn workload() {
+        let script = format!(
+            "try:\n    fetch('http://localhost/' + 'a' * {PATH_LENGTH})\nexcept OSError:\n    pass\n"
+        );
+        let output = Command::new("python3")
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let home = std::env::var_os("HOME").unwrap();
+        let release = Path::new(&home).join("release");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !release.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "the test never released the workload"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+/// **A caller's run event channel receives the kind of the box's own failure, once, from every
+/// exit point, and nothing when the run succeeds.**
+#[cfg(unix)]
+mod event_tests {
+    use super::{bounded_output, fixture};
+    use diagnostics::Code;
+    use std::path::Path;
+    use std::process::{Command, ExitCode};
+    use std::sync::mpsc::TryRecvError;
+    use strands_box::{RunEvent, RunOptions};
+
+    pub(super) fn dispatch() -> bool {
+        let arguments: Vec<_> = std::env::args().collect();
+        match arguments.get(1).map(String::as_str) {
+            Some("--events-workload") => {}
+            Some("--events-early") => early(),
+            Some("--events-callback") => callback(),
+            Some("--events-run") => live(Path::new(&arguments[2]), &arguments[3]),
+            _ => return false,
+        }
+        true
+    }
+
+    pub(super) fn suite() {
+        for mode in ["--events-early", "--events-callback"] {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command.arg(mode);
+            let output = probe(command);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{mode} failed:\n{stderr}");
+        }
+        if !fixture::namespace_launcher_is_usable() {
+            eprintln!("skipping: live run events require a usable containment backend");
+            return;
+        }
+        let executable = tempfile::Builder::new()
+            .prefix("box-events-probe-")
+            .tempfile_in(fixture::box_binary().parent().unwrap())
+            .unwrap()
+            .into_temp_path();
+        std::fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
+        for (name, program, expected) in [
+            (
+                "library-events-missing",
+                "box-events-agent-not-installed",
+                "B0114",
+            ),
+            (
+                "library-events-absolute",
+                "/nonexistent-box-events/bin/claude",
+                "B0114",
+            ),
+            ("library-events-unexp", "${{ inputs.claude.path }}", "B0101"),
+            (
+                "library-events-success",
+                executable.to_str().unwrap(),
+                "none",
+            ),
+        ] {
+            let configured =
+                fixture::Request::with_config(name, "permit(principal, action, resource);", "")
+                    .expect();
+            configured.write_command(program);
+            let mut command = Command::new(&executable);
+            command
+                .arg("--events-run")
+                .arg(configured.config())
+                .arg(expected)
+                .env("HOME", configured.operator_home());
+            let output = probe(command);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{name} failed:\n{stderr}");
+        }
+    }
+
+    fn probe(mut command: Command) -> std::process::Output {
+        command
+            .env_remove("EXPERIMENTAL_LINUX_SUPPORT")
+            .env_remove("EXPERIMENTAL_X86_SUPPORT");
+        bounded_output::bounded_output(command)
+    }
+
+    /// Run once with a fresh channel and return the events it queued, which must end in a
+    /// disconnect once the run returns.
+    fn attempt(config: &Path, options: RunOptions<'_>) -> (ExitCode, Vec<RunEvent>) {
+        let (sender, receiver) = strands_box::run_events();
+        let code = strands_box::run(
+            config.into(),
+            vec!["--events-workload".into()],
+            RunOptions {
+                events: Some(sender),
+                ..options
+            },
+        );
+        let mut events = Vec::new();
+        loop {
+            match receiver.try_recv() {
+                Ok(event) => events.push(event),
+                Err(TryRecvError::Disconnected) => break,
+                Err(TryRecvError::Empty) => panic!("the channel stayed open after the run ended"),
+            }
+        }
+        (code, events)
+    }
+
+    fn refused(code: Code) -> (ExitCode, Vec<RunEvent>) {
+        (
+            ExitCode::FAILURE,
+            vec![RunEvent::Refused { code: code.into() }],
+        )
+    }
+
+    fn early() {
+        let missing = Path::new("/missing-events-config.toml");
+        // A malformed ID is refused before the run uses the process's one attempt.
+        assert_eq!(
+            attempt(
+                missing,
+                RunOptions {
+                    box_id: Some("not a box id".into()),
+                    ..Default::default()
+                }
+            ),
+            refused(Code::B0101)
+        );
+        assert_eq!(
+            attempt(missing, RunOptions::default()),
+            refused(Code::B0102)
+        );
+        assert_eq!(
+            attempt(missing, RunOptions::default()),
+            refused(Code::B0106)
+        );
+    }
+
+    fn callback() {
+        assert_eq!(
+            attempt(
+                Path::new("/missing-events-callback.toml"),
+                RunOptions {
+                    on_ready: Some(Box::new(|| Err(std::io::Error::other("refused")))),
+                    ..Default::default()
+                }
+            ),
+            refused(Code::B0112)
+        );
+    }
+
+    fn live(config: &Path, expected: &str) {
+        let (code, events) = attempt(config, RunOptions::default());
+        if expected == "none" {
+            assert_eq!((code, events), (ExitCode::SUCCESS, Vec::new()));
+            return;
+        }
+        let wanted = *Code::ALL
+            .iter()
+            .find(|code| code.as_str() == expected)
+            .unwrap();
+        assert_eq!((code, events), refused(wanted));
     }
 }

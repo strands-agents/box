@@ -244,10 +244,11 @@ policy to decide the write. It then acts on the resolved object. A symlink swap 
 and the write cannot redirect the operation because
 [the resolved token binds the object](decisions.md#a-resolved-token-binds-the-object-it-names).
 
-The reachable paths check runs after policy and can still refuse the operation. It rejects paths
-outside the operator's home, the agent's home, and the workspace. It also rejects paths inside the
-box directory and the configuration and policy files loaded for this run. A policy permit cannot
-override these restrictions.
+The reachable paths check runs after policy and can still refuse the operation. It rejects host
+filesystem access outside the [hosted filesystem roots](../user/config.md#hosted-filesystem-roots),
+inside the box directory, and to the configuration and policy files loaded for this run. A policy
+permit cannot override these restrictions. The resolver and Shell binds use the approved canonical storage
+paths; accepting a symbolic link in a native mount selection does not create a hosted alias.
 
 That check does not protect credentials elsewhere in the operator's home. An `fs:read` permit with
 no path condition can expose files under `~/.ssh`, because
@@ -309,11 +310,17 @@ interpreters are part of the code the operator must trust.
    event metadata, the host-wide event count, and each volume's history identifier, and that a
    root process can delete any volume's event history. A selected stdio MCP server gets it before
    the agent starts, and again when the server starts.
+   On Linux, `filesystem.receive_mounts` adds a line naming each selected directory and the
+   whole-directory read, write, and execution contract. The line states that future mounts keep
+   the trusted publisher's options. Local servers also get this disclosure before the agent starts
+   and again when the server starts.
 
    On Linux, `interpreter aliases for configured access` lists preserved interpreter spellings
    before the runtime-minimum section. Each line maps a spelling to a file the process's existing
    grants authorize. These mappings add no executable or library access. The
    [configuration reference](../user/config.md#agentfilesystem-and-toolnamefilesystem) shows the output.
+   Each disclosure line starts with `strands-box: note[<code>]:`, and
+   [Message codes](../user/message-codes.md) explains each code.
 7. It starts the trampoline, which becomes the agent, and waits for the workload to end.
 
 Before a selected Linux workload starts, native filesystem setup probes whether the kernel can transfer path-only file handles.

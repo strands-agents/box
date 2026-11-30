@@ -621,10 +621,7 @@ pub(super) fn io_exception(error: &io::Error) -> MontyException {
 /// Record a permit's outcome, warning to stderr if the durable write was not confirmed.
 fn record(permit: ScriptPermit<'_>, result: FsResult) {
     if permit.record(result).is_err() {
-        let _ = writeln!(
-            io::stderr().lock(),
-            "strands-box: warning: policy outcome recording was not confirmed"
-        );
+        ::diagnostics::diag!(P0301, "policy outcome recording was not confirmed");
     }
 }
 
@@ -2366,7 +2363,7 @@ forbid(principal, action == Box::Action::"fs:delete", resource);
         let kept = shared.join("ok.txt");
         std::fs::write(&kept, "kept").expect("a fixture file");
         let reach = crate::test_support::with_operator_home(&shared, || {
-            Reach::over_box(&shared, Some(&shared), Some(&shared), &box_root, &[])
+            Reach::over_box(&shared, Some(&shared), Some(&shared), &box_root, &[], &[])
                 .expect("the reachable set is usable")
         });
         std::fs::write(box_root.join("private/x"), "state").expect("a file in box state");
