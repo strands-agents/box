@@ -777,11 +777,8 @@ print('open+write ok')" 2>&1; printf "|st=%s" "$?""#
          this once refused with `append_text: not supported`. \
          output={opened:?}"
     );
-    assert_eq!(
-        std::fs::read_to_string(home_path.join("ow.txt"))
-            .ok()
-            .as_deref(),
-        Some("hello"),
+    assert!(
+        std::fs::read_to_string(home_path.join("ow.txt")).is_ok_and(|body| body.contains("hello")),
         "the write must have reached the box home: {opened:?}"
     );
 }

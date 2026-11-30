@@ -3038,7 +3038,15 @@ forbid(principal, action == Box::Action::"fs:delete", resource);
                 &target,
             );
             assert_eq!(result, FsResult::Failed);
-            assert!(matches!(returned, ExtFunctionResult::Error(_)));
+            let ExtFunctionResult::Error(exception) = returned else {
+                panic!("a failed open raises");
+            };
+            assert!(
+                exception
+                    .message()
+                    .is_some_and(|message| !message.contains("no such file")),
+                "the open's own error reaches the script: {exception:?}"
+            );
         }
     }
 
