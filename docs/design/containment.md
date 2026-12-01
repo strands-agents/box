@@ -807,11 +807,14 @@ boundary.
 containment limits what it reaches. Box creates one cgroup v2 for the box before anything contained
 starts, and every contained launch joins it: the agent, each tool, and each local MCP server. The
 trampoline's launch joins in the child, before `exec`, so the program's first instruction already
-runs inside the cap. Descendants land in the same cgroup, and the workload can't move itself out:
-in a box with a cap, Box refuses a `write` grant on `/sys/fs/cgroup` and any grant that puts the
-user's service manager sockets in the sandbox, which could start a process elsewhere, and a sandbox
-can't mount a cgroup file system. A read-only grant is enough to connect to a socket, so the socket
-refusal covers every grant that reaches one.
+runs inside the cap. Descendants land in the same cgroup, and the workload can't move itself out
+through the kernel or a service manager: in a box with a cap, Box refuses a `write` grant on
+`/sys/fs/cgroup`, and any grant on the user's runtime directory `/run/user/<uid>`, where the user's
+service manager and the sockets it starts programs behind live, which would start a process outside
+the box's cgroup. For a box run as root it also refuses the system manager's sockets. A read-only
+grant is enough to connect to a socket, so these refusals cover every grant except a deny and the
+directory's own entry. A sandbox can't mount a cgroup file system. A grant on another daemon's socket,
+such as Docker's, is outside this check: that daemon starts what it is asked to outside the cap.
 
 | Kernel setting | Set from | What it does |
 |---|---|---|

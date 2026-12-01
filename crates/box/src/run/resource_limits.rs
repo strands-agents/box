@@ -240,15 +240,17 @@ pub(crate) fn join_in_child(command: &mut tokio::process::Command) {
 }
 
 /// Refuse a grant through which the workload could leave its cgroup: a write grant on the cgroup
-/// file system, or any grant that puts the user's service manager sockets in the sandbox's view,
-/// since a socket in the view can be connected to and that manager starts processes elsewhere.
+/// file system, or any grant on a service manager's sockets, which start programs outside the box's
+/// cgroup when asked; a socket in the sandbox's view can be connected to even when the grant is
+/// read-only.
 pub(crate) fn refuse_escaping_grants<'a>(
     mut grants: impl Iterator<Item = (&'a str, &'a DirectGrant)>,
 ) -> Result<(), ConfigError> {
     // SAFETY: getuid has no failure mode and touches no memory.
-    let runtime = PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() }));
+    let uid = unsafe { libc::getuid() };
+    let managers = service_managers(uid);
     match grants.find_map(|(table, grant)| {
-        escape(grant.operation, grant.scope, &grant.resolved, &runtime)
+        escape(grant.operation, grant.scope, &grant.resolved, &managers)
             .map(|reason| (table, grant, reason))
     }) {
         Some((table, grant, reason)) => Err(ConfigError::Filesystem {
@@ -263,12 +265,27 @@ pub(crate) fn refuse_escaping_grants<'a>(
     }
 }
 
+/// Where the service managers that act for `uid` listen: the user's runtime directory, which holds
+/// the user manager's sockets and those it starts programs behind, and for root the system manager's.
+fn service_managers(uid: u32) -> Vec<PathBuf> {
+    let user = PathBuf::from(format!("/run/user/{uid}"));
+    if uid == 0 {
+        vec![
+            user,
+            PathBuf::from("/run/systemd/private"),
+            PathBuf::from("/run/dbus/system_bus_socket"),
+        ]
+    } else {
+        vec![user]
+    }
+}
+
 /// Why a grant of `operation` at `resolved` lets the workload leave its cgroup, if it does.
 fn escape(
     operation: containment::Operation,
     scope: containment::Scope,
     resolved: &Path,
-    runtime: &Path,
+    managers: &[PathBuf],
 ) -> Option<String> {
     let reaches = |target: &Path| {
         resolved.starts_with(target)
@@ -282,14 +299,16 @@ fn escape(
             "it can write the cgroup file system at {CGROUP_ROOT}"
         ));
     }
-    [runtime.join("bus"), runtime.join("systemd")]
+    // A directory's own entry shows none of its sockets.
+    let entry_only = |manager: &Path| resolved == manager && scope == containment::Scope::Dir;
+    managers
         .iter()
-        .any(|socket| reaches(socket))
-        .then(|| {
+        .find(|manager| reaches(manager) && !entry_only(manager))
+        .map(|manager| {
             format!(
-                "it puts the user's service manager sockets under {} in the sandbox, and that \
-                 manager starts processes outside the box's cgroup",
-                runtime.display()
+                "it reaches {}, where a service manager listens that starts programs outside the \
+                 box's cgroup",
+                manager.display()
             )
         })
 }
@@ -555,9 +574,9 @@ mod tests {
     #[test]
     fn a_grant_that_reaches_the_cgroup_tree_or_the_service_manager_is_an_escape() {
         use containment::{Operation, Scope};
-        let runtime = Path::new("/run/user/1000");
+        let user = service_managers(1000);
         let escapes = |operation, scope, path: &str| {
-            escape(operation, scope, Path::new(path), runtime).is_some()
+            escape(operation, scope, Path::new(path), &user).is_some()
         };
         // Writing the cgroup tree, inside it or through a directory grant that encloses it.
         assert!(escapes(Operation::Write, Scope::Root, "/sys/fs/cgroup"));
@@ -572,13 +591,14 @@ mod tests {
         assert!(!escapes(Operation::Write, Scope::File, "/sys/fs"));
         assert!(!escapes(Operation::Read, Scope::Root, "/sys/fs/cgroup"));
         assert!(!escapes(Operation::Write, Scope::Root, "/sys/fs/cgroupx"));
-        // Any grant that puts the service manager's sockets in the view: a read-only bind still
-        // lets a process connect to a socket.
+        // Any grant on the user's runtime directory: a read-only bind still lets a process connect
+        // to the user manager, or to a socket it starts a program behind.
         for operation in [
             Operation::Read,
             Operation::Write,
             Operation::List,
             Operation::Exec,
+            Operation::Metadata,
         ] {
             assert!(
                 escapes(operation, Scope::Root, "/run/user/1000"),
@@ -586,32 +606,34 @@ mod tests {
             );
             assert!(escapes(operation, Scope::Root, "/run"), "{operation:?}");
         }
-        assert!(escapes(Operation::Read, Scope::File, "/run/user/1000/bus"));
+        for path in [
+            "/run/user/1000/bus",
+            "/run/user/1000/systemd/private",
+            "/run/user/1000/podman/podman.sock",
+        ] {
+            assert!(escapes(Operation::Read, Scope::File, path), "{path}");
+        }
+        // The directory's own entry, another user's directory, a sibling name, a deny, and the
+        // system manager for a user that is not root reach no service manager.
+        assert!(!escapes(Operation::Read, Scope::Dir, "/run/user/1000"));
         assert!(escapes(
             Operation::Read,
-            Scope::Root,
+            Scope::Dir,
             "/run/user/1000/systemd"
         ));
-        assert!(escapes(
-            Operation::Read,
-            Scope::File,
-            "/run/user/1000/systemd/private"
-        ));
-        // The directory's own entry, another socket, another user's manager, and a deny reach
-        // neither socket.
-        assert!(!escapes(Operation::Read, Scope::Dir, "/run/user/1000"));
-        assert!(!escapes(
-            Operation::Read,
-            Scope::File,
-            "/run/user/1000/app.sock"
-        ));
         assert!(!escapes(Operation::Read, Scope::Root, "/run/user/1001"));
-        assert!(!escapes(
-            Operation::Read,
-            Scope::Root,
-            "/run/user/1000/busx"
-        ));
+        assert!(!escapes(Operation::Read, Scope::Root, "/run/user/10000"));
         assert!(!escapes(Operation::Deny, Scope::Root, "/run/user/1000"));
+        assert!(!escapes(Operation::Read, Scope::Root, "/run/systemd"));
+        // For root, the system manager's sockets count too.
+        let root = service_managers(0);
+        let root_escapes =
+            |path: &str| escape(Operation::Read, Scope::Root, Path::new(path), &root).is_some();
+        assert!(root_escapes("/run/systemd"));
+        assert!(root_escapes("/run/systemd/private"));
+        assert!(root_escapes("/run/dbus"));
+        assert!(root_escapes("/run/user/0"));
+        assert!(!root_escapes("/run/systemd/journal"));
     }
 
     #[test]

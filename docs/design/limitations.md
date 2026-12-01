@@ -101,7 +101,9 @@ Box does not provide the following protections:
 
 - A box does not limit CPU or disk use. It limits process creation and memory only on Linux, and only
   when `[limits]` sets `processes` or `memory`; macOS has no such cap. A program can exhaust an
-  unlimited resource while staying inside its grants. See [process and memory
+  unlimited resource while staying inside its grants. A box with a cap refuses grants on a service
+  manager's sockets, but a grant on another daemon's socket, such as Docker's, lets the workload have
+  that daemon start processes outside the cap. See [process and memory
   limits](containment.md#process-and-memory-limits) and [children inherit the
   boundary](decisions.md#children-inherit-the-boundary).
 - The hosting platform must isolate tenants on a shared machine. See [non-goals](tenets.md#non-goals).

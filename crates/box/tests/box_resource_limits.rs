@@ -493,7 +493,7 @@ fn a_grant_out_of_the_cgroup_is_refused_with_a_limit() {
             "cap-grant-manager",
             runtime.as_str(),
             None,
-            "the user's service manager sockets",
+            "where a service manager listens",
         ),
     ] {
         // The grant is added only to the limited run, which refuses before any launch.
