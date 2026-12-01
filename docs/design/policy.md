@@ -408,8 +408,9 @@ The inert-rule check sorts each rule into one of three classes:
   make it match.
   The path checks include `cwd` on `shell:exec` and `shell:spawn`: an absolute literal below the
   operator's home must use `~/…` instead.
-  The home is judged under each name it has: as stated, as canonical, and each of those behind the
-  macOS `/System/Volumes/Data` firmlink prefix.
+  The home is judged under each name it has: as stated and as canonical. The macOS
+  `/System/Volumes/Data` firmlink adds a name on macOS only; see
+  [the operator home](../user/policy.md#a-literal-that-nothing-can-match).
 
   The `ip` refusal is a check of Box's own, ahead of strict validation, and prevents a rule from
   loading without effect. `net:connect` carries `ip4` and `ip6` and no `ip`, so `context.input has

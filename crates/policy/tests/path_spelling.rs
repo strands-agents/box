@@ -848,7 +848,8 @@ fn a_relative_or_dot_segment_forbid_is_refused_and_its_anchored_form_forbids() {
 fn an_alternate_spelling_of_the_home_is_refused_and_the_home_relative_form_forbids() {
     let home = Home::new();
     let canonical = home.canonical.display().to_string();
-    for (index, (comparison, expected)) in [
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut, clippy::useless_vec))]
+    let mut rows = vec![
         (
             format!(r#"context.input.path like "/{canonical}/project/*""#),
             "remove the empty and . segments",
@@ -865,6 +866,10 @@ fn an_alternate_spelling_of_the_home_is_refused_and_the_home_relative_form_forbi
             format!(r#"context.input.path like "{canonical}/./project/*""#),
             "remove the empty and . segments",
         ),
+    ];
+    // The firmlink names the home on macOS only.
+    #[cfg(target_os = "macos")]
+    rows.extend([
         (
             format!(
                 r#"context.input.path == "/System/Volumes/Data{canonical}/project/secrets.env""#
@@ -879,10 +884,8 @@ fn an_alternate_spelling_of_the_home_is_refused_and_the_home_relative_form_forbi
             format!(r#"context.input.path == "/System/Volumes/Data{canonical}""#),
             "write \"~\"",
         ),
-    ]
-    .iter()
-    .enumerate()
-    {
+    ]);
+    for (index, (comparison, expected)) in rows.iter().enumerate() {
         let text = format!(
             r#"{READ_ALL}
             @id("guard")
@@ -932,6 +935,7 @@ fn a_spelling_beside_the_home_loads_whatever_its_form() {
 /// The macOS firmlink names the home too. A workspace the operator spelled through it keeps that
 /// spelling as its root, so a path under it must still report as `~/…`, or the rule the load judge
 /// asks for (`~/…`) never fires while the one it refuses (the firmlink spelling) was the only match.
+#[cfg(target_os = "macos")]
 #[test]
 fn a_firmlink_spelled_root_reports_home_relative_through_to_the_decision() {
     let home = Home::new();
@@ -965,4 +969,62 @@ fn a_firmlink_spelled_root_reports_home_relative_through_to_the_decision() {
         reads(&engine, &allowed),
         "a different file is still allowed"
     );
+}
+
+/// Off macOS the data-volume prefix is an ordinary directory, so a root spelled through it is not
+/// the home: its paths keep their full spelling and a `~/…` rule does not reach them.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn a_data_volume_spelled_root_is_not_the_home_off_macos() {
+    let home = Home::new();
+    let engine = home
+        .open(
+            "firmlink-root-off-macos",
+            r#"permit(principal, action == Box::Action::"fs:read", resource);
+               forbid(principal, action == Box::Action::"fs:read", resource)
+               when { context.input.path like "~/*" };"#,
+        )
+        .expect("a home-relative rule loads");
+    let through = PathBuf::from("/System/Volumes/Data")
+        .join(home.canonical.strip_prefix("/").expect("an absolute home"))
+        .join("project");
+    let approved = PathResolver::over([through.clone()])
+        .expect("an absolute root")
+        .reporting_under(home.canonical.clone())
+        .approve_virtual(&through.join("notes.md"))
+        .expect("a path under the root");
+    assert_eq!(
+        approved.reported(),
+        through.join("notes.md").display().to_string(),
+        "a separate directory reports by its own spelling"
+    );
+    assert!(
+        reads(&engine, &approved),
+        "the `~/*` forbid must not reach a file outside the home"
+    );
+}
+
+/// Off macOS the data-volume prefix is an ordinary directory, so a literal spelled through it is
+/// not the home and loads.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn off_macos_a_data_volume_spelling_of_the_home_loads() {
+    let home = Home::new();
+    let canonical = home.canonical.display().to_string();
+    for (index, comparison) in [
+        format!(r#"context.input.path == "/System/Volumes/Data{canonical}/project/secrets.env""#),
+        format!(r#"context.input.path like "/System/Volumes/Data{canonical}/project/*""#),
+        format!(r#"context.input.path == "/System/Volumes/Data{canonical}""#),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let text = format!(
+            r#"{READ_ALL}
+            forbid(principal, action == Box::Action::"fs:read", resource)
+            when {{ {comparison} }};"#
+        );
+        home.open(&format!("off-macos-{index}"), &text)
+            .unwrap_or_else(|error| panic!("{comparison} must load: {error}"));
+    }
 }

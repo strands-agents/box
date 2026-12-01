@@ -768,8 +768,11 @@ policy compares an inert literal: rule @id("no_env_files") compares context.inpu
 ```
 
 The operator's home is recognised under each name it has: as written in `box.toml`, with its
-symlinks resolved, and, on macOS, through the `/System/Volumes/Data` prefix that names the same
-files. A literal such as `"/System/Volumes/Data/Users/dev/.ssh/*"` is refused with `write "~/.ssh/*"`,
+symlinks resolved, and, on macOS only, through the `/System/Volumes/Data` prefix that names the same
+files. On other platforms that prefix is an ordinary directory beside the home, so a literal under
+it is not the home, and a path reached through it is reported by its full spelling, never as `~/…`.
+On macOS, a path reached through the prefix is reported as `~/…` as well, so the rule the refusal
+asks for is the rule that fires. A literal such as `"/System/Volumes/Data/Users/dev/.ssh/*"` is refused with `write "~/.ssh/*"`,
 as `"/Users/dev/.ssh/*"` is. A path beside the home, or elsewhere on the data volume, loads.
 
 A host reaches policy in lowercase and without a trailing dot:
