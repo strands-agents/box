@@ -408,6 +408,11 @@ The inert-rule check sorts each rule into one of three classes:
   make it match.
   The path checks include `cwd` on `shell:exec` and `shell:spawn`: an absolute literal below the
   operator's home must use `~/…` instead.
+  The check reads a literal through a record or a set around both operands, and through
+  `contains`, `containsAny`, and `containsAll`. It also refuses, as an unsupported clause, a rule
+  that reads a `context.input` path, program, or host attribute where it cannot read the
+  comparison, so such a read never loads as a rule that decides nothing. A literal in a temporal
+  pattern is not judged, and loads unchanged.
 
   The `ip` refusal is a check of Box's own, ahead of strict validation, and prevents a rule from
   loading without effect. `net:connect` carries `ip4` and `ip6` and no `ip`, so `context.input has
