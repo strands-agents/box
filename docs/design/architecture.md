@@ -310,6 +310,8 @@ interpreters are part of the code the operator must trust.
    event metadata, the host-wide event count, and each volume's history identifier, and that a
    root process can delete any volume's event history. A selected stdio MCP server gets it before
    the agent starts, and again when the server starts.
+   On macOS, a tool or stdio MCP server with a `mach` table gets a line listing each Mach service
+   it may register or look up.
    On Linux, `filesystem.receive_mounts` adds a line naming each selected directory and the
    whole-directory read, write, and execution contract. The line states that future mounts keep
    the trusted publisher's options. Local servers also get this disclosure before the agent starts

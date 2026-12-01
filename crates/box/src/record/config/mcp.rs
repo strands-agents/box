@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{BoxError, ConfigError};
 use crate::record::config::egress::{EgressBackend, EgressSecret};
-use crate::record::config::process::{ContainedMcp, Filesystem, NetworkConfig, ProcessSpec};
+use crate::record::config::process::{
+    ContainedMcp, Filesystem, MachTable, NetworkConfig, ProcessSpec,
+};
 
 /// One `[mcp.<name>]` entry, as the operator writes it. The `type` field selects the transport:
 /// a `stdio` server is a child process started behind the broker; an `http` server is a remote
@@ -52,6 +54,9 @@ pub(crate) enum McpEntry {
         /// How the server reaches the network, from `[mcp.<name>.network]`.
         #[serde(default, skip_serializing_if = "NetworkConfig::is_default")]
         network: NetworkConfig,
+        /// The macOS Mach services the server may register and look up, from `[mcp.<name>.mach]`.
+        #[serde(default, skip_serializing_if = "MachTable::is_empty")]
+        mach: MachTable,
     },
     /// A remote MCP server reached over HTTP. `destinations` are its egress hosts; `secret` is the
     /// optional credential the gateway attaches; `backends` re-routes its requests to an
@@ -149,6 +154,7 @@ pub(crate) fn contained_specs(
                 env,
                 filesystem,
                 network,
+                mach,
                 ..
             } => Some((
                 name.clone(),
@@ -161,6 +167,7 @@ pub(crate) fn contained_specs(
                         env: env.clone(),
                         filesystem: filesystem.clone(),
                         network: (!network.is_default()).then(|| network.clone()),
+                        mach: mach.clone(),
                         grammar: None,
                         ingress: Vec::new(),
                     },
@@ -975,6 +982,7 @@ mod tests {
             McpEntry::Stdio {
                 argument_wildcards: false,
                 file_watching: false,
+                mach: Default::default(),
                 native_filesystem_policy: None,
                 command: vec!["issues-mcp".to_string()],
                 workspace: None,

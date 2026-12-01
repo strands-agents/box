@@ -1442,6 +1442,7 @@ mod tests {
             policy: None,
             agent: Some(ProcessSpec {
                 file_watching: false,
+                mach: Default::default(),
                 native_filesystem_policy: None,
                 command: vec!["/bin/sh".to_string()],
                 workspace: None,
@@ -2602,6 +2603,7 @@ when temporal {
         std::fs::create_dir(&vendor).expect("a readable tree");
         let tool = |read: PathBuf| ProcessSpec {
             file_watching: false,
+            mach: Default::default(),
             native_filesystem_policy: None,
             command: vec!["/bin/sh".to_string()],
             workspace: None,
@@ -2686,6 +2688,7 @@ when temporal {
             "gone".to_string(),
             ProcessSpec {
                 file_watching: false,
+                mach: Default::default(),
                 native_filesystem_policy: None,
                 command: vec![home.join("bin/gone").display().to_string()],
                 workspace: None,
@@ -3635,6 +3638,7 @@ while :; do :; done"#
     fn selection_record(tools: &[(&str, &[&str])]) -> Record {
         let spec = |command: &[&str]| ProcessSpec {
             file_watching: false,
+            mach: Default::default(),
             native_filesystem_policy: None,
             command: command.iter().map(|part| (*part).to_string()).collect(),
             workspace: None,
@@ -4336,6 +4340,7 @@ while :; do :; done"#
         let workspace = root_path.join("workspace");
         let mut tool = ProcessSpec {
             file_watching: false,
+            mach: Default::default(),
             native_filesystem_policy: None,
             command: vec!["/bin/sh".to_string()],
             workspace: None,

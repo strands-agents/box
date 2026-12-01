@@ -310,6 +310,22 @@ Direct content and write checks still apply, except that a root process can dele
 They do not provide filename or activity confidentiality through this service.
 The [configuration reference](../user/config.md#file-watching) gives the option and its startup disclosure.
 
+### Mach services on macOS
+
+A tool or local MCP server's profile allows no Mach registration and no lookup beyond the services
+Box adds itself. A `[tool.<name>.mach]` or `[mcp.<name>.mach]` table adds one
+`(allow mach-register ...)` or `(allow mach-lookup ...)` rule per entry, with a `global-name`
+filter for an exact name or a `global-name-prefix` filter for an entry ending in `*`. It changes no
+filesystem, network, or other service rule, and the agent's profile never carries one.
+
+The grant is per process because a service name is a channel out of the sandbox: a lookup reaches
+whoever registered the name, inside the box or not, and policy does not judge the messages. The
+containment crate validates each name when the grant is built and again when the trampoline loads
+the config. It refuses a bare `*`, a prefix of fewer than two segments, any character outside
+`[A-Za-z0-9._-]`, and any entry that could match a `com.apple.` name, in any letter case. Apple's
+services reach the clipboard, the keychain, and app launch. Linux ignores the table.
+The [configuration reference](../user/config.md#mach-services) gives the table and its startup disclosure.
+
 ### Linux root sandbox launches
 
 Linux accepts sandbox directory write grants from root and non-root launchers.

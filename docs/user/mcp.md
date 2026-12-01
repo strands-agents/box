@@ -269,6 +269,10 @@ For a local server that needs macOS FSEvents, set `file-watching = true` in its
 `[mcp.<name>]` table. The agent's setting does not carry over, and remote HTTP servers refuse it.
 Read the [FSEvents limitations](config.md#file-watching) before enabling it.
 
+For a local server on macOS that registers or looks up its own Mach services, such as a
+Chromium-based browser, name them in its `[mcp.<name>.mach]` table. See
+[Mach services](config.md#mach-services) for the form and what Box refuses.
+
 On Linux and macOS, a server can execute helpers and load native code from its readable and
 writable grants. For a Python extension outside the runtime minimum, grant `read` to its directory
 or `read_file` to the extension file. Grant access to any additional libraries and helpers it needs.
