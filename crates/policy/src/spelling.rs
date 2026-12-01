@@ -921,7 +921,11 @@ fn home_relative(literal: &str, home: &str, keep_trailing_slash: bool) -> String
         rest.trim_end_matches('/')
     };
     if rest.is_empty() {
-        "~".to_string()
+        if keep_trailing_slash && literal.ends_with('/') {
+            "~/".to_string()
+        } else {
+            "~".to_string()
+        }
     } else {
         format!("~/{rest}")
     }
@@ -964,8 +968,9 @@ fn relative_advice(literal: &str) -> String {
             .split('/')
             .all(|segment| !matches!(segment, "" | "." | ".."));
     if named {
+        let escaped = literal.replace('*', "\\*");
         format!(
-            "write \"/…\" or \"~/…\", or compare with like \"*/{literal}\" to match it in any \
+            "write \"/…\" or \"~/…\", or compare with like \"*/{escaped}\" to match it in any \
              directory"
         )
     } else {
@@ -1264,6 +1269,10 @@ mod tests {
             ),
             (r#"context.input.path like ".ssh/*""#, "\".ssh/*\""),
             (r#"context.input.path == "~user/notes""#, "\"~user/notes\""),
+            (
+                r#"context.input.path == "build*.log""#,
+                "like \"*/build\\*.log\"",
+            ),
             (r#"context.input.path like "~user/*""#, "\"~user/*\""),
         ] {
             let policies = parsed(&format!(
@@ -1355,6 +1364,20 @@ mod tests {
         );
         let error = judge(&pattern, &operator).unwrap_err().to_string();
         assert!(error.contains("resolve each .."), "{error}");
+    }
+
+    /// A pattern over everything under the home keeps the separator after `~`, since `~*` also
+    /// matches the home itself.
+    #[test]
+    fn a_pattern_over_the_whole_home_is_spelled_with_its_separator() {
+        let policies = parsed(
+            r#"forbid(principal, action == Box::Action::"fs:read", resource)
+            when { context.input.path like "/home/dev/*" };"#,
+        );
+        let error = judge(&policies, &Operator::unanchored().anchored_at("/home/dev"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("write \"~/*\""), "{error}");
     }
 
     /// A wildcard may complete a name that starts or ends with dots, and a leading wildcard matches
