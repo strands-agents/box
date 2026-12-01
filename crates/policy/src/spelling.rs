@@ -1,7 +1,7 @@
 //! Load-time judgement of the path, program, host, and address literals a rule compares.
 
 use std::net::{IpAddr, Ipv4Addr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use cedar_policy::{ActionConstraint, EntityUid, Policy, PolicySet};
 use egress_gateway::{is_bindable_host, normalize_host};
@@ -9,13 +9,11 @@ use serde_json::Value;
 
 use crate::PolicyError;
 use crate::check::{Refused, RuleRef};
+use crate::path::home_names;
 use crate::schema::action::FS_OTHER;
 use crate::schema::attr::{CWD, HOST, IP4, IP6, PATH, PROGRAM, PROGRAM_PATH, REMOVED_IP};
 
 const BOX_ACTION_TYPE: &str = "Box::Action";
-
-/// The prefix macOS gives a path on the data volume, which names the same file as the path alone.
-const DATA_VOLUME_FIRMLINK: &str = "/System/Volumes/Data";
 
 /// The operator a policy loads for.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -53,13 +51,12 @@ impl Operator {
             };
             let trimmed = text.trim_end_matches('/');
             let spelling = if trimmed.is_empty() { "/" } else { trimmed };
-            let mut spellings = vec![spelling.to_string()];
-            if spelling != "/" && !is_under(spelling, DATA_VOLUME_FIRMLINK) {
-                spellings.push(format!("{DATA_VOLUME_FIRMLINK}{spelling}"));
-            }
-            for spelling in spellings {
-                if !homes.contains(&spelling) {
-                    homes.push(spelling);
+            for name in home_names(Path::new(spelling)) {
+                let Some(name) = name.to_str() else {
+                    continue;
+                };
+                if !homes.iter().any(|known| known == name) {
+                    homes.push(name.to_string());
                 }
             }
         }
@@ -893,12 +890,6 @@ fn lowercased(elements: &[PatternElement]) -> Vec<PatternElement> {
             PatternElement::Literal(text) => PatternElement::Literal(text.to_ascii_lowercase()),
         })
         .collect()
-}
-
-/// Whether `path` is `prefix` or sits under it, by path component.
-fn is_under(path: &str, prefix: &str) -> bool {
-    path.strip_prefix(prefix)
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// Whether `text` holds `home` as a whole run of path components, bounded by `/` on both sides.

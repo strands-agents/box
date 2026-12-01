@@ -86,7 +86,11 @@ impl ApprovedPath {
     pub(crate) fn under_home(path: impl Into<PathBuf>, home: Option<&Path>) -> Self {
         let path = path.into();
         let reported = home.and_then(|home| {
-            let relative = path.strip_prefix(home).ok()?;
+            // A path reached through the macOS data-volume firmlink names the home too, so try
+            // every name the load judge reads the home by.
+            let relative = home_names(home)
+                .iter()
+                .find_map(|name| path.strip_prefix(name).ok())?;
             // The home itself reports as `~`, and anything under it as `~/<relative>`. An empty
             // relative component would render `~/`, which is the same directory spelled worse.
             Some(if relative.as_os_str().is_empty() {
@@ -97,6 +101,24 @@ impl ApprovedPath {
         });
         Self { path, reported }
     }
+}
+
+/// The prefix macOS gives a path on the data volume, which names the same file as the path alone.
+pub(crate) const DATA_VOLUME_FIRMLINK: &str = "/System/Volumes/Data";
+
+/// Every name `home` goes by: as stated, and through the data-volume firmlink.
+///
+/// **One list, read by two places.** The load judge refuses a rule literal spelled as any of
+/// these, and [`ApprovedPath::under_home`] reports a path under any of them as `~/…`. If the two
+/// read different lists, the judge tells an operator to write `~/…` for a path the resolver still
+/// reports by its host spelling, and the rule it asked for never fires.
+pub(crate) fn home_names(home: &Path) -> Vec<PathBuf> {
+    let mut names = vec![home.to_path_buf()];
+    if home != Path::new("/") && !home.starts_with(DATA_VOLUME_FIRMLINK) {
+        let relative = home.strip_prefix("/").unwrap_or(home);
+        names.push(Path::new(DATA_VOLUME_FIRMLINK).join(relative));
+    }
+    names
 }
 
 /// Why a [`PathResolver`] refused a path.
@@ -356,6 +378,54 @@ pub(crate) fn normalize_virtual(path: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A path reached through the macOS firmlink is under the home too, so it reports as `~/…`
+    /// whichever root it was reached through.
+    #[test]
+    fn a_path_through_the_firmlink_reports_home_relative() {
+        let resolver = PathResolver::over([PathBuf::from("/System/Volumes/Data/Users/me/proj")])
+            .unwrap()
+            .reporting_under("/Users/me");
+        let approved = resolver
+            .approve_virtual(Path::new("/System/Volumes/Data/Users/me/proj/secrets.env"))
+            .unwrap();
+        assert_eq!(approved.reported(), "~/proj/secrets.env");
+        assert_eq!(
+            approved.as_path(),
+            Path::new("/System/Volumes/Data/Users/me/proj/secrets.env"),
+            "the effect still acts on the path the resolver approved"
+        );
+
+        let plain = PathResolver::over([PathBuf::from("/Users/me")])
+            .unwrap()
+            .reporting_under("/Users/me")
+            .approve_virtual(Path::new("/Users/me/proj/secrets.env"))
+            .unwrap();
+        assert_eq!(plain.reported(), "~/proj/secrets.env");
+
+        let sibling = PathResolver::over([PathBuf::from("/System/Volumes/Data/Users/meow")])
+            .unwrap()
+            .reporting_under("/Users/me")
+            .approve_virtual(Path::new("/System/Volumes/Data/Users/meow/x"))
+            .unwrap();
+        assert_eq!(sibling.reported(), "/System/Volumes/Data/Users/meow/x");
+    }
+
+    #[test]
+    fn the_names_of_a_home_hold_the_firmlink_spelling_once() {
+        assert_eq!(
+            home_names(Path::new("/Users/me")),
+            vec![
+                PathBuf::from("/Users/me"),
+                PathBuf::from("/System/Volumes/Data/Users/me")
+            ]
+        );
+        assert_eq!(home_names(Path::new("/")), vec![PathBuf::from("/")]);
+        assert_eq!(
+            home_names(Path::new("/System/Volumes/Data/Users/me")),
+            vec![PathBuf::from("/System/Volumes/Data/Users/me")]
+        );
+    }
 
     #[test]
     fn entry_approval_does_not_follow_a_leaf_link_or_accept_an_aliased_parent() {

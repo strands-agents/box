@@ -928,3 +928,41 @@ fn a_spelling_beside_the_home_loads_whatever_its_form() {
             .unwrap_or_else(|error| panic!("{comparison} must load: {error}"));
     }
 }
+
+/// The macOS firmlink names the home too. A workspace the operator spelled through it keeps that
+/// spelling as its root, so a path under it must still report as `~/…`, or the rule the load judge
+/// asks for (`~/…`) never fires while the one it refuses (the firmlink spelling) was the only match.
+#[test]
+fn a_firmlink_spelled_root_reports_home_relative_through_to_the_decision() {
+    let home = Home::new();
+    let engine = home
+        .open(
+            "firmlink-root",
+            r#"permit(principal, action == Box::Action::"fs:read", resource);
+               forbid(principal, action == Box::Action::"fs:read", resource)
+               when { context.input.path == "~/project/secrets.env" };"#,
+        )
+        .expect("a home-relative rule loads");
+    let firmlink_root = PathBuf::from("/System/Volumes/Data")
+        .join(home.canonical.strip_prefix("/").expect("an absolute home"))
+        .join("project");
+    let approved = PathResolver::over([firmlink_root.clone()])
+        .expect("an absolute root")
+        .reporting_under(home.canonical.clone())
+        .approve_virtual(&firmlink_root.join("secrets.env"))
+        .expect("a path under the firmlink root");
+    assert_eq!(approved.reported(), "~/project/secrets.env");
+    assert!(
+        !reads(&engine, &approved),
+        "the home-relative forbid must match a path reached through the firmlink"
+    );
+    let allowed = PathResolver::over([firmlink_root.clone()])
+        .expect("an absolute root")
+        .reporting_under(home.canonical.clone())
+        .approve_virtual(&firmlink_root.join("notes.md"))
+        .expect("another path under the root");
+    assert!(
+        reads(&engine, &allowed),
+        "a different file is still allowed"
+    );
+}
