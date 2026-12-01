@@ -579,12 +579,14 @@ fn host_libc() -> Option<&'static str> {
 }
 
 /// The native program that an npm launcher runs, and each file that chose it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
 pub(crate) struct Resolved {
     pub(crate) program: PathBuf,
     pub(crate) sources: Vec<PathBuf>,
     /// The device and inode of `program` when it was chosen.
     pub(crate) identity: (u64, u64),
+    /// The chosen program, held open so that its inode cannot be reused for a replacement.
+    _program_open: fs::File,
 }
 
 /// Whether `real` is still the file that `resolved` chose, by device and inode.
@@ -771,13 +773,14 @@ pub(crate) fn resolve_program(
         .copied()
         .chain(entry.iter().map(String::as_str))
         .collect();
-    let identity = tree.program(&program_rel)?;
+    let (identity, program_open) = tree.program(&program_rel)?;
     let program = tree.path(&program_rel);
     sources.push(program.clone());
     Ok(Some(Resolved {
         program,
         sources,
         identity,
+        _program_open: program_open,
     }))
 }
 
@@ -1051,10 +1054,9 @@ impl Tree {
         Ok(self.entry(rel)?.is_some())
     }
 
-    /// Open the regular file `rel` and check it is the file `real` names.
+    /// Open the regular file `rel` and, while it is open, check it is the file `real` names.
     fn check_file(&self, rel: &[&str], real: &Path) -> Result<(), String> {
-        let (file, stat) = self.regular(rel)?;
-        drop(file);
+        let (_open, stat) = self.regular(rel)?;
         let expected =
             fs::metadata(real).map_err(|error| format!("{}: {error}", real.display()))?;
         if identity(&stat)
@@ -1112,14 +1114,14 @@ impl Tree {
             .map_err(|error| format!("{} is not valid JSON: {error}", self.path(rel).display()))
     }
 
-    /// The device and inode of the executable regular file `rel`.
-    fn program(&self, rel: &[&str]) -> Result<(u64, u64), String> {
+    /// The device and inode of the executable regular file `rel`, with the file held open.
+    fn program(&self, rel: &[&str]) -> Result<((u64, u64), fs::File), String> {
         let (file, stat) = self.regular(rel)?;
         let metadata = file.metadata().map_err(|error| self.refused(rel, error))?;
         if std::os::unix::fs::PermissionsExt::mode(&metadata.permissions()) & 0o111 == 0 {
             return Err(format!("{} is not executable", self.path(rel).display()));
         }
-        Ok(identity(&stat))
+        Ok((identity(&stat), file))
     }
 
     /// The names in the folder `rel`, refusing over `MAX_ITEMS`.
