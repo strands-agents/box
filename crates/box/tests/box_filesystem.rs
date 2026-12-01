@@ -1050,6 +1050,69 @@ fn a_denied_file_is_empty_under_each_name_that_a_grant_gives_it() {
     }
 }
 
+/// **On Linux, a box starts with a `deny` entry that names a socket or a FIFO, and the agent
+/// finds an empty file at that name.**
+#[cfg(target_os = "linux")]
+#[test]
+fn a_denied_socket_or_fifo_is_an_empty_file_and_the_box_starts() {
+    if !fixture::namespace_launcher_is_usable() {
+        println!("skipping: this platform has no usable containment backend");
+        return;
+    }
+    let directory = fixture::short_temporary_home();
+    let data = directory
+        .path()
+        .canonicalize()
+        .expect("canonical")
+        .join("data");
+    std::fs::create_dir(&data).expect("the granted folder");
+    std::fs::write(data.join("plain"), "PLAIN\n").expect("a file beside the two");
+    let socket = data.join("node.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).expect("a socket");
+    let fifo = data.join("node.fifo");
+    let name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).expect("no NUL");
+    // SAFETY: `name` is a live C string, and the call keeps no pointer.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0, "a FIFO");
+
+    // What the agent finds at each name, and the first line of the file beside them.
+    let kind = |label: &str, path: &Path| {
+        format!(
+            "if [ -S '{path}' ]; then printf '{label}=socket '; \
+             elif [ -p '{path}' ]; then printf '{label}=fifo '; \
+             elif [ -f '{path}' ] && [ ! -s '{path}' ]; then printf '{label}=empty-file '; \
+             else printf '{label}=other '; fi; ",
+            path = path.display()
+        )
+    };
+    let script = format!(
+        "{}{}v=; read -r v < '{}'; printf 'PLAIN=[%s] DONE' \"$v\"",
+        kind("SOCKET", &socket),
+        kind("FIFO", &fifo),
+        data.join("plain").display()
+    );
+    for (name, deny, expected) in [
+        (
+            "deny-node-control",
+            vec![],
+            "SOCKET=socket FIFO=fifo PLAIN=[PLAIN] DONE",
+        ),
+        (
+            "deny-node",
+            vec![socket.display().to_string(), fifo.display().to_string()],
+            "SOCKET=empty-file FIFO=empty-file PLAIN=[PLAIN] DONE",
+        ),
+    ] {
+        let deny: Vec<&str> = deny.iter().map(String::as_str).collect();
+        let box_ = Request::with_policy(name, PERMIT_EVERY_EFFECT)
+            .agent_read(&[&data])
+            .agent_list("deny", &deny)
+            .expect();
+        let output = probe(&box_, &script);
+        assert_ran(&output);
+        assert_eq!(stdout(&output), expected, "{name}: {output:?}");
+    }
+}
+
 /// **The `/tmp` link resolves in a box on macOS, and a path through it reaches only what
 /// `/private/tmp` grants.** A program with no `TMPDIR` falls back to `/tmp`, and the link node needs
 /// its own metadata rule, which only a minimum cell spelled `/tmp` renders.

@@ -546,8 +546,10 @@ impl MountView {
             if covered {
                 continue;
             }
+            // An empty file covers each path that is not a directory: a regular file, a socket,
+            // a FIFO, or a device. An empty filesystem mounts only on a directory.
             let present = std::fs::metadata(&refused.resolved).ok();
-            let kind = if present.as_ref().is_some_and(std::fs::Metadata::is_file) {
+            let kind = if present.as_ref().is_some_and(|found| !found.is_dir()) {
                 MountKind::EmptyFile
             } else if refused.scope == Scope::File {
                 return Err(ContainmentError::UnsupportedCapability {
@@ -578,7 +580,10 @@ impl MountView {
                     Ok(below) if below.as_os_str().is_empty() => (bound.target.clone(), kind),
                     Ok(below) => (bound.target.join(below), kind),
                     // A bind inside a refused tree is refused whole, as what its source is.
-                    Err(_) if source.starts_with(&refused.resolved) && source.is_file() => {
+                    Err(_)
+                        if source.starts_with(&refused.resolved)
+                            && std::fs::metadata(source).is_ok_and(|found| !found.is_dir()) =>
+                    {
                         (bound.target.clone(), MountKind::EmptyFile)
                     }
                     Err(_) if source.starts_with(&refused.resolved) => (bound.target.clone(), kind),
@@ -4061,6 +4066,111 @@ mod tests {
             );
             assert_no_cover_below_a_tree_cover(&entries);
         }
+    }
+
+    /// A store with a socket, a FIFO, and a regular file, and the listener that holds the socket.
+    fn store_with_a_socket_and_a_fifo()
+    -> (tempfile::TempDir, PathBuf, std::os::unix::net::UnixListener) {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let store = directory
+            .path()
+            .canonicalize()
+            .expect("a canonical tempdir")
+            .join("store");
+        std::fs::create_dir(&store).expect("the store");
+        std::fs::write(store.join("beside"), b"host bytes").expect("a regular file");
+        let listener =
+            std::os::unix::net::UnixListener::bind(store.join("socket")).expect("a socket");
+        let fifo = std::ffi::CString::new(store.join("fifo").as_os_str().as_encoded_bytes())
+            .expect("a path with no NUL");
+        // SAFETY: `fifo` is a live C string, and the call keeps no pointer.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0, "a FIFO");
+        (directory, store, listener)
+    }
+
+    /// **A refusal of a socket or a FIFO plans an empty file over it**, whichever scope names
+    /// it, because an empty filesystem cannot be mounted on a path that is not a folder.
+    #[test]
+    fn a_refusal_of_a_socket_or_a_fifo_plans_an_empty_file() {
+        let (_directory, store, _listener) = store_with_a_socket_and_a_fifo();
+        for scope in [Scope::File, Scope::Root] {
+            for name in ["socket", "fifo"] {
+                let refused = store.join(name);
+                let config = ContainmentConfig::new()
+                    .allow(&store, Operation::Read, Scope::Root)
+                    .expect("a tree grant")
+                    .refuse(&refused, scope)
+                    .expect("a refusal of a path that is not a folder or a regular file");
+                let entries = MountView::plan(&config)
+                    .unwrap_or_else(|error| panic!("{name} at {scope:?} has no plan: {error}"))
+                    .entries()
+                    .to_vec();
+                assert_eq!(
+                    entry_for(&entries, &refused),
+                    &cover(&refused, MountKind::EmptyFile),
+                    "{name} at {scope:?}: {entries:#?}"
+                );
+            }
+        }
+    }
+
+    /// **A socket bound at a link gets the empty file when a refused tree holds the socket**,
+    /// because an empty filesystem mounts only on a folder.
+    #[test]
+    fn a_socket_bound_at_a_link_gets_the_empty_file_when_a_refused_tree_holds_it() {
+        let (_directory, store, _listener) = store_with_a_socket_and_a_fifo();
+        let folder = store.join("folder");
+        std::fs::create_dir(&folder).expect("a folder for the socket");
+        let _inner = std::os::unix::net::UnixListener::bind(folder.join("socket"))
+            .expect("a socket in the folder");
+        let link = store.join("socket-link");
+        std::os::unix::fs::symlink("folder/socket", &link).expect("a link to the socket");
+        let config = ContainmentConfig::new()
+            .allow(&link, Operation::Connect, Scope::File)
+            .expect("a socket grant through the link")
+            .refuse(&folder, Scope::Root)
+            .expect("the folder of the socket");
+        let entries = planned(&config);
+        assert_eq!(
+            entry_for(&entries, &link),
+            &cover(&link, MountKind::EmptyFile),
+            "{entries:#?}"
+        );
+    }
+
+    /// **A workload reaches no refused socket or FIFO**: the view starts, and each refused name
+    /// holds an empty regular file.
+    #[test]
+    fn a_refused_socket_or_fifo_is_an_empty_file_in_the_view() {
+        super::super::failure_tests::in_fresh_process_with_user_namespace(true, || {
+            let (_directory, store, _listener) = store_with_a_socket_and_a_fifo();
+            let config = ContainmentConfig::new()
+                .allow(&store, Operation::Read, Scope::Root)
+                .unwrap()
+                .refuse(store.join("socket"), Scope::Root)
+                .unwrap()
+                .refuse(store.join("fifo"), Scope::File)
+                .unwrap();
+            let mut view = MountView::plan(&config).unwrap();
+            view.entries.retain(|entry| {
+                entry.origin != MountOrigin::Scaffold || entry.target == Path::new("/")
+            });
+            view.materialize().unwrap();
+            for name in ["socket", "fifo"] {
+                let metadata = std::fs::symlink_metadata(store.join(name)).unwrap();
+                assert!(metadata.is_file(), "{name} is {:?}", metadata.file_type());
+                assert_eq!(metadata.len(), 0, "{name}");
+            }
+            assert!(
+                std::os::unix::net::UnixStream::connect(store.join("socket")).is_err(),
+                "the refused socket takes no connection"
+            );
+            assert_eq!(
+                std::fs::read(store.join("beside")).unwrap(),
+                b"host bytes",
+                "a file beside the refused ones stays readable"
+            );
+        });
     }
 
     /// The grant's own resolved path is the path inside the view, so one policy

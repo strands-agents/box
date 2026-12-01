@@ -193,6 +193,8 @@ name, so a grant, loader bind, or refusal of `/bin/bash` sits at `/usr/bin/bash`
 then finds a granted `/usr/bin/sh` under `/bin/sh`. A link resolves only to paths the view binds,
 so it adds no reach (`a_bin_sh_script_runs_through_the_hosts_bin_link`).
 
+On Linux, a refusal of a folder gets an empty, read-only folder. A refusal of each other path that is there gets an empty, read-only file, whether the path is a regular file, a socket, or a FIFO, because an empty filesystem mounts only on a folder (`a_refused_socket_or_fifo_is_an_empty_file_in_the_view`).
+
 The Linux view mounts a file that a grant names through a link at the link's name too, such as the zone file at `/etc/localtime`. A refusal covers each of those names. Where such a mount holds a refused path, the view puts the same empty file or empty folder over it (`a_refusal_covers_the_link_that_a_grant_binds_the_refused_file_at`). A link inside a granted folder is the exception. The view shows the link itself there, and a mount cannot land on a link. A mount made for that link would follow the link's text, which can lead to a third name. So the view makes no mount at such a link when a refusal names the file or the folder, a path below the folder, or a folder above it. The link then leads to a covered name or to nothing.
 
 Box discovers shared-library dependencies from executable-file grants that existed before it
