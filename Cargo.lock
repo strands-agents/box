@@ -4860,6 +4860,7 @@ dependencies = [
  "libc",
  "monty",
  "monty-types",
+ "object",
  "percent-encoding",
  "rcgen",
  "reqwest",

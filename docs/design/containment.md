@@ -463,6 +463,12 @@ continues to exclude ownership-changing calls, `openat2`, and `mknodat`. Ordinar
 permitted compiler output remain available. Executable-bit changes require a requested mode without
 either special bit.
 
+The baseline permit filter admits `nanosleep` for thread suspension. On x86-64 it also admits the
+legacy `getdents` call for directory enumeration through an already-open descriptor. Older glibc
+releases use these calls instead of `clock_nanosleep` and `getdents64`; neither permit adds a path
+or filesystem grant. Trusted Linux code invokes `statx` and `renameat2` by syscall number so the
+binary does not require glibc wrappers for kernel interfaces the host already provides.
+
 These checks govern requested modes. A pre-existing set-group-ID directory can still pass its group
 and directory inheritance bit to new subdirectories. The filter does not remove existing bits or
 change the surrounding OS's directory inheritance rules. It cannot distinguish keeping an existing

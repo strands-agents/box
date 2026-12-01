@@ -198,6 +198,7 @@ ingress = { package = "strands-box-ingress", path = "../ingress" }
 [dev-dependencies]
 cedar-policy = "=4.11.0"
 containment = { package = "strands-box-containment", path = "../containment", features = ["test-support"] }
+object = { version = "0.39", default-features = false, features = ["read"] }
 tokio = { version = "1", features = ["test-util"] }
 
 [lints.rust]
