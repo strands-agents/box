@@ -1486,11 +1486,12 @@ user, and it requires its own process to sit below that cgroup.
 
 **Rejected.** A leaf inside a cgroup that systemd marks as delegated to Box itself, as
 [systemd's delegation rules](https://systemd.io/CGROUP_DELEGATION/) prefer. Released systemd, v252
-through v259, writes the `user.delegate` and `trusted.delegate` marks only from the system manager,
+through v262, writes the `user.delegate` and `trusted.delegate` marks only from the system manager,
 so a user scope started with `-p Delegate=yes` carries no mark that Box can check. Trusting an
 unmarked scope would let systemd later drop the caps without a word, which breaks refusing a cap the
-host can't enforce. A system service with `Delegate=yes` is therefore refused too; Box can accept a
-marked cgroup once a released systemd marks a user manager's delegations.
+host can't enforce. A system service with `Delegate=yes` does carry the mark, but Box looks only for
+a `user@<uid>.service` ancestor, so it refuses that service too. A path that reads the mark can
+follow once a released systemd marks a user manager's delegations, so one rule covers both.
 
 **Cost.** An SSH or service session has no delegated cgroup subtree, so a box with a cap starts there
 under `systemd-run --user --scope`. The leaf sits beside the user manager's own children, so a user

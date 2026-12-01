@@ -808,8 +808,10 @@ containment limits what it reaches. Box creates one cgroup v2 for the box before
 starts, and every contained launch joins it: the agent, each tool, and each local MCP server. The
 trampoline's launch joins in the child, before `exec`, so the program's first instruction already
 runs inside the cap. Descendants land in the same cgroup, and the workload can't move itself out:
-in a box with a cap, Box refuses a `write` grant on `/sys/fs/cgroup`, and a sandbox can't mount a
-cgroup file system.
+in a box with a cap, Box refuses a `write` grant on `/sys/fs/cgroup` and any grant that puts the
+user's service manager sockets in the sandbox, which could start a process elsewhere, and a sandbox
+can't mount a cgroup file system. A read-only grant is enough to connect to a socket, so the socket
+refusal covers every grant that reaches one.
 
 | Kernel setting | Set from | What it does |
 |---|---|---|

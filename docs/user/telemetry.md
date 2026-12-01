@@ -346,6 +346,8 @@ A `workload_started` record states that the box finished its setup and the workl
 its containment. The box writes `box_started` before it installs the policy and builds the sandbox, and
 `workload_started` once the workload's `exec` succeeds. The subject is the box's name. A run whose
 containment or `exec` fails has no `workload_started` record, and its `box_stopped` is `refused`.
+A box whose `[limits]` cap the host can't enforce stops before it reads any telemetry secret, so it
+writes no record at all; `error[B0123]` on stderr says why.
 
 A `secret_fetched` record states one read of a secret through a
 [declared secret source](config.md#secret-sourcescheme), when the box starts. The subject is the

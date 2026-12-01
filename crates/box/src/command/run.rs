@@ -335,9 +335,9 @@ pub(crate) async fn execute(
     let (locked, secrets) = prepare(config, argv, box_id)?;
     locked.announce_credential_stores()?;
     // Created before anything contained starts, so the agent, each tool, and each MCP server join
-    // it, and before any secret-source program runs, since it needs no secret: a program that left
-    // a process behind would otherwise share the cgroup Box must hold alone. Secret-source
-    // programs do not join it; only contained launches do.
+    // it, and before any secret-source program runs, since it needs no secret: no vault program
+    // runs for a box whose cap the host cannot enforce. Secret-source programs do not join it;
+    // only contained launches do.
     #[cfg(target_os = "linux")]
     let mut locked = locked;
     #[cfg(target_os = "linux")]

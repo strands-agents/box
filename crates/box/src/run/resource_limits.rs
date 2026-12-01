@@ -240,12 +240,16 @@ pub(crate) fn join_in_child(command: &mut tokio::process::Command) {
 }
 
 /// Refuse a grant through which the workload could leave its cgroup: a write grant on the cgroup
-/// file system.
+/// file system, or any grant that puts the user's service manager sockets in the sandbox's view,
+/// since a socket in the view can be connected to and that manager starts processes elsewhere.
 pub(crate) fn refuse_escaping_grants<'a>(
     mut grants: impl Iterator<Item = (&'a str, &'a DirectGrant)>,
 ) -> Result<(), ConfigError> {
+    // SAFETY: getuid has no failure mode and touches no memory.
+    let runtime = PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() }));
     match grants.find_map(|(table, grant)| {
-        escape(grant.operation, grant.scope, &grant.resolved).map(|reason| (table, grant, reason))
+        escape(grant.operation, grant.scope, &grant.resolved, &runtime)
+            .map(|reason| (table, grant, reason))
     }) {
         Some((table, grant, reason)) => Err(ConfigError::Filesystem {
             table: table.to_string(),
@@ -264,12 +268,30 @@ fn escape(
     operation: containment::Operation,
     scope: containment::Scope,
     resolved: &Path,
+    runtime: &Path,
 ) -> Option<String> {
-    let root = Path::new(CGROUP_ROOT);
-    let reaches = resolved.starts_with(root)
-        || (scope == containment::Scope::Root && root.starts_with(resolved));
-    (operation == containment::Operation::Write && reaches)
-        .then(|| format!("it can write the cgroup file system at {CGROUP_ROOT}"))
+    let reaches = |target: &Path| {
+        resolved.starts_with(target)
+            || (scope == containment::Scope::Root && target.starts_with(resolved))
+    };
+    if operation == containment::Operation::Deny {
+        return None;
+    }
+    if operation == containment::Operation::Write && reaches(Path::new(CGROUP_ROOT)) {
+        return Some(format!(
+            "it can write the cgroup file system at {CGROUP_ROOT}"
+        ));
+    }
+    [runtime.join("bus"), runtime.join("systemd")]
+        .iter()
+        .any(|socket| reaches(socket))
+        .then(|| {
+            format!(
+                "it puts the user's service manager sockets under {} in the sandbox, and that \
+                 manager starts processes outside the box's cgroup",
+                runtime.display()
+            )
+        })
 }
 
 /// Refuse a cgroup mount Box cannot create a cgroup in.
@@ -531,10 +553,12 @@ mod tests {
     }
 
     #[test]
-    fn only_a_write_grant_that_reaches_the_cgroup_tree_is_an_escape() {
+    fn a_grant_that_reaches_the_cgroup_tree_or_the_service_manager_is_an_escape() {
         use containment::{Operation, Scope};
-        let escapes =
-            |operation, scope, path: &str| escape(operation, scope, Path::new(path)).is_some();
+        let runtime = Path::new("/run/user/1000");
+        let escapes = |operation, scope, path: &str| {
+            escape(operation, scope, Path::new(path), runtime).is_some()
+        };
         // Writing the cgroup tree, inside it or through a directory grant that encloses it.
         assert!(escapes(Operation::Write, Scope::Root, "/sys/fs/cgroup"));
         assert!(escapes(
@@ -548,17 +572,46 @@ mod tests {
         assert!(!escapes(Operation::Write, Scope::File, "/sys/fs"));
         assert!(!escapes(Operation::Read, Scope::Root, "/sys/fs/cgroup"));
         assert!(!escapes(Operation::Write, Scope::Root, "/sys/fs/cgroupx"));
-        // No `box.toml` list grants a socket connection, so Box judges no connect grant here.
-        assert!(!escapes(
-            Operation::Connect,
-            Scope::File,
-            "/run/user/1000/bus"
+        // Any grant that puts the service manager's sockets in the view: a read-only bind still
+        // lets a process connect to a socket.
+        for operation in [
+            Operation::Read,
+            Operation::Write,
+            Operation::List,
+            Operation::Exec,
+        ] {
+            assert!(
+                escapes(operation, Scope::Root, "/run/user/1000"),
+                "{operation:?}"
+            );
+            assert!(escapes(operation, Scope::Root, "/run"), "{operation:?}");
+        }
+        assert!(escapes(Operation::Read, Scope::File, "/run/user/1000/bus"));
+        assert!(escapes(
+            Operation::Read,
+            Scope::Root,
+            "/run/user/1000/systemd"
         ));
-        assert!(!escapes(
-            Operation::Connect,
+        assert!(escapes(
+            Operation::Read,
             Scope::File,
             "/run/user/1000/systemd/private"
         ));
+        // The directory's own entry, another socket, another user's manager, and a deny reach
+        // neither socket.
+        assert!(!escapes(Operation::Read, Scope::Dir, "/run/user/1000"));
+        assert!(!escapes(
+            Operation::Read,
+            Scope::File,
+            "/run/user/1000/app.sock"
+        ));
+        assert!(!escapes(Operation::Read, Scope::Root, "/run/user/1001"));
+        assert!(!escapes(
+            Operation::Read,
+            Scope::Root,
+            "/run/user/1000/busx"
+        ));
+        assert!(!escapes(Operation::Deny, Scope::Root, "/run/user/1000"));
     }
 
     #[test]

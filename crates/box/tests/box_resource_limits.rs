@@ -406,56 +406,69 @@ fn an_unenforceable_limit_refuses_before_a_secret_source_runs() {
         );
         return;
     }
-    let vault = fixture::short_temporary_home();
-    let program = vault.path().join("vault-stand-in");
-    let ran = vault.path().join("ran");
-    std::fs::write(
-        &program,
-        format!(
-            "#!/bin/sh\necho \"$*\" >> '{}'\necho stand-in-secret\n",
-            ran.display()
+    // A route secret is read after telemetry's, so each is checked on its own.
+    for (name, reader) in [
+        (
+            "cap-secret-route",
+            "[egress.c]\ndestinations = [\"api.example.test\"]\n\
+             secret.ref = \"op://Personal/GitHub/token\"\nsecret.env = \"GH_TOKEN\"\n",
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-    // The source and its route are added only to the limited run, so the fixture's first run reads
-    // nothing.
-    let configured = unlimited("cap-secret");
-    let output = limited_run_of(
-        &configured,
-        probe(),
-        "processes = 32\n",
-        |text| {
+        (
+            "cap-secret-telemetry",
+            "[telemetry.vendor]\nkind = \"otlp\"\ndestination = \"http://127.0.0.1:9\"\n\
+             secret.ref = \"op://box/keys#TELEMETRY\"\n",
+        ),
+    ] {
+        let vault = fixture::short_temporary_home();
+        let program = vault.path().join("vault-stand-in");
+        let ran = vault.path().join("ran");
+        std::fs::write(
+            &program,
             format!(
-                "{text}\n[experimental-features]\nsecret-sources = true\n\n\
-                 [secret-source.op]\nprotocol = \"box.secret-source.v1\"\n\
-                 command = [{:?}, \"read\", \"op://{{ref}}\"]\n\n\
-                 [egress.c]\ndestinations = [\"api.example.test\"]\n\
-                 secret.ref = \"op://Personal/GitHub/token\"\nsecret.env = \"GH_TOKEN\"\n",
-                program.display()
-            )
-        },
-        &["cgroup"],
-    )
-    .output()
-    .expect("run Box");
-    let text = stderr(&output);
-    assert!(
-        !output.status.success() && text.contains("error[B0123]"),
-        "the unenforceable cap refuses the run: {text}"
-    );
-    assert!(
-        !ran.exists(),
-        "no secret-source program runs for a box the cap refuses: {:?}, {text}",
-        std::fs::read_to_string(&ran)
-    );
+                "#!/bin/sh\necho \"$*\" >> '{}'\necho stand-in-secret\n",
+                ran.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // The source and its reader are added only to the limited run, so the fixture's first run
+        // reads nothing.
+        let configured = unlimited(name);
+        let output = limited_run_of(
+            &configured,
+            probe(),
+            "processes = 32\n",
+            |text| {
+                format!(
+                    "{text}\n[experimental-features]\nsecret-sources = true\n\n\
+                     [secret-source.op]\nprotocol = \"box.secret-source.v1\"\n\
+                     command = [{:?}, \"read\", \"op://{{ref}}\"]\n\n{reader}",
+                    program.display()
+                )
+            },
+            &["cgroup"],
+        )
+        .output()
+        .expect("run Box");
+        let text = stderr(&output);
+        assert!(
+            !output.status.success() && text.contains("error[B0123]"),
+            "{name}: the unenforceable cap refuses the run: {text}"
+        );
+        assert!(
+            !ran.exists(),
+            "{name}: no secret-source program runs for a box the cap refuses: {:?}, {text}",
+            std::fs::read_to_string(&ran)
+        );
+    }
 }
 
-/// A write grant on the cgroup file system would let the workload leave its cgroup, so a box with
-/// a limit refuses it.
+/// A write grant on the cgroup file system, or a read grant that puts the user's service manager
+/// sockets in the sandbox, would let the workload leave its cgroup, so a box with a limit refuses
+/// either.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_write_grant_on_the_cgroup_file_system_is_refused_with_a_limit() {
+fn a_grant_out_of_the_cgroup_is_refused_with_a_limit() {
     if !fixture::namespace_launcher_is_usable() {
         return;
     }
@@ -467,33 +480,57 @@ fn a_write_grant_on_the_cgroup_file_system_is_refused_with_a_limit() {
         );
         return;
     };
-    // The grant is added only to the limited run, which refuses before any launch, so the test also
-    // holds where `/sys/fs/cgroup` is read-only and a launch with the grant could not mount it.
-    let configured = unlimited("cap-grant");
-    let inner = limited_run_of(
-        &configured,
-        probe(),
-        "processes = 32\n",
-        |text| {
-            text.replacen("read = [", "read = [\"/sys/fs/cgroup\", ", 1)
-                .replacen("write = [", "write = [\"/sys/fs/cgroup\", ", 1)
-        },
-        &["cgroup"],
-    );
-    let output = launched(&launcher, &inner)
-        .stdin(Stdio::null())
-        .output()
-        .expect("run Box");
-    let text = stderr(&output);
-    assert!(!output.status.success(), "the box must not start: {text}");
-    assert!(
-        text.contains("error[B0102]") && text.contains("could move itself out of the cgroup"),
-        "the refusal names the grant and why: {text}"
-    );
-    assert!(
-        !String::from_utf8_lossy(&output.stdout).contains("cgroup="),
-        "the workload never ran: {output:?}"
-    );
+    // SAFETY: getuid has no failure mode.
+    let runtime = format!("/run/user/{}", unsafe { libc::getuid() });
+    for (name, read, write, reason) in [
+        (
+            "cap-grant-cgroup",
+            "/sys/fs/cgroup",
+            Some("/sys/fs/cgroup"),
+            "it can write the cgroup file system",
+        ),
+        (
+            "cap-grant-manager",
+            runtime.as_str(),
+            None,
+            "the user's service manager sockets",
+        ),
+    ] {
+        // The grant is added only to the limited run, which refuses before any launch.
+        let configured = unlimited(name);
+        let inner = limited_run_of(
+            &configured,
+            probe(),
+            "processes = 32\n",
+            |text| {
+                let text = text.replacen("read = [", &format!("read = [{read:?}, "), 1);
+                match write {
+                    Some(write) => text.replacen("write = [", &format!("write = [{write:?}, "), 1),
+                    None => text,
+                }
+            },
+            &["cgroup"],
+        );
+        let output = launched(&launcher, &inner)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run Box");
+        let text = stderr(&output);
+        assert!(
+            !output.status.success(),
+            "{name}: the box must not start: {text}"
+        );
+        assert!(
+            text.contains("error[B0102]")
+                && text.contains(reason)
+                && text.contains("could move itself out of the cgroup"),
+            "{name}: the refusal names the grant and why: {text}"
+        );
+        assert!(
+            !String::from_utf8_lossy(&output.stdout).contains("cgroup="),
+            "{name}: the workload never ran: {output:?}"
+        );
+    }
 }
 
 /// Without `processes` or `memory`, the box creates no cgroup: the workload stays in the cgroup its
