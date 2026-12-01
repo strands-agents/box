@@ -774,7 +774,7 @@ program, or host attribute in a shape the check cannot read, such as comparing i
 attribute, does not load:
 
 ```text
-policy compares an inert literal: rule @id("project_read") reads context.input.path in a condition whose spelling cannot be judged, so a literal no decision can equal would load unnoticed; compare it with a string literal using ==, !=, or like, or a set of literals using .contains, .containsAny, or .containsAll
+policy uses an unsupported clause: rule @id("project_read") reads context.input.path in a condition whose spelling cannot be judged, so a literal no decision can equal would load unnoticed; compare it with a string literal using ==, !=, or like, or a set of literals using .contains, .containsAny, or .containsAll
 ```
 
 A host reaches policy in lowercase and without a trailing dot:

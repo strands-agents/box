@@ -207,7 +207,7 @@ pub(crate) fn judge_naming(
             );
             let rules = rule_of(policy.id().as_ref()).into_iter().collect();
             return Err(Refused::new(
-                PolicyError::Spelling(text.clone()),
+                PolicyError::UnsupportedClause(text.clone()),
                 vec![crate::check::Finding::new(text).with_rules(rules)],
             ));
         }
@@ -1084,21 +1084,13 @@ struct Collected {
 /// A record or a set around both operands is the comparison it wraps: records compare field by
 /// field, and a set holds the attribute when any of its members equals the literal. `contains`,
 /// `containsAny`, and `containsAll` compare each member of the set they are called on with each
-/// member they are given. `!=` accounts for its reads and judges no literal, since a literal that
-/// no path equals makes it always true and not dead.
+/// member they are given.
 fn collect(node: &Value, out: &mut Collected) {
     match node {
         Value::Array(items) => items.iter().for_each(|item| collect(item, out)),
         Value::Object(fields) => {
             if let Some(operands) = fields.get("==") {
                 compare(&operands["left"], &operands["right"], out);
-            }
-            if let Some(operands) = fields.get("!=") {
-                for side in ["left", "right"] {
-                    if input_attribute(&operands[side]).is_some() {
-                        out.judged.insert(std::ptr::from_ref(&operands[side]));
-                    }
-                }
             }
             if let Some(operands) = fields.get("like")
                 && let Some(attribute) = input_attribute(&operands["left"])
@@ -2410,8 +2402,6 @@ mod tests {
     fn a_read_the_judge_accounts_for_or_cannot_misjudge_loads() {
         for condition in [
             r#"context.input has path && context.input.path == "~/x""#,
-            r#"context.input.path != "~/x""#,
-            r#"context.input.path != "/Users/me/x""#,
             r#"!(context.input.path == "~/x")"#,
             r#"context.input.path like "~/*" && !(context.input.path like "~/.ssh/*")"#,
             r#"context.input.path == "~/x" || context.input.path == "~/y""#,
