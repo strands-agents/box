@@ -767,6 +767,11 @@ when { context.input.path == "secret.env" };
 policy compares an inert literal: rule @id("no_env_files") compares context.input.path with "secret.env", and a path is spelled from the root as /… or from the operator home as ~/…; write "/…" or "~/…", or compare with like "*/secret.env" to match it in any directory
 ```
 
+The operator's home is recognised under each name it has: as written in `box.toml`, with its
+symlinks resolved, and, on macOS, through the `/System/Volumes/Data` prefix that names the same
+files. A literal such as `"/System/Volumes/Data/Users/dev/.ssh/*"` is refused with `write "~/.ssh/*"`,
+as `"/Users/dev/.ssh/*"` is. A path beside the home, or elsewhere on the data volume, loads.
+
 A host reaches policy in lowercase and without a trailing dot:
 
 ```text

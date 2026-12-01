@@ -843,3 +843,88 @@ fn a_relative_or_dot_segment_forbid_is_refused_and_its_anchored_form_forbids() {
     assert!(!reads(&engine, &home.approved("project/secrets.env")));
     assert!(reads(&engine, &home.approved("project/notes.md")));
 }
+
+#[test]
+fn an_alternate_spelling_of_the_home_is_refused_and_the_home_relative_form_forbids() {
+    let home = Home::new();
+    let canonical = home.canonical.display().to_string();
+    for (index, (comparison, expected)) in [
+        (
+            format!(r#"context.input.path like "/{canonical}/project/*""#),
+            "remove the empty and . segments",
+        ),
+        (
+            format!(r#"context.input.path == "/{canonical}/project/secrets.env""#),
+            "write \"~/project/secrets.env\"",
+        ),
+        (
+            format!(r#"context.input.path == "{canonical}/./project/secrets.env""#),
+            "write \"~/project/secrets.env\"",
+        ),
+        (
+            format!(r#"context.input.path like "{canonical}/./project/*""#),
+            "remove the empty and . segments",
+        ),
+        (
+            format!(
+                r#"context.input.path == "/System/Volumes/Data{canonical}/project/secrets.env""#
+            ),
+            "write \"~/project/secrets.env\"",
+        ),
+        (
+            format!(r#"context.input.path like "/System/Volumes/Data{canonical}/project/*""#),
+            "write \"~/project/*\"",
+        ),
+        (
+            format!(r#"context.input.path == "/System/Volumes/Data{canonical}""#),
+            "write \"~\"",
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let text = format!(
+            r#"{READ_ALL}
+            @id("guard")
+            forbid(principal, action == Box::Action::"fs:read", resource)
+            when {{ {comparison} }};"#
+        );
+        let reason = refusal(home.open(&format!("alias-{index}"), &text));
+        assert!(reason.contains("rule @id(\"guard\")"), "{reason}");
+        assert!(reason.contains(*expected), "{comparison}: {reason}");
+    }
+
+    let control = format!(
+        r#"{READ_ALL}
+        forbid(principal, action == Box::Action::"fs:read", resource)
+        when {{ context.input.path like "~/project/secrets.*" }};"#
+    );
+    let engine = home
+        .open("alias-tilde", &control)
+        .expect("the ~ spelling loads");
+    assert!(!reads(&engine, &home.approved("project/secrets.env")));
+    assert!(reads(&engine, &home.approved("project/notes.md")));
+}
+
+#[test]
+fn a_spelling_beside_the_home_loads_whatever_its_form() {
+    let home = Home::new();
+    let canonical = home.canonical.display().to_string();
+    for (index, comparison) in [
+        format!(r#"context.input.path like "{canonical}-other/*""#),
+        format!(r#"context.input.path == "/System/Volumes/Data{canonical}-other/x""#),
+        r#"context.input.path like "/System/Volumes/Data/opt/*""#.to_string(),
+        r#"context.input.path == "/System/Volumes/Data""#.to_string(),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let text = format!(
+            r#"{READ_ALL}
+            forbid(principal, action == Box::Action::"fs:read", resource)
+            when {{ {comparison} }};"#
+        );
+        home.open(&format!("beside-{index}"), &text)
+            .unwrap_or_else(|error| panic!("{comparison} must load: {error}"));
+    }
+}

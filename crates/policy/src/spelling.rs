@@ -14,6 +14,9 @@ use crate::schema::attr::{CWD, HOST, IP4, IP6, PATH, PROGRAM, PROGRAM_PATH, REMO
 
 const BOX_ACTION_TYPE: &str = "Box::Action";
 
+/// The prefix macOS gives a path on the data volume, which names the same file as the path alone.
+const DATA_VOLUME_FIRMLINK: &str = "/System/Volumes/Data";
+
 /// The operator a policy loads for.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Operator {
@@ -34,12 +37,13 @@ impl Operator {
         self
     }
 
-    /// Every spelling of the home a literal is judged against: as stated, and canonical.
+    /// Every spelling of the home a literal is judged against: as stated, as canonical, and each
+    /// of those as macOS names it through the `/System/Volumes/Data` firmlink.
     fn homes(&self) -> Vec<String> {
         let Some(home) = &self.home else {
             return Vec::new();
         };
-        let mut homes = Vec::new();
+        let mut homes: Vec<String> = Vec::new();
         for candidate in [Some(home.clone()), home.canonicalize().ok()]
             .into_iter()
             .flatten()
@@ -49,8 +53,14 @@ impl Operator {
             };
             let trimmed = text.trim_end_matches('/');
             let spelling = if trimmed.is_empty() { "/" } else { trimmed };
-            if !homes.iter().any(|known| known == spelling) {
-                homes.push(spelling.to_string());
+            let mut spellings = vec![spelling.to_string()];
+            if spelling != "/" && !is_under(spelling, DATA_VOLUME_FIRMLINK) {
+                spellings.push(format!("{DATA_VOLUME_FIRMLINK}{spelling}"));
+            }
+            for spelling in spellings {
+                if !homes.contains(&spelling) {
+                    homes.push(spelling);
+                }
             }
         }
         homes
@@ -883,6 +893,12 @@ fn lowercased(elements: &[PatternElement]) -> Vec<PatternElement> {
             PatternElement::Literal(text) => PatternElement::Literal(text.to_ascii_lowercase()),
         })
         .collect()
+}
+
+/// Whether `path` is `prefix` or sits under it, by path component.
+fn is_under(path: &str, prefix: &str) -> bool {
+    path.strip_prefix(prefix)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// Whether `text` holds `home` as a whole run of path components, bounded by `/` on both sides.
@@ -2221,5 +2237,110 @@ mod tests {
                 .to_string();
             assert!(error.contains("a host is never empty"), "{source}: {error}");
         }
+    }
+
+    /// The macOS firmlink names the same file as the path without it, so a literal spelled through
+    /// it is the home-relative path it names; a sibling or another path on the data volume is not.
+    #[test]
+    fn the_firmlink_spelling_of_the_home_is_refused_with_the_home_relative_form() {
+        for (comparison, written) in [
+            (
+                r#"context.input.path == "/System/Volumes/Data/Users/me/.ssh/id""#,
+                "~/.ssh/id",
+            ),
+            (
+                r#"context.input.path == "/System/Volumes/Data/Users/me""#,
+                "~",
+            ),
+            (
+                r#"context.input.path == "/System/Volumes/Data/Users/me/./x""#,
+                "~/x",
+            ),
+            (
+                r#"context.input.path == "/System/Volumes/Data/Users//me/x""#,
+                "~/x",
+            ),
+            (
+                r#"context.input.path like "/System/Volumes/Data/Users/me/.ssh/*""#,
+                "~/.ssh/*",
+            ),
+            (
+                r#"context.input.path like "/System/Volumes/Data/Users/me/*""#,
+                "~/*",
+            ),
+            (
+                r#"["~/ok", "/System/Volumes/Data/Users/me/x"].contains(context.input.path)"#,
+                "~/x",
+            ),
+        ] {
+            let policies = parsed(&format!(
+                r#"forbid(principal, action == Box::Action::"fs:read", resource)
+                when {{ {comparison} }};"#
+            ));
+            let error = judge(&policies, &anchored()).unwrap_err().to_string();
+            assert!(
+                error.contains(&format!("write \"{written}\"")),
+                "{comparison}: {error}"
+            );
+        }
+
+        for (action, comparison) in [
+            (
+                "shell:spawn",
+                r#"context.input.cwd == "/System/Volumes/Data/Users/me/project""#,
+            ),
+            (
+                "shell:exec",
+                r#"context.input.program_path == "/System/Volumes/Data/Users/me/bin/tool""#,
+            ),
+        ] {
+            let policies = parsed(&format!(
+                r#"forbid(principal, action == Box::Action::"{action}", resource)
+                when {{ {comparison} }};"#
+            ));
+            let error = judge(&policies, &anchored()).unwrap_err().to_string();
+            assert!(error.contains("write \"~/"), "{comparison}: {error}");
+        }
+    }
+
+    /// A sibling of the home is not the home under either name.
+    #[test]
+    fn a_sibling_of_the_home_loads_under_the_firmlink_spelling() {
+        for comparison in [
+            r#"context.input.path == "/System/Volumes/Data/Users/meow/x""#,
+            r#"context.input.path == "/System/Volumes/Data/opt/x""#,
+            r#"context.input.path == "/System/Volumes/Data""#,
+            r#"context.input.path like "/System/Volumes/Data/Users/meow/*""#,
+            r#"context.input.path like "/System/Volumes/Data/opt/*""#,
+            r#"context.input.path like "/System/Volumes/Data*""#,
+        ] {
+            let policies = parsed(&format!(
+                r#"forbid(principal, action == Box::Action::"fs:read", resource)
+                when {{ {comparison} }};"#
+            ));
+            assert!(judge(&policies, &anchored()).is_ok(), "{comparison}");
+        }
+    }
+
+    #[test]
+    fn the_homes_a_literal_is_judged_against_hold_the_firmlink_spelling_once() {
+        let homes = anchored().homes();
+        assert_eq!(
+            homes,
+            vec![
+                "/Users/me".to_string(),
+                "/System/Volumes/Data/Users/me".to_string()
+            ]
+        );
+        let root = Operator::unanchored().anchored_at("/").homes();
+        assert_eq!(root, vec!["/".to_string()]);
+        let already = Operator::unanchored()
+            .anchored_at("/System/Volumes/Data/Users/me")
+            .homes();
+        assert_eq!(already, vec!["/System/Volumes/Data/Users/me".to_string()]);
+        let lookalike = Operator::unanchored()
+            .anchored_at("/System/Volumes/DataX/me")
+            .homes();
+        assert_eq!(lookalike.len(), 2, "{lookalike:?}");
     }
 }
