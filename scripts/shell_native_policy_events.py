@@ -144,7 +144,7 @@ def denial(action, operation=None, path=None):
 def temporal(kind):
     if kind == "count":
         predicate = 'Box::Action::"fs:move"::response{ input.path: _, input.operation: Box::FsMoveOperation::"rename" }'
-        clause = f'exists (total: Long). ((count for (t: Timepoint). where (formerly within 1h ({predicate} && tp(t)))) == total && total >= 2)'
+        clause = f'exists (total: Long). ((count for (t: Timepoint). where (formerly within 1h ({predicate} && tp(t)))) == total && total >= 3)'
     else:
         path = '"~/workspace/source"' if kind == "path" else "_"
         clause = f'formerly within 1h (Box::Action::"fs:read"::response{{ input.path: {path}, input.operation: Box::FsReadOperation::"read_content" }})'
