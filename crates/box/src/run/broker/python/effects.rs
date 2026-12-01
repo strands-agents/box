@@ -420,15 +420,7 @@ fn perform(call: &OsFunctionCall, path: &Path) -> (FsResult, ExtFunctionResult) 
             },
             Err(error) => (FsResult::Failed, io_exception(&error).into()),
         },
-        OsFunctionCall::WriteText(args) => match write(&held, args.data.as_bytes()) {
-            Ok(()) => (
-                FsResult::Completed,
-                ExtFunctionResult::Return(MontyObject::int(
-                    args.data.as_str().len().try_into().unwrap_or(i64::MAX),
-                )),
-            ),
-            Err((result, error)) => (result, io_exception(&error).into()),
-        },
+        OsFunctionCall::WriteText(args) => put(&held, WRITE_FLAGS, args.data.as_bytes()),
         // `open()` returns a handle, which is a *value*: path, mode, position. The
         // interpreter's file methods suspend again for each read or write, so handing one
         OsFunctionCall::Open(args) => {
@@ -505,19 +497,9 @@ fn perform(call: &OsFunctionCall, path: &Path) -> (FsResult, ExtFunctionResult) 
             ),
             Err(error) => (FsResult::Failed, io_exception(&error).into()),
         },
-        OsFunctionCall::WriteBytes(args) => match write(&held, &args.data) {
-            Ok(()) => (
-                FsResult::Completed,
-                ExtFunctionResult::Return(MontyObject::int(
-                    args.data.len().try_into().unwrap_or(i64::MAX),
-                )),
-            ),
-            Err((result, error)) => (result, io_exception(&error).into()),
-        },
-        // Append opens with `O_APPEND`, never truncating — `O_CREAT` matches CPython's
-        // `"a"`/`"ab"`, which make a missing file.
-        OsFunctionCall::AppendText(args) => append(&held, args.data.as_bytes()),
-        OsFunctionCall::AppendBytes(args) => append(&held, &args.data),
+        OsFunctionCall::WriteBytes(args) => put(&held, WRITE_FLAGS, &args.data),
+        OsFunctionCall::AppendText(args) => put(&held, APPEND_FLAGS, args.data.as_bytes()),
+        OsFunctionCall::AppendBytes(args) => put(&held, APPEND_FLAGS, &args.data),
         // Enumeration returns entry NAMES only — never a resolved host path.
         OsFunctionCall::Iterdir(_) => match held.entry_names() {
             Ok(names) => (
@@ -612,25 +594,17 @@ fn normalized_stat(metadata: &libc::stat) -> MontyObject {
     )
 }
 
+/// How a write opens the leaf: create it if absent and truncate it, as CPython `"w"`/`"wb"` do.
+const WRITE_FLAGS: libc::c_int = libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC;
+
+/// How an append opens the leaf: `O_APPEND` and never truncating, with `O_CREAT` to make a
+/// missing file, as CPython `"a"` and `"ab"` do.
+const APPEND_FLAGS: libc::c_int = libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT;
+
 fn read(held: &HeldPath) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     held.open(libc::O_RDONLY)?.read_to_end(&mut bytes)?;
     Ok(bytes)
-}
-
-/// Write `data` to the leaf, and say how the write ended when it did not finish.
-///
-/// **A failure to open is `Failed`, and a failure after the open is `Indeterminate`.** EISDIR,
-/// ENOENT and EACCES fail at the open, so nothing happened, and the Shell records the same
-/// failure as an `::error`. A rule keyed on the event kind must read both doors alike, because
-/// the workload picks the door. Once the descriptor is issued, `O_TRUNC` has already emptied
-/// the file, so a failed `write_all` left it in an unknown state and stays `Indeterminate`.
-fn write(held: &HeldPath, data: &[u8]) -> Result<(), (FsResult, io::Error)> {
-    let mut file = held
-        .open(libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC)
-        .map_err(|error| (FsResult::Failed, error))?;
-    file.write_all(data)
-        .map_err(|error| (FsResult::Indeterminate, error))
 }
 
 pub(super) fn io_exception(error: &io::Error) -> MontyException {
@@ -644,11 +618,17 @@ fn record(permit: ScriptPermit<'_>, result: FsResult) {
     }
 }
 
-/// Append `data` to the leaf, creating it if absent and never truncating (CPython `"a"`/`"ab"`).
-fn append(held: &HeldPath, data: &[u8]) -> (FsResult, ExtFunctionResult) {
-    // As in `write`: no descriptor means nothing happened (`Failed`); a failed `write_all` after
-    // one may have appended part of `data` (`Indeterminate`).
-    let mut file = match held.open(libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT) {
+/// Open the leaf with `flags` and write all of `data`, and say how the write ended.
+///
+/// **A failure to open is `Failed`, and a failure after the open is `Indeterminate`.** EISDIR,
+/// ENOENT and EACCES fail at the open, so nothing happened, and the Shell records the same
+/// failure as an `::error`. A rule keyed on the event kind must read both doors alike, because
+/// the workload picks the door. Once the descriptor is issued, `O_TRUNC` has emptied the file or
+/// `O_APPEND` may have taken part of `data`, so a failed `write_all` left it in an unknown state.
+/// Every write and append goes through here, so this is the one place the rule is written. The
+/// success value is the byte length of `data`, which is what each of the four calls returns.
+fn put(held: &HeldPath, flags: libc::c_int, data: &[u8]) -> (FsResult, ExtFunctionResult) {
+    let mut file = match held.open(flags) {
         Ok(file) => file,
         Err(error) => return (FsResult::Failed, io_exception(&error).into()),
     };
