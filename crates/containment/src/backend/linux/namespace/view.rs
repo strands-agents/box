@@ -3677,9 +3677,9 @@ mod tests {
     fn a_refusal_covers_the_link_that_a_grant_binds_the_refused_file_at() {
         let (_directory, store) = linked_store();
         let link = store.join("file-link");
-        let secret = store.join("real/secret");
+        let real_file = store.join("real/secret");
         let refusals: [(&Path, Scope); 3] = [
-            (&secret, Scope::File),
+            (&real_file, Scope::File),
             (&store.join("folder-link/secret"), Scope::File),
             (&store.join("real"), Scope::Root),
         ];
@@ -3699,7 +3699,7 @@ mod tests {
                 refused.display()
             );
             // The mount that a name shows is the last one established at the name or above it.
-            for name in [&link, &secret] {
+            for name in [&link, &real_file] {
                 let shown = entries
                     .iter()
                     .rev()
