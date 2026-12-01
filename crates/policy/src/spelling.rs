@@ -549,7 +549,7 @@ fn judge_pattern(
     {
         let corrected = format!(
             "{}{}",
-            home_relative(first, home, true),
+            home_relative(first, home, elements.len() > 1),
             render(&elements[1..])
         );
         return Finding::Inert(format!(
@@ -1378,6 +1378,20 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("write \"~/*\""), "{error}");
+
+        for (pattern, expected) in [
+            ("/home/dev/", "write \"~\""),
+            ("/home/dev/project/", "write \"~/project\""),
+        ] {
+            let policies = parsed(&format!(
+                r#"forbid(principal, action == Box::Action::"fs:read", resource)
+                when {{ context.input.path like "{pattern}" }};"#
+            ));
+            let error = judge(&policies, &Operator::unanchored().anchored_at("/home/dev"))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(expected), "{pattern}: {error}");
+        }
     }
 
     /// A wildcard may complete a name that starts or ends with dots, and a leading wildcard matches
