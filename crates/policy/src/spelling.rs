@@ -1,5 +1,6 @@
 //! Load-time judgement of the path, program, host, and address literals a rule compares.
 
+use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 
@@ -558,6 +559,20 @@ fn judge_pattern(
         ));
     }
     if checks.path
+        && let Some(PatternElement::Literal(first)) = elements.first()
+        && first.starts_with('/')
+        && homes
+            .iter()
+            .any(|home| home != "/" && reaches_under(elements, home))
+    {
+        return Finding::Inert(format!(
+            "compares context.input.{attribute} with the pattern \"{pattern}\", which reaches the \
+             operator home only in its absolute spelling, and a path under the operator home is \
+             spelled ~/…; start the pattern with a wildcard or add a rule over \"~/*\" to cover \
+             the home"
+        ));
+    }
+    if checks.path
         && let Some(PatternElement::Literal(last)) = elements.last()
         && last.ends_with('/')
         && pattern != "/"
@@ -929,6 +944,54 @@ fn home_relative(literal: &str, home: &str, keep_trailing_slash: bool) -> String
     } else {
         format!("~/{rest}")
     }
+}
+
+/// Whether `elements` match some path that is `home` or sits under it, in its absolute spelling.
+///
+/// The pattern is run over the characters of `home`, and what it has left must match what follows
+/// a path under the home: nothing, or a separator and anything after it.
+fn reaches_under(elements: &[PatternElement], home: &str) -> bool {
+    // One token for each character, and `None` for a wildcard.
+    let tokens: Vec<Option<char>> = elements
+        .iter()
+        .flat_map(|element| match element {
+            PatternElement::Wildcard => vec![None],
+            PatternElement::Literal(text) => text.chars().map(Some).collect(),
+        })
+        .collect();
+    // A wildcard may match nothing, so a state at one is also a state past it.
+    let widen = |states: &mut BTreeSet<usize>| {
+        let mut pending: Vec<usize> = states.iter().copied().collect();
+        while let Some(index) = pending.pop() {
+            if tokens.get(index) == Some(&None) && states.insert(index + 1) {
+                pending.push(index + 1);
+            }
+        }
+    };
+    let mut states = BTreeSet::from([0]);
+    widen(&mut states);
+    for character in home.chars() {
+        let mut next = BTreeSet::new();
+        for &index in &states {
+            match tokens.get(index) {
+                Some(None) => {
+                    next.insert(index);
+                }
+                Some(Some(literal)) if *literal == character => {
+                    next.insert(index + 1);
+                }
+                _ => {}
+            }
+        }
+        widen(&mut next);
+        if next.is_empty() {
+            return false;
+        }
+        states = next;
+    }
+    states
+        .iter()
+        .any(|&index| matches!(tokens.get(index), None | Some(None | Some('/'))))
 }
 
 /// Whether a path literal starts where every reported path starts: at `/`, or at the operator home.
@@ -2221,5 +2284,145 @@ mod tests {
                 .to_string();
             assert!(error.contains("a host is never empty"), "{source}: {error}");
         }
+    }
+
+    /// A pattern rooted above the home matches the absolute spelling of a path under it, and a
+    /// decision reports that path `~/…`, so the pattern never reaches the operator's own home.
+    #[test]
+    fn a_pattern_rooted_at_an_ancestor_of_the_home_is_refused() {
+        for pattern in [
+            "/*",
+            "/Users/*",
+            "/Users/m*",
+            "/Us*",
+            "/*/.ssh/*",
+            "/Users/*/.ssh/*",
+            "/*e",
+            "/*/me/*",
+            "/Users*",
+            "/*/*",
+            "/*.env",
+            "/Users/*.env",
+            "/Users/*/me2",
+        ] {
+            for effect in ["forbid", "permit"] {
+                let policies = parsed(&format!(
+                    r#"@id("deny_homes")
+                    {effect}(principal, action == Box::Action::"fs:read", resource)
+                    when {{ context.input.path like "{pattern}" }};"#
+                ));
+                let error = judge(&policies, &anchored()).unwrap_err().to_string();
+                assert!(
+                    error.contains(&format!(
+                        "rule @id(\"deny_homes\") compares context.input.path with the pattern \"{pattern}\""
+                    )),
+                    "{effect} {pattern}: {error}"
+                );
+                assert!(
+                    error.contains("only in its absolute spelling"),
+                    "{effect} {pattern}: {error}"
+                );
+                assert!(error.contains("\"~/*\""), "{effect} {pattern}: {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_pattern_that_cannot_reach_the_home_loads() {
+        for pattern in [
+            "/",
+            "/Users",
+            "/Users/m",
+            "/etc/*",
+            "/opt/*",
+            "/Usersx/*",
+            "/Users/meow/*",
+            "/Users/mo*",
+            "/Users/me2*",
+            "*",
+            "*/.ssh/*",
+            "*/Users/*",
+            "~/*",
+            "~*",
+        ] {
+            let policies = parsed(&format!(
+                r#"forbid(principal, action == Box::Action::"fs:read", resource)
+                when {{ context.input.path like "{pattern}" }};"#
+            ));
+            let result = judge(&policies, &anchored());
+            // A pattern that holds the home after a wildcard may warn, but none may refuse.
+            assert!(result.is_ok(), "{pattern}: {result:?}");
+        }
+    }
+
+    /// With no stated home there is nothing to be an ancestor of.
+    #[test]
+    fn an_unanchored_operator_has_no_ancestor_to_judge() {
+        let policies = parsed(
+            r#"forbid(principal, action == Box::Action::"fs:read", resource)
+            when { context.input.path like "/*" || context.input.path like "/Users/*" };"#,
+        );
+        assert!(judge(&policies, &Operator::unanchored()).is_ok());
+    }
+
+    /// With the home at the root every absolute pattern is under it already, and says so.
+    #[test]
+    fn a_home_at_the_root_is_refused_as_a_path_under_it_and_not_as_an_ancestor() {
+        let policies = parsed(
+            r#"forbid(principal, action == Box::Action::"fs:read", resource)
+            when { context.input.path like "/*" };"#,
+        );
+        let error = judge(&policies, &Operator::unanchored().anchored_at("/"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("a path under the operator home is spelled ~/…"),
+            "{error}"
+        );
+        assert!(!error.contains("only in its absolute spelling"), "{error}");
+    }
+
+    /// The ancestor is judged in every path attribute a pattern can name, and in no other.
+    #[test]
+    fn an_ancestor_pattern_is_refused_for_a_working_directory_and_a_program_path() {
+        for (action, comparison) in [
+            ("shell:exec", r#"context.input.cwd like "/Users/*""#),
+            ("shell:spawn", r#"context.input.cwd like "/*""#),
+            (
+                "shell:spawn",
+                r#"context.input.program_path like "/Users/*""#,
+            ),
+        ] {
+            let policies = parsed(&format!(
+                r#"forbid(principal, action == Box::Action::"{action}", resource)
+                when {{ {comparison} }};"#
+            ));
+            let error = judge(&policies, &anchored()).unwrap_err().to_string();
+            assert!(
+                error.contains("only in its absolute spelling"),
+                "{comparison}: {error}"
+            );
+        }
+
+        let url = parsed(
+            r#"permit(principal, action == Box::Action::"http:request", resource)
+            when { context.input.path like "/*" || context.input.path like "/Users/*" };"#,
+        );
+        assert!(
+            judge(&url, &anchored()).is_ok(),
+            "a URL path is not a file path"
+        );
+
+        let program = parsed(
+            r#"permit(principal, action == Box::Action::"shell:spawn", resource)
+            when { context.input.program like "g*" || context.input.program like "/usr/*" };"#,
+        );
+        let warnings = judge(&program, &anchored()).expect("a program name is not a file path");
+        assert!(
+            warnings
+                .iter()
+                .all(|warning| matches!(warning, PolicyWarning::ProgramSpelledAsPath { .. })),
+            "{warnings:?}"
+        );
     }
 }

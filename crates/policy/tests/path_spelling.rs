@@ -843,3 +843,57 @@ fn a_relative_or_dot_segment_forbid_is_refused_and_its_anchored_form_forbids() {
     assert!(!reads(&engine, &home.approved("project/secrets.env")));
     assert!(reads(&engine, &home.approved("project/notes.md")));
 }
+
+#[test]
+fn a_pattern_rooted_above_the_home_is_refused_and_the_home_relative_form_forbids() {
+    let home = Home::new();
+    let parent = home
+        .canonical
+        .parent()
+        .expect("a home has a parent")
+        .display()
+        .to_string();
+    let parent_pattern = format!("{}/*", parent.trim_end_matches('/'));
+    for (index, pattern) in ["/*", parent_pattern.as_str(), "/*/project/*"]
+        .iter()
+        .enumerate()
+    {
+        let text = format!(
+            r#"{READ_ALL}
+            @id("deny_homes")
+            forbid(principal, action == Box::Action::"fs:read", resource)
+            when {{ context.input.path like "{pattern}" }};"#
+        );
+        let reason = refusal(home.open(&format!("ancestor-{index}"), &text));
+        assert!(reason.contains("rule @id(\"deny_homes\")"), "{reason}");
+        assert!(
+            reason.contains(&format!("the pattern \"{pattern}\"")),
+            "{reason}"
+        );
+        assert!(reason.contains("only in its absolute spelling"), "{reason}");
+    }
+
+    for (index, pattern) in ["~/*", "*/project/*", "*"].iter().enumerate() {
+        let text = format!(
+            r#"{READ_ALL}
+            forbid(principal, action == Box::Action::"fs:read", resource)
+            when {{ context.input.path like "{pattern}" }};"#
+        );
+        let engine = home
+            .open(&format!("ancestor-ok-{index}"), &text)
+            .unwrap_or_else(|error| panic!("{pattern} must load: {error}"));
+        assert!(
+            !reads(&engine, &home.approved("project/secrets.env")),
+            "{pattern} should forbid a read under the home"
+        );
+    }
+
+    let beside = format!(
+        r#"{READ_ALL}
+        forbid(principal, action == Box::Action::"fs:read", resource)
+        when {{ context.input.path like "{}-other/*" }};"#,
+        home.canonical.display()
+    );
+    home.open("ancestor-beside", &beside)
+        .expect("a sibling of the home loads");
+}

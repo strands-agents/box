@@ -767,6 +767,17 @@ when { context.input.path == "secret.env" };
 policy compares an inert literal: rule @id("no_env_files") compares context.input.path with "secret.env", and a path is spelled from the root as /… or from the operator home as ~/…; write "/…" or "~/…", or compare with like "*/secret.env" to match it in any directory
 ```
 
+A pattern that starts with `/` and can match the home or a path under it, such as `"/*"` or
+`"/Users/*"`, holds only for the absolute spelling of that path, which a decision never reports for
+the operator's home. Box refuses it, whether the rule permits or forbids. Start the pattern with a
+wildcard (`"*/.ssh/*"`), which matches both spellings, or add a rule over `"~/*"`:
+
+```text
+policy compares an inert literal: rule @id("deny_homes") compares context.input.path with the pattern "/Users/*", which reaches the operator home only in its absolute spelling, and a path under the operator home is spelled ~/…; start the pattern with a wildcard or add a rule over "~/*" to cover the home
+```
+
+A pattern that cannot match the home, such as `"/etc/*"`, loads.
+
 A host reaches policy in lowercase and without a trailing dot:
 
 ```text

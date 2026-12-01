@@ -408,6 +408,9 @@ The inert-rule check sorts each rule into one of three classes:
   make it match.
   The path checks include `cwd` on `shell:exec` and `shell:spawn`: an absolute literal below the
   operator's home must use `~/…` instead.
+  A `like` pattern that starts with `/` and can match the home or a path under it, such as `/*` or
+  `/home/*`, is refused too, for a `permit` as for a `forbid`: it holds only in the absolute
+  spelling, and a decision reports the home as `~/…`.
 
   The `ip` refusal is a check of Box's own, ahead of strict validation, and prevents a rule from
   loading without effect. `net:connect` carries `ip4` and `ip6` and no `ip`, so `context.input has
