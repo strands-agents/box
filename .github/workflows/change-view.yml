@@ -80,7 +80,9 @@ jobs:
             || { echo "::error::the model does not describe ${GITHUB_REPOSITORY}#${PR}"; exit 1; }
 
       - name: Check and render the page
-        run: python3 trusted/scripts/change_view.py model/model.json --check repo --html out/change-view.html
+        run: |
+          mkdir -p out
+          python3 trusted/scripts/change_view.py model/model.json --check repo --html out/change-view.html
 
       - name: Upload the page
         id: page
