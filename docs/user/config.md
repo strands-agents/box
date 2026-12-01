@@ -1422,8 +1422,7 @@ carries. When no permit covers it, the open fails with `MCP server "<name>" may 
 <decision>` and the server does not run. An `http` server is a remote
 server the workload reaches through the egress gateway. Each request is an `mcp:call` decision, and a rule
 reads the table's name as `context.input.server`. The current reference for this table is
-[`mcp.md`](./mcp.md). Two table names that fold to one policy namespace, such as `a_b` and `a-b`,
-are refused when the box loads. The box adds the runtime minimum to the server's process; see
+[`mcp.md`](./mcp.md). The box adds the runtime minimum to the server's process; see
 [the runtime minimum](../design/containment.md#the-runtime-minimum).
 
 The example box declares no MCP server. To give the Strands CLI one, declare it here, and add it

@@ -366,54 +366,48 @@ pub(crate) fn validate_authored(servers: &[McpServer]) -> Result<(), ConfigError
     refuse_a_shared_command(servers, |server| Some(server.arguments().to_vec()))
 }
 
-/// Refuse two declared names, stdio or http, that fold to one Cedar namespace.
+/// Refuse two declared names, stdio or http, that the policy engine gives one Cedar namespace, and
+/// any name it reserves or cannot generate a schema for.
 ///
-/// The policy engine names an MCP server's actions and history by a fold of the name that maps every
-/// character outside `[A-Za-z0-9_]` to `_` (see `folded_namespace`), so `a_b`, `a-b`, and `a.b` would
-/// share rules and history. A rule cannot spell the difference, so the pair is refused rather than disambiguated.
+/// The policy engine owns the rule. Each name gets the zero-tool schema the engine would generate
+/// for it, and the engine's own composition check judges the set, so a collision (`a_b` and `a-b`),
+/// a keyword or leading-digit fold (`if` and `if_`), and the reserved `Box` namespace are refused
+/// here as they would be when the schema is installed, and the error names the servers.
 fn refuse_a_shared_namespace<'a>(names: impl Iterator<Item = &'a str>) -> Result<(), ConfigError> {
-    let mut namespaces = BTreeMap::new();
-    for name in names {
-        let namespace = folded_namespace(name);
-        if let Some(first) = namespaces.insert(namespace.clone(), name) {
-            return Err(ConfigError::Mcp {
-                name: name.to_string(),
-                reason: format!(
-                    "MCP servers {first:?} and {name:?} fold to the same policy namespace \
-                     {namespace:?}, so a rule or history for one would govern the other; rename \
-                     one so the names differ in a letter or digit"
-                ),
-            });
-        }
+    /// A `tools/list` reply with no tools: enough for the engine to name the server's namespace.
+    const NO_TOOLS: &str = r#"{"result":{"tools":[]}}"#;
+    let names: Vec<&str> = names.collect();
+    if names.is_empty() {
+        return Ok(());
     }
-    Ok(())
-}
-
-/// The Cedar namespace the policy engine gives an MCP server's generated actions and history.
-///
-/// This repeats the policy crate's private fold rather than widening that crate's public facade.
-/// `folded_namespace_matches_the_policy_engine` asserts the two agree.
-fn folded_namespace(name: &str) -> String {
-    let mut namespace: String = name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
+    let mut schemas = Vec::with_capacity(names.len());
+    for name in &names {
+        let schema =
+            policy::generate_mcp_schema(name, NO_TOOLS).map_err(|error| ConfigError::Mcp {
+                name: (*name).to_string(),
+                reason: format!("the policy engine refuses this server name: {error}"),
+            })?;
+        schemas.push((*name, schema));
+    }
+    let generated: Vec<(&str, &str)> = schemas
+        .iter()
+        .map(|(name, schema)| (*name, schema.as_str()))
         .collect();
-    if namespace.as_bytes().first().is_none_or(u8::is_ascii_digit) {
-        namespace.insert(0, '_');
-    }
-    if matches!(
-        namespace.as_str(),
-        "true" | "false" | "if" | "then" | "else" | "in" | "is" | "like" | "has" | "__cedar"
-    ) {
-        namespace.push('_');
-    }
-    namespace
+    policy::validate_mcp_schema_composition(&generated).map_err(|error| {
+        let (name, advice) = match &error {
+            policy::McpSchemaError::NamespaceCollision { second, .. } => (
+                second.clone(),
+                "; a rule or history for one would govern the other, so rename one so the names \
+                 differ in a letter or digit",
+            ),
+            policy::McpSchemaError::GeneratedShape { server, .. } => (server.clone(), ""),
+            _ => (names[0].to_string(), ""),
+        };
+        ConfigError::Mcp {
+            name,
+            reason: format!("{error}{advice}"),
+        }
+    })
 }
 
 /// Why two entries may not share one `name`.
@@ -1305,6 +1299,7 @@ mod tests {
             ("a.b", "a_b"),
             ("a-b", "a.b"),
             ("1a", "_1a"),
+            ("if", "if_"),
         ] {
             let stdio =
                 |name: &str| format!("[mcp.{name:?}]\ntype = \"stdio\"\ncommand = [\"x{name}\"]\n");
@@ -1317,48 +1312,6 @@ mod tests {
                 "{first:?} and {second:?} must be named in the refusal: {text}"
             );
         }
-    }
-
-    /// The copy of the fold in this file must name the namespace the policy engine really generates.
-    #[test]
-    fn folded_namespace_matches_the_policy_engine() {
-        const TOOLS: &str = r#"{"result":{"tools":[{"name":"Ping","description":"d","inputSchema":{"type":"object","properties":{}}}]}}"#;
-        let mut checked = 0;
-        for name in [
-            "plain",
-            "a_b",
-            "a-b",
-            "a.b",
-            "1a",
-            "_1a",
-            "if",
-            "true",
-            "in",
-            "has",
-            "is",
-            "like",
-            "then",
-            "else",
-            "false",
-            "__cedar",
-            "caf\u{e9}",
-            "a b",
-            "",
-        ] {
-            let Ok(schema) = policy::generate_mcp_schema(name, TOOLS) else {
-                continue;
-            };
-            checked += 1;
-            let namespace = folded_namespace(name);
-            assert!(
-                schema.contains(&format!("namespace {namespace} {{")),
-                "{name:?} folds to {namespace:?} here, but the policy engine generated: {schema}"
-            );
-        }
-        assert!(
-            checked >= 10,
-            "only {checked} names reached the policy engine"
-        );
     }
 
     /// A remote server and a local one fold together too: one namespace holds both.
@@ -1405,5 +1358,40 @@ mod tests {
         .expect("distinct folded names load");
         assert_eq!(stdio.len(), 2);
         assert_eq!(http.len(), 1);
+    }
+
+    /// The reserved `Box` namespace is the engine's, so a server named `Box` is refused at load.
+    #[test]
+    fn a_server_named_box_is_refused() {
+        for kind in ["stdio", "http"] {
+            let body = if kind == "stdio" {
+                "command = [\"x\"]"
+            } else {
+                "destinations = [\"example.com\"]"
+            };
+            let error = partitioned(&format!("[mcp.Box]\ntype = \"{kind}\"\n{body}\n"))
+                .err()
+                .expect("the reserved namespace may not load");
+            let text = error.to_string();
+            assert!(text.contains("Box") && text.contains("reserved"), "{text}");
+        }
+    }
+
+    /// An http server and a stdio server fold together in either order.
+    #[test]
+    fn an_http_and_a_stdio_pair_is_refused_in_either_order() {
+        for (stdio, http) in [("a_b", "a-b"), ("a-b", "a_b"), ("if", "if_")] {
+            let error = partitioned(&format!(
+                "[mcp.{stdio:?}]\ntype = \"stdio\"\ncommand = [\"x\"]\n\
+                 [mcp.{http:?}]\ntype = \"http\"\ndestinations = [\"example.com\"]\n"
+            ))
+            .err()
+            .expect("the pair may not load");
+            let text = error.to_string();
+            assert!(
+                text.contains(stdio) && text.contains(http) && text.contains("namespace"),
+                "{text}"
+            );
+        }
     }
 }
