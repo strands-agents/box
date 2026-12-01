@@ -97,7 +97,11 @@ jobs:
           ref: ${{ github.sha }}
           path: trusted-prompt
           persist-credentials: false
-          sparse-checkout: .github/strands/reviewer-system-prompt.md
+          sparse-checkout: |
+            .github/strands/reviewer-system-prompt.md
+            .github/strands/change-view-prompt.md
+            .agents/skills/change-view/SKILL.md
+            .agents/skills/change-view/references/model.md
           sparse-checkout-cone-mode: false
 
       - name: Read the reviewer prompt
@@ -107,6 +111,16 @@ jobs:
           {
             echo "suffix<<$delimiter"
             cat trusted-prompt/.github/strands/reviewer-system-prompt.md
+            echo
+            cat trusted-prompt/.github/strands/change-view-prompt.md
+            echo
+            echo '## The change-view skill (.agents/skills/change-view/SKILL.md)'
+            echo
+            cat trusted-prompt/.agents/skills/change-view/SKILL.md
+            echo
+            echo '## The change-view model (.agents/skills/change-view/references/model.md)'
+            echo
+            cat trusted-prompt/.agents/skills/change-view/references/model.md
             echo "$delimiter"
           } >> "$GITHUB_OUTPUT"
 
@@ -137,10 +151,17 @@ jobs:
       id-token: write # Required for OIDC
     runs-on: ${{ github.repository_owner == 'strands-agents' && 'strands-agents_ubuntu-latest_4-core' || 'ubuntu-latest' }}
     timeout-minutes: 60
+    outputs:
+      change-view-model: ${{ steps.change-view-model.outputs.artifact-id }}
     steps:
       # Add environment setup here if an agent needs it (a Rust toolchain, a
       # language runtime, ...). The reviewer runs read-only over the diff and
       # needs no build, so nothing is set up by default.
+
+      # The reviewer writes a change view model here (.github/strands/change-view-prompt.md).
+      # Start empty, so only this run's agent can put one there.
+      - name: Clear the change view directory
+        run: rm -rf "$RUNNER_TEMP/change-view" && mkdir -p "$RUNNER_TEMP/change-view"
 
       - name: Run Strands Agent
         id: agent-runner
@@ -152,6 +173,28 @@ jobs:
           # The role in AWS_ROLE_ARN must be allowed to invoke this model.
           model_id: global.anthropic.claude-opus-5-5
           reasoning_effort: high
+
+      # Only the model leaves this job. change-view.yml checks and renders it without credentials.
+      - name: Upload the change view model
+        id: change-view-model
+        uses: actions/upload-artifact@v7
+        with:
+          name: change-view-model
+          path: ${{ runner.temp }}/change-view/model.json
+          if-no-files-found: ignore
+          retention-days: 7
+
+  change-view:
+    name: Change view
+    needs: [execute-readonly-agent]
+    if: needs.execute-readonly-agent.outputs.change-view-model != ''
+    permissions:
+      contents: read
+      pull-requests: write
+    uses: ./.github/workflows/change-view.yml
+    with:
+      pr: ${{ fromJSON(inputs.issue_id || github.event.issue.number) }}
+      model-artifact: change-view-model
 
   finalize:
     if: always() && (startsWith(github.event.comment.body, '/strands') || github.event_name == 'workflow_dispatch')
