@@ -11,25 +11,30 @@ control socket's folder. It uses the `STASH_DATA_ROOT` and `STASH_CONTROL_ROOT` 
 run `box run` from, or `~/.stash` and `/tmp/stash-control`. It reads your project, as
 [Project access](../../../docs/cli/profiles-reference.md#project-access) allows.
 
-Through the socket, the agent controls the daemon, which runs outside the box as you. With
-`stash create` or `stash update` and a config of its own, the agent can make the daemon run any
-program on your machine. `stash tool call` reaches the tools of every mount with your credentials.
+The daemon runs outside the box, and by default the box lets the agent run any `stash` command. For
+example, the agent can write a config with an MCP source whose `command` is any program, and run
+`stash create` with it. The daemon then starts that program outside the box. `stash tool call`
+reaches the tools of every mount, with the credentials of their sources.
 
 ## Limitations
 
 - By default, this pack lets the agent run any `stash` command. To allow only the commands that
-  the agent and its hooks need, add this rule to a file in your profile's `policies`:
+  the agent and its hooks need, on one mount, add this rule to a file in your profile's `policies`:
 
   ```text
-  @id("stash_client_commands")
+  // Let the agent and its hooks run stash only on the mount my-mount.
+  @id("stash_only_my_mount")
   forbid (principal, action == Box::Action::"shell:spawn", resource)
   when {
     context.input.program == "stash" &&
-    !(context.input has arg1 && ["search", "note", "hook", "status", "ls"].contains(context.input.arg1))
+    !(context.input.command like "stash search my-mount *" ||
+      context.input.command == "stash status my-mount" ||
+      context.input.command == "stash tool list my-mount" ||
+      context.input.command like "stash tool list my-mount *" ||
+      context.input.command like "stash tool call my-mount *" ||
+      context.input.command like "stash note save my-mount *" ||
+      context.input.command like "stash hook --name my-mount *")
   };
   ```
-
-  The rule leaves out `stash tool call`, so the agent can't call the tools of a mount's sources. To
-  allow them, add `"tool"` to the list.
 
 - This pack supports only the `stash` CLI, not the MCP server of `stash`.
