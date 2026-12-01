@@ -403,13 +403,10 @@ fn write_refused_after_mv(clause: &str, stage: &str, mv: &str) -> (bool, i32) {
 }
 
 #[test]
-fn a_rename_records_its_move_response_against_the_source_as_well_as_the_destination() {
-    // `fs:move::response` is the safe spelling for "once this file was moved". The destination
-    // is a name the workload picks, so a rule can only guard the move by naming the source.
-    for (path, role) in [
-        ("/tmp/secret.txt", "source"),
-        ("/tmp/loot.txt", "destination"),
-    ] {
+fn a_completed_rename_records_one_move_response_on_the_destination_only() {
+    // A rename counts once: the source move stays request-only, so a rule keyed on the source's
+    // `fs:move::response` does not fire and one on the destination's does.
+    for (path, fires) in [("/tmp/secret.txt", false), ("/tmp/loot.txt", true)] {
         let clause = format!(
             r#"Box::Action::"fs:move"::response{{
                 input.path: "{path}",
@@ -422,11 +419,38 @@ fn a_rename_records_its_move_response_against_the_source_as_well_as_the_destinat
             "mv /tmp/secret.txt /tmp/loot.txt",
         );
         assert_eq!(status, 0, "the rename succeeds");
-        assert!(
-            refused,
-            "a rename must record fs:move::response against its {role} ({path})"
-        );
+        assert_eq!(refused, fires, "fs:move::response against {path}");
     }
+}
+
+#[test]
+fn one_completed_rename_counts_once_toward_a_move_cap() {
+    // The count rule of the Shell/native paired comparison (`temporal("count")` in
+    // `scripts/shell_native_policy_events.py`): a write is refused once two renames completed.
+    // One `mv` must leave it permitted, and a second must refuse it.
+    let policy = format!(
+        r#"{PERMIT_ALL}
+forbid(principal == Box::Agent::"self", action == Box::Action::"fs:write", resource)
+when temporal {{ exists (total: Long). ((count for (t: Timepoint). where (formerly within 1h (
+    Box::Action::"fs:move"::response{{ input.path: _, input.operation: Box::FsMoveOperation::"rename" }}
+    && tp(t)))) == total && total >= 2) }};
+"#
+    );
+    let (mut shell, _policy) = shell_governed_by(&policy);
+    run(async {
+        for command in ["echo x > /tmp/a.txt", "mv /tmp/a.txt /tmp/b.txt"] {
+            assert_eq!(shell.run(command).await.status, 0, "{command}");
+        }
+        shell
+            .write_file("/tmp/after-one.txt", b"x")
+            .await
+            .expect("one rename is one move, below the cap of two");
+        assert_eq!(shell.run("mv /tmp/b.txt /tmp/c.txt").await.status, 0);
+        shell
+            .write_file("/tmp/after-two.txt", b"x")
+            .await
+            .expect_err("a second completed rename reaches the cap");
+    });
 }
 
 #[test]

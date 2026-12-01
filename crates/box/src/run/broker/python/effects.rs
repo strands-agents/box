@@ -1729,7 +1729,7 @@ permit(principal == Box::Agent::"self", action == Box::Action::"fs:move", resour
 
     /// The rename legs whose outcome a rule can key on: the action, the path, and a label for the
     /// probe file that shows the rule fired. The source is `payload.txt` and the destination is
-    /// `protected.txt`, and both `fs:move` legs record an outcome.
+    /// `protected.txt`. The source move records an outcome only when the rename fails.
     const RENAME_HISTORY_LEGS: [(&str, &str, &str); 4] = [
         ("fs:read", "payload.txt", "fs:read"),
         ("fs:move", "payload.txt", "source-fs:move"),
@@ -1792,8 +1792,9 @@ when temporal {{ formerly within 300s Box::Action::"{action}"::{kind}{{ input.pa
                     },
                 );
                 let delete_recorded = action != "fs:delete" || deleted;
+                let source_move_recorded = label != "source-fs:move" || outcome == Some("error");
                 let event_matches = Some(event) == outcome;
-                let expected = delete_recorded && event_matches;
+                let expected = delete_recorded && source_move_recorded && event_matches;
                 assert_eq!(
                     !matches!(decision, Decision::Allow { .. }),
                     expected,
