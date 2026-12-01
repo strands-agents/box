@@ -808,9 +808,8 @@ containment limits what it reaches. Box creates one cgroup v2 for the box before
 starts, and every contained launch joins it: the agent, each tool, and each local MCP server. The
 trampoline's launch joins in the child, before `exec`, so the program's first instruction already
 runs inside the cap. Descendants land in the same cgroup, and the workload can't move itself out:
-in a box with a cap, Box refuses a `write` grant on `/sys/fs/cgroup` and a `connect` grant on the
-user's service manager, which could start a process elsewhere, and a sandbox can't mount a cgroup
-file system.
+in a box with a cap, Box refuses a `write` grant on `/sys/fs/cgroup`, and a sandbox can't mount a
+cgroup file system.
 
 | Kernel setting | Set from | What it does |
 |---|---|---|

@@ -38,6 +38,9 @@ struct LockedRun {
     grammar_programs: std::collections::BTreeSet<String>,
     sources: Vec<AuthoritySource>,
     owned: Lock,
+    /// The cgroup `[limits]` caps the workload in, created before any secret-source program runs.
+    #[cfg(target_os = "linux")]
+    workload_cgroup: Option<crate::run::resource_limits::WorkloadCgroup>,
 }
 
 impl LockedRun {
@@ -331,6 +334,24 @@ pub(crate) async fn execute(
     #[cfg(not(all(target_os = "linux", feature = "native-filesystem-policy")))]
     let (locked, secrets) = prepare(config, argv, box_id)?;
     locked.announce_credential_stores()?;
+    // Created before anything contained starts, so the agent, each tool, and each MCP server join
+    // it, and before any secret-source program runs, since it needs no secret: a program that left
+    // a process behind would otherwise share the cgroup Box must hold alone. Secret-source
+    // programs do not join it; only contained launches do.
+    #[cfg(target_os = "linux")]
+    let mut locked = locked;
+    #[cfg(target_os = "linux")]
+    if let Some(limits) = locked.record.limits.resources() {
+        let cgroup =
+            crate::run::resource_limits::WorkloadCgroup::create(limits).map_err(|reason| {
+                crate::error::Internal::ResourceLimits {
+                    keys: limits.keys(),
+                    reason,
+                }
+            })?;
+        ::diagnostics::diag!(B0215, "{}", cgroup.disclosure());
+        locked.workload_cgroup = Some(cgroup);
+    }
     // No collector exists yet, so a read that fails here is stated on stderr alone.
     let (fetched, secrets) =
         off_the_worker(move || secrets.fetch_telemetry(::diagnostics::stderr())).await;
@@ -397,6 +418,8 @@ async fn hosted(
         std::sync::Arc<crate::run::native_enforcement::EntryGuard>,
     >,
 ) -> Result<ExitCode, BoxError> {
+    #[cfg(target_os = "linux")]
+    let workload_cgroup = locked.workload_cgroup;
     let sources: Vec<Policy> = locked.policy.into_iter().collect();
     let subject = telemetry::policy_subject(&sources);
     let operator = crate::record::config::policy_operator()?;
@@ -513,23 +536,12 @@ async fn hosted(
         stored: &locked.record,
         protected_sources: &locked.sources,
     };
-    // Created before anything contained starts, so the agent, each tool, and each MCP server join it.
+    // The cap's escape check needs the judged grants, so it follows `HostedBox::open`; it starts
+    // nothing.
     #[cfg(target_os = "linux")]
-    let workload_cgroup = match locked.record.limits.resources() {
-        Some(limits) => {
-            crate::run::resource_limits::refuse_escaping_grants(hosted.approved().grants())?;
-            let cgroup =
-                crate::run::resource_limits::WorkloadCgroup::create(limits).map_err(|reason| {
-                    crate::error::Internal::ResourceLimits {
-                        keys: limits.keys(),
-                        reason,
-                    }
-                })?;
-            ::diagnostics::diag!(B0215, "{}", cgroup.disclosure());
-            Some(cgroup)
-        }
-        None => None,
-    };
+    if workload_cgroup.is_some() {
+        crate::run::resource_limits::refuse_escaping_grants(hosted.approved().grants())?;
+    }
     for (label, spec) in &locked.record.tool {
         let table = format!("[tool.{label}]");
         let boundary = Boundary::translate(
@@ -754,6 +766,8 @@ fn prepare_contract(
         grammar_programs,
         sources: request.sources,
         owned,
+        #[cfg(target_os = "linux")]
+        workload_cgroup: None,
     };
     Ok((locked, secrets))
 }

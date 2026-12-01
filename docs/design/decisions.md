@@ -1481,8 +1481,21 @@ no cgroup. macOS has no per-tree cap, so it refuses both keys.
 it adds a cgroup to every tool launch. Running without the cap and saying so: the operator's ceiling
 would silently not exist.
 
+Box creates the cgroup directly under the `user@<uid>.service` cgroup that systemd delegates to the
+user, and it requires its own process to sit below that cgroup.
+
+**Rejected.** A leaf inside a cgroup that systemd marks as delegated to Box itself, as
+[systemd's delegation rules](https://systemd.io/CGROUP_DELEGATION/) prefer. Released systemd, v252
+through v259, writes the `user.delegate` and `trusted.delegate` marks only from the system manager,
+so a user scope started with `-p Delegate=yes` carries no mark that Box can check. Trusting an
+unmarked scope would let systemd later drop the caps without a word, which breaks refusing a cap the
+host can't enforce. A system service with `Delegate=yes` is therefore refused too; Box can accept a
+marked cgroup once a released systemd marks a user manager's delegations.
+
 **Cost.** An SSH or service session has no delegated cgroup subtree, so a box with a cap starts there
-under `systemd-run --user --scope`. The caps don't bound Strands Shell or Monty, which run in the
+under `systemd-run --user --scope`. The leaf sits beside the user manager's own children, so a user
+manager that later turns off a controller would drop the cap; Box checks the controllers at startup
+only. The caps don't bound Strands Shell or Monty, which run in the
 trusted process.
 
 <a id="one-private-backend-enforces-the-whole-configuration"></a>

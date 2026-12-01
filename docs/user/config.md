@@ -283,9 +283,8 @@ At startup the box prints the caps it applied, as
 When a cap is set and the host can't enforce it, the box doesn't start, and `error[B0123]` names the
 reason and its fix: no cgroup v2, no delegated subtree, a delegated subtree without the `pids` or
 `memory` controller, a read-only cgroup file system as in most containers, or active swap without
-swap accounting. A box with a cap also refuses a `write` grant that reaches `/sys/fs/cgroup`, and a
-`connect` grant that reaches the user's service manager, because the workload could move itself out
-of its cgroup through either.
+swap accounting. A box with a cap also refuses a `write` grant that reaches `/sys/fs/cgroup`, because
+the workload could move itself out of its cgroup through it.
 
 On macOS, either key refuses the box at load, because macOS can't cap a whole process tree. A box
 that sets either key stores its record at version 44, and an older build refuses it.
@@ -929,7 +928,7 @@ happen after the box directory is created and before the workload starts.
 | A writable grant that reaches a file or directory that `SSL_CERT_FILE` or `SSL_CERT_DIR` names for `box run` | ``` `write` reaches <path>, which `SSL_CERT_FILE` or `SSL_CERT_DIR` names, and the egress gateway trusts every root certificate there. Remove the write, subtract the path with `deny`, or run without that variable``` See [networks that re-sign TLS](./egress.md#networks-that-re-sign-tls). |
 | A writable grant at or above a directory on the operator's `PATH` | `<path> is at or above <path>, which is on the search path this box resolves a bare-name MCP program against` (excerpt). Keep the directory and its parents outside write grants. |
 | A writable grant can change an installed Box program, a hard-link name, or an enclosing directory | `this write grant can change trusted Box executable <path> or its path. Keep the Box installation outside every process's write grants` |
-| With `[limits]` `processes` or `memory` set, on Linux: a `write` grant that reaches `/sys/fs/cgroup`, or a `connect` grant that reaches the user's service manager under `/run/user/<uid>/` (`systemd/` or `bus`) | ``` it can write the cgroup file system at /sys/fs/cgroup, so the workload could move itself out of the cgroup that `[limits]` caps. Remove the grant, or remove `limits.processes` and `limits.memory` ``` (excerpt). See [process and memory limits](#process-and-memory-limits). |
+| With `[limits]` `processes` or `memory` set, on Linux: a `write` grant that reaches `/sys/fs/cgroup` | ``` it can write the cgroup file system at /sys/fs/cgroup, so the workload could move itself out of the cgroup that `[limits]` caps. Remove the grant, or remove `limits.processes` and `limits.memory` ``` (excerpt). See [process and memory limits](#process-and-memory-limits). |
 | A system directory or a credential store the box always refuses | `<path> is refused beneath every grant: <reason>` |
 | A path that a [`[secret-source.<scheme>]`](#what-box-protects) table lists in `reads` or `deny`, a path inside it, or a folder that holds it | ``this grant reaches <path>, which the secret source `<scheme>` keeps from each workload (its `reads` entry "<entry>"). Keep each grant outside the paths that a secret source names in `reads` and `deny` `` |
 

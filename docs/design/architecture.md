@@ -282,7 +282,10 @@ interpreters are part of the code the operator must trust.
    It then prints a `left out` line on stderr for each tool that it left out. No later step sees
    a left-out tool, so it gets no grants, no file of its own, and no tool selection. Its grammar
    stays in the policy and still decides another table with the same program name.
-3. It runs the programs of the declared secret sources to read the secrets of telemetry targets,
+3. On Linux, when `[limits]` sets `processes` or `memory`, Box first creates the box's cgroup and
+   prints `note[B0215]` with the caps it applied. A cap the host can't enforce stops startup before
+   any secret-source program runs. See [process and memory limits](containment.md#process-and-memory-limits).
+   It then runs the programs of the declared secret sources to read the secrets of telemetry targets,
    and opens the collector to record the steps that follow. A read that fails here is on stderr
    alone.
 4. It installs the policy, in log-only mode when the `policy` table says so, and prints one line on
@@ -321,9 +324,6 @@ interpreters are part of the code the operator must trust.
    [configuration reference](../user/config.md#agentfilesystem-and-toolnamefilesystem) shows the output.
    Each disclosure line starts with `strands-box: note[<code>]:`, and
    [Message codes](../user/message-codes.md) explains each code.
-   On Linux, when `[limits]` sets `processes` or `memory`, Box creates the box's cgroup before it
-   builds these grants and prints `note[B0215]` with the caps it applied. A cap the host can't
-   enforce stops startup. See [process and memory limits](containment.md#process-and-memory-limits).
 7. It starts the trampoline, which becomes the agent, and waits for the workload to end. When a cap
    ended the workload or refused its starts, Box says which one, then removes the cgroup.
 

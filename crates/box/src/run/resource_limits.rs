@@ -240,15 +240,12 @@ pub(crate) fn join_in_child(command: &mut tokio::process::Command) {
 }
 
 /// Refuse a grant through which the workload could leave its cgroup: a write grant on the cgroup
-/// file system, or a socket grant on the user's service manager, which starts processes elsewhere.
+/// file system.
 pub(crate) fn refuse_escaping_grants<'a>(
     mut grants: impl Iterator<Item = (&'a str, &'a DirectGrant)>,
 ) -> Result<(), ConfigError> {
-    // SAFETY: getuid has no failure mode and touches no memory.
-    let runtime = PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() }));
     match grants.find_map(|(table, grant)| {
-        escape(grant.operation, grant.scope, &grant.resolved, &runtime)
-            .map(|reason| (table, grant, reason))
+        escape(grant.operation, grant.scope, &grant.resolved).map(|reason| (table, grant, reason))
     }) {
         Some((table, grant, reason)) => Err(ConfigError::Filesystem {
             table: table.to_string(),
@@ -267,27 +264,12 @@ fn escape(
     operation: containment::Operation,
     scope: containment::Scope,
     resolved: &Path,
-    runtime: &Path,
 ) -> Option<String> {
-    let reaches = |target: &Path| {
-        resolved.starts_with(target)
-            || (scope == containment::Scope::Root && target.starts_with(resolved))
-    };
-    match operation {
-        containment::Operation::Write => reaches(Path::new(CGROUP_ROOT))
-            .then(|| format!("it can write the cgroup file system at {CGROUP_ROOT}")),
-        containment::Operation::Connect => [runtime.join("systemd"), runtime.join("bus")]
-            .iter()
-            .any(|socket| reaches(socket))
-            .then(|| {
-                format!(
-                    "it can reach the user's service manager under {}, which starts processes \
-                     outside the box's cgroup",
-                    runtime.display()
-                )
-            }),
-        _ => None,
-    }
+    let root = Path::new(CGROUP_ROOT);
+    let reaches = resolved.starts_with(root)
+        || (scope == containment::Scope::Root && root.starts_with(resolved));
+    (operation == containment::Operation::Write && reaches)
+        .then(|| format!("it can write the cgroup file system at {CGROUP_ROOT}"))
 }
 
 /// Refuse a cgroup mount Box cannot create a cgroup in.
@@ -549,12 +531,10 @@ mod tests {
     }
 
     #[test]
-    fn a_grant_that_reaches_the_cgroup_tree_or_the_service_manager_is_an_escape() {
+    fn only_a_write_grant_that_reaches_the_cgroup_tree_is_an_escape() {
         use containment::{Operation, Scope};
-        let runtime = Path::new("/run/user/1000");
-        let escapes = |operation, scope, path: &str| {
-            escape(operation, scope, Path::new(path), runtime).is_some()
-        };
+        let escapes =
+            |operation, scope, path: &str| escape(operation, scope, Path::new(path)).is_some();
         // Writing the cgroup tree, inside it or through a directory grant that encloses it.
         assert!(escapes(Operation::Write, Scope::Root, "/sys/fs/cgroup"));
         assert!(escapes(
@@ -568,27 +548,16 @@ mod tests {
         assert!(!escapes(Operation::Write, Scope::File, "/sys/fs"));
         assert!(!escapes(Operation::Read, Scope::Root, "/sys/fs/cgroup"));
         assert!(!escapes(Operation::Write, Scope::Root, "/sys/fs/cgroupx"));
-        // Connecting to the user's service manager, which starts processes in its own cgroups.
-        assert!(escapes(
+        // No `box.toml` list grants a socket connection, so Box judges no connect grant here.
+        assert!(!escapes(
             Operation::Connect,
             Scope::File,
             "/run/user/1000/bus"
         ));
-        assert!(escapes(
+        assert!(!escapes(
             Operation::Connect,
             Scope::File,
             "/run/user/1000/systemd/private"
-        ));
-        assert!(escapes(Operation::Connect, Scope::Root, "/run/user/1000"));
-        assert!(!escapes(
-            Operation::Connect,
-            Scope::File,
-            "/run/user/1000/app.sock"
-        ));
-        assert!(!escapes(
-            Operation::Connect,
-            Scope::File,
-            "/run/user/1001/bus"
         ));
     }
 

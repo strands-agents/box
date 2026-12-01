@@ -199,11 +199,11 @@ fn a_fork_bomb_stops_at_the_process_limit_and_the_trusted_process_keeps_working(
         (1..32).contains(&forked),
         "the probe starts some processes and stops below the cap of 32: {report:?}"
     );
-    let trusted = own_cgroup(&child.id().to_string());
+    let run_process_cgroup = own_cgroup(&child.id().to_string());
     assert!(
-        !trusted.is_empty() && trusted != workload_cgroup,
-        "the trusted process stays outside the workload's cgroup: trusted {trusted:?}, workload \
-         {workload_cgroup:?}"
+        !run_process_cgroup.is_empty() && run_process_cgroup != workload_cgroup,
+        "the trusted process stays outside the workload's cgroup: {run_process_cgroup:?}, \
+         workload {workload_cgroup:?}"
     );
     let knob = |name: &str| {
         std::fs::read_to_string(format!("/sys/fs/cgroup{workload_cgroup}/{name}"))
@@ -389,6 +389,68 @@ fn an_unenforceable_limit_refuses_to_start_and_names_the_fix() {
     );
 }
 
+/// A limit this host cannot enforce refuses the run before any secret-source program runs, since
+/// the cgroup needs no secret and a vault program may prompt the operator.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_unenforceable_limit_refuses_before_a_secret_source_runs() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    if delegated_here() {
+        println!(
+            "skipping: this process already sits in a delegated cgroup, so every limit is \
+             enforceable here; run this test from an SSH or service session"
+        );
+        return;
+    }
+    let vault = fixture::short_temporary_home();
+    let program = vault.path().join("vault-stand-in");
+    let ran = vault.path().join("ran");
+    std::fs::write(
+        &program,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\necho stand-in-secret\n",
+            ran.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // The source and its route are added only to the limited run, so the fixture's first run reads
+    // nothing.
+    let configured = unlimited("cap-secret");
+    let output = limited_run_of(
+        &configured,
+        probe(),
+        "processes = 32\n",
+        |text| {
+            format!(
+                "{text}\n[experimental-features]\nsecret-sources = true\n\n\
+                 [secret-source.op]\nprotocol = \"box.secret-source.v1\"\n\
+                 command = [{:?}, \"read\", \"op://{{ref}}\"]\n\n\
+                 [egress.c]\ndestinations = [\"api.example.test\"]\n\
+                 secret.ref = \"op://Personal/GitHub/token\"\nsecret.env = \"GH_TOKEN\"\n",
+                program.display()
+            )
+        },
+        &["cgroup"],
+    )
+    .output()
+    .expect("run Box");
+    let text = stderr(&output);
+    assert!(
+        !output.status.success() && text.contains("error[B0123]"),
+        "the unenforceable cap refuses the run: {text}"
+    );
+    assert!(
+        !ran.exists(),
+        "no secret-source program runs for a box the cap refuses: {:?}, {text}",
+        std::fs::read_to_string(&ran)
+    );
+}
+
 /// A write grant on the cgroup file system would let the workload leave its cgroup, so a box with
 /// a limit refuses it.
 #[cfg(target_os = "linux")]
@@ -397,10 +459,18 @@ fn a_write_grant_on_the_cgroup_file_system_is_refused_with_a_limit() {
     if !fixture::namespace_launcher_is_usable() {
         return;
     }
+    // An unenforceable cap refuses before the grants are judged, so this runs where the cap holds.
+    let Some(launcher) = delegated_launcher() else {
+        println!(
+            "skipping: this host has no delegated cgroup v2 subtree and `systemd-run --user \
+             --scope` does not give one, so the cap refuses before the grant is judged"
+        );
+        return;
+    };
     // The grant is added only to the limited run, which refuses before any launch, so the test also
     // holds where `/sys/fs/cgroup` is read-only and a launch with the grant could not mount it.
     let configured = unlimited("cap-grant");
-    let output = limited_run_of(
+    let inner = limited_run_of(
         &configured,
         probe(),
         "processes = 32\n",
@@ -409,9 +479,11 @@ fn a_write_grant_on_the_cgroup_file_system_is_refused_with_a_limit() {
                 .replacen("write = [", "write = [\"/sys/fs/cgroup\", ", 1)
         },
         &["cgroup"],
-    )
-    .output()
-    .expect("run Box");
+    );
+    let output = launched(&launcher, &inner)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run Box");
     let text = stderr(&output);
     assert!(!output.status.success(), "the box must not start: {text}");
     assert!(
