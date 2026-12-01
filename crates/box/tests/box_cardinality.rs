@@ -783,6 +783,51 @@ print('open+write ok')" 2>&1; printf "|st=%s" "$?""#
     );
 }
 
+/// `open(path, "w")` replaces what an existing file holds, as CPython does.
+///
+/// The open empties the file, and each `write` on the handle then appends. `"a"` keeps the
+/// contents, and `"w"` with no write leaves an empty file.
+#[test]
+fn e8c_an_open_for_writing_replaces_an_existing_file() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let box_ = Request::with_policy("card-e8c", PERMISSIVE).expect();
+    let home_path = box_.box_home();
+    let home = home_path.display();
+    for name in ["w.txt", "wb.txt", "empty.txt", "a.txt"] {
+        std::fs::write(home_path.join(name), "OLD\n").expect("seed the file");
+    }
+
+    let ran = box_.bash(&format!(
+        r#"python3 -c "
+f = open('{home}/w.txt', 'w')
+f.write('one ')
+f.write('two')
+f.close()
+with open('{home}/wb.txt', 'wb') as f:
+    f.write(b'bytes')
+open('{home}/empty.txt', 'w').close()
+open('{home}/fresh.txt', 'w').close()
+with open('{home}/a.txt', 'a') as f:
+    f.write('new')
+print('opens ok')" 2>&1; printf "|st=%s" "$?""#
+    ));
+    assert_workload_launched(&ran, "E8c");
+    let text = stdout(&ran);
+    assert!(
+        text.contains("opens ok") && text.contains("|st=0"),
+        "every open and write must complete: {ran:?}"
+    );
+
+    let body = |name: &str| std::fs::read_to_string(home_path.join(name)).ok();
+    assert_eq!(body("w.txt").as_deref(), Some("one two"), "{ran:?}");
+    assert_eq!(body("wb.txt").as_deref(), Some("bytes"), "{ran:?}");
+    assert_eq!(body("empty.txt").as_deref(), Some(""), "{ran:?}");
+    assert_eq!(body("fresh.txt").as_deref(), Some(""), "{ran:?}");
+    assert_eq!(body("a.txt").as_deref(), Some("OLD\nnew"), "{ran:?}");
+}
+
 // ═══════════════════════════════════════════════════════════════════════════════
 // E9 — Bind mode: the box's bind is a pass-through, and a refusal says why
 // ═══════════════════════════════════════════════════════════════════════════════

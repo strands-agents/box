@@ -341,6 +341,8 @@ What each caller records as a response:
 
 In the Shell, a content write (a redirect, `tee`, or `cp`) records `descriptor_issued` when it
 opens the file, and nothing when it finishes. A time change from `touch` records `completed`.
+In Python, `open()` in a mode that writes or appends records `descriptor_issued` too, and `"w"`
+empties the file at that point. Each write on the handle then records `completed`.
 
 An MCP outcome is always a response, so Box never records `mcp:call::error` or a per-tool
 `::error`. The load refuses a `when temporal` clause that names one, because it could never match.
