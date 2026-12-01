@@ -641,6 +641,13 @@ mounted aliases, and enclosing directories.
 | `deny` | Refuse the path, even when another list grants it. Linux requires the target to exist. |
 | `deny_write` | Refuse every write below an existing directory inside a `write` directory. Reads and `exec` grants there still apply. The box stores its record at version 38. The agent, a tool, and a local MCP server take it. |
 
+On Linux, a `deny` entry covers the file or the directory that is at the path when the sandbox starts. Two things follow:
+
+- Box refuses a `deny` entry whose path does not exist. A `deny` entry of a [`[secret-source.<scheme>]`](#what-box-protects) table differs: Box skips an absent path there and names it on stderr.
+- Keep each denied path in place while the box runs. An editor that saves by a rename puts a new file at the path of a denied file. A sandbox that already runs can then read the new file. The same holds for a denied directory that is moved away and made again. A file that is changed in place stays denied. To deny a file that a program replaces, put the file in a directory of its own below the grant, and deny that directory. A file that is replaced inside a denied directory stays hidden. Box refuses a grant that is wholly inside a `deny` entry, so do not deny the granted directory itself.
+
+On macOS and Linux, Box refuses a later start of a program whose table has a `deny` path that was replaced during the run. That program is a tool, a local MCP server, or a program with no tool table that the Shell starts under an `exec` entry of `[agent.filesystem]`. The refusal says `was replaced since the run judged it`, or `cannot be read` when the path was removed. Box compares the device and the inode number of the path with those that it judged when the box started, and refuses each such start while they differ. A filesystem can give the inode number of the original to a later file, and the refusal then stops. So start the box again after a denied path was replaced. A file that is replaced inside a denied directory causes no refusal, because the directory stays the same. Box does not check a sandbox that already runs, so a process in the agent's sandbox reads the new file with no refusal and no line on stderr.
+
 Use `deny_write` for a directory that the agent runs code from, such as a Python virtual
 environment in a writable project. Create and fill the directory before the box starts. The agent
 can then run its programs but cannot change them:
