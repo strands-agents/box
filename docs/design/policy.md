@@ -408,16 +408,17 @@ The inert-rule check sorts each rule into one of three classes:
   make it match.
   The path checks include `cwd` on `shell:exec` and `shell:spawn`: an absolute literal below the
   operator's home must use `~/…` instead.
-  A `like` pattern that starts with `/` and can match the home or a path under it, such as `/*` or
-  `/home/*`, is refused too, for a `permit` as for a `forbid`: it holds only in the absolute
-  spelling, and a decision reports the home as `~/…`.
 
   The `ip` refusal is a check of Box's own, ahead of strict validation, and prevents a rule from
   loading without effect. `net:connect` carries `ip4` and `ip6` and no `ip`, so `context.input has
   ip` is statically false; the validator then never typechecks the comparison behind that guard, and
   the rule would load and enforce nothing. The refusal names both replacements.
 - Box warns when a rule may be inert, such as a `program` literal written as a path, or a cap beside
-  a conditional `permit`.
+  a conditional `permit`. A `like` pattern that starts with `/` and can match the home or a path
+  under it, such as `/*` or `/home/*`, also warns, for a `permit` as for a `forbid`. It holds only in
+  the absolute spelling and a decision reports the home as `~/…`, but it still matches paths
+  outside the home, so it is not provably inert. A rule that also compares the attribute with `~` or
+  a `~/…` pattern has covered the home and does not warn.
 - The validator accepts two forms it cannot prove inert: a comparison between different enum types
   and a `has`-guarded read of `context.output` outside a `when temporal` clause.
 

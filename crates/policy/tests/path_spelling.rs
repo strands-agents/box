@@ -845,7 +845,7 @@ fn a_relative_or_dot_segment_forbid_is_refused_and_its_anchored_form_forbids() {
 }
 
 #[test]
-fn a_pattern_rooted_above_the_home_is_refused_and_the_home_relative_form_forbids() {
+fn a_pattern_rooted_above_the_home_loads_with_a_warning_and_leaves_the_home_out() {
     let home = Home::new();
     let parent = home
         .canonical
@@ -858,19 +858,31 @@ fn a_pattern_rooted_above_the_home_is_refused_and_the_home_relative_form_forbids
         .iter()
         .enumerate()
     {
-        let text = format!(
-            r#"{READ_ALL}
-            @id("deny_homes")
-            forbid(principal, action == Box::Action::"fs:read", resource)
-            when {{ context.input.path like "{pattern}" }};"#
-        );
-        let reason = refusal(home.open(&format!("ancestor-{index}"), &text));
-        assert!(reason.contains("rule @id(\"deny_homes\")"), "{reason}");
-        assert!(
-            reason.contains(&format!("the pattern \"{pattern}\"")),
-            "{reason}"
-        );
-        assert!(reason.contains("only in its absolute spelling"), "{reason}");
+        for effect in ["forbid", "permit"] {
+            let text = format!(
+                r#"{READ_ALL}
+                @id("deny_homes")
+                {effect}(principal, action == Box::Action::"fs:read", resource)
+                when {{ context.input.path like "{pattern}" }};"#
+            );
+            let engine = home
+                .open(&format!("ancestor-{effect}-{index}"), &text)
+                .unwrap_or_else(|error| panic!("{effect} {pattern} must load: {error}"));
+            assert!(
+                matches!(engine.warnings(), [PolicyWarning::PatternAboveHome { rule, pattern: written, .. }]
+                    if rule == "rule @id(\"deny_homes\")" && written == pattern),
+                "{effect} {pattern}: {:?}",
+                engine.warnings()
+            );
+            assert_eq!(engine.warnings()[0].code().as_str(), "P0104");
+            // The warning says the rule may leave the home out, and it does.
+            if effect == "forbid" {
+                assert!(
+                    reads(&engine, &home.approved("project/secrets.env")),
+                    "{pattern} does not reach the home"
+                );
+            }
+        }
     }
 
     for (index, pattern) in ["~/*", "*/project/*", "*"].iter().enumerate() {
@@ -883,6 +895,14 @@ fn a_pattern_rooted_above_the_home_is_refused_and_the_home_relative_form_forbids
             .open(&format!("ancestor-ok-{index}"), &text)
             .unwrap_or_else(|error| panic!("{pattern} must load: {error}"));
         assert!(
+            !engine
+                .warnings()
+                .iter()
+                .any(|warning| matches!(warning, PolicyWarning::PatternAboveHome { .. })),
+            "{pattern}: {:?}",
+            engine.warnings()
+        );
+        assert!(
             !reads(&engine, &home.approved("project/secrets.env")),
             "{pattern} should forbid a read under the home"
         );
@@ -894,6 +914,26 @@ fn a_pattern_rooted_above_the_home_is_refused_and_the_home_relative_form_forbids
         when {{ context.input.path like "{}-other/*" }};"#,
         home.canonical.display()
     );
-    home.open("ancestor-beside", &beside)
+    let engine = home
+        .open("ancestor-beside", &beside)
         .expect("a sibling of the home loads");
+    assert!(engine.warnings().is_empty(), "{:?}", engine.warnings());
+}
+
+/// Naming the home in the same rule is how a rule covers it, and then nothing is left to warn about.
+#[test]
+fn a_pattern_rooted_above_the_home_beside_a_home_comparison_loads_without_a_warning() {
+    let home = Home::new();
+    let text = format!(
+        r#"{READ_ALL}
+        forbid(principal, action == Box::Action::"fs:read", resource)
+        when {{ context.input.path like "/*/project/*"
+            || context.input.path == "~"
+            || context.input.path like "~/project/*" }};"#
+    );
+    let engine = home
+        .open("ancestor-covered", &text)
+        .expect("a rule that names the home loads");
+    assert!(engine.warnings().is_empty(), "{:?}", engine.warnings());
+    assert!(!reads(&engine, &home.approved("project/secrets.env")));
 }

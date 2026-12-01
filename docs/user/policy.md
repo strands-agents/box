@@ -769,11 +769,14 @@ policy compares an inert literal: rule @id("no_env_files") compares context.inpu
 
 A pattern that starts with `/` and can match the home or a path under it, such as `"/*"` or
 `"/Users/*"`, holds only for the absolute spelling of that path, which a decision never reports for
-the operator's home. Box refuses it, whether the rule permits or forbids. Start the pattern with a
-wildcard (`"*/.ssh/*"`), which matches both spellings, or add a rule over `"~/*"`:
+the operator's home. The rule still matches paths outside the home, so it loads, whether it permits
+or forbids, and Box warns that it may leave the home out. A `forbid` over `"/Users/*"` still blocks
+other users' homes, and a `permit` over `"/*"` still leaves the operator's home denied. To cover the
+home as well, compare with `"~"` and `like "~/*"` in the same rule, which also clears the warning.
+Don't start the pattern with a wildcard to silence it: that widens a `permit` to the home.
 
 ```text
-policy compares an inert literal: rule @id("deny_homes") compares context.input.path with the pattern "/Users/*", which reaches the operator home only in its absolute spelling, and a path under the operator home is spelled ~/…; start the pattern with a wildcard or add a rule over "~/*" to cover the home
+policy: warning[P0104]: rule @id("deny_homes") compares context.input.path with the pattern "/Users/*", which can match the operator home only in its absolute spelling; a path under the operator home is spelled ~/…, so the pattern may leave the home out. To cover the home, also compare with "~" and like "~/*" in the same rule
 ```
 
 A pattern that cannot match the home, such as `"/etc/*"`, loads.
