@@ -2523,24 +2523,23 @@ impl Launch {
 
     /// The command that runs this profile in this box again.
     fn reuse_command(&self) -> String {
-        self.run_command(&format!("--box-id {}", self.name()))
-    }
-
-    /// `box run` with this run's profile and `flags`, quoted for a shell.
-    fn run_command(&self, flags: &str) -> String {
         let argument = &self.policy.argument;
+        let id = self.name();
         if banner::clean(argument) != *argument
             || argument.contains('\\')
             || self.profile.to_str().is_none()
         {
-            format!("repeat your command with {flags} before any --")
+            format!("repeat your command with --box-id {id} before any --")
         } else if argument
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"_./:-".contains(&byte))
         {
-            format!("box run {argument} {flags}")
+            format!("box run {argument} --box-id {id}")
         } else {
-            format!("box run '{}' {flags}", argument.replace('\'', "'\\''"))
+            format!(
+                "box run '{}' --box-id {id}",
+                argument.replace('\'', "'\\''")
+            )
         }
     }
 

@@ -11,6 +11,7 @@ use crate::files::open_at;
 const FILE: &str = "box.log";
 const PREVIEW_BYTES: usize = 1024;
 const PREVIEW_LINES: usize = 6;
+const VERBOSE_BYTES: usize = 64 * 1024;
 
 pub(super) struct Log {
     pub(super) input: File,
@@ -84,10 +85,15 @@ impl Log {
     }
 
     fn keep(&mut self, text: &str) {
-        if let Some(full) = &mut self.full {
+        if let Some(full) = &mut self.full
+            && full.len() < VERBOSE_BYTES
+        {
             full.push_str("  ");
             full.push_str(&super::super::banner::clean(text));
             full.push('\n');
+            if full.len() >= VERBOSE_BYTES {
+                full.push_str("  (the rest is in the log)\n");
+            }
         }
     }
 
@@ -174,9 +180,12 @@ impl Log {
 
     /// What `box` prints on exit. A run that `box` removes gets only the preview and the hint.
     pub(super) fn report(mut self, launch: &Launch, kept: bool, code: ExitCode) -> String {
+        if !self.line.is_empty() {
+            self.collect();
+        }
         let preview = match self.full.take() {
-            Some(full) if kept => format!("box: log output\n{full}"),
-            _ => self.preview(),
+            Some(full) => format!("box: log output\n{full}"),
+            None => self.preview(),
         };
         let explain = self.explain();
         if !kept {
@@ -198,25 +207,19 @@ impl Log {
             ),
         };
         let failed = code != ExitCode::SUCCESS;
-        let agent = if failed && !self.errors {
-            match (0..=u8::MAX).find(|&status| ExitCode::from(status) == code) {
-                Some(status) => {
-                    format!("  agent    exited with status {status}; its output is above\n")
-                }
-                None => "  agent    exited with a failure; its output is above\n".to_owned(),
-            }
-        } else {
-            String::new()
-        };
+        let agent = (0..=u8::MAX)
+            .find(|&status| failed && !self.errors && ExitCode::from(status) == code)
+            .map(|status| format!("  agent    exited with status {status}; its output is above\n"))
+            .unwrap_or_default();
         let disclosure = match self.unshown {
             _ if launch.verbose => "shown above".to_owned(),
             1 => "1 more message".to_owned(),
             count => format!("{count} more messages"),
         };
         let verbose = if failed && !launch.verbose {
-            format!("  verbose  {}\n", launch.run_command("--verbose"))
+            "  verbose  repeat your command with --verbose before any --\n"
         } else {
-            String::new()
+            ""
         };
         let id = launch.name();
         format!(
@@ -319,9 +322,9 @@ mod tests {
         let kept = failed().report(&launch, true, ExitCode::FAILURE);
         assert!(
             kept.ends_with(&format!(
-                "\n  reuse    {}\n  explain  box explain B0105\n  verbose  {}\n\n",
+                "\n  reuse    {}\n  explain  box explain B0105\n  \
+                 verbose  repeat your command with --verbose before any --\n\n",
                 launch.reuse_command(),
-                launch.run_command("--verbose"),
             )),
             "{kept}"
         );
@@ -353,6 +356,7 @@ mod tests {
 
     #[test]
     fn a_failed_agent_without_a_box_error_is_named_and_verbose_shows_every_line() {
+        const HINT: &str = "\n  verbose  repeat your command with --verbose before any --\n";
         let host = crate::FakeHost::new();
         let profile = host.home().join("profile.toml");
         crate::fixtures::write(
@@ -383,33 +387,53 @@ mod tests {
             )),
             "{console}"
         );
+        assert!(console.ends_with(&format!("{HINT}\n")), "{console}");
+        assert!(!console.contains("runtime minimum"), "{console}");
+
+        let mut log = Log::new(File::open("/dev/null").unwrap(), tempfile::tempfile());
+        push(&mut log);
+        log.push(b"strands-box: error[B0105]: refused");
+        let console = log.report(&launch, true, ExitCode::FAILURE);
         assert!(
-            console.ends_with(&format!(
-                "\n  verbose  {}\n\n",
-                launch.run_command("--verbose")
-            )),
+            console.contains("\n  explain  box explain B0105\n"),
             "{console}"
         );
-        assert!(!console.contains("runtime minimum"), "{console}");
+        assert!(console.contains(HINT), "{console}");
+        assert!(!console.contains("  agent    "), "{console}");
 
         let verbose = launch.verbose(true);
         let mut log = Log::open(&verbose, File::open("/dev/null").unwrap());
         push(&mut log);
         log.message("box: banner disabled: worker stopped\n");
-        let console = log.report(&verbose, true, ExitCode::SUCCESS);
+        log.push(b"strands-box: error[B0105]: refused");
+        let console = log.report(&verbose, true, ExitCode::FAILURE);
         let listing = "\nbox: log output\n  \
             strands-box: note[B0201]: [agent] runtime minimum, added by Core:\n    \
             read        /usr/share/zoneinfo\\u{1b}[2J\n  \
             strands-box: note[B0201]: [agent] HOME=/home\n  \
             strands-box: warning: optional\n  \
-            box: banner disabled: worker stopped\n";
+            box: banner disabled: worker stopped\n  \
+            strands-box: error[B0105]: refused\n";
         assert!(console.starts_with(listing), "{console}");
         assert!(
             console.contains("\n  startup disclosure \u{b7} shown above\n"),
             "{console}"
         );
+        assert!(
+            console.contains("\n  explain  box explain B0105\n"),
+            "{console}"
+        );
         assert!(!console.contains("  agent    "), "{console}");
         assert!(!console.contains("  verbose  "), "{console}");
+
+        let mut log = Log::new(File::open("/dev/null").unwrap(), tempfile::tempfile());
+        log.full = Some(String::new());
+        for _ in 0..VERBOSE_BYTES {
+            log.push(b"x\n");
+        }
+        let full = log.full.as_deref().unwrap();
+        assert!(full.len() < VERBOSE_BYTES + 64, "{}", full.len());
+        assert!(full.ends_with("\n  (the rest is in the log)\n"));
     }
 
     fn log_report(launch: &Launch) -> String {

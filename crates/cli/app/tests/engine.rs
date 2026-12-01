@@ -3871,7 +3871,7 @@ fn an_agent_that_fails_at_startup_keeps_its_error_above_a_short_exit_block() {
             .unwrap_or_else(|| panic!("{flags:?}\n{text}"));
         assert!(error < block, "{flags:?}\n{text}");
         assert!(
-            text[block..].contains("\n  verbose  box run probe --verbose"),
+            text[block..].contains("\n  verbose  repeat your command with --verbose before any --"),
             "{flags:?}\n{text}"
         );
         assert!(

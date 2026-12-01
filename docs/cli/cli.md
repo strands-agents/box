@@ -78,12 +78,12 @@ box: recent log output
 box: to see what to do, run: box explain B0102
 ```
 
-With `--verbose`, `box` prints every line of the log for this run above the summary, which then
-says `startup disclosure · shown above`. The disclosure lists filesystem grants; policy still
+With `--verbose`, `box` prints this run's lines of the log above the summary, up to 64 KiB, and the
+summary then says `startup disclosure · shown above`. The disclosure lists filesystem grants; policy still
 decides each operation, and `box runs history` shows those decisions.
 
-When the run fails, the summary ends with a `verbose` line, the command that runs the profile again
-with `--verbose`. When the agent fails and Box shows no error of its own, the summary starts with
+When the run fails, the summary ends with a `verbose` line, which says to run the same command with
+`--verbose`. When the agent fails and Box shows no error of its own, the summary starts with
 the agent's exit status. The agent's own error stays on screen above it:
 
 ```text
@@ -93,7 +93,7 @@ box: run b-5b8e3d70c92f14ab ended
   log      /Users/you/.strands/box/r/b-5b8e3d70c92f14ab/box.log
   history  box runs history b-5b8e3d70c92f14ab
   reuse    box run claude --box-id b-5b8e3d70c92f14ab
-  verbose  box run claude --verbose
+  verbose  repeat your command with --verbose before any --
 ```
 
 If input or output is redirected, including stderr, or `TERM=dumb`, `box` prints the box ID and
