@@ -775,6 +775,28 @@ other users' homes, and a `permit` over `"/*"` still leaves the operator's home 
 home as well, compare with `"~"` and `like "~/*"` in the same rule, which also clears the warning.
 Don't start the pattern with a wildcard to silence it: that widens a `permit` to the home.
 
+The warning clears only when the rule reaches what the pattern reaches under the home:
+
+- `like "~*"`, or `like "~/*"` together with `== "~"`.
+- The home-relative form of the pattern: `~` followed by the rest of the pattern after the home, such
+  as `like "~/.ssh/*"` beside `like "/*/.ssh/*"`.
+- An `unless` clause that leaves the home out, `unless { context.input.path like "~/*" }`.
+
+A comparison with only part of the home, such as `like "~/project/*"` or `== "~"` on its own,
+leaves the gap open and the warning stays.
+
+A `permit` over `"/*"` warns because it leaves the home denied. If that is what you mean, say so and
+silence the warning:
+
+```text
+permit (principal, action == Box::Action::"fs:read", resource)
+when { context.input.path like "/*" }
+unless { context.input.path == "~" || context.input.path like "~/*" };
+```
+
+The warning stays for both effects: a `forbid` that leaves the home out is the more dangerous case,
+and the `unless` form is the one way to say the omission is deliberate.
+
 ```text
 policy: warning[P0104]: rule @id("deny_homes") compares context.input.path with the pattern "/Users/*", which can match the operator home only in its absolute spelling; a path under the operator home is spelled ~/…, so the pattern may leave the home out. To cover the home, also compare with "~" and like "~/*" in the same rule
 ```
