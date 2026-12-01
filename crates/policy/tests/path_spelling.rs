@@ -803,3 +803,43 @@ fn shell_working_directory_patterns_receive_path_diagnostics() {
         matches!(engine.warnings(), [PolicyWarning::HomeAfterWildcard { attribute, .. }] if attribute == "cwd")
     );
 }
+
+/// **A forbid spelled relative or with a dot segment can never match, so it is refused at open**,
+/// and the anchored spelling of the same forbid denies the read it names.
+#[test]
+fn a_relative_or_dot_segment_forbid_is_refused_and_its_anchored_form_forbids() {
+    let home = Home::new();
+    for (name, guard) in [
+        ("relative", r#"context.input.path == "secrets.env""#),
+        ("relative-pattern", r#"context.input.path like "project/*""#),
+        (
+            "dot-segment",
+            r#"context.input.path == "~/project/../project/secrets.env""#,
+        ),
+        ("doubled-slash", r#"context.input.path == "/etc//passwd""#),
+    ] {
+        let policy = format!(
+            r#"{READ_ALL}
+            @id("tripwire")
+            forbid(principal, action == Box::Action::"fs:read", resource)
+            when {{ {guard} }};"#
+        );
+        let reason = refusal(home.open(name, &policy));
+        assert!(
+            reason.contains("rule @id(\"tripwire\")"),
+            "{name}: {reason}"
+        );
+    }
+
+    let control = format!(
+        r#"{READ_ALL}
+        @id("tripwire")
+        forbid(principal, action == Box::Action::"fs:read", resource)
+        when {{ context.input.path == "~/project/secrets.env" }};"#
+    );
+    let engine = home
+        .open("anchored", &control)
+        .expect("the ~ spelling loads");
+    assert!(!reads(&engine, &home.approved("project/secrets.env")));
+    assert!(reads(&engine, &home.approved("project/notes.md")));
+}

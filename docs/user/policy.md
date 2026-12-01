@@ -727,9 +727,13 @@ policy uses an unsupported clause: the forbid rule with no @id (rule 1): a tempo
 ### A literal that nothing can match
 
 A path under the operator's home is reported `~/…`, and the home itself is reported `~`. A directory
-is reported without a trailing slash. The check also covers `context.input.cwd` on `shell:exec` and
-`shell:spawn`. A directory outside the operator's home keeps its absolute path. The refusal names the
-spelling to write:
+outside the operator's home keeps its absolute path. Every reported path is canonical: it starts with
+`/` or `~`, holds no `//`, `.`, or `..` segment, and has no trailing slash. A rule that compares a path
+spelled any other way, such as `"secret.env"` or `"/tmp/../etc/passwd"`, can never match, so Box refuses
+the rule. To match a name in any directory, start the pattern with `*/`. The check also covers
+`context.input.program_path` on `shell:spawn` and `context.input.cwd` on `shell:exec` and
+`shell:spawn`. It doesn't cover a path in a temporal predicate. The refusal names the spelling to
+write:
 
 ```text
 @id("project_read")
@@ -749,6 +753,16 @@ when { context.input.path like "~/project/" };
 
 ```text
 policy compares an inert literal: rule @id("project_read") compares context.input.path with the pattern "~/project/", and a directory is spelled without a trailing slash; write "~/project"
+```
+
+```text
+@id("no_env_files")
+forbid (principal, action == Box::Action::"fs:read", resource)
+when { context.input.path == "secret.env" };
+```
+
+```text
+policy compares an inert literal: rule @id("no_env_files") compares context.input.path with "secret.env", and a path is spelled from the root as /… or from the operator home as ~/…; write "/…" or "~/…", or compare with like "*/secret.env" to match it in any directory
 ```
 
 A host reaches policy in lowercase and without a trailing dot:
