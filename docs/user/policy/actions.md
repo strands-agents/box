@@ -93,8 +93,11 @@ A rename is three or four decisions: `fs:read` and `fs:move` on the source, `fs:
 destination, and `fs:delete` on the destination when it exists (`remove_dir` for a directory,
 `remove_file` otherwise). All of them must permit. A denial names the path it refused.
 
-A rename that fails records `::error` for each of its decisions, the source's `fs:read` and `fs:move`
-as well as the destination's, so a rule can key on a failed probe of the source.
+In the Shell and in Python, each of those decisions records its own outcome, `::response` when the
+rename ends and `::error` when it fails, so a rule can key on the source's `fs:move` or `fs:read`
+outcome as well as the destination's. The destination is a name the agent picks, so
+guard a file by its source. One rename records two `fs:move` outcomes, one for each path, so a count
+of `fs:move::response` with `input.path: _` counts a rename twice.
 
 `fs:other` is reserved: the box raises it for no operation. A rule that names `fs:other` must also
 name a raised action, as `action in [Box::Action::"fs:read", Box::Action::"fs:other"]`. A rule that

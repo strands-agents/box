@@ -455,7 +455,7 @@ impl EffectInterceptor for ShellPolicyInterceptor {
                     source_move_id,
                     source_read_id,
                     removal_id,
-                    source_read_path: matches!(operation, FsPairOperation::Rename { .. })
+                    source_path: matches!(operation, FsPairOperation::Rename { .. })
                         .then(|| (*from).to_string()),
                     target_path: (*to).to_string(),
                     destination_removal: removal,
@@ -522,14 +522,14 @@ enum Admitted {
         path: String,
         operation: FsOperation,
     },
-    /// One filesystem pair whose rename source also owes its read outcome, and its move outcome
-    /// when the rename fails.
+    /// One filesystem pair whose rename source also owes the outcome of both its legs: the move
+    /// and the content read.
     FilesystemPair {
         request_id: RequestId,
         source_move_id: RequestId,
         source_read_id: RequestId,
         removal_id: Option<RequestId>,
-        source_read_path: Option<String>,
+        source_path: Option<String>,
         target_path: String,
         destination_removal: Option<FsOperation>,
         operation: FsOperation,
@@ -697,35 +697,35 @@ impl PolicyEffectPermit {
                 path,
                 operation,
             } => self.record_fs_outcome(&request_id, &path, operation, result),
+            // **A rename's source owes an outcome for each leg, success or failure.** The source
+            // is the name an operator can fence; the destination is a name the workload picks. A
+            // rule keyed on the source's `fs:move::response`, `fs:move::error`, or
+            // `fs:read::error` must see the move, or the workload defeats it by renaming. A
+            // failed attempt records `::error` through the same call, so the read leg is not
+            // gated on the result the way a success-only outcome would be.
             Admitted::FilesystemPair {
                 request_id,
                 source_move_id,
                 source_read_id,
                 removal_id,
-                source_read_path,
+                source_path,
                 target_path,
                 destination_removal,
                 operation,
-            } => source_read_path
+            } => source_path
                 .as_ref()
-                .map_or(Ok(()), |source_read_path| {
-                    self.record_fs_outcome(
-                        &source_read_id,
-                        source_read_path,
-                        FsOperation::ReadContent,
-                        result,
-                    )
+                .map_or(Ok(()), |source_path| {
+                    self.record_fs_outcome(&source_move_id, source_path, operation, result)
                 })
-                // **A failed rename records `::error` against the source's move as well.** A
-                // completed rename reports one move, on the destination, so the source move
-                // stays request-only on success, as in the native broker.
                 .and_then(|()| {
-                    source_read_path
-                        .as_ref()
-                        .filter(|_| result.response_result().is_none())
-                        .map_or(Ok(()), |source_path| {
-                            self.record_fs_outcome(&source_move_id, source_path, operation, result)
-                        })
+                    source_path.as_ref().map_or(Ok(()), |source_path| {
+                        self.record_fs_outcome(
+                            &source_read_id,
+                            source_path,
+                            FsOperation::ReadContent,
+                            result,
+                        )
+                    })
                 })
                 .and_then(|()| {
                     destination_removal
@@ -875,10 +875,10 @@ mod tests {
             .expect("rename records");
         drop(fixture.interceptor);
         let events = events(&path);
-        assert_eq!(events.len(), 7, "four requests and three existing outcomes");
-        assert_pair(&events[1], &events[4]);
-        assert_pair(&events[2], &events[5]);
-        assert_pair(&events[3], &events[6]);
+        assert_eq!(events.len(), 8, "four requests and four outcomes");
+        for leg in 0..4 {
+            assert_pair(&events[leg], &events[leg + 4]);
+        }
         assert_eq!(
             events[..4]
                 .iter()
@@ -887,17 +887,12 @@ mod tests {
                 .len(),
             4
         );
-        assert!(
-            events[4..].iter().all(|event| id(event) != id(&events[0])),
-            "the source mutation remains request-only"
-        );
     }
 
-    /// A failed rename records `::error` against the source's read and move legs as well as the
-    /// destination's, and a completed rename leaves the source move request-only, so a tripwire
-    /// counting failed probes of a source sees an `mv` and a count of moves sees one.
+    /// A rename's outcome names the source under both of its legs, and a failed rename records
+    /// `::error` for each, so a tripwire counting failed probes of a source sees an `mv`.
     #[tokio::test]
-    async fn a_failed_rename_records_its_errors_against_the_source_and_a_completed_one_does_not() {
+    async fn a_rename_records_the_source_under_both_its_legs_whether_it_succeeds_or_fails() {
         use crate::adapters::correlation_tests::events;
         for (result, kind) in [
             (EffectResult::Completed, "response"),
@@ -939,12 +934,15 @@ mod tests {
                 .collect();
             let expected =
                 |action: &str, path: &str| (kind.to_string(), action.to_string(), path.to_string());
-            let mut want = vec![expected("fs:read", "/work/source")];
-            if kind == "error" {
-                want.push(expected("fs:move", "/work/source"));
-            }
-            want.push(expected("fs:move", "/work/target"));
-            assert_eq!(outcomes, want, "{result:?}");
+            assert_eq!(
+                outcomes,
+                vec![
+                    expected("fs:move", "/work/source"),
+                    expected("fs:read", "/work/source"),
+                    expected("fs:move", "/work/target"),
+                ],
+                "{result:?}"
+            );
         }
     }
 

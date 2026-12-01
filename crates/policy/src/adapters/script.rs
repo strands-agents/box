@@ -63,9 +63,9 @@ enum Admitted {
         path: ApprovedPath,
         operation: FsOperation,
     },
-    /// A rename whose source also owes its read outcome, and its move outcome when the rename fails.
+    /// A rename whose source owes the outcome of both its legs, the move and the content read.
     Rename {
-        source_read_path: ApprovedPath,
+        source_path: ApprovedPath,
         target_path: ApprovedPath,
         destination_removal: Option<FsOperation>,
     },
@@ -327,7 +327,7 @@ impl<'p> ScriptPolicyInterceptor<'p> {
             principal: self.principal.clone(),
             governed: self.governed.clone(),
             admitted: Admitted::Rename {
-                source_read_path: source.clone(),
+                source_path: source.clone(),
                 target_path: destination.clone(),
                 destination_removal,
             },
@@ -450,28 +450,26 @@ impl ScriptPermit<'_> {
             Admitted::Filesystem { path, operation } => {
                 self.record_fs_outcome(request_id, path, *operation, result)
             }
+            // **The source owes an outcome for each leg, success or failure**, because it is the
+            // name an operator can fence and the destination is a name the workload picks. A
+            // failed rename records `::error` through the same calls, as the Shell adapter does.
             Admitted::Rename {
-                source_read_path,
+                source_path,
                 target_path,
                 destination_removal,
             } => {
                 if let Some(source_read_id) = &self.source_read_id {
                     self.record_fs_outcome(
                         source_read_id,
-                        source_read_path,
+                        source_path,
                         FsOperation::ReadContent,
                         result,
                     )?;
                 }
-                // **A failed rename records `::error` against the source's move as well.** A
-                // completed rename reports one move, on the destination, as the Shell and the
-                // native broker do, so the source move stays request-only on success.
-                if result.response_result().is_none()
-                    && let Some(source_move_id) = &self.source_move_id
-                {
+                if let Some(source_move_id) = &self.source_move_id {
                     self.record_fs_outcome(
                         source_move_id,
-                        source_read_path,
+                        source_path,
                         FsOperation::Rename,
                         result,
                     )?;
@@ -601,10 +599,10 @@ mod tests {
         drop(permit);
         drop(policy);
         let events = events(&path);
-        assert_eq!(events.len(), 7, "four requests and three existing outcomes");
-        assert_pair(&events[0], &events[4]);
-        assert_pair(&events[2], &events[5]);
-        assert_pair(&events[3], &events[6]);
+        assert_eq!(events.len(), 8, "four requests and four outcomes");
+        for leg in 0..4 {
+            assert_pair(&events[leg], &events[leg + 4]);
+        }
         assert_eq!(
             events[..4]
                 .iter()
@@ -613,17 +611,12 @@ mod tests {
                 .len(),
             4
         );
-        assert!(
-            events[4..].iter().all(|event| id(event) != id(&events[1])),
-            "the source mutation remains request-only"
-        );
     }
 
-    /// A failed rename records `::error` against the source's read and move legs as well as the
-    /// destination's, and a completed rename leaves the source move request-only, so a tripwire
-    /// counting failed probes of a source sees a `Path.rename` and a count of moves sees one.
+    /// A rename's outcome names the source under both of its legs, and a failed rename records
+    /// `::error` for each, so a tripwire counting failed probes of a source sees a `Path.rename`.
     #[test]
-    fn a_failed_rename_records_its_errors_against_the_source_and_a_completed_one_does_not() {
+    fn a_rename_records_the_source_under_both_its_legs_whether_it_succeeds_or_fails() {
         use crate::adapters::correlation_tests::events;
         for (result, kind) in [
             (FsResult::Completed, "response"),
@@ -665,12 +658,15 @@ mod tests {
                 .collect();
             let expected =
                 |action: &str, path: &str| (kind.to_string(), action.to_string(), path.to_string());
-            let mut want = vec![expected("fs:read", "/work/source")];
-            if kind == "error" {
-                want.push(expected("fs:move", "/work/source"));
-            }
-            want.push(expected("fs:move", "/work/target"));
-            assert_eq!(outcomes, want, "{result:?}");
+            assert_eq!(
+                outcomes,
+                vec![
+                    expected("fs:read", "/work/source"),
+                    expected("fs:move", "/work/source"),
+                    expected("fs:move", "/work/target"),
+                ],
+                "{result:?}"
+            );
         }
     }
 
