@@ -1188,6 +1188,35 @@ fn a_first_run_that_a_tool_program_with_a_variable_stops_leaves_a_box_directory_
     );
 }
 
+/// **A first run that a policy that does not install stops leaves a box directory that the next
+/// run uses**, once the operator corrects the policy.
+#[test]
+fn a_first_run_that_a_policy_that_does_not_install_stops_leaves_a_box_directory_that_starts() {
+    // A local MCP server makes the full validation run, which refuses the unknown action.
+    let table = "[mcp.srv]\ntype = \"stdio\"\ncommand = [\"/bin/cat\"]\n";
+    let reported = a_first_run_that_stops_after_the_record_then_the_next_run(
+        "first_run_policy",
+        table,
+        |first| {
+            let workspace = first.get_current_dir().expect("the run has a workspace");
+            std::fs::write(
+                workspace.join(".strands-box/policy.dw"),
+                "permit(principal, action == Action::\"no:such\", resource);\n",
+            )
+            .expect("a policy that does not install");
+        },
+        |config| {
+            let policy = config.with_file_name("policy.dw");
+            std::fs::write(policy, "").expect("a policy that installs");
+        },
+        |_next| {},
+    );
+    assert!(
+        reported.contains("error[B0103]: policy staging failed: policy references unknown action"),
+        "{reported}"
+    );
+}
+
 /// **A first run that stops at a workload argument that is not text leaves a box directory that
 /// the next run uses.**
 #[test]
