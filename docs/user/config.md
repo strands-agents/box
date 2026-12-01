@@ -511,7 +511,10 @@ keychain, or open apps outside the box. Each refusal names the table and the ent
 ``invalid `[tool.<name>]` table: `mach`: containment config validation failed: Mach service "<entry>" is refused: <reason>``.
 
 A granted lookup reaches whichever process registered that name, inside the box or not, and no
-policy decision covers the messages it sends. Name only the services the program itself registers.
+policy decision covers the messages it sends. A granted register lets the process take any name it
+matches before a host process does, so a host program that uses the same names, such as a browser
+outside the box, can fail to start while the box runs. Name only the services the program itself
+uses, and keep each `register` entry as narrow as the program allows.
 
 On macOS, the startup disclosure lists each table's names before the agent starts. A stdio MCP server
 that has not started yet gets the same list.

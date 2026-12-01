@@ -319,7 +319,10 @@ filter for an exact name or a `global-name-prefix` filter for an entry ending in
 filesystem, network, or other service rule, and the agent's profile never carries one.
 
 The grant is per process because a service name is a channel out of the sandbox: a lookup reaches
-whoever registered the name, inside the box or not, and policy does not judge the messages. The
+whoever registered the name, inside the box or not, and policy does not judge the messages. A
+register reaches the operator's whole bootstrap namespace. A process holding a prefix grant can take
+every name under it before a host program does, and so stop that program starting while the box
+runs; launchd limits how many names one process holds, not which ones. The
 containment crate validates each name when the grant is built and again when the trampoline loads
 the config. It refuses a bare `*`, a prefix of fewer than two segments, any character outside
 `[A-Za-z0-9._-]`, and any entry that could match a `com.apple.` name, in any letter case. Apple's
