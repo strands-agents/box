@@ -526,6 +526,7 @@ pub struct Launch {
     mcp_names: Vec<String>,
     display: Display,
     policy: policy::ProfilePolicy,
+    verbose: bool,
     _claim: Arc<RunClaim>,
 }
 
@@ -1311,6 +1312,7 @@ impl Launcher {
                 mcp_names: resolved.mcp.keys().cloned().collect(),
                 display: launcher.display,
                 policy: refresh,
+                verbose: false,
                 _claim: Arc::new(RunClaim(claim)),
             })
         })();
@@ -2380,6 +2382,12 @@ fn lock_new(directory: &Path) -> Result<Option<std::fs::File>, Error> {
 }
 
 impl Launch {
+    /// Show every Box line of a terminal run on exit, including the startup disclosure.
+    pub fn verbose(mut self, verbose: bool) -> Self {
+        self.verbose = verbose;
+        self
+    }
+
     /// The run's box ID, which is also its box name.
     pub fn name(&self) -> &str {
         &self.name
@@ -2515,23 +2523,24 @@ impl Launch {
 
     /// The command that runs this profile in this box again.
     fn reuse_command(&self) -> String {
+        self.run_command(&format!("--box-id {}", self.name()))
+    }
+
+    /// `box run` with this run's profile and `flags`, quoted for a shell.
+    fn run_command(&self, flags: &str) -> String {
         let argument = &self.policy.argument;
-        let id = self.name();
         if banner::clean(argument) != *argument
             || argument.contains('\\')
             || self.profile.to_str().is_none()
         {
-            format!("repeat your command with --box-id {id} before any --")
+            format!("repeat your command with {flags} before any --")
         } else if argument
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"_./:-".contains(&byte))
         {
-            format!("box run {argument} --box-id {id}")
+            format!("box run {argument} {flags}")
         } else {
-            format!(
-                "box run '{}' --box-id {id}",
-                argument.replace('\'', "'\\''")
-            )
+            format!("box run '{}' {flags}", argument.replace('\'', "'\\''"))
         }
     }
 

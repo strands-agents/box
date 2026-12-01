@@ -413,3 +413,30 @@ fn box_run_hands_the_flag_choice_to_its_launcher() {
         assert_eq!(run_launcher(banner).banner_flag(), banner);
     }
 }
+
+#[test]
+fn verbose_before_the_separator_is_box_s_and_after_it_the_agent_s() {
+    for (args, verbose, forwarded) in [
+        (&[][..], false, &[][..]),
+        (&["--verbose"][..], true, &[][..]),
+        (&["--", "--verbose"][..], false, &["--verbose"][..]),
+        (
+            &["--verbose", "--", "--verbose", "-p"][..],
+            true,
+            &["--verbose", "-p"][..],
+        ),
+    ] {
+        let parsed = Cli::try_parse_from(["box", "run", "claude"].iter().chain(args))
+            .expect("the flags parse");
+        let Command::Run {
+            verbose: parsed_verbose,
+            args: parsed_args,
+            ..
+        } = parsed.command
+        else {
+            panic!("a run");
+        };
+        assert_eq!(parsed_verbose, verbose, "{args:?}");
+        assert_eq!(parsed_args, forwarded, "{args:?}");
+    }
+}

@@ -42,7 +42,7 @@ Set up the model's sign-in in the same shell first, such as your AWS credentials
 `box profile create` told you which when you made the profile.
 
 ```text
-box run [<profile>] [--box-id <box ID>] [--banner | --no-banner] [-- <agent arguments>...]
+box run [<profile>] [--box-id <box ID>] [--banner | --no-banner] [--verbose] [-- <agent arguments>...]
 ```
 
 | Flag | What it does |
@@ -51,6 +51,7 @@ box run [<profile>] [--box-id <box ID>] [--banner | --no-banner] [-- <agent argu
 | `--box-id <box ID>` | Run in an earlier run's box, so rules that count over time keep counting ([Run in the same box again](#run-in-the-same-box-again)). |
 | `--no-banner` | Give the agent the whole terminal, without the [activity banner](#the-activity-banner). |
 | `--banner` | Show the banner, even when the profile or `~/.strands/box/config.toml` turns it off. |
+| `--verbose` | At a terminal, show every Box line of the run on exit, including the full startup disclosure. A redirected run already prints them. `box run claude -- --verbose` passes `--verbose` to the agent instead. |
 | `-- <agent arguments>` | Pass the rest of the line to the agent. `box run claude -- --continue` continues Claude Code's last conversation. |
 
 Once the terminal session starts, with or without the banner, `box` shows recent Box errors on exit,
@@ -75,6 +76,24 @@ the errors, then that command:
 box: recent log output
   strands-box: error[B0102]: `[agent]` filesystem entry "/Users/you/.kiro-runtime" is refused: /Users/you/.kiro-runtime is not there
 box: to see what to do, run: box explain B0102
+```
+
+With `--verbose`, `box` prints every line of the log for this run above the summary, which then
+says `startup disclosure · shown above`. The disclosure lists filesystem grants; policy still
+decides each operation, and `box runs history` shows those decisions.
+
+When the run fails, the summary ends with a `verbose` line, the command that runs the profile again
+with `--verbose`. When the agent fails and Box shows no error of its own, the summary starts with
+the agent's exit status. The agent's own error stays on screen above it:
+
+```text
+box: run b-5b8e3d70c92f14ab ended
+  agent    exited with status 1; its output is above
+  startup disclosure · 12 more messages
+  log      /Users/you/.strands/box/r/b-5b8e3d70c92f14ab/box.log
+  history  box runs history b-5b8e3d70c92f14ab
+  reuse    box run claude --box-id b-5b8e3d70c92f14ab
+  verbose  box run claude --verbose
 ```
 
 If input or output is redirected, including stderr, or `TERM=dumb`, `box` prints the box ID and

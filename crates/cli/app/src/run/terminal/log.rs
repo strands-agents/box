@@ -1,6 +1,7 @@
 use std::fs::{File, Permissions};
 use std::io::{self, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::process::ExitCode;
 
 use nix::libc;
 
@@ -18,6 +19,9 @@ pub(super) struct Log {
     tail: String,
     truncated: bool,
     unshown: usize,
+    errors: bool,
+    /// Every line, kept for `--verbose`.
+    full: Option<String>,
 }
 
 impl Log {
@@ -42,7 +46,9 @@ impl Log {
             file.set_permissions(Permissions::from_mode(0o600))?;
             Ok(file)
         })();
-        Self::new(input, output)
+        let mut log = Self::new(input, output);
+        log.full = launch.verbose.then(String::new);
+        log
     }
 
     pub(super) fn new(input: File, output: io::Result<File>) -> Self {
@@ -53,6 +59,8 @@ impl Log {
             tail: String::new(),
             truncated: false,
             unshown: 0,
+            errors: false,
+            full: None,
         }
     }
 
@@ -71,7 +79,16 @@ impl Log {
     /// A message from `box` itself, which the preview always shows.
     pub(super) fn message(&mut self, message: &str) {
         self.save(message.as_bytes());
+        self.keep(message.trim_end());
         self.show(message.trim_end());
+    }
+
+    fn keep(&mut self, text: &str) {
+        if let Some(full) = &mut self.full {
+            full.push_str("  ");
+            full.push_str(&super::super::banner::clean(text));
+            full.push('\n');
+        }
     }
 
     /// Startup lines are expected, so the count of lines left out of the preview starts after them.
@@ -91,6 +108,7 @@ impl Log {
         let line = self.line.strip_suffix(b"\n").unwrap_or(&self.line);
         let text = String::from_utf8_lossy(line).into_owned();
         self.line.clear();
+        self.keep(&text);
         let core_error = matches!(
             diagnostics::parse(&text),
             diagnostics::Line::Message(message) if message.severity == diagnostics::Severity::Error
@@ -100,6 +118,7 @@ impl Log {
                 .split_once(": ")
                 .is_some_and(|(_, message)| message.starts_with("error:"))
         {
+            self.errors = true;
             self.show(&text);
         } else {
             self.unshown += 1;
@@ -154,8 +173,11 @@ impl Log {
     }
 
     /// What `box` prints on exit. A run that `box` removes gets only the preview and the hint.
-    pub(super) fn report(mut self, launch: &Launch, kept: bool) -> String {
-        let preview = self.preview();
+    pub(super) fn report(mut self, launch: &Launch, kept: bool, code: ExitCode) -> String {
+        let preview = match self.full.take() {
+            Some(full) if kept => format!("box: log output\n{full}"),
+            _ => self.preview(),
+        };
         let explain = self.explain();
         if !kept {
             return match explain {
@@ -175,14 +197,31 @@ impl Log {
                 error.to_string().escape_debug()
             ),
         };
+        let failed = code != ExitCode::SUCCESS;
+        let agent = if failed && !self.errors {
+            match (0..=u8::MAX).find(|&status| ExitCode::from(status) == code) {
+                Some(status) => {
+                    format!("  agent    exited with status {status}; its output is above\n")
+                }
+                None => "  agent    exited with a failure; its output is above\n".to_owned(),
+            }
+        } else {
+            String::new()
+        };
+        let disclosure = match self.unshown {
+            _ if launch.verbose => "shown above".to_owned(),
+            1 => "1 more message".to_owned(),
+            count => format!("{count} more messages"),
+        };
+        let verbose = if failed && !launch.verbose {
+            format!("  verbose  {}\n", launch.run_command("--verbose"))
+        } else {
+            String::new()
+        };
         let id = launch.name();
         format!(
-            "\n{preview}box: run {id} ended\n  startup disclosure \u{b7} {}\n  log      {log}\n  \
-             history  {}\n  reuse    {}\n{}\n",
-            match self.unshown {
-                1 => "1 more message".to_owned(),
-                count => format!("{count} more messages"),
-            },
+            "\n{preview}box: run {id} ended\n{agent}  startup disclosure \u{b7} {disclosure}\n  \
+             log      {log}\n  history  {}\n  reuse    {}\n{}{verbose}\n",
             launch.history_command(false),
             launch.reuse_command(),
             explain
@@ -273,15 +312,16 @@ mod tests {
             log
         };
         assert_eq!(
-            failed().report(&launch, false),
+            failed().report(&launch, false, ExitCode::FAILURE),
             "box: recent log output\n  strands-box: error[B0102]: first\n  \
              strands-box: error[B0105]: refused\nbox: to see what to do, run: box explain B0105\n",
         );
-        let kept = failed().report(&launch, true);
+        let kept = failed().report(&launch, true, ExitCode::FAILURE);
         assert!(
             kept.ends_with(&format!(
-                "\n  reuse    {}\n  explain  box explain B0105\n\n",
-                launch.reuse_command()
+                "\n  reuse    {}\n  explain  box explain B0105\n  verbose  {}\n\n",
+                launch.reuse_command(),
+                launch.run_command("--verbose"),
             )),
             "{kept}"
         );
@@ -298,15 +338,86 @@ mod tests {
         ] {
             let mut log = Log::new(File::open("/dev/null").unwrap(), tempfile::tempfile());
             log.push(lines);
-            assert!(!log.report(&launch, true).contains("explain"));
+            assert!(
+                !log.report(&launch, true, ExitCode::FAILURE)
+                    .contains("explain")
+            );
             let mut log = Log::new(File::open("/dev/null").unwrap(), tempfile::tempfile());
             log.push(lines);
-            assert!(!log.report(&launch, false).contains("explain"));
+            assert!(
+                !log.report(&launch, false, ExitCode::FAILURE)
+                    .contains("explain")
+            );
         }
     }
 
+    #[test]
+    fn a_failed_agent_without_a_box_error_is_named_and_verbose_shows_every_line() {
+        let host = crate::FakeHost::new();
+        let profile = host.home().join("profile.toml");
+        crate::fixtures::write(
+            &profile,
+            "[profile]\nname = \"test\"\n[agent]\ncommand = [\"/usr/bin/true\"]\n",
+        );
+        let launch = host
+            .launcher()
+            .prepare(profile.to_str().unwrap(), &host.project(), None)
+            .unwrap();
+        let startup: &[u8] =
+            b"strands-box: note[B0201]: [agent] runtime minimum, added by Core:\n  \
+            read        /usr/share/zoneinfo\x1b[2J\nstrands-box: note[B0201]: [agent] HOME=/home\n";
+        let push = |log: &mut Log| {
+            log.push(startup);
+            log.started();
+            log.push(b"strands-box: warning: optional\n");
+        };
+
+        let mut log = Log::new(File::open("/dev/null").unwrap(), tempfile::tempfile());
+        push(&mut log);
+        let console = log.report(&launch, true, ExitCode::from(3));
+        assert!(
+            console.starts_with(&format!(
+                "\nbox: run {} ended\n  agent    exited with status 3; its output is above\n  \
+                 startup disclosure \u{b7} 1 more message\n",
+                launch.name
+            )),
+            "{console}"
+        );
+        assert!(
+            console.ends_with(&format!(
+                "\n  verbose  {}\n\n",
+                launch.run_command("--verbose")
+            )),
+            "{console}"
+        );
+        assert!(!console.contains("runtime minimum"), "{console}");
+
+        let verbose = launch.verbose(true);
+        let mut log = Log::open(&verbose, File::open("/dev/null").unwrap());
+        push(&mut log);
+        log.message("box: banner disabled: worker stopped\n");
+        let console = log.report(&verbose, true, ExitCode::SUCCESS);
+        let listing = "\nbox: log output\n  \
+            strands-box: note[B0201]: [agent] runtime minimum, added by Core:\n    \
+            read        /usr/share/zoneinfo\\u{1b}[2J\n  \
+            strands-box: note[B0201]: [agent] HOME=/home\n  \
+            strands-box: warning: optional\n  \
+            box: banner disabled: worker stopped\n";
+        assert!(console.starts_with(listing), "{console}");
+        assert!(
+            console.contains("\n  startup disclosure \u{b7} shown above\n"),
+            "{console}"
+        );
+        assert!(!console.contains("  agent    "), "{console}");
+        assert!(!console.contains("  verbose  "), "{console}");
+    }
+
     fn log_report(launch: &Launch) -> String {
-        Log::new(File::open("/dev/null").unwrap(), tempfile::tempfile()).report(launch, true)
+        Log::new(File::open("/dev/null").unwrap(), tempfile::tempfile()).report(
+            launch,
+            true,
+            ExitCode::SUCCESS,
+        )
     }
 
     #[test]
@@ -328,7 +439,7 @@ mod tests {
         log.push(b"startup\n");
         log.started();
         log.push(b"second run\n");
-        let console = log.report(&launch, true);
+        let console = log.report(&launch, true, ExitCode::SUCCESS);
         assert_eq!(
             std::fs::read(&path).unwrap(),
             b"first run\nstartup\nsecond run\n"
@@ -368,7 +479,7 @@ mod tests {
             Log::new(File::open("/dev/null").unwrap(), File::open(&target)),
         ] {
             log.push(b"strands-box: error[B0105]: important failure\n");
-            let console = log.report(&launch, true);
+            let console = log.report(&launch, true, ExitCode::SUCCESS);
             assert!(console.contains("  strands-box: error[B0105]: important failure\n"));
             assert!(
                 console.contains("\n  log      could not write "),
@@ -380,7 +491,7 @@ mod tests {
         let mut log = Log::new(File::open("/dev/null").unwrap(), tempfile::tempfile());
         log.push(b"strands-box: error[B0105]: refused\nbox: running profile\n");
         assert_eq!(
-            log.report(&launch, false),
+            log.report(&launch, false, ExitCode::FAILURE),
             "box: recent log output\n  strands-box: error[B0105]: refused\n\
              box: to see what to do, run: box explain B0105\n",
         );
