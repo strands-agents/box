@@ -35,9 +35,9 @@ pub const TEXT_FIELDS: &[(&str, usize, bool)] = &[
     ("title", 80, true),
     ("goal", 300, true),
     ("tried", 600, true),
-    ("box_said", 600, true),
-    ("agent_guess", 300, false),
-    ("would_help", 300, false),
+    ("box_output", 600, true),
+    ("likely_cause", 300, false),
+    ("suggestion", 300, false),
 ];
 /// Credential prefixes and the shortest token length that counts as one.
 const SECRET_PREFIXES: &[(&str, usize)] = &[
@@ -179,7 +179,7 @@ pub fn home_as_tilde(report: &mut Map<String, Value>, homes: &[String]) {
 /// A stable short name for a report's problem: 16 hex characters from its `kind` and what Box said.
 pub fn fingerprint(report: &Map<String, Value>) -> String {
     let text = |name: &str| report.get(name).and_then(Value::as_str).unwrap_or_default();
-    let said = text("box_said").to_lowercase();
+    let said = text("box_output").to_lowercase();
     let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut hash = Sha256::new();
     hash.update(text("kind"));
@@ -411,7 +411,7 @@ pub fn ingest(
                 .unwrap_or_default()
                 .to_lowercase()
         };
-        (field("kind"), field("box_said"))
+        (field("kind"), field("box_output"))
     };
     let mut broken: HashSet<(String, String)> = self::drafts(drafts)?
         .iter()
@@ -500,7 +500,7 @@ mod tests {
 
     fn report() -> Value {
         json!({"kind": "refusal", "unblocked": "no", "title": "npm global install fails",
-            "goal": "run tsx", "tried": "npm i -g tsx", "box_said": "command not found"})
+            "goal": "run tsx", "tried": "npm i -g tsx", "box_output": "command not found"})
     }
 
     #[test]
@@ -577,7 +577,7 @@ mod tests {
     fn a_fingerprint_ignores_case_and_spacing_but_not_kind() {
         let one = validate(&report()).unwrap();
         let mut input = report();
-        input["box_said"] = "Command   NOT\nfound".into();
+        input["box_output"] = "Command   NOT\nfound".into();
         let same = validate(&input).unwrap();
         input["kind"] = "other".into();
         let other = validate(&input).unwrap();
@@ -703,7 +703,7 @@ mod tests {
         let (_root, inbox, queue) = state("cap");
         for n in 0..5 {
             let mut input = report();
-            input["box_said"] = format!("error {}", n.min(3)).into();
+            input["box_output"] = format!("error {}", n.min(3)).into();
             std::fs::write(inbox.join(format!("{n}.json")), input.to_string()).unwrap();
         }
         // Five files, four distinct messages. Three are taken; the fourth message and its repeat are
@@ -725,7 +725,7 @@ mod tests {
         let (_root, inbox, queue) = state("repeat");
         let write = |name: &str, said: &str| {
             let mut input = report();
-            input["box_said"] = said.into();
+            input["box_output"] = said.into();
             input["title"] = name.into();
             std::fs::write(inbox.join(format!("{name}.json")), input.to_string()).unwrap();
         };
@@ -839,7 +839,7 @@ mod tests {
         let homes = ["/local/home/ann".to_owned(), "/home/ann".to_owned()];
         let mut input = report();
         input["tried"] = "cat /home/ann/notes/todo.txt and /home/annabel/x".into();
-        input["box_said"] = "denied on '/local/home/ann/notes/todo.txt'".into();
+        input["box_output"] = "denied on '/local/home/ann/notes/todo.txt'".into();
         std::fs::write(inbox.join("a.json"), input.to_string()).unwrap();
         assert_eq!(ingest(&inbox, &queue, None, &homes).unwrap().queued, 1);
         let draft = drafts(&queue).unwrap().remove(0).value;
@@ -847,11 +847,14 @@ mod tests {
             draft["report"]["tried"],
             "cat ~/notes/todo.txt and /home/annabel/x"
         );
-        assert_eq!(draft["report"]["box_said"], "denied on '~/notes/todo.txt'");
+        assert_eq!(
+            draft["report"]["box_output"],
+            "denied on '~/notes/todo.txt'"
+        );
 
         // Another user's report of the same problem has the same fingerprint, so it is a repeat.
         let mut other = report();
-        other["box_said"] = "denied on '/Users/bob/notes/todo.txt'".into();
+        other["box_output"] = "denied on '/Users/bob/notes/todo.txt'".into();
         std::fs::write(inbox.join("b.json"), other.to_string()).unwrap();
         let taken = ingest(&inbox, &queue, None, &["/Users/bob".to_owned()]).unwrap();
         assert_eq!(

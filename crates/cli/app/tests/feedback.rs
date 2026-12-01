@@ -15,7 +15,7 @@ struct Home {
 
 fn report(title: &str) -> Value {
     json!({"kind": "tool_differs", "unblocked": "workaround", "title": title,
-        "goal": "fetch a page", "tried": "curl --retry 3", "box_said": "invalid option '--retry'"})
+        "goal": "fetch a page", "tried": "curl --retry 3", "box_output": "invalid option '--retry'"})
 }
 
 impl Home {
@@ -504,9 +504,9 @@ fn a_report_over_the_size_the_service_takes_is_refused_before_the_question() {
     for (name, limit) in [
         ("goal", 300),
         ("tried", 600),
-        ("box_said", 600),
-        ("agent_guess", 300),
-        ("would_help", 300),
+        ("box_output", 600),
+        ("likely_cause", 300),
+        ("suggestion", 300),
     ] {
         draft["report"][name] = "\u{1f600}".repeat(limit).into();
     }

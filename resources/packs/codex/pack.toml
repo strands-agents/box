@@ -108,8 +108,8 @@ project you are working on.
   - `title`: one line that names the problem, at most 80 characters.
   - `goal`: what you were trying to do, at most 300 characters.
   - `tried`: what you ran, at most 600 characters.
-  - `box_said`: the error or refusal you saw, at most 600 characters.
-  - `agent_guess` and `would_help`, both optional: what you think was wrong, and what would have
+  - `box_output`: the error or refusal you saw, at most 600 characters.
+  - `likely_cause` and `suggestion`, both optional: what you think was wrong, and what would have
     prevented it, at most 300 characters each.
 - Never put a secret or a file's contents in a report.
 - Tell the user in your final answer that you drafted a report. Nothing is sent: the user reads

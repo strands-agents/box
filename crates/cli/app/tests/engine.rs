@@ -1212,7 +1212,7 @@ fn feedback_probe(scene: &Scene) -> PathBuf {
     inbox
 }
 
-const FEEDBACK_REPORT: &str = r#"{"kind":"tool_differs","unblocked":"workaround","title":"curl rejects --retry","goal":"fetch a page","tried":"curl --retry 3","box_said":"invalid option"}"#;
+const FEEDBACK_REPORT: &str = r#"{"kind":"tool_differs","unblocked":"workaround","title":"curl rejects --retry","goal":"fetch a page","tried":"curl --retry 3","box_output":"invalid option"}"#;
 
 #[test]
 fn a_report_the_agent_leaves_in_its_temporary_folder_is_queued_when_the_run_ends() {
