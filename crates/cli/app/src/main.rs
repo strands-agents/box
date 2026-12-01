@@ -103,7 +103,7 @@ Examples:
         after_help = "Nothing leaves this machine until you run box feedback send and answer yes.
 
 Examples:
-  box feedback             List the drafts that are waiting
+  box feedback list        List the drafts that are waiting
   box feedback show 1      Read draft 1, and see exactly what would be sent
   box feedback edit 1      Change draft 1 in your editor
   box feedback discard 1   Delete draft 1
@@ -112,7 +112,7 @@ Examples:
     )]
     Feedback {
         #[command(subcommand)]
-        command: Option<FeedbackCommand>,
+        command: FeedbackCommand,
     },
     /// Show what a Box message code means and what to do about it.
     #[command(after_help = "Examples:
@@ -134,22 +134,22 @@ enum FeedbackCommand {
     List,
     /// Print one draft and exactly what sending it would send.
     Show {
-        /// The draft's number in `box feedback`.
+        /// The draft's number in `box feedback list`.
         number: usize,
     },
     /// Open one draft in `$VISUAL` or `$EDITOR`, and keep the change if it passes the report's limits.
     Edit {
-        /// The draft's number in `box feedback`.
+        /// The draft's number in `box feedback list`.
         number: usize,
     },
     /// Delete one draft.
     Discard {
-        /// The draft's number in `box feedback`.
+        /// The draft's number in `box feedback list`.
         number: usize,
     },
     /// Show a draft, ask, and send it to the address in `BOX_FEEDBACK_ENDPOINT`.
     Send {
-        /// The draft's number in `box feedback`. Without it, go through every draft in turn.
+        /// The draft's number in `box feedback list`. Without it, go through every draft in turn.
         number: Option<usize>,
     },
 }
@@ -573,11 +573,11 @@ fn main() -> ExitCode {
         Command::Feedback { command } => Launcher::from_host()
             .feedback(
                 match command {
-                    None | Some(FeedbackCommand::List) => FeedbackAction::List,
-                    Some(FeedbackCommand::Show { number }) => FeedbackAction::Show(number),
-                    Some(FeedbackCommand::Edit { number }) => FeedbackAction::Edit(number),
-                    Some(FeedbackCommand::Discard { number }) => FeedbackAction::Discard(number),
-                    Some(FeedbackCommand::Send { number }) => FeedbackAction::Send(number),
+                    FeedbackCommand::List => FeedbackAction::List,
+                    FeedbackCommand::Show { number } => FeedbackAction::Show(number),
+                    FeedbackCommand::Edit { number } => FeedbackAction::Edit(number),
+                    FeedbackCommand::Discard { number } => FeedbackAction::Discard(number),
+                    FeedbackCommand::Send { number } => FeedbackAction::Send(number),
                 },
                 std::io::stdin().is_terminal(),
                 &mut std::io::stdin().lock(),

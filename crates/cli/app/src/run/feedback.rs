@@ -582,9 +582,9 @@ impl Launcher {
         }
         match drafts(&queue).map_or(0, |waiting| waiting.len()) {
             0 => {}
-            1 => eprintln!("box: 1 feedback draft is waiting; review it with: box feedback"),
+            1 => eprintln!("box: 1 feedback draft is waiting; review it with: box feedback list"),
             count => eprintln!(
-                "box: {count} feedback drafts are waiting; review them with: box feedback"
+                "box: {count} feedback drafts are waiting; review them with: box feedback list"
             ),
         }
     }

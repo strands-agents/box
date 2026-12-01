@@ -535,23 +535,23 @@ agent drafts a short report each time Box gets in its way, because its pack's gu
 The drafts wait on your machine, and `box run` tells you when it ends:
 
 ```text
-box: 2 feedback drafts are waiting; review them with: box feedback
+box: 2 feedback drafts are waiting; review them with: box feedback list
 ```
 
 Nothing is sent until you run `box feedback send` and answer yes.
 [Feedback reports](../../FEEDBACK.md) says what a report holds and what `box` adds to it.
 
 ```sh
-box feedback
+box feedback list
 ```
 
 ```text
-box feedback [list | show <number> | edit <number> | discard <number> | send [<number>]]
+box feedback (list | show <number> | edit <number> | discard <number> | send [<number>])
 ```
 
 | Command | What it does |
 | --- | --- |
-| `list` | List the drafts that are waiting, oldest first. This is what `box feedback` alone does. |
+| `list` | List the drafts that are waiting, oldest first. |
 | `show <number>` | Print one draft, then exactly what `send` would send. |
 | `edit <number>` | Open the draft in `$VISUAL`, or else `$EDITOR`. A change is kept only when it passes the report's limits; otherwise `box` names the field and leaves the draft as it was. |
 | `discard <number>` | Delete the draft. |

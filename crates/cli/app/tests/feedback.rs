@@ -147,7 +147,7 @@ fn an_empty_or_missing_queue_says_so_and_succeeds() {
         directory: tempfile::tempdir().unwrap(),
     };
     assert_eq!(
-        home.run(&[]),
+        home.run(&["list"]),
         (
             true,
             "No feedback drafts are waiting.\n".to_owned(),
@@ -351,7 +351,7 @@ fn a_draft_that_breaks_a_rule_waits_for_an_edit_before_it_can_be_sent() {
     draft["problem"] = "`title` exceeds 80 characters".into();
     std::fs::write(home.draft(1), draft.to_string()).unwrap();
 
-    let (ok, list, error) = home.run(&[]);
+    let (ok, list, error) = home.run(&["list"]);
     assert!(ok && list.contains("(needs an edit)"), "{list}{error}");
     let (ok, shown, _) = home.run(&["show", "1"]);
     assert!(
@@ -371,7 +371,7 @@ fn a_draft_that_breaks_a_rule_waits_for_an_edit_before_it_can_be_sent() {
             .unwrap(),
     );
     assert!(fixed.0, "{}", fixed.2);
-    let (_, list, _) = home.run(&[]);
+    let (_, list, _) = home.run(&["list"]);
     assert!(
         list.contains("short\n") && !list.contains("needs an edit"),
         "{list}"
@@ -481,7 +481,7 @@ fn a_repeated_report_shows_its_count_and_sends_it() {
     let mut draft = home.read(2);
     draft["seen"] = 3.into();
     std::fs::write(home.draft(2), draft.to_string()).unwrap();
-    let (_, list, _) = home.run(&[]);
+    let (_, list, _) = home.run(&["list"]);
     let rows: Vec<&str> = list.lines().collect();
     assert!(rows[1].ends_with("once"), "{list}");
     assert!(rows[2].ends_with("often  (seen 3 times)"), "{list}");
@@ -580,7 +580,7 @@ fn a_draft_older_than_a_week_is_removed_and_box_says_so() {
     let file = File::options().write(true).open(home.draft(1)).unwrap();
     file.set_modified(std::time::SystemTime::now() - week)
         .unwrap();
-    let (ok, list, error) = home.run(&[]);
+    let (ok, list, error) = home.run(&["list"]);
     assert!(ok, "{error}");
     assert!(
         error.contains("box: removed 1 feedback draft(s) older than 7 days"),

@@ -1231,7 +1231,7 @@ fn a_report_the_agent_leaves_in_its_temporary_folder_is_queued_when_the_run_ends
     let before = scene.runs();
     let said = run(&script);
     assert!(
-        said.contains("box: 1 feedback draft is waiting; review it with: box feedback"),
+        said.contains("box: 1 feedback draft is waiting; review it with: box feedback list"),
         "{said}"
     );
     assert_eq!(
