@@ -32,15 +32,12 @@ Policy can make one decision depend on an earlier one. For example, a rule can m
 gateway refuse a connection after Strands Shell reads a private file. That only works when the
 earlier event reaches the policy engine and enters its history.
 
-These file operations do not enter policy history:
-
-- When the agent reads a file with its own system call, operating system enforcement decides,
-  and policy never sees it. The [two paths to a file](containment.md#two-kinds-of-enforcement)
-  show the difference.
-- A tool's or a local MCP server's file operations inside its sandbox produce no policy decision.
-
-So a history rule can't account for a read that took one of those routes. The
-[policy page](policy.md#durable-history) explains why policy history isn't a complete audit record.
+By default, the operating system checks direct file operations by the agent, tools, and local
+servers against their sandbox grants. These operations produce no policy event. If the operator
+enables [experimental native filesystem policy](../user/native-filesystem-policy.md) for a process,
+selected operations can enter policy history. For example, Box can check a request to open a file
+for reading. Later reads through the open file descriptor can proceed without another check.
+A history rule can account only for events the engine records. See [durable history](policy.md#durable-history).
 
 Strands Shell and Monty run outside every sandbox, so a broad
 filesystem permit lets them reach paths the agent's own grants never could, including credential
