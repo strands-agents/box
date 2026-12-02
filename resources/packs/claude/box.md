@@ -72,7 +72,8 @@ project you are working on.
   - `unblocked`: `yes`, `no`, or `workaround`.
   - `title`: one line that names the problem, at most 80 characters.
   - `goal`: what you were trying to do, at most 300 characters.
-  - `tried`: what you ran, at most 600 characters.
+  - `tried`: what you ran, and how many attempts it took before you got past it or gave up, at most
+    600 characters.
   - `box_output`: the error or refusal you saw, at most 600 characters.
   - `likely_cause` and `suggestion`, both optional: what you think was wrong, and what would have
     prevented it, at most 300 characters each.
