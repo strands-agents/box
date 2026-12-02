@@ -9,6 +9,9 @@
 
 #![warn(missing_docs, unreachable_pub)]
 
+/// The voice of this crate's stderr messages, which `diagnostics::diag!` reads.
+const DIAGNOSTIC_SOURCE: diagnostics::Source = diagnostics::Source::StrandsBox;
+
 mod effect;
 mod fallback;
 mod floor;
@@ -23,7 +26,7 @@ pub use effect::{
     EffectAttempt, EffectInterceptor, EffectOutcome, EffectPermit, EffectResult, FsOperation,
     FsPairOperation,
 };
-pub use fallback::{ScriptFuture, ScriptOutcome, ScriptRunner};
+pub use fallback::{REAL_PYTHON_HINT, ScriptFuture, ScriptOutcome, ScriptRunner};
 pub use floor::check_url_safe;
 pub use kernel::{Filesystem, ShellKernel};
 pub use network::Network;

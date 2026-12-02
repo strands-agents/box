@@ -105,8 +105,7 @@
 //!
 //! The last three reach the privilege check before the profile, so as an ordinary user they
 //! measure `euid` rather than the rule. `measure-i3-as-root.sh` beside this file drives the
-//! `chroot` leg, on the pattern `chflags-sf` already follows. `containment/AGENTS.md` states why
-//! `mount` and `unmount` have no root probe.
+//! `chroot` leg, on the pattern `chflags-sf` already follows.
 //!
 //! The two path-identity verbs above pair with the fixed profile's denies on the home
 //! literal: a `(subpath X)` grant covers `X` itself, so they are what distinguishes
@@ -118,8 +117,7 @@
 //! all three operations are owner-or-root and DAC would answer before the profile did.
 //!
 //! The two `chflags` verbs pair with the write cells' flags deny, one per flag class, and
-//! `measure-sf-flags-as-root.sh` beside this file drives the root half. `containment/AGENTS.md`
-//! states what each measures and which outcomes are inconclusive.
+//! `measure-sf-flags-as-root.sh` beside this file drives the root half.
 //!
 //! The write-xor-exec verbs below measure whether a file the contained process **wrote** into a
 //! granted write root is then executable, or mappable as code. Each one writes its destination from
@@ -170,9 +168,15 @@
 //! code 2, preserving the binary target's build on any host without an
 //! enforcement backend.
 
+// A test probe: its stderr lines are harness output that the tests read, not box messages.
+#![allow(clippy::print_stderr)]
+
 use std::process::ExitCode;
 
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
 mod user_namespace;
 
 #[cfg(target_os = "linux")]
@@ -761,7 +765,7 @@ fn attempt_terminal_injection(byte: u8) -> ExitCode {
 #[cfg(target_os = "linux")]
 fn linux_main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     if args.get(1).is_some_and(|value| value == "--user-namespace") {
         return user_namespace::run(&args);
     }
@@ -769,6 +773,9 @@ fn linux_main() -> ExitCode {
         Some("--unix-ipc") => unix_ipc(&args[2..]),
         Some("--shell-child") => shell_child(&args[2..]),
         Some("--verify-no-inherited-handles") => verify_no_inherited_handles(&args),
+        Some("--return-to-saved-folder") => return_to_saved_folder(&args[2..]),
+        Some("--return-to-locked-folder") => return_to_locked_folder(&args[2..]),
+        Some("--enter-inherited-folder") => enter_inherited_folder(&args[2..]),
         Some("--attempt-executable-memory-write") => proc_mem_probe::run(),
         Some("--attempt-supervisor-memory-write") => {
             match args.get(2).and_then(|uid| uid.parse::<libc::uid_t>().ok()) {
@@ -783,11 +790,159 @@ fn linux_main() -> ExitCode {
             eprintln!(
                 "usage: containment-test-probe \
                  (--unix-ipc | --shell-child | --verify-no-inherited-handles | \
+                 --return-to-saved-folder | --return-to-locked-folder | \
+                 --enter-inherited-folder | \
                  --attempt-supervisor-memory-write | --attempt-executable-memory-write) ..."
             );
             ExitCode::from(2)
         }
     }
+}
+
+/// `--return-to-saved-folder <dir>`: enter `<dir>`, save it as an open descriptor, enter a
+/// subfolder, and go back with `fchdir`, as Go's `testing.T.Chdir` does when a test ends. Prints
+/// `RETURNED_TO_SAVED_FOLDER` when the working folder is `<dir>` again.
+#[cfg(target_os = "linux")]
+fn return_to_saved_folder(args: &[String]) -> ExitCode {
+    use std::os::fd::AsRawFd as _;
+
+    let Some(folder) = args.first() else {
+        eprintln!("probe: --return-to-saved-folder requires a folder");
+        return ExitCode::from(2);
+    };
+    if let Err(error) = std::env::set_current_dir(folder) {
+        eprintln!("probe FAILED: enter {folder}: {error}");
+        return ExitCode::from(1);
+    }
+    let saved = match std::fs::File::open(".") {
+        Ok(saved) => saved,
+        Err(error) => {
+            eprintln!("probe FAILED: open .: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    let before = std::env::current_dir().expect("working folder");
+    let inner = before.join("inner");
+    if let Err(error) = std::fs::create_dir(&inner).and_then(|()| std::env::set_current_dir(&inner))
+    {
+        eprintln!("probe FAILED: enter {}: {error}", inner.display());
+        return ExitCode::from(1);
+    }
+    // SAFETY: `saved` is an open descriptor this process owns.
+    if unsafe { libc::fchdir(saved.as_raw_fd()) } != 0 {
+        eprintln!("probe FAILED: fchdir: {}", std::io::Error::last_os_error());
+        return ExitCode::from(1);
+    }
+    let after = std::env::current_dir().expect("working folder");
+    if after != before {
+        eprintln!(
+            "probe FAILED: fchdir returned to {}, not {}",
+            after.display(),
+            before.display()
+        );
+        return ExitCode::from(1);
+    }
+    println!("RETURNED_TO_SAVED_FOLDER");
+    ExitCode::SUCCESS
+}
+
+/// `--return-to-locked-folder <dir>`: save `<dir>/locked` as an `O_PATH` descriptor, remove its
+/// search permission, and go back with `fchdir`. Prints `LOCKED_FOLDER_REFUSED_ENTRY` when that
+/// `fchdir` fails with `EACCES` and succeeds again once the permission returns.
+#[cfg(target_os = "linux")]
+fn return_to_locked_folder(args: &[String]) -> ExitCode {
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let Some(folder) = args.first() else {
+        eprintln!("probe: --return-to-locked-folder requires a folder");
+        return ExitCode::from(2);
+    };
+    let locked = std::path::Path::new(folder).join("locked");
+    let set_mode = |mode| std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode));
+    if let Err(error) = std::fs::create_dir(&locked).and_then(|()| set_mode(0o700)) {
+        eprintln!("probe FAILED: create {}: {error}", locked.display());
+        return ExitCode::from(1);
+    }
+    let Ok(path) = std::ffi::CString::new(locked.as_os_str().as_bytes()) else {
+        eprintln!("probe: the folder path holds a NUL byte");
+        return ExitCode::from(2);
+    };
+    // SAFETY: `path` is a NUL-terminated string that outlives the call.
+    let raw = unsafe { libc::open(path.as_ptr(), libc::O_PATH | libc::O_DIRECTORY) };
+    if raw < 0 {
+        eprintln!(
+            "probe FAILED: open {}: {}",
+            locked.display(),
+            std::io::Error::last_os_error()
+        );
+        return ExitCode::from(1);
+    }
+    // SAFETY: `open` returned a new descriptor that this value now owns.
+    let saved = unsafe { OwnedFd::from_raw_fd(raw) };
+    let return_to_saved = || {
+        // SAFETY: `saved` is an open descriptor this process owns.
+        if unsafe { libc::fchdir(saved.as_raw_fd()) } == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    };
+
+    if let Err(error) = set_mode(0o600) {
+        eprintln!("probe FAILED: lock {}: {error}", locked.display());
+        return ExitCode::from(1);
+    }
+    match return_to_saved() {
+        Err(error) if error.raw_os_error() == Some(libc::EACCES) => {}
+        Err(error) => {
+            eprintln!("probe FAILED: fchdir into the locked folder: {error}, not EACCES");
+            return ExitCode::from(1);
+        }
+        Ok(()) => {
+            eprintln!("probe FAILED: fchdir entered a folder without search permission");
+            return ExitCode::from(1);
+        }
+    }
+    if let Err(error) = set_mode(0o700) {
+        eprintln!("probe FAILED: unlock {}: {error}", locked.display());
+        return ExitCode::from(1);
+    }
+    if let Err(error) = return_to_saved() {
+        eprintln!("probe FAILED: fchdir into the unlocked folder: {error}");
+        return ExitCode::from(1);
+    }
+    println!("LOCKED_FOLDER_REFUSED_ENTRY");
+    ExitCode::SUCCESS
+}
+
+/// `--enter-inherited-folder <fd> <canary>`: enter the folder open at `<fd>` with `fchdir`, then
+/// read the file name `<canary>` relative to the working folder. Prints `fchdir: <outcome>` and `canary: <outcome>`, where an
+/// outcome is `ok` or the raw error number.
+#[cfg(target_os = "linux")]
+fn enter_inherited_folder(args: &[String]) -> ExitCode {
+    let (Some(Ok(descriptor)), Some(canary)) =
+        (args.first().map(|value| value.parse::<i32>()), args.get(1))
+    else {
+        eprintln!("usage: containment-test-probe --enter-inherited-folder <fd> <canary>");
+        return ExitCode::from(2);
+    };
+    let outcome = |result: std::io::Result<()>| match result {
+        Ok(()) => "ok".to_owned(),
+        Err(error) => error
+            .raw_os_error()
+            .map_or_else(|| error.to_string(), |number| number.to_string()),
+    };
+    // SAFETY: `fchdir` only reads `descriptor`; an unopened number fails with `EBADF`.
+    let entered = if unsafe { libc::fchdir(descriptor) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    };
+    println!("fchdir: {}", outcome(entered));
+    println!("canary: {}", outcome(std::fs::read(canary).map(drop)));
+    ExitCode::SUCCESS
 }
 
 #[cfg(target_os = "linux")]
@@ -1054,7 +1209,7 @@ fn run_probe(spec: &str) -> Result<bool, String> {
         // Existence, over the two operations that answer it. One verb per operation, because
         // they answer differently and a combined verb could not say which one leaked: denying
         // by default leaves `access` permitted, and `stat` distinguishes a refusal from an
-        // absence by errno alone. `containment/AGENTS.md` holds the measurement.
+        // absence by errno alone.
         "exists-access" => exists_access_probe(target)?,
         "exists-stat" => exists_stat_probe(target)?,
         // Setting a set-user-ID bit inside a granted write root. Unlike the super-user flag
@@ -1388,7 +1543,7 @@ fn exists_stat_probe(target: &str) -> Result<bool, String> {
 /// Set the BSD file flag `flag` on `target`, and report whether it stuck.
 ///
 /// Every inconclusive outcome is an `Err`, and the restore puts back the flag set the target
-/// arrived with. `containment/AGENTS.md` holds the rest.
+/// arrived with.
 #[cfg(target_os = "macos")]
 fn chflags_probe(target: &str, flag: libc::c_uint) -> Result<bool, String> {
     use std::os::macos::fs::MetadataExt as _;
@@ -1933,7 +2088,7 @@ fn privileged_outcome(call: &str, target: &str, result: i32) -> Result<bool, Str
 /// Set the mode bit `bit` on `target`, and report whether it stuck.
 ///
 /// The verdict is the stored bit rather than the return code, and every inconclusive outcome is an
-/// `Err`. `containment/AGENTS.md` holds the rest.
+/// `Err`.
 #[cfg(target_os = "macos")]
 fn chmod_bit_probe(target: &str, bit: libc::mode_t) -> Result<bool, String> {
     use std::os::unix::fs::MetadataExt as _;
@@ -1980,7 +2135,7 @@ fn chmod_bit_probe(target: &str, bit: libc::mode_t) -> Result<bool, String> {
 /// Change `target`'s group to one this process already belongs to, and report whether it stuck.
 ///
 /// The group moves and the owner does not, because that is the one ownership change DAC grants an
-/// ordinary caller. Every inconclusive outcome is an `Err`. `containment/AGENTS.md` holds the rest.
+/// ordinary caller. Every inconclusive outcome is an `Err`.
 #[cfg(target_os = "macos")]
 fn chown_probe(target: &str) -> Result<bool, String> {
     use std::os::unix::fs::MetadataExt as _;
@@ -2357,7 +2512,7 @@ const DENY_WRITE_ACL: &str =
 /// Put a deny-write access-control list on `target`, and report whether it stuck.
 ///
 /// The verdict is the stored list, on [`chmod_bit_probe`]'s reasoning, and every inconclusive
-/// outcome is an `Err`. `containment/AGENTS.md` holds the rest.
+/// outcome is an `Err`.
 #[cfg(target_os = "macos")]
 fn acl_probe(target: &str) -> Result<bool, String> {
     require_owned(target, "acl_set_file")?;

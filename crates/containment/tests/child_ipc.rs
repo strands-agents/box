@@ -51,9 +51,14 @@ fn launch(root: &Path, config: &ContainmentConfig, args: &[&str]) -> Output {
         .unwrap()
 }
 
+// A `skipping:` line is test-harness output.
+#[allow(clippy::print_stderr)]
 fn supported() -> bool {
-    if cfg!(all(target_os = "linux", not(target_arch = "aarch64"))) {
-        eprintln!("skipping: Linux containment requires ARM64");
+    if cfg!(all(
+        target_os = "linux",
+        not(any(target_arch = "aarch64", target_arch = "x86_64"))
+    )) {
+        eprintln!("skipping: Linux containment requires ARM64 or x86-64");
         return false;
     }
     #[cfg(target_os = "linux")]

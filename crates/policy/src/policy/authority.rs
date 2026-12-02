@@ -80,6 +80,8 @@ struct LiveAuthority {
     /// cannot ride the coarse `mcp:call` permit with its argument constraint unenforced. Empty
     /// until `finish_mcp_discovery` degrades, and empty again once a complete bundle installs.
     degraded_tools: BTreeSet<(String, String)>,
+    /// Whether an authored policy is installed; with none, log-only mode lets nothing through.
+    installed_policy: bool,
 }
 
 enum StagedAuthority<'a> {
@@ -91,6 +93,8 @@ pub(super) struct Authority {
     proposal: Mutex<Option<ProposalState>>,
     live: Mutex<LiveAuthority>,
     warnings: Vec<PolicyWarning>,
+    /// Whether a policy denial is recorded and let through instead of enforced.
+    log_only: bool,
 }
 
 impl Authority {
@@ -124,8 +128,10 @@ impl Authority {
                 readiness: Readiness::Ready,
                 pending_tools: BTreeSet::new(),
                 degraded_tools: BTreeSet::new(),
+                installed_policy: !sources.is_empty(),
             }),
             warnings,
+            log_only: false,
         })
     }
 
@@ -235,8 +241,10 @@ impl Authority {
                 readiness,
                 pending_tools,
                 degraded_tools: BTreeSet::new(),
+                installed_policy: !sources.is_empty(),
             }),
             warnings,
+            log_only: false,
         })
     }
 
@@ -292,6 +300,7 @@ impl Authority {
         live.readiness = Readiness::Ready;
         live.pending_tools = BTreeSet::new();
         live.degraded_tools.clear();
+        live.installed_policy = !sources.is_empty();
         drop(live);
         *proposal_guard = Some(proposed);
         Ok(())
@@ -483,8 +492,30 @@ impl Authority {
         Ok(servers.into_iter().collect())
     }
 
-    /// Decides through a ready live authority and denies every other state.
+    /// Let every later recorded policy denial through instead of enforcing it.
+    pub(super) fn set_log_only(&mut self) {
+        self.log_only = true;
+    }
+
+    /// Decides one request; in log-only mode, a recorded policy denial is let through.
     pub(super) fn decide(
+        &self,
+        governed: &GovernedBox,
+        principal: &Principal,
+        request: ActionRequest<'_>,
+    ) -> (Decision, Option<RequestId>) {
+        self.decide_as_authored(governed, principal, request)
+    }
+
+    /// Whether log-only mode applies to `live`: it is on, and an authored policy is installed, so
+    /// an absent policy still denies by default.
+    fn lets_denials_through(&self, live: &LiveAuthority) -> bool {
+        self.log_only && live.installed_policy
+    }
+
+    /// Decides through a ready live authority and denies every other state, under one hold of the
+    /// live lock, so a reload cannot change whether log-only mode applies mid-decision.
+    fn decide_as_authored(
         &self,
         governed: &GovernedBox,
         principal: &Principal,
@@ -516,13 +547,49 @@ impl Authority {
                         {
                             return (Decision::policy_pending(), None);
                         }
-                        live.engine.decide(governed, principal, request)
                     }
-                    Readiness::Ready => live.engine.decide(governed, principal, request),
+                    Readiness::Ready => {}
                 }
+                let (decision, request_id) = live.engine.decide(governed, principal, request);
+                (
+                    decision
+                        .unenforced_when(self.lets_denials_through(&live), request_id.is_some()),
+                    request_id,
+                )
             }
             Err(_) => (Decision::internal_fault(), None),
         }
+    }
+
+    #[cfg(feature = "experimental-idle-flush")]
+    pub(super) fn set_periodic_history(
+        &self,
+        max_events: u32,
+        max_interval: std::time::Duration,
+    ) -> Result<(), PolicyError> {
+        self.live
+            .lock()
+            .map_err(|_| PolicyError::Evaluation("policy authority lock poisoned".to_string()))?
+            .engine
+            .set_periodic_history(max_events, max_interval)
+    }
+
+    #[cfg(feature = "experimental-idle-flush")]
+    pub(super) fn flush_history(&self) -> Result<(), PolicyError> {
+        self.live
+            .lock()
+            .map_err(|_| PolicyError::Evaluation("policy authority lock poisoned".to_string()))?
+            .engine
+            .flush_history()
+    }
+
+    #[cfg(feature = "experimental-idle-flush")]
+    pub(super) fn flush_history_for_timer(&self) -> Result<(), PolicyError> {
+        self.live
+            .lock()
+            .map_err(|_| PolicyError::Evaluation("policy authority lock poisoned".to_string()))?
+            .engine
+            .flush_history_for_timer()
     }
 
     /// Records one outcome. The live authority always serves decisions (`Discovering` or `Ready`),
@@ -666,9 +733,11 @@ impl Authority {
                 rule: crate::RuleId::default_deny(),
                 attribution: Vec::new(),
                 resource: String::new(),
+                would_deny: None,
             },
-            // An explicit `forbid`, an internal fault, or an allow — enforce as decided.
-            other => other,
+            // An explicit `forbid`, an internal fault, or an allow — enforce as decided, unless
+            // log-only mode lets a recorded `forbid` through.
+            other => other.unenforced_when(self.lets_denials_through(&live), pending.is_some()),
         };
         // Only a call that goes on to the server owes a response.
         let pending = pending.filter(|_| decision.is_allow());
@@ -708,9 +777,20 @@ impl Authority {
                 readiness: Readiness::Ready,
                 pending_tools: BTreeSet::new(),
                 degraded_tools: BTreeSet::new(),
+                installed_policy: !sources.is_empty(),
             }),
             warnings: Vec::new(),
+            log_only: false,
         })
+    }
+
+    #[cfg(all(test, feature = "experimental-idle-flush"))]
+    pub(super) fn advance_clock(&self, seconds: i64) {
+        self.live
+            .lock()
+            .expect("test authority lock")
+            .engine
+            .advance_clock(seconds);
     }
 
     #[cfg(test)]
@@ -726,8 +806,10 @@ impl Authority {
                 readiness: Readiness::Ready,
                 pending_tools: BTreeSet::new(),
                 degraded_tools: BTreeSet::new(),
+                installed_policy: !sources.is_empty(),
             }),
             warnings: Vec::new(),
+            log_only: false,
         })
     }
 
@@ -1429,6 +1511,7 @@ fn is_inert(error: &PolicyError) -> bool {
         error,
         PolicyError::Spelling(_)
             | PolicyError::InputAcrossFamilies(_)
+            | PolicyError::MixedActionNamespaces(_)
             | PolicyError::SharedRuleId(_)
             | PolicyError::ReservedAction(_)
             | PolicyError::InertTemporalPermit(_)
@@ -1523,6 +1606,7 @@ permit(principal, action == Box::Action::"mcp:call", resource) when { context.in
                     path: "/v1",
                     body_bytes: 1,
                     intercepted: true,
+                    websocket: false,
                 }),
             )
             .1
@@ -1538,6 +1622,7 @@ permit(principal, action == Box::Action::"mcp:call", resource) when { context.in
             delivery: Delivery::Completed { bytes: 1 },
             status: Some(200),
             intercepted: true,
+            websocket: false,
         }
     }
 

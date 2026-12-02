@@ -13,9 +13,10 @@ The public API describes one complete request and applies it once:
 
 | Item | Role |
 |------|------|
-| `ContainmentConfig` | Complete validated request: path grants, network, process reach modes, and an explicit backend override. Fields are private, and the type *is* the wire format — it serializes itself, and each field that holds an invariant validates itself on load. |
+| `ContainmentConfig` | Complete validated request: path grants, selected incoming mount sources, network, process reach modes, and an explicit backend override. Fields are private, and the type *is* the wire format — it serializes itself, and each field that holds an invariant validates itself on load. |
 | `ContainmentConfig::allow` | Grant one `Operation` at one `Scope` on one path. A path needing read and write takes two calls. |
 | `ContainmentConfig::prepare_filesystem_path` / `allow_prepared` | Resolve a path's identity once, inspect it, then consume that same identity in a grant — the TOCTOU-free route for a path the caller must also use for something else. |
+| `ContainmentConfig::receive_mounts_from` | Select an already-opened directory for incoming Linux mounts. Retain its approved identity without adding access grants. Other platforms refuse this builder. |
 | `PreparedFilesystemPath` | Opaque existing path identity prepared once by containment. Callers read its canonical path and its kind, then consume it in a grant. |
 | `Operation`, `Scope` | The grant vocabulary: `Exec`/`Read`/`Write`/`Connect`/`Metadata` by `File`/`Dir`/`Root`. |
 | `Network`, and the signal, process-info, IPC and backend-override enums | Typed arguments for `ContainmentConfig` builders. |
@@ -68,9 +69,11 @@ Its waiting processes then close their copies.
 The macOS backend leaves this descriptor to the trampoline.
 The trampoline owns the completion protocol described below.
 
-The fourth argument, `native_filesystem_handoff`, reserves an optional Unix stream
-for native filesystem registration. This preparation does not implement that registration.
-Pass `None`. A supplied handoff returns `UnsupportedCapability` before backend selection.
+The fourth argument, `native_filesystem_handoff`, is an optional Unix stream to the
+trusted native filesystem monitor. On Linux, it transfers the notification listener
+and filesystem root, then waits for registration before the workload runs.
+Pass `None` when native filesystem checks are disabled.
+Builds without Linux native filesystem support refuse a supplied handoff.
 
 A successful `apply` returns `()`. Kernel enforcement remains active until the
 process exits and is inherited by child processes and across `exec`. There is no
@@ -79,14 +82,44 @@ the process or returns a `ContainmentError`. Treat every error as incomplete
 containment — terminate the process, do not execute the workload, and do not
 reuse the process.
 
+### Receive incoming Linux mounts from approved directories
+
+`ContainmentConfig::receive_mounts_from(path, &directory)` selects where the Linux sandbox
+receives filesystems mounted later. The caller must first approve the open `File` for that
+directory and supply its canonical absolute path. The builder retains a duplicate handle
+and refuses a path that no longer names that object. It adds no read, write, or execute grants.
+
+For example, after policy checks approve `approved_directory` and its canonical
+`approved_path`, add the selection to the process's existing configuration:
+
+```rust,ignore
+let config = config.receive_mounts_from(&approved_path, &approved_directory)?;
+```
+
+The directory must already be a dedicated mount point with an upstream connection.
+Its grants must cover the whole directory with read, write, and executable access; a covering
+parent grant is sufficient. Existing broad execution for tool processes can provide the
+execution coverage. Intersecting refusals and protected paths prevent setup.
+The backend preserves source restrictions and validates the connection before workload code runs.
+Future mounts retain the trusted publisher's options and contents; Box does not add restrictions
+to each arrival. See [the mount design](../../team/designs/0009-storage-mounts.md) for the supported
+source arrangement and the publisher's responsibilities.
+
+The selection and its required object identity travel in the configuration's `receiving_mounts`
+field. Loading rejects missing identities and changed directories. Keep the originating handles
+alive until the receiving process loads the configuration. The backend closes its source pins
+after verifying the completed mount view, before workload execution. No source descriptor or new
+readiness protocol is added to the trampoline interface. An omitted or empty selection keeps
+ordinary private-mount behavior. Other platforms reject nonempty selections.
+
 ### Grants describe access, not callers
 
 A grant is a path, one `Operation`, and one `Scope` — nothing about who asked for
 it. Backends render a grant by its cell, so the same `allow` call serves a
 composition layer and an ordinary caller alike, and no caller can obtain a
-widening it could not also write as a plain grant. This is also why there is one
-`apply` rather than one entry point per backend: a request that describes only
-access has nothing backend-specific left to dispatch on.
+widening it could not also write as a plain grant. Incoming mount selections are separate
+from these access grants. The single `apply` entry point selects the platform backend and
+refuses capabilities that the backend cannot support.
 
 **Nine cells are legal and six are refused by the vocabulary itself**, so no
 backend ever sees a pair it cannot render. `Exec` at `Dir` or `Root` is refused
@@ -108,6 +141,14 @@ validation can re-resolve it and prove it still lands on the same identity, whic
 is what closes the window between authorization and apply.
 
 ## macOS Profile
+
+`ContainmentConfig::allow_file_watching` permits lookup of `com.apple.FSEvents`.
+It defaults to off and is independent of `allow_runtime_services`.
+FSEvents can disclose denied names and event metadata, including outside the granted paths and
+from past events, as well as the host-wide event count and each volume's history identifier.
+A root process can also delete any volume's event history. The caller must disclose that cost
+when selecting it. Apart from that deletion, filesystem and other service rules do not change.
+Linux ignores this setting.
 
 The macOS backend always applies
 [`src/backend/macos/seatbelt-agent.sb`](src/backend/macos/seatbelt-agent.sb). The file is
@@ -305,6 +346,15 @@ through helper read/unlink, not for the workload lifetime. Only after apply
 succeeds does the trampoline install the target environment and execute the
 command in the same process.
 
+On Linux, serialized authorizing grants carry their recorded device, inode, and object type.
+An inode identifies one filesystem object on a device. Denials omit the identity field.
+Loading reopens each path and refuses an identity mismatch before applying the sandbox.
+Keep the originating `ContainmentConfig` alive through loading so its open references prevent reuse of the recorded object identifiers.
+Box retains this configuration for the launched process's lifetime.
+
+Older configurations can omit this identity field and bind the object when loaded.
+Older trampolines reject the added field. Use the library and trampoline from the same build.
+
 The caller finds `strands-box-contain-trampoline` beside its own executable and
 nowhere else; no configuration key names another path. The caller assumes its
 package or update channel installed the intended image, and this launch path does
@@ -343,9 +393,8 @@ The production facade selects on the platform and, on Linux, on the architecture
 | Linux, any other architecture | `ContainmentError::PlatformUnsupported`, carrying the reason. |
 | Windows and other targets | `ContainmentError::PlatformUnsupported`. |
 
-This table describes the standalone containment library. The Box application separately
-requires `EXPERIMENTAL_X86_SUPPORT=TRUE` before executing a command on Linux x86-64.
-See the [Box interface](../box/README.md#the-interface) for the startup opt-in.
+This table describes the standalone containment library. See the
+[Box interface](../box/README.md#the-interface) for application startup requirements.
 
 Landlock was considered as the Linux mechanism and rejected: it restricts the calling process in
 place and expresses no right that denies all network, which is the default mode, so a contained

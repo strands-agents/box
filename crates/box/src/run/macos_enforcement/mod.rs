@@ -64,6 +64,8 @@ unsafe extern "C" {
     fn box_es_set_process_mode(client: *mut c_void, pid: i32, mediated: bool) -> bool;
     fn box_es_stop(client: *mut c_void) -> i32;
     #[cfg(test)]
+    fn box_es_test_open(mode: u32, flags: u32, event: *mut RawEvent) -> bool;
+    #[cfg(test)]
     fn box_es_event_size() -> usize;
     #[cfg(test)]
     fn box_es_event_offset(field: usize) -> usize;
@@ -165,7 +167,12 @@ impl Plan {
                     add(&source, operation, "fs:read", false);
                 }
                 if event.flags & FREAD != 0 {
-                    add(&source, FsOperation::ReadContent, "fs:read", false);
+                    let operation = if event.mode & libc::S_IFMT as u32 == libc::S_IFDIR as u32 {
+                        FsOperation::Enumerate
+                    } else {
+                        FsOperation::ReadContent
+                    };
+                    add(&source, operation, "fs:read", false);
                 }
                 // FTRUNC can request a write even with a read-only descriptor.
                 if event.flags & (FWRITE | libc::O_TRUNC as u32) != 0 {
@@ -299,6 +306,8 @@ struct Context {
 }
 
 impl Context {
+    // `MACOS_FILE_DIAGNOSTIC` lines are a protocol the native filesystem tests read, not messages.
+    #[allow(clippy::print_stderr)]
     fn diagnostic(&self, event: &RawEvent, origin: &str, reason: &str) {
         let reported = |bytes: &[u8; 4096]| {
             path(bytes).ok().map(|value| {
@@ -409,9 +418,10 @@ impl Context {
                             &pending.decision,
                         )
                     } else {
-                        EffectiveDecision::enforcement_deny(
+                        EffectiveDecision::refused_check(
                             pending.action,
                             &pending.path,
+                            &pending.decision,
                             "native-filesystem-policy",
                             &refusal,
                         )
@@ -472,7 +482,8 @@ impl Context {
                     },
                     &error.to_string(),
                 );
-                eprintln!(
+                ::diagnostics::diag!(
+                    B0803,
                     "macOS file request denied: event={}, pid={}, supervisor={}, path={:?}: {error}",
                     event.kind,
                     event.pid,
@@ -582,7 +593,8 @@ impl FileMonitor {
         if client.is_null() {
             return Err(startup_error(error));
         }
-        eprintln!(
+        ::diagnostics::diag!(
+            B0804,
             "macOS file enforcement ready: five filesystem authorization events; deadline failures deny"
         );
         Ok(Self {
@@ -665,7 +677,7 @@ impl FileMonitor {
 impl Drop for FileMonitor {
     fn drop(&mut self) {
         if let Err(error) = self.stop() {
-            eprintln!("{error}");
+            ::diagnostics::diag!(B1001, "shutdown failed: {error}");
         }
     }
 }

@@ -24,18 +24,27 @@ async fn spawn_registered(
     configure_streams: impl FnOnce(&mut Command),
     own_terminal: bool,
     #[cfg(target_os = "linux")] relay_control: Option<&std::os::unix::net::UnixStream>,
-    #[cfg(all(target_os = "macos", feature = "native-filesystem-policy"))] registration: Option<
-        crate::run::macos_enforcement::Registration,
-    >,
+    #[cfg(any(
+        all(target_os = "macos", feature = "native-filesystem-policy"),
+        all(target_os = "linux", feature = "native-filesystem-policy")
+    ))]
+    registration: Option<crate::run::native_enforcement::Registration>,
 ) -> Result<(ProcessGroup, Trampoline), BoxError> {
     #[cfg_attr(
-        not(all(target_os = "macos", feature = "native-filesystem-policy")),
+        not(any(
+            all(target_os = "macos", feature = "native-filesystem-policy"),
+            all(target_os = "linux", feature = "native-filesystem-policy")
+        )),
         allow(unused_mut)
     )]
     let (mut command, mut trampoline) = trampoline::command(
         trampoline::Launch {
-            #[cfg(all(target_os = "macos", feature = "native-filesystem-policy"))]
-            hold_for_registration: registration.is_some(),
+            #[cfg(any(
+                all(target_os = "macos", feature = "native-filesystem-policy"),
+                all(target_os = "linux", feature = "native-filesystem-policy")
+            ))]
+            hold_for_registration: registration.is_some()
+                && (cfg!(target_os = "macos") || boundary.native_filesystem_policy()),
             config_path: boundary.containment_config(),
             config_file: boundary.containment_config_file(),
             config_sha256: boundary.containment_digest(),
@@ -56,10 +65,19 @@ async fn spawn_registered(
         boundary.installation(),
     )?;
     configure_streams(&mut command);
-    #[cfg(all(target_os = "macos", feature = "native-filesystem-policy"))]
+    #[cfg(any(
+        all(target_os = "macos", feature = "native-filesystem-policy"),
+        all(target_os = "linux", feature = "native-filesystem-policy")
+    ))]
     let gate = trampoline.take_launch_gate();
-    #[cfg(all(target_os = "macos", feature = "native-filesystem-policy"))]
-    if registration.is_some() != gate.is_some() {
+    #[cfg(any(
+        all(target_os = "macos", feature = "native-filesystem-policy"),
+        all(target_os = "linux", feature = "native-filesystem-policy")
+    ))]
+    if (registration.is_some()
+        && (cfg!(target_os = "macos") || boundary.native_filesystem_policy()))
+        != gate.is_some()
+    {
         return Err(SuperviseError::Control {
             reason: "native launch gate and registration disagree".into(),
         }
@@ -76,7 +94,10 @@ async fn spawn_registered(
             .map_err(|source| SuperviseError::Spawn { source })?;
     }
     #[cfg_attr(
-        not(all(target_os = "macos", feature = "native-filesystem-policy")),
+        not(any(
+            all(target_os = "macos", feature = "native-filesystem-policy"),
+            all(target_os = "linux", feature = "native-filesystem-policy")
+        )),
         allow(unused_mut)
     )]
     let mut group = ProcessGroup::spawn_with_terminal(command, own_terminal).await?;
@@ -101,7 +122,20 @@ async fn spawn_registered(
         };
         if let Some(reason) = error {
             let _ = group.stop().await;
-            return Err(SuperviseError::Control { reason }.into());
+            return Err(SuperviseError::Native { reason }.into());
+        }
+    }
+    #[cfg(all(target_os = "linux", feature = "native-filesystem-policy"))]
+    if let (Some(gate), Some(registration)) = (gate, registration) {
+        let result = tokio::task::spawn_blocking(move || gate.release_native(registration)).await;
+        let error = match result {
+            Ok(Ok(())) => None,
+            Ok(Err(error)) => Some(error.to_string()),
+            Err(error) => Some(error.to_string()),
+        };
+        if let Some(reason) = error {
+            let _ = group.stop().await;
+            return Err(SuperviseError::Native { reason }.into());
         }
     }
     Ok((group, trampoline))
@@ -418,12 +452,16 @@ pub(crate) struct Contained {
 impl Contained {
     /// Spawn the workload in its own process group, holding the foreground
     /// terminal so job control and Ctrl-C behave as they would outside the box.
+    ///
+    /// `launched` runs once the workload's `exec` succeeded inside its containment. A containment
+    /// or `exec` failure never calls it.
     pub(crate) async fn spawn(
         boundary: Boundary,
         layout: &BoxRoot,
         hosted: crate::run::hosted::HostedBox,
         terminal: Option<std::fs::File>,
         signals: Option<Signals>,
+        launched: impl FnOnce() + Send + 'static,
     ) -> Result<Self, BoxError> {
         Self::spawn_with(
             boundary,
@@ -433,6 +471,7 @@ impl Contained {
             true,
             terminal,
             signals,
+            launched,
         )
         .await
     }
@@ -452,7 +491,9 @@ impl Contained {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let signals = Signals::listen()?;
+        let mut signals = Signals::listen()?;
+        // Tests share the host's process-wide signal handlers.
+        signals.restore_default = false;
         let group = ProcessGroup::spawn(command).await?;
 
         Ok(Self {
@@ -470,6 +511,7 @@ impl Contained {
     }
 
     /// The one spawn body. `stdio` supplies stdin and stdout; stderr is always inherited.
+    #[allow(clippy::too_many_arguments)]
     async fn spawn_with(
         boundary: Boundary,
         layout: &BoxRoot,
@@ -478,6 +520,7 @@ impl Contained {
         claim_terminal: bool,
         terminal: Option<std::fs::File>,
         signals: Option<Signals>,
+        launched: impl FnOnce() + Send + 'static,
     ) -> Result<Self, BoxError> {
         // The relay's control socket must exist before the trampoline is spawned,
         // because the trampoline sends its listening descriptor over it during
@@ -491,7 +534,7 @@ impl Contained {
             #[cfg(target_os = "macos")]
             refuse_a_held_workload_port(workload_port)?;
             let listener = std::net::TcpListener::bind(address).map_err(|source| {
-                crate::error::SuperviseError::Control {
+                crate::error::SuperviseError::Ingress {
                     reason: format!("binding the ingress {address}: {source}"),
                 }
             })?;
@@ -504,8 +547,9 @@ impl Contained {
             (ingress_connection_limit() / ingress.len()).max(1)
         };
         for (_, address, workload_port) in &ingress {
-            eprintln!(
-                "strands-box: [ingress] {address} is relayed to the agent's port \
+            ::diagnostics::diag!(
+                B0701,
+                "[ingress] {address} is relayed to the agent's port \
                  {workload_port}, at most {limit} callers at once"
             );
         }
@@ -519,7 +563,9 @@ impl Contained {
             signals.restore_default = false;
         }
         #[cfg(unix)]
-        let diagnostics = if own_terminal || std::io::stderr().is_terminal() {
+        // Core holds its messages only while they would reach a terminal; a caller that points
+        // stderr at a pipe reads them live.
+        let diagnostics = if ::diagnostics::stderr().is_terminal() {
             Some(
                 crate::run::diagnostics::Diagnostics::capture()
                     .map_err(|source| SuperviseError::Diagnostics { source })?,
@@ -549,7 +595,7 @@ impl Contained {
             }
             None => (stdio(), stdio(), stderr),
         };
-        let (mut group, trampoline) = spawn_registered(
+        let (mut group, mut trampoline) = spawn_registered(
             &boundary,
             layout,
             |command| {
@@ -558,7 +604,10 @@ impl Contained {
             own_terminal,
             #[cfg(target_os = "linux")]
             Some(&relay_child_side),
-            #[cfg(all(target_os = "macos", feature = "native-filesystem-policy"))]
+            #[cfg(any(
+                all(target_os = "macos", feature = "native-filesystem-policy"),
+                all(target_os = "linux", feature = "native-filesystem-policy")
+            ))]
             hosted.native_registration(),
         )
         .await?;
@@ -640,12 +689,24 @@ impl Contained {
                 if let Some(mut terminal) = terminal {
                     let _ = terminal.restore();
                 }
-                return Err(crate::error::SuperviseError::Control {
+                return Err(crate::error::SuperviseError::Ingress {
                     reason: format!("starting the ingress relay: {error}"),
                 }
                 .into());
             }
         };
+
+        // The one reader of the setup status, started once per spawn.
+        #[cfg(unix)]
+        if let Err(error) = trampoline.watch_launch(launched) {
+            let _ = group.stop().await;
+            if let Some(mut terminal) = terminal {
+                let _ = terminal.restore();
+            }
+            return Err(error.into());
+        }
+        #[cfg(not(unix))]
+        drop(launched);
 
         Ok(Self {
             group,
@@ -685,12 +746,13 @@ impl Contained {
             let _ = self.group.stop().await;
         }
         let termination_result = self.group.release().await;
-        let native_result = self.hosted.stop_native();
         // A piped run never claimed the terminal, so there is nothing to give back.
         let terminal_result = match self.terminal.as_mut() {
             Some(terminal) => terminal.restore(),
             None => Ok(()),
         };
+        let _shutdown_signals = self.signals.arm_shutdown();
+        let shutdown_result = self.hosted.shutdown();
         let setup_result = self.trampoline.setup_failure();
         #[cfg(unix)]
         let diagnostics_result = match self.diagnostics.as_mut() {
@@ -707,16 +769,18 @@ impl Contained {
         // including the failures before a `HostedBox` exists. A run that ends in an error still
         // keeps its records, because this collector outlives the `?`-returns below.
 
-        let status = match completion {
-            Completion::Workload(result) => result?,
-            Completion::Hosted(failure) => return Err(failure),
-        };
-        termination_result?;
-        native_result?;
-        terminal_result?;
-        #[cfg(unix)]
-        diagnostics_result?;
-        contained_exit_code(status, setup_result)
+        let outcome = (|| {
+            let status = match completion {
+                Completion::Workload(result) => result?,
+                Completion::Hosted(failure) => return Err(failure),
+            };
+            termination_result?;
+            terminal_result?;
+            #[cfg(unix)]
+            diagnostics_result?;
+            contained_exit_code(status, setup_result)
+        })();
+        crate::run::hosted::with_shutdown(outcome, shutdown_result)
     }
 }
 
@@ -751,7 +815,7 @@ struct LaunchedLeaf {
 impl LeafBox {
     /// Build the trampoline, spawn the contained child in its own process group, and — on Linux —
     /// start the netns relays held for the child's lifetime. `stdin`/`stdout`/`stderr` are the
-    /// child's stdio: the buffered run pipes stdout/stderr and nulls stdin; the streaming spawn
+    /// child's stdio: the buffered run pipes stdout/stderr, and pipes stdin or nulls it; the streaming spawn
     /// pipes stdin/stdout for the JSON-RPC session and nulls stderr.
     async fn launch_contained(
         boundary: &Boundary,
@@ -759,9 +823,11 @@ impl LeafBox {
         stdin: Stdio,
         stdout: Stdio,
         stderr: Stdio,
-        #[cfg(all(target_os = "macos", feature = "native-filesystem-policy"))] registration: Option<
-            crate::run::macos_enforcement::Registration,
-        >,
+        #[cfg(any(
+            all(target_os = "macos", feature = "native-filesystem-policy"),
+            all(target_os = "linux", feature = "native-filesystem-policy")
+        ))]
+        registration: Option<crate::run::native_enforcement::Registration>,
     ) -> Result<LaunchedLeaf, BoxError> {
         // The relay's control socket must exist before the trampoline is spawned, because the
         // trampoline sends its listening descriptor over it during containment setup.
@@ -779,7 +845,10 @@ impl LeafBox {
             false,
             #[cfg(target_os = "linux")]
             Some(&relay_child_side),
-            #[cfg(all(target_os = "macos", feature = "native-filesystem-policy"))]
+            #[cfg(any(
+                all(target_os = "macos", feature = "native-filesystem-policy"),
+                all(target_os = "linux", feature = "native-filesystem-policy")
+            ))]
             registration,
         )
         .await?;
@@ -829,12 +898,16 @@ impl LeafBox {
     pub(crate) async fn run(
         boundary: Boundary,
         layout: &BoxRoot,
-        #[cfg(all(target_os = "macos", feature = "native-filesystem-policy"))] registration: Option<
-            crate::run::macos_enforcement::Registration,
-        >,
+        stdin: Option<std::os::fd::OwnedFd>,
+        #[cfg(any(
+            all(target_os = "macos", feature = "native-filesystem-policy"),
+            all(target_os = "linux", feature = "native-filesystem-policy")
+        ))]
+        registration: Option<crate::run::native_enforcement::Registration>,
     ) -> Result<CapturedLeaf, BoxError> {
         // Captured, so the bytes come back to the Shell and leave through its own streams. stdin is
-        // null: a leaf binary reads no stdin, and one that blocked would hold the Call to its deadline.
+        // the read end of the pipe the Shell feeds, or null when the command has none.
+        let child_stdin = stdin.map_or_else(Stdio::null, Stdio::from);
         let LaunchedLeaf {
             mut group,
             mut trampoline,
@@ -843,14 +916,16 @@ impl LeafBox {
         } = Self::launch_contained(
             &boundary,
             layout,
-            Stdio::null(),
+            child_stdin,
             Stdio::piped(),
             Stdio::piped(),
-            #[cfg(all(target_os = "macos", feature = "native-filesystem-policy"))]
+            #[cfg(any(
+                all(target_os = "macos", feature = "native-filesystem-policy"),
+                all(target_os = "linux", feature = "native-filesystem-policy")
+            ))]
             registration,
         )
         .await?;
-
         // The boundary keeps all launch inputs alive until the child exits.
         trampoline.close_setup_writer();
         let output = group.wait_with_output().await;
@@ -880,9 +955,11 @@ impl LeafBox {
     pub(crate) async fn spawn_streaming(
         boundary: Boundary,
         layout: &BoxRoot,
-        #[cfg(all(target_os = "macos", feature = "native-filesystem-policy"))] registration: Option<
-            crate::run::macos_enforcement::Registration,
-        >,
+        #[cfg(any(
+            all(target_os = "macos", feature = "native-filesystem-policy"),
+            all(target_os = "linux", feature = "native-filesystem-policy")
+        ))]
+        registration: Option<crate::run::native_enforcement::Registration>,
     ) -> Result<StreamingLeaf, BoxError> {
         // stderr is piped, not nulled: a containment setup failure must carry the trampoline's own
         // message as `detail`, the same reason the buffered `run` path reports. On success the
@@ -900,7 +977,10 @@ impl LeafBox {
             Stdio::piped(),
             Stdio::piped(),
             Stdio::piped(),
-            #[cfg(all(target_os = "macos", feature = "native-filesystem-policy"))]
+            #[cfg(any(
+                all(target_os = "macos", feature = "native-filesystem-policy"),
+                all(target_os = "linux", feature = "native-filesystem-policy")
+            ))]
             registration,
         )
         .await?;
@@ -1017,13 +1097,52 @@ fn trampoline_message(stderr: &[u8]) -> Option<String> {
     // Containment's MissingReads caps its reason at 6000 bytes, leaving room for error framing.
     const MAXIMUM_CHARACTERS: usize = 8192;
     let text = String::from_utf8_lossy(stderr);
-    let start = text
+    let starts: Vec<usize> = text
         .match_indices(PREFIX)
         .filter(|(offset, _)| *offset == 0 || text.as_bytes()[offset - 1] == b'\n')
-        .last()
-        .map(|(offset, _)| offset + PREFIX.len());
+        .map(|(offset, _)| offset)
+        .collect();
+    // A supervisor that reads end-of-file after a failed setup can write last, so the setup
+    // failure's own message wins over a later trampoline line.
+    let setup_failure = |start: &&usize| {
+        matches!(
+            ::diagnostics::parse(text[**start..].lines().next().unwrap_or_default()),
+            ::diagnostics::Line::Message(message)
+                if message.code == Some(::diagnostics::Code::H0401)
+        )
+    };
+    let start = starts
+        .iter()
+        .rev()
+        .find(setup_failure)
+        .or(starts.last())
+        .copied();
     let message = match start {
-        Some(start) => text[start..].trim(),
+        // The detail is the text after the trampoline's severity and code, with the indented lines
+        // that belong to it.
+        Some(start) => {
+            let block = &text[start..];
+            let line = block.lines().next().unwrap_or_default();
+            match ::diagnostics::parse(line) {
+                ::diagnostics::Line::Message(message) => {
+                    // The message text is the end of its first line.
+                    let first = &block[line.len() - message.text.len()..];
+                    let end = first
+                        .match_indices('\n')
+                        .map(|(offset, _)| offset + 1)
+                        .find(|next| {
+                            first[*next..]
+                                .chars()
+                                .next()
+                                .is_some_and(|c| c != ' ' && c != '\t')
+                        })
+                        .unwrap_or(first.len());
+                    &first[..end]
+                }
+                _ => &block[PREFIX.len()..],
+            }
+            .trim()
+        }
         None => text
             .lines()
             .rev()
@@ -1107,6 +1226,35 @@ impl Signals {
         }
     }
 
+    /// Temporarily arm forced interruption for a run that owns its termination signals.
+    fn arm_shutdown(&self) -> ShutdownSignals {
+        let mut guard = ShutdownSignals::default();
+        #[cfg(unix)]
+        if self.restore_default {
+            let signals = [
+                Some(libc::SIGINT),
+                Some(libc::SIGTERM),
+                self.hangup.as_ref().map(|_| libc::SIGHUP),
+            ];
+            for signal in signals.into_iter().flatten() {
+                // SAFETY: zeroed storage is a valid action with no flags.
+                let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+                action.sa_sigaction = libc::SIG_DFL;
+                // SAFETY: action owns initialized storage for the signal mask.
+                unsafe { libc::sigemptyset(&mut action.sa_mask) };
+                let mut previous = std::mem::MaybeUninit::uninit();
+                // SAFETY: a valid signal and action atomically replace and save the old disposition.
+                if unsafe { libc::sigaction(signal, &action, previous.as_mut_ptr()) } == 0 {
+                    // SAFETY: a successful sigaction initialized the complete previous action.
+                    guard
+                        .previous
+                        .push((signal, unsafe { previous.assume_init() }));
+                }
+            }
+        }
+        guard
+    }
+
     /// Wait for the leader, forwarding `SIGINT` to its group and stopping the group on `SIGTERM`
     /// or `SIGHUP`.
     async fn wait_forwarding(&mut self, group: &mut ProcessGroup) -> Result<ExitStatus, BoxError> {
@@ -1149,6 +1297,23 @@ fn is_ignored(signal: libc::c_int) -> bool {
         let mut current: libc::sigaction = std::mem::zeroed();
         libc::sigaction(signal, std::ptr::null(), &mut current) == 0
             && current.sa_sigaction == libc::SIG_IGN
+    }
+}
+
+/// The termination signal actions to restore when hosted cleanup finishes or unwinds.
+#[derive(Default)]
+struct ShutdownSignals {
+    #[cfg(unix)]
+    previous: Vec<(libc::c_int, libc::sigaction)>,
+}
+
+impl Drop for ShutdownSignals {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        for (signal, action) in &self.previous {
+            // SAFETY: each complete action was saved for this signal before cleanup began.
+            unsafe { libc::sigaction(*signal, action, std::ptr::null_mut()) };
+        }
     }
 }
 
@@ -1223,7 +1388,7 @@ fn refuse_a_held_workload_port(port: u16) -> Result<(), BoxError> {
     let address = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
     if std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_millis(200)).is_ok()
     {
-        return Err(crate::error::SuperviseError::Control {
+        return Err(crate::error::SuperviseError::Ingress {
             reason: format!(
                 "the agent's port {port} already has a listener at {address}; another process \
                  holds it, so the ingress relay would reach that process and not the agent"
@@ -1274,6 +1439,49 @@ mod tests {
             "the failure names the library and the binary: {text}"
         );
         assert!(trampoline_message(b"").is_none());
+        let coded = b"strands-box: note[B0201]: [tool.cargo] runs /usr/bin/app\n\
+            strands-box-contain-trampoline: error[H0401]: containment apply failed: '/usr/bin/app' \
+            needs the shared library 'libnope.so.1'\n";
+        assert_eq!(
+            trampoline_message(coded).as_deref(),
+            Some(
+                "containment apply failed: '/usr/bin/app' needs the shared library 'libnope.so.1'"
+            ),
+            "the detail leaves out the trampoline's severity and code"
+        );
+    }
+
+    /// **A setup failure keeps its reason when the query supervisor writes after it.**
+    #[test]
+    fn a_setup_failure_wins_over_a_later_supervisor_line() {
+        use ::diagnostics::{Code, Kind, Source, text};
+        let setup = text(
+            Source::ContainTrampoline,
+            Kind::Coded(Code::H0401),
+            format_args!(
+                "apply failed: 2 dependencies lack read access\nDependency: /vendor/codec"
+            ),
+        );
+        let supervisor = text(
+            Source::ContainTrampoline,
+            Kind::Coded(Code::H0502),
+            format_args!("filesystem query supervisor failed: unexpected end of file"),
+        );
+        for stderr in [
+            format!("{setup}{supervisor}"),
+            format!("{supervisor}{setup}"),
+        ] {
+            assert_eq!(
+                trampoline_message(stderr.as_bytes()).as_deref(),
+                Some("apply failed: 2 dependencies lack read access\n  Dependency: /vendor/codec"),
+                "{stderr}"
+            );
+        }
+        assert_eq!(
+            trampoline_message(supervisor.as_bytes()).as_deref(),
+            Some("filesystem query supervisor failed: unexpected end of file"),
+            "with no setup failure the last trampoline line is the reason"
+        );
     }
 
     #[test]
@@ -1462,6 +1670,112 @@ mod tests {
             signals.hangup.is_none(),
             "an ignored SIGHUP gets no listener"
         );
+    }
+
+    #[tokio::test]
+    async fn teardown_respects_signal_ownership_and_ignored_hangup() {
+        const CHILD: &str = "STRANDS_BOX_TEST_TEARDOWN_SIGNALS";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "run::contain::supervise::tests::teardown_respects_signal_ownership_and_ignored_hangup",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .expect("run the signal-disposition control in a subprocess");
+            assert!(output.status.success(), "{output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stdout)
+                    .contains("teardown signal controls completed"),
+                "the subprocess must execute the control: {output:?}"
+            );
+            return;
+        }
+        let _signals = SIGNALS.lock().await;
+        let read_action = |signal| {
+            // SAFETY: initialized storage and a null action only read the signal disposition.
+            let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+            assert_eq!(
+                unsafe { libc::sigaction(signal, std::ptr::null(), &mut action) },
+                0
+            );
+            action
+        };
+        let assert_action = |actual: &libc::sigaction, expected: &libc::sigaction| {
+            assert_eq!(actual.sa_sigaction, expected.sa_sigaction);
+            assert_eq!(actual.sa_flags, expected.sa_flags);
+            for signal in [
+                libc::SIGINT,
+                libc::SIGTERM,
+                libc::SIGHUP,
+                libc::SIGUSR1,
+                libc::SIGUSR2,
+            ] {
+                // SAFETY: both masks came from successful sigaction calls.
+                assert_eq!(
+                    unsafe { libc::sigismember(&actual.sa_mask, signal) },
+                    unsafe { libc::sigismember(&expected.sa_mask, signal) }
+                );
+            }
+        };
+        for (restore_default, has_hangup) in
+            [(true, true), (true, false), (false, true), (false, false)]
+        {
+            let mut signals = Signals::listen().unwrap();
+            signals.restore_default = restore_default;
+            signals.hangup = has_hangup.then(|| {
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).unwrap()
+            });
+            let watched = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
+            let previous = watched.map(read_action);
+            for signal in watched {
+                // SAFETY: initialized action storage is filled before installing it for a valid signal.
+                let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+                action.sa_sigaction = libc::SIG_IGN;
+                action.sa_flags = libc::SA_RESTART;
+                unsafe {
+                    assert_eq!(libc::sigemptyset(&mut action.sa_mask), 0);
+                    assert_eq!(libc::sigaddset(&mut action.sa_mask, libc::SIGUSR1), 0);
+                    assert_eq!(libc::sigaddset(&mut action.sa_mask, libc::SIGUSR2), 0);
+                    assert_eq!(libc::sigaction(signal, &action, std::ptr::null_mut()), 0);
+                }
+            }
+            let expected = watched.map(read_action);
+            let observed = {
+                let _shutdown_signals = signals.arm_shutdown();
+                watched.map(read_action)
+            };
+            let restored = watched.map(read_action);
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _shutdown_signals = signals.arm_shutdown();
+                std::panic::resume_unwind(Box::new(()));
+            }));
+            let restored_after_unwind = watched.map(read_action);
+            for (signal, action) in watched.into_iter().zip(&previous) {
+                // SAFETY: restore the action saved for this signal in the isolated subprocess.
+                assert_eq!(
+                    unsafe { libc::sigaction(signal, action, std::ptr::null_mut()) },
+                    0
+                );
+            }
+            assert!(unwound.is_err());
+            for (index, signal) in watched.into_iter().enumerate() {
+                let armed = restore_default && (signal != libc::SIGHUP || has_hangup);
+                assert_eq!(
+                    observed[index].sa_sigaction,
+                    if armed { libc::SIG_DFL } else { libc::SIG_IGN },
+                    "signal={signal}, restore_default={restore_default}, has_hangup={has_hangup}"
+                );
+                if !armed {
+                    assert_action(&observed[index], &expected[index]);
+                }
+                assert_action(&restored[index], &expected[index]);
+                assert_action(&restored_after_unwind[index], &expected[index]);
+            }
+        }
+        println!("teardown signal controls completed");
     }
 
     #[tokio::test]

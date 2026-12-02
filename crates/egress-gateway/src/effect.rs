@@ -146,6 +146,8 @@ pub enum EffectAttempt<'a> {
         mcp: Option<McpFrame<'a>>,
         /// The actual endpoint and protocol session for `mcp`, without exposing the request query.
         mcp_source: Option<McpSource<'a>>,
+        /// Whether this is a WebSocket handshake, which `websocket:connect` decides.
+        websocket: bool,
     },
     /// Returning one serialized, governed HTTP response to the workload.
     ResponseRelease {

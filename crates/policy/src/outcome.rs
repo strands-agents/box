@@ -108,6 +108,8 @@ pub enum Outcome<'a> {
         status: Option<u16>,
         /// Whether the gateway decrypted a TLS exchange. `false` for plain HTTP.
         intercepted: bool,
+        /// Whether this is a WebSocket handshake, which `websocket:connect` decides.
+        websocket: bool,
     },
     /// A resolved command line finished (`shell:exec::response`).
     ///
@@ -243,6 +245,12 @@ impl McpReply {
         "cancelled",
         "indeterminate",
     ];
+
+    /// The value as `output.reply` records it, which is also how a log record spells it.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        self.eid()
+    }
 
     /// The value as `output.reply` records it.
     pub(crate) fn eid(self) -> &'static str {

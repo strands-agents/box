@@ -30,6 +30,9 @@
 //! is the capability MCP would need: one program, many calls, state surviving between them. If
 //! that holds, the abstraction can carry a session-oriented protocol later.
 
+// The measurement line a test helper writes to stderr is test output, not a Box Core message.
+#![allow(clippy::disallowed_methods)]
+
 use std::io::Write as _;
 use std::process::{Child, Output, Stdio};
 use std::sync::mpsc;
@@ -67,7 +70,10 @@ fn stderr(output: &Output) -> String {
 fn assert_workload_launched(output: &Output, what: &str) {
     let stderr = stderr(output);
     assert!(
-        !stderr.contains("strands-box: error:"),
+        !stderr.lines().any(|line| {
+            matches!(diagnostics::parse(line), diagnostics::Line::Message(message)
+                if message.severity == diagnostics::Severity::Error)
+        }),
         "the run never reached its workload, so {what} measured nothing: {stderr}"
     );
 }
@@ -286,6 +292,165 @@ permit(principal, action == Box::Action::"fs:read", resource);
     assert!(
         stdout(&tool).contains("tool=[]"),
         "the agent's `env` must not reach a tool: {tool:?}"
+    );
+}
+
+/// A box whose one tool, `probe`, is a link to the host `bash` that also reads `reads`, with `extra`
+/// in its configuration.
+fn stdin_probe_box(
+    name: &str,
+    reads: &[&std::path::Path],
+    extra: &str,
+) -> (Configured, tempfile::TempDir) {
+    let links = fixture::short_temporary_home();
+    let bash = std::path::Path::new("/bin/bash")
+        .canonicalize()
+        .expect("bash exists");
+    std::os::unix::fs::symlink(&bash, links.path().join("probe")).expect("a link to bash");
+    let directory = links.path().display();
+    let reads = std::iter::once(links.path())
+        .chain(reads.iter().copied())
+        .map(|path| format!("{:?}", path.display().to_string()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let policy = format!(
+        r#"
+permit(principal == Box::Agent::"self", action == Box::Action::"shell:exec", resource);
+permit(principal == Box::Agent::"self", action == Box::Action::"shell:spawn", resource)
+when {{ context.input.program == "{directory}/probe" }};
+permit(principal, action == Box::Action::"fs:read", resource);
+"#
+    );
+    let box_ = Request::with_config(
+        name,
+        &policy,
+        &format!(
+            "[tool.probe]\ncommand = [\"{directory}/probe\"]\n\
+             [tool.probe.filesystem]\nread = [{reads}]\n{extra}"
+        ),
+    )
+    .agent_read(&[links.path()])
+    .expect();
+    (box_, links)
+}
+
+/// **A host binary whose alias has no stdin gets `/dev/null`, not an empty pipe.**
+#[test]
+fn a_host_binary_whose_alias_has_no_stdin_gets_dev_null() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    // `perl -p STDIN` tests the descriptor itself; a path under `/dev/fd` is not granted in a box.
+    // A Linux leaf sees only its grants, so the probe is granted the canonical `perl`.
+    let perl = std::path::Path::new("/usr/bin/perl")
+        .canonicalize()
+        .expect("perl exists");
+    let (box_, links) = stdin_probe_box("prog-stdin-null", &[&perl], "");
+    let script = links.path().join("kind.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "exec {} -e 'print((-p STDIN) ? q(pipe) : q(other))'\n",
+            perl.display()
+        ),
+    )
+    .expect("write the stdin kind script");
+    let probe = format!("{}/probe {}", links.path().display(), script.display());
+    for attempt in 0..5 {
+        let output = box_.bash(&format!("zsh -c '{probe}' </dev/null"));
+        assert_workload_launched(&output, "the stdin kind probe");
+        assert_eq!(
+            stdout(&output),
+            "other",
+            "attempt {attempt}: an alias with no stdin must give no pipe: {output:?}"
+        );
+    }
+    let piped = box_.bash(&format!("printf x | zsh -c '{probe}'"));
+    assert_eq!(
+        stdout(&piped),
+        "pipe",
+        "a piped payload must still arrive as a pipe: {piped:?}"
+    );
+}
+
+/// **A host binary reads the stdin piped to the alias**, which is how an exec-form harness hook
+/// gets its event payload: `{"command": "zsh", "args": ["-c", "/path/to/hook"]}`.
+#[test]
+fn a_host_binary_reads_the_stdin_piped_to_the_alias() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let (box_, links) = stdin_probe_box("prog-stdin-binary", &[], "");
+    let directory = links.path().display();
+
+    let output = box_.bash(&format!(
+        r#"printf '{{"hook_event_name":"PreToolUse"}}' | zsh -c '{directory}/probe -c "IFS= read -r X; printf payload=[%s] \"\$X\""'; printf "|status=%s" "$?""#
+    ));
+    assert_workload_launched(&output, "the stdin probe");
+    assert!(
+        stdout(&output).contains(r#"payload=[{"hook_event_name":"PreToolUse"}]|status=0"#),
+        "the host binary must read the payload piped to the alias: {output:?}"
+    );
+}
+
+/// **A host binary that fills its stdout pipe before it reads stdin still gets all its input.**
+#[test]
+fn a_host_binary_that_writes_before_it_reads_gets_all_its_input() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let (box_, links) = stdin_probe_box(
+        "prog-stdin-write-first",
+        &[],
+        "[limits.shell]\nmax_stdin = 262144\nmax_output = 0\ntimeout = 15\n",
+    );
+    let directory = links.path().display();
+
+    let started = Instant::now();
+    let output = box_.bash(&format!(
+        r#"printf '%0200000d' 0 | zsh -c '{directory}/probe -c "printf %0200000d 0; IFS= read -r -d \"\" X; printf \"|read=%s\" \"\${{#X}}\""'; printf "|status=%s" "$?""#
+    ));
+    assert_workload_launched(&output, "the stdin probe that writes first");
+    let text = stdout(&output);
+    assert!(
+        text.ends_with("|read=200000|status=0"),
+        "the binary must read every input byte after it writes: {}",
+        &text[text.len().saturating_sub(200)..]
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "the input must not wait for the output: {:?}",
+        started.elapsed()
+    );
+}
+
+/// **A host binary that reads no stdin is not held by it**, even when the input is more than the
+/// pipe to the binary holds.
+#[test]
+fn a_host_binary_that_reads_no_stdin_is_not_held_by_it() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let (box_, links) = stdin_probe_box(
+        "prog-stdin-unread",
+        &[],
+        "[limits.shell]\nmax_stdin = 262144\n",
+    );
+    let directory = links.path().display();
+
+    let started = Instant::now();
+    let output = box_.bash(&format!(
+        r#"printf '%0200000d' 0 | zsh -c '{directory}/probe -c "printf done"'; printf "|status=%s" "$?""#
+    ));
+    assert_workload_launched(&output, "the stdin probe that reads nothing");
+    assert!(
+        stdout(&output).contains("done|status=0"),
+        "a binary that reads no stdin must still exit normally: {output:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "the unread input must not hold the call to its deadline: {:?}",
+        started.elapsed()
     );
 }
 
@@ -593,42 +758,48 @@ zsh -c 'cat {box_home}/shared/w1.txt {box_home}/shared/w2.txt {box_home}/shared/
 /// A program the box never saw behaves like a Unix program.
 ///
 /// Every other test here exercises builtins Strands Shell implements. This one runs a script
-/// the *test* creates on the host, inside the box's mount, so the box has no knowledge of it — the
-/// closest reachable thing to "a fake command". It checks the parts an agent harness depends on: a
-/// shebang, an argument, stdout and stderr kept separate, and the tool's own exit code.
+/// the *test* creates on the host, inside the box's mount, as a host program in its own sandbox —
+/// the closest reachable thing to "a fake command". It checks the parts an agent harness depends
+/// on: a shebang, an argument, stdout and stderr kept separate, and the tool's own exit code.
 ///
-/// **Why this test has its own policy.** `sh` is not a program the Shell implements, so the
-/// resolved decision is `shell:spawn` and `PERMISSIVE` — which permits `shell:run` only — refuses
-/// it. Adding the spawn permit to `PERMISSIVE` instead would widen every other test in this file,
-/// including the ones whose subject is a denial, so the grant stays scoped to the one test that
-/// needs a host binary. The same reason `box_shell.rs` keeps `ONE_BINARY_POLICY` separate.
+/// The script is a declared tool called by its bare name, so it is decided as `shell:spawn` on
+/// `faketool`. `sh FILE` would run the file in the Shell instead (`sh_script_admission.rs`).
 #[test]
 fn a_program_the_box_never_saw_behaves_like_a_unix_program() {
     if !fixture::namespace_launcher_is_usable() {
         return;
     }
-    /// `PERMISSIVE` plus the one host binary this test runs, and no other.
-    const PERMISSIVE_PLUS_SH: &str = r#"
+    /// `PERMISSIVE` plus a spawn of the one host program this test runs, and no other.
+    const PERMISSIVE_PLUS_FAKETOOL: &str = r#"
 permit(principal == Box::Agent::"self", action == Box::Action::"shell:exec", resource);
 permit(principal == Box::Agent::"self", action == Box::Action::"shell:spawn", resource)
-when { context.input.program == "sh" };
+when { context.input.program == "faketool" };
 permit(principal, action == Box::Action::"fs:read", resource);
 permit(principal, action == Box::Action::"fs:write", resource);
 "#;
 
-    // The host `sh` is a declared tool with the agent home read-write, so it can run a script there.
-    let box_ = Request::with_config(
+    // The script is a declared tool in the workspace, outside every write grant, and reads only
+    // its own directory and its `#!/bin/sh` interpreter. Linux grants an interpreter only through
+    // the tool's own table, so the table names the file `/bin/sh` resolves to.
+    let sh = std::path::Path::new("/bin/sh")
+        .canonicalize()
+        .expect("resolve /bin/sh");
+    let request = Request::with_config(
         "prog-fake-cmd",
-        PERMISSIVE_PLUS_SH,
-        "[tool.sh]\ncommand = [\"sh\"]\n[tool.sh.filesystem]\nread = [\"{box_home}\"]\n\
-         write = [\"{box_home}\"]\n",
-    )
-    .expect();
+        PERMISSIVE_PLUS_FAKETOOL,
+        &format!(
+            "[tool.faketool]\ncommand = [\"{{workspace}}/fake-bin/faketool\"]\n\
+             [tool.faketool.filesystem]\nread = [\"{{workspace}}/fake-bin\"]\n\
+             read_file = [\"{}\"]\n",
+            sh.display()
+        ),
+    );
 
-    // Written from the host side into the box home, which the box mounts. Writing it here rather
-    // than through a nested `zsh -c` keeps the shell quoting legible; the *use* of it below is
-    // still a full round trip through the boundary.
-    let tool = box_.box_home().join("faketool");
+    // Written from the host side before the box exists, because a declared tool's file must
+    // exist when the box is created.
+    let bin = request.workspace().join("fake-bin");
+    std::fs::create_dir_all(&bin).expect("create the fake tool's directory");
+    let tool = bin.join("faketool");
     std::fs::write(
         &tool,
         "#!/bin/sh\nprintf 'out:%s' \"$1\"\nprintf 'err:%s' \"$1\" >&2\nexit 3\n",
@@ -636,8 +807,9 @@ permit(principal, action == Box::Action::"fs:write", resource);
     .expect("write the fake tool");
     std::fs::set_permissions(&tool, std::os::unix::fs::PermissionsExt::from_mode(0o755))
         .expect("make the fake tool executable");
+    let box_ = request.expect();
 
-    let output = box_.bash(r#"zsh -c 'sh {box_home}/faketool ARG; printf "|status=%s" "$?"'"#);
+    let output = box_.bash(r#"zsh -c 'faketool ARG; printf "|status=%s" "$?"'"#);
 
     assert_workload_launched(&output, "the fake tool");
     let text = stdout(&output);

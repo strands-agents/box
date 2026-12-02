@@ -251,8 +251,9 @@ pub(super) async fn drive_monty(
             // A `fetch` with no egress keeps the network off by absence: fail closed at `125`
             // rather than report it as an undefined name.
             RunProgress::FunctionCall(call) if call.function_name == FETCH_NAME => {
-                eprintln!(
-                    "strands-box: monty fetch refused (no egress): principal=agent function={}",
+                ::diagnostics::diag!(
+                    B0502,
+                    "monty fetch refused (no egress): principal=agent function={}",
                     call.function_name
                 );
                 return PythonOutcome {
@@ -345,12 +346,22 @@ fn abort_error(aborted: Result<RunProgress, MontyException>) -> MontyException {
 }
 
 /// A script that raised, reported the way CPython reports one.
+///
+/// A failed import usually means the agent wanted a package Monty doesn't have, so its note says
+/// how the operator turns real Python on.
 fn raised(exception: &MontyException, captured: String) -> PythonOutcome {
+    let note = match exception.exc_type() {
+        ExcType::ModuleNotFoundError | ExcType::ImportError => format!(
+            "this box's Python is Monty, Box's built-in Python subset. {}",
+            box_shell::REAL_PYTHON_HINT
+        ),
+        _ => "this box's Python is Monty, a subset — see the box's docs".to_string(),
+    };
     PythonOutcome {
         status: SCRIPT_RAISED_STATUS,
         stdout: captured,
         stderr: format!(
-            "{}: {}\n(this box's Python is Monty, a subset — see the box's docs)\n",
+            "{}: {}\n({note})\n",
             exception.exc_type(),
             exception.message().unwrap_or_default()
         ),

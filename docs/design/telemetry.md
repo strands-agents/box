@@ -27,17 +27,28 @@ the trusted process](policy.md#where-policy-sits). The enforcement point that re
 then sends the effective answer to the collector.
 
 The collector records the effective answer after all checks, as described in [the effective decision
-is the canonical record](decisions.md#the-effective-decision-is-the-canonical-record). Checks
+is the canonical record](decisions.md#the-effective-decision-is-the-canonical-record). In log-only
+mode the record is the policy's denial for an action that went ahead, marked
+`strands.box.policy.enforced = false`. Checks
 beneath policy can refuse an operation that policy permits. For example, the reachable paths check
 refuses access to the box directory even when a broad read permit matches. Recording only the
 engine's verdict would describe a permitted operation that did not happen. These checks run on Box's
 own request path. Operating system enforcement separately limits the workload's own system calls.
 
-A box writes three kinds of record. Each has a scope that readers can select:
+A box writes four kinds of record. Each has a scope that readers can select:
 
 - `strands-box.policy` contains one record for each effective decision.
 - `strands-box.control` contains records of changes to the box's authority.
-- `strands-box.mcp` contains diagnostics for alias invocations that match no declared MCP command.
+- `strands-box.mcp` contains diagnostics for alias invocations that match no declared MCP command,
+  and each MCP tool call's own arguments and how the call ended with the tool's answer.
+
+A decision never carries a tool call's arguments or answer. Those values are what the agent and the
+server chose, so either can hold a secret. They go on a tool-call record instead, as maps of
+flattened fields in clear text. That record reaches only a target that names `mcp_tool_calls`; a
+target with no `include`, including the box's own default file, receives none. See [MCP tool-call
+values reach only a target that asks for
+them](decisions.md#mcp-tool-call-values-reach-only-a-target-that-asks-for-them). The tool-call
+records name the call's JSON-RPC identifier, which joins them to the decision.
 
 A decision names the action, resource, verdict, cause, and every policy that determined it. Standard
 OpenTelemetry keys describe the request, including the server address and port, request method, file
@@ -55,9 +66,11 @@ workload supplies that context. Box bounds and validates it but never treats it 
 authority. See [correlation context is a
 hint](decisions.md#correlation-context-is-a-hint-and-never-authority).
 
-Six control-plane records describe policy installation or refusal, tool vocabulary installation,
-completed discovery, and box startup or shutdown. They show which authority was in force at a given
-moment, so they share a file with the decisions.
+Seven control-plane records describe policy installation or refusal, tool vocabulary installation,
+completed discovery, box startup or shutdown, and each read of a secret through a declared secret
+source. They show which authority was in force at a given moment, so they share a file with the
+decisions. The record of a read names the configuration entry, the source, and its program. It
+carries no word that the program printed, because a vault program can print the name of an item.
 
 Each decision and control-plane record is both a span and a log record, with one shared trace
 identifier and span identifier. See [decision and control records produce both
@@ -73,6 +86,17 @@ execution status. See [the unmatched-route record](../user/telemetry.md#an-unmat
 OpenTelemetry lets a caller mark a trace as not sampled to reduce performance data volume. Box
 ignores that mark for its own decisions and always writes them. The workload supplies the trace
 context, so honoring the mark would let it suppress records of its own refusals.
+
+### Policy decisions for a library caller
+
+A program that runs a box through the `strands-box` library can also receive each effective
+decision in memory, through a channel it passes in `RunOptions::policy_decisions`. The enforcement
+point's recorder puts a copy of the decision's record values on that channel just before the
+collector queues the record, so the caller sees the decision without reading a target. The channel
+is bounded and Box sends without waiting. When it is full, Box drops the copy, counts it on the
+receiver, and still records the decision. A slow caller therefore cannot delay a decision or remove
+it from the records. The channel is not a target: it has no file, no drain at shutdown, and no
+place in `include`.
 
 ### Receiver
 
@@ -112,11 +136,13 @@ destination inside the box directory but outside its private tree. It also refus
 `..`. It does not compare the destination with the workload's grants. If the operator puts the file
 in a directory the workload can write, the workload can truncate it.
 
-A target can select Box denials, Box permits, relayed workload spans, and MCP routing diagnostics. See
-[a target names a set](decisions.md#a-target-names-a-set-of-signals). The `trace` selector also
+A target can select Box denials, Box permits, relayed workload spans, and MCP routing diagnostics.
+See [a target names a set](decisions.md#a-target-names-a-set-of-signals). The `trace` selector also
 includes control-plane records. Omitting it loses Box's record of authority changes. The `logs`
-selector includes unmatched MCP routes. Relayed workload log records and metrics arrive regardless
-of this selection.
+selector includes unmatched MCP routes. The `mcp_tool_calls` selector names the tool-call records,
+and no absent selection includes them, because their values are in clear text. Relayed workload log
+records and metrics arrive regardless of this selection, unless the target's `accepts` leaves that
+payload out.
 
 ## What the workload cannot do
 
@@ -127,12 +153,18 @@ reserved](decisions.md#the-strands-box-namespace-is-reserved).
 The workload cannot suppress Box records by filling their queues with its own telemetry. Box uses
 one bounded queue per target for its records. A relayed payload never enters that queue. The
 receiver sends it directly to the target, with only one relay active at a time. This slot is a
-concurrency token, not a policy permit. A payload that finds it occupied is dropped. See [the two
+concurrency token, not a policy permit. A payload that finds it occupied gets `503 Service
+Unavailable` with `Retry-After: 2`, which OTLP/HTTP defines as a retryable answer, so the agent's
+exporter sends it again. Box does not queue it. See [the two
 kinds of record share no queue](decisions.md#the-agents-lane-and-the-boxs-lane-share-no-queue). With
 a shared queue, the workload could fill it until subsequent decisions were dropped.
 
+The workload can still fill a Box queue with its own decisions, because each request it makes is
+recorded. A record that a full queue refuses is lost, but it is counted and reported when the run
+ends.
+
 The receiver bounds the memory needed to process a payload. It takes the relay slot before decoding.
-If the slot is occupied, it discards the payload without decoding it. The bytes have already
+If the slot is occupied, it refuses the payload without decoding it. The bytes have already
 arrived, subject to the request-size cap, but the expensive processing has not begun.
 
 Two size limits bound an accepted payload. The first caps request bytes before decoding. The second
@@ -142,21 +174,28 @@ megabytes of input into hundreds of megabytes of memory. The receiver runs in th
 the policy engine, resolved secrets, and gateway signing key, so memory exhaustion would affect all
 of them.
 
-The workload cannot tell which data a target kept from the response. Every answer has the same
-two-byte JSON body. A dropped payload still gets `200`.
+The workload cannot tell which data a target kept from the response. Every `200`, `400`, and `413`
+answer has the same two-byte JSON body. A refusal because the slot is occupied tells the
+workload only that another relay was in progress, which it can already see from the delay of an
+admitted answer.
 
 ## Limits
 
 - Delivery is best effort. A failed target write loses the record without a retry or a disk copy for
-  later delivery. The drain prints one stderr line when the run ends if an export to a configured
-  target failed or the final export did not finish in time. A record the SDK queue refuses, an agent
-  payload the receiver refuses, a batch the SDK cuts at its export deadline before shutdown, and a
-  relay in flight at shutdown are not counted, so the absence of
-  that line does not prove that nothing was lost. See [a record can be
+  later delivery. The drain prints one stderr line when the run ends if a record never reached an
+  export, an export to a configured target failed, or the final export did not finish in time. A
+  record never reaches an export when the SDK queue refuses it, or when it is still queued as the
+  drain ends. With `STRANDS_BOX_TELEMETRY_DEBUG` set, Box also prints each failed export as it
+  happens, with its cause. An agent payload the receiver refuses, a batch the SDK cuts at its export
+  deadline before shutdown, and a relay in flight at shutdown are not counted, so the absence of that
+  line does not prove that nothing was lost. See [a record can be
   lost](decisions.md#delivery-is-best-effort). The shutdown drain runs on every exit path, even when
   startup fails before the workload starts, so Box still records that it stopped. Relayed payloads
   do not join that drain and can be lost in flight. A decision cannot be lost through that shutdown
   race.
+- A send to an endpoint takes no policy decision. Box sends each batch itself, not through the
+  egress gateway, so policy cannot refuse one. The agent's relayed spans and log records reach every
+  endpoint the operator declares, and the operator's `box.toml` is the only gate.
 - Every process running as the operator can reach the loopback port. The listener cannot identify
   which process connected. Such a process cannot forge a Box record, but it can inject noise
   attributed to the agent.
@@ -171,7 +210,8 @@ two-byte JSON body. A dropped payload still gets `200`.
 - A slow target delays workload telemetry. The relay slot stays occupied during a write and its disk
   flush. Box does not bound the number of connections to the port. The slot limits concurrency, not
   rate. A client that waits for each response never encounters an occupied slot, regardless of
-  volume. Dropping a payload requires two payloads in flight together.
+  volume. A `503` requires two payloads in flight together. An exporter retries only for a limited
+  time, so a relay that holds the slot longer than that loses the refused payload.
 - Two boxes must not share a file. A long line can require multiple writes, and concurrent writers
   can interleave them. Give each box its own file.
 

@@ -2,6 +2,9 @@
 
 #![warn(missing_docs, unreachable_pub)]
 
+/// The voice of this crate's stderr messages, which `diagnostics::diag!` reads.
+const DIAGNOSTIC_SOURCE: diagnostics::Source = diagnostics::Source::StrandsBox;
+
 mod attach;
 mod audit;
 mod backend;
@@ -13,6 +16,7 @@ mod model;
 mod opened;
 mod preflight;
 mod redaction;
+mod rotating;
 mod sources;
 mod vault;
 
@@ -20,7 +24,10 @@ pub use attach::{Attachment, Inbound, Outbound, Redactions};
 pub use backend::Backend;
 pub use config::VaultConfig;
 pub use error::{CredentialError, Result};
-pub use model::{Destination, DestinationPattern, InjectMode, Locator, PhantomCheck, RouteSpec};
+pub use model::{
+    Destination, DestinationPattern, InjectMode, Locator, PhantomCheck, RouteSpec,
+    SecretSourceCommand,
+};
 pub use opened::{Opened, Phantom, Skipped};
 pub use preflight::credsd_preflight;
 pub use redaction::ResponseRedactor;

@@ -15,8 +15,8 @@ This page adds a grammar for `git`, writes rules against it, and then states wha
 governs and what it doesn't. For every key and every startup refusal, see
 [`[tool.<name>.grammar]`](config.md#toolnamegrammar) in the configuration reference.
 
-> **Status.** Tool grammars are experimental. They load only when `box.toml` sets
-> `[experimental-features] tool-grammars = true`, and the format can change before 1.0.0.
+Tool grammars are experimental. They load only when `box.toml` sets
+`[experimental-features] tool-grammars = true`.
 
 ## Before you start
 
@@ -84,14 +84,16 @@ The keys:
 | `name` | The name in the policy namespace, so `name = "git"` gives `Tool::git::Action::"push"`. |
 | `program` | The program name the grammar reads, which is the name the agent types. When it isn't the last part of `command[0]` in its own `[tool]`, `program` on `PATH` must reach the same file as `command[0]`. |
 | `effects` | Each effect a command can have, with a one-line description. |
-| `global.options` | Options that come before the action's words. Only an action whose `usage` has `[global options]` accepts them. |
+| `global.options` | Options that come before the action's words. Only an action whose `usage` has `[global options]` accepts them. An option with `anywhere = true` can also come between and after the words. An action can give such an option its own effects: declare an option with the same name, `flag`, `value`, and `repeated` in `shell.<action>.options`, and set `overrides = true` on it. It then takes the place of the global one for that action, wherever the line gives it. |
 | `shell.<action>` | One action, such as `shell.push`. |
-| `shell.<action>.usage` | The action's command line. Each `<name>` is an operand, and `<name>...` takes more than one word. |
+| `shell.<action>.usage` | The action's command line. Each `<name>` is an operand, and `<name>...` takes more than one word. A command word, such as `push`, `payment_intents`, `emptyTrash`, or `+send`, holds ASCII letters, digits, `-`, and `_`, starts with a letter or a digit, has a lowercase letter if it has any letter, and can have one `+` in front. An all-uppercase word such as `FILE` is refused, because help text spells an operand that way: write it as `<file>`. It matches only that exact spelling, so `emptytrash` doesn't match `emptyTrash`. A `usage` or an alias whose first command word starts with `+` is refused when any `usage` in the grammar has `[+<toolchain>]`, a selector such as cargo's `+stable`, because the parser reads that word as the selector. `[+<name>]` directly after the program reads a word such as `+beta`, as in `cargo +beta build`, into the field `name` without its `+`. |
 | `shell.<action>.adds` | The effects that every spelling of the action has. |
 | `shell.<action>.options` | The options the action accepts, each with its `flag` spellings. An option with no `value` is a flag. |
-| `shell.<action>.operands` | Effects for an operand that `usage` names. `like` is a pattern: `like = "+*"` matches a refspec that starts with `+`. |
+| `shell.<action>.operands` | Effects for an operand that `usage` names, and for its `[+<name>]` word. `like` is a pattern: `like = "+*"` matches a refspec that starts with `+`. A pattern for a `[+<name>]` word leaves out the `+`, so `like = "nightly*"` matches `+nightly-2026-01-01`, and a pattern that starts with `+` is refused. |
 
 An option or an operand adds effects with `adds`, and takes them away with `removes`.
+[A pattern decides when an effect applies](#a-pattern-decides-when-an-effect-applies) lists the
+pattern keys.
 
 A command line that matches no `usage` is the action `unmodeled`. So is one with an option that its
 action doesn't declare. [A command the grammar can't read](#a-command-the-grammar-cant-read-is-unmodeled)
@@ -142,7 +144,7 @@ Start the box as you do now, for example:
 decides:
 
 ```text
-strands-box: [tool.git]: a spawn of `git` is decided by its tool grammar, and no `shell:spawn` rule applies to it
+strands-box: note[B0208]: [tool.git]: a spawn of `git` is decided by its tool grammar, and no `shell:spawn` rule applies to it
 ```
 
 Read these lines when you add a grammar to a box you already run. Every `shell:spawn` rule about
@@ -207,8 +209,9 @@ has an option the action doesn't declare, so it reads as `unmodeled` and records
 response. Add an option to the `test` action only when the option can't point the tests at another
 crate.
 
-History is durable for each box. A test that passed before you restart the box still allows a
-push after the restart, within the hour.
+Persisted history survives a box restart. A recorded passing test still allows a push within
+the hour after restart if that outcome was saved. A process crash before a completed flush can
+lose the outcome; see [history persistence and process crashes](policy.md#history-persistence-and-process-crashes).
 
 A temporal predicate names one action, and never a group. A predicate such as
 `Tool::git::Action::"*"::response{}` is refused at startup, because history records each action and
@@ -249,6 +252,53 @@ denies all of `git` must name both:
 ```cedar
 forbid (principal, action in [Tool::git::Action::"*", Tool::git::Action::"unmodeled"], resource);
 ```
+
+### A pattern decides when an effect applies
+
+An operand, or an option that takes a value, can carry patterns. Its `adds` and `removes` then
+apply only when a value matches:
+
+| Key | What it holds |
+|---|---|
+| `like` | Patterns the value must match. `*` matches any run of characters, and `\*` matches a `*`. Without `like`, every value matches. |
+| `not_like` | Exact values the value must not be. `not_like = ["localhost", "127.0.0.1", "::1"]` matches every address except those three. A `not_like` pattern can't hold `*`, though `\*` matches a `*`. |
+| `case` | `"sensitive"`, the default, or `"insensitive"`. With `"insensitive"`, every pattern of the option or operand, including the patterns in its `when` entries, matches in any letter case. Box folds only the ASCII letters `A` to `Z`. |
+| `when` | A list of entries, each with its own `like`, `not_like`, `adds`, and `removes`, for values that need other effects. Each entry needs `like` or `not_like`. |
+
+A value matches an entry when it matches one of the `like` patterns and none of the `not_like`
+patterns. When an option or an operand has more than one value, such as a repeated option, the
+entry applies when any one value matches.
+
+kubectl reads a resource type in any letter case, and `--address` exposes a port unless it names a
+loopback address:
+
+```toml
+[tool.kubectl.grammar.shell.get]
+usage = "kubectl get [<type>] [<name>...]"
+operands.type = { like = "*secret*", case = "insensitive", adds = ["read_secrets"] }
+
+[tool.kubectl.grammar.shell.port_forward]
+usage = "kubectl port-forward [options] <target> <ports>..."
+options.address = { flag = "--address", value = "required", repeated = true, not_like = ["localhost", "127.0.0.1", "::1"], adds = ["listen_address"] }
+```
+
+`kubectl get SECRETS` has `read_secrets`, and `kubectl port-forward --address 0.0.0.0 pod/web 8080`
+has `listen_address`.
+
+Set `case = "insensitive"` only when the program ignores letter case for that value. Otherwise a
+`removes` takes an effect away, and a `not_like` keeps an effect off, for a spelling that the program
+reads as another value. Box folds only ASCII letters, so a program that also folds other letters,
+such as Go's `strings.ToLower` turning the Kelvin sign `K` into `k`, can read a spelling that a
+`like` pattern doesn't match.
+
+An entry with `not_like` can't have `removes`, and `run` refuses the grammar at startup. That
+entry matches every value except the few it names, so the agent could take an effect away with any
+word it chooses. To remove an effect, list the values that remove it in `like`.
+
+A `not_like` pattern with `*` is refused at startup for the same reason. With
+`like = ["*namespace*"]` and `not_like = ["*gadget*"]`, the agent could type
+`namespaces,gadgets` and the `adds` would no longer apply, though the program still reads
+`namespaces`.
 
 ### A rule covers one grammar
 
@@ -358,6 +408,9 @@ A grammar reads the command line, and nothing else. It doesn't see:
   `[alias]` entry in `.cargo/config.toml` can make `cargo t` run another cargo command.
 - **Child processes**, as in [What a grammar governs](#what-a-grammar-governs), and **another
   name or a copy of the program**, as in [Which program files a grammar binds](#which-program-files-a-grammar-binds).
+- **Another spelling of a command word.** A command word matches only its exact case. If a program
+  also accepts `EMPTYTRASH` for `emptyTrash`, that line is `unmodeled`, and a forbid on the
+  `emptyTrash` action doesn't apply to it.
 
 The effects are what the command line states, not what the program does. Write rules that stay
 safe when a command does more than its words say.

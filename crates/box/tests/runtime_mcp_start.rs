@@ -1,5 +1,7 @@
 //! Black-box checks that a stdio MCP server starts only under its applicable policy action.
 
+// Lines a test helper writes to stderr are test output, not Box Core messages.
+#![allow(clippy::print_stderr)]
 #![cfg(unix)]
 
 use std::time::Duration;
@@ -132,6 +134,56 @@ fn unmatched_diagnostic(text: &str, program: &str) -> serde_json::Value {
     assert_ne!(record["severityText"], "deny", "{record}");
     assert_ne!(record["severityText"], "permit", "{record}");
     record
+}
+
+#[test]
+fn file_watching_is_disclosed_before_an_unstarted_server_is_needed() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    for selection in [None, Some(false), Some(true)] {
+        let box_ = RuntimeMcpBox::new("mcp-watch-disclosure");
+        let watcher = Server::new("watcher", "watcher-mcp", "read", DiscoveryBehavior::Ready);
+        let other = Server::new("other", "other-mcp", "read", DiscoveryBehavior::Ready);
+        box_.install_server(&watcher);
+        box_.install_server(&other);
+        box_.write_workspace_as_authored(
+            &format!(
+                "{}\n{}",
+                start_permit_for("watcher-mcp"),
+                start_permit_for("other-mcp")
+            ),
+            &[watcher, other],
+            "printf 'AGENT_STARTED\\n' >&2",
+        );
+        if let Some(selected) = selection {
+            let path = box_.operator_home().join("workspace/.strands-box/box.toml");
+            let mut config: toml::Value =
+                toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            config["mcp"]["watcher"]
+                .as_table_mut()
+                .unwrap()
+                .insert("file-watching".into(), toml::Value::Boolean(selected));
+            std::fs::write(path, toml::to_string(&config).unwrap()).unwrap();
+        }
+        let output = box_.spawn().wait(BOX_STARTUP);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(box_.invocation_count("watcher-mcp"), 0);
+        assert_eq!(box_.invocation_count("other-mcp"), 0);
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        let agent = stderr.find("AGENT_STARTED").expect("the agent ran");
+        let warning = stderr.find("[mcp.watcher] file watching:");
+        assert_eq!(
+            warning.is_some(),
+            selection == Some(true) && cfg!(target_os = "macos"),
+            "{stderr}"
+        );
+        if let Some(warning) = warning {
+            assert!(warning < agent, "{stderr}");
+        }
+        assert!(!stderr.contains("[agent] file watching:"), "{stderr}");
+        assert!(!stderr.contains("[mcp.other] file watching:"), "{stderr}");
+    }
 }
 
 #[test]
@@ -868,7 +920,7 @@ fn two_servers_whose_commands_expand_to_one_command_are_refused_at_start() {
     );
 
     box_.release_workload();
-    let output = box_.spawn_attempt().wait(SHUTDOWN);
+    let output = box_.spawn_attempt().wait(BOX_STARTUP);
     assert!(!output.status.success(), "{output:?}");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -1105,7 +1157,7 @@ fn overlapping_wildcard_commands_are_refused_before_the_workload_starts() {
         box_.set_argument_wildcards("alpha", true);
         box_.set_argument_wildcards("beta", true);
         box_.release_workload();
-        let output = box_.spawn_attempt().wait(SHUTDOWN);
+        let output = box_.spawn_attempt().wait(BOX_STARTUP);
         assert!(!output.status.success(), "{output:?}");
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains("overlapping wildcard commands"), "{stderr}");
@@ -1117,7 +1169,7 @@ fn overlapping_wildcard_commands_are_refused_before_the_workload_starts() {
         assert_eq!(box_.invocation_count("shared-mcp"), 0);
 
         box_.set_argument_wildcards("alpha", false);
-        let output = box_.spawn_attempt().wait(SHUTDOWN);
+        let output = box_.spawn_attempt().wait(BOX_STARTUP);
         assert!(output.status.success(), "{output:?}");
         assert!(box_.workload_path("workload.started").exists());
     }

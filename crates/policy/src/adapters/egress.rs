@@ -2,7 +2,6 @@
 
 use std::collections::BTreeSet;
 use std::io;
-use std::io::Write as _;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
@@ -258,6 +257,7 @@ impl EgressEffectInterceptor for EgressPolicyInterceptor {
                 intercepted,
                 mcp,
                 mcp_source,
+                websocket,
             } => {
                 // HTTP and MCP decisions are separate requests, even in one gateway exchange.
                 authorize(
@@ -271,9 +271,13 @@ impl EgressEffectInterceptor for EgressPolicyInterceptor {
                         path,
                         body_bytes: *body_bytes,
                         intercepted: *intercepted,
+                        websocket: *websocket,
                     },
                 )
-                .map_err(|reason| format!("http:request gate: {reason}"))
+                .map_err(|reason| {
+                    let action = crate::schema::http_action_id(*websocket);
+                    format!("{action} gate: {reason}")
+                })
                 .and_then(|request_id| {
                     self.mcp_gates(mcp, *mcp_source)
                         .map(|mcp_grant| (Some(request_id), mcp_grant))
@@ -438,6 +442,7 @@ enum AttemptIdentity {
         intercepted: bool,
         /// Present when this request carried an `mcp:call`; drives the response-leg recording.
         mcp: Option<McpCallIdentity>,
+        websocket: bool,
     },
     /// An attempt kind this adapter does not map, and the release of a reply. Each is admitted
     /// only if the authorization arm above allowed it, and it records nothing.
@@ -464,6 +469,7 @@ impl AttemptIdentity {
                 path,
                 intercepted,
                 mcp,
+                websocket,
                 ..
             } => Self::Http {
                 host: (*host).to_string(),
@@ -471,6 +477,7 @@ impl AttemptIdentity {
                 method: (*method).to_string(),
                 path: (*path).to_string(),
                 intercepted: *intercepted,
+                websocket: *websocket,
                 // Record a response leg only for an actual tool/resource/prompt CALL — never for
                 // `List`/enumeration (tools/list, resources/list, prompts/list). Discovery drives
                 // those `List` frames through the gateway at startup; counting them would inflate a
@@ -590,15 +597,29 @@ impl ToolLeg {
 
 /// Warn that a tool call's response was not recorded.
 fn unconfirmed() {
-    let _ = writeln!(
-        io::stderr().lock(),
-        "strands-box: warning: policy outcome recording was not confirmed"
-    );
+    diagnostics::diag!(P0301, "policy outcome recording was not confirmed");
 }
 
 /// Hands a remote tool call's reply to its shared [`ToolLeg`].
 struct ToolReplyObserver {
     leg: Arc<Mutex<ToolLeg>>,
+    reader: ReplyReader,
+}
+
+impl ToolReplyObserver {
+    fn new(leg: Arc<Mutex<ToolLeg>>, request_id: Option<&str>) -> Self {
+        Self {
+            leg,
+            reader: ReplyReader::for_request(request_id),
+        }
+    }
+}
+
+/// Reads one remote `tools/call` reply body, plain JSON or Server-Sent Events, as it grows.
+///
+/// The box reads every remote tool reply for its tool-call log record with this reader, so the
+/// record and the per-tool `::response` read a reply the same way.
+pub struct ReplyReader {
     /// The JSON text of the request's JSON-RPC `id`, which the reply must carry.
     request_id: Option<String>,
     /// How many bytes of the reply have been read as Server-Sent Event lines.
@@ -611,16 +632,45 @@ struct ToolReplyObserver {
     reply: Option<serde_json::Value>,
 }
 
-impl ToolReplyObserver {
-    fn new(leg: Arc<Mutex<ToolLeg>>, request_id: Option<&str>) -> Self {
+impl ReplyReader {
+    /// A reader for the reply to the request whose JSON-RPC `id` is `request_id`, as JSON text.
+    #[must_use]
+    pub fn for_request(request_id: Option<&str>) -> Self {
         Self {
-            leg,
             request_id: request_id.map(str::to_string),
             scanned: 0,
             searched: 0,
             data: String::new(),
             reply: None,
         }
+    }
+
+    /// Whether the body so far already holds the reply, reading only what it has not read.
+    pub fn holds_the_reply(&mut self, body: &[u8]) -> bool {
+        // A plain JSON reply is read once, when it ends.
+        if !is_plain_json(body) {
+            self.scan_events(body);
+        }
+        self.reply.is_some()
+    }
+
+    /// The reply in a body that has ended, or `None` when it carries none.
+    pub fn reply_in(&mut self, body: &[u8]) -> Option<serde_json::Value> {
+        if is_plain_json(body) {
+            return std::str::from_utf8(body)
+                .ok()
+                .and_then(|text| matching_reply(text, self.request_id.as_deref()));
+        }
+        self.scan_events(body);
+        if self.reply.is_none() && self.scanned < body.len() {
+            let rest = body[self.scanned..].to_vec();
+            self.event_line(&rest);
+        }
+        if self.reply.is_none() {
+            // A stream may end without the blank line after its last event.
+            self.event_line(b"");
+        }
+        self.reply.take()
     }
 
     /// Read the reply's whole lines that were not read yet, until one event carries the reply.
@@ -662,30 +712,11 @@ fn is_plain_json(body: &[u8]) -> bool {
 
 impl EgressReplyObserver for ToolReplyObserver {
     fn complete(&mut self, reply: &[u8]) -> bool {
-        // A plain JSON reply is read once, when it ends.
-        if !is_plain_json(reply) {
-            self.scan_events(reply);
-        }
-        self.reply.is_some()
+        self.reader.holds_the_reply(reply)
     }
 
     fn finished(mut self: Box<Self>, reply: &[u8]) {
-        let found = if is_plain_json(reply) {
-            std::str::from_utf8(reply)
-                .ok()
-                .and_then(|text| matching_reply(text, self.request_id.as_deref()))
-        } else {
-            self.scan_events(reply);
-            if self.reply.is_none() && self.scanned < reply.len() {
-                let rest = reply[self.scanned..].to_vec();
-                self.event_line(&rest);
-            }
-            if self.reply.is_none() {
-                // A stream may end without the blank line after its last event.
-                self.event_line(b"");
-            }
-            self.reply.take()
-        };
+        let found = self.reader.reply_in(reply);
         ToolLeg::set_reply(
             &self.leg,
             found.map_or(ReplyEnd::Indeterminate, ReplyEnd::Reply),
@@ -789,6 +820,7 @@ impl LocalPolicyEffectPermit {
                     path,
                     intercepted,
                     mcp,
+                    websocket,
                 },
                 Some(delivery),
             ) => {
@@ -804,6 +836,7 @@ impl LocalPolicyEffectPermit {
                         delivery,
                         status: reply_status_of(outcome),
                         intercepted: *intercepted,
+                        websocket: *websocket,
                     },
                 );
                 // Record the `mcp:call::response` leg for a remote (http) MCP call, so temporal caps
@@ -863,10 +896,7 @@ impl LocalPolicyEffectPermit {
         }
 
         if recorded.is_err() {
-            let _ = writeln!(
-                io::stderr().lock(),
-                "strands-box: warning: policy outcome recording was not confirmed"
-            );
+            diagnostics::diag!(P0301, "policy outcome recording was not confirmed");
         }
         Ok(())
     }
@@ -1127,6 +1157,7 @@ mod tests {
                 endpoint: [1; 32],
                 session: None,
             }),
+            websocket: false,
             mcp: Some(McpFrame::List { server, method }),
         }
     }
@@ -1148,6 +1179,7 @@ mod tests {
                 endpoint: [1; 32],
                 session: None,
             }),
+            websocket: false,
             mcp: Some(McpFrame::ToolCall {
                 server,
                 tool,
@@ -2432,6 +2464,7 @@ mod tests {
                 body_bytes: 42,
                 intercepted: true,
                 mcp_source: None,
+                websocket: false,
                 mcp: None,
             })
             .expect("request is allowed")
@@ -2462,6 +2495,7 @@ mod tests {
             body_bytes: 0,
             intercepted: true,
             mcp_source: None,
+            websocket: false,
             mcp: None,
         };
         let response = EgressEffectAttempt::ResponseRelease {
@@ -2553,6 +2587,7 @@ mod tests {
             body_bytes: 0,
             intercepted: true,
             mcp_source: None,
+            websocket: false,
             mcp: None,
         };
         for _ in 0..3 {
@@ -2622,6 +2657,7 @@ mod tests {
             body_bytes: 0,
             intercepted: true,
             mcp_source: None,
+            websocket: false,
             mcp: None,
         };
         for (source, admitted_after) in [(count_all, false), (count_errors, true)] {
@@ -2749,6 +2785,7 @@ mod tests {
             body_bytes,
             intercepted: true,
             mcp_source: None,
+            websocket: false,
             mcp: None,
         };
 
@@ -2781,6 +2818,7 @@ mod tests {
             body_bytes: 0,
             intercepted,
             mcp_source: None,
+            websocket: false,
             mcp: None,
         };
 
@@ -2821,6 +2859,7 @@ mod tests {
             body_bytes: 0,
             intercepted,
             mcp_source: None,
+            websocket: false,
             mcp: None,
         };
         let exchange = |fixture: &InterceptorFixture, intercepted| {

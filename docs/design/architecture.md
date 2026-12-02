@@ -170,7 +170,7 @@ The caller cannot select another socket. Tools and local MCP servers have no ali
 | Broker | The trusted process, its own thread | The whole run | Nothing. It routes each request. |
 | Strands Shell | The trusted process | One command | Asks policy for `shell:exec` or `shell:spawn`, and `fs:*` for interpreted file operations |
 | Monty | The trusted process | One script | Asks policy for `fs:*` for file operations |
-| Egress gateway | The trusted process | The whole run | Asks policy for `net:connect`, `http:request`, and `mcp:call` for remote servers |
+| Egress gateway | The trusted process | The whole run | Asks policy for `net:connect`, `http:request`, `websocket:connect`, and `mcp:call` for remote servers |
 | MCP broker | The trusted process, within the broker | The whole run | Asks policy for `shell:spawn` to start a local server, then `mcp:call` for requests |
 | Collector | The trusted process | Opens before the policy engine; drains after shutdown | Records decisions |
 | Trampoline | Outside the sandbox | Until it becomes the contained program | Nothing |
@@ -244,10 +244,11 @@ policy to decide the write. It then acts on the resolved object. A symlink swap 
 and the write cannot redirect the operation because
 [the resolved token binds the object](decisions.md#a-resolved-token-binds-the-object-it-names).
 
-The reachable paths check runs after policy and can still refuse the operation. It rejects paths
-outside the operator's home, the agent's home, and the workspace. It also rejects paths inside the
-box directory and the configuration and policy files loaded for this run. A policy permit cannot
-override these restrictions.
+The reachable paths check runs after policy and can still refuse the operation. It rejects host
+filesystem access outside the [hosted filesystem roots](../user/config.md#hosted-filesystem-roots),
+inside the box directory, and to the configuration and policy files loaded for this run. A policy
+permit cannot override these restrictions. The resolver and Shell binds use the approved canonical storage
+paths; accepting a symbolic link in a native mount selection does not create a hosted alias.
 
 That check does not protect credentials elsewhere in the operator's home. An `fs:read` permit with
 no path condition can expose files under `~/.ssh`, because
@@ -266,12 +267,26 @@ interpreters are part of the code the operator must trust.
 1. It [hardens the trusted process](decisions.md#the-trusted-processs-memory-is-a-defended-asset)
    against memory access by other processes running as the same user. This adds protection but
    does not guarantee it. Root can bypass it.
-2. It reads `box.toml`, prepares the box directory, and takes the run lock. It records the
-   canonical path and filesystem identity of each source file it opens.
+2. It reads `box.toml` and locks the box directory. It records the canonical path and filesystem
+   identity of each source file it opens.
    [Later steps use the validated identities](decisions.md#a-run-validates-once-then-acts-on-the-identity-it-approved),
    so replacing a source file cannot substitute a new configuration.
-3. It opens the collector to record the steps that follow.
-4. It installs the policy. Parsing or validation errors stop startup. Box also
+   Before it stores anything in the box directory, it chooses each `[tool.<name>]` to leave out,
+   because its program is not installed. It then checks the program file of each declared secret
+   source and prints one line for each on stderr. On Linux, one more line follows for each
+   `reads` or `deny` entry whose path does not exist, which no sandbox of the run denies. Before those lines, it refuses a write grant that
+   covers a program and a grant that reaches a path that a source protects.
+   The check reads no table of a left-out tool. A run that
+   this check stops leaves a new box directory empty. It then stores the box record, prepares
+   the box directory, and takes the run lock.
+   It then prints a `left out` line on stderr for each tool that it left out. No later step sees
+   a left-out tool, so it gets no grants, no file of its own, and no tool selection. Its grammar
+   stays in the policy and still decides another table with the same program name.
+3. It runs the programs of the declared secret sources to read the secrets of telemetry targets,
+   and opens the collector to record the steps that follow. A read that fails here is on stderr
+   alone.
+4. It installs the policy, in log-only mode when the `policy` table says so, and prints one line on
+   stderr naming what a log-only run exposes. Parsing or validation errors stop startup. Box also
    [rejects rules it can prove will never match](decisions.md#a-rule-that-cannot-fire-is-refused-at-load-and-an-uncertain-one-warns).
    It warns when it finds a rule that may never match but cannot prove it.
    Box then binds each experimental tool grammar to the program file of each `[tool]` it covers,
@@ -279,20 +294,39 @@ interpreters are part of the code the operator must trust.
    For each `[tool]` or stdio `[mcp.<name>]` entry covered by a grammar, Box prints a line on stderr.
    Rules for `shell:spawn` do not apply to a spawn of those programs by the bound name.
    Box also prints, for each bare name a `[tool]` answers to, the file the Shell runs for it.
-5. It resolves bound secrets and starts the gateway with its own certificate authority.
+5. It runs the programs of the declared secret sources to read every other secret, and records
+   each read. It resolves bound secrets and starts the gateway with its own certificate authority.
+   The gateway reads the host's trusted roots once, and Box prints how many it added on stderr.
+   It refuses a write grant that covers a configured tool program or the program of a secret source.
    It checks each process specification's filesystem grants, then binds the broker socket.
-   A grant it cannot check stops startup.
+   A grant it cannot check stops startup, and so does a writable grant over the host trust that
+   `SSL_CERT_FILE` or `SSL_CERT_DIR` names.
 6. It builds and discloses the sandbox grants for each tool, then for the agent.
    Box [prints every direct filesystem grant to stderr](decisions.md#direct-filesystem-reach-is-declared-and-disclosed)
    because those accesses do not produce `fs:*` decisions. If Box cannot build a tool's sandbox
    grants, startup fails before the agent starts. On macOS, `file-attributes` adds a line for each
    sandbox that states which attributes its write grants can set.
+   A process that selects `file-watching` gets a line that FSEvents can expose denied names,
+   event metadata, the host-wide event count, and each volume's history identifier, and that a
+   root process can delete any volume's event history. A selected stdio MCP server gets it before
+   the agent starts, and again when the server starts.
+   On Linux, `filesystem.receive_mounts` adds a line naming each selected directory and the
+   whole-directory read, write, and execution contract. The line states that future mounts keep
+   the trusted publisher's options. Local servers also get this disclosure before the agent starts
+   and again when the server starts.
 
    On Linux, `interpreter aliases for configured access` lists preserved interpreter spellings
    before the runtime-minimum section. Each line maps a spelling to a file the process's existing
    grants authorize. These mappings add no executable or library access. The
    [configuration reference](../user/config.md#agentfilesystem-and-toolnamefilesystem) shows the output.
+   Each disclosure line starts with `strands-box: note[<code>]:`, and
+   [Message codes](../user/message-codes.md) explains each code.
 7. It starts the trampoline, which becomes the agent, and waits for the workload to end.
+
+Before a selected Linux workload starts, native filesystem setup probes whether the kernel can transfer path-only file handles.
+When that optional transfer is unsupported, Box reports the limit on stderr and refuses those opens.
+Other supported native operations remain available. Unexpected probe errors stop startup.
+The [native policy guide](../user/native-filesystem-policy.md#linux-arm64) explains this distinction.
 
 During shutdown, Box stops and reaps the workload before closing the broker and gateway.
 It then removes the record that identifies the running box and releases the run lock.

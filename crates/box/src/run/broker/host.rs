@@ -1,8 +1,5 @@
 //! The broker's transport: one listener, one reader per connection, and dispatch on `Open`.
 //!
-//! Still threads `Arc<ShellSpec>` through four signatures, so it is not yet interpreter-agnostic;
-//! `AGENTS.md` records what closing that costs.
-//!
 //! | Cause | Response |
 //! |---|---|
 //! | The client disconnects mid-Call | Drop that Program, keep accepting |
@@ -12,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 // `Arc` for the spec: each connection runs on its own thread, so the spec itself crosses
 // threads. (It was `Rc` while every Shell shared one `LocalSet`.)
 use std::sync::Arc;
@@ -173,6 +170,7 @@ impl BrokerHost {
         protected_sources: &[AuthoritySource],
         commands: Arc<crate::run::commands::ConfiguredCommands>,
         installation: Arc<crate::run::installation::TrustedInstallation>,
+        hosted_mount_roots: &[PathBuf],
     ) -> Result<Self, BoxError> {
         let host_programs = commands
             .bare_names(record, &crate::run::contain::executable::host_search_path())
@@ -186,16 +184,19 @@ impl BrokerHost {
                 Some(workspace),
                 layout.root(),
                 protected_sources,
+                hosted_mount_roots,
             )
             .map_err(|source| ShellError::Serve { source })?
             .with_commands(commands)
-            .with_installation(installation),
+            .with_installation(installation)
+            .with_upstream_trust(crate::run::contain::boundary::upstream_trust()),
         );
         // The declared MCP servers, from the same record.
         let declared_mcp = Arc::new(record.mcp.clone());
         let spawn_credentials = record.tool_credential_paths();
         let phantoms = phantoms.to_vec();
         let shell_limits = record.limits.shell.clone();
+        let monty = record.monty;
         // Resolved here, where the `BoxRoot` is in hand. `BoxRoot::open` created it.
         let mcp_working_directory = layout.mcp_working_directory();
         let mcp_working_directory_handle = Arc::new(layout.open_mcp_working_directory()?);
@@ -229,6 +230,7 @@ impl BrokerHost {
                     recorder,
                     host_spawner,
                     host_programs,
+                    monty,
                     shell_limits,
                     &ready_sender,
                     shutdown_receiver,
@@ -511,6 +513,7 @@ fn host(
     recorder: Arc<crate::run::telemetry::DecisionRecorder>,
     host_spawner: Option<crate::run::hosted::ToolSpawner>,
     host_programs: box_shell::HostPrograms,
+    monty: bool,
     limits: ShellLimits,
     ready: &std::sync::mpsc::Sender<io::Result<()>>,
     shutdown: oneshot::Receiver<()>,
@@ -534,6 +537,7 @@ fn host(
             max_input: limits.max_input(),
             max_stdin: limits.max_stdin(),
             max_output: limits.max_output(),
+            monty,
             command_timeout: limits.timeout(),
             request_timeout: limits
                 .timeout()
@@ -782,9 +786,10 @@ async fn serve_transport(
                                 running.remove(&done.id);
                                 if done.status != 0 && done.slot.control.input_capped() {
                                     let limit = done.slot.control.input_limit();
-                                    let note = format!(
-                                        "strands-box: stdin is more than {limit} bytes; the command \
-                                         received only the first {limit}\n"
+                                    let note = ::diagnostics::diag!(
+                                        text B1201,
+                                        "stdin is more than {limit} bytes; the command \
+                                         received only the first {limit}"
                                     );
                                     send(
                                         &frames,
@@ -1165,14 +1170,26 @@ async fn serve_transport(
                 }
                 Body::Input { data } => {
                     if data.len() > MAX_ENCODED_CHUNK_BYTES {
-                        refuse_input(&frames, &programs, &running, id, "an input frame is too long")
-                            .await?;
+                        refuse_input(
+                            &frames,
+                            &programs,
+                            &running,
+                            id,
+                            "an input frame is too long",
+                        )
+                        .await?;
                         continue;
                     }
                     let bytes = decode_payload(&data)?;
                     if bytes.len() > MAX_CHUNK_BYTES {
-                        refuse_input(&frames, &programs, &running, id, "an input frame is too long")
-                            .await?;
+                        refuse_input(
+                            &frames,
+                            &programs,
+                            &running,
+                            id,
+                            "an input frame is too long",
+                        )
+                        .await?;
                         continue;
                     }
                     // **Denied rather than fatal, and this one was measured.** An `Err` here takes the
@@ -1508,7 +1525,7 @@ async fn run_call_in(
     if let Err(error) = entered {
         // Through the Program's output budget and chunking, because the directory is the
         // caller's own text and can be as long as a frame.
-        let refusal = format!("strands-box: cannot start in {directory}: {error}\n");
+        let refusal = ::diagnostics::diag!(text B1202, "cannot start in {directory}: {error}");
         let mut pending = Vec::new();
         let chunk = Chunk {
             stream: Stream::Stderr,
@@ -1732,8 +1749,8 @@ fn describe_peer(peer: Option<i32>) -> String {
 fn report_client_result(result: Result<io::Result<()>, JoinError>) {
     match result {
         Ok(Ok(())) => {}
-        Ok(Err(error)) => eprintln!("strands-box broker: rejected client: {error}"),
-        Err(error) => eprintln!("strands-box broker: client task failed: {error}"),
+        Ok(Err(error)) => ::diagnostics::diag!(B1101, "broker rejected client: {error}"),
+        Err(error) => ::diagnostics::diag!(B1102, "broker client task failed: {error}"),
     }
 }
 
@@ -2053,6 +2070,7 @@ done"#;
             max_input: DEFAULT_SHELL_MAX_INPUT,
             max_stdin: DEFAULT_SHELL_MAX_STDIN,
             max_output: DEFAULT_SHELL_MAX_OUTPUT,
+            monty: true,
             command_timeout: Some(DEFAULT_SHELL_TIMEOUT),
             request_timeout: Some(SERVE_REQUEST_TIMEOUT),
             reach: Arc::new(
@@ -2306,6 +2324,7 @@ done"#;
             max_input: DEFAULT_SHELL_MAX_INPUT,
             max_stdin: DEFAULT_SHELL_MAX_STDIN,
             max_output: DEFAULT_SHELL_MAX_OUTPUT,
+            monty: true,
             command_timeout: command_timeout.into(),
             request_timeout: request_timeout.into(),
             reach: Arc::new(
@@ -4546,6 +4565,32 @@ done"#;
         }));
     }
 
+    /// With no `[limits]`, a command substitution holds a whole 1 MiB stdin.
+    #[test]
+    fn a_default_box_holds_a_one_mebibyte_stdin_in_a_substitution() {
+        let (runtime, local) = runtime();
+        runtime.block_on(local.run_until(async {
+            let marker = tempfile::tempdir().expect("marker");
+            let limits = crate::record::config::limits::ShellLimits::default();
+            let mut spec = connection_spec(marker.path());
+            let owned = Arc::get_mut(&mut spec).expect("one owner");
+            owned.max_stdin = limits.max_stdin();
+            owned.max_output = limits.max_output();
+            let (_dir, socket) = serving_socket(spec);
+            let out = marker
+                .path()
+                .canonicalize()
+                .expect("marker resolves")
+                .join("out");
+            let source = format!(r#"x=$(cat); printf %s "${{#x}}" > {}"#, out.display());
+            let (mut reader, _writer) =
+                call_with_input(&socket, &vec![b'x'; 1024 * 1024], &source).await;
+            let (stderr, status) = stderr_and_status(&mut reader).await;
+            assert_eq!(status, 0, "{stderr}");
+            assert_eq!(std::fs::read_to_string(&out).unwrap(), "1048576");
+        }));
+    }
+
     /// An `Input` frame longer than one encoded chunk is refused before it is decoded.
     #[test]
     fn an_overlong_input_frame_is_refused_and_the_call_does_not_run() {
@@ -5130,6 +5175,7 @@ while test ! -e "$1"; do sleep 0.01; done"#;
                 max_input: DEFAULT_SHELL_MAX_INPUT,
                 max_stdin: DEFAULT_SHELL_MAX_STDIN,
                 max_output: DEFAULT_SHELL_MAX_OUTPUT,
+                monty: true,
                 command_timeout: Some(DEFAULT_SHELL_TIMEOUT),
                 request_timeout: Some(SERVE_REQUEST_TIMEOUT),
                 reach: Arc::new(
@@ -5449,6 +5495,7 @@ done"#,
                 max_input: DEFAULT_SHELL_MAX_INPUT,
                 max_stdin: DEFAULT_SHELL_MAX_STDIN,
                 max_output: DEFAULT_SHELL_MAX_OUTPUT,
+                monty: true,
                 command_timeout: Some(DEFAULT_SHELL_TIMEOUT),
                 request_timeout: Some(SERVE_REQUEST_TIMEOUT),
                 reach: Arc::new(
@@ -5611,6 +5658,7 @@ done"#;
                 max_input: DEFAULT_SHELL_MAX_INPUT,
                 max_stdin: DEFAULT_SHELL_MAX_STDIN,
                 max_output: DEFAULT_SHELL_MAX_OUTPUT,
+                monty: true,
                 command_timeout: Some(DEFAULT_SHELL_TIMEOUT),
                 request_timeout: Some(SERVE_REQUEST_TIMEOUT),
                 reach: Arc::new(
@@ -6842,6 +6890,49 @@ done"#;
         }));
     }
 
+    /// With `monty: false` the spec installs no Monty runner, so a Python alias's `run` never
+    /// reaches Monty. `python3 --version` goes to the program the spec maps the name to, and this
+    /// spec permits no `shell:spawn`, so the Shell refuses that file. Every other spec in these
+    /// tests sets `monty: true`, so this is the test that fails if `ShellSpec` installs Monty
+    /// whatever `monty` says.
+    #[test]
+    fn with_monty_off_a_python_run_goes_to_the_declared_program_not_monty() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (runtime, local) = runtime();
+        runtime.block_on(local.run_until(async {
+            let marker = tempfile::tempdir().expect("marker");
+            let workspace = working_directory_of(&marker);
+            let mut spec = Arc::try_unwrap(connection_spec(marker.path()))
+                .ok()
+                .expect("a spec no one else holds");
+            let mut programs = std::collections::BTreeMap::new();
+            for name in ["python3", "python"] {
+                let program = workspace.join(format!("declared-{name}"));
+                std::fs::write(&program, "#!/bin/sh\n").expect("a declared program");
+                std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+                    .expect("make the declared program executable");
+                programs.insert(name.to_string(), program);
+            }
+            spec.host_programs = Arc::new(programs.clone());
+            spec.monty = false;
+            let (_dir, socket) = serving_socket(Arc::new(spec));
+
+            for (name, program) in &programs {
+                let (output, status) =
+                    run_in(&socket, &workspace, words(name, &["--version"])).await;
+                assert!(
+                    !output.contains("Monty"),
+                    "{name} must not be Monty: {output}"
+                );
+                assert_eq!(status, 126, "{name} must meet the spawn decision: {output}");
+                assert!(
+                    output.contains(&program.display().to_string()),
+                    "{name} must be judged as its declared file: {output}"
+                );
+            }
+        }));
+    }
+
     /// The Program's own directory raises no `change_dir` decision, so a policy that refuses every
     /// `change_dir` still runs a command there. Any other folder meets that refusal and runs nothing.
     #[test]
@@ -6878,7 +6969,7 @@ done"#;
             .await;
             assert_eq!(status, DIRECTORY_REFUSED_STATUS, "{output}");
             assert!(
-                output.contains(&format!("strands-box: cannot start in {}", sub.display())),
+                output.contains(&format!("strands-box: error[B1202]: cannot start in {}", sub.display())),
                 "the refusal must name the directory: {output}"
             );
             assert!(
@@ -6929,7 +7020,8 @@ done"#;
                     run_in(&socket, &directory, Command::Text("printf RAN".to_string())).await;
                 assert_eq!(status, DIRECTORY_REFUSED_STATUS, "{directory:?}: {output}");
                 assert!(
-                    output.starts_with("strands-box: cannot start in ") && !output.contains("RAN"),
+                    output.starts_with("strands-box: error[B1202]: cannot start in ")
+                        && !output.contains("RAN"),
                     "{directory:?} must be refused before the command runs: {output}"
                 );
             }
