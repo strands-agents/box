@@ -1,22 +1,15 @@
 # Cloud deployment profiles
 
-A cloud deployment profile describes the environment around Box. It does not change Box policy or filesystem grants.
-This guide covers AgentCore Runtime managed code, Runtime customer containers, and Lambda MicroVM.
-Use it to prepare and check a deployment. It supplies configuration guidance, not deployment scripts or a cloud qualification claim.
+Use these profiles to prepare Box for AgentCore Runtime managed code, customer containers, or Lambda MicroVM.
+Each profile lists what the cloud environment must provide and what to check after deployment.
 
 ## Install and configure Box
 
-Linux release packages target ARM64 (`aarch64-unknown-linux-gnu`), with executables built against Amazon Linux 2023.
-If a [release](https://github.com/strands-agents/box/releases) includes Linux, follow its Linux download and checksum instructions.
-Otherwise, [build from source](../../README.md#build-from-source) on ARM64 Amazon Linux 2023.
-Use an ARM64 runtime, container, or MicroVM. Check that `uname -m` reports `aarch64`.
+The service profiles below describe ARM64 deployments. Select an ARM64 runtime, container, or MicroVM
+and check that `uname -m` reports `aarch64`.
+[Download Box Core](./getting-started.md#step-1-download-box), keeping the main executable and both helpers from the same build together.
+Check the [Linux requirements](./linux-requirements.md) for required libraries, permissions to create the sandbox, and architecture selection.
 
-Keep the main executable and both helpers from the same build in one directory.
-Release packages call the main executable `box`; source builds call it `strands-box`.
-The helpers are `strands-box-contain-trampoline` and `strands-box-sock-alias`.
-Both helpers must be regular executable files. Box refuses helper symlinks and files without executable permissions.
-
-Set `EXPERIMENTAL_LINUX_SUPPORT=TRUE` in the environment that starts Box.
 Use the [configuration reference](./config.md) to configure Box.
 
 [Native filesystem policy](./native-filesystem-policy.md) is macOS-only. A Linux build refuses a `box.toml` that enables it.
@@ -24,29 +17,23 @@ Use the [configuration reference](./config.md) to configure Box.
 <a id="shared-requirements"></a>
 ## Shared requirements
 
-The cloud service must permit Box to create its namespaces and mounts.
-Installing dependencies cannot overcome an outer service restriction on those operations.
+Use the shared [Linux requirements](./linux-requirements.md) for libraries, namespaces, mounts,
+workload restrictions, private storage, and application dependencies.
+Check them inside the deployed service using the Linux user account that starts Box.
+The service supplies the kernel and controls which system calls and namespace and mount operations Box can use.
+If you use a container, its image supplies the libraries.
+If setup fails, use the [permission troubleshooting table](./linux-requirements.md#operating-system-and-container-permissions).
 
-| Requirement | Operator action | Reason |
-| --- | --- | --- |
-| Architecture | Select ARM64 for the service, Box executables, and application image. Check `uname -m`. | Executables and system-call filters depend on the architecture. |
-| System libraries | Provide the dynamic loader and libraries required by your Box build. | A package name alone does not establish binary compatibility. |
-| Namespaces | Permit user, mount, process, interprocess communication, and hostname namespaces. Permit a private network namespace for default networking. | A user-namespace probe alone does not test the full setup. |
-| Identity and mounts | Permit identity mapping, bind mounts, private temporary filesystems, a process filesystem, and root replacement. | Box constructs a separate filesystem and process view. |
-| Workload restrictions | Permit capability removal, `no_new_privs`, and seccomp filter installation. | Box removes setup privileges and restricts workload system calls. |
-| Private state | Provide writable temporary storage and separate directories for Box state and task workspaces. | Box control state must remain outside workload-writable grants. |
-| System interfaces | Provide `/dev/urandom`, `/dev/null`, required `/proc` interfaces, and Unix-domain sockets. | Setup uses these for process inspection, identity mapping, and local communication. |
-| Application dependencies | Include interpreters, libraries, certificates, and tool dependencies. Test their contained execution. | A program that starts outside Box can still fail inside its sandbox. |
-
-On Amazon Linux, record `rpm -q glibc` and `rpm -q libgcc` as part of the dependency inventory.
-Record `uname -r` separately from `/etc/os-release`: the cloud service supplies the kernel, even when you supply the image.
-These inventory commands do not establish a minimum package or kernel version.
+<details>
+<summary>How Box uses Linux capabilities during startup</summary>
 
 Box uses temporary Linux capabilities while it constructs namespaces and mounts.
 `CAP_SYS_ADMIN` applies inside the new user namespace. It does not imply administrative access to the surrounding operating system.
 Box uses `CAP_SETPCAP` to remove setup capabilities before workload execution.
 The localhost relay uses `CAP_NET_ADMIN` to enable its private loopback interface.
 These operations do not constitute a general container `cap-add` recipe.
+
+</details>
 
 <a id="runtime-managed-code"></a>
 ## AgentCore Runtime managed code

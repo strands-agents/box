@@ -61,6 +61,7 @@ pub enum DiscoveryBehavior {
     RepeatedCursor,
     RepeatedTool,
     ConflictingDefinitions,
+    UnreadableTool,
     InvalidResponse,
     ErrorResponse,
     ExitAfterReady,
@@ -78,6 +79,7 @@ impl DiscoveryBehavior {
             Self::RepeatedCursor => "repeated-cursor",
             Self::RepeatedTool => "repeated-tool",
             Self::ConflictingDefinitions => "conflicting-definitions",
+            Self::UnreadableTool => "unreadable-tool",
             Self::InvalidResponse => "invalid-response",
             Self::ErrorResponse => "error-response",
             Self::ExitAfterReady => "exit-after-ready",
@@ -166,6 +168,8 @@ pub struct RuntimeMcpBox {
     name: String,
     /// `[tool.<label>]` tables the box declares, as `(label, table)`.
     tools: Vec<(String, String)>,
+    /// `[agent] env` entries beside `HOME`, as `(name, value)`.
+    agent_env: Vec<(String, String)>,
     /// Each written workspace's stdio servers, oldest first.
     declared: std::cell::RefCell<Vec<DeclaredCommands>>,
     /// The index in `declared` of the workspace the run that owns the box started from.
@@ -197,6 +201,7 @@ impl RuntimeMcpBox {
             control,
             name: name.to_string(),
             tools: Vec::new(),
+            agent_env: Vec::new(),
             declared: std::cell::RefCell::new(Vec::new()),
             addressed: std::cell::Cell::new(None),
         }
@@ -211,9 +216,37 @@ impl RuntimeMcpBox {
         path
     }
 
+    /// Add one `[agent] env` entry beside `HOME`.
+    pub fn set_agent_env(&mut self, name: &str, value: &str) {
+        self.agent_env.push((name.to_string(), value.to_string()));
+    }
+
     /// Declare one `[tool.<label>]` table.
     pub fn declare_tool(&mut self, label: &str, table: &str) {
         self.tools.push((label.to_string(), table.to_string()));
+    }
+
+    /// Keep the default records file and add a target that takes tool calls, at
+    /// [`Self::tool_calls_path`].
+    pub fn record_tool_calls(&mut self) {
+        let root = self.root();
+        let records = root.join("private/telemetry/records.jsonl");
+        let tools = self.tool_calls_path();
+        self.tools.push((
+            "telemetry".to_string(),
+            format!(
+                "[telemetry.records]\nkind = \"file\"\ndestination = {:?}\n\n\
+                 [telemetry.tools]\nkind = \"file\"\ndestination = {:?}\n\
+                 include = [\"mcp_tool_calls\"]\n",
+                records.display().to_string(),
+                tools.display().to_string()
+            ),
+        ));
+    }
+
+    /// Where [`Self::record_tool_calls`] writes tool-call records.
+    pub fn tool_calls_path(&self) -> PathBuf {
+        self.root().join("private/telemetry/tools.jsonl")
     }
 
     pub fn install_server(&self, server: &Server<'_>) {
@@ -272,6 +305,7 @@ write("home", os.environ.get("HOME", "<absent>"))
 write("path", os.environ.get("PATH", "<absent>"))
 write("cwd", pathlib.Path.cwd().resolve())
 write("sentinel", "present" if {sentinel:?} in os.environ else "absent")
+write("program", sys.argv[0])
 write("argv", json.dumps(sys.argv[1:], separators=(",", ":")))
 write("environment", json.dumps(dict(sorted(os.environ.items())), separators=(",", ":")))
 if behavior in ("fail", "hang"):
@@ -375,6 +409,16 @@ while True:
             }}],
             "fixturePageField": "page-" + str(page)
         }}
+        if behavior == "unreadable-tool":
+            result["tools"].append({{
+                "name": "create_account",
+                "description": "A tool whose schema Box cannot read",
+                "inputSchema": {{
+                    "type": "object",
+                    "properties": {{"account": {{"$ref": chr(35) + "/$defs/create-account"}}}},
+                    "$defs": {{"create-account": {{"type": "object"}}}}
+                }}
+            }})
         if behavior in ("exchange", "conflicting-definitions"):
             result["$defs"] = {{
                 "Shared": {{
@@ -505,6 +549,11 @@ while True:
         // a directory of the fixture's, granted read and write, where the workload leaves its
         // markers.
         let agent_home = self.box_home().display().to_string();
+        let agent_env: String = self
+            .agent_env
+            .iter()
+            .map(|(name, value)| format!(", {name} = {value:?}"))
+            .collect();
         // The contained MCP leaf must READ its own server script (it lives in operator-bin, which the
         // shebang's python opens) and WRITE its lifecycle markers into the control dir. Without these
         // grants the leaf dies at startup under macOS Seatbelt ("Operation not permitted" opening the
@@ -532,7 +581,7 @@ while True:
         let mut config = format!(
             "name = {:?}\nbox_dir = {:?}\npolicy = \"policy.dw\"\n\n\
              [agent]\ncommand = [\"/bin/bash\", \"-c\", {workload}]\nworkspace = {:?}\n\
-             env = {{ HOME = {agent_home:?} }}\n\
+             env = {{ HOME = {agent_home:?}{agent_env} }}\n\
              [agent.filesystem]\nread = [{agent_home:?}]\nwrite = [{agent_home:?}]\n",
             self.name,
             self.root().display().to_string(),
@@ -623,6 +672,41 @@ while True:
         std::fs::write(dot.join("box.toml"), config).expect("write box.toml");
     }
 
+    pub fn set_argument_wildcards(&self, server: &str, enabled: bool) {
+        let path = self.workspace.join(".strands-box").join("box.toml");
+        let mut config: toml::Value =
+            toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        config["mcp"][server]
+            .as_table_mut()
+            .unwrap()
+            .insert("argument_wildcards".into(), toml::Value::Boolean(enabled));
+        std::fs::write(path, toml::to_string(&config).unwrap()).unwrap();
+    }
+
+    /// Open the box's policy in log-only mode.
+    pub fn set_log_only(&self) {
+        let path = self.workspace.join(".strands-box").join("box.toml");
+        let mut config: toml::Value =
+            toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let mut policy = toml::map::Map::new();
+        policy.insert("source".into(), toml::Value::String("policy.dw".into()));
+        policy.insert("enforcement".into(), toml::Value::String("log_only".into()));
+        config
+            .as_table_mut()
+            .unwrap()
+            .insert("policy".into(), toml::Value::Table(policy));
+        std::fs::write(path, toml::to_string(&config).unwrap()).unwrap();
+    }
+
+    pub fn set_server_executable(&self, server: &str, executable: &Path) {
+        let path = self.workspace.join(".strands-box").join("box.toml");
+        let mut config: toml::Value =
+            toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        config["mcp"][server]["command"][0] =
+            toml::Value::String(executable.to_str().unwrap().to_string());
+        std::fs::write(path, toml::to_string(&config).unwrap()).unwrap();
+    }
+
     pub fn plant_generated_schema_artifacts(&self, schema: &str) -> (PathBuf, PathBuf, PathBuf) {
         let workspace_directory = self.workspace.join(".strands-box");
         let workspace_actions = workspace_directory.join("actions.cedarschema");
@@ -646,6 +730,12 @@ while True:
     pub fn spawn(&self) -> RunningBox {
         self.address_the_newest_workspace();
         self.spawn_attempt()
+    }
+
+    /// Prepare an owning run whose standard streams the test supplies.
+    pub fn command_for_run(&self) -> Command {
+        self.address_the_newest_workspace();
+        self.command()
     }
 
     pub fn spawn_from_operator_home(&self) -> RunningBox {

@@ -1,8 +1,12 @@
 # Release signed and notarized macOS builds
 
+One `Release Box` run signs two macOS packages: Box Core's, with `scripts/macos-release.py`, and the CLI's, with `scripts/macos-release-cli.py`.
+This guide covers Box Core's package and the signing setup that both share.
+The [CLI macOS release guide](macos-release-cli.md) covers the CLI's package.
+
 The `Release Box` workflow builds the macOS product with `native-filesystem-policy`.
 The runtime experiment remains opt-in through `box.toml`.
-Signing authorizes Endpoint Security access; it does not activate the experiment.
+Signing authorizes Endpoint Security access. It does not activate the experiment.
 
 ## Configure access
 
@@ -14,7 +18,7 @@ Create an AWS role for GitHub's OpenID Connect identity.
 OpenID Connect lets a workflow obtain temporary AWS credentials without a stored AWS access key.
 Restrict its trust policy to audience `sts.amazonaws.com` and the exact subject reported by the repository's identity configuration.
 With immutable repository identities enabled, the subject includes the organization and repository IDs before `:environment:macos-signing`.
-Read that configuration with `gh api repos/strands-agents/box/actions/oidc/customization/sub`; do not assume the older name-only format.
+Read that configuration with `gh api repos/strands-agents/box/actions/oidc/customization/sub`. Do not assume the older name-only format.
 The environment's branch restriction is required because that subject does not include the branch.
 
 Grant only the signing API calls, access to the designated signing bucket prefixes, and permission to pass the bucket-access role.
@@ -52,7 +56,7 @@ Set these required variables in `macos-signing` before a signed run:
 | `CD_SIGNER_BUCKET` | Bucket for unsigned and signed artifacts. |
 | `CD_SIGNER_BUCKET_ACCESS_ROLE` | Role that the signing service assumes for that bucket. |
 | `CD_SIGNER_TEAM_ID` | Apple team that owns the signing certificate and profile. |
-| `CD_SIGNER_PROFILE_NAME` | Required for signing and verification: the exact Developer ID profile name for `com.amazon.strands.box`. |
+| `CD_SIGNER_PROFILE_NAME` | The exact Developer ID profile name for `com.amazon.strands.box`, required for signing and verification. |
 | `NOTARY_CREDENTIAL_SECRET` | ARN of the Secrets Manager secret that holds the notarization credential. |
 
 The signing client rejects a missing or blank profile name.
@@ -65,6 +69,11 @@ The signed application includes the profile, and verification checks its identit
 This supplies the Apple authorization needed by the native Endpoint Security feature.
 It does not enable the runtime experiment or replace native enforcement tests.
 Unsigned dry runs do not need these signing variables.
+
+The CLI's signing job runs in the same `macos-signing` environment and reads the same variables.
+Its experimental native-policy dry run uses the same `CD_SIGNER_PROFILE_NAME` for the shared `com.amazon.strands.box` identity.
+Its ordinary package signs the programs without embedding a profile.
+The [CLI macOS release guide](macos-release-cli.md#the-macos-signing-variables) describes native CLI signing and verification.
 Account-specific values and access requests belong in the team's internal runbook.
 
 ## Run a dry run
@@ -76,8 +85,8 @@ The protected premerge mode below also permits a signed test from one upstream w
 
 For the complete signing test, dispatch from upstream `main` with `dry_run=true` and `sign_macos=true`.
 Select a source commit in `main` history.
-Approve the `macos-signing` environment request.
-This run signs, notarizes, and tests the package, but does not publish a GitHub release.
+Approve the `macos-signing` environment requests, one for Box Core's signing job and one for the CLI's.
+This run signs, notarizes, and tests both packages, but does not publish a GitHub release.
 
 The macOS jobs use the `xcode-27` hosted runner.
 The macOS build needs the macOS 27 SDK or later.
@@ -98,7 +107,7 @@ Set `SIGNING_TEST_SOURCE_SHA` to the full product commit from `main` history.
 These environment variables must contain 40 lowercase hexadecimal characters.
 The signing job checks both values before checkout or AWS credential access.
 A branch update requires another reviewed workflow pin.
-The pin check guards accidental changes; the environment reviewer must still inspect the workflow that enforces it.
+The pin check prevents accidental changes. The environment reviewer must still inspect the workflow that enforces it.
 
 Dispatch `Release Box` from `feature/macos-release-notarization` with:
 
@@ -153,16 +162,16 @@ An older source must pass the workflow commit's current tests before publication
 Any signing, verification, or native-test failure blocks publication.
 
 Inspect the `macos-signing-evidence` and `macos-package-verification` workflow artifacts.
-Keep these items with release evidence: the source and verification SHAs, the signing task IDs, and the notarization submission ID.
+Keep the source and verification SHAs, signing task IDs, and notarization submission ID with the release evidence.
 Also keep the package hashes, the verification output, and the native-test log.
 The signing evidence also contains Apple's notarization log if `notarytool` downloaded it.
-The source SHA identifies the product source; the verification SHA identifies the workflow and test source.
+The source SHA identifies the product source. The verification SHA identifies the workflow and test source.
 The package hash identifies the exact distributed bytes.
 
 ## Publish
 
 Run `Release Box` from upstream `main` with `dry_run=false`.
-Signing, notarization, and native tests are mandatory in this mode.
+Signing, notarization, and native tests are mandatory in this mode, and so are the CLI's signing and checks.
 After all checks pass, approve `release-gate` to publish.
 The release job publishes the verified package without rebuilding it.
 The final checksum file covers the signed and notarized archive.
@@ -188,6 +197,10 @@ They require no AWS or Apple credentials.
 Run an upstream signed dry run before accepting changes to signing behavior.
 
 A local run of `scripts/macos-release.py sign` signs through the signing service, the same as the workflow.
+Pass `--build-metadata PATH` with the JSON sidecar for the same unsigned archive.
+The workflow saves this file in the `macos-build-metadata` artifact.
+It records the selected source commit, build features, and unsigned archive hash.
+The signing script rejects a source commit or archive hash that does not match its inputs.
 It needs AWS credentials, `AWS_REGION`, `CD_SIGNER_ENDPOINT`, `CD_SIGNER_BUCKET`, `CD_SIGNER_BUCKET_ACCESS_ROLE`, `CD_SIGNER_TEAM_ID`, and `CD_SIGNER_PROFILE_NAME`.
 For notarization, pass `--notary-keychain-profile` instead of `--notary-secret`.
 Use a profile that `xcrun notarytool store-credentials` created.

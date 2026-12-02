@@ -20,7 +20,10 @@ use crate::schema::{
     ActionIdentity, GovernedBox, composed_action_schema, mcp_action_namespace, mcp_tool_action,
 };
 use crate::spelling::{Operator, PolicyWarning};
-use crate::{Decision, Outcome, PolicyError, PolicyStagingError, Principal, Request};
+use crate::{
+    Decision, Outcome, PendingToolResponse, PolicyError, PolicyStagingError, Principal, Request,
+    RequestId,
+};
 
 #[derive(Debug, Clone)]
 struct CandidatePolicy {
@@ -28,6 +31,8 @@ struct CandidatePolicy {
     expanded_source: String,
     /// The per-tool actions the head names, decoded at parse time.
     head_tools: BTreeSet<(String, String)>,
+    /// Whether every action the head names is a per-tool action.
+    decides_only_tools: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -38,6 +43,10 @@ struct ProposalState {
     schemas: BTreeMap<String, String>,
     ready: BTreeSet<usize>,
     pending: BTreeMap<usize, String>,
+    /// The MCP fragments the previous run installed, by namespace, recovered from the history.
+    previous_schemas: BTreeMap<String, String>,
+    /// The pending rules installed under `previous_schemas`, so that they keep their history.
+    retained: BTreeSet<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,17 +67,21 @@ struct LiveAuthority {
     /// a `tools/call` naming one of these is held with a transient `PolicyPending`. Empty
     /// when `Ready`.
     pending_tools: BTreeSet<(String, String)>,
-    /// The `(namespace, tool)` typed actions whose schema will never stage — the server's
-    /// `tools/list` was denied, so discovery finished without it. A `tools/call` naming one
-    /// is denied fail-closed in any state, so a hardcoded call cannot ride the coarse `mcp:call`
-    /// permit with its argument constraint unenforced. Empty until `finish_mcp_discovery` degrades.
+    /// The `(namespace, tool)` typed actions that a rule still pending when discovery finished
+    /// decides. A `tools/call` naming one is denied fail-closed in any state, so a hardcoded call
+    /// cannot ride the coarse `mcp:call` permit with its argument constraint unenforced. Empty
+    /// until `finish_mcp_discovery` degrades, and empty again once a complete bundle installs.
     degraded_tools: BTreeSet<(String, String)>,
+    /// Whether an authored policy is installed; with none, log-only mode lets nothing through.
+    installed_policy: bool,
 }
 
 pub(super) struct Authority {
     proposal: Mutex<Option<ProposalState>>,
     live: Mutex<LiveAuthority>,
     warnings: Vec<PolicyWarning>,
+    /// Whether a policy denial is recorded and let through instead of enforced.
+    log_only: bool,
 }
 
 impl Authority {
@@ -102,8 +115,10 @@ impl Authority {
                 readiness: Readiness::Ready,
                 pending_tools: BTreeSet::new(),
                 degraded_tools: BTreeSet::new(),
+                installed_policy: !sources.is_empty(),
             }),
             warnings,
+            log_only: false,
         })
     }
 
@@ -151,6 +166,8 @@ impl Authority {
             schemas: BTreeMap::new(),
             ready: BTreeSet::new(),
             pending: BTreeMap::new(),
+            previous_schemas: BTreeMap::new(),
+            retained: BTreeSet::new(),
         };
         let complete = proposal.complete_policy_set();
         refuse_input_reads_before_discovery(&complete).map_err(Refused::into_error)?;
@@ -168,21 +185,15 @@ impl Authority {
                 proposal.mark_all_ready();
                 (Readiness::Ready, BTreeSet::new(), warnings)
             }
-            Err(
-                inert @ (PolicyError::Spelling(_)
-                | PolicyError::InputAcrossFamilies(_)
-                | PolicyError::SharedRuleId(_)
-                | PolicyError::ReservedAction(_)
-                | PolicyError::InertTemporalPermit(_)),
-            ) => {
+            Err(inert) if is_inert(&inert) => {
                 return Err(inert.into());
             }
             Err(_) => {
                 proposal.classify(&[])?;
                 // Serve the schema-independent subset while typed schemas stage
-                // (`Discovering`), instead of denying every request. A per-tool rule whose server
-                // never stages (its `tools/list` is denied) is not refused here;
-                // `finish_mcp_discovery` degrades that one server instead.
+                // (`Discovering`), instead of denying every request. A per-tool rule that has
+                // not validated is not refused here; `finish_mcp_discovery` degrades the
+                // servers it waits for instead.
                 let subset = proposal.ready_policy_set();
                 let (effective_schema, warnings) = validate_canonical_policy_set(
                     &subset,
@@ -191,8 +202,15 @@ impl Authority {
                     operator,
                     &proposal.ready_positions(),
                 )?;
-                engine
-                    .commit_staged(&subset, effective_schema)
+                // The base is this build's Box actions and tool grammars, so an upgrade never
+                // lends this run a stale built-in declaration.
+                proposal.previous_schemas = composed_action_schema(&proposal.grammar_schemas, &[])
+                    .map(|base| engine.stored_mcp_schemas(&base.source))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .collect();
+                let retaining = proposal.retaining_install(&engine.stored_statements(), &[]);
+                commit_discovering(&mut engine, retaining, &subset, effective_schema)
                     .map_err(|error| PolicyStagingError::Durable(error.to_string()))?;
                 (
                     Readiness::Discovering,
@@ -209,8 +227,10 @@ impl Authority {
                 readiness,
                 pending_tools,
                 degraded_tools: BTreeSet::new(),
+                installed_policy: !sources.is_empty(),
             }),
             warnings,
+            log_only: false,
         })
     }
 
@@ -265,6 +285,7 @@ impl Authority {
         live.readiness = Readiness::Ready;
         live.pending_tools = BTreeSet::new();
         live.degraded_tools.clear();
+        live.installed_policy = !sources.is_empty();
         drop(live);
         *proposal_guard = Some(proposed);
         Ok(())
@@ -313,6 +334,7 @@ impl Authority {
                         *proposal_guard = Some(proposed);
                         live.readiness = Readiness::Ready;
                         live.pending_tools = BTreeSet::new();
+                        live.degraded_tools.clear();
                         Ok(SchemaStage::Accepted {
                             authority_ready: true,
                         })
@@ -353,11 +375,21 @@ impl Authority {
                     &proposed.operator,
                     &proposed.ready_positions(),
                 )?;
+                // Read the stored rules under a short lock and validate without it. The proposal
+                // lock is held throughout, so no other commit can change the stored set between.
+                let stored = self
+                    .live
+                    .lock()
+                    .map_err(|_| {
+                        PolicyStagingError::Durable("policy authority lock poisoned".to_string())
+                    })?
+                    .engine
+                    .stored_statements();
+                let retaining = proposed.retaining_install(&stored, &schemas);
                 let mut live = self.live.lock().map_err(|_| {
                     PolicyStagingError::Durable("policy authority lock poisoned".to_string())
                 })?;
-                live.engine
-                    .commit_staged(&subset, subset_schema)
+                commit_discovering(&mut live.engine, retaining, &subset, subset_schema)
                     .map_err(|error| PolicyStagingError::Durable(error.to_string()))?;
                 live.pending_tools = pending_typed_tools(&proposed);
                 live.readiness = Readiness::Discovering;
@@ -373,18 +405,18 @@ impl Authority {
     /// Completes discovery, degrading any server whose per-tool rule never staged
     /// (docs/design/decisions.md#a-server-whose-discovery-a-policy-denies-degrades-alone).
     ///
-    /// Every door has drained, so a candidate still pending means its server's `tools/list` was
-    /// denied and its schema will never arrive. Rather than fatally refuse the whole box, the still
-    /// -pending typed tools become `degraded_tools` — denied fail-closed in `decide` — the committed
-    /// schema-independent subset becomes the final `Ready` authority, and the servers whose catalog
-    /// never arrived are returned so the caller can warn. Only a genuine durable fault is an `Err`.
+    /// Every door has drained, so a candidate still pending has not validated against the schemas
+    /// that arrived. Rather than fatally refuse the whole box, the still-pending typed tools
+    /// become `degraded_tools` — denied fail-closed in `decide` — the committed subset becomes the
+    /// final `Ready` authority, and the servers each pending rule waits for are returned so the
+    /// caller can warn. Only a genuine durable fault is an `Err`.
     ///
     /// The tools held and the servers named answer different questions, so they come from different
     /// scans. A rule decides no call to a tool it only reads from history, and yet it still waits
     /// for that tool to be declared. `servers_a_pending_rule_waits_for` states which servers reach
     /// the warning.
     pub(super) fn finish_mcp_discovery(&self) -> Result<Vec<String>, PolicyStagingError> {
-        let proposal = self
+        let mut proposal = self
             .proposal
             .lock()
             .map_err(|_| PolicyStagingError::Durable("policy staging lock poisoned".to_string()))?;
@@ -394,8 +426,26 @@ impl Authority {
         if live.readiness == Readiness::Ready {
             return Ok(Vec::new());
         }
-        // The still-pending typed rules cannot stage (their servers finished discovery denied), so
-        // their tools are permanently unenforceable. Hold them fail-closed and finish `Ready`.
+        // A retained rule waited for a schema that never arrived, so it leaves with the
+        // previous run's placeholder schema and the ready subset becomes the final authority.
+        if let Some(proposal) = proposal.as_mut()
+            && !proposal.retained.is_empty()
+        {
+            let ready = proposal.ready_policy_set();
+            let (ready_schema, _) = validate_canonical_policy_set(
+                &ready,
+                &proposal.grammar_schemas,
+                &proposal.schema_sources(),
+                &proposal.operator,
+                &proposal.ready_positions(),
+            )?;
+            live.engine
+                .commit_staged(&ready, ready_schema)
+                .map_err(|error| PolicyStagingError::Durable(error.to_string()))?;
+            proposal.retained.clear();
+        }
+        // The still-pending typed rules have not validated, so the tools they decide are not
+        // enforceable. Hold them fail-closed and finish `Ready`.
         let degraded = proposal
             .as_ref()
             .map(pending_typed_tools)
@@ -410,25 +460,47 @@ impl Authority {
         Ok(servers.into_iter().collect())
     }
 
-    /// Decides through a ready live authority and denies every other state.
+    /// Let every later recorded policy denial through instead of enforcing it.
+    pub(super) fn set_log_only(&mut self) {
+        self.log_only = true;
+    }
+
+    /// Decides one request; in log-only mode, a recorded policy denial is let through.
     pub(super) fn decide(
         &self,
         governed: &GovernedBox,
         principal: &Principal,
         request: ActionRequest<'_>,
-    ) -> Decision {
+    ) -> (Decision, Option<RequestId>) {
+        self.decide_as_authored(governed, principal, request)
+    }
+
+    /// Whether log-only mode applies to `live`: it is on, and an authored policy is installed, so
+    /// an absent policy still denies by default.
+    fn lets_denials_through(&self, live: &LiveAuthority) -> bool {
+        self.log_only && live.installed_policy
+    }
+
+    /// Decides through a ready live authority and denies every other state, under one hold of the
+    /// live lock, so a reload cannot change whether log-only mode applies mid-decision.
+    fn decide_as_authored(
+        &self,
+        governed: &GovernedBox,
+        principal: &Principal,
+        request: ActionRequest<'_>,
+    ) -> (Decision, Option<RequestId>) {
         let identity = &request.identity();
         match self.live.lock() {
             Ok(live) => {
-                // Fail-closed for a degraded tool: its schema will never stage, so its
-                // argument constraint can never be enforced. Deny outright — in any state — rather
+                // Fail-closed for a degraded tool: a rule that decides it has not validated, so
+                // its argument constraint is not enforceable. Deny outright — in any state — rather
                 // than let a hardcoded call ride the coarse `mcp:call` permit unconstrained.
                 if let ActionIdentity::McpTool { namespace, tool } = identity
                     && live
                         .degraded_tools
                         .contains(&(namespace.clone(), tool.clone()))
                 {
-                    return Decision::no_match();
+                    return (Decision::no_match(), None);
                 }
                 match live.readiness {
                     Readiness::Discovering => {
@@ -441,15 +513,51 @@ impl Authority {
                                 .pending_tools
                                 .contains(&(namespace.clone(), tool.clone()))
                         {
-                            return Decision::policy_pending();
+                            return (Decision::policy_pending(), None);
                         }
-                        live.engine.decide(governed, principal, request)
                     }
-                    Readiness::Ready => live.engine.decide(governed, principal, request),
+                    Readiness::Ready => {}
                 }
+                let (decision, request_id) = live.engine.decide(governed, principal, request);
+                (
+                    decision
+                        .unenforced_when(self.lets_denials_through(&live), request_id.is_some()),
+                    request_id,
+                )
             }
-            Err(_) => Decision::internal_fault(),
+            Err(_) => (Decision::internal_fault(), None),
         }
+    }
+
+    #[cfg(feature = "experimental-idle-flush")]
+    pub(super) fn set_periodic_history(
+        &self,
+        max_events: u32,
+        max_interval: std::time::Duration,
+    ) -> Result<(), PolicyError> {
+        self.live
+            .lock()
+            .map_err(|_| PolicyError::Evaluation("policy authority lock poisoned".to_string()))?
+            .engine
+            .set_periodic_history(max_events, max_interval)
+    }
+
+    #[cfg(feature = "experimental-idle-flush")]
+    pub(super) fn flush_history(&self) -> Result<(), PolicyError> {
+        self.live
+            .lock()
+            .map_err(|_| PolicyError::Evaluation("policy authority lock poisoned".to_string()))?
+            .engine
+            .flush_history()
+    }
+
+    #[cfg(feature = "experimental-idle-flush")]
+    pub(super) fn flush_history_for_timer(&self) -> Result<(), PolicyError> {
+        self.live
+            .lock()
+            .map_err(|_| PolicyError::Evaluation("policy authority lock poisoned".to_string()))?
+            .engine
+            .flush_history_for_timer()
     }
 
     /// Records one outcome. The live authority always serves decisions (`Discovering` or `Ready`),
@@ -458,13 +566,15 @@ impl Authority {
         &self,
         governed: &GovernedBox,
         principal: &Principal,
+        request_id: &RequestId,
         outcome: &Outcome<'_>,
     ) -> Result<(), PolicyError> {
         let live = self
             .live
             .lock()
             .map_err(|_| PolicyError::Evaluation("policy authority lock poisoned".to_string()))?;
-        live.engine.observe_outcome(governed, principal, outcome)
+        live.engine
+            .observe_outcome(governed, principal, request_id, outcome)
     }
 
     /// Records the `::response` of one completed action whose `input` is a JSON record.
@@ -479,13 +589,15 @@ impl Authority {
         &self,
         identity: &ActionIdentity,
         input: &serde_json::Value,
+        request_id: &RequestId,
         status: i32,
     ) -> Result<(), PolicyError> {
         let live = self
             .live
             .lock()
             .map_err(|_| PolicyError::Evaluation("policy authority lock poisoned".to_string()))?;
-        live.engine.observe_response(identity, input, status)
+        live.engine
+            .observe_response(identity, input, request_id, status)
     }
 
     /// Decides one `tools/call` under a single live-lock read: a degraded tool is denied, a
@@ -496,29 +608,38 @@ impl Authority {
         principal: &Principal,
         request: &Request<'_>,
         identity: &ActionIdentity,
-    ) -> Decision {
+    ) -> (Decision, Option<PendingToolResponse>) {
         let Ok(live) = self.live.lock() else {
-            return Decision::internal_fault();
+            return (Decision::internal_fault(), None);
         };
         if let ActionIdentity::McpTool { namespace, tool } = identity {
             let key = (namespace.clone(), tool.clone());
             if live.degraded_tools.contains(&key) {
-                return Decision::no_match();
+                return (Decision::no_match(), None);
             }
             if live.readiness == Readiness::Discovering && live.pending_tools.contains(&key) {
-                return Decision::policy_pending();
+                return (Decision::policy_pending(), None);
             }
         }
         let Ok(action) = identity.cedar_uid() else {
-            return Decision::internal_fault();
+            return (Decision::internal_fault(), None);
         };
-        let decision = if live.engine.declares_tool_action(&action) {
-            live.engine
-                .decide(governed, principal, ActionRequest::Request(request))
+        let (decision, pending) = if live.engine.declares_tool_action(&action) {
+            let (decision, request_id, input) =
+                live.engine
+                    .decide_recording(governed, principal, ActionRequest::Request(request));
+            let pending = request_id
+                .zip(input)
+                .map(|(request_id, input)| PendingToolResponse {
+                    request_id,
+                    identity: identity.clone(),
+                    input,
+                });
+            (decision, pending)
         } else {
-            Decision::no_match()
+            (Decision::no_match(), None)
         };
-        match decision {
+        let decision = match decision {
             // No per-tool rule matched: ride the coarse `mcp:call` allow rather than default-denying.
             Decision::Deny {
                 reason: crate::DenyReason::NoMatch,
@@ -527,10 +648,30 @@ impl Authority {
                 rule: crate::RuleId::default_deny(),
                 attribution: Vec::new(),
                 resource: String::new(),
+                would_deny: None,
             },
-            // An explicit `forbid`, an internal fault, or an allow — enforce as decided.
-            other => other,
-        }
+            // An explicit `forbid`, an internal fault, or an allow — enforce as decided, unless
+            // log-only mode lets a recorded `forbid` through.
+            other => other.unenforced_when(self.lets_denials_through(&live), pending.is_some()),
+        };
+        // Only a call that goes on to the server owes a response.
+        let pending = pending.filter(|_| decision.is_allow());
+        (decision, pending)
+    }
+
+    /// Records the `::response` that one allowed per-tool `tools/call` owes.
+    pub(super) fn record_tool_response(
+        &self,
+        response: PendingToolResponse,
+        reply: crate::McpReply,
+        structured: Option<&serde_json::Value>,
+    ) -> Result<(), PolicyError> {
+        let live = self
+            .live
+            .lock()
+            .map_err(|_| PolicyError::Evaluation("policy authority lock poisoned".to_string()))?;
+        live.engine
+            .observe_tool_response(response, reply, structured)
     }
 
     #[cfg(test)]
@@ -551,9 +692,20 @@ impl Authority {
                 readiness: Readiness::Ready,
                 pending_tools: BTreeSet::new(),
                 degraded_tools: BTreeSet::new(),
+                installed_policy: !sources.is_empty(),
             }),
             warnings: Vec::new(),
+            log_only: false,
         })
+    }
+
+    #[cfg(all(test, feature = "experimental-idle-flush"))]
+    pub(super) fn advance_clock(&self, seconds: i64) {
+        self.live
+            .lock()
+            .expect("test authority lock")
+            .engine
+            .advance_clock(seconds);
     }
 
     #[cfg(test)]
@@ -569,8 +721,10 @@ impl Authority {
                 readiness: Readiness::Ready,
                 pending_tools: BTreeSet::new(),
                 degraded_tools: BTreeSet::new(),
+                installed_policy: !sources.is_empty(),
             }),
             warnings: Vec::new(),
+            log_only: false,
         })
     }
 
@@ -736,7 +890,83 @@ impl ProposalState {
         RuleRef::new(ordinal, id)
     }
 
+    /// The policy set and schema that keep each stored pending rule the previous run's schemas validate.
+    fn retaining_install(
+        &mut self,
+        stored: &[String],
+        staged_schemas: &[String],
+    ) -> Option<(Vec<String>, crate::schema::ActionSchema)> {
+        self.retained.clear();
+        let staged: BTreeSet<String> = self
+            .schemas
+            .keys()
+            .map(|server| mcp_action_namespace(server))
+            .collect();
+        let mut schemas = staged_schemas.to_vec();
+        schemas.extend(
+            self.previous_schemas
+                .iter()
+                .filter(|(namespace, _)| !staged.contains(*namespace))
+                .map(|(_, fragment)| fragment.clone()),
+        );
+        if schemas.len() == staged_schemas.len() {
+            return None;
+        }
+        let eligible: Vec<usize> = self
+            .pending
+            .keys()
+            .copied()
+            .filter(|ordinal| {
+                self.candidates.get(*ordinal).is_some_and(|candidate| {
+                    candidate.decides_only_tools && stored.contains(&candidate.expanded_source)
+                })
+            })
+            .collect();
+        for ordinal in eligible {
+            self.retained.insert(ordinal);
+            if self.check_installed(&schemas).is_err() {
+                self.retained.remove(&ordinal);
+            }
+        }
+        if self.retained.is_empty() {
+            return None;
+        }
+        match self.check_installed(&schemas) {
+            Ok(schema) => Some((self.installed_policy_set(), schema)),
+            Err(()) => {
+                self.retained.clear();
+                None
+            }
+        }
+    }
+
+    /// The ready rules and the retained rules, in authored order.
+    fn installed_policy_set(&self) -> Vec<String> {
+        self.candidates
+            .iter()
+            .filter(|candidate| {
+                self.ready.contains(&candidate.ordinal)
+                    || self.retained.contains(&candidate.ordinal)
+            })
+            .map(|candidate| candidate.expanded_source.clone())
+            .collect()
+    }
+
+    fn check_installed(&self, schemas: &[String]) -> Result<crate::schema::ActionSchema, ()> {
+        let positions: Vec<usize> = self.ready.union(&self.retained).copied().collect();
+        check_canonical_policy_set(
+            &self.installed_policy_set(),
+            &self.grammar_schemas,
+            schemas,
+            &self.operator,
+            &positions,
+        )
+        .map(|(schema, _)| schema)
+        .map_err(drop)
+    }
+
     fn mark_all_ready(&mut self) {
+        self.retained.clear();
         self.ready = self
             .candidates
             .iter()
@@ -757,6 +987,21 @@ impl ProposalState {
     }
 }
 
+/// Install the ready `subset` while discovery is pending, or `retaining`, which also keeps rules.
+fn commit_discovering(
+    engine: &mut DogwoodEngine,
+    retaining: Option<(Vec<String>, crate::schema::ActionSchema)>,
+    subset: &[String],
+    served_schema: crate::schema::ActionSchema,
+) -> Result<(), DurableError> {
+    match retaining {
+        Some((policies, installed)) => {
+            engine.commit_staged_under(&policies, &installed.source, served_schema)
+        }
+        None => engine.commit_staged(subset, served_schema),
+    }
+}
+
 /// Parse and macro-expand an authored bundle into one candidate per rule.
 fn candidates(source: &str) -> Result<Vec<CandidatePolicy>, Refused> {
     Ok(expand_policy_source(source)?
@@ -766,6 +1011,7 @@ fn candidates(source: &str) -> Result<Vec<CandidatePolicy>, Refused> {
             ordinal,
             expanded_source: policy.source,
             head_tools: policy.head_tools,
+            decides_only_tools: policy.decides_only_tools,
         })
         .collect())
 }
@@ -1057,6 +1303,8 @@ pub(super) fn check_staged(
         schemas: BTreeMap::new(),
         ready: BTreeSet::new(),
         pending: BTreeMap::new(),
+        previous_schemas: BTreeMap::new(),
+        retained: BTreeSet::new(),
     };
     let unlocated = |findings: Vec<Finding>| -> Vec<Finding> {
         findings.into_iter().map(Finding::without_span).collect()
@@ -1108,9 +1356,11 @@ fn is_inert(error: &PolicyError) -> bool {
         error,
         PolicyError::Spelling(_)
             | PolicyError::InputAcrossFamilies(_)
+            | PolicyError::MixedActionNamespaces(_)
             | PolicyError::SharedRuleId(_)
             | PolicyError::ReservedAction(_)
             | PolicyError::InertTemporalPermit(_)
+            | PolicyError::UnsupportedClause(_)
     )
 }
 
@@ -1180,11 +1430,32 @@ permit(principal, action == Box::Action::"mcp:call", resource) when { context.in
     }
 
     fn decide(authority: &Authority, request: &Request<'_>) -> Decision {
-        authority.decide(
-            &governed(),
-            &Principal::agent(),
-            ActionRequest::Request(request),
-        )
+        authority
+            .decide(
+                &governed(),
+                &Principal::agent(),
+                ActionRequest::Request(request),
+            )
+            .0
+    }
+
+    fn submitted_http_request(authority: &Authority) -> RequestId {
+        authority
+            .decide(
+                &governed(),
+                &Principal::agent(),
+                ActionRequest::Request(&Request::Http {
+                    host: "api.example.com",
+                    port: 443,
+                    method: "POST",
+                    path: "/v1",
+                    body_bytes: 1,
+                    intercepted: true,
+                    websocket: false,
+                }),
+            )
+            .1
+            .expect("the fixture request is submitted")
     }
 
     fn http_outcome() -> Outcome<'static> {
@@ -1196,6 +1467,7 @@ permit(principal, action == Box::Action::"mcp:call", resource) when { context.in
             delivery: Delivery::Completed { bytes: 1 },
             status: Some(200),
             intercepted: true,
+            websocket: false,
         }
     }
 
@@ -1346,11 +1618,13 @@ permit(principal, action == Box::Action::"mcp:call", resource) when { context.in
                 &[],
             )
             .request();
-            authority.decide(
-                &governed(),
-                &Principal::agent(),
-                ActionRequest::Grammar(&request),
-            )
+            authority
+                .decide(
+                    &governed(),
+                    &Principal::agent(),
+                    ActionRequest::Grammar(&request),
+                )
+                .0
         };
         let push = ["push", "origin", "main"];
         let forced = ["push", "--force", "origin", "main"];
@@ -1409,10 +1683,16 @@ permit(principal, action == Box::Action::"mcp:call", resource) when { context.in
             &history.path().join("dogwood.redb"),
         )
         .expect("the fixed authority opens");
+        let request_id = submitted_http_request(&authority);
         poison(&authority.live);
 
         let error = authority
-            .record(&governed(), &Principal::agent(), &http_outcome())
+            .record(
+                &governed(),
+                &Principal::agent(),
+                &request_id,
+                &http_outcome(),
+            )
             .expect_err("a poisoned live-authority lock must refuse records");
         assert!(error.to_string().contains("authority lock poisoned"));
     }
@@ -1426,6 +1706,7 @@ permit(principal, action == Box::Action::"mcp:call", resource) when { context.in
             &history.path().join("dogwood.redb"),
         )
         .expect("the fixed authority opens");
+        let request_id = submitted_http_request(&authority);
         authority
             .live
             .lock()
@@ -1434,7 +1715,12 @@ permit(principal, action == Box::Action::"mcp:call", resource) when { context.in
             .poison_scope_for_test();
 
         let error = authority
-            .record(&governed(), &Principal::agent(), &http_outcome())
+            .record(
+                &governed(),
+                &Principal::agent(),
+                &request_id,
+                &http_outcome(),
+            )
             .expect_err("a poisoned Dogwood scope must refuse records");
         assert!(
             error
@@ -1837,6 +2123,7 @@ permit(principal, action == issues_mcp::Action::"search", resource);"#,
                     &Principal::agent(),
                     ActionRequest::Request(&call)
                 )
+                .0
                 .is_allow(),
             "a hyphenated degraded server's tool call is denied fail-closed"
         );
@@ -1974,6 +2261,15 @@ permit(principal, action == alpha::Action::"read", resource);"#,
             &history.path().join("initial.redb"),
         )
         .expect("the blocked authority opens");
+        // The recording thread completes a request submitted before the staged transaction.
+        // Seed the replacement test store with a policy so that request has a real token.
+        drop(
+            DogwoodEngine::open(
+                r#"permit(principal, action == Box::Action::"http:request", resource);"#,
+                &history.path().join("faulted.redb"),
+            )
+            .expect("the pre-transaction policy installs"),
+        );
         let faults = Arc::new(FaultInjector::new());
         let _release = ReleaseFaultOnDrop(Arc::clone(&faults));
         let engine = DogwoodEngine::open_for_staging_with_faults(
@@ -1982,6 +2278,7 @@ permit(principal, action == alpha::Action::"read", resource);"#,
         )
         .expect("the faulted durable engine opens");
         authority.live.lock().expect("live authority lock").engine = engine;
+        let request_id = submitted_http_request(&authority);
         let authority = Arc::new(authority);
 
         faults.arm(FaultPoint::CommitBeforeCommit);
@@ -1999,8 +2296,12 @@ permit(principal, action == alpha::Action::"read", resource);"#,
         let recording_authority = Arc::clone(&authority);
         let recording = std::thread::spawn(move || {
             let _ = started.send(());
-            let result =
-                recording_authority.record(&governed(), &Principal::agent(), &http_outcome());
+            let result = recording_authority.record(
+                &governed(),
+                &Principal::agent(),
+                &request_id,
+                &http_outcome(),
+            );
             let _ = recorded.send(result);
         });
         start

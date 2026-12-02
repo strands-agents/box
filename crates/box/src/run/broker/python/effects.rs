@@ -432,26 +432,35 @@ fn perform(call: &OsFunctionCall, path: &Path) -> (FsResult, ExtFunctionResult) 
         // `open()` returns a handle, which is a *value*: path, mode, position. The
         // interpreter's file methods suspend again for each read or write, so handing one
         OsFunctionCall::Open(args) => {
-            // Existence checked here rather than trusted, so a read of a missing file raises
-            // where CPython raises instead of at the first method call.
-            if args.mode.create() || held.stat().is_ok() {
-                (
+            // The open-time effect is the host's: `"w"` empties the file, `"w"` and `"a"` create a
+            // missing one, and a read of a missing file raises here, as in CPython.
+            let opened = if args.mode.truncate() {
+                held.open(libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC)
+                    .map(drop)
+            } else if args.mode.create() {
+                held.open(libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT)
+                    .map(drop)
+            } else {
+                held.stat().map(drop)
+            };
+            match opened {
+                Ok(()) => (
                     FsResult::DescriptorIssued,
                     ExtFunctionResult::Return(MontyObject::file_handle(MontyFileHandle {
                         path: args.path.as_str().to_string(),
                         mode: args.mode,
                         position: 0,
                     })),
-                )
-            } else {
-                (
+                ),
+                Err(error) if args.mode.create() => (FsResult::Failed, io_exception(&error).into()),
+                Err(_) => (
                     FsResult::Failed,
                     io_exception(&io::Error::new(
                         io::ErrorKind::NotFound,
                         format!("{}: no such file or directory", args.path.as_str()),
                     ))
                     .into(),
-                )
+                ),
             }
         }
         OsFunctionCall::Exists(_) => (
@@ -621,10 +630,7 @@ pub(super) fn io_exception(error: &io::Error) -> MontyException {
 /// Record a permit's outcome, warning to stderr if the durable write was not confirmed.
 fn record(permit: ScriptPermit<'_>, result: FsResult) {
     if permit.record(result).is_err() {
-        let _ = writeln!(
-            io::stderr().lock(),
-            "strands-box: warning: policy outcome recording was not confirmed"
-        );
+        ::diagnostics::diag!(P0301, "policy outcome recording was not confirmed");
     }
 }
 
@@ -1418,6 +1424,67 @@ mod tests {
         );
     }
 
+    fn open_in(mode: monty_types::FileMode, name: &str, reach: &Reach) {
+        let policy = permissive();
+        admit_and_perform(
+            &interceptor(&policy),
+            OsFunctionCall::Open(monty_types::OpenCallArgs {
+                path: MontyPath::new(name.to_string()),
+                mode,
+            }),
+            reach,
+        )
+        .expect("a permitted open is performed");
+    }
+
+    /// `open(p, "w")` and `open(p, "wb")` empty an existing file before any write.
+    #[test]
+    fn an_open_for_writing_truncates_an_existing_file() {
+        for binary in [false, true] {
+            let (root, reach) = fixture();
+            std::fs::write(home(&root).join("notes.txt"), "old\n").expect("seed the file");
+
+            open_in(monty_types::FileMode::Write(binary), "notes.txt", &reach);
+
+            assert_eq!(
+                std::fs::read(home(&root).join("notes.txt")).expect("read back"),
+                b""
+            );
+        }
+    }
+
+    /// `open(p, "w")` and `open(p, "a")` create a missing file with no write.
+    #[test]
+    fn an_open_for_writing_or_appending_creates_a_missing_file() {
+        for mode in [
+            monty_types::FileMode::Write(false),
+            monty_types::FileMode::Append(false),
+        ] {
+            let (root, reach) = fixture();
+
+            open_in(mode, "fresh.txt", &reach);
+
+            assert_eq!(
+                std::fs::read(home(&root).join("fresh.txt")).expect("the file was created"),
+                b""
+            );
+        }
+    }
+
+    /// `open(p, "a")` keeps the contents of an existing file.
+    #[test]
+    fn an_open_for_appending_keeps_an_existing_file() {
+        let (root, reach) = fixture();
+        std::fs::write(home(&root).join("log.txt"), "one\n").expect("seed the file");
+
+        open_in(monty_types::FileMode::Append(false), "log.txt", &reach);
+
+        assert_eq!(
+            std::fs::read_to_string(home(&root).join("log.txt")).expect("read back"),
+            "one\n"
+        );
+    }
+
     /// `os.path.islink` is false for a regular file.
     #[test]
     fn is_symlink_is_false_for_a_regular_file() {
@@ -1710,7 +1777,7 @@ when temporal {{ formerly within 300s Box::Action::"{action}"::{kind}{{ input.pa
                     .expect("fixture root")
                     .approve_virtual(&home.join(format!("probe-{action}-{event}")))
                     .expect("fixture probe");
-                let decision = policy.decide(
+                let (decision, _) = policy.decide(
                     &GovernedBox::assigned("codex"),
                     &Principal::agent(),
                     &policy::Request::Fs {
@@ -2366,7 +2433,7 @@ forbid(principal, action == Box::Action::"fs:delete", resource);
         let kept = shared.join("ok.txt");
         std::fs::write(&kept, "kept").expect("a fixture file");
         let reach = crate::test_support::with_operator_home(&shared, || {
-            Reach::over_box(&shared, Some(&shared), Some(&shared), &box_root, &[])
+            Reach::over_box(&shared, Some(&shared), Some(&shared), &box_root, &[], &[])
                 .expect("the reachable set is usable")
         });
         std::fs::write(box_root.join("private/x"), "state").expect("a file in box state");
@@ -2947,6 +3014,39 @@ forbid(principal, action == Box::Action::"fs:delete", resource);
             &target,
         );
         assert_eq!(result, FsResult::Indeterminate);
+    }
+
+    /// An open for writing that cannot open its path records `Failed` and raises at the open.
+    #[test]
+    fn a_failed_open_for_writing_records_failed() {
+        let dir = tempfile::tempdir().expect("a scratch dir");
+        let target = dir
+            .path()
+            .canonicalize()
+            .expect("the scratch dir resolves")
+            .join("a_directory");
+        std::fs::create_dir(&target).expect("the directory");
+        for mode in [
+            monty_types::FileMode::Write(false),
+            monty_types::FileMode::Append(false),
+        ] {
+            let (result, returned) = perform(
+                &OsFunctionCall::Open(monty_types::OpenCallArgs {
+                    path: MontyPath::new(target.to_string_lossy().into_owned()),
+                    mode,
+                }),
+                &target,
+            );
+            assert_eq!(result, FsResult::Failed);
+            let ExtFunctionResult::Error(exception) = returned else {
+                panic!("a failed open raises");
+            };
+            assert_eq!(
+                exception,
+                io_exception(&io::Error::from_raw_os_error(libc::EISDIR)),
+                "{mode:?}"
+            );
+        }
     }
 
     /// A successful read and a successful write both record `Completed`.

@@ -104,11 +104,13 @@ fn decide_once(engine: &PolicyEngine, program: &str) -> Duration {
         cwd: "/tmp",
     };
     let started = Instant::now();
-    let decision = engine.decide(
-        &GovernedBox::assigned("perf"),
-        &Principal::agent(),
-        &request,
-    );
+    let decision = engine
+        .decide(
+            &GovernedBox::assigned("perf"),
+            &Principal::agent(),
+            &request,
+        )
+        .0;
     let elapsed = started.elapsed();
     assert!(
         decision.is_allow(),
@@ -140,6 +142,10 @@ const PROFILE: &str = if cfg!(debug_assertions) {
 
 /// Write a measurement straight to stderr, past the harness capture, so a CI log shows it.
 fn report(line: String) {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a test measurement, not a box message"
+    )]
     let mut stderr = std::io::stderr().lock();
     let _ = writeln!(stderr, "{line}");
 }

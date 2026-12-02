@@ -4,6 +4,10 @@ A support agent must replace a delayed shipment without sending two replacements
 This example runs a Strands or LangChain agent inside Box and deploys it to Amazon Bedrock AgentCore Runtime.
 The model chooses tools. Box checks each service request against recent response history.
 
+Eligibility checks use `GET /orders/{order_id}/replacement`; dispatch requests use `POST` on the same path.
+The temporal rule matches the earlier response with `input.path: context.input.path`.
+A check for another order cannot satisfy it. The eligibility endpoint returns HTTP 200 only when the order is eligible.
+
 Follow the [full build guide](../../../docs/user/tutorials/agentcore-runtime.md) to prepare dependencies, deploy, invoke, inspect the result, and clean up.
 
 ## Choose a workload
@@ -49,3 +53,7 @@ The backend must enforce those properties in a production application.
 The Strands response checks cover selected confirmed fields. Intermediate model prose remains ungraded.
 The LangChain verifier checks structured facts before a trusted template renders the final response.
 Rebuilt packages require fresh run results. Existing cloud results do not qualify other platforms or configurations.
+
+## Storage that arrives after startup
+
+The separate [storage example](storage/) starts Box before Runtime attaches provider storage. It compares real file operations inside and outside the existing sandbox and checks persistence across a Runtime stop and resume. It needs no model access.
