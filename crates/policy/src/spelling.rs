@@ -80,6 +80,9 @@ pub enum PolicyWarning {
         attribute: String,
         /// The pattern as written.
         pattern: String,
+        /// The home-relative patterns that compare what the pattern reaches under the home, such as
+        /// `~/.ssh/*` for `/*/.ssh/*`. Empty when the pattern reaches the whole home.
+        counterparts: Vec<String>,
     },
     /// A `program` literal holds a path separator, so it matches only that spelling of the first word.
     ProgramSpelledAsPath {
@@ -124,13 +127,32 @@ impl std::fmt::Display for PolicyWarning {
                 rule,
                 attribute,
                 pattern,
-            } => write!(
-                formatter,
-                "{rule} compares context.input.{attribute} with the pattern \"{pattern}\", which \
-                 can match the operator home only in its absolute spelling; a path under the \
-                 operator home is spelled ~/…, so the pattern may leave the home out. To cover the \
-                 home, also compare with \"~\" and like \"~/*\" in the same rule"
-            ),
+                counterparts,
+            } => {
+                write!(
+                    formatter,
+                    "{rule} compares context.input.{attribute} with the pattern \"{pattern}\", which \
+                     can match the operator home only in its absolute spelling; a path under the \
+                     operator home is spelled ~/…, so the pattern may leave the home out. "
+                )?;
+                if counterparts.is_empty() {
+                    write!(
+                        formatter,
+                        "To cover the home, also compare with \"~\" and like \"~/*\" in the same rule"
+                    )
+                } else {
+                    let forms: Vec<String> = counterparts
+                        .iter()
+                        .map(|counterpart| format!("like \"{counterpart}\""))
+                        .collect();
+                    write!(
+                        formatter,
+                        "To cover what the pattern reaches under the home, also compare with {} in \
+                         the same rule",
+                        forms.join(" and ")
+                    )
+                }
+            }
             Self::ProgramSpelledAsPath { rule, literal } => write!(
                 formatter,
                 "{rule} compares context.input.program with \"{literal}\", which matches only a \
@@ -254,6 +276,7 @@ pub(crate) fn judge_naming(
                             rule: rule.clone(),
                             attribute,
                             pattern,
+                            counterparts: spelled(&counterparts),
                         });
                     }
                 }
@@ -1060,6 +1083,27 @@ fn home_counterparts(elements: &[PatternElement], homes: &[String]) -> Vec<Vec<O
         }
     }
     counterparts
+}
+
+/// The patterns `counterparts` write, each once, as a `like` pattern spells them.
+fn spelled(counterparts: &[Vec<Option<char>>]) -> Vec<String> {
+    let mut forms: Vec<String> = Vec::new();
+    for counterpart in counterparts {
+        let form: String = counterpart
+            .iter()
+            .map(|token| match token {
+                None => "*".to_string(),
+                Some('*') => "\\*".to_string(),
+                Some('\\') => "\\\\".to_string(),
+                Some('"') => "\\\"".to_string(),
+                Some(character) => character.to_string(),
+            })
+            .collect();
+        if !forms.contains(&form) {
+            forms.push(form);
+        }
+    }
+    forms
 }
 
 /// Whether the rule's other comparisons of `attribute` reach what a pattern above the home reaches
@@ -2658,7 +2702,7 @@ mod tests {
                     panic!("{effect} {pattern}: expected one warning, got {warnings:?}");
                 };
                 assert!(
-                    matches!(warning, PolicyWarning::PatternAboveHome { rule, attribute, pattern: written }
+                    matches!(warning, PolicyWarning::PatternAboveHome { rule, attribute, pattern: written, .. }
                         if rule == "rule @id(\"deny_homes\")" && attribute == "path" && written == pattern),
                     "{effect} {pattern}: {warning:?}"
                 );
@@ -2905,5 +2949,132 @@ mod tests {
                 .all(|warning| matches!(warning, PolicyWarning::ProgramSpelledAsPath { .. })),
             "{warnings:?}"
         );
+    }
+    fn above_home_warning(effect: &str, condition: &str) -> PolicyWarning {
+        let policies = parsed(&format!(
+            r#"{effect}(principal, action == Box::Action::"fs:read", resource)
+            when {{ {condition} }};"#
+        ));
+        let mut warnings = judge(&policies, &anchored())
+            .unwrap_or_else(|error| panic!("{effect} {condition} must load: {error}"));
+        assert_eq!(warnings.len(), 1, "{effect} {condition}: {warnings:?}");
+        warnings.remove(0)
+    }
+
+    /// The advice names the home-relative form of what the pattern reaches, so following it keeps
+    /// the scope the operator chose: a rule over `/Users/*/project/*` is not widened to `~/notes`.
+    #[test]
+    fn the_warning_suggests_the_narrowest_home_relative_pattern() {
+        for (pattern, counterparts) in [
+            ("/Users/*/project/*", vec!["~/project/*"]),
+            ("/*/.ssh/*", vec!["~/.ssh/*"]),
+            ("/Users/*/.ssh/*", vec!["~/.ssh/*"]),
+            ("/*/me/*", vec!["~/me/*", "~/*"]),
+            ("/*/*/x", vec!["~/*/x", "~/x"]),
+        ] {
+            for effect in ["forbid", "permit"] {
+                let warning =
+                    above_home_warning(effect, &format!(r#"context.input.path like "{pattern}""#));
+                let PolicyWarning::PatternAboveHome {
+                    counterparts: suggested,
+                    ..
+                } = &warning
+                else {
+                    panic!("{effect} {pattern}: {warning:?}");
+                };
+                assert_eq!(suggested, &counterparts, "{effect} {pattern}");
+                let text = warning.to_string();
+                for counterpart in &counterparts {
+                    assert!(
+                        text.contains(&format!("like \"{counterpart}\"")),
+                        "{effect} {pattern}: {text}"
+                    );
+                }
+                assert!(
+                    !text.contains("\"~\" and"),
+                    "{effect} {pattern} must not suggest the whole home: {text}"
+                );
+            }
+        }
+        let alice = above_home_warning("permit", r#"context.input.path like "/Users/*/project/*""#)
+            .to_string();
+        assert!(
+            alice.ends_with(
+                "To cover what the pattern reaches under the home, also compare with like \
+             \"~/project/*\" in the same rule"
+            ),
+            "{alice}"
+        );
+        assert!(!alice.contains("~/*"), "{alice}");
+        let ssh =
+            above_home_warning("forbid", r#"context.input.path like "/*/.ssh/*""#).to_string();
+        assert!(ssh.contains("like \"~/.ssh/*\""), "{ssh}");
+        assert!(!ssh.contains("~/*"), "{ssh}");
+    }
+
+    /// A pattern that reaches the whole home is told to compare with the whole home.
+    #[test]
+    fn the_warning_suggests_the_whole_home_when_the_pattern_reaches_all_of_it() {
+        for pattern in ["/*", "/Users/*", "/Users/m*", "/Us*"] {
+            for effect in ["forbid", "permit"] {
+                let warning =
+                    above_home_warning(effect, &format!(r#"context.input.path like "{pattern}""#));
+                assert!(
+                    matches!(&warning, PolicyWarning::PatternAboveHome { counterparts, .. }
+                        if counterparts.is_empty()),
+                    "{effect} {pattern}: {warning:?}"
+                );
+                assert!(
+                    warning.to_string().ends_with(
+                        "To cover the home, also compare with \"~\" and like \"~/*\" in the same rule"
+                    ),
+                    "{effect} {pattern}: {warning}"
+                );
+            }
+        }
+    }
+
+    /// Adding the suggested comparison is enough: the warning is gone.
+    #[test]
+    fn adding_the_suggested_comparison_clears_the_warning() {
+        for pattern in [
+            "/Users/*/project/*",
+            "/*/.ssh/*",
+            "/*/*/x",
+            "/*",
+            "/Users/*",
+        ] {
+            for effect in ["forbid", "permit"] {
+                let warning =
+                    above_home_warning(effect, &format!(r#"context.input.path like "{pattern}""#));
+                let PolicyWarning::PatternAboveHome { counterparts, .. } = &warning else {
+                    panic!("{effect} {pattern}: {warning:?}");
+                };
+                let suggested: Vec<String> = if counterparts.is_empty() {
+                    vec![
+                        r#"context.input.path == "~""#.to_string(),
+                        r#"context.input.path like "~/*""#.to_string(),
+                    ]
+                } else {
+                    counterparts
+                        .iter()
+                        .map(|counterpart| format!(r#"context.input.path like "{counterpart}""#))
+                        .collect()
+                };
+                let condition = format!(
+                    r#"context.input.path like "{pattern}" || {}"#,
+                    suggested.join(" || ")
+                );
+                let policies = parsed(&format!(
+                    r#"{effect}(principal, action == Box::Action::"fs:read", resource)
+                    when {{ {condition} }};"#
+                ));
+                assert_eq!(
+                    judge(&policies, &anchored()).unwrap(),
+                    vec![],
+                    "{effect} {condition}"
+                );
+            }
+        }
     }
 }

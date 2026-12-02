@@ -782,8 +782,12 @@ A pattern that starts with `/` and can match the home or a path under it, such a
 the operator's home. The rule still matches paths outside the home, so it loads, whether it permits
 or forbids, and Box warns that it may leave the home out. A `forbid` over `"/Users/*"` still blocks
 other users' homes, and a `permit` over `"/*"` still leaves the operator's home denied. To cover the
-home as well, compare with `"~"` and `like "~/*"` in the same rule, which also clears the warning.
-Don't start the pattern with a wildcard to silence it: that widens a `permit` to the home.
+home as well, compare with the home-relative form of the pattern, which also clears the warning:
+`~` followed by the rest of the pattern after the home, so `like "~/project/*"` for
+`like "/Users/*/project/*"` and `like "~/.ssh/*"` for `like "/*/.ssh/*"`. The warning names that
+form, so following it keeps the scope you chose. When the pattern reaches the whole home, as `"/*"`
+and `"/Users/*"` do, compare with `"~"` and `like "~/*"` instead. Don't start the pattern with a
+wildcard to silence it: that widens a `permit` to the home.
 
 The warning clears only when the rule reaches what the pattern reaches under the home:
 
@@ -792,8 +796,8 @@ The warning clears only when the rule reaches what the pattern reaches under the
   as `like "~/.ssh/*"` beside `like "/*/.ssh/*"`.
 - An `unless` clause that leaves the home out, `unless { context.input.path like "~/*" }`.
 
-A comparison with only part of the home, such as `like "~/project/*"` or `== "~"` on its own,
-leaves the gap open and the warning stays.
+A comparison with only part of what the pattern reaches, such as `like "~/project/*"` beside
+`like "/*/.ssh/*"`, or `== "~"` on its own, leaves the gap open and the warning stays.
 
 A `permit` over `"/*"` warns because it leaves the home denied. If that is what you mean, say so and
 silence the warning:
@@ -810,6 +814,12 @@ and the `unless` form is the one way to say the omission is deliberate.
 ```text
 policy: warning[P0104]: rule @id("deny_homes") compares context.input.path with the pattern "/Users/*", which can match the operator home only in its absolute spelling; a path under the operator home is spelled ~/…, so the pattern may leave the home out. To cover the home, also compare with "~" and like "~/*" in the same rule
 ```
+
+```text
+policy: warning[P0104]: rule @id("project_read") compares context.input.path with the pattern "/Users/*/project/*", which can match the operator home only in its absolute spelling; a path under the operator home is spelled ~/…, so the pattern may leave the home out. To cover what the pattern reaches under the home, also compare with like "~/project/*" in the same rule
+```
+
+A pattern that can end at the home in more than one place lists one form for each.
 
 A pattern that cannot match the home, such as `"/etc/*"`, loads.
 
