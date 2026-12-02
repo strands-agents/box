@@ -25,7 +25,7 @@ Each goal takes priority over those below it. The [security model](security.md) 
 
 5. **Keep definitions portable and state platform guarantees.** The goal is to run the same agent
    definition on a laptop, in a container, and in a microVM, using open standards and multiple
-   protocols. Today each host must meet the [platform prerequisites](../user/cloud-deployments.md).
+   protocols. Today each host must meet the [platform prerequisites](../user/getting-started.md#before-you-start).
    Use each platform's strongest available protection. Disclose platform differences and refuse
    to run with silently reduced protection.
 
