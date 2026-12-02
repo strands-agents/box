@@ -68,7 +68,10 @@ fn stderr(output: &Output) -> String {
 fn assert_workload_launched(output: &Output, what: &str) {
     let stderr = stderr(output);
     assert!(
-        !stderr.contains("strands-box: error:"),
+        !stderr.lines().any(|line| {
+            matches!(diagnostics::parse(line), diagnostics::Line::Message(message)
+                if message.severity == diagnostics::Severity::Error)
+        }),
         "the run never reached its workload, so {what} measured nothing: {stderr}"
     );
 }
@@ -448,21 +451,13 @@ fn e4b_concurrent_python_requests_are_admitted() {
 // E5 — Bidirectionality: what request/reply cannot carry
 // ═══════════════════════════════════════════════════════════════════════════════
 
-/// The alias forwards no stdin, so a command that reads gets nothing.
+/// A command that reads stdin through the alias gets what the workload piped to it.
 ///
-/// `ShellRequest` carries `version` and `command` and nothing else, and the alias closes
-/// every descriptor above stdio before connecting. So there is no channel for input at
-/// all — not an empty one, none.
-///
-/// This was the concrete blocker behind an MCP-over-stdio plan: an MCP server is a bidirectional
-/// stdio session, and version 1 of this protocol has no frame that could carry one.
-///
-/// The decision that answers it is docs/design/decisions.md#a-box-is-one-kernel-and-many-programs.
-/// The blocker is now lifted for the *transport* protocol (version 2), which carries in-band stdin
-/// and many frames per connection; this test pins version 1's behaviour, which is unchanged and
-/// still what the alias speaks.
+/// **Inverted 2026-11-11.** This asserted that no stdin arrived, and its own failure message said
+/// to update the decisions once the protocol carried input. The Shell alias now streams finite
+/// stdin as `Input` frames after its `Call`.
 #[test]
-fn e5a_no_stdin_reaches_a_shell_command() {
+fn e5a_stdin_reaches_a_shell_command() {
     if !fixture::namespace_launcher_is_usable() {
         return;
     }
@@ -476,10 +471,8 @@ fn e5a_no_stdin_reaches_a_shell_command() {
     eprintln!("E5a stdin: {text:?} stderr={:?}", stderr(&output));
     assert_workload_launched(&output, "E5a");
     assert!(
-        !text.contains("read=[from_workload_stdin]"),
-        "EXPERIMENT E5a: the protocol carries no stdin, so a piped value cannot arrive. \
-         If this ever passes, the protocol gained an input channel, so update \
-         docs/design/decisions.md#no-state-crosses-a-call-boundary. \
+        text.contains("read=[from_workload_stdin]|status=0"),
+        "EXPERIMENT E5a: a piped value must reach the command through the alias. \
          output={output:?}"
     );
 }
@@ -790,6 +783,51 @@ print('open+write ok')" 2>&1; printf "|st=%s" "$?""#
     );
 }
 
+/// `open(path, "w")` replaces what an existing file holds, as CPython does.
+///
+/// The open empties the file, and each `write` on the handle then appends. `"a"` keeps the
+/// contents, and `"w"` with no write leaves an empty file.
+#[test]
+fn e8c_an_open_for_writing_replaces_an_existing_file() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let box_ = Request::with_policy("card-e8c", PERMISSIVE).expect();
+    let home_path = box_.box_home();
+    let home = home_path.display();
+    for name in ["w.txt", "wb.txt", "empty.txt", "a.txt"] {
+        std::fs::write(home_path.join(name), "OLD\n").expect("seed the file");
+    }
+
+    let ran = box_.bash(&format!(
+        r#"python3 -c "
+f = open('{home}/w.txt', 'w')
+f.write('one ')
+f.write('two')
+f.close()
+with open('{home}/wb.txt', 'wb') as f:
+    f.write(b'bytes')
+open('{home}/empty.txt', 'w').close()
+open('{home}/fresh.txt', 'w').close()
+with open('{home}/a.txt', 'a') as f:
+    f.write('new')
+print('opens ok')" 2>&1; printf "|st=%s" "$?""#
+    ));
+    assert_workload_launched(&ran, "E8c");
+    let text = stdout(&ran);
+    assert!(
+        text.contains("opens ok") && text.contains("|st=0"),
+        "every open and write must complete: {ran:?}"
+    );
+
+    let body = |name: &str| std::fs::read_to_string(home_path.join(name)).ok();
+    assert_eq!(body("w.txt").as_deref(), Some("one two"), "{ran:?}");
+    assert_eq!(body("wb.txt").as_deref(), Some("bytes"), "{ran:?}");
+    assert_eq!(body("empty.txt").as_deref(), Some(""), "{ran:?}");
+    assert_eq!(body("fresh.txt").as_deref(), Some(""), "{ran:?}");
+    assert_eq!(body("a.txt").as_deref(), Some("OLD\nnew"), "{ran:?}");
+}
+
 // ═══════════════════════════════════════════════════════════════════════════════
 // E9 — Bind mode: the box's bind is a pass-through, and a refusal says why
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -845,7 +883,7 @@ fn e9a_the_bind_passes_through_to_the_host_rather_than_copying() {
 
 /// A write refused through a REDIRECT says *why*, not just exit non-zero.
 ///
-/// Regression guard on a defect in the vendored shell's `exec.rs`, found while establishing
+/// Regression guard on a defect in the Shell's `exec.rs`, found while establishing
 /// that the bind passes through. Its single-builtin path calls `set_err_tx` to route
 /// `err_msg` into a channel, then returns on a redirect failure *before* spawning the task
 /// that drains it — so the message went into a receiver nobody read, and the failure surfaced

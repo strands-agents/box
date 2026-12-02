@@ -1,5 +1,8 @@
 //! Nested user namespaces retain the workload's mount restrictions.
-#![cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#![cfg(all(
+    target_os = "linux",
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
 
 use std::fs::File;
 use std::os::unix::process::CommandExt;
@@ -134,6 +137,8 @@ impl Fixture {
     }
 }
 
+// A `skipping:` line is test-harness output.
+#[allow(clippy::print_stderr)]
 fn available(route: &str, report: &Value, fields: &[&str]) -> bool {
     for field in fields {
         let error = report[*field].as_u64().unwrap();

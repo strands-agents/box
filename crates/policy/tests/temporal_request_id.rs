@@ -39,6 +39,7 @@ fn request() -> Request<'static> {
         path: "/upload",
         body_bytes: 5,
         intercepted: true,
+        websocket: false,
     }
 }
 
@@ -51,6 +52,7 @@ fn response() -> Outcome<'static> {
         delivery: Delivery::Completed { bytes: 5 },
         status: Some(200),
         intercepted: true,
+        websocket: false,
     }
 }
 
@@ -325,6 +327,7 @@ fn failed_http_outcomes_trip_identifier_error_predicates_and_leave_response_pred
                     delivery: Delivery::Failed,
                     status: None,
                     intercepted: true,
+                    websocket: false,
                 },
             )
             .expect("the failed operation records");
@@ -352,6 +355,7 @@ fn a_refusal_before_submission_returns_no_token_and_records_no_event() {
             path: "/upload",
             body_bytes: usize::MAX,
             intercepted: true,
+            websocket: false,
         },
     );
     assert!(
@@ -503,6 +507,10 @@ when temporal { formerly within 3600s (
 fn captured_legacy_events_reopen_without_erasing_facts_or_inventing_identifiers() {
     let history = tempfile::tempdir().expect("history directory");
     let path = history.path().join("dogwood.redb");
+    // The engine is 1.1.2; only the captured event fields or action vocabulary are old.
+    // Initialize its history generation on an empty store before installing that historical fixture.
+    drop(PolicyEngine::open(Vec::new(), &path).expect("current history generation recorded"));
+
     let actions = compose_action_schema(&[]).expect("fixed schema composes");
     let mut old = DurableTemporalEngine::open(&path, 10_000).expect("legacy store opens");
     old.install(LEGACY_GUARDS, &actions, Some(event_schema_source()), None)
@@ -540,8 +548,8 @@ fn captured_legacy_events_reopen_without_erasing_facts_or_inventing_identifiers(
             text: LEGACY_GUARDS.to_string(),
         }]
     };
-    let engine =
-        PolicyEngine::open(sources(), &path).expect("the old history opens without migration");
+    let engine = PolicyEngine::open(sources(), &path)
+        .expect("legacy event fields reopen under the recorded current engine");
     let probe = |path| Request::Http {
         host: "api.example.com",
         port: 443,
@@ -549,6 +557,7 @@ fn captured_legacy_events_reopen_without_erasing_facts_or_inventing_identifiers(
         path,
         body_bytes: 5,
         intercepted: true,
+        websocket: false,
     };
     let (host_decision, _) = engine.decide(
         &GovernedBox::assigned("request-id-test"),

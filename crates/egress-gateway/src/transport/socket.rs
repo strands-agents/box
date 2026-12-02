@@ -26,13 +26,21 @@ pub(crate) trait Socket {
     type Async: AsyncRead + AsyncWrite + Unpin + Send + 'static;
 
     fn into_async(self) -> io::Result<Self::Async>;
+
+    fn shutdown_handle(&self) -> io::Result<SocketShutdown>;
 }
 
 impl Socket for std::net::TcpStream {
     type Async = tokio::net::TcpStream;
 
+    fn shutdown_handle(&self) -> io::Result<SocketShutdown> {
+        self.try_clone().map(SocketShutdown::Tcp)
+    }
+
     fn into_async(self) -> io::Result<Self::Async> {
         self.set_nonblocking(true)?;
+        // Best-effort: Nagle's algorithm off. The crate's `AGENTS.md` records the measurement.
+        let _ = self.set_nodelay(true);
         tokio::net::TcpStream::from_std(self)
     }
 }
@@ -40,9 +48,28 @@ impl Socket for std::net::TcpStream {
 impl Socket for std::os::unix::net::UnixStream {
     type Async = tokio::net::UnixStream;
 
+    fn shutdown_handle(&self) -> io::Result<SocketShutdown> {
+        self.try_clone().map(SocketShutdown::Unix)
+    }
+
     fn into_async(self) -> io::Result<Self::Async> {
         self.set_nonblocking(true)?;
         tokio::net::UnixStream::from_std(self)
+    }
+}
+
+/// An owned socket reference that can interrupt its connection without reusing a descriptor.
+pub(crate) enum SocketShutdown {
+    Tcp(std::net::TcpStream),
+    Unix(std::os::unix::net::UnixStream),
+}
+
+impl SocketShutdown {
+    pub(crate) fn shutdown(&self) {
+        let _ = match self {
+            Self::Tcp(socket) => socket.shutdown(std::net::Shutdown::Both),
+            Self::Unix(socket) => socket.shutdown(std::net::Shutdown::Both),
+        };
     }
 }
 
@@ -58,6 +85,20 @@ pub(crate) struct Writes {
 }
 
 impl Writes {
+    /// The response outcome, including whether its producer and delivery both finished.
+    pub(crate) fn response_outcome(
+        mut self,
+        start: usize,
+        error: Option<io::ErrorKind>,
+        complete: bool,
+    ) -> EffectOutcome {
+        if !complete {
+            self.flushed = false;
+            return self.outcome(start, Some(error.unwrap_or(io::ErrorKind::UnexpectedEof)));
+        }
+        self.outcome(start, error)
+    }
+
     /// The outcome of a message that starts at `start`, in an exchange that ended with `error`.
     pub(crate) fn outcome(self, start: usize, error: Option<io::ErrorKind>) -> EffectOutcome {
         let accepted_bytes = self.accepted.saturating_sub(start);
@@ -304,6 +345,18 @@ mod tests {
             flushed,
             failure,
         }
+    }
+
+    #[test]
+    fn a_tcp_socket_made_async_has_tcp_nodelay_set() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let _client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (accepted, _peer) = listener.accept().unwrap();
+        let nodelay = block_on(async { accepted.into_async().unwrap().nodelay().unwrap() });
+        assert!(
+            nodelay.unwrap(),
+            "Nagle's algorithm is off on the accepted socket"
+        );
     }
 
     #[test]

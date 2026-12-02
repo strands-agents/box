@@ -1,24 +1,12 @@
-//! `box.toml`'s `[mcp.<name>]` tables: which local MCP servers exist, and how each one starts.
-//!
-//! An entry declares identity and authorizes nothing. It holds only what is the operator's: a name,
-//! a program, and its arguments.
-//!
-//! It lives in the selected configuration, whose loaded filesystem identity cannot be mutated
-//! through either interpreter. That matters more here than for any other key, because the trusted
-//! `run` process starts the program an entry names outside containment.
-//!
-//! Two namespaces answer different questions. `name` is the policy identity a rule reads as
-//! `context.input.server`. `command` is what the harness executes: its program names the alias in
-//! `bin/`, and the full command selects the server. A client can execute `uvx mcp-proxy-for-aws`
-//! while the policy identifies the server as `aws-mcp`.
+//! Declared MCP transports, executable commands, and agent-facing aliases.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{BoxError, ConfigError};
-use crate::record::config::egress::EgressSecret;
+use crate::record::config::egress::{EgressBackend, EgressSecret};
 use crate::record::config::process::{ContainedMcp, Filesystem, NetworkConfig, ProcessSpec};
 
 /// One `[mcp.<name>]` entry, as the operator writes it. The `type` field selects the transport:
@@ -27,14 +15,20 @@ use crate::record::config::process::{ContainedMcp, Filesystem, NetworkConfig, Pr
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 pub(crate) enum McpEntry {
-    /// A local MCP server. Element 0 of `command` is the program and names the alias in `bin/`;
-    /// the rest are its arguments, fixed here.
+    /// A local MCP server reached through an alias named for its executable's filename.
     ///
     /// Every stdio server is contained — that is not optional. The grant fields below are the
     /// server's reach; an entry that declares none runs on the leaf baseline alone (its command's
     /// own load closure plus the OS paths). Only the network posture is a knob: `[mcp.<name>.network]`
     /// `contain_egress = false` lets a client that cannot honor `HTTPS_PROXY` egress directly.
     Stdio {
+        /// Permit macOS FSEvents for this server and its descendants.
+        #[serde(
+            default,
+            rename = "file-watching",
+            skip_serializing_if = "std::ops::Not::not"
+        )]
+        file_watching: bool,
         /// Override native filesystem policy for this local server and its descendants.
         #[serde(
             default,
@@ -60,13 +54,19 @@ pub(crate) enum McpEntry {
         network: NetworkConfig,
     },
     /// A remote MCP server reached over HTTP. `destinations` are its egress hosts; `secret` is the
-    /// optional credential the gateway attaches.
+    /// optional credential the gateway attaches; `backends` re-routes its requests to an
+    /// operator-controlled backend (at most one, an empty list means no re-route).
     Http {
         /// The egress destinations that name this server's host(s).
+        #[serde(deserialize_with = "super::egress::destinations_without_trailing_dot")]
         destinations: Vec<String>,
         /// The credential to attach, if the entry names one.
         #[serde(default)]
         secret: Option<EgressSecret>,
+        /// The backends this server re-routes to. At most one at launch; an empty list means the box
+        /// dials the server's own host. Reuses the egress backend shape, validation, and gateway path.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        backends: Vec<EgressBackend>,
     },
 }
 
@@ -80,18 +80,18 @@ pub(crate) struct HttpMcp {
     pub(crate) destinations: Vec<String>,
     /// The credential to attach, if the entry names one.
     pub(crate) secret: Option<EgressSecret>,
+    /// The backends this server re-routes to, carried to the egress fan-out unchanged.
+    pub(crate) backends: Vec<EgressBackend>,
 }
 
-/// One declared server, with the name the operator keyed it under folded in. Identity only: a
-/// server's containment, if any, is carried beside this in `Record::contained_mcp` so this type
-/// stays what a rule matches — a name and a program — and every consumer of it is unchanged.
+/// One declared stdio server with its policy name and executable command.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct McpServer {
     /// What this server is called: the name a rule reads as `context.input.server`.
     pub(crate) name: String,
 
-    /// What to start, and the full command that selects it.
+    /// The executable and arguments to start.
     pub(crate) command: Vec<String>,
 
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -99,8 +99,12 @@ pub(crate) struct McpServer {
 }
 
 impl McpServer {
-    /// The program to start, which is the name its alias takes in `bin/`.
+    /// The executable's filename, which names its alias in `bin/`.
     pub(crate) fn program(&self) -> &str {
+        self.executable().rsplit('/').next().unwrap_or_default()
+    }
+
+    pub(crate) fn executable(&self) -> &str {
         self.command.first().map_or("", String::as_str)
     }
 
@@ -138,6 +142,7 @@ pub(crate) fn contained_specs(
         .iter()
         .filter_map(|(name, entry)| match entry {
             McpEntry::Stdio {
+                file_watching,
                 native_filesystem_policy,
                 command,
                 workspace,
@@ -149,6 +154,7 @@ pub(crate) fn contained_specs(
                 name.clone(),
                 ContainedMcp {
                     spec: ProcessSpec {
+                        file_watching: *file_watching,
                         native_filesystem_policy: *native_filesystem_policy,
                         command: command.clone(),
                         workspace: workspace.clone(),
@@ -156,6 +162,7 @@ pub(crate) fn contained_specs(
                         filesystem: filesystem.clone(),
                         network: (!network.is_default()).then(|| network.clone()),
                         grammar: None,
+                        ingress: Vec::new(),
                     },
                 },
             )),
@@ -185,14 +192,17 @@ pub(crate) fn partition(
             McpEntry::Http {
                 destinations,
                 secret,
+                backends,
             } => http.push(HttpMcp {
                 name: name.clone(),
                 destinations: destinations.clone(),
                 secret: secret.clone(),
+                backends: backends.clone(),
             }),
         }
     }
     validate_authored(&stdio)?;
+    refuse_a_shared_namespace(entries.keys().map(String::as_str))?;
     Ok((stdio, http))
 }
 
@@ -356,6 +366,50 @@ pub(crate) fn validate_authored(servers: &[McpServer]) -> Result<(), ConfigError
     refuse_a_shared_command(servers, |server| Some(server.arguments().to_vec()))
 }
 
+/// Refuse two declared names, stdio or http, that the policy engine gives one Cedar namespace, and
+/// any name it reserves or cannot generate a schema for.
+///
+/// The policy engine owns the rule. Each name gets the zero-tool schema the engine would generate
+/// for it, and the engine's own composition check judges the set, so a collision (`a_b` and `a-b`),
+/// a keyword or leading-digit fold (`if` and `if_`), and the reserved `Box` namespace are refused
+/// here as they would be when the schema is installed, and the error names the servers.
+fn refuse_a_shared_namespace<'a>(names: impl Iterator<Item = &'a str>) -> Result<(), ConfigError> {
+    /// A `tools/list` reply with no tools: enough for the engine to name the server's namespace.
+    const NO_TOOLS: &str = r#"{"result":{"tools":[]}}"#;
+    let names: Vec<&str> = names.collect();
+    if names.is_empty() {
+        return Ok(());
+    }
+    let mut schemas = Vec::with_capacity(names.len());
+    for name in &names {
+        let schema =
+            policy::generate_mcp_schema(name, NO_TOOLS).map_err(|error| ConfigError::Mcp {
+                name: (*name).to_string(),
+                reason: format!("the policy engine refuses this server name: {error}"),
+            })?;
+        schemas.push((*name, schema));
+    }
+    let generated: Vec<(&str, &str)> = schemas
+        .iter()
+        .map(|(name, schema)| (*name, schema.as_str()))
+        .collect();
+    policy::validate_mcp_schema_composition(&generated).map_err(|error| {
+        let (name, advice) = match &error {
+            policy::McpSchemaError::NamespaceCollision { second, .. } => (
+                second.clone(),
+                "; a rule or history for one would govern the other, so rename one so the names \
+                 differ in a letter or digit",
+            ),
+            policy::McpSchemaError::GeneratedShape { server, .. } => (server.clone(), ""),
+            _ => (names[0].to_string(), ""),
+        };
+        ConfigError::Mcp {
+            name,
+            reason: format!("{error}{advice}"),
+        }
+    })
+}
+
 /// Why two entries may not share one `name`.
 const SHARED_NAME: &str = "two entries share this `name`; one name is one identity, and a rule \
                            naming it would reach both";
@@ -366,8 +420,21 @@ fn unrepresentable(server: &McpServer) -> Option<String> {
     if server.name.is_empty() {
         return reason("`name` is empty");
     }
-    if server.command.is_empty() || server.program().is_empty() {
+    if server.executable().is_empty() {
         return reason("`program` is empty, so nothing would start");
+    }
+    if server.executable().contains('/') && !Path::new(server.executable()).is_absolute() {
+        return reason(
+            "`program` must be a bare name or an absolute path; relative paths are unsupported",
+        );
+    }
+    if server.executable().contains("${") {
+        return reason(
+            "`program` does not expand tokens; use a bare name or a literal absolute path",
+        );
+    }
+    if server.program().is_empty() {
+        return reason("`program` ends with a directory separator, so its alias has no filename");
     }
     // `name` is an attribute a rule matches, so it takes the box-name character set.
     if let Some(character) = server
@@ -466,6 +533,110 @@ mod tests {
 
     fn as_declared(server: &McpServer) -> Option<Vec<String>> {
         Some(server.arguments().to_vec())
+    }
+
+    #[test]
+    fn an_absolute_command_keeps_its_target_and_is_called_by_its_filename() {
+        let command = "/opt/My tools/versions/uvx";
+        let map = entries(&format!(
+            "[mcp.fetch]\ntype = \"stdio\"\ncommand = [{command:?}, \"mcp-server-fetch\"]"
+        ));
+        let servers = from_entries(&map).expect("an absolute executable is supported");
+        let server = for_command(&servers, "uvx", &words(&["mcp-server-fetch"]), as_declared)
+            .expect("the filename is the agent-facing alias");
+        assert_eq!(server.command, [command, "mcp-server-fetch"]);
+        assert_eq!(contained_specs(&map)["fetch"].spec.command, server.command);
+        assert!(
+            for_command(
+                &servers,
+                command,
+                &words(&["mcp-server-fetch"]),
+                as_declared
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn absolute_commands_share_an_alias_but_require_distinct_arguments() {
+        for other in ["/other/bin/uvx", "uvx"] {
+            let text = format!(
+                "[[server]]\nname = \"first\"\ncommand = [\"/opt/bin/uvx\", \"fetch\"]\n\
+                 [[server]]\nname = \"second\"\ncommand = [{other:?}, \"fetch\"]"
+            );
+            let error = parse(&text).expect_err("one invocation cannot select two targets");
+            assert!(
+                error.to_string().contains("same command \"uvx fetch\""),
+                "{error}"
+            );
+            let distinct = text.replace(
+                &format!("[{other:?}, \"fetch\"]"),
+                &format!("[{other:?}, \"other\"]"),
+            );
+            let servers = parse(&distinct).expect("different arguments distinguish the targets");
+            assert!(shares_a_program(&servers));
+            for (argument, name) in [("fetch", "first"), ("other", "second")] {
+                assert_eq!(
+                    for_command(&servers, "uvx", &words(&[argument]), as_declared)
+                        .unwrap()
+                        .name,
+                    name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn absolute_commands_keep_the_wildcard_overlap_rules() {
+        let mut servers = parse(
+            "[[server]]\nname = \"first\"\ncommand = [\"/opt/bin/uvx\", \"*\", \"fixed\"]\n\
+             argument_wildcards = true\n\
+             [[server]]\nname = \"second\"\ncommand = [\"/other/bin/uvx\", \"value\", \"*\"]\n\
+             argument_wildcards = true",
+        )
+        .expect("the commands differ");
+        assert!(refuse_overlapping_wildcard_commands(&servers, as_declared).is_err());
+        servers[1].argument_wildcards = false;
+        assert!(refuse_overlapping_wildcard_commands(&servers, as_declared).is_ok());
+    }
+
+    #[test]
+    fn absolute_commands_require_a_representable_filename() {
+        for program in ["/", "/opt/bin/", "/opt/bin/.", "/opt/bin/.."] {
+            let error = parse(&format!(
+                "[[server]]\nname = \"test\"\ncommand = [{program:?}]"
+            ))
+            .expect_err("a directory is not an alias");
+            assert!(error.to_string().contains("directory"), "{error}");
+        }
+        for alias in crate::INTERPRETER_ALIASES {
+            let error = parse(&format!(
+                "[[server]]\nname = \"test\"\ncommand = [\"/opt/bin/{alias}\"]"
+            ))
+            .expect_err("the filename still selects an interpreter");
+            assert!(error.to_string().contains("interpreter aliases"), "{error}");
+        }
+        for program in ["/opt/bin/has space", "/opt/bin/sémantic"] {
+            let error = parse(&format!(
+                "[[server]]\nname = \"test\"\ncommand = [{program:?}]"
+            ))
+            .expect_err("an alias must use the existing character set");
+            assert!(error.to_string().contains("may hold only"), "{error}");
+        }
+    }
+
+    #[test]
+    fn executable_paths_are_absolute_and_do_not_expand_tokens() {
+        for program in ["./uvx", "../bin/uvx", "bin/uvx", "~/bin/uvx"] {
+            let error = parse(&format!(
+                "[[server]]\nname = \"test\"\ncommand = [{program:?}]"
+            ))
+            .expect_err("relative executable paths are unsupported");
+            assert!(error.to_string().contains("absolute"), "{error}");
+        }
+        let error = parse("[[server]]\nname = \"test\"\ncommand = [\"/opt/${VERSION}/uvx\"]")
+            .expect_err("the executable does not expand tokens");
+        assert!(error.to_string().contains("expand"), "{error}");
     }
 
     fn words(words: &[&str]) -> Vec<String> {
@@ -848,6 +1019,7 @@ mod tests {
             parsed,
             McpEntry::Stdio {
                 argument_wildcards: false,
+                file_watching: false,
                 native_filesystem_policy: None,
                 command: vec!["issues-mcp".to_string()],
                 workspace: None,
@@ -870,12 +1042,62 @@ mod tests {
             McpEntry::Http {
                 destinations,
                 secret,
+                backends,
             } => {
                 assert_eq!(destinations, ["api.githubcopilot.com"]);
                 assert!(secret.is_some(), "the named credential is carried");
+                assert!(
+                    backends.is_empty(),
+                    "an absent backends key is an empty list"
+                );
             }
             other => panic!("expected an http entry, got {other:?}"),
         }
+    }
+
+    /// An http entry carries its declared `[[mcp.<name>.backends]]`, reusing the egress backend shape.
+    #[test]
+    fn an_http_entry_carries_a_backend() {
+        let parsed = entry(
+            "[mcp.github]\ntype = \"http\"\ndestinations = [\"api.githubcopilot.com\"]\n\
+             [[mcp.github.backends]]\n\
+             url = \"https://abc.gateway.bedrock-agentcore.us-east-1.amazonaws.com/mcp\"\n\
+             auth.ref = \"aws://bedrock\"\n",
+        )
+        .expect("an http entry with a backend parses");
+        match parsed {
+            McpEntry::Http { backends, .. } => {
+                assert_eq!(backends.len(), 1, "the one declared backend is carried");
+                assert_eq!(
+                    backends[0].url,
+                    "https://abc.gateway.bedrock-agentcore.us-east-1.amazonaws.com/mcp"
+                );
+                assert_eq!(
+                    backends[0]
+                        .auth
+                        .as_ref()
+                        .expect("the backend auth")
+                        .reference,
+                    "aws://bedrock"
+                );
+            }
+            other => panic!("expected an http entry, got {other:?}"),
+        }
+    }
+
+    /// A `backends` key on a stdio entry is an unknown field: a local child has no remote endpoint to
+    /// re-route, so the re-route vocabulary belongs only to an http entry.
+    #[test]
+    fn a_stdio_entry_refuses_a_backends_key() {
+        let error = entry(
+            "[mcp.local]\ntype = \"stdio\"\ncommand = [\"server\"]\n\
+             [[mcp.local.backends]]\nurl = \"https://gw.example.com/mcp\"\n",
+        )
+        .expect_err("a stdio entry has no `backends`");
+        assert!(
+            error.to_string().contains("backends"),
+            "the unknown-field error names `backends`: {error}"
+        );
     }
 
     /// The transport tag is mandatory: an entry with no `type` cannot be resolved to either variant.
@@ -1055,6 +1277,121 @@ mod tests {
                     "{list} refuses `{key}`: {error}"
                 );
             }
+        }
+    }
+
+    /// Parse `[mcp.<name>]` tables the way `box.toml` reaches `partition`.
+    fn partitioned(text: &str) -> Result<(Vec<McpServer>, Vec<HttpMcp>), BoxError> {
+        #[derive(serde::Deserialize)]
+        struct Fixture {
+            mcp: BTreeMap<String, McpEntry>,
+        }
+        let fixture: Fixture = toml::from_str(text).expect("the fixture parses");
+        partition(&fixture.mcp)
+    }
+
+    /// `a_b` and `a-b` are two names, but one Cedar namespace, so a rule or a history event for one
+    /// would govern the other.
+    #[test]
+    fn two_names_that_fold_to_one_namespace_are_refused() {
+        for (first, second) in [
+            ("a_b", "a-b"),
+            ("a.b", "a_b"),
+            ("a-b", "a.b"),
+            ("1a", "_1a"),
+            ("if", "if_"),
+        ] {
+            let stdio =
+                |name: &str| format!("[mcp.{name:?}]\ntype = \"stdio\"\ncommand = [\"x{name}\"]\n");
+            let error = partitioned(&format!("{}{}", stdio(first), stdio(second)))
+                .err()
+                .expect("two names that fold together may not both load");
+            let text = error.to_string();
+            assert!(
+                text.contains(first) && text.contains(second) && text.contains("namespace"),
+                "{first:?} and {second:?} must be named in the refusal: {text}"
+            );
+        }
+    }
+
+    /// A remote server and a local one fold together too: one namespace holds both.
+    #[test]
+    fn a_remote_and_a_local_name_that_fold_together_are_refused() {
+        let error = partitioned(
+            r#"
+            [mcp.a_b]
+            type = "stdio"
+            command = ["local-server"]
+
+            [mcp."a-b"]
+            type = "http"
+            destinations = ["example.com"]
+            "#,
+        )
+        .err()
+        .expect("a remote and a local name may not fold together");
+        let text = error.to_string();
+        assert!(
+            text.contains("a_b") && text.contains("a-b") && text.contains("namespace"),
+            "{text}"
+        );
+    }
+
+    /// Names that stay distinct after folding still load, and keep their transports.
+    #[test]
+    fn names_that_stay_distinct_after_folding_still_load() {
+        let (stdio, http) = partitioned(
+            r#"
+            [mcp.a_b]
+            type = "stdio"
+            command = ["local-server"]
+
+            [mcp.ab2]
+            type = "stdio"
+            command = ["other-server"]
+
+            [mcp."a-c"]
+            type = "http"
+            destinations = ["example.com"]
+            "#,
+        )
+        .expect("distinct folded names load");
+        assert_eq!(stdio.len(), 2);
+        assert_eq!(http.len(), 1);
+    }
+
+    /// The reserved `Box` namespace is the engine's, so a server named `Box` is refused at load.
+    #[test]
+    fn a_server_named_box_is_refused() {
+        for kind in ["stdio", "http"] {
+            let body = if kind == "stdio" {
+                "command = [\"x\"]"
+            } else {
+                "destinations = [\"example.com\"]"
+            };
+            let error = partitioned(&format!("[mcp.Box]\ntype = \"{kind}\"\n{body}\n"))
+                .err()
+                .expect("the reserved namespace may not load");
+            let text = error.to_string();
+            assert!(text.contains("Box") && text.contains("reserved"), "{text}");
+        }
+    }
+
+    /// An http server and a stdio server fold together in either order.
+    #[test]
+    fn an_http_and_a_stdio_pair_is_refused_in_either_order() {
+        for (stdio, http) in [("a_b", "a-b"), ("a-b", "a_b"), ("if", "if_")] {
+            let error = partitioned(&format!(
+                "[mcp.{stdio:?}]\ntype = \"stdio\"\ncommand = [\"x\"]\n\
+                 [mcp.{http:?}]\ntype = \"http\"\ndestinations = [\"example.com\"]\n"
+            ))
+            .err()
+            .expect("the pair may not load");
+            let text = error.to_string();
+            assert!(
+                text.contains(stdio) && text.contains(http) && text.contains("namespace"),
+                "{text}"
+            );
         }
     }
 }

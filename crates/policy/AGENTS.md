@@ -1,202 +1,70 @@
-# Policy Agent Guidance
+# Policy guidance
 
-For `crates/policy/**`. Follow the repository-root `AGENTS.md` first.
+The root freeze covers the facade, policy vocabulary, and temporal observations. An operator's
+policy is source code. Keep Dogwood and Cedar types behind the facade. Dependency pins live in
+`Cargo.toml`; preserve the exact Cedar requirement even when Dogwood accepts a wider range.
+Read [durable history](../../docs/design/decisions.md#history-is-durable-per-box-and-has-no-rewind)
+before changing persistence; code and tests own its current commit and recovery behavior.
 
-- This crate is interface-frozen: the `pub use` façade, and the authored vocabulary of action
-  names, readable attributes, and what `when temporal { … }` observes. An operator's policy file is
-  their source code.
-- Fix the Box integration, the schema, and the event mapping behind the façade without approval.
-- `dogwood-language` and `dogwood-local-engine` are published crates, pinned at `=1.0.0`.
-- Close a gap listed here; never widen one. Never delete or `#[ignore]` a test that pins one.
+## Authorization traps
 
-## Read This First: Durable Dogwood History
+- `decide` records a request before deciding, including denied requests. Keep its returned
+  `RequestId` for the outcome, and refuse an ordinary effect with no allow token.
+- Strict validation is required: lowering alone accepts misspelled actions. Keep the request
+  schema gate and parity between `check`, `validate`, and opening the engine, including staged MCP.
+- Assign `GovernedBox` from the endpoint you own, never the request. Box/principal names used for
+  integration metadata are not authored-policy identities.
+- Log-only mode flips only recorded `Forbidden` or `NoMatch` denials with an installed policy.
+  Missing policy, pending schemas, evaluator faults, and degraded tools still deny. Keep the flip
+  inside the authority; adapters must not manufacture allows. Test both admission and outcomes.
+- A poisoned lock denies; recovering its contents is not recovery of valid authority. Never discard
+  an explicit outcome-recording error. Dropped permits still submit an indeterminate outcome.
+- Keep filesystem pairs' source mutation, source content-read, and destination checks. A rename
+  over an existing destination also needs destination deletion. A permit on one path covers no other.
+- Populate both request context and logged input for fields read by both policy types. Reserved
+  history fields use `logged_field` only. Preserve deny-ward clock and byte-count saturation.
 
-- The engine is Dogwood: the published `dogwood-language` and `dogwood-local-engine` crates.
-  Cedar's authorizer is deleted. Issue #59 lists what 1.0.0 lacks and where the box covers it.
-- The code and its tests own the commit, recovery, policy-change, and time contract.
-  [History is durable per box](../../docs/design/decisions.md#history-is-durable-per-box-and-has-no-rewind)
-  records why. Do not restate that contract here.
+## Known limits
 
-## Sources Of Truth
+- A precondition on `::request` can be satisfied by a denial; key successful work on `::response`.
+  MCP responses also include cancellation and unread replies, so require `output.reply: "result"`.
+  Structured-output history is safe for positive prerequisites, not an unavoidable exfiltration
+  trigger: a workload can make a reply unreadable or too large to record.
+- Rate and budget caps need `forbid`, not a second `permit`: permits combine and can widen a narrow
+  grant. Outbound HTTP budgets count delivered request bytes on `http:request::response`;
+  WebSocket traffic is a separate action and contributes no bytes to that budget.
+- Context fields live under `input`. Filesystem and HTTP both have `path`; preserve the checks
+  refusing mixed input families and mixed action namespaces rather than silently parking bad rules.
+- Per-tool history survives restart only for rules whose heads name per-tool actions alone.
+  A Box-headed rule reading tool history starts fresh. A server never discovered in this run can
+  leave a pending rule unenforced. See `tests/runtime_mcp_policy_staging.rs`.
+- Clear degraded-tool holds only after a complete bundle commits. A rejected late schema must not
+  let a tool fall back to the coarse `mcp:call` grant. Two missing schemas cannot recover through
+  separate rejected relists.
+- The Script adapter resolves paths lexically in the interpreter's namespace; host `canonicalize`
+  is the wrong fix. Symlink reads and aliased rename destinations need the host's separate checks
+  (`script_symlink_aliasing_is_not_defended`). The Shell adapter trusts upstream resolution too;
+  neither adapter alone supplies Box's `Reach` floor.
+- Host path refusals can reveal existence. Case-sensitive self-defense filename rules do not cover
+  every spelling on a case-insensitive filesystem. Do not describe these as closed by the adapter.
+- Deny unmapped Monty calls, environment reads, and recursive mkdir until the vocabulary can bound
+  them. The admitted clock calls remain unrecorded. Do not copy upstream `monty-dogwood`'s ungated
+  fallback for an unmapped call.
+- Shell HTTP is governed through Box's gateway, not this crate's Shell adapter. Adding egress
+  decisions to that adapter would duplicate the network authority.
+- One common schema type per grammar action caused quadratic load time in measured Dogwood builds.
+  Keep grammar inputs inline (`a_grammar_with_many_actions_declares_no_type_per_action_and_loads`).
+  MCP schemas still declare per-tool types; large catalogs need measurement before performance claims.
+- A tool whose MCP schema does not generate is left out of the catalog, never kept with untyped
+  arguments: a guarded `forbid` on an argument would load and never fire
+  (`a_rule_on_a_left_out_tool_degrades_it_and_the_rest_of_the_server_works`). The per-tool retry
+  composes with a `Box::Agent` and `Box::Resource` stub and skips a list with no `$ref`, because a
+  full composition per tool timed out `catalog_page_limit_accepts_256_pages_and_refuses_a_257th`.
 
-- Behaviour and the durability contract: `src/**` and `tests/**`.
-- Decisions: [`docs/design/decisions.md`](../../docs/design/decisions.md). Its entries on
-  [the engine](../../docs/design/decisions.md#the-engine-is-dogwood),
-  [durable state](../../docs/design/decisions.md#history-is-durable-per-box-and-has-no-rewind),
-  [temporal enforcement](../../docs/design/decisions.md#temporal-rules-are-enforced-against-recorded-history), and
-  [the public surface](../../docs/design/decisions.md#the-policy-crate-exposes-one-facade) record why.
-- Rewrite a decision entry when its answer changes, as the root guidance requires.
+## Verification beyond the root gates
 
-## Public Contract Discipline
-
-- The lifecycle is `PolicyEngine::open` → `decide` → `record` → `effective`.
-  `PolicyEngine::validate` and `PolicyEngine::check` sit off it and return no authority.
-- The root `pub use` set is the whole API: `EgressPolicyInterceptor`, `RenameDestination`,
-  `ScriptPermit`, `ScriptPolicyInterceptor`, `ScriptRefusal`, `ShellPolicyInterceptor`,
-  `CatalogRefusal`, `CatalogStage`, `CompleteCatalog`, `DiscoveryFailure`, `ListPage`,
-  `MAXIMUM_LIST_BYTES`, `MAXIMUM_LIST_PAGES`, `McpServerKind`, `ServerDiscovery`, `ToolCatalogs`,
-  `Finding`, `Location`, `PolicyCheck`, `RuleRef`, `Decision`, `DenyReason`, `PolicyAttribution`,
-  `RuleId`, `event_schema_source`, `PolicyDiagnostic`, `PolicyError`, `PolicyStagingError`,
-  `McpSchemaError`, `compose_action_schema`, `generate_mcp_schema`,
-  `validate_mcp_schema_composition`, `DecisionObserver`, `Delivery`, `FsResult`, `Outcome`,
-  `ApprovedPath`, `PathRefusal`, `PathResolver`, `ENGINE_ID`, `EffectivePolicy`, `Policy`,
-  `PolicyEngine`, `SELF_DEFENDED_FILES`, `SchemaStage`, `FsAccess`, `FsOperation`, `Principal`,
-  `Request`, `RequestId`, `GovernedBox`, `Operator`, `PolicyWarning`, `ToolGrammar`, `ToolGrammars`,
-  `ToolGrammarError`, `GrammarBindings`, `BindingRefusal`. That is 58 names with `--all-features`
-  and 52 by default; recompute it when you touch the façade.
-- `check` and `validate` share one composition (`check_and_expand`), and the staged check repeats
-  the steps of `open_staged_with_engine` with no engine. A finding keeps a span only when the span
-  is an offset into the authored text: a Dogwood parse error and a Cedar validation error over
-  the complete set. Box's own checks and every staged validation name rules and carry no span,
-  because Dogwood exposes no span for a parsed rule. Keep `tests/policy_check.rs`
-  `a_check_refuses_exactly_what_open_refuses` and
-  `a_staged_check_refuses_exactly_what_open_staged_refuses`.
-- Keep modules private. Keep every `dogwood_language` and `cedar_policy` type out of the façade.
-- Keep `cedar-policy = "=4.11.0"` exact: the schema and the request gate are Cedar types, and
-  Dogwood's own constraint is a caret range.
-- `decide` and `record` take the `GovernedBox` as integration metadata. Assign that name from the
-  endpoint you own; never read it from a request.
-- `decide` is not a pure query: it observes the request into history first, so a denied request
-  can advance history. The code and its tests own the exact verdict contract.
-- Retain the confirmed `RequestId` from `decide` for each corresponding `record` call.
-  Refuse an ordinary effect if its allow verdict has no token.
-- One resource entity, `Box::Resource`, always uses the id `"unused"`. It carries no policy
-  information, so a rule discriminates on the action and `context.input`.
-- One principal, `Box::Agent`, always uses the id `"self"`. `Principal::with_id` retains integration
-  metadata and does not change the policy identity.
-- One `PolicyEngine` per run and one history file per box provide structural box isolation.
-  Authored policy cannot discriminate on a box name.
-- `PathResolver` is the only public minter of an `ApprovedPath`.
-- `validate`'s caller is `read_authored_policy`, through `ConfigureRequest::load`, for `run` and
-  `init`. Unvalidated, a bad policy exits 0 and fails at the next `run`. Keep
-  `box/tests/box_lifecycle.rs::create_refuses_a_policy_the_engine_cannot_load` and
-  `validation_accepts_and_refuses_exactly_what_open_does`.
-- Do not reintroduce `PolicyConfig`, `ContainmentScope`, `containment_config`, `PolicyMode`, or
-  `Remediation` without an entry in [`decisions.md`](../../docs/design/decisions.md). Add a public
-  extension point only after
-  [an external consumer is named](../../docs/design/decisions.md#the-policy-crate-exposes-one-facade).
-
-## Internal Ownership
-
-- `policy.rs` the lifecycle. `dogwood.rs` the private engine, event mapping, scope lock, and clock.
-  `schema.rs` the `.cedarschema`, the name constants, and the request gate. `request.rs`,
-  `outcome.rs`, `decision.rs`, `error.rs`, `check.rs` their public types. `path.rs` the path types.
-  `adapters/` one module per enforcement point, each behind its own feature.
-- Put a new boundary in `adapters/`, not in a new root file. Keep a method with its type.
-
-## Fail-Closed Invariants
-
-- `open` returns an authority only after the engine's `Validator` strict-validates; `lower()` alone
-  accepts a typo'd action. An unrecognized action is `PolicyError::UnknownAction`.
-- Abort loading when `uses_providers()` is true.
-- Keep the schema request gate in `decide`, although no caller reaches it today.
-- Keep production timestamps on the durable engine's trusted system wall clock.
-  `FixedClock` and `open_with_test_clock` are test-only.
-- Keep `decide` infallible, and preserve its verdict contract.
-- Preserve the startup refusal: `open` never returns an authority on empty or partial history.
-- Deny a poisoned scope lock as `DenyReason::InternalFault`. Never call `into_inner()`.
-- Grant only on `Decision::Allow`, and only with empty `diagnostics().errors()`.
-- Never discard a `record` error.
-- Treat `EffectivePolicy::policy_id` as diagnostic, not as an attested digest.
-- An adapter may narrow a verdict and must never manufacture `Allow`.
-- Absent policy is deny-by-default.
-- Leave containment, credentials, and network enforcement to their owners.
-
-## Known Limits — State These, Do Not Silently Work Around Them
-
-- Declare context under `input`. A flat `context` makes `context has path` statically false, so a
-  rule loads and never fires.
-- The request gate has no externally-constructible non-conformance case; see
-  `tests/readme_examples.rs::a_conforming_request_reaches_a_catch_all_permit`.
-- A temporal predicate cannot name an action group, and offers no `or` and no wildcard, so write
-  one clause per granular action. The spellings are `shell:exec`, `http:request`, and `mcp:call`.
-  Do not reintroduce a group action.
-- Key a precondition on `::response`, because a `::request` predicate matches a denied attempt.
-  Pinned by `tests/temporal_shell_e2e.rs::a_denied_attempt_satisfies_a_request_keyed_precondition`.
-- History is pruned to the deepest window, and the workload fills that window. State an
-  availability bound.
-- Pin a destination on `host` and `port`, and refuse an address with a `forbid` on the string `ip4`
-  or `ip6`. Each needs its own `has` guard, so a rule that covers both families has one clause for
-  each.
-- `context.input.path` also carries a URL path, so a rule that reads `context.input` names actions
-  of one family, and the load refuses any other
-  (`spelling::refuse_input_across_families`). Pinned by
-  `tests/path_spelling.rs::a_filesystem_path_rule_stays_off_an_http_request_with_the_same_path`.
-  The check runs before strict validation and in `validate_staged`, so a rule that reads the input
-  across a tool action and another family is refused, not parked; a rule scoped to one tool action
-  loads. Pinned by
-  `tests/runtime_mcp_policy_staging.rs::a_rule_that_reads_the_input_across_a_tool_action_is_refused_before_its_schema_stages`.
-- `body_bytes` is the offer on a `::request` and the delivery on a `::response`.
-- Sum an outbound budget over `http:request::response`, as `tests/policies/egress_byte_budget.dw`
-  does. One exchange records one such event, at reply time, with the delivered request bytes and
-  the reply's `output.status`. Pinned by
-  `tests/temporal_egress_budget.rs::a_reply_adds_nothing_to_an_outbound_budget`.
-- An outcome-only fact reaches history through the event kind (`response` vs `error`); every filesystem response also carries `output.result`.
-- Do not extend a durability, audit, atomicity, or performance claim past what the tests
-  pin.
-
-## Documentation Boundaries
-
-- `README.md` serves a Rust consumer. Extend `tests/readme_examples.rs` with each example, and
-  apply the `docs-writer` skill there. Keep workflow, structure, and review rules here.
-
-## Change Checklist
-
-1. Read the relevant entries in
-   [`decisions.md`](../../docs/design/decisions.md).
-2. Reconcile the public names across the code, the tests, and `README.md`.
-3. Run `build`, `test`, `clippy --all-targets`, and `fmt --check` for `-p strands-box-policy`, each
-   with and without `--all-features`, plus `RUSTDOCFLAGS="-D warnings" cargo doc`. Vendored
-   clippy warnings from `strands-shell` are expected; policy-owned warnings must be zero.
-4. Give a temporal change a long-run test, because a short one passes on a sawtooth.
-5. Run `feature-critic` before you commit. Keep `Cargo.lock`, `egress-gateway`, and `credentials`
-   unchanged.
-
-## Measured fail-opens and footguns
-
-- LIVE GAP: the Script boundary resolves lexically, so a read through a symlink and a rename onto
-  an aliased destination each evade a rule. Containment is the only control. Pinned by
-  `tests/policy_script_fs_e2e.rs::script_symlink_aliasing_is_not_defended`. To close it, resolve a
-  rename's source and its destination's final component no-follow and the destination's parents follow, and resolve through Monty's mount table,
-  never with `std::fs::canonicalize`.
-- LIVE GAP: `approve_host`'s refusal variant shows whether a host path exists: a path through a
-  live symlink at any component is `NotCanonical` and one through a dangling symlink `Unresolvable`,
-  and a plain path outside every root is `Unresolvable` when its parent is missing and `Unreachable`
-  when it is not. This is the existence-oracle class on host binds. Give one reason for every
-  refusal of a path the caller may not reach.
-- LIVE GAP: `like` is case-sensitive and macOS is not, so `policy.DW` stays exposed. Do not widen
-  the pattern to `*.dw`, which over-denies an ordinary `.dw` file.
-- `SELF_DEFENDED_FILES` is `["box.toml", "policy.dw"]`, and it is public so tests and
-  `box/src/define/layout.rs` derive from it. Add no `*.cedar` rule and no speculative entry. A
-  defended filename costs an escalation chain, as `mcp.toml` did.
-- Raise three legs for a `FilesystemPair`: the source as the pair operation, the source as
-  `fs:read_content`, and the destination. Do not reduce it to two. A rename whose destination
-  exists raises a fourth, `fs:delete` on the destination, because the rename removes what it held.
-- Shell outbound HTTP raises no attempt, so policy does not cover it and only the deny-only
-  `network_enabled` switch and SSRF floor do. Do not decide egress in the Shell adapter. The MCP
-  `shell` tool reaches `run_pipeline`, so it does raise `shell:exec`.
-- Record an outcome this vocabulary cannot name as `Indeterminate`; never drop it.
-- Refuse `os.getenv` and `os.environ` while the schema cannot name them, because the box projects
-  credential phantoms into the environment. Pinned by
-  `an_environment_read_is_refused_while_the_schema_cannot_name_it`.
-- Refuse `Mkdir` with `parents == true`, because `ScriptPermit` cannot bound the ancestors.
-- Keep `classify` exhaustive. If upstream marks `OsFunctionCall` `non_exhaustive`, add `_ => None`,
-  denied.
-- Keep `Admitted::Clock` bounded to `date.today()` and `datetime.now()`, decided by nobody and
-  recorded nowhere.
-- Map `Stat`, `Exists`, `IsFile`, `IsDir`, and `IsSymlink` to `fs:read_metadata`. The
-  vocabulary does not separate follow from no-follow.
-- Do not align the Script adapter with upstream `monty-dogwood`, which leaves an unmapped call
-  ungated and authorizes the caller's spelling. Deny an unmapped call, and normalize before you
-  decide.
-- Fill both the logged event and Cedar request context for input data read by both policy types.
-  Use `EventBuilder::logged_field` alone for reserved history fields such as `requestId`.
-- Keep both saturations deny-ward: `Clock::now()` to 0, and `clamp(bytes)` to `i64::MAX`.
-- A dropped `ScriptPermit` submits `FsResult::Indeterminate` from `Drop`. Keep `#[must_use]`, claim
-  `reported` before you submit, and discard a `Drop` recording failure. `EffectPermit` and
-  `KernelPermit` mirror it.
-- The engine differential is deleted with Cedar (528 verdicts, 0 divergences). It caught the
-  missing request gate (32 verdicts), so the gate lives in `decide`.
-- Parse the schema at `open`, never lazily: a lazy parse costs the first call ~1.5 ms and turns a
-  load error into a first-request deny. `cached_uid` saves ~7 µs per verdict and still yields
-  `PolicyError::Schema`.
+Run the root build, test, and clippy gates with both default features and `--all-features`, and
+run rustdoc with warnings denied. Temporal changes need long-run tests: a short run can miss
+periodic history failures. README examples belong in
+`tests/readme_examples.rs`. Do not infer durability, audit completeness, or performance from
+an unexercised branch.

@@ -1,6 +1,6 @@
 //! AWS SigV4 signing and the AWS credential source.
 
-use std::env;
+use std::sync::Arc;
 
 use zeroize::Zeroizing;
 
@@ -15,6 +15,25 @@ const ALGORITHM: &str = "AWS4-HMAC-SHA256";
 
 /// The fixed terminator string for the credential scope and signing-key derivation.
 const REQUEST_TYPE: &str = "aws4_request";
+
+/// The headers that the signer does not sign, which are the same as in
+/// `SigV4Auth.headers_to_sign` of `botocore/auth.py` in botocore 1.43.127.
+const UNSIGNED_HEADERS: &[&str] = &[
+    "baggage",
+    "connection",
+    "expect",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "traceparent",
+    "tracestate",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+    "user-agent",
+    "x-amzn-trace-id",
+];
 
 /// Sign an outbound request with AWS Signature Version 4, returning the headers to attach.
 pub(crate) fn sign_request(
@@ -71,9 +90,9 @@ fn sign_request_at(
         .filter(|t| !t.is_empty());
 
     // --- Canonical headers -----------------------------------------------------------------------
-    // Collect the headers we sign: the caller's clean headers, plus the amz headers we add. Keyed by
-    // lowercased name (BTreeMap → sorted); duplicate names have their values comma-joined per the
-    // SigV4 spec.
+    // Collect the headers we sign: the clean headers from the caller but not `UNSIGNED_HEADERS`,
+    // plus the amz headers we add. Keyed by lowercased name (BTreeMap → sorted); duplicate names
+    // have their values comma-joined per the SigV4 spec.
     use std::collections::BTreeMap;
     fn add(signed: &mut BTreeMap<String, Vec<String>>, name: &str, value: String) {
         signed
@@ -82,7 +101,11 @@ fn sign_request_at(
             .push(value);
     }
     let mut signed: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (name, value) in clean_headers {
+    for (name, value) in clean_headers.iter().filter(|(name, _)| {
+        !UNSIGNED_HEADERS
+            .iter()
+            .any(|unsigned| name.eq_ignore_ascii_case(unsigned))
+    }) {
         add(&mut signed, name, canonical_header_value(value));
     }
     // A host header is mandatory in the signature; derive it from the URL when absent.
@@ -277,8 +300,13 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 /// through, `/` is preserved when `encode_slash` is false (canonical path), and everything else is
 /// percent-encoded with uppercase hex.
 fn uri_encode(s: &str, encode_slash: bool) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
+    uri_encode_bytes(s.as_bytes(), encode_slash)
+}
+
+/// RFC 3986 percent-encode `bytes`, leaving the unreserved set and (optionally) `/`.
+fn uri_encode_bytes(bytes: &[u8], encode_slash: bool) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
         match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
                 out.push(b as char)
@@ -288,6 +316,39 @@ fn uri_encode(s: &str, encode_slash: bool) -> String {
         }
     }
     out
+}
+
+/// Percent-decode `s` to raw bytes, leaving a lone or malformed `%` as a literal byte. The query
+/// arrives already percent-encoded from the URL, so each key and value is decoded here before
+/// `canonical_query` re-encodes it exactly once — otherwise `%3A` becomes `%253A` and the signature
+/// no longer matches what the service decodes.
+fn percent_decode(s: &str) -> Vec<u8> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_value(bytes[i + 1]), hex_value(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+/// The numeric value of one hex digit, or `None` for any other byte.
+fn hex_value(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// Build the canonical query string: split on `&`, URI-encode each key and value (encoding `/`
@@ -301,7 +362,12 @@ fn canonical_query(query: &str) -> String {
         .filter(|kv| !kv.is_empty())
         .map(|kv| {
             let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
-            (uri_encode(k, true), uri_encode(v, true))
+            // Decode first: the query is already encoded on the wire, so re-encoding without
+            // decoding would double-encode (`%3A` → `%253A`).
+            (
+                uri_encode_bytes(&percent_decode(k), true),
+                uri_encode_bytes(&percent_decode(v), true),
+            )
         })
         .collect();
     pairs.sort();
@@ -394,8 +460,9 @@ fn to_hex(bytes: &[u8]) -> String {
 // AWS source
 // ===================================================================================================
 
-/// The structured-config `source` tag the AWS source claims.
-const AWS_SOURCE_TAG: &str = "aws";
+/// The `aws` URI scheme and structured-config `source` tag. Shared across the crate so one spelling
+/// is not written three times.
+pub(crate) const AWS_SCHEME: &str = "aws";
 
 /// How the ambient AWS credential chain may be used when no scoped `profile` is declared.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -414,24 +481,23 @@ pub(crate) enum AmbientFallbackPolicy {
 pub(crate) enum AwsAcquisition {
     /// Credentials came from the declared scoped `profile`.
     Profile(String),
-    /// Credentials came from the named `credsd` environment. Never an ambient fallback, so it
+    /// Credentials came from the named `credsd` credential. Never an ambient fallback, so it
     /// carries no warning.
     Credsd(String),
-    /// No scoped `profile` was declared; the ambient provider chain was used (allowed-with-warning).
-    AmbientFallback,
+    /// No scoped `profile` was declared; the AWS SDK default credential provider chain was resolved
+    /// (allowed-with-warning). The chain reads the host's ambient identity — environment, profile
+    /// files, web identity, the container endpoint, then instance metadata.
+    DefaultChain,
 }
 
 impl AwsAcquisition {
     /// The operator-facing warning for this acquisition, if any. Present only for
-    /// [`AmbientFallback`](Self::AmbientFallback) — a scoped profile or a `credsd` environment names
-    /// its identity, so neither needs a warning.
+    /// [`DefaultChain`](Self::DefaultChain) — a scoped profile or a `credsd` credential names its
+    /// identity, so neither needs a warning.
     pub(crate) fn warning(&self) -> Option<&'static str> {
         match self {
             AwsAcquisition::Profile(_) | AwsAcquisition::Credsd(_) => None,
-            AwsAcquisition::AmbientFallback => Some(
-                "AWS ambient credential chain used (no scoped profile declared); \
-                 prefer a declared scoped identity to shrink blast radius",
-            ),
+            AwsAcquisition::DefaultChain => Some("signs with this machine's AWS identity"),
         }
     }
 }
@@ -456,98 +522,70 @@ impl std::fmt::Debug for AwsResolution {
     }
 }
 
-/// Materializes AWS session credentials — the seam a real SDK-backed provider chain plugs into.
-trait AwsCredentialProvider: Send + Sync {
-    /// Resolve credentials for `profile` (or the ambient chain when `None`).
+/// Materializes AWS session credentials — the seam the SDK-backed provider plugs into, and the one
+/// the vault injects (a fake in a test, the shared singleton in production). Crate-internal: no
+/// external caller supplies an AWS provider.
+pub(crate) trait AwsCredentialProvider: Send + Sync + std::fmt::Debug {
+    /// Resolve credentials for `profile` (or the bare default chain when `None`).
     fn provide(&self, profile: Option<&str>) -> Result<AwsSessionCredentials>;
 }
 
-/// The default provider: the ambient `AWS_*` environment, or the operator's named profile.
+/// The default provider: the AWS SDK resolves both forms.
 ///
-/// **It delegates rather than replacing, so ambient behaviour is unchanged.** With no profile it is
-/// `EnvAwsProvider` exactly. With one it resolves the operator's AWS configuration, which
-/// `EnvAwsProvider` refuses to do — correctly, since it cannot honour a named identity and must not
-/// substitute another. That refusal left `aws://<profile>` with no provider at all, so every such
-/// route failed at its first request.
+/// With no profile it resolves the SDK default credential provider chain
+/// ([`SdkChainProvider`](super::aws_chain::SdkChainProvider)) — environment, profile files
+/// (including `credential_process`), web identity, the container endpoint, then instance metadata.
+/// With a profile it resolves only that profile through a profile-only provider (static keys,
+/// `credential_process`, assume-role, or web identity), never the ambient `AWS_*` keys or instance
+/// metadata; a missing profile is a hard error. Both forms share one worker, one cache, and one risk
+/// (docs/design/decisions.md#a-provider-refuses-an-identity-it-cannot-honour).
+#[derive(Debug)]
 struct DefaultAwsProvider;
 
 impl AwsCredentialProvider for DefaultAwsProvider {
     fn provide(&self, profile: Option<&str>) -> Result<AwsSessionCredentials> {
-        match profile {
-            None => EnvAwsProvider.provide(None),
-            Some(profile) => crate::sources::aws_profile::resolve_profile(profile),
-        }
+        super::aws_chain::SdkChainProvider::shared().provide(profile)
     }
 }
 
-/// The v1 default provider: reads the ambient `AWS_*` environment credentials **synchronously**.
-struct EnvAwsProvider;
+/// A handle to the production default provider, forwarding to the process-wide shared SDK worker.
+/// The vault stores this by default; a test stores a fake instead.
+pub(crate) fn default_aws_provider() -> Arc<dyn AwsCredentialProvider> {
+    Arc::new(DefaultAwsProvider)
+}
 
-impl AwsCredentialProvider for EnvAwsProvider {
-    fn provide(&self, profile: Option<&str>) -> Result<AwsSessionCredentials> {
-        // Refuse rather than substitute. This provider reads the ambient `AWS_*` environment and has
-        // no way to honour a named profile, so accepting one would sign with whatever identity the
-        // host carries while `AwsAcquisition::Profile(..)` attests the opposite — and `warning()`
-        // returns `None` when a profile was declared, so that substitution reaches neither stderr nor
-        // the audit record. An operator who names an identity gets that identity or an error.
-        if let Some(profile) = profile {
-            return Err(CredentialError::Credential(format!(
-                "the ambient AWS provider cannot sign as the declared profile {profile:?}: it reads \
-                 AWS_* from the environment. Remove the profile to sign with the ambient identity, \
-                 or supply a provider that can resolve it"
-            )));
-        }
-
-        let non_empty = |name: &str| env::var(name).ok().filter(|v| !v.is_empty());
-        match (
-            non_empty("AWS_ACCESS_KEY_ID"),
-            non_empty("AWS_SECRET_ACCESS_KEY"),
-        ) {
-            (Some(access_key_id), Some(secret_access_key)) => Ok(AwsSessionCredentials {
-                access_key_id,
-                secret_access_key,
-                // `Some` only when AWS_SESSION_TOKEN is set and non-empty (STS/assumed-role); a
-                // long-lived IAM user key has none, so `None` — never an empty-string sentinel.
-                session_token: non_empty("AWS_SESSION_TOKEN"),
-                region: non_empty("AWS_REGION").or_else(|| non_empty("AWS_DEFAULT_REGION")),
-            }),
-            // No ambient credentials means the provider chain is unreachable → KeystoreAccess.
-            _ => Err(CredentialError::KeystoreAccess(
-                "AWS provider chain unreachable: no credentials found in the environment"
-                    .to_string(),
-            )),
-        }
-    }
+/// Whether `loc` is a bare `aws://` that resolves the default credential provider chain (no scoped
+/// profile). A named profile, a `credsd://` route, or any other scheme is not. Used to decide
+/// whether the vault eagerly validates the chain at open.
+pub(crate) fn is_bare_aws_default_chain(loc: &Locator) -> bool {
+    matches!(AwsSource::parse_profile(loc), Ok(None))
 }
 
 /// The AWS credential source: selected by structured config (`source = "aws"`, optional `profile`),
 /// returns [`AwsSessionCredentials`] material.
 pub(crate) struct AwsSource {
-    provider: Box<dyn AwsCredentialProvider>,
+    provider: Arc<dyn AwsCredentialProvider>,
     ambient_policy: AmbientFallbackPolicy,
 }
 
 impl AwsSource {
-    /// Construct the source backed by the v1 ambient environment provider, with the default
-    /// allowed-with-warning ambient-fallback policy.
+    /// Construct the source backed by the default provider, with the default allowed-with-warning
+    /// ambient-fallback policy.
     pub(crate) fn new() -> Self {
         Self::with_policy(AmbientFallbackPolicy::default())
     }
 
-    /// Construct the source backed by the v1 ambient environment provider, with an explicit
-    /// ambient-fallback `policy`.
+    /// Construct the source backed by the default provider, with an explicit ambient-fallback
+    /// `policy`.
     pub(crate) fn with_policy(policy: AmbientFallbackPolicy) -> Self {
-        Self {
-            provider: Box::new(DefaultAwsProvider),
-            ambient_policy: policy,
-        }
+        Self::with_provider(default_aws_provider(), policy)
     }
 
-    /// Construct the source backed by a custom provider — the test seam for exercising the
-    /// config-parse, ambient-fallback, and error-mapping paths without a real AWS environment.
-    #[cfg(test)]
-    fn with_provider(
-        provider: Box<dyn AwsCredentialProvider>,
+    /// Construct the source backed by `provider` and `policy`. The vault passes its stored provider
+    /// here; a test passes a fake to exercise the config-parse, ambient-fallback, and error-mapping
+    /// paths without a real AWS environment.
+    pub(crate) fn with_provider(
+        provider: Arc<dyn AwsCredentialProvider>,
         policy: AmbientFallbackPolicy,
     ) -> Self {
         Self {
@@ -569,7 +607,7 @@ impl AwsSource {
                             .to_string(),
                     ));
                 }
-                (AwsAcquisition::AmbientFallback, None)
+                (AwsAcquisition::DefaultChain, None)
             }
         };
 
@@ -595,7 +633,7 @@ impl AwsSource {
                         "malformed aws credential reference {uri:?} (expected `aws://<profile>`)"
                     ))
                 })?;
-                if scheme != AWS_SOURCE_TAG {
+                if scheme != AWS_SCHEME {
                     // The scheme is a non-secret source *kind*, so it may appear; the body may not.
                     return Err(CredentialError::Credential(format!(
                         "an aws route needs an aws:// reference, not {scheme:?}"
@@ -605,7 +643,7 @@ impl AwsSource {
             }
             Locator::Structured(fields) => {
                 match fields.get("source").map(String::as_str) {
-                    Some(AWS_SOURCE_TAG) => {}
+                    Some(AWS_SCHEME) => {}
                     _ => {
                         return Err(CredentialError::Credential(
                             "the aws source config must set source = \"aws\"".to_string(),
@@ -644,9 +682,9 @@ use super::credsd::{CredentialResult, CredsdClient, SESSION_CREDENTIALS_TYPE};
 /// route. The one AWS-aware piece of the credsd path — the client itself names no type.
 pub(crate) fn credsd_session_credentials(
     client: &CredsdClient,
-    environment: &str,
+    credential: &str,
 ) -> Result<AwsSessionCredentials> {
-    session_credentials_from(client.get(environment)?, environment)
+    session_credentials_from(client.get(credential)?, credential)
 }
 
 /// Map a `credsd` result onto [`AwsSessionCredentials`], asserting the material tag.
@@ -656,12 +694,12 @@ pub(crate) fn credsd_session_credentials(
 /// the region is `None` — the signing region comes from the route host, never from credsd.
 fn session_credentials_from(
     result: CredentialResult,
-    environment: &str,
+    credential: &str,
 ) -> Result<AwsSessionCredentials> {
     let mut material = result.material;
     if material.kind != SESSION_CREDENTIALS_TYPE {
         return Err(CredentialError::Credential(format!(
-            "credsd environment {environment:?} returned {kind:?} material, but an AWS route needs \
+            "credsd credential {credential:?} returned {kind:?} material, but an AWS route needs \
              {SESSION_CREDENTIALS_TYPE}",
             kind = material.kind
         )));
@@ -675,7 +713,7 @@ fn session_credentials_from(
         || material.session_token.is_empty()
     {
         return Err(CredentialError::Credential(format!(
-            "credsd environment {environment:?} returned session_credentials with an empty access \
+            "credsd credential {credential:?} returned session_credentials with an empty access \
              key id, secret access key, or session token"
         )));
     }
@@ -705,6 +743,17 @@ mod tests {
             session_token: None,
             region: None,
         }
+    }
+
+    /// An already-encoded query is decoded then encoded exactly once (not double-encoded), and the
+    /// parameters are sorted. A GitHub-style `q=repo:o/r` arrives as `q=repo%3Ao%2Fr`, and the
+    /// canonical form must reproduce it, not `q=repo%253Ao%252Fr`.
+    #[test]
+    fn canonical_query_encodes_each_parameter_exactly_once() {
+        assert_eq!(canonical_query("q=repo%3Ao%2Fr&b=2"), "b=2&q=repo%3Ao%2Fr");
+        // A value the client sent unencoded still encodes once, and sorting is by encoded key.
+        assert_eq!(canonical_query("type=code&q=a b"), "q=a%20b&type=code");
+        assert_eq!(canonical_query(""), "");
     }
 
     /// The signing-time integer date math reproduces the canonical `get-vanilla` timestamp.
@@ -965,6 +1014,144 @@ mod tests {
         );
     }
 
+    const GATEWAY_HOST: &str = "gw.gateway.bedrock-agentcore.us-east-1.amazonaws.com";
+
+    const GATEWAY_BODY: &[u8] = br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+
+    /// The signed headers of a request to an AgentCore Gateway.
+    fn gateway_headers() -> Vec<(String, String)> {
+        [
+            ("Host", GATEWAY_HOST),
+            ("Content-Type", "application/json"),
+            ("Accept-Encoding", "identity"),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect()
+    }
+
+    /// One of each header that botocore does not sign, with mixed uppercase and lowercase letters.
+    fn unsigned_headers() -> Vec<(String, String)> {
+        [
+            (
+                "X-Amzn-Trace-Id",
+                "Root=1-5759e988-bd862e3fe1be46a994272793;Parent=53995c3f42cd8ad8;Sampled=1",
+            ),
+            (
+                "traceparent",
+                "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+            ),
+            ("TraceState", "rojo=00f067aa0ba902b7"),
+            ("BAGGAGE", "userId=alice"),
+            ("User-Agent", "Boto3/1.40.0 md/Botocore#1.43.127"),
+            ("Expect", "100-continue"),
+            ("Connection", "keep-alive"),
+            ("Keep-Alive", "timeout=5"),
+            ("TE", "trailers"),
+            ("Trailer", "Expires"),
+            ("Transfer-Encoding", "chunked"),
+            ("Upgrade", "websocket"),
+            ("Proxy-Authorization", "Basic ZHVtbXk6ZHVtbXk="),
+            ("Proxy-Authenticate", "Basic realm=\"dummy\""),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect()
+    }
+
+    /// The `Authorization` value for a `POST` of `body` to `url` with `headers`.
+    fn authorization_for(
+        service: &str,
+        url: &str,
+        headers: &[(String, String)],
+        body: &[u8],
+    ) -> String {
+        sign_request_at(
+            &fixed_creds(),
+            service,
+            "us-east-1",
+            "POST",
+            url,
+            headers,
+            body,
+            &SigningTime::from_unix_secs(1_440_938_160),
+        )
+        .unwrap()
+        .into_iter()
+        .find(|(name, _)| name == "Authorization")
+        .expect("Authorization header present")
+        .1
+        .to_string()
+    }
+
+    /// A request with the headers that botocore does not sign gets the signature that botocore
+    /// 1.43.127 calculates for the same input.
+    #[test]
+    fn sign_request_matches_botocore_when_the_request_carries_unsigned_headers() {
+        let mut headers = gateway_headers();
+        headers.extend(unsigned_headers());
+        assert_eq!(
+            authorization_for(
+                "bedrock-agentcore",
+                &format!("https://{GATEWAY_HOST}/mcp"),
+                &headers,
+                GATEWAY_BODY,
+            ),
+            "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/bedrock-agentcore/aws4_request, \
+             SignedHeaders=accept-encoding;content-type;host;x-amz-date, \
+             Signature=738d2b606d098cc4c8bf2efa4091bb40259b2c49ac2530f2afc660d244f18dba",
+        );
+    }
+
+    /// Each unsigned header, in lowercase, uppercase, or mixed letters, keeps the canonical request
+    /// the same.
+    #[test]
+    fn an_unsigned_header_in_any_case_leaves_the_signature_unchanged() {
+        let url = format!("https://{GATEWAY_HOST}/mcp");
+        let baseline =
+            authorization_for("bedrock-agentcore", &url, &gateway_headers(), GATEWAY_BODY);
+        for (name, value) in unsigned_headers() {
+            for spelling in [
+                name.clone(),
+                name.to_ascii_lowercase(),
+                name.to_ascii_uppercase(),
+            ] {
+                let mut headers = gateway_headers();
+                headers.push((spelling.clone(), value.clone()));
+                assert_eq!(
+                    authorization_for("bedrock-agentcore", &url, &headers, GATEWAY_BODY),
+                    baseline,
+                    "{spelling} must stay out of the signature"
+                );
+            }
+        }
+    }
+
+    /// A header that only starts with an unsigned name is signed, and so is the S3 payload hash.
+    #[test]
+    fn sign_request_still_signs_every_other_header() {
+        let mut headers = vec![
+            ("Host".to_string(), "s3.us-east-1.amazonaws.com".to_string()),
+            ("Content-Type".to_string(), "text/plain".to_string()),
+            ("X-Amzn-Trace-Id-Copy".to_string(), "copy".to_string()),
+            ("User-Agent-Extra".to_string(), "extra".to_string()),
+        ];
+        headers.extend(unsigned_headers());
+        let authorization = authorization_for(
+            "s3",
+            "https://s3.us-east-1.amazonaws.com/bucket/key",
+            &headers,
+            b"payload-bytes",
+        );
+        assert!(
+            authorization.contains(
+                "SignedHeaders=content-type;host;user-agent-extra;x-amz-content-sha256;\
+                 x-amz-date;x-amzn-trace-id-copy,"
+            ),
+            "{authorization}"
+        );
+    }
+
     /// Empty service or region, or a URL with no host, is a hard, fail-closed error.
     #[test]
     fn sign_request_rejects_missing_scope_or_host() {
@@ -990,6 +1177,7 @@ mod tests {
     // --- AWS source: config parse + acquisition ------------------------------
 
     /// A provider that records the profile it was handed and returns fixed credentials.
+    #[derive(Debug)]
     struct RecordingProvider(std::sync::Mutex<Vec<Option<String>>>);
     impl AwsCredentialProvider for RecordingProvider {
         fn provide(&self, profile: Option<&str>) -> Result<AwsSessionCredentials> {
@@ -1004,6 +1192,7 @@ mod tests {
     }
 
     /// A provider that always reports the chain unreachable.
+    #[derive(Debug)]
     struct UnreachableProvider;
     impl AwsCredentialProvider for UnreachableProvider {
         fn provide(&self, _profile: Option<&str>) -> Result<AwsSessionCredentials> {
@@ -1033,20 +1222,21 @@ mod tests {
                 "locator={locator:?}"
             );
             // Both dispatch to this source by the same routing key.
-            assert_eq!(locator.scheme(), AWS_SOURCE_TAG);
+            assert_eq!(locator.scheme(), AWS_SCHEME);
         }
     }
 
-    /// Bare `aws://` cannot be written: `parse_uri` rejects an empty body, so the URI form has no
-    /// spelling for "use whatever credentials are ambient". Ambient stays reachable only
-    /// through the structured form, and only when the policy permits it.
+    /// A bare `aws://` parses and resolves to no profile, which is what names the default chain.
+    /// Both surface forms — the bare URI and a structured block with no `profile` — reach the
+    /// provider with `None`.
     #[test]
-    fn the_uri_form_cannot_request_ambient_credentials() {
-        assert!(
-            Locator::parse_uri("aws://").is_err(),
-            "an empty profile body must not parse"
+    fn the_bare_uri_form_resolves_to_no_profile() {
+        assert_eq!(
+            AwsSource::parse_profile(&Locator::parse_uri("aws://").unwrap()).unwrap(),
+            None,
+            "a bare aws:// names no profile"
         );
-        // The structured form can omit the profile, which is what ambient fallback means.
+        // The structured form can omit the profile, which is the same request.
         assert_eq!(
             AwsSource::parse_profile(&structured(&[("source", "aws")])).unwrap(),
             None
@@ -1058,6 +1248,7 @@ mod tests {
     #[test]
     fn resolve_structured_profile_returns_aws_material() {
         let recorder = std::sync::Arc::new(RecordingProvider(std::sync::Mutex::new(Vec::new())));
+        #[derive(Debug)]
         struct Forward(std::sync::Arc<RecordingProvider>);
         impl AwsCredentialProvider for Forward {
             fn provide(&self, p: Option<&str>) -> Result<AwsSessionCredentials> {
@@ -1065,7 +1256,7 @@ mod tests {
             }
         }
         let src = AwsSource::with_provider(
-            Box::new(Forward(recorder.clone())),
+            Arc::new(Forward(recorder.clone())),
             AmbientFallbackPolicy::AllowWithWarning,
         );
 
@@ -1090,6 +1281,7 @@ mod tests {
     #[test]
     fn resolve_without_profile_falls_back_to_ambient_with_warning() {
         let recorder = std::sync::Arc::new(RecordingProvider(std::sync::Mutex::new(Vec::new())));
+        #[derive(Debug)]
         struct Forward(std::sync::Arc<RecordingProvider>);
         impl AwsCredentialProvider for Forward {
             fn provide(&self, p: Option<&str>) -> Result<AwsSessionCredentials> {
@@ -1097,22 +1289,34 @@ mod tests {
             }
         }
         let src = AwsSource::with_provider(
-            Box::new(Forward(recorder.clone())),
+            Arc::new(Forward(recorder.clone())),
             AmbientFallbackPolicy::AllowWithWarning,
         );
 
         let resolution = src.resolve(&structured(&[("source", "aws")])).unwrap();
 
         assert!(!resolution.credentials.access_key_id.is_empty());
-        assert_eq!(resolution.acquisition, AwsAcquisition::AmbientFallback);
+        assert_eq!(resolution.acquisition, AwsAcquisition::DefaultChain);
         assert!(
             resolution.acquisition.warning().is_some(),
-            "ambient fallback must warn"
+            "the default chain must warn"
         );
         assert_eq!(recorder.0.lock().unwrap().as_slice(), [None]);
     }
 
+    /// A scoped profile names its identity, so its acquisition carries no warning.
+    #[test]
+    fn scoped_profile_acquisition_does_not_warn() {
+        assert!(
+            AwsAcquisition::Profile("prod".to_string())
+                .warning()
+                .is_none(),
+            "a scoped profile does not warn"
+        );
+    }
+
     /// A provider that panics if it is ever reached.
+    #[derive(Debug)]
     struct PanicProvider;
 
     impl AwsCredentialProvider for PanicProvider {
@@ -1125,16 +1329,46 @@ mod tests {
     /// the provider is never consulted.
     #[test]
     fn resolve_without_profile_is_refused_under_deny_policy() {
-        let src = AwsSource::with_provider(Box::new(PanicProvider), AmbientFallbackPolicy::Deny);
+        let src = AwsSource::with_provider(Arc::new(PanicProvider), AmbientFallbackPolicy::Deny);
         let err = src.resolve(&structured(&[("source", "aws")])).unwrap_err();
         assert!(!err.is_soft(), "denied ambient fallback must fail closed");
+    }
+
+    /// A bare `aws://` under `Deny` is a hard `CredentialError::Credential`, and the provider is
+    /// never reached.
+    #[test]
+    fn bare_aws_is_refused_under_deny() {
+        let src = AwsSource::with_provider(Arc::new(PanicProvider), AmbientFallbackPolicy::Deny);
+        let err = src
+            .resolve(&Locator::parse_uri("aws://").unwrap())
+            .unwrap_err();
+        assert!(
+            matches!(err, CredentialError::Credential(_)),
+            "a bare aws:// under Deny is a hard Credential refusal: {err:?}"
+        );
+    }
+
+    /// A scoped profile resolves normally under `Deny`: the switch refuses only the no-profile form.
+    #[test]
+    fn scoped_profile_resolves_under_deny() {
+        let src = AwsSource::with_provider(
+            Arc::new(RecordingProvider(std::sync::Mutex::new(Vec::new()))),
+            AmbientFallbackPolicy::Deny,
+        );
+        let resolution = src
+            .resolve(&Locator::parse_uri("aws://prod").unwrap())
+            .expect("a scoped profile resolves under Deny");
+        assert_eq!(
+            resolution.acquisition,
+            AwsAcquisition::Profile("prod".to_string())
+        );
     }
 
     /// A non-`aws` URI scheme or source tag is a hard config error.
     #[test]
     fn resolve_rejects_wrong_form_or_source() {
         let src = AwsSource::with_provider(
-            Box::new(PanicProvider),
+            Arc::new(PanicProvider),
             AmbientFallbackPolicy::AllowWithWarning,
         );
 
@@ -1160,16 +1394,56 @@ mod tests {
         assert!(!err.is_soft());
     }
 
-    /// The shipped provider refuses a profile it cannot honour.
+    /// A bare reference reaches the provider with `None`, returns session credentials, and records
+    /// the default-chain acquisition (driven through the injected fake, not the SDK).
     #[test]
-    fn the_ambient_provider_refuses_a_declared_profile() {
-        let err = EnvAwsProvider
-            .provide(Some("prod"))
-            .expect_err("the ambient provider cannot sign as a named profile");
-        assert!(!err.is_soft(), "an unhonourable profile fails closed");
-        assert!(
-            err.to_string().contains("prod"),
-            "the refusal names the profile: {err}"
+    fn bare_aws_resolves_through_the_sdk_chain() {
+        let recorder = std::sync::Arc::new(RecordingProvider(std::sync::Mutex::new(Vec::new())));
+        #[derive(Debug)]
+        struct Forward(std::sync::Arc<RecordingProvider>);
+        impl AwsCredentialProvider for Forward {
+            fn provide(&self, p: Option<&str>) -> Result<AwsSessionCredentials> {
+                self.0.provide(p)
+            }
+        }
+        let src = AwsSource::with_provider(
+            Arc::new(Forward(recorder.clone())),
+            AmbientFallbackPolicy::AllowWithWarning,
+        );
+
+        let resolution = src.resolve(&Locator::parse_uri("aws://").unwrap()).unwrap();
+        assert!(resolution.credentials.session_token.is_some());
+        assert_eq!(resolution.acquisition, AwsAcquisition::DefaultChain);
+        assert_eq!(recorder.0.lock().unwrap().as_slice(), [None]);
+    }
+
+    /// A scoped `aws://PROFILE` reaches the profile path with the named profile, not the chain.
+    #[test]
+    fn scoped_profile_still_reads_the_profile_files() {
+        let recorder = std::sync::Arc::new(RecordingProvider(std::sync::Mutex::new(Vec::new())));
+        #[derive(Debug)]
+        struct Forward(std::sync::Arc<RecordingProvider>);
+        impl AwsCredentialProvider for Forward {
+            fn provide(&self, p: Option<&str>) -> Result<AwsSessionCredentials> {
+                self.0.provide(p)
+            }
+        }
+        let src = AwsSource::with_provider(
+            Arc::new(Forward(recorder.clone())),
+            AmbientFallbackPolicy::AllowWithWarning,
+        );
+
+        let resolution = src
+            .resolve(&Locator::parse_uri("aws://prod").unwrap())
+            .unwrap();
+        assert_eq!(
+            resolution.acquisition,
+            AwsAcquisition::Profile("prod".to_string())
+        );
+        assert_eq!(
+            recorder.0.lock().unwrap().as_slice(),
+            [Some("prod".to_string())],
+            "a named profile reaches the provider with its profile, not None"
         );
     }
 
@@ -1177,7 +1451,7 @@ mod tests {
     #[test]
     fn resolve_maps_unreachable_chain_to_keystore_access() {
         let src = AwsSource::with_provider(
-            Box::new(UnreachableProvider),
+            Arc::new(UnreachableProvider),
             AmbientFallbackPolicy::AllowWithWarning,
         );
         let err = src.resolve(&structured(&[("source", "aws")])).unwrap_err();
@@ -1192,7 +1466,7 @@ mod tests {
     #[test]
     fn resolution_debug_redacts_material() {
         let src = AwsSource::with_provider(
-            Box::new(RecordingProvider(std::sync::Mutex::new(Vec::new()))),
+            Arc::new(RecordingProvider(std::sync::Mutex::new(Vec::new()))),
             AmbientFallbackPolicy::AllowWithWarning,
         );
         let resolution = src
@@ -1219,7 +1493,10 @@ mod tests {
                 access_key_id: "ASIACREDSDEXAMPLE".to_string(),
                 secret_access_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY".to_string(),
                 session_token: session_token.to_string(),
+                token: Default::default(),
+                token_type: String::new(),
             },
+            expires_at: None,
         }
     }
 
@@ -1255,7 +1532,7 @@ mod tests {
         );
         assert!(
             error.to_string().contains("prod-inference"),
-            "the error names the environment"
+            "the error names the credential"
         );
         assert!(
             !error.to_string().contains("wJalr"),
@@ -1278,16 +1555,65 @@ mod tests {
                     access_key_id: access_key_id.to_string(),
                     secret_access_key: secret_access_key.to_string(),
                     session_token: session_token.to_string(),
+                    token: Default::default(),
+                    token_type: String::new(),
                 },
+                expires_at: None,
             };
             let error = session_credentials_from(result, "prod-inference")
                 .expect_err("empty AWS fields must fail closed");
             assert!(matches!(error, CredentialError::Credential(_)));
             assert!(
                 error.to_string().contains("prod-inference"),
-                "names the environment: {error}"
+                "names the credential: {error}"
             );
         }
+    }
+
+    /// The same session credentials reached through the default-chain seam and through the profile
+    /// path sign to identical bytes at a fixed time — both feed the one unchanged signer, so the
+    /// resolution path cannot change the signature. The chain fills the region as `None` and a
+    /// profile may carry one; the signer derives the region from the host, so the two still match.
+    #[test]
+    fn chain_and_profile_sign_identically() {
+        let token = "FQoGZXIvYXdzEXAMPLETOKEN";
+        // What the SDK default chain would produce: a session token, no region hint.
+        let via_chain = AwsSessionCredentials {
+            access_key_id: "ASIACHAINEXAMPLE".to_string(),
+            secret_access_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY".to_string(),
+            session_token: Some(token.to_string()),
+            region: None,
+        };
+        // What the profile path would produce for the same identity: a region hint the signer
+        // ignores.
+        let via_profile = AwsSessionCredentials {
+            region: Some("eu-west-1".to_string()),
+            ..via_chain.clone()
+        };
+
+        let time = SigningTime::from_unix_secs(1_440_938_160);
+        let headers = [(
+            "Host".to_string(),
+            "bedrock-runtime.us-west-2.amazonaws.com".to_string(),
+        )];
+        let sign = |creds: &AwsSessionCredentials| {
+            sign_request_at(
+                creds,
+                "bedrock",
+                "us-west-2",
+                "POST",
+                "https://bedrock-runtime.us-west-2.amazonaws.com/model/invoke",
+                &headers,
+                b"{}",
+                &time,
+            )
+            .expect("signing succeeds")
+        };
+        assert_eq!(
+            sign(&via_chain),
+            sign(&via_profile),
+            "the same credentials sign identically regardless of the resolution path"
+        );
     }
 
     /// A credsd-vended credential signs to the same bytes an aws:// route would, at a fixed

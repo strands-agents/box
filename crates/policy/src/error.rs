@@ -25,6 +25,10 @@ pub enum PolicyError {
     #[error("policy reads the input without one action family: {0}")]
     InputAcrossFamilies(String),
 
+    /// A rule's action list names `Box::Action` beside an action of another namespace.
+    #[error("policy lists actions of more than one namespace: {0}")]
+    MixedActionNamespaces(String),
+
     /// Two rules carry one non-blank `@id`.
     #[error("policy gives one @id to more than one rule: {0}")]
     SharedRuleId(String),
@@ -37,14 +41,19 @@ pub enum PolicyError {
     #[error("policy writes a cap as a permit: {0}")]
     InertTemporalPermit(String),
 
-    /// A temporal predicate names an action group, which no recorded event matches.
+    /// A temporal predicate names an action group, which no recorded event matches, or a rule reads
+    /// a path, program, or host attribute in a shape the spelling check cannot read.
     #[error("policy uses an unsupported clause: {0}")]
     UnsupportedClause(String),
 
     /// The durable engine could not open or recover its store, install sources,
-    /// or submit an event.
+    /// submit an event, or flush history.
     #[error("policy history failure: {0}")]
     Evaluation(String),
+
+    /// The history refused an outcome event for now, and the policy keeps it to append first.
+    #[error("policy outcome kept until the history accepts it: {0}")]
+    OutcomeKept(String),
 }
 
 /// One policy that remained unresolved after MCP discovery.

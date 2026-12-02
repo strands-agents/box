@@ -73,11 +73,10 @@ impl Grammar {
             } else {
                 format!(" in [{ALL_ACTIONS:?}]")
             };
-            let _ = writeln!(schema, "  type {action}Input = {{ {record} }};");
             let _ = writeln!(
                 schema,
                 "  action {action:?}{group} appliesTo {{ principal: [Box::Agent], \
-                 resource: [Box::Resource], context: {{ input: {action}Input, output?: Output }} }};"
+                 resource: [Box::Resource], context: {{ input: {{ {record} }}, output?: Output }} }};"
             );
         }
         schema.push_str("}\n");
@@ -219,7 +218,7 @@ mod tests {
 
     #[test]
     fn a_policy_loads_or_is_refused_against_the_grammars_installed() {
-        let git = || valid("git-push-commit-status");
+        let git = || valid("git");
         let cargo = || valid("cargo");
         let cases: Vec<(&str, Vec<Grammar>, &str, Option<&str>)> = vec![
             (
@@ -237,13 +236,13 @@ mod tests {
             ),
             (
                 "a v1 rule is refused against a v2 grammar",
-                vec![at_version("git-push-commit-status", 2)],
+                vec![at_version("git", 2)],
                 r#"forbid (principal, action == Tool::git::Action::"push", resource);"#,
                 Some(r#"unrecognized action `Tool::git::Action::"push"`"#),
             ),
             (
                 "a v2 rule loads against a v2 grammar",
-                vec![at_version("git-push-commit-status", 2)],
+                vec![at_version("git", 2)],
                 r#"forbid (principal, action == Tool::git::v2::Action::"push", resource)
                    when { context.input.effects.contains(Tool::git::v2::Effect::"force_push") };"#,
                 None,
@@ -318,7 +317,7 @@ mod tests {
             ),
             (
                 "a rule over v1 and v2 of one grammar that reads their input is refused",
-                vec![git(), at_version("git-push-commit-status", 2)],
+                vec![git(), at_version("git", 2)],
                 r#"forbid (principal, action in [Tool::git::Action::"push", Tool::git::v2::Action::"push"], resource)
                    when { context.input.cwd == "/work" };"#,
                 Some(r#"under actions of more than one family"#),
@@ -386,7 +385,7 @@ mod tests {
             ),
             (
                 "a temporal predicate over the group of a v2 grammar is refused",
-                vec![at_version("git-push-commit-status", 2)],
+                vec![at_version("git", 2)],
                 r#"forbid (principal, action == Tool::git::v2::Action::"push", resource)
                    when temporal { formerly within 1h Tool::git::v2::Action::"*"::response{} };"#,
                 Some(r#"names the action group Tool::git::v2::Action::"*""#),
@@ -470,6 +469,39 @@ mod tests {
     }
 
     #[test]
+    fn a_grammar_with_many_actions_declares_no_type_per_action_and_loads() {
+        const ACTIONS: usize = 200;
+        let mut text =
+            String::from("name = \"many\"\nprogram = \"many\"\nformat = 1\nversion = 1\n");
+        for index in 0..ACTIONS {
+            let _ = write!(
+                text,
+                "[shell.op_{index}]\nusage = \"many op-{index} [options]\"\n\
+                 options.force = {{ flag = \"--force\" }}\n"
+            );
+        }
+        let grammar = Grammar::parse(&text).expect("the generated grammar loads");
+        let fragment = grammar.schema();
+        let types: Vec<&str> = fragment
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("type "))
+            .collect();
+        let last = ACTIONS - 1;
+        let source = format!(
+            "permit (principal, action in Tool::many::Action::\"*\", resource);\n\
+             forbid (principal, action == Tool::many::Action::\"op_{last}\", resource)\n\
+             when {{ context.input.force }}\n\
+             unless temporal {{\n\
+                 formerly within 1h Tool::many::Action::\"op_0\"::response{{ input.force: false }}\n\
+             }};\n"
+        );
+
+        assert_eq!(types, ["type Output = { status: Long };"]);
+        assert_eq!(load(&source, std::slice::from_ref(&grammar), &[]), Ok(()));
+    }
+
+    #[test]
     fn every_action_of_a_grammar_is_in_its_group_and_unmodeled_is_not() {
         let grammar = valid("git-push-commit-status");
         let schema = grammar_action_schema(std::slice::from_ref(&grammar), &[])
@@ -478,13 +510,15 @@ mod tests {
             .cedar
             .action_entities()
             .expect("the action entities build");
-        let group: cedar_policy::EntityUid =
-            r#"Tool::git::Action::"*""#.parse().expect("the group parses");
+        let group: cedar_policy::EntityUid = r#"Tool::git_push_commit_status::Action::"*""#
+            .parse()
+            .expect("the group parses");
         let mut members = Vec::new();
         for action in ["commit", "push", "status", UNMODELED_ACTION] {
-            let uid: cedar_policy::EntityUid = format!(r#"Tool::git::Action::"{action}""#)
-                .parse()
-                .expect("the action parses");
+            let uid: cedar_policy::EntityUid =
+                format!(r#"Tool::git_push_commit_status::Action::"{action}""#)
+                    .parse()
+                    .expect("the action parses");
             let ancestors: Vec<_> = entities
                 .ancestors(&uid)
                 .expect("the action exists")
@@ -550,7 +584,7 @@ mod tests {
 
     #[test]
     fn two_grammars_with_one_namespace_do_not_compose() {
-        let grammars = [valid("git"), valid("git-push-commit-status")];
+        let grammars = [valid("git"), valid("git")];
 
         let error = grammar_action_schema(&grammars, &[])
             .err()
@@ -561,6 +595,13 @@ mod tests {
             error.contains("duplicate namespace id: `Tool::git`"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn the_two_git_grammars_have_distinct_namespaces() {
+        let grammars = [valid("git"), valid("git-push-commit-status")];
+
+        assert!(grammar_action_schema(&grammars, &[]).is_ok());
     }
 
     #[test]
