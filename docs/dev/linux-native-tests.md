@@ -17,7 +17,7 @@ Use a dedicated test process with the [native interception prerequisites](../use
 
 The tests use actual notification listeners and kernel hooks. A missing prerequisite is a test failure, not evidence of support. The root and callback regressions use the separate `linux_native_root` executable and require a root runner.
 That root runner needs effective `CAP_SYS_ADMIN`, `CAP_BPF`, `CAP_PERFMON`, and `CAP_SETFCAP` so isolated child processes can test each startup combination.
-The capability cases preserve ordinary root setup authority while selecting effective and permitted-only native-loader capabilities. They check guard attachment during the callback, workload output, capability cleanup, and guard detachment. Native-off callback cases check preparatory guard loading with `CAP_SYS_ADMIN` and successful startup without native-loader capabilities.
+The capability cases preserve ordinary root setup authority while selecting effective and permitted-only native-loader capabilities. They check guard attachment during the callback, workload output, capability cleanup, and guard detachment. With native policy disabled in an existing configuration, the tests verify that no guard loads during the callback. Startup succeeds both with `CAP_SYS_ADMIN` and without native-loader capabilities.
 
 Rebuild with fault controls before running failure injection and replacement races:
 

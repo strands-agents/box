@@ -1,10 +1,9 @@
 //! Native startup with effective and permitted-only loader authority.
-use super::{bounded_output::bounded_output, root};
+use super::{SYS_ADMIN, bounded_output::bounded_output, root};
 use std::cell::Cell;
 use std::process::{Command, ExitCode};
 use std::rc::Rc;
 
-const SYS_ADMIN: u64 = 1 << 21;
 const PERFMON: u64 = 1 << 38;
 const BPF: u64 = 1 << 39;
 const PAIR: u64 = BPF | PERFMON;
@@ -155,7 +154,7 @@ const CASES: &[Case] = &[
         permitted: SYS_ADMIN,
         enabled: Some(false),
         callback: true,
-        loads: true,
+        loads: false,
     },
     Case {
         name: "callback-off-neither",
