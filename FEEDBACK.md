@@ -26,8 +26,10 @@ report in full before it leaves your machine.
 - The queue is in your Box folder. `box` refuses a profile that would let an agent write there, so
   the agent cannot change a queued report. No pack that comes with `box` lets it read there.
 - `box run` tells you at the end when drafts are waiting.
-- `box feedback send <number>` prints exactly what will be sent, asks, and sends it on a yes. It
-  asks on a terminal, so the agent in the box, which has none, cannot approve a report.
+- `box feedback send <number>` prints exactly what will be sent, asks, and sends it on a yes.
+  The agent cannot approve a report: from inside the box it can neither change
+  `~/.strands/box/feedback` nor run `box`. `send` also works only on a terminal, which keeps a
+  script or a pipe from sending a report by accident.
 - Nothing is sent in the background, and turning telemetry off does not change any of this.
 
 ## What a report holds
