@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use policy::{Policy, ToolGrammars};
+use policy::{Policy, PolicyEngine, ToolGrammars};
 
 use crate::error::{BoxError, ConfigError, DaemonError};
 use crate::record::config::process::ProcessSpec;
@@ -24,7 +24,65 @@ use crate::run::lock::Lock;
 use crate::run::secret_sources::{SecretSources, TelemetrySecrets};
 use crate::run::telemetry;
 
-/// One locked box, before this run holds any authority over it.
+/// What one run opens its policy engine from.
+struct PolicyInputs {
+    /// Who the policy engine opens the history as.
+    operator: policy::Operator,
+    sources: Vec<Policy>,
+    grammars: ToolGrammars,
+    enforcement: crate::record::config::Enforcement,
+}
+
+impl PolicyInputs {
+    /// Open the one policy engine of the run over the history of `root`.
+    fn open(self, root: &BoxRoot) -> Result<PolicyEngine, BoxError> {
+        HostedBox::prepare_policy(
+            root,
+            &self.operator,
+            self.sources,
+            self.grammars,
+            self.enforcement,
+        )
+    }
+}
+
+/// When one run opens its policy engine.
+enum PolicyOpening {
+    /// The first run of a box directory opened the history in the step that stored the record,
+    /// and this is the engine or the refusal of that opening.
+    Opened(Box<Result<PolicyEngine, BoxError>>),
+    /// A box that has a history opens it in `hosted`, after the collector.
+    AfterCollector(PolicyInputs),
+}
+
+/// Store the record of a new box directory or prepare one that has a record, take the run lock,
+/// judge the directory, and on a first run open the policy history, with no other step between.
+fn commit_record_and_open_history(
+    root: &mut BoxRoot,
+    written: &Record,
+    existed: bool,
+    inputs: PolicyInputs,
+) -> Result<(Lock, PolicyOpening), BoxError> {
+    if existed {
+        root.initialize()?;
+    } else {
+        root.initialize_first_use(written)?;
+    }
+    let owned = acquire_run_lock(root)?;
+    // The guard judges the directory before this run makes a history.
+    root.verify_history_matches_record()?;
+    // A first run opens the history here. So no later refusal leaves a record with no history,
+    // which no later run accepts. A box that has a history opens it after the collector, so a
+    // run that stops before then writes no policy into it.
+    let opening = if existed {
+        PolicyOpening::AfterCollector(inputs)
+    } else {
+        PolicyOpening::Opened(Box::new(inputs.open(root)))
+    };
+    Ok((owned, opening))
+}
+
+/// One locked box, before `HostedBox::open`.
 struct LockedRun {
     root: BoxRoot,
     record: Record,
@@ -32,9 +90,11 @@ struct LockedRun {
     workspace: PathBuf,
     /// The arguments `run` appends to `[agent] command`.
     trailing: Vec<String>,
-    policy: Option<Policy>,
-    grammars: ToolGrammars,
-    /// The program each grammar in `grammars` decides, including a left-out tool's.
+    /// This box's one policy engine, or what `hosted` opens it from.
+    policy: PolicyOpening,
+    /// What the control-plane records of `policy` name.
+    policy_subject: String,
+    /// The program each tool grammar of the record decides, including a left-out tool's.
     grammar_programs: std::collections::BTreeSet<String>,
     sources: Vec<AuthoritySource>,
     owned: Lock,
@@ -397,17 +457,13 @@ async fn hosted(
         std::sync::Arc<crate::run::native_enforcement::EntryGuard>,
     >,
 ) -> Result<ExitCode, BoxError> {
-    let sources: Vec<Policy> = locked.policy.into_iter().collect();
-    let subject = telemetry::policy_subject(&sources);
-    let operator = crate::record::config::policy_operator()?;
+    let subject = locked.policy_subject;
     let enforcement = locked.record.enforcement;
-    let policy = match HostedBox::prepare_policy(
-        &locked.root,
-        &operator,
-        sources,
-        locked.grammars,
-        enforcement,
-    ) {
+    let opened = match locked.policy {
+        PolicyOpening::Opened(outcome) => *outcome,
+        PolicyOpening::AfterCollector(inputs) => inputs.open(&locked.root),
+    };
+    let policy = match opened {
         Ok(engine) => {
             for warning in engine.warnings() {
                 ::diagnostics::diag!({ warning.code() }, "{warning}");
@@ -656,7 +712,8 @@ fn settle_tools(
     Ok((SettledTools { record, left_out }, secrets))
 }
 
-/// Lock the box directory of `contract`, check its secret sources, and commit its record.
+/// Lock the box directory of `contract`, check its secret sources, commit its record, and on its
+/// first run open its policy history.
 fn prepare_contract(
     contract: RunContract,
     config: &Path,
@@ -690,13 +747,20 @@ fn prepare_contract(
     let (SettledTools { record, left_out }, secrets) = settle_tools(&request.record, |record| {
         SecretSources::check(record, &request.sources, ::diagnostics::stderr())
     })?;
-    if existed {
-        root.initialize()?;
-    } else {
-        root.initialize_first_use(&request.record)?;
-    }
-    let owned = acquire_run_lock(&root)?;
-    root.verify_history_matches_record()?;
+    // Before the record is stored, so no refusal sits between the record and the history of a
+    // first run.
+    let operator = crate::record::config::policy_operator()?;
+    let sources: Vec<Policy> = request.policy.iter().cloned().collect();
+    let policy_subject = telemetry::policy_subject(&sources);
+    let inputs = PolicyInputs {
+        operator,
+        sources,
+        grammars: request.grammars.clone(),
+        enforcement: record.enforcement,
+    };
+    // `hosted` records the outcome of the opening once the collector is open.
+    let (owned, policy) =
+        commit_record_and_open_history(&mut root, &request.record, existed, inputs)?;
 
     let aliased = request.record.mcp.clone();
     if !existed || !project_matches_record(&request, &root)? {
@@ -725,8 +789,8 @@ fn prepare_contract(
         record,
         workspace,
         trailing: trailing_arguments(argv)?,
-        policy: request.policy,
-        grammars: request.grammars,
+        policy,
+        policy_subject,
         grammar_programs,
         sources: request.sources,
         owned,
