@@ -13,6 +13,15 @@ struct Home {
     directory: tempfile::TempDir,
 }
 
+/// The version a report carries: three numbers, without a prerelease label, as the service requires.
+const VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION_MAJOR"),
+    ".",
+    env!("CARGO_PKG_VERSION_MINOR"),
+    ".",
+    env!("CARGO_PKG_VERSION_PATCH"),
+);
+
 fn report(title: &str) -> Value {
     json!({"kind": "tool_differs", "unblocked": "workaround", "title": title,
         "goal": "fetch a page", "tried": "curl --retry 3", "box_output": "invalid option '--retry'"})
@@ -127,8 +136,8 @@ fn receiver_with(
                 .unwrap();
             if body.len() >= length {
                 assert!(head.starts_with("POST /box/feedback "), "{head}");
-                let agent = concat!("user-agent: box/", env!("CARGO_PKG_VERSION"), "\r\n");
-                assert!(head.to_ascii_lowercase().contains(agent), "{head}");
+                let agent = format!("user-agent: box/{VERSION}\r\n");
+                assert!(head.to_ascii_lowercase().contains(&agent), "{head}");
                 break body.to_owned();
             }
         };
@@ -212,6 +221,7 @@ fn the_list_numbers_drafts_oldest_first_and_show_prints_what_would_be_sent() {
         "the ID is the same on every report"
     );
     assert_eq!(body["resource"]["service.name"], "strands-box");
+    assert_eq!(body["resource"]["service.version"], VERSION);
     let os = body["resource"]["os.type"].as_str().unwrap();
     assert!(os == "linux" || os == "darwin", "{os}");
 

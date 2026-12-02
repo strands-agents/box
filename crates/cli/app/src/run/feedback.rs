@@ -241,7 +241,7 @@ impl Launcher {
             "schema_version": 2,
             "event_name": "strands.feedback.report",
             "time_unix_ms": draft["created_at_ms"].as_u64().unwrap_or_default(),
-            "resource": {"service.name": "strands-box", "service.version": env!("CARGO_PKG_VERSION"),
+            "resource": {"service.name": "strands-box", "service.version": crate::telemetry::VERSION,
                 "service.instance.id": id, "os.type": os, "host.arch": arch},
             "attributes": attributes,
         });
@@ -433,7 +433,7 @@ impl Launcher {
         let client = reqwest::blocking::Client::builder();
         let client = if local { client.no_proxy() } else { client };
         let response = client
-            .user_agent(concat!("box/", env!("CARGO_PKG_VERSION")))
+            .user_agent(format!("box/{}", crate::telemetry::VERSION))
             .timeout(Duration::from_secs(10))
             // The operator approved one address, so a redirect is an answer, never a second request.
             .redirect(reqwest::redirect::Policy::none())
