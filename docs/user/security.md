@@ -21,7 +21,8 @@ configuration choices and policy limitations.
 following examples assume the default file access mode. You can enable [experimental native filesystem policy](native-filesystem-policy.md) to check selected direct file operations by the agent, a tool, or a local server.
 
 - A path in `[agent.filesystem]`. The box prints each one at startup under
-  `no policy decision over these paths`.
+  `no policy decision over these paths`. With native checks enabled for the agent, the
+  [startup disclosure](config.md) identifies the experimental checks.
 - A tool's own files. A program under `[tool.<name>]` runs in its own sandbox and reaches the
   paths named in its own `filesystem` lists. Policy sees none of its file operations or child
   processes.

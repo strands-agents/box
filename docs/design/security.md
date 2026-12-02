@@ -32,21 +32,15 @@ so the program cannot start under weaker restrictions. Child processes
 The [containment guide](containment.md#what-a-box-guarantees) scopes these guarantees and explains
 the platform dependencies.
 
-Suppose the agent opens `notes.txt` in a directory it can read. By default, the OS checks its
-sandbox grants. That read produces no policy event. If the agent asks Strands Shell to read the
-same file, the trusted interpreter checks policy. Policy can refuse the Shell request even when the
-agent can open the file directly. It can also authorize Shell to read beyond the agent's grants.
-
-The experimental `native-filesystem-policy` setting in `box.toml` adds policy checks to selected
-native file operations. It requires explicit enablement and supports separate selections for the
-agent, tools, and local servers. For `notes.txt`, the selected process can need policy permission
-to open the file. Later reads through that open handle can proceed without another check. Selecting an unavailable mechanism prevents startup. See the
-[platform prerequisites and operation coverage](../user/native-filesystem-policy.md).
+The [workspace file example](containment.md#two-kinds-of-enforcement) shows how the OS checks
+an agent’s direct read and how Box checks a request through Shell. For a selected process,
+[experimental native filesystem policy](../user/native-filesystem-policy.md) can also require
+policy permission to open the file directly.
 
 | Access or failure | Who enforces it and what happens |
 |---|---|
 | Configured paths and channels | Box builds OS grants from the configuration. An operator can grant additional file paths and loopback ports. A direct connection to a granted port does not acquire gateway policy checks. |
-| Writable executable | Box warns at startup when a write grant reaches a workload executable. A build may compile and run a test binary in the same directory. The grant also lets the workload replace the binary before its next execution. Box still protects its own files. The [containment lifecycle tests](../../crates/containment/tests/lifecycle.rs) check both warning and refusal. See the [write and execute decision](decisions.md#write-plus-execute-warns-and-does-not-refuse). |
+| Writable executable | Box warns at startup when a write grant reaches a workload executable. A build may compile and run a test binary in the same directory. The grant also lets the workload replace the binary before its next execution. The [containment lifecycle test](../../crates/containment/tests/lifecycle.rs) checks that the overlap produces a warning and the grant still applies. See the [write and execute decision](decisions.md#write-plus-execute-warns-and-does-not-refuse). |
 | Inherited handles | The launcher closes unrelated open file descriptors before the workload runs. Standard input, output, and error can remain connected to the caller. Separate [Linux](../../crates/containment/tests/inherited_handles_linux.rs) and [macOS](../../crates/containment/tests/inherited_handles_macos.rs) tests check which handles reach the workload. |
 | Process information | Linux gives the workload its own process namespace and corresponding `/proc` view. The macOS sandbox allows self-inspection and limited information about direct children. These controls do not guarantee that workloads sharing files cannot observe one another. See [platform differences](platform-differences.md). |
 | Policy trial | In log-only mode the policy engine can allow a request after recording that a rule forbade it or that no rule permitted it. An absent policy or an evaluation failure still denies the request. Failure to apply containment still prevents launch. The [policy tests](../../crates/policy/tests/log_only_mode.rs) compare both modes. See the [log-only decision](decisions.md#log-only-mode-turns-only-a-recorded-policy-denial-into-an-allow). |

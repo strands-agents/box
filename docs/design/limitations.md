@@ -35,8 +35,7 @@ earlier event reaches the policy engine and enters its history.
 By default, the operating system checks direct file operations by the agent, tools, and local
 servers against their sandbox grants. These operations produce no policy event. If the operator
 enables [experimental native filesystem policy](../user/native-filesystem-policy.md) for a process,
-selected operations can enter policy history. For example, Box can check a request to open a file
-for reading. Later reads through the open file descriptor can proceed without another check.
+selected operations can enter policy history.
 A history rule can account only for events the engine records. See [durable history](policy.md#durable-history).
 
 Strands Shell and Monty run outside every sandbox, so a broad

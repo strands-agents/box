@@ -831,9 +831,9 @@ A `read` or `read_file` entry is the one exception: it may name a symbolic link 
 
 A filesystem list grants direct access. [Experimental native filesystem policy](native-filesystem-policy.md)
 can add checks for selected operations. `run` discloses each grant on stderr before the
-workload starts, under
+workload starts. With native checks off, the agent header reads
 `strands-box: note[B0201]: [agent] runs <program> with no policy decision over these paths:`.
-Getting started shows the example's disclosure. A credential store, such as `~/.aws` or `~/.ssh`, is
+When native checks are selected for the agent, the header instead identifies `experimental native policy checks`. A credential store, such as `~/.aws` or `~/.ssh`, is
 disclosed by name as well, as `strands-box: note[B0202]: [tool.<name>]: exposes ~/.ssh (read)` for a
 tool granted the operator's SSH directory.
 
