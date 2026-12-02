@@ -569,10 +569,9 @@ characters. `show` names the limit, and `send` refuses the draft until `edit` fi
 `<number>` is the draft's number in the list. The numbers change when a draft is sent or
 discarded, so `send` shows the whole report before it asks.
 
-A report writes your home folder as `~`, so a path under it does not hold your user name.
-
-`box` deletes a draft 7 days after it was queued or last counted, and says so. It also deletes the
-copy of a sent report after 7 days, and the same problem can then be drafted again.
+`box` deletes a draft that waits too long, and says so.
+[Where Box keeps its files](files.md#profile-storage-and-runs) says how long it keeps a draft and
+the copy of a sent report.
 
 `send` posts the report to the address in `BOX_FEEDBACK_ENDPOINT`, and stops when that is not
 set. When the service takes the report, the draft moves from `feedback/drafts/` to `feedback/sent/` in your Box folder, with

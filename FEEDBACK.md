@@ -21,8 +21,7 @@ report in full before it leaves your machine.
 - When the run ends, `box` checks each file against the report's limits and moves it into a queue
   outside the box. It removes a file that is not a report, keeps at most 3 reports from one
   run, and counts a repeat of a report that is waiting or sent in place of queuing it again. A
-  draft that you leave for 7 days is deleted, and so is the copy of a sent report, after which the
-  same problem can be drafted again. A report that breaks a limit is kept for you to fix or discard, never cut.
+  report that breaks a limit is kept for you to fix or discard, never cut.
 - The queue is in your Box folder. `box` refuses a profile that would let an agent write there, so
   the agent cannot change a queued report. No pack that comes with `box` lets it read there.
 - `box run` tells you at the end when drafts are waiting.
@@ -57,5 +56,5 @@ it says more than you want to share.
 Reports go to the address in `BOX_FEEDBACK_ENDPOINT`, and this version has no address of its own.
 The service at that address decides how long it keeps a report.
 
-On your machine, `box` deletes a waiting draft, and the copy of a report you sent, 7 days after
-it last wrote it.
+On your machine, `box` deletes a waiting draft, and the copy of a report you sent, after a set
+time. [Where Box keeps its files](docs/cli/files.md#profile-storage-and-runs) says how long.
