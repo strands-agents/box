@@ -236,11 +236,6 @@ this feature, and `box_shell` and `box_credentials` each carry
 `required-features = ["test-support"]`. Cargo skips those targets when the feature is absent,
 even if other tests pass. These suites assert the Shell boundary and credential handling.
 
-**Default and `--no-default-features` builds exercise different history modes.**
-`strands-box` enables `experimental-idle-flush` by default; `--no-default-features`
-alone retains per-event persistence. Neither selection enables `test-support`.
-The gates above still need `--all-features` to run the suites that require it.
-
 ### Clippy: `-D warnings` is scoped, and it is unpassable per binary crate
 
 **`-- -D warnings` is right for one owned crate**, where it is the compiler-enforced form of the

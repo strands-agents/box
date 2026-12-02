@@ -119,7 +119,7 @@ operation the command makes, on the resolved path. See [the Shell asks policy at
 levels](decisions.md#the-shell-checks-policy-at-two-levels).
 
 Each decision changes history. The engine appends the request before evaluating the rules.
-Default builds batch persistence, so a returned verdict does not mean its event has reached disk.
+Box batches history writes, so a verdict can return before its event reaches disk.
 After the operation runs, the caller records how it ended. Only these trusted callers write
 history, and the workload never does. See [only trusted
 enforcement points submit history](decisions.md#only-trusted-enforcement-points-submit-history).
@@ -299,20 +299,20 @@ satisfied again. Box does not erase or convert the old directory's history. See
 [start with fresh history](../user/policy.md#start-with-fresh-history-after-a-dogwood-upgrade).
 
 *Figure: the Box policy adapter uses Dogwood 1.1.2 in a new box directory. The old history stays
-with the old directory. Box batches history by default.*
+with the old directory. Box batches history writes.*
 
-![Before the upgrade, the Box policy adapter uses dogwood-language and dogwood-local-engine 1.0.0. After the upgrade, it uses both packages at 1.1.2 and dogwood-language depends on dogwood-syntax 1.1.2. The new box directory starts with fresh history; the old history remains separate. Cedar and redb versions remain fixed. Box batches history by default.](images/dogwood-upgrade.png)
+![Before the upgrade, the Box policy adapter uses dogwood-language and dogwood-local-engine 1.0.0. After the upgrade, it uses both packages at 1.1.2 and dogwood-language depends on dogwood-syntax 1.1.2. The new box directory starts with fresh history; the old history remains separate. Cedar and redb versions remain fixed. Box batches history writes.](images/dogwood-upgrade.png)
 
 [Editable figure](images/dogwood-upgrade.drawio)
 
 <a id="experimental-periodic-persistence"></a>
-### Periodic persistence by default
+<a id="periodic-persistence-by-default"></a>
+### Periodic persistence
 
-Default Box builds enable the `experimental-idle-flush` Cargo feature, select periodic
-persistence, and start a separate timer for pending history. The engine checks thresholds
-of 1,000 events or one second when an event arrives. A build with `--no-default-features`
-retains per-event persistence. Both modes use the pinned public Dogwood 1.1.2 packages.
-The [operator guide](../user/policy.md#history-persistence-and-process-crashes) gives the build selection.
+Dogwood checks for 1,000 pending events or one second of pending history at each
+submission. Reaching either threshold triggers a flush. Box also starts a separate
+one-second timer to flush history while idle. See the [operator guide](../user/policy.md#history-persistence-and-process-crashes)
+for the effect on builds that previously persisted each event.
 
 A process crash before a successful flush can lose recent requests and outcomes.
 After restart, a history rule can therefore see fewer events and admit additional
@@ -328,10 +328,10 @@ describes explicit timer shutdown, counters, and errors. The
 [hosted integration](../../crates/box/README.md#experimental-history-timer) describes producer
 shutdown and failure reporting.
 
-![Box's default history timer periodically flushes history. Explicit shutdown stops and joins producers, stops the timer, then performs a final flush.](images/dogwood-idle-history-flush.png)
+![Box's history timer periodically flushes history. Explicit shutdown stops and joins producers, stops the timer, then performs a final flush.](images/dogwood-idle-history-flush.png)
 
-The timer interval is a polling cadence. A process crash can lose unflushed history.
-Shutdown can wait for an upstream request or callback; the timer interval does not bound this wait.
+The figure uses the former name “Experimental idle flush” for the timer that now runs in every Box build.
+Shutdown can wait for an upstream request or callback beyond the timer interval.
 
 ## What refuses to load
 

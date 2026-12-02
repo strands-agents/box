@@ -58,7 +58,6 @@ pub enum SchemaStage {
 /// One durable policy authority.
 pub struct PolicyEngine {
     authority: Authority,
-    #[cfg(feature = "experimental-idle-flush")]
     history_flusher_active: std::sync::atomic::AtomicBool,
     grammars: ToolGrammars,
     issuer: u64,
@@ -83,8 +82,7 @@ impl std::fmt::Debug for PolicyEngine {
 }
 
 impl PolicyEngine {
-    /// Select event-count and submission-time persistence thresholds for this experiment.
-    #[cfg(feature = "experimental-idle-flush")]
+    /// Select event-count and submission-time persistence thresholds.
     pub fn set_periodic_history(
         &self,
         max_events: u32,
@@ -95,18 +93,15 @@ impl PolicyEngine {
     }
 
     /// Persist all history submitted before this call obtains the authority lock.
-    #[cfg(feature = "experimental-idle-flush")]
     pub fn flush_history(&self) -> Result<(), PolicyError> {
         self.authority.flush_history()
     }
 
-    #[cfg(feature = "experimental-idle-flush")]
     pub(crate) fn flush_history_for_timer(&self) -> Result<(), PolicyError> {
         self.authority.flush_history_for_timer()
     }
 
     /// Start one owned idle-flush worker; stop event producers before shutting down its guard.
-    #[cfg(feature = "experimental-idle-flush")]
     pub fn start_history_flusher(
         self: &Arc<Self>,
         interval: std::time::Duration,
@@ -133,7 +128,6 @@ impl PolicyEngine {
         }
     }
 
-    #[cfg(feature = "experimental-idle-flush")]
     pub(crate) fn release_history_flusher(&self) {
         self.history_flusher_active
             .store(false, std::sync::atomic::Ordering::Release);
@@ -223,7 +217,6 @@ impl PolicyEngine {
             issuer,
             effective,
             observer: None,
-            #[cfg(feature = "experimental-idle-flush")]
             history_flusher_active: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -913,7 +906,6 @@ unless temporal {
         );
     }
 
-    #[cfg(feature = "experimental-idle-flush")]
     #[test]
     fn final_flush_reports_a_clock_delayed_outcome_until_recovery() {
         use std::time::Duration;
@@ -975,7 +967,6 @@ unless temporal {
             .expect("a recovered final flush can record the outcome");
     }
 
-    #[cfg(feature = "experimental-idle-flush")]
     #[test]
     fn periodic_flush_keeps_a_clock_delayed_outcome_retryable() {
         use std::time::{Duration, Instant};
