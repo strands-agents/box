@@ -579,7 +579,7 @@ fn main() -> ExitCode {
                     FeedbackCommand::Discard { number } => FeedbackAction::Discard(number),
                     FeedbackCommand::Send { number } => FeedbackAction::Send(number),
                 },
-                std::io::stdin().is_terminal(),
+                std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
                 &mut std::io::stdin().lock(),
                 &mut std::io::stdout().lock(),
             )

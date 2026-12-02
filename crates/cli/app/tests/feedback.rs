@@ -73,15 +73,47 @@ impl Home {
 
     /// Run `box feedback send <number>` on a terminal, answer its question, and return its output.
     fn send(&self, number: &str, endpoint: Option<&str>, answer: &str) -> (bool, String, String) {
-        let pair = nix::pty::openpty(None, None).unwrap();
-        let mut terminal = File::from(pair.master);
-        terminal.write_all(answer.as_bytes()).unwrap();
         let mut command = self.command(&["send", number]);
         if let Some(endpoint) = endpoint {
             command.env("BOX_FEEDBACK_ENDPOINT", endpoint);
         }
-        output(command.stdin(File::from(pair.slave)).output().unwrap())
+        on_terminal(command, answer)
     }
+}
+
+/// Run `command` with one terminal as its input and its output, type `answer`, and return what it
+/// printed on the terminal and on stderr.
+fn on_terminal(mut command: Command, answer: &str) -> (bool, String, String) {
+    let pair = nix::pty::openpty(None, None).unwrap();
+    let mut terminal = File::from(pair.master);
+    terminal.write_all(answer.as_bytes()).unwrap();
+    let slave = File::from(pair.slave);
+    let child = command
+        .stdin(slave.try_clone().unwrap())
+        .stdout(slave)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The command held this side of the terminal, and the read below ends once no process does.
+    drop(command);
+    let printed = std::thread::spawn(move || {
+        let mut printed = Vec::new();
+        let mut bytes = [0; 4096];
+        while let Ok(count @ 1..) = terminal.read(&mut bytes) {
+            printed.extend_from_slice(&bytes[..count]);
+        }
+        printed
+    });
+    let done = child.wait_with_output().unwrap();
+    // A terminal ends each line with a carriage return before the line break.
+    let printed = String::from_utf8(printed.join().unwrap())
+        .unwrap()
+        .replace("\r\n", "\n");
+    (
+        done.status.success(),
+        printed,
+        String::from_utf8(done.stderr).unwrap(),
+    )
 }
 
 fn output(output: Output) -> (bool, String, String) {
@@ -304,6 +336,27 @@ fn send_refuses_without_a_terminal_an_address_or_a_safe_address() {
 }
 
 #[test]
+fn send_refuses_when_its_output_is_not_a_terminal() {
+    let home = Home::with(&["first"]);
+    let (endpoint, _bodies) = receiver(202, r#"{"id":"7c1e"}"#);
+    // The operator can answer, and what they would answer to goes to a pipe.
+    let pair = nix::pty::openpty(None, None).unwrap();
+    File::from(pair.master.try_clone().unwrap())
+        .write_all(b"y\n")
+        .unwrap();
+    let (ok, said, error) = output(
+        home.command(&["send", "1"])
+            .env("BOX_FEEDBACK_ENDPOINT", endpoint)
+            .stdin(File::from(pair.slave))
+            .output()
+            .unwrap(),
+    );
+    assert!(!ok && error.contains("there is no terminal"), "{error}");
+    assert_eq!(said, "", "nothing is printed where nobody reads it");
+    assert!(home.draft(1).exists());
+}
+
+#[test]
 fn a_no_sends_nothing_and_keeps_the_draft() {
     let home = Home::with(&["first"]);
     // Nothing listens here, so a request would fail the command.
@@ -404,11 +457,7 @@ fn send_without_a_number_goes_through_every_draft_until_the_operator_stops() {
     let (endpoint, bodies) = receiver(202, r#"{"id":"7c1e"}"#);
     let mut command = home.command(&["send"]);
     command.env("BOX_FEEDBACK_ENDPOINT", &endpoint);
-    let pair = nix::pty::openpty(None, None).unwrap();
-    File::from(pair.master.try_clone().unwrap())
-        .write_all(b"y\nd\nn\nq\nn\n")
-        .unwrap();
-    let (ok, said, error) = output(command.stdin(File::from(pair.slave)).output().unwrap());
+    let (ok, said, error) = on_terminal(command, "y\nd\nn\nq\nn\n");
     assert!(ok, "{error}");
     assert!(said.contains("Draft 4 of 5"), "{said}");
     assert!(!said.contains("Draft 5 of 5"), "q stops the walk: {said}");
@@ -557,28 +606,21 @@ fn a_report_to_this_machine_does_not_go_through_a_proxy() {
     let proxy = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     proxy.set_nonblocking(true).unwrap();
     let (endpoint, bodies) = receiver(202, r#"{"id":"7c1e"}"#);
-    let pair = nix::pty::openpty(None, None).unwrap();
-    File::from(pair.master.try_clone().unwrap())
-        .write_all(b"y\n")
-        .unwrap();
-    let sent = output(
-        home.command(&["send", "1"])
-            .env(
-                "BOX_FEEDBACK_ENDPOINT",
-                endpoint.replace("127.0.0.1", "localhost"),
-            )
-            .env(
-                "HTTP_PROXY",
-                format!("http://{}", proxy.local_addr().unwrap()),
-            )
-            .env(
-                "http_proxy",
-                format!("http://{}", proxy.local_addr().unwrap()),
-            )
-            .stdin(File::from(pair.slave))
-            .output()
-            .unwrap(),
-    );
+    let mut command = home.command(&["send", "1"]);
+    command
+        .env(
+            "BOX_FEEDBACK_ENDPOINT",
+            endpoint.replace("127.0.0.1", "localhost"),
+        )
+        .env(
+            "HTTP_PROXY",
+            format!("http://{}", proxy.local_addr().unwrap()),
+        )
+        .env(
+            "http_proxy",
+            format!("http://{}", proxy.local_addr().unwrap()),
+        );
+    let sent = on_terminal(command, "y\n");
     assert!(sent.0, "{}", sent.2);
     bodies
         .recv_timeout(std::time::Duration::from_secs(20))

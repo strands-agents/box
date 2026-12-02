@@ -556,7 +556,7 @@ box feedback (list | show <number> | edit <number> | discard <number> | send [<n
 | `show <number>` | Print one draft, then exactly what `send` would send. |
 | `edit <number>` | Open the draft in `$VISUAL`, or else `$EDITOR`. A change is kept only when it passes the report's limits; otherwise `box` names the field and leaves the draft as it was. |
 | `discard <number>` | Delete the draft. |
-| `send <number>` | Print exactly what will be sent, ask, and send it on a yes. It needs a terminal to ask on. |
+| `send <number>` | Print exactly what will be sent, ask, and send it on a yes. Its input and its output must both be a terminal. |
 | `send` | Go through every draft in turn. For each, print exactly what will be sent, then send it (`y`), keep it (`n`), discard it (`d`), or stop (`q`). It ends with a count of each. |
 
 A draft marked `(seen 3 times)` stands for three reports of one problem: when the agent drafts a
