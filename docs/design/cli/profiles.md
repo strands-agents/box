@@ -461,12 +461,21 @@ work in this order:
    so the agent starts that declaration's server from `PATH`, and loses `env` and each field with
    the `variable-names` role, so the agent cannot read their keys. The entry also loses `env` and those fields when its
    `env` holds the operator's value of a variable that a `pass-secret-env` entry covers, or sets
-   such a variable, and it loses `args` when an argument, as written, holds that value, even when a declaration matches, so the agent starts no declared server with it. A profile table with a `type`
+   such a variable, and it loses `args` when an argument, as written, holds that value, even when a declaration matches, so the agent starts no declared server with it. An entry that is not a stdio server loses each field that, as written, holds that value, whatever skips its server. It is not written when its `url` holds the value, or when it is no table and holds it (`mcp::held_settings`, `mcp::bare_credential`). A profile table with a `type`
    that replaces an entry that keeps environment fields and does not match it adds that to the skip line.
 2. **Check each server.** `box` reads `type`, `command`, `args`, `env`, `url`, `enabled`,
    `disabled`, and each field the row's `env-var-locations` gives a role. Every other field passes
    through: it stays in the agent's configuration, `box.toml` never holds it, and it keeps no
-   server out ([decisions.md](decisions.md#a-pack-names-where-its-agents-mcp-servers-are)). An
+   server out ([decisions.md](decisions.md#a-pack-names-where-its-agents-mcp-servers-are)), with
+   one exception. A server that is not stdio is skipped when a field of it, a field that `box`
+   reads included, holds, as written, the operator's value of a variable that a `pass-secret-env`
+   entry covers, a prefix entry included: in its name, in a string, or in a key of a table, at
+   any depth, such as a header or the `url`. `mcp::holds_setting` makes this check after the
+   checks of `enabled` and `disabled`, and before each check that names a value in its reason.
+   The reason names the field and the key of the string that holds the value, such as
+   `headers Authorization`, the variable, and the source, and never the value: a key that holds
+   the value is left out, and a field whose name holds it is `field name`. The comparison is
+   the one of the `env` row below: the value is a part of the text. An
    explicit `type` of `stdio` or `http` wins, else `command` means stdio and `url` means http. A
    server with `enabled = false` or `disabled = true`, or with a field of the other transport
    (`url` on stdio, `command`, `args`, or `env` on http), is skipped. A field with a local role on a remote server also
@@ -482,7 +491,7 @@ work in this order:
    | --- | --- | --- |
    | A variable that a `pass-secret-env` entry of a declared secret source covers, a prefix entry included: a name in a `variable-names` field, or a variable that a `references` field writes in the row's `env-var-syntax`, set or not | Skips the server (`mcp::reads_credential`), and the reason names the variable and the source. | The variable is a vault credential, and `box.toml` would hold its value. Box Core does not compare a workload's `env` with the vault's credentials, so this check keeps it out. |
    | An `env` value, after `box` fills it in, that holds the operator's value of a variable that a `pass-secret-env` entry covers, a prefix entry included, such as a pasted token or another variable with the same value | Skips the server (`mcp::holds_credential`), and the reason names the `env` name, the variable, and the source. Its entry in the agent's configuration loses its environment fields, as for a declared server, and so does the entry of any stdio server whose `env`, as written, holds that value, whatever skips it (`mcp::imports_credential`). For a prefix entry, such as `OP_SESSION_*`, `Sources::env_with_prefix` lists each variable that starts with the prefix. Box Core does not look for these values, so this is the only check. | As above. |
-   | An argument, as written, that holds the operator's value of a variable that a `pass-secret-env` entry covers, a prefix entry included, with or without a variable beside it | Skips the server (`mcp::holds_argument`), before an argument with a variable becomes `*`. The reason names the place of the argument, the variable, and the source, and never the argument. Its entry in the agent's configuration loses `args`, whatever skips it (`mcp::imports_argument`). The comparison is the one of the `env` row: the value is a part of the text. `box` compares no header and no `url` of a remote server, and [limitations.md](../../cli/limitations.md#mcp-servers-in-the-box) names that gap. | The value would be in the `command` of `box.toml`, or, beside a variable, reach the server through the agent's invocation, and it would be in the agent's configuration. |
+   | An argument, as written, that holds the operator's value of a variable that a `pass-secret-env` entry covers, a prefix entry included, with or without a variable beside it | Skips the server (`mcp::holds_argument`), before an argument with a variable becomes `*`. The reason names the place of the argument, the variable, and the source, and never the argument. Its entry in the agent's configuration loses `args`, whatever skips it (`mcp::imports_argument`). The comparison is the one of the `env` row: the value is a part of the text. | The value would be in the `command` of `box.toml`, or, beside a variable, reach the server through the agent's invocation, and it would be in the agent's configuration. |
    | An `env` name that a `pass-secret-env` entry of a declared secret source covers, a prefix entry included, whatever its value | Skips the server (`mcp::sets_credential`), and the reason names the `env` name and the source. Its entry in the agent's configuration loses its environment fields (`mcp::imports_credential`). | The server would hold a vault credential, such as a pasted `OP_SESSION_<account>` session. |
    | A variable in `command` or `env` with the `references` role: `NAME` in a form of the row's `env-var-syntax`, or `${NAME:-default}` | Fills it in from the operator's environment (`mcp::expand`), in one pass, so a filled-in value is not read again. An empty value counts as set. | Claude Code does the same on the host. |
    | A value in a `references` or `header-references` field that starts with the row's `command-prefix`, or holds an escape of a form with no closing text (`$$`, or `$` before the prefix) | Skips the server (`mcp::unread`). | `box` cannot supply what the command prints, and does not read the escape as the harness does. |
@@ -587,7 +596,8 @@ work in this order:
    variable a route binds (`env://<VAR>` or `secret.env`, `mcp::key_variable`); a server whose
    variable the profile's `[agent.env]` sets (Box Core writes the agent's variables over the
    placeholders); and a server whose variable a `pass-secret-env` entry of a declared source
-   covers (Box Core refuses that `env://` reference). So is
+   covers (Box Core refuses that `env://` reference), or whose variable holds the operator's
+   value of one. So is
    a server whose profile table with no `type` sets a `secret` that adds to or changes the
    detected one, because a profile key goes only to the `destinations` of a server the profile
    declares, and a detected server's host comes from the agent's settings. So is a later server whose variable an
