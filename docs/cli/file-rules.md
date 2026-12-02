@@ -96,9 +96,7 @@ these rules still hold only for the shell and Python:
 ## Check selected direct file operations
 
 For each process that enables the experiment, Box can check supported direct file operations
-in addition to enforcing sandbox grants. For example, policy can decide a request to open a file
-for reading. Later reads through that open file can proceed without another decision. The build
-must include native filesystem policy support.
+in addition to enforcing sandbox grants. The build must include native filesystem policy support.
 [Experimental native filesystem policy](profiles-reference.md#experimental-native-filesystem-policy)
 says what each system needs, how to build such a `box`, and what the checks don't cover.
 
