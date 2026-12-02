@@ -176,11 +176,28 @@ pub fn home_as_tilde(report: &mut Map<String, Value>, homes: &[String]) {
     }
 }
 
+/// Whether `line` is the `exit code N` line that an agent's shell tool puts above a command's output.
+fn is_exit_code(line: &str) -> bool {
+    line.trim()
+        .strip_prefix("exit code ")
+        .is_some_and(|code| !code.is_empty() && code.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
 /// A stable short name for a report's problem: 16 hex characters from its `kind` and what Box said.
 pub fn fingerprint(report: &Map<String, Value>) -> String {
     let text = |name: &str| report.get(name).and_then(Value::as_str).unwrap_or_default();
     let said = text("box_output").to_lowercase();
-    let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+    let lines: Vec<&str> = said.lines().collect();
+    // The leading exit code lines are the agent's, unless they are all that the report holds.
+    let first = lines
+        .iter()
+        .position(|line| !is_exit_code(line))
+        .unwrap_or(0);
+    let said = lines[first..]
+        .iter()
+        .flat_map(|line| line.split_whitespace())
+        .collect::<Vec<_>>()
+        .join(" ");
     let mut hash = Sha256::new();
     hash.update(text("kind"));
     hash.update([0]);
@@ -592,6 +609,32 @@ mod tests {
         assert_eq!(fingerprint(&one).len(), 16);
         assert_eq!(fingerprint(&one), fingerprint(&same));
         assert_ne!(fingerprint(&one), fingerprint(&other));
+    }
+
+    #[test]
+    fn a_fingerprint_ignores_the_exit_code_line_an_agent_puts_above_what_box_said() {
+        let hash = |said: &str| {
+            let mut input = report();
+            input["box_output"] = said.into();
+            fingerprint(&validate(&input).unwrap())
+        };
+        let plain = hash("curl: invalid option");
+        assert_eq!(hash("Exit code 1\ncurl: invalid option"), plain);
+        assert_eq!(
+            hash("Exit code 1\nexit code 22\n\ncurl: invalid option"),
+            plain
+        );
+        // Only a whole leading line goes, and a report that holds nothing else keeps it.
+        assert_ne!(hash("Exit code 1 curl: invalid option"), plain);
+        assert_ne!(hash("curl: invalid option\nExit code 1"), plain);
+        assert_ne!(hash("Exit code 1"), hash("Exit code 2"));
+        // The report keeps the line.
+        let mut input = report();
+        input["box_output"] = "Exit code 1\ncurl: invalid option".into();
+        assert_eq!(
+            validate(&input).unwrap()["box_output"],
+            "Exit code 1\ncurl: invalid option"
+        );
     }
 
     #[test]
