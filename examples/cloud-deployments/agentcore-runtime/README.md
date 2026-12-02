@@ -34,7 +34,8 @@ python3.12 -m pip install -r requirements-deploy.txt
 python3.12 run-tests.py
 ```
 
-Preparation builds commit `e39544d49188b82933264b83159c7ccc278ced5a`, the source used for Box v0.2.1.
+Preparation builds commit `b4e3d3999d0df8d3b916dfc081868c451b7bbfe9`, the source used for Box v0.3.3.
+The example pins this commit so that each build uses the same Box source, even after a new release.
 It installs locked Python dependencies.
 It records local binary and dependency hashes. Build outputs and invocation receipts stay outside Git.
 Use a fresh checkout and `--framework langchain` for the LangChain variant.
