@@ -553,11 +553,30 @@ fn a_draft_cannot_write_control_characters_to_the_operators_terminal() {
 }
 
 #[test]
+fn a_report_that_can_be_sent_holds_no_control_character_in_its_body() {
+    let home = Home::with(&["fine"]);
+    let mut draft = home.read(1);
+    // JSON printing leaves these two as they are.
+    draft["report"]["title"] = "a\u{7f}b\u{9b}c".into();
+    std::fs::write(home.draft(1), draft.to_string()).unwrap();
+    let (ok, shown, error) = home.run(&["show", "1"]);
+    assert!(ok, "{error}");
+    assert!(
+        !shown.contains('\u{7f}') && !shown.contains('\u{9b}'),
+        "{shown:?}"
+    );
+    let body: Value = serde_json::from_str(printed_body(&shown)).unwrap();
+    assert_eq!(body["attributes"]["strands.feedback.title"], "abc");
+}
+
+#[test]
 fn a_repeated_report_shows_its_count_and_sends_it() {
     let home = Home::with(&["once", "often"]);
-    let mut draft = home.read(2);
-    draft["seen"] = 3.into();
-    std::fs::write(home.draft(2), draft.to_string()).unwrap();
+    for (number, seen) in [(1, 1), (2, 3)] {
+        let mut draft = home.read(number);
+        draft["seen"] = seen.into();
+        std::fs::write(home.draft(number), draft.to_string()).unwrap();
+    }
     let (_, list, _) = home.run(&["list"]);
     let rows: Vec<&str> = list.lines().collect();
     assert!(rows[1].ends_with("once"), "{list}");
