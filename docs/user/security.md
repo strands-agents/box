@@ -18,10 +18,11 @@ configuration choices and policy limitations.
 ## The two tiers
 
 **`box.toml` governs the workload's own system calls, and the operating system enforces it.** The
-workload reaches each of these directly. Policy is not asked, and the decision log shows nothing:
+following examples assume the default file access mode. You can enable [experimental native filesystem policy](native-filesystem-policy.md) to check selected direct file operations by the agent, a tool, or a local server.
 
 - A path in `[agent.filesystem]`. The box prints each one at startup under
-  `no policy decision over these paths`.
+  `no policy decision over these paths`. With native checks enabled for the agent, the
+  [startup disclosure](config.md) identifies the experimental checks.
 - A tool's own files. A program under `[tool.<name>]` runs in its own sandbox and reaches the
   paths named in its own `filesystem` lists. Policy sees none of its file operations or child
   processes.
@@ -29,7 +30,7 @@ workload reaches each of these directly. Policy is not asked, and the decision l
   the program runs. Its file operations are not decided.
 
 You own what `box.toml` grants. Review each path in `[agent.filesystem]` and each `[tool.<name>]`
-table, because direct reach raises no decision. When adapting grants between macOS and Linux,
+table to see which paths each program can reach directly. When adapting grants between macOS and Linux,
 see the [platform comparison](../design/platform-differences.md).
 
 **`policy.dw` governs each request through the box's trusted process, and the policy engine enforces

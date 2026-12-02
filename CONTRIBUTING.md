@@ -42,6 +42,10 @@ Please read before contributing: [Strands AI usage policy](https://github.com/st
 
 ## Before you open a pull request
 
+For changes to a security guarantee, follow the [documentation update rules](.agents/references/doc-updates.md).
+In the pull request, identify the affected process, platform, default, enforcement point, and result on failure. Name
+the test that exercises the guarantee and say which platforms you tested.
+
 Prepare the dependency cache with `cargo fetch --locked` before running tests through
 `just` or Cargo. Repeat this step after `Cargo.lock` changes or cached dependencies
 are removed. The `shell_dependency_guard` tests inspect dependency sources without

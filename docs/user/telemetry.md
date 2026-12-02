@@ -1,8 +1,9 @@
 # Telemetry
 
-A box records every policy decision it makes, every change to its own authority, each unmatched MCP
-route, and every span, log record, and metric the workload exports. A `[telemetry.*]` table in `box.toml`
-declares the target those records reach, and `include` states which records that target receives.
+Box produces telemetry for policy decisions, changes to its authority, and unmatched MCP routes.
+It can also relay spans, logs, and metrics from the workload. In `box.toml`, a `[telemetry.*]` table
+selects a target and `include` selects the records to send there. A full queue or failed export can
+leave records out of the target.
 
 This page covers a `file` target, which appends records to a path the operator names, and the
 endpoints a box sends to directly: an `otlp` endpoint, Langfuse, LangSmith, and CloudWatch. A box
@@ -33,7 +34,7 @@ own writes no record to `private/telemetry/records.jsonl`.
 `[telemetry.decisions]` is the target a box declares:
 
 ```toml
-[telemetry.decisions]                  # every decision this box takes, recorded
+[telemetry.decisions]                  # send decision records to this target
 kind        = "file"
 destination = "~/boxes/codex/records.jsonl"
 include     = ["deny", "permit", "trace", "logs", "metrics"]

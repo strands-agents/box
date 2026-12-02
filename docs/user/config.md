@@ -275,7 +275,7 @@ the host's `PATH` decides. Each spawn needs a `shell:spawn` permit, and nothing 
 Startup says which file each name runs, or that neither a tool nor `PATH` has it.
 
 Box treats the Python tool like any other tool. It adds no grants and doesn't inspect the install,
-so the tool's table lists what Python reads and writes. Python's own reads and writes take no
+so the tool's table lists what Python reads and writes. By default, Python's own reads and writes take no
 `fs:read` or `fs:write` decision: they meet only these lists, which startup prints under
 `[tool.python3] runs <file> with no policy decision over these paths`. Policy still decides the
 spawn of `python3` itself, and each command the agent's shell runs. A working setup:
@@ -829,10 +829,11 @@ A `read` or `read_file` entry is the one exception: it may name a symbolic link 
   refused.
 - The disclosure shows the entry as `read_file   /usr/bin/cc -> /usr/bin/gcc`.
 
-**No policy decision covers a filesystem list**, so `run` discloses each entry on stderr before the
-workload starts, under
+A filesystem list grants direct access. [Experimental native filesystem policy](native-filesystem-policy.md)
+can add checks for selected operations. `run` discloses each grant on stderr before the
+workload starts. With native checks off, the agent header reads
 `strands-box: note[B0201]: [agent] runs <program> with no policy decision over these paths:`.
-Getting started shows the example's disclosure. A credential store, such as `~/.aws` or `~/.ssh`, is
+When native checks are selected for the agent, the header instead identifies `experimental native policy checks`. A credential store, such as `~/.aws` or `~/.ssh`, is
 disclosed by name as well, as `strands-box: note[B0202]: [tool.<name>]: exposes ~/.ssh (read)` for a
 tool granted the operator's SSH directory.
 

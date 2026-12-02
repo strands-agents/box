@@ -357,4 +357,4 @@ action, so a budget that spans `fs:read` and `fs:write` is one clause per action
   action, value, or field.
 - [Write a policy and read what it decided](../tutorials/first-policy.md): the rule shape and the
   denial text.
-- [Security](../security.md): what the operating system enforces with no policy decision.
+- [Security](../security.md): how sandbox grants and optional native filesystem checks govern direct access.

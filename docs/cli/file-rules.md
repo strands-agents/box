@@ -1,12 +1,12 @@
 # Where file rules apply
 
-A file rule in your policy, such as one that forbids reading `.env`, applies only to the box's
+By default, a file rule in your policy, such as one that forbids reading `.env`, applies only to the box's
 shell and to Python in the box. This page shows what that means, what to write when a rule has to
-hold for everything in the box, and how it will change.
+hold for everything in the box, and how experimental native filesystem policy changes the coverage.
 
 ## What a file rule checks
 
-The profile's filesystem lists give every process in the box a sandbox when the run starts
+With native filesystem policy disabled, the profile's filesystem lists give every process in the box a sandbox when the run starts
 ([Files and folders](profiles.md#files-and-folders)). Your policy then decides each read, write,
 delete, and move that the shell and Python make, but no one else's:
 
@@ -92,12 +92,11 @@ these rules still hold only for the shell and Python:
   records. A tool that a pack adds later can read the file until you list it too.
   `[filesystem] deny` doesn't work here, because it keeps the file from the shell too.
 
-## Check every process with native filesystem policy
+<a id="check-every-process-with-native-filesystem-policy"></a>
+## Check selected direct file operations
 
-Box's experimental native filesystem policy lets your policy decide the file operations that the
-agent, its tools, and its local MCP servers make directly. Your file rules then hold for all of
-them, and each of their reads goes into the run history. It needs a `box` built for it.
-The `box` you install isn't built that way.
+For each process that enables the experiment, Box can check supported direct file operations
+in addition to enforcing sandbox grants. The build must include native filesystem policy support.
 [Experimental native filesystem policy](profiles-reference.md#experimental-native-filesystem-policy)
 says what each system needs, how to build such a `box`, and what the checks don't cover.
 
@@ -108,15 +107,10 @@ To try it, turn it on in `profile.toml`:
 native-filesystem-policy = true
 ```
 
-With it on, the policy decides every file that the agent and each tool open, their own libraries
-included, and it refuses what no rule permits. The shipped policies permit none of those paths, so
+For a selected process, policy must permit the file opens that Box mediates, including opens
+needed during startup. The shipped policies permit none of those paths, so
 the agent can fail to start until you add rules that permit them.
 
 ## What changes later
 
-Once macOS 27 is common enough, the plan is to make native filesystem policy the baseline: `box`
-will turn it on for every run where the system supports it, and the rules you write in your policy
-will then hold for the agent's file tools, each tool, and each MCP server. Until then it stays off
-unless you turn it on, because a run with it on fails on macOS 26 and earlier, and on Linux it needs
-capabilities that a normal install doesn't have. The lists on this page are the way to keep a file
-from every process today, and they keep working after the change.
+The current profile default keeps native checks off. The [design decision](../design/cli/decisions.md#file-rules-decide-only-the-shell) calls for revisiting that default when supported macOS releases and signed builds can provide the checks.

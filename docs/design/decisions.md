@@ -67,8 +67,8 @@ control for that risk. Box greatly reduces reach but does not prove isolation.
 The sandbox governs the syscalls the workload makes itself. It does not govern code the agent writes
 and then gets run elsewhere. Programs that Box starts for the workload, including host binaries and
 stdio MCP servers, run in their own sandboxes. Policy decides whether such a program starts, and
-policy decides each later call the box makes into it, but inside that sandbox no policy decision
-constrains what the program does.
+policy decides each later tool call. The sandbox bounds the program’s own system calls.
+[Native filesystem policy](#native-filesystem-policy-requires-explicit-selection) can add checks to selected file operations.
 
 ## The box
 
@@ -1728,11 +1728,12 @@ every host, because a configuration authored on one platform can be applied on a
 file panics at first use because malformed compiled data is a programming error.
 
 <a id="a-direct-grant-replaces-the-policy-decision"></a>
-### A direct grant replaces the policy decision, and does not add to it
+### By default, direct file access uses sandbox grants
 
 An operator can expose a surrounding-OS file or directory tree to the workload directly. The
-workload then reaches it with its own syscalls, so no policy decision fires for that access and no
-record of it exists. Box has no second positive allowlist for paths an operator may grant. The
+workload reaches it with its own system calls. By default, direct access produces no policy event.
+An operator can enable [native filesystem policy](#native-filesystem-policy-requires-explicit-selection) for selected processes.
+Box has no second positive allowlist for paths an operator may grant. The
 deny-only floors impose the full limit and still refuse protected paths. Both sets start empty, and
 each entry needs explicit operator action. A broad read grant can expose source, configuration, or a
 credential the floor does not name, and a broad write grant can corrupt host state or alter an input

@@ -12,7 +12,7 @@ Check the [Linux requirements](./linux-requirements.md) for required libraries, 
 
 Use the [configuration reference](./config.md) to configure Box.
 
-[Native filesystem policy](./native-filesystem-policy.md) is macOS-only. A Linux build refuses a `box.toml` that enables it.
+On Linux ARM64, [experimental native filesystem policy](./native-filesystem-policy.md#linux-arm64-requirements) requires a compatible Box build, kernel features, and startup capabilities. Check those prerequisites in the target service before enabling it. Linux x86-64 refuses this setting.
 
 <a id="shared-requirements"></a>
 ## Shared requirements
