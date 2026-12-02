@@ -1086,6 +1086,51 @@ mod tests {
         assert!(!inbox.join("half.json").exists());
     }
 
+    /// Write `report` into `inbox` as `name`, as if `seconds` after the clock began.
+    fn written_at(inbox: &Path, name: &str, report: &Value, seconds: u64) {
+        let path = inbox.join(name);
+        std::fs::write(&path, report.to_string()).unwrap();
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(UNIX_EPOCH + std::time::Duration::from_secs(seconds))
+            .unwrap();
+    }
+
+    #[test]
+    fn reports_are_taken_oldest_first_by_the_time_they_were_written() {
+        let (_root, inbox, queue) = state("order");
+        // The names sort the other way round from the times.
+        for (name, seconds) in [("a-late", 9), ("z-early", 5)] {
+            let mut input = report();
+            input["title"] = name.into();
+            written_at(&inbox, &format!("{name}.json"), &input, seconds);
+        }
+        assert_eq!(
+            ingest(&inbox, &queue, None, &[], SystemTime::now()).unwrap(),
+            Ingested {
+                queued: 1,
+                repeats: 1,
+                discarded: 0
+            }
+        );
+        let draft = &drafts(&queue).unwrap()[0].value;
+        assert_eq!(
+            draft["report"]["title"], "z-early",
+            "the first report written is the one kept"
+        );
+        assert_eq!(draft["created_at_ms"], 5000);
+    }
+
+    #[test]
+    fn a_report_whose_draft_cannot_be_written_stays_in_the_inbox() {
+        let (_root, inbox, queue) = state("kept");
+        written_at(&inbox, "a.json", &report(), 5);
+        // The name the draft would take is already there, so the write fails.
+        let taken = format!("{:016}-{}-0.json", 5000, std::process::id());
+        std::fs::create_dir(queue.join(taken)).unwrap();
+        assert!(ingest(&inbox, &queue, None, &[], SystemTime::now()).is_err());
+        assert!(inbox.join("a.json").exists(), "the report is not lost");
+    }
+
     #[test]
     fn a_report_that_breaks_a_rule_and_keeps_no_known_text_is_discarded() {
         let (_root, inbox, queue) = state("empty");
