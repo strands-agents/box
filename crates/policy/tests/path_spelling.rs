@@ -803,3 +803,173 @@ fn shell_working_directory_patterns_receive_path_diagnostics() {
         matches!(engine.warnings(), [PolicyWarning::HomeAfterWildcard { attribute, .. }] if attribute == "cwd")
     );
 }
+
+/// **A forbid spelled relative or with a dot segment can never match, so it is refused at open**,
+/// and the anchored spelling of the same forbid denies the read it names.
+#[test]
+fn a_relative_or_dot_segment_forbid_is_refused_and_its_anchored_form_forbids() {
+    let home = Home::new();
+    for (name, guard) in [
+        ("relative", r#"context.input.path == "secrets.env""#),
+        ("relative-pattern", r#"context.input.path like "project/*""#),
+        (
+            "dot-segment",
+            r#"context.input.path == "~/project/../project/secrets.env""#,
+        ),
+        ("doubled-slash", r#"context.input.path == "/etc//passwd""#),
+    ] {
+        let policy = format!(
+            r#"{READ_ALL}
+            @id("tripwire")
+            forbid(principal, action == Box::Action::"fs:read", resource)
+            when {{ {guard} }};"#
+        );
+        let reason = refusal(home.open(name, &policy));
+        assert!(
+            reason.contains("rule @id(\"tripwire\")"),
+            "{name}: {reason}"
+        );
+    }
+
+    let control = format!(
+        r#"{READ_ALL}
+        @id("tripwire")
+        forbid(principal, action == Box::Action::"fs:read", resource)
+        when {{ context.input.path == "~/project/secrets.env" }};"#
+    );
+    let engine = home
+        .open("anchored", &control)
+        .expect("the ~ spelling loads");
+    assert!(!reads(&engine, &home.approved("project/secrets.env")));
+    assert!(reads(&engine, &home.approved("project/notes.md")));
+}
+
+/// Every shape that wraps the attribute and the literal, or hands them to a set method, is the
+/// comparison `==` is: an absolute home literal in it can never equal a reported path.
+fn wrapped_comparisons(literal: &str) -> Vec<String> {
+    vec![
+        format!(r#"{{p: context.input.path}} == {{p: "{literal}"}}"#),
+        format!(r#"[context.input.path] == ["{literal}"]"#),
+        format!(r#"[context.input.path].contains("{literal}")"#),
+        format!(r#"[context.input.path].containsAny(["{literal}"])"#),
+        format!(r#"[context.input.path].containsAll(["{literal}"])"#),
+        format!(r#"["{literal}"].containsAny([context.input.path])"#),
+        format!(r#"["{literal}"].containsAll([context.input.path])"#),
+        format!(r#"["{literal}", "~/other"].contains(context.input.path)"#),
+    ]
+}
+
+#[test]
+fn a_wrapped_or_set_method_comparison_of_an_absolute_home_path_is_refused() {
+    let home = Home::new();
+    let absolute = home.canonical.join("project/secrets.env");
+    for (index, condition) in wrapped_comparisons(&absolute.display().to_string())
+        .iter()
+        .enumerate()
+    {
+        let text = format!(
+            r#"{READ_ALL}
+            @id("no_secrets")
+            forbid(principal, action == Box::Action::"fs:read", resource)
+            when {{ {condition} }};"#
+        );
+        let reason = refusal(home.open(&format!("wrapped-{index}"), &text));
+        assert!(
+            reason.contains("rule @id(\"no_secrets\")"),
+            "{condition}: {reason}"
+        );
+        assert!(
+            reason.contains("write \"~/project/secrets.env\""),
+            "{condition}: {reason}"
+        );
+    }
+}
+
+#[test]
+fn the_home_relative_spelling_of_a_wrapped_comparison_loads_and_forbids() {
+    let home = Home::new();
+    for (index, condition) in wrapped_comparisons("~/project/secrets.env")
+        .iter()
+        .enumerate()
+    {
+        let text = format!(
+            r#"{READ_ALL}
+            forbid(principal, action == Box::Action::"fs:read", resource)
+            when {{ {condition} }};"#
+        );
+        let engine = home
+            .open(&format!("wrapped-tilde-{index}"), &text)
+            .unwrap_or_else(|error| panic!("{condition} must load: {error}"));
+        assert!(
+            !reads(&engine, &home.approved("project/secrets.env")),
+            "{condition}"
+        );
+        assert!(
+            reads(&engine, &home.approved("project/notes.md")),
+            "{condition}"
+        );
+    }
+}
+
+fn unsupported_refusal(result: Result<PolicyEngine, PolicyStagingError>) -> String {
+    match result {
+        Ok(_) => panic!("a read the check cannot judge must refuse the load"),
+        Err(PolicyStagingError::Policy(PolicyError::UnsupportedClause(reason))) => reason,
+        Err(other) => panic!("expected an unsupported-clause refusal, got {other}"),
+    }
+}
+
+/// The engine judges `!=` as the negation of `==`, so its literal is judged like `==`'s.
+#[test]
+fn a_not_equal_comparison_is_judged_as_the_negated_equality() {
+    let home = Home::new();
+    let absolute = home.canonical.join("project/secrets.env");
+    let text = format!(
+        r#"{READ_ALL}
+        @id("only_secrets")
+        forbid(principal, action == Box::Action::"fs:read", resource)
+        when {{ context.input.path != "{}" }};"#,
+        absolute.display()
+    );
+    let reason = refusal(home.open("not-equal-absolute", &text));
+    assert!(
+        reason.contains("write \"~/project/secrets.env\""),
+        "{reason}"
+    );
+
+    let text = format!(
+        r#"{READ_ALL}
+        forbid(principal, action == Box::Action::"fs:read", resource)
+        when {{ context.input.path != "~/project/secrets.env" }};"#
+    );
+    let engine = home
+        .open("not-equal-tilde", &text)
+        .unwrap_or_else(|error| panic!("the home-relative form must load: {error}"));
+    assert!(reads(&engine, &home.approved("project/secrets.env")));
+    assert!(!reads(&engine, &home.approved("project/notes.md")));
+}
+
+/// A read the check cannot judge refuses as an unsupported clause, not as an inert literal.
+#[test]
+fn a_read_the_check_cannot_judge_is_refused_as_an_unsupported_clause() {
+    let home = Home::new();
+    for (index, condition) in [
+        "context.input.path == context.input.path",
+        "context.input.path != context.input.path",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let text = format!(
+            r#"{READ_ALL}
+            @id("opaque")
+            forbid(principal, action == Box::Action::"fs:read", resource)
+            when {{ {condition} }};"#
+        );
+        let reason = unsupported_refusal(home.open(&format!("unjudged-{index}"), &text));
+        assert!(
+            reason.contains("rule @id(\"opaque\") reads context.input.path"),
+            "{condition}: {reason}"
+        );
+    }
+}

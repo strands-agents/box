@@ -136,7 +136,7 @@ that the workload's log records and metrics reach every target.
 ### The credential
 
 `secret.ref` names where the box reads the key: `env://NAME` or `secret://NAME` for a variable in the
-environment of `strands-box run`, `aws://PROFILE` or `credsd://ENVIRONMENT` for a SigV4 signature, or
+environment of `strands-box run`, `aws://PROFILE` or `credsd://NAME` for a SigV4 signature, or
 a reference in a scheme that a [`[secret-source.<scheme>]`](config.md#secret-sourcescheme) table
 declares. The box holds the key in a vault of its own for each target, and attaches it on each
 request. A literal key is refused, and so is a `file://` reference. An `op://` reference is refused
@@ -177,6 +177,9 @@ Box binds one loopback port for the workload and sets three variables in its env
 
 Box owns every name that begins with `OTEL_EXPORTER_OTLP_`, so `[agent] env` may not set one. The
 receiver answers `/v1/traces`, `/v1/logs`, and `/v1/metrics`, and answers `404` on every other route.
+It relays one payload at a time. It answers a payload that arrives during a relay with `503` and
+`Retry-After: 2`. An exporter that retries, as the OpenTelemetry Python and JavaScript OTLP/HTTP
+exporters do, sends that payload again.
 
 The exporter switches belong to the workload, so write them in `[agent] env`:
 
@@ -340,9 +343,11 @@ A control-plane record states one change to the authority this box holds. The sc
 | `strands.box.control.enforcement` | on `policy_installed`, how the policy's verdicts apply: `enforce` or `log_only` |
 
 A `workload_started` record states that the box finished its setup and the workload is running inside
-its containment. The box writes `box_started` before it installs the policy and builds the sandbox, and
+its containment. The box writes `box_started` before it records `policy_installed` and builds the sandbox, and
 `workload_started` once the workload's `exec` succeeds. The subject is the box's name. A run whose
 containment or `exec` fails has no `workload_started` record, and its `box_stopped` is `refused`.
+
+The first run of a box directory installs the policy in the history before it opens the collector. When that run stops before the collector opens, no `policy_installed` record names the install. The next run records `policy_installed` for the policy that it installs.
 
 A `secret_fetched` record states one read of a secret through a
 [declared secret source](config.md#secret-sourcescheme), when the box starts. The subject is the
