@@ -136,7 +136,9 @@ three kinds of event:
 - `::error` for an operation that definitely didn't happen.
 
 An MCP call records only `::response`, both as `mcp:call` and, for a `tools/call` a per-tool action
-decided, as that tool's action with the request's `input`. A completed call is a response whatever
+decided, as that tool's action with the request's `input`, after
+[MCP argument projection](mcp.md#per-tool-actions-and-their-arguments).
+A completed call is a response whatever
 the server replied, and so is a cancelled or uncertain one, so a budget over responses can't be
 escaped by making calls fail. The tool's response carries `output.reply`, a string that says how the
 call ended, so a precondition can require `result` and exclude a failed or abandoned call. For a tool
@@ -406,6 +408,11 @@ The inert-rule check sorts each rule into one of three classes:
   make it match.
   The path checks include `cwd` on `shell:exec` and `shell:spawn`: an absolute literal below the
   operator's home must use `~/…` instead.
+  The check reads a literal through a record or a set around both operands, and through
+  `contains`, `containsAny`, and `containsAll`. It also refuses, as an unsupported clause, a rule
+  that reads a `context.input` path, program, or host attribute where it cannot read the
+  comparison, so such a read never loads as a rule that decides nothing. A literal in a temporal
+  pattern is not judged, and loads unchanged.
 
   The `ip` refusal is a check of Box's own, ahead of strict validation, and prevents a rule from
   loading without effect. `net:connect` carries `ip4` and `ip6` and no `ip`, so `context.input has

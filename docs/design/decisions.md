@@ -1157,15 +1157,15 @@ reserved keyword. That namespace holds the server's generated actions and its in
 entity types. Tool arguments stay typed under `context.input`. Staging refuses a fragment whose
 declarations reach outside its own namespace, and refuses any fragment that claims `Box`, which is
 reserved for the built-in schema. Two different server names can normalize to the same namespace, so
-generation and composition refuse the collision. The authored server name and its namespace can
-differ in punctuation.
+loading `box.toml`, generation, and composition refuse the collision. The authored server name and
+its namespace can differ in punctuation.
 
 <a id="generated-argument-types-are-lowered-so-a-rule-compares-plain-values"></a>
 ### Generated argument types are lowered, so a rule compares plain values
 
 The generator lowers JSON schema types that the policy language cannot represent directly: an `enum`
 field drops the enum and keeps its base type, a number or float becomes an integer, and a nullable
-`["X","null"]` collapses to `X`. The runtime then types the raw JSON against the lowered fragment,
+`["X","null"]` collapses to `X`. The runtime types the declared argument fields against the lowered fragment,
 so a rule writes a normal comparison on a plain value. Wrapping the value into an enum entity at
 runtime was rejected, because an enum entity cannot be compared to a string. Lowering loses
 information. The schema no longer enforces an enum's allowed-value set, so a rule must restrict
