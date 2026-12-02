@@ -803,3 +803,358 @@ fn shell_working_directory_patterns_receive_path_diagnostics() {
         matches!(engine.warnings(), [PolicyWarning::HomeAfterWildcard { attribute, .. }] if attribute == "cwd")
     );
 }
+
+/// **A forbid spelled relative or with a dot segment can never match, so it is refused at open**,
+/// and the anchored spelling of the same forbid denies the read it names.
+#[test]
+fn a_relative_or_dot_segment_forbid_is_refused_and_its_anchored_form_forbids() {
+    let home = Home::new();
+    for (name, guard) in [
+        ("relative", r#"context.input.path == "secrets.env""#),
+        ("relative-pattern", r#"context.input.path like "project/*""#),
+        (
+            "dot-segment",
+            r#"context.input.path == "~/project/../project/secrets.env""#,
+        ),
+        ("doubled-slash", r#"context.input.path == "/etc//passwd""#),
+    ] {
+        let policy = format!(
+            r#"{READ_ALL}
+            @id("tripwire")
+            forbid(principal, action == Box::Action::"fs:read", resource)
+            when {{ {guard} }};"#
+        );
+        let reason = refusal(home.open(name, &policy));
+        assert!(
+            reason.contains("rule @id(\"tripwire\")"),
+            "{name}: {reason}"
+        );
+    }
+
+    let control = format!(
+        r#"{READ_ALL}
+        @id("tripwire")
+        forbid(principal, action == Box::Action::"fs:read", resource)
+        when {{ context.input.path == "~/project/secrets.env" }};"#
+    );
+    let engine = home
+        .open("anchored", &control)
+        .expect("the ~ spelling loads");
+    assert!(!reads(&engine, &home.approved("project/secrets.env")));
+    assert!(reads(&engine, &home.approved("project/notes.md")));
+}
+
+/// Every shape that wraps the attribute and the literal, or hands them to a set method, is the
+/// comparison `==` is: an absolute home literal in it can never equal a reported path.
+fn wrapped_comparisons(literal: &str) -> Vec<String> {
+    vec![
+        format!(r#"{{p: context.input.path}} == {{p: "{literal}"}}"#),
+        format!(r#"[context.input.path] == ["{literal}"]"#),
+        format!(r#"[context.input.path].contains("{literal}")"#),
+        format!(r#"[context.input.path].containsAny(["{literal}"])"#),
+        format!(r#"[context.input.path].containsAll(["{literal}"])"#),
+        format!(r#"["{literal}"].containsAny([context.input.path])"#),
+        format!(r#"["{literal}"].containsAll([context.input.path])"#),
+        format!(r#"["{literal}", "~/other"].contains(context.input.path)"#),
+    ]
+}
+
+#[test]
+fn a_wrapped_or_set_method_comparison_of_an_absolute_home_path_is_refused() {
+    let home = Home::new();
+    let absolute = home.canonical.join("project/secrets.env");
+    for (index, condition) in wrapped_comparisons(&absolute.display().to_string())
+        .iter()
+        .enumerate()
+    {
+        let text = format!(
+            r#"{READ_ALL}
+            @id("no_secrets")
+            forbid(principal, action == Box::Action::"fs:read", resource)
+            when {{ {condition} }};"#
+        );
+        let reason = refusal(home.open(&format!("wrapped-{index}"), &text));
+        assert!(
+            reason.contains("rule @id(\"no_secrets\")"),
+            "{condition}: {reason}"
+        );
+        assert!(
+            reason.contains("write \"~/project/secrets.env\""),
+            "{condition}: {reason}"
+        );
+    }
+}
+
+#[test]
+fn the_home_relative_spelling_of_a_wrapped_comparison_loads_and_forbids() {
+    let home = Home::new();
+    for (index, condition) in wrapped_comparisons("~/project/secrets.env")
+        .iter()
+        .enumerate()
+    {
+        let text = format!(
+            r#"{READ_ALL}
+            forbid(principal, action == Box::Action::"fs:read", resource)
+            when {{ {condition} }};"#
+        );
+        let engine = home
+            .open(&format!("wrapped-tilde-{index}"), &text)
+            .unwrap_or_else(|error| panic!("{condition} must load: {error}"));
+        assert!(
+            !reads(&engine, &home.approved("project/secrets.env")),
+            "{condition}"
+        );
+        assert!(
+            reads(&engine, &home.approved("project/notes.md")),
+            "{condition}"
+        );
+    }
+}
+
+fn unsupported_refusal(result: Result<PolicyEngine, PolicyStagingError>) -> String {
+    match result {
+        Ok(_) => panic!("a read the check cannot judge must refuse the load"),
+        Err(PolicyStagingError::Policy(PolicyError::UnsupportedClause(reason))) => reason,
+        Err(other) => panic!("expected an unsupported-clause refusal, got {other}"),
+    }
+}
+
+/// The engine judges `!=` as the negation of `==`, so its literal is judged like `==`'s.
+#[test]
+fn a_not_equal_comparison_is_judged_as_the_negated_equality() {
+    let home = Home::new();
+    let absolute = home.canonical.join("project/secrets.env");
+    let text = format!(
+        r#"{READ_ALL}
+        @id("only_secrets")
+        forbid(principal, action == Box::Action::"fs:read", resource)
+        when {{ context.input.path != "{}" }};"#,
+        absolute.display()
+    );
+    let reason = refusal(home.open("not-equal-absolute", &text));
+    assert!(
+        reason.contains("write \"~/project/secrets.env\""),
+        "{reason}"
+    );
+
+    let text = format!(
+        r#"{READ_ALL}
+        forbid(principal, action == Box::Action::"fs:read", resource)
+        when {{ context.input.path != "~/project/secrets.env" }};"#
+    );
+    let engine = home
+        .open("not-equal-tilde", &text)
+        .unwrap_or_else(|error| panic!("the home-relative form must load: {error}"));
+    assert!(reads(&engine, &home.approved("project/secrets.env")));
+    assert!(!reads(&engine, &home.approved("project/notes.md")));
+}
+
+/// A read the check cannot judge refuses as an unsupported clause, not as an inert literal.
+#[test]
+fn a_read_the_check_cannot_judge_is_refused_as_an_unsupported_clause() {
+    let home = Home::new();
+    for (index, condition) in [
+        "context.input.path == context.input.path",
+        "context.input.path != context.input.path",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let text = format!(
+            r#"{READ_ALL}
+            @id("opaque")
+            forbid(principal, action == Box::Action::"fs:read", resource)
+            when {{ {condition} }};"#
+        );
+        let reason = unsupported_refusal(home.open(&format!("unjudged-{index}"), &text));
+        assert!(
+            reason.contains("rule @id(\"opaque\") reads context.input.path"),
+            "{condition}: {reason}"
+        );
+    }
+}
+
+#[test]
+fn an_alternate_spelling_of_the_home_is_refused_and_the_home_relative_form_forbids() {
+    let home = Home::new();
+    let canonical = home.canonical.display().to_string();
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut, clippy::useless_vec))]
+    let mut rows = vec![
+        (
+            format!(r#"context.input.path like "/{canonical}/project/*""#),
+            "remove the empty and . segments",
+        ),
+        (
+            format!(r#"context.input.path == "/{canonical}/project/secrets.env""#),
+            "write \"~/project/secrets.env\"",
+        ),
+        (
+            format!(r#"context.input.path == "{canonical}/./project/secrets.env""#),
+            "write \"~/project/secrets.env\"",
+        ),
+        (
+            format!(r#"context.input.path like "{canonical}/./project/*""#),
+            "remove the empty and . segments",
+        ),
+    ];
+    // The firmlink names the home on macOS only.
+    #[cfg(target_os = "macos")]
+    rows.extend([
+        (
+            format!(
+                r#"context.input.path == "/System/Volumes/Data{canonical}/project/secrets.env""#
+            ),
+            "write \"~/project/secrets.env\"",
+        ),
+        (
+            format!(r#"context.input.path like "/System/Volumes/Data{canonical}/project/*""#),
+            "write \"~/project/*\"",
+        ),
+        (
+            format!(r#"context.input.path == "/System/Volumes/Data{canonical}""#),
+            "write \"~\"",
+        ),
+    ]);
+    for (index, (comparison, expected)) in rows.iter().enumerate() {
+        let text = format!(
+            r#"{READ_ALL}
+            @id("guard")
+            forbid(principal, action == Box::Action::"fs:read", resource)
+            when {{ {comparison} }};"#
+        );
+        let reason = refusal(home.open(&format!("alias-{index}"), &text));
+        assert!(reason.contains("rule @id(\"guard\")"), "{reason}");
+        assert!(reason.contains(*expected), "{comparison}: {reason}");
+    }
+
+    let control = format!(
+        r#"{READ_ALL}
+        forbid(principal, action == Box::Action::"fs:read", resource)
+        when {{ context.input.path like "~/project/secrets.*" }};"#
+    );
+    let engine = home
+        .open("alias-tilde", &control)
+        .expect("the ~ spelling loads");
+    assert!(!reads(&engine, &home.approved("project/secrets.env")));
+    assert!(reads(&engine, &home.approved("project/notes.md")));
+}
+
+#[test]
+fn a_spelling_beside_the_home_loads_whatever_its_form() {
+    let home = Home::new();
+    let canonical = home.canonical.display().to_string();
+    for (index, comparison) in [
+        format!(r#"context.input.path like "{canonical}-other/*""#),
+        format!(r#"context.input.path == "/System/Volumes/Data{canonical}-other/x""#),
+        r#"context.input.path like "/System/Volumes/Data/opt/*""#.to_string(),
+        r#"context.input.path == "/System/Volumes/Data""#.to_string(),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let text = format!(
+            r#"{READ_ALL}
+            forbid(principal, action == Box::Action::"fs:read", resource)
+            when {{ {comparison} }};"#
+        );
+        home.open(&format!("beside-{index}"), &text)
+            .unwrap_or_else(|error| panic!("{comparison} must load: {error}"));
+    }
+}
+
+/// The macOS firmlink names the home too. A workspace the operator spelled through it keeps that
+/// spelling as its root, so a path under it must still report as `~/…`, or the rule the load judge
+/// asks for (`~/…`) never fires while the one it refuses (the firmlink spelling) was the only match.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_firmlink_spelled_root_reports_home_relative_through_to_the_decision() {
+    let home = Home::new();
+    let engine = home
+        .open(
+            "firmlink-root",
+            r#"permit(principal, action == Box::Action::"fs:read", resource);
+               forbid(principal, action == Box::Action::"fs:read", resource)
+               when { context.input.path == "~/project/secrets.env" };"#,
+        )
+        .expect("a home-relative rule loads");
+    let firmlink_root = PathBuf::from("/System/Volumes/Data")
+        .join(home.canonical.strip_prefix("/").expect("an absolute home"))
+        .join("project");
+    let approved = PathResolver::over([firmlink_root.clone()])
+        .expect("an absolute root")
+        .reporting_under(home.canonical.clone())
+        .approve_virtual(&firmlink_root.join("secrets.env"))
+        .expect("a path under the firmlink root");
+    assert_eq!(approved.reported(), "~/project/secrets.env");
+    assert!(
+        !reads(&engine, &approved),
+        "the home-relative forbid must match a path reached through the firmlink"
+    );
+    let allowed = PathResolver::over([firmlink_root.clone()])
+        .expect("an absolute root")
+        .reporting_under(home.canonical.clone())
+        .approve_virtual(&firmlink_root.join("notes.md"))
+        .expect("another path under the root");
+    assert!(
+        reads(&engine, &allowed),
+        "a different file is still allowed"
+    );
+}
+
+/// Off macOS the data-volume prefix is an ordinary directory, so a root spelled through it is not
+/// the home: its paths keep their full spelling and a `~/…` rule does not reach them.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn a_data_volume_spelled_root_is_not_the_home_off_macos() {
+    let home = Home::new();
+    let engine = home
+        .open(
+            "firmlink-root-off-macos",
+            r#"permit(principal, action == Box::Action::"fs:read", resource);
+               forbid(principal, action == Box::Action::"fs:read", resource)
+               when { context.input.path like "~/*" };"#,
+        )
+        .expect("a home-relative rule loads");
+    let through = PathBuf::from("/System/Volumes/Data")
+        .join(home.canonical.strip_prefix("/").expect("an absolute home"))
+        .join("project");
+    let approved = PathResolver::over([through.clone()])
+        .expect("an absolute root")
+        .reporting_under(home.canonical.clone())
+        .approve_virtual(&through.join("notes.md"))
+        .expect("a path under the root");
+    assert_eq!(
+        approved.reported(),
+        through.join("notes.md").display().to_string(),
+        "a separate directory reports by its own spelling"
+    );
+    assert!(
+        reads(&engine, &approved),
+        "the `~/*` forbid must not reach a file outside the home"
+    );
+}
+
+/// Off macOS the data-volume prefix is an ordinary directory, so a literal spelled through it is
+/// not the home and loads.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn off_macos_a_data_volume_spelling_of_the_home_loads() {
+    let home = Home::new();
+    let canonical = home.canonical.display().to_string();
+    for (index, comparison) in [
+        format!(r#"context.input.path == "/System/Volumes/Data{canonical}/project/secrets.env""#),
+        format!(r#"context.input.path like "/System/Volumes/Data{canonical}/project/*""#),
+        format!(r#"context.input.path == "/System/Volumes/Data{canonical}""#),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let text = format!(
+            r#"{READ_ALL}
+            forbid(principal, action == Box::Action::"fs:read", resource)
+            when {{ {comparison} }};"#
+        );
+        home.open(&format!("off-macos-{index}"), &text)
+            .unwrap_or_else(|error| panic!("{comparison} must load: {error}"));
+    }
+}

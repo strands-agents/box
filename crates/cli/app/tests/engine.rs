@@ -1583,8 +1583,8 @@ fn a_run_refuses_an_entry_that_became_a_link_beneath_a_write_grant() {
     scene.profile(
         "notes",
         &format!(
-            // Linux has no write-only grant, so a read covers the whole write grant.
-            "{PROBE}filesystem.read = [\"${{{{ home }}}}/notes/out\", \"${{{{ home }}}}/notes\"]\n\
+            "{PROBE}filesystem.read = [\"${{{{ home }}}}/notes/out\", \
+             {{ path = \"${{{{ home }}}}/notes\", when = \"linux\" }}]\n\
              filesystem.write = [\"${{{{ home }}}}/notes\"]\n"
         ),
         PROBE_POLICY,
@@ -3942,11 +3942,6 @@ fn a_run_prints_the_box_id_that_brings_it_back() {
     );
 }
 
-/// The real path of the probe's `/bin/bash`.
-fn real_bash() -> PathBuf {
-    std::fs::canonicalize("/bin/bash").expect("bash")
-}
-
 /// **A run with redirected output still prints the startup disclosure on stderr**, before the
 /// workload's own output, because no `fs:*` decision covers a grant.
 #[test]
@@ -3956,12 +3951,14 @@ fn a_redirected_run_prints_the_startup_disclosure_on_stderr() {
     succeeded(&output);
     let text = stderr(&output);
     let workload = text.find("WORKLOAD_RAN").expect("the workload ran");
+    let shell = Path::new("/bin/bash")
+        .canonicalize()
+        .expect("the probe shell");
+    let command_exec = format!("\n  exec        {}", shell.display());
     for heading in [
         "strands-box: note[B0201]: [agent] runs ",
         "strands-box: note[B0201]: [agent] runtime minimum, added by Core:",
-        // The probe names /bin/bash, and the disclosure names the real file, which is in /usr/bin
-        // where /bin is a link.
-        &format!("\n  exec        {}", real_bash().display()),
+        command_exec.as_str(),
         "strands-box: note[B0201]: [agent] HOME=",
     ] {
         let at = text
@@ -5431,7 +5428,17 @@ fn fake_run(folder: &Path, workspace: &Path, parts: &[&str]) {
 
 #[test]
 fn each_part_of_a_run_folder_is_checked_before_a_box_id_is_reused() {
-    let scene = Scene::new();
+    let mut scene = Scene::new();
+    // This test moves a file outside the run; both fixture roots must use the same mount.
+    let outside = tempfile::Builder::new()
+        .prefix("bx")
+        .tempdir_in(scene.root.parent().expect("the fixture parent"))
+        .expect("an outside directory on the run's mount");
+    scene.outside = outside
+        .path()
+        .canonicalize()
+        .expect("a canonical directory");
+    scene._outside = outside;
     succeeded(&scene.probe(&scene.workspace(), "true"));
     let runs = scene.home().join(".strands/box/r");
     let workspace = scene.workspace();
@@ -5471,13 +5478,11 @@ fn each_part_of_a_run_folder_is_checked_before_a_box_id_is_reused() {
         &workspace,
         &["box", "box.toml"],
     );
-    // A copy and a removal, because the two folders can be on different file systems.
-    std::fs::copy(
+    std::fs::rename(
         runs.join("b-0000000000000010/box.toml"),
         scene.outside().join("box.toml"),
     )
-    .expect("copy box.toml");
-    std::fs::remove_file(runs.join("b-0000000000000010/box.toml")).expect("remove box.toml");
+    .expect("move box.toml");
     std::os::unix::fs::symlink(
         scene.outside().join("box.toml"),
         runs.join("b-0000000000000010/box.toml"),

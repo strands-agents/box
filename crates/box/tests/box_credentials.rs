@@ -1192,12 +1192,10 @@ fn a_new_box_directory_starts_after_the_cause_of_a_secret_source_refusal_is_gone
     assert_ran(&next);
 }
 
-/// **The limit: a telemetry secret that the program does not return on the first run of a new
-/// box directory leaves a record with no history**, so the next run stops until the operator
-/// empties the directory, because the read runs a program and so comes after Box stores the
-/// record.
+/// **A telemetry secret that is not returned on a first run leaves a box directory that the next
+/// run uses**, once the operator signs in.
 #[test]
-fn a_telemetry_secret_that_is_not_returned_on_a_first_run_still_strands_the_box_directory() {
+fn a_new_box_directory_starts_after_a_telemetry_secret_is_not_returned_on_its_first_run() {
     if !fixture::namespace_launcher_is_usable() {
         return;
     }
@@ -1222,14 +1220,13 @@ fn a_telemetry_secret_that_is_not_returned_on_a_first_run_still_strands_the_box_
         "{stderr}"
     );
     assert!(stored.contains(&"private".to_string()), "{stored:?}");
-    let refusal = String::from_utf8_lossy(&next.stderr);
-    assert!(!next.status.success(), "{refusal}");
-    assert!(
-        refusal.contains("the box record is committed, but the history")
-            && refusal.contains("is absent. Wipe the box directory to start again."),
-        "{refusal}"
+    assert_ran(&next);
+    assert_eq!(
+        program.runs().len(),
+        2,
+        "the next run reads the secret: {:?}",
+        String::from_utf8_lossy(&next.stderr)
     );
-    assert_eq!(program.runs().len(), 1, "the next run stops before a read");
 }
 
 /// **A telemetry target and a route that name one secret run the program once**, the target
@@ -1825,7 +1822,7 @@ fn a_configured_destination_is_admitted_through_the_boundary() {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
-// credsd tokens — `secret.type = "token"` reads the daemon's access token once at start.
+// Static credsd tokens are read once at startup.
 // ═══════════════════════════════════════════════════════════════════════════════
 
 /// The access token the fake credsd serves, which must never appear inside the box.

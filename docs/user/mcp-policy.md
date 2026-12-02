@@ -159,6 +159,25 @@ per-tool actions and their argument types:
 arguments of each tool. A JSON `integer` or `number` is a `Long`, and an `enum` is its base type.
 A `type` list of one type and `null` is that type.
 
+An object argument exposes its declared properties to policy. If its schema allows extra fields
+(`additionalProperties` is absent, `true`, or a schema), those fields reach the server but are absent
+from policy input and per-tool history. For a free-form object with no declared properties, a rule
+can check that the argument is present with `has`, but cannot inspect its contents. Box refuses extra
+fields when the object declares `additionalProperties: false`. Required fields and the types of
+declared fields remain checked. Box reports `internal_fault` when arguments fail these checks.
+These objects are records, so policies using entity tag operations such as `hasTag` fail validation.
+Box refuses an argument schema that combines `additionalProperties: false` with `$ref`, `anyOf`, or
+`oneOf` without a `type` field. Put the restriction on the object schema itself.
+Box refuses root `anyOf` and `oneOf` alternatives that introduce fields absent from the root's
+declarations; put these unions inside object properties. A root with declared properties and no
+`$ref` can keep alternatives using `required`, `minProperties`, `maxProperties`, `type`, `const`,
+`enum`, or `not` over those constraints, plus `title`, `description`, and `$comment`. Alternatives may
+also constrain declared
+fields through `properties`, including nested fields declared in objects with `type: "object"` and
+no `$ref`. For example, a root that declares `kind` and `path` can keep an alternative with
+`properties: {"kind": {"const": "file"}}` and `required: ["path"]`. Other alternative keywords are
+refused. Box checks the root's declared fields but does not evaluate the alternatives' constraints.
+
 Box can't read some input schemas, for example a `$defs` name with a hyphen. Box leaves such a tool
 out and prints a warning that names it. The other tools of the server work as usual. The agent
 still sees the left-out tool in `tools/list`, but Box refuses each call to it, and a rule that names
@@ -171,7 +190,11 @@ strands-box: warning[B0403]: MCP server "repro" tool "create_account" is left ou
 An argument that can have more than one type, from `anyOf`, `oneOf`, or a `type` list, is a record
 with one optional field for each type: `typeChoice0`, `typeChoice1`, and so on, in the server's
 order. Box puts the value in every field whose type matches, and refuses a call whose value
-matches none. Test the field with `has` before you compare it:
+matches none. For an open object member that declares properties, a nonempty value must contain at
+least one of those properties. Undeclared fields alone cannot select that member. An empty object
+still matches a member with no required fields, and a free-form member accepts any object.
+For array members, the same check applies to their object elements, including through nested arrays.
+Test the field with `has` before you compare it:
 
 ```cedar
 forbid (principal, action == deepwiki::Action::"ask_wiki_question", resource)

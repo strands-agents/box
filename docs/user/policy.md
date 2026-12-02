@@ -169,6 +169,8 @@ strands-shell: tee: policy denied this operation on '~/project/notes.md' [policy
   yet, so a burst of writes started together can exceed the budget by the size of the burst.
 - In the Shell, a redirect, `tee`, or `cp` records `descriptor_issued` when it opens the file, not
   `completed`, so this rule doesn't count it. Only a time change from `touch` records `completed`.
+  A Python `open(path, "w")` empties the file and isn't counted either; each write on its handle is.
+  [What a temporal rule observes](policy/actions.md#what-a-temporal-rule-observes) has the rule.
 - A `touch` changes a file's times as a `write_content` write, so it counts toward the budget. Only
   a plain `touch` that creates a file doesn't count; with `-d`, `-t`, or `-r` it then sets the new
   file's times, and that counts.
@@ -727,9 +729,13 @@ policy uses an unsupported clause: the forbid rule with no @id (rule 1): a tempo
 ### A literal that nothing can match
 
 A path under the operator's home is reported `~/…`, and the home itself is reported `~`. A directory
-is reported without a trailing slash. The check also covers `context.input.cwd` on `shell:exec` and
-`shell:spawn`. A directory outside the operator's home keeps its absolute path. The refusal names the
-spelling to write:
+outside the operator's home keeps its absolute path. Every reported path is canonical: it starts with
+`/` or `~`, holds no `//`, `.`, or `..` segment, and has no trailing slash. A rule that compares a path
+spelled any other way, such as `"secret.env"` or `"/tmp/../etc/passwd"`, can never match, so Box refuses
+the rule. To match a name in any directory, start the pattern with `*/`. The check also covers
+`context.input.program_path` on `shell:spawn` and `context.input.cwd` on `shell:exec` and
+`shell:spawn`. It doesn't cover a path in a temporal predicate. The refusal names the spelling to
+write:
 
 ```text
 @id("project_read")
@@ -749,6 +755,34 @@ when { context.input.path like "~/project/" };
 
 ```text
 policy compares an inert literal: rule @id("project_read") compares context.input.path with the pattern "~/project/", and a directory is spelled without a trailing slash; write "~/project"
+```
+
+```text
+@id("no_env_files")
+forbid (principal, action == Box::Action::"fs:read", resource)
+when { context.input.path == "secret.env" };
+```
+
+```text
+policy compares an inert literal: rule @id("no_env_files") compares context.input.path with "secret.env", and a path is spelled from the root as /… or from the operator home as ~/…; write "/…" or "~/…", or compare with like "*/secret.env" to match it in any directory
+```
+
+The operator's home is recognised under each name it has: as written in `box.toml`, with its
+symlinks resolved, and, on macOS only, through the `/System/Volumes/Data` prefix that names the same
+files. On other platforms that prefix is an ordinary directory beside the home, so a literal under
+it is not the home, and a path reached through it is reported by its full spelling, never as `~/…`.
+On macOS, a path reached through the prefix is reported as `~/…` as well, so the rule the refusal
+asks for is the rule that fires. A literal such as `"/System/Volumes/Data/Users/dev/.ssh/*"` is refused with `write "~/.ssh/*"`,
+as `"/Users/dev/.ssh/*"` is. A path beside the home, or elsewhere on the data volume, loads.
+
+The check reads the literal wherever a rule compares it with the attribute: in `==`, `like`, or a
+set's `.contains`, `.containsAny`, or `.containsAll`, and around a record or a set that holds both
+sides, as in `[context.input.path] == ["/Users/dev/project/notes.md"]`. A rule that reads a path,
+program, or host attribute in a shape the check cannot read, such as comparing it with another
+attribute, does not load:
+
+```text
+policy uses an unsupported clause: rule @id("project_read") reads context.input.path in a condition whose spelling cannot be judged, so a literal no decision can equal would load unnoticed; compare it with a string literal using ==, !=, or like, or a set of literals using .contains, .containsAny, or .containsAll
 ```
 
 A host reaches policy in lowercase and without a trailing dot:
@@ -1071,8 +1105,7 @@ record says it has not run but the history holds events:
 strands-box: error[B0105]: policy staging failed: the box record is committed, but the history /Users/dev/.box/<name>/private/dogwood.redb is absent. Wipe the box directory to start again.
 ```
 
-A first run that stops after Box stores the record and before it opens the history leaves the box
-in this state too.
+A first run that is killed right after Box stores the record, before it opens the history, leaves the box in this state too.
 
 The text varies: the record `is committed` or `is not committed`, and the history `is absent`,
 `is empty`, or `holds <n> bytes`. The run also refuses when the engine cannot read the history

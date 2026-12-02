@@ -1796,7 +1796,8 @@ permit(principal, action == zones::Action::"list_records", resource);
                     "properties": {
                         "zone-id": {"type": "string"},
                         "zone_id": {"type": "string"}
-                    }
+                    },
+                    "additionalProperties": false
                 }
             }]
         }

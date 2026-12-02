@@ -60,6 +60,7 @@ pub(crate) struct Launch<'a> {
 #[derive(Debug)]
 pub(crate) struct ApprovedReach {
     tables: BTreeMap<String, DirectReach>,
+    hosted_mount_roots: Vec<PathBuf>,
     commands: std::sync::Arc<crate::run::commands::ConfiguredCommands>,
     installation: std::sync::Arc<crate::run::installation::TrustedInstallation>,
 }
@@ -86,23 +87,45 @@ impl ApprovedReach {
         // The tables that the early check of a secret source program judges, so no table reaches
         // one judgement and not the other.
         let judged = stored.process_tables();
+        let mut hosted_mount_roots = Vec::new();
         let tables = judged
             .tables
             .iter()
-            .map(|(table, spec)| {
-                let mut reach = judge_lists(spec, table, &judged, protected_sources)?;
-                commands.validate_reach(table, &reach)?;
-                installation.validate_reach(table, &reach)?;
+            .map(|table| {
+                let mut reach = judge_lists(&table.spec, &table.name, &judged, protected_sources)?;
+                commands.validate_reach(&table.name, &reach)?;
+                installation.validate_reach(&table.name, &reach)?;
+                let receiving = super::mounts::prepare(
+                    &table.spec,
+                    &table.name,
+                    table.runtime_reach,
+                    stored,
+                    &reach,
+                    protected_sources,
+                )?;
+                if matches!(table.runtime_reach, RuntimeReach::Agent) {
+                    hosted_mount_roots.extend(
+                        receiving
+                            .iter()
+                            .map(|mount| mount.resolved_path().to_path_buf()),
+                    );
+                }
                 reach.installation = Some(std::sync::Arc::clone(&installation));
-                reach.command = commands.get(table).cloned();
-                Ok((table.clone(), reach))
+                reach.command = commands.get(&table.name).cloned();
+                Ok((table.name.clone(), reach))
             })
             .collect::<Result<BTreeMap<_, _>, BoxError>>()?;
         Ok(Self {
             tables,
+            hosted_mount_roots,
             commands,
             installation,
         })
+    }
+
+    /// The agent's canonical receiving roots that hosted interpreters may access under policy.
+    pub(crate) fn hosted_mount_roots(&self) -> &[PathBuf] {
+        &self.hosted_mount_roots
     }
 
     pub(crate) fn commands(&self) -> &std::sync::Arc<crate::run::commands::ConfiguredCommands> {
@@ -288,6 +311,8 @@ pub(crate) enum ShebangInterpreters {
 /// The translated boundary for one process.
 pub(crate) struct Boundary {
     installation: std::sync::Arc<crate::run::installation::TrustedInstallation>,
+    /// Approved sources, held through launch so serialized identities cannot be reused.
+    _receiving_mounts: Vec<super::mounts::ApprovedMount>,
     #[cfg(any(
         all(target_os = "macos", feature = "native-filesystem-policy"),
         all(target_os = "linux", feature = "native-filesystem-policy")
@@ -522,6 +547,17 @@ impl Boundary {
             None => std::sync::Arc::new(crate::run::installation::TrustedInstallation::load()?),
         };
         installation.validate_reach(table, reach)?;
+        let receiving_mounts = super::mounts::prepare(
+            spec,
+            table,
+            launch.runtime_reach,
+            stored,
+            reach,
+            site.protected_sources,
+        )?;
+        for source in &receiving_mounts {
+            containment = source.forward_into(containment)?;
+        }
         let exec_trees: Vec<&Path> = reach
             .grants
             .iter()
@@ -833,6 +869,7 @@ impl Boundary {
             table,
             grants: &reach.grants,
             write_protections: &reach.write_protections,
+            receiving_mounts: &receiving_mounts,
             minimum: &minimum,
             interpreters: &interpreters,
             interpreter_aliases: &interpreter_aliases,
@@ -878,6 +915,7 @@ impl Boundary {
             .map(|spelled| spelled.display().to_string());
         Ok(Self {
             installation,
+            _receiving_mounts: receiving_mounts,
             #[cfg(any(
                 all(target_os = "macos", feature = "native-filesystem-policy"),
                 all(target_os = "linux", feature = "native-filesystem-policy")
@@ -1008,6 +1046,7 @@ struct DisclosureInputs<'a> {
     table: &'a str,
     grants: &'a [DirectGrant],
     write_protections: &'a [PathBuf],
+    receiving_mounts: &'a [super::mounts::ApprovedMount],
     minimum: &'a [MinimumCell],
     interpreters: &'a [PathBuf],
     interpreter_aliases: &'a [(PathBuf, PathBuf)],
@@ -1033,6 +1072,18 @@ pub(crate) fn file_watching_disclosure(table: &str) -> String {
          as the host-wide event count and each volume's history identifier; file-content and \
          write restrictions still apply, except that a root process can delete any volume's \
          event history"
+    )
+}
+
+/// The selected sources and the whole-directory contract, including on-demand servers.
+pub(crate) fn incoming_mounts_disclosure(table: &str, paths: &[PathBuf]) -> String {
+    let paths = paths
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "{table} incoming mounts: {paths}; this process permits read, write, and execution throughout each selected directory. New mounts keep the trusted publisher's options; Box does not add restrictions to them"
     )
 }
 
@@ -1072,6 +1123,14 @@ fn disclosure(inputs: &DisclosureInputs<'_>) -> Vec<DisclosureMessage> {
         ));
     }
     messages.push((grant, lines.join("\n")));
+    if !inputs.receiving_mounts.is_empty() {
+        let paths: Vec<_> = inputs
+            .receiving_mounts
+            .iter()
+            .map(|source| source.resolved_path().to_path_buf())
+            .collect();
+        messages.push((grant, incoming_mounts_disclosure(table, &paths)));
+    }
     if !inputs.interpreter_aliases.is_empty() {
         let mut lines = vec![format!(
             "{table} interpreter aliases for configured access:"
@@ -6287,5 +6346,74 @@ write = ["/Users/example/box-demo/aws-tmp"]
             .to_string();
             assert!(refusal.contains("protected authority source"), "{refusal}");
         }
+    }
+
+    /// A spawn rechecks its own selected paths, including leaves prepared after run-wide judgment.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn receiving_mounts_are_checked_during_boundary_translation() {
+        for (table, role) in [
+            ("[agent]", RuntimeReach::Agent),
+            ("[tool.reader]", RuntimeReach::Leaf),
+            ("[mcp.local]", RuntimeReach::Leaf),
+        ] {
+            let fixture = Fixture::new();
+            let mut spec = fixture.spec();
+            spec.filesystem.receive_mounts = vec![fixture.path("scratch")];
+            if role == RuntimeReach::Agent {
+                spec.filesystem.exec.push(fixture.path("scratch"));
+            }
+            let boundary = fixture
+                .try_translate_full(&spec, table, role, EgressMode::Gateway)
+                .unwrap();
+            assert_eq!(boundary._receiving_mounts.len(), 1);
+            assert_eq!(
+                boundary._receiving_mounts[0].resolved_path(),
+                fixture.path("scratch")
+            );
+            spec.filesystem.write.clear();
+            let refusal = fixture
+                .try_translate_full(&spec, table, role, EgressMode::Gateway)
+                .err()
+                .expect("a selected read-only directory is incompatible")
+                .to_string();
+            assert!(
+                refusal.contains(table)
+                    && refusal.contains("`write` grant covering the whole directory"),
+                "{refusal}"
+            );
+            spec.filesystem.receive_mounts.clear();
+            fixture
+                .try_translate_full(&spec, table, role, EgressMode::Gateway)
+                .expect("ordinary read-only grants remain valid");
+        }
+    }
+
+    /// Hosted roots retain the agent's approved canonical spelling and exclude leaf selections.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hosted_mount_roots_come_only_from_the_approved_agent() {
+        let mut fixture = Fixture::new();
+        fixture.record.mcp.clear();
+        let mut agent = fixture.spec();
+        let alias = fixture.path("selected-alias");
+        std::os::unix::fs::symlink(fixture.path("scratch"), &alias).unwrap();
+        agent.filesystem.receive_mounts = vec![alias];
+        agent.filesystem.exec.push(fixture.path("scratch"));
+        fixture.record.agent = Some(agent);
+        let mut leaf = fixture.spec();
+        leaf.filesystem.exec.clear();
+        leaf.filesystem.metadata.clear();
+        leaf.filesystem.receive_mounts = vec![fixture.path("scratch")];
+        fixture.record.tool.insert("reader".to_string(), leaf);
+        let operator_home = fixture.operator.path().to_path_buf();
+        let selected = fixture.path("scratch");
+        crate::test_support::with_operator_home(&operator_home, || {
+            let approved = ApprovedReach::judge(&fixture.record, &[]).unwrap();
+            assert_eq!(approved.hosted_mount_roots(), [selected]);
+            fixture.record.agent = None;
+            let leaf_only = ApprovedReach::judge(&fixture.record, &[]).unwrap();
+            assert!(leaf_only.hosted_mount_roots().is_empty());
+        });
     }
 }

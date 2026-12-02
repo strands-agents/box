@@ -15,6 +15,9 @@ use crate::schema::{SCHEMA_SRC, cedar_identifier, mcp_action_namespace};
 const SCHEMA_STUB: &str = include_str!("../schema/mcp.cedarschema");
 const SCHEMA_STUB_NAMESPACE: &str = "Server";
 
+/// A generated record whose undeclared input fields are opaque to policy.
+pub(crate) const OPEN_RECORD_ANNOTATION: &str = "box_open_record";
+
 #[derive(Debug)]
 struct GeneratedShape {
     namespaces: Vec<Option<String>>,
@@ -289,8 +292,19 @@ fn generate_from_tools(server: &str, tools_list: &str) -> Result<String, McpSche
     // *entity* and a JSON `number` to an opaque `Number` entity — neither of which the raw value a
     // tool call carries can satisfy, so the request fails schema conformance. See `lower_arg_types`.
     let tools_with_output = tools_declaring_output(tools_list);
-    let compatible_tools_list = make_unsupported_schema_references_opaque(tools_list);
+    let compatible_tools_list =
+        make_unsupported_schema_references_opaque(tools_list).map_err(|reason| {
+            McpSchemaError::Generate {
+                server: server.to_string(),
+                reason: reason.to_string(),
+            }
+        })?;
     let tools_list = lower_arg_types(&compatible_tools_list);
+    let (tools_list, open_record_marker) =
+        mark_open_records(&tools_list).map_err(|reason| McpSchemaError::Generate {
+            server: server.to_string(),
+            reason: reason.to_string(),
+        })?;
     let (tools_list, argument_names) = identify_arguments(&tools_list);
     let description = ServerDescription::from_json_str(&tools_list).map_err(|source| {
         McpSchemaError::Description {
@@ -405,6 +419,7 @@ fn generate_from_tools(server: &str, tools_list: &str) -> Result<String, McpSche
                 reason,
             }
         })?;
+        annotate_open_records(&mut definition_value, &open_record_marker);
         finish_namespace(
             &mut definition_value,
             &server_namespace,
@@ -744,6 +759,150 @@ fn lower_arg_types(tools_list: &str) -> String {
     value.to_string()
 }
 
+/// Carry input object openness through the generator with a collision-free temporary property.
+fn mark_open_records(tools_list: &str) -> Result<(String, String), &'static str> {
+    let Ok(mut response) = serde_json::from_str::<serde_json::Value>(tools_list) else {
+        return Ok((tools_list.to_string(), String::new()));
+    };
+    let mut taken = BTreeSet::new();
+    collect_property_names(&response, &mut taken);
+    let mut marker = "boxOpenRecord".to_string();
+    while taken.contains(&marker) {
+        marker.push('_');
+    }
+    fn mark(schema: &mut serde_json::Value, marker: &str, root: bool) -> Result<(), &'static str> {
+        if root && let Some(wrapped) = schema.get_mut("json") {
+            return mark(wrapped, marker, true);
+        }
+        let Some(object) = schema.as_object_mut() else {
+            return Ok(());
+        };
+        // The SDK ignores sibling constraints on these wrappers, so projection could open them.
+        if !root
+            && !object.contains_key("type")
+            && object.get("additionalProperties") == Some(&serde_json::Value::Bool(false))
+            && ["$ref", "anyOf", "oneOf"]
+                .iter()
+                .any(|key| object.contains_key(*key))
+        {
+            return Err(
+                "additionalProperties: false on an untyped $ref, anyOf, or oneOf wrapper is \
+                 unsupported; put the restriction on the object schema",
+            );
+        }
+        let is_object = root
+            || object.get("type").is_some_and(|ty| {
+                ty == "object"
+                    || ty
+                        .as_array()
+                        .is_some_and(|types| types.iter().any(|ty| ty == "object"))
+            });
+        if is_object && object.get("additionalProperties") != Some(&serde_json::Value::Bool(false))
+        {
+            // Dynamic keys cannot be named by typed policy; their declared siblings still can.
+            if object
+                .get("additionalProperties")
+                .is_some_and(serde_json::Value::is_object)
+            {
+                object.remove("additionalProperties");
+            }
+            if let Some(properties) = object
+                .entry("properties")
+                .or_insert_with(|| serde_json::json!({}))
+                .as_object_mut()
+            {
+                properties.insert(marker.to_string(), serde_json::json!({"type": "boolean"}));
+            }
+        }
+        for (key, child) in object.iter_mut() {
+            match key.as_str() {
+                "properties" | "$defs" => {
+                    if let Some(schemas) = child.as_object_mut() {
+                        for schema in schemas.values_mut() {
+                            mark(schema, marker, false)?;
+                        }
+                    }
+                }
+                _ if SCHEMA_KEYWORDS.contains(&key.as_str()) => {
+                    if let Some(schemas) = child.as_array_mut() {
+                        for schema in schemas {
+                            mark(schema, marker, false)?;
+                        }
+                    } else {
+                        mark(child, marker, false)?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+    let tools = match &mut response {
+        serde_json::Value::Object(object) => match object.get_mut("result") {
+            Some(serde_json::Value::Object(result)) => {
+                if let Some(definitions) = result
+                    .get_mut("$defs")
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    for schema in definitions.values_mut() {
+                        mark(schema, &marker, false)?;
+                    }
+                }
+                result
+                    .get_mut("tools")
+                    .and_then(serde_json::Value::as_array_mut)
+                    .map(|tools| tools.iter_mut().collect::<Vec<_>>())
+                    .unwrap_or_default()
+            }
+            Some(_) => Vec::new(),
+            None => vec![&mut response],
+        },
+        serde_json::Value::Array(tools) => tools.iter_mut().collect(),
+        _ => Vec::new(),
+    };
+    for tool in tools {
+        let Some(tool) = tool.as_object_mut() else {
+            continue;
+        };
+        let input = if tool.contains_key("parameters") {
+            "parameters"
+        } else {
+            "inputSchema"
+        };
+        if let Some(schema) = tool.get_mut(input) {
+            mark(schema, &marker, true)?;
+        }
+        if let Some(definitions) = tool
+            .get_mut("$defs")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            for schema in definitions.values_mut() {
+                mark(schema, &marker, false)?;
+            }
+        }
+    }
+    Ok((response.to_string(), marker))
+}
+
+/// Replace the generator-only property with metadata on each open record's common type.
+fn annotate_open_records(namespace: &mut serde_json::Value, marker: &str) {
+    let Some(types) = namespace
+        .get_mut("commonTypes")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return;
+    };
+    for ty in types.values_mut() {
+        if ty
+            .get_mut("attributes")
+            .and_then(serde_json::Value::as_object_mut)
+            .is_some_and(|attributes| attributes.remove(marker).is_some())
+        {
+            ty["annotations"] = serde_json::json!({OPEN_RECORD_ANNOTATION: "true"});
+        }
+    }
+}
+
 /// Recursively lower schema nodes: remove `enum`, and lower each `type` to base types.
 fn lower_schema_node(value: &mut serde_json::Value) {
     match value {
@@ -1065,14 +1224,100 @@ pub fn compose_action_schema(generated: &[(&str, &str)]) -> Result<String, McpSc
     crate::ToolGrammars::default().compose_action_schema(generated)
 }
 
-fn make_unsupported_schema_references_opaque(tools_list: &str) -> Cow<'_, str> {
+fn make_unsupported_schema_references_opaque(
+    tools_list: &str,
+) -> Result<Cow<'_, str>, &'static str> {
     let Ok(mut response) = serde_json::from_str::<serde_json::Value>(tools_list) else {
-        return Cow::Borrowed(tools_list);
+        return Ok(Cow::Borrowed(tools_list));
     };
-    if !make_unsupported_schema_references_opaque_in(&mut response) {
-        return Cow::Borrowed(tools_list);
+    let tools = match &response {
+        serde_json::Value::Array(tools) => tools.iter().collect::<Vec<_>>(),
+        serde_json::Value::Object(object) => match object.get("result") {
+            Some(result) => result
+                .get("tools")
+                .and_then(serde_json::Value::as_array)
+                .map(|tools| tools.iter().collect())
+                .unwrap_or_default(),
+            None => vec![&response],
+        },
+        _ => Vec::new(),
+    };
+    for tool in tools {
+        let Some(input) = tool.get("parameters").or_else(|| tool.get("inputSchema")) else {
+            continue;
+        };
+        let input = input.get("json").unwrap_or(input);
+        // The SDK reads only root properties; refuse alternatives before a $ref can erase them.
+        if (input.get("anyOf").is_some() || input.get("oneOf").is_some())
+            && !root_union_preserves_fields(input)
+        {
+            return Err(
+                "root anyOf or oneOf uses unsupported alternatives; put the union in an \
+                 object property",
+            );
+        }
     }
-    Cow::Owned(response.to_string())
+    if !make_unsupported_schema_references_opaque_in(&mut response) {
+        return Ok(Cow::Borrowed(tools_list));
+    }
+    Ok(Cow::Owned(response.to_string()))
+}
+
+fn root_union_preserves_fields(input: &serde_json::Value) -> bool {
+    let Some(properties) = input
+        .get("properties")
+        .and_then(serde_json::Value::as_object)
+        .filter(|properties| !properties.is_empty())
+    else {
+        return false;
+    };
+    input.get("$ref").is_none()
+        && ["anyOf", "oneOf"].iter().all(|keyword| {
+            input.get(keyword).is_none_or(|alternatives| {
+                alternatives.as_array().is_some_and(|alternatives| {
+                    !alternatives.is_empty()
+                        && alternatives
+                            .iter()
+                            .all(|schema| is_constraint_only_schema(schema, Some(properties)))
+                })
+            })
+        })
+}
+
+fn is_constraint_only_schema(
+    schema: &serde_json::Value,
+    declared_properties: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> bool {
+    schema.as_object().is_some_and(|schema| {
+        schema
+            .iter()
+            .all(|(keyword, value)| match keyword.as_str() {
+                "required" | "minProperties" | "maxProperties" | "title" | "description"
+                | "$comment" | "const" | "enum" | "type" => true,
+                "not" => is_constraint_only_schema(value, declared_properties),
+                "properties" => value.as_object().is_some_and(|properties| {
+                    properties.iter().all(|(name, constraint)| {
+                        declared_properties
+                            .and_then(|properties| properties.get(name))
+                            .is_some_and(|declared| {
+                                // A reference or unknown type can hide sibling properties from the SDK.
+                                let nested = if declared.get("$ref").is_none()
+                                    && declared.get("type").and_then(serde_json::Value::as_str)
+                                        == Some("object")
+                                {
+                                    declared
+                                        .get("properties")
+                                        .and_then(serde_json::Value::as_object)
+                                } else {
+                                    None
+                                };
+                                is_constraint_only_schema(constraint, nested)
+                            })
+                    })
+                }),
+                _ => false,
+            })
+    })
 }
 
 fn make_unsupported_schema_references_opaque_in(value: &mut serde_json::Value) -> bool {
@@ -1888,6 +2133,26 @@ mod tests {
     }
 
     #[test]
+    fn malformed_additional_properties_are_not_erased() {
+        for additional in [
+            serde_json::json!(7),
+            serde_json::json!("invalid"),
+            serde_json::json!([]),
+        ] {
+            let tools = serde_json::json!({"result": {"tools": [{
+                "name": "send",
+                "inputSchema": {"type": "object", "properties": {
+                    "input": {"type": "object", "additionalProperties": additional}
+                }}
+            }]}});
+            assert!(
+                generate_mcp_schema("cf", &tools.to_string()).is_err(),
+                "{additional}"
+            );
+        }
+    }
+
+    #[test]
     fn an_argument_name_below_each_schema_keyword_keeps_its_exact_name() {
         let tools = serde_json::json!({"result": {"tools": [{
             "name": "send",
@@ -1913,6 +2178,7 @@ mod tests {
                     },
                     "labels": {
                         "type": "object",
+                        "properties": {"label-key": {"type": "string"}},
                         "additionalProperties": {
                             "type": "object",
                             "properties": {"label-value": {"type": "string"}}
@@ -1924,12 +2190,16 @@ mod tests {
         }]}});
         let generated =
             generate_mcp_schema("cf", &tools.to_string()).expect("the schema generates");
-        for name in ["x-name", "zone-id", "first-key", "label-value"] {
+        for name in ["x-name", "zone-id", "first-key", "label-key"] {
             assert!(
                 generated.contains(&format!("\"{name}\"?: String")),
                 "{name}\n{generated}"
             );
         }
+        assert!(
+            !generated.contains("label-value"),
+            "undeclared label contents are opaque to policy\n{generated}"
+        );
         assert!(
             generated.contains("type send_Input_x__cedar = {"),
             "an identifier that already parses keeps the type name it had before\n{generated}"
