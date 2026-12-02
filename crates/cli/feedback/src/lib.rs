@@ -249,7 +249,7 @@ pub fn create(path: &Path, value: &Value) -> io::Result<()> {
     file.write_all(value.to_string().as_bytes())
 }
 
-/// Replace the file at `path` with `value`, so a reader sees the old draft or the new one.
+/// Replace the file at `path` with `value`.
 pub fn replace(path: &Path, value: &Value) -> io::Result<()> {
     let temporary = path.with_extension("tmp");
     let _ = std::fs::remove_file(&temporary);
