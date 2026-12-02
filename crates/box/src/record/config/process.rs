@@ -522,6 +522,8 @@ mod tests {
         };
         for name in [
             "HTTPS_PROXY",
+            "YARN_HTTP_PROXY",
+            "YARN_HTTPS_PROXY",
             "NO_PROXY",
             "NODE_USE_ENV_PROXY",
             "SSL_CERT_FILE",
