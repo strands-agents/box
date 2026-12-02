@@ -223,6 +223,7 @@ fn the_list_numbers_drafts_oldest_first_and_show_prints_what_would_be_sent() {
     }
     assert_eq!(body["schema_version"], 2);
     assert_eq!(body["event_name"], "strands.feedback.report");
+    assert_eq!(body["time_unix_ms"], 2, "when the agent wrote draft 2");
     assert_eq!(attributes["strands.feedback.author"], "agent");
     assert_eq!(attributes["strands.feedback.role"], "workload");
     let fingerprint = attributes["strands.feedback.fingerprint"].as_str();
@@ -256,6 +257,8 @@ fn the_list_numbers_drafts_oldest_first_and_show_prints_what_would_be_sent() {
     assert_eq!(body["resource"]["service.version"], VERSION);
     let os = body["resource"]["os.type"].as_str().unwrap();
     assert!(os == "linux" || os == "darwin", "{os}");
+    let arch = body["resource"]["host.arch"].as_str().unwrap();
+    assert!(arch == "arm64" || arch == "amd64", "{arch}");
 
     let (ok, _, error) = home.run(&["show", "3"]);
     assert!(!ok && error.contains("no draft 3"), "{error}");
