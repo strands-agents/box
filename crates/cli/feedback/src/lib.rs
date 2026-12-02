@@ -348,7 +348,10 @@ fn known_text(raw: &Value) -> Map<String, Value> {
     ["kind", "unblocked"]
         .into_iter()
         .chain(TEXT_FIELDS.iter().map(|(name, _, _)| *name))
-        .filter_map(|name| Some((name.to_owned(), clean(raw.get(name)?.as_str()?).into())))
+        .filter_map(|name| {
+            let text = clean(raw.get(name)?.as_str()?);
+            (!text.is_empty()).then(|| (name.to_owned(), text.into()))
+        })
         .collect()
 }
 
@@ -453,9 +456,14 @@ pub fn ingest(
             }
             Err(_) => {
                 let mut kept = known_text(&raw);
+                if kept.is_empty() {
+                    done.discarded += usize::from(remove(&name));
+                    continue;
+                }
                 home_as_tilde(&mut kept, homes);
                 if !broken.insert(raw_key(&Value::Object(kept))) {
                     remove(&name);
+                    done.repeats += 1;
                     continue;
                 }
             }
@@ -959,12 +967,33 @@ mod tests {
         // The rule names the field the agent chose, so it is cleaned too.
         assert_eq!(draft["problem"], "unknown field `[2Jtoken`");
         assert_eq!(draft["report"]["tried"], "cat ~/notes.txt");
-        // The same broken report in a later run is not queued a second time.
+        // The same broken report in a later run is a repeat, and is not queued a second time.
         std::fs::write(inbox.join("b.json"), input.to_string()).unwrap();
         assert_eq!(
             ingest(&inbox, &queue, None, &homes).unwrap(),
-            Ingested::default()
+            Ingested {
+                queued: 0,
+                repeats: 1,
+                discarded: 0
+            }
         );
         assert_eq!(drafts(&queue).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_report_that_breaks_a_rule_and_keeps_no_known_text_is_discarded() {
+        let (_root, inbox, queue) = state("empty");
+        std::fs::write(inbox.join("a.json"), r#"{"token": "hunter2"}"#).unwrap();
+        std::fs::write(inbox.join("b.json"), r#"{"title": " ", "goal": 7}"#).unwrap();
+        assert_eq!(
+            ingest(&inbox, &queue, None, &[]).unwrap(),
+            Ingested {
+                queued: 0,
+                repeats: 0,
+                discarded: 2
+            }
+        );
+        assert_eq!(std::fs::read_dir(&inbox).unwrap().count(), 0);
+        assert!(drafts(&queue).unwrap().is_empty());
     }
 }

@@ -54,7 +54,7 @@ in one run, and takes those oldest first:
 | A report whose fingerprint matches a waiting draft | Removed, and that draft's `seen` goes up by one. |
 | A report whose fingerprint matches a sent report | Removed. |
 | A fourth new report in one run | Removed. |
-| A report that breaks a rule, such as a title over 80 characters or an unknown field | Queued with the rule in `problem`, and only its known text fields, cleaned and uncut. `box feedback` sends it only after an edit that passes. |
+| A report that breaks a rule, such as a title over 80 characters or an unknown field | Queued with the rule in `problem`, and only its known text fields, cleaned and uncut. `box feedback` sends it only after an edit that passes. One that keeps no known text is removed, and one whose kind and Box output match a waiting draft that broke a rule is removed as a repeat. |
 | Any other report | Checked, cleaned, and queued with the run's box ID. |
 
 Cleaning strips control characters and replaces a token that starts with a known credential
