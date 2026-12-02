@@ -127,6 +127,8 @@ fn receiver_with(
                 .unwrap();
             if body.len() >= length {
                 assert!(head.starts_with("POST /box/feedback "), "{head}");
+                let agent = concat!("user-agent: box/", env!("CARGO_PKG_VERSION"), "\r\n");
+                assert!(head.to_ascii_lowercase().contains(agent), "{head}");
                 break body.to_owned();
             }
         };

@@ -433,6 +433,7 @@ impl Launcher {
         let client = reqwest::blocking::Client::builder();
         let client = if local { client.no_proxy() } else { client };
         let response = client
+            .user_agent(concat!("box/", env!("CARGO_PKG_VERSION")))
             .timeout(Duration::from_secs(10))
             // The operator approved one address, so a redirect is an answer, never a second request.
             .redirect(reqwest::redirect::Policy::none())

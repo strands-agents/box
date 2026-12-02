@@ -111,7 +111,7 @@ prints the status and the service's `error`. The address has no default in this 
 `send` stops when `BOX_FEEDBACK_ENDPOINT` is not set. It takes an `https` URL, or an `http` URL on
 this machine for a local receiver. `box` follows no redirect: the operator approved one address,
 so a redirect is an answer and the draft stays. A plain `http` address is on this machine, so `box`
-uses no proxy for it.
+uses no proxy for it. The request's `User-Agent` is `box/` and the version in `service.version`.
 
 `box feedback edit` starts the operator's editor with `sh -c`, outside `Host::command`, because an
 editor needs the terminal.
