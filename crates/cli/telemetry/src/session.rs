@@ -24,6 +24,7 @@ pub struct Session {
 
 enum Command {
     Observe(Box<Observation>),
+    CoreFailureCode(&'static str),
     Finish(Instant, ExitOutcome, Option<Instant>),
 }
 
@@ -31,9 +32,8 @@ struct Observation {
     journal: Journal,
     interval: DecisionInterval,
     next: Instant,
+    /// `Confirmed` once Core recorded that the workload started, which ends startup.
     launch: LaunchOutcome,
-    /// Whether Core recorded that the workload started, which ends startup.
-    workload_started: bool,
     core_outcome: Option<CoreOutcome>,
 }
 
@@ -104,6 +104,12 @@ impl Session {
         }
     }
 
+    /// Report the message code of the failure that ended Core's run, such as `B0114`, or
+    /// `uncoded` for a Box defect. The shutdown event carries it; call it before `finish`.
+    pub fn core_failure_code(&self, code: &'static str) {
+        let _ = self.commands.send(Command::CoreFailureCode(code));
+    }
+
     /// Observe the journal while the caller retains the box's instance lock.
     pub fn observe(&mut self, journal: Journal, catalog: ActionCatalog) {
         self.observe_from(journal, catalog, Instant::now());
@@ -155,10 +161,12 @@ fn capture(
     emit: &dyn Fn(Vec<Event>, Option<Instant>),
 ) {
     let mut run_sent = false;
+    let mut core_failure_code = None;
     let mut observation: Option<Box<Observation>> = None;
     loop {
         match commands.recv_timeout(Duration::from_secs(1)) {
             Ok(Command::Observe(observed)) => observation = Some(observed),
+            Ok(Command::CoreFailureCode(code)) => core_failure_code = Some(code),
             Ok(Command::Finish(completed, exit, deadline)) => {
                 let expired = || deadline.is_some_and(|deadline| Instant::now() >= deadline);
                 if expired() {
@@ -180,7 +188,12 @@ fn capture(
                 if let Some(interval) = final_interval {
                     events.push(invocation.polling_event(interval));
                 }
-                events.push(invocation.shutdown_event(completed, exit, core_outcome));
+                events.push(invocation.shutdown_event(
+                    completed,
+                    exit,
+                    core_outcome,
+                    core_failure_code,
+                ));
                 emit(events, deadline);
                 return;
             }
@@ -188,7 +201,7 @@ fn capture(
                 if let Some(observation) = observation.as_mut() {
                     let polling = observation.tick(Instant::now());
                     let mut events = Vec::new();
-                    if !run_sent && observation.workload_started {
+                    if !run_sent && matches!(observation.launch, LaunchOutcome::Confirmed(_)) {
                         run_sent = true;
                         events.push(invocation.run_event(observation.launch));
                     }
@@ -212,21 +225,14 @@ impl Observation {
             interval: DecisionInterval::new(started, catalog),
             next: started + POLLING_INTERVAL,
             launch: LaunchOutcome::Unknown,
-            workload_started: false,
             core_outcome: None,
         }
     }
 
     fn read(&mut self) {
         self.journal.read(|record| match record {
-            Record::BoxStarted => {
-                if matches!(self.launch, LaunchOutcome::Unknown) {
-                    self.launch = LaunchOutcome::Confirmed(None);
-                }
-            }
             Record::WorkloadStarted(started_at) => {
-                if !self.workload_started {
-                    self.workload_started = true;
+                if matches!(self.launch, LaunchOutcome::Unknown) {
                     self.launch = LaunchOutcome::Confirmed(started_at);
                 }
             }
@@ -889,7 +895,7 @@ mod tests {
     }
 
     #[test]
-    fn a_box_whose_workload_never_starts_sends_its_run_at_completion_without_latency() {
+    fn a_box_whose_workload_never_starts_sends_its_run_at_completion_without_launch_or_latency() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("records.jsonl");
         let (mut session, events) = capture(LaunchOutcome::Unknown);
@@ -904,7 +910,7 @@ mod tests {
         let event = events.try_recv().unwrap();
         assert_eq!(
             event["data"],
-            json!({"box_launched":true,"failure_reason":null,"startup_latency_ms":null})
+            json!({"box_launched":null,"failure_reason":null,"startup_latency_ms":null})
         );
         assert_empty_polling(&events);
         assert_shutdown(&events, &event, "nonzero", Some("refused"));

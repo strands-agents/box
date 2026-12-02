@@ -11,6 +11,197 @@ impl BoxError {
     pub(crate) fn is_not_running(&self) -> bool {
         matches!(self.0, Internal::Daemon(DaemonError::NotRunning))
     }
+
+    /// Mark this failure as the agent's program not being installed, so its kind is
+    /// `AgentNotFound`. The message stays as it was.
+    pub(crate) fn agent_not_found(self) -> Self {
+        Self(Internal::AgentNotFound(Box::new(self.0)))
+    }
+
+    /// The message code of this refusal (docs/user/message-codes.md), or an uncoded error for a
+    /// Box defect the reader can only report.
+    pub(crate) fn code(&self) -> ::diagnostics::Kind {
+        self.0.code()
+    }
+}
+
+/// An uncoded error: a Box defect, not a cause the reader can fix.
+const DEFECT: ::diagnostics::Kind = ::diagnostics::Kind::Uncoded(::diagnostics::Severity::Error);
+
+impl Internal {
+    /// One exhaustive match, so a new variant does not compile until it has a code.
+    fn code(&self) -> ::diagnostics::Kind {
+        use ::diagnostics::Code;
+        match self {
+            Self::Config(error) => error.code(),
+            Self::Layout(error) => match error {
+                LayoutError::NoOperatorHome
+                | LayoutError::UnsafeDirectory { .. }
+                | LayoutError::Remove { .. }
+                | LayoutError::ReadDirectory { .. }
+                | LayoutError::Create { .. }
+                | LayoutError::NotADirectory { .. } => Code::B0122.into(),
+                LayoutError::NotThisBox { .. } => Code::B0105.into(),
+            },
+            Self::Daemon(error) => match error {
+                DaemonError::NotRunning
+                | DaemonError::Busy
+                | DaemonError::AlreadyRunning { .. }
+                | DaemonError::Lock { .. } => Code::B0106.into(),
+                DaemonError::LiveParse { .. } => Code::B0105.into(),
+                // Its one use refuses a directory grant that reaches the gateway's CA key.
+                DaemonError::Refused { .. } => Code::B0102.into(),
+                DaemonError::NoProxyPort => Code::B0110.into(),
+            },
+            // Whichever check noticed, the fix is to install the agent or correct its command.
+            Self::AgentNotFound(_) => Code::B0114.into(),
+            Self::Executable(error) => match error {
+                ExecutableError::NotExecutable { .. }
+                | ExecutableError::NotOnPath { .. }
+                | ExecutableError::RelativeProgram { .. }
+                | ExecutableError::NotUtf8 { .. } => Code::B0116.into(),
+            },
+            Self::Trampoline(error) => match error {
+                TrampolineError::Missing { .. }
+                | TrampolineError::NotExecutable { .. }
+                | TrampolineError::Open { .. }
+                | TrampolineError::Invalid { .. }
+                | TrampolineError::Materialize { .. } => Code::B0107.into(),
+                TrampolineError::UnsupportedPlatform { .. }
+                | TrampolineError::StatusPipe { .. }
+                | TrampolineError::StatusRead { .. }
+                | TrampolineError::SetupIncomplete => Code::B0108.into(),
+                TrampolineError::SetupFailed { stage, .. } => match stage {
+                    SetupStage::Apply => Code::B0119.into(),
+                    SetupStage::Exec => Code::B0120.into(),
+                    SetupStage::ConfigRead
+                    | SetupStage::ConfigValidation
+                    | SetupStage::TargetEnvironment => Code::B0108.into(),
+                },
+                TrampolineError::StatusProtocol { .. }
+                | TrampolineError::Environment { .. }
+                | TrampolineError::WorkloadPath { .. } => DEFECT,
+            },
+            Self::Installation(error) => match error {
+                InstallationError::Locate { .. } | InstallationError::Invalid { .. } => {
+                    Code::B0107.into()
+                }
+                InstallationError::Changed { .. } => Code::B0117.into(),
+            },
+            Self::Supervise(error) => match error {
+                SuperviseError::Spawn { .. } | SuperviseError::Native { .. } => Code::B0108.into(),
+                SuperviseError::NativeDuringRun { .. } => Code::B1003.into(),
+                SuperviseError::Callback { .. } | SuperviseError::NativeSelectionChanged => {
+                    Code::B0112.into()
+                }
+                SuperviseError::Ingress { .. } => Code::B0704.into(),
+                SuperviseError::AlsoShutdown { outcome, .. } => outcome.code(),
+                SuperviseError::NoProcessId
+                | SuperviseError::Wait { .. }
+                | SuperviseError::Signal { .. }
+                | SuperviseError::Diagnostics { .. }
+                | SuperviseError::Control { .. } => DEFECT,
+            },
+            Self::Shell(error) => match error {
+                ShellError::Missing { .. }
+                | ShellError::NotExecutable { .. }
+                | ShellError::Materialize { .. } => Code::B0107.into(),
+                ShellError::Bind { .. } | ShellError::Serve { .. } => Code::B0111.into(),
+            },
+            Self::McpSchema(error) => match error {
+                McpSchemaError::WorkingDirectory { .. }
+                | McpSchemaError::Discover { .. }
+                | McpSchemaError::Credential { .. }
+                | McpSchemaError::UnsupportedPlacement { .. }
+                | McpSchemaError::CredsdSecret { .. }
+                | McpSchemaError::Policy(_)
+                | McpSchemaError::Write { .. } => Code::B0109.into(),
+            },
+            Self::Policy(_) | Self::PolicyStaging(_) => Code::B0103.into(),
+            Self::GrammarBinding(refusal) => match refusal {
+                policy::BindingRefusal::UnreadableProgram { .. } => Code::B0116.into(),
+                policy::BindingRefusal::AnotherEngine => DEFECT,
+            },
+            Self::HistoryDisagreesWithRecord { .. } => Code::B0105.into(),
+            Self::HistoryFlush(_) => Code::P0303.into(),
+            Self::Credential(_) | Self::CredentialProjection(_) => Code::B0104.into(),
+            Self::Proxy(_) => Code::B0110.into(),
+            Self::Containment(
+                containment::ContainmentError::PathNotFound(_)
+                | containment::ContainmentError::ExpectedDirectory(_)
+                | containment::ContainmentError::ExpectedFile(_),
+            ) => Code::B0115.into(),
+            Self::Containment(_) => Code::B0108.into(),
+            Self::Telemetry(_) => Code::T0103.into(),
+            #[cfg(target_os = "linux")]
+            Self::Relay(error) => match error {
+                RelayError::ControlPair { .. }
+                | RelayError::Receive { .. }
+                | RelayError::NoDescriptor
+                | RelayError::Accept { .. } => Code::B0110.into(),
+                RelayError::Ingress(_) => Code::B0704.into(),
+            },
+            Self::McpDiscovery(error) => match error {
+                McpDiscoveryError::Thread { .. } | McpDiscoveryError::NoOutcome => {
+                    Code::B0109.into()
+                }
+            },
+            #[cfg(all(target_os = "macos", feature = "native-filesystem-policy"))]
+            Self::NativeFilesystem(error) => match error {
+                NativeFilesystemError::Runtime | NativeFilesystemError::Sdk => Code::B0121.into(),
+                NativeFilesystemError::Allocation
+                | NativeFilesystemError::Deadlines
+                | NativeFilesystemError::Subscriptions
+                | NativeFilesystemError::ExistingChildren
+                | NativeFilesystemError::Muting
+                | NativeFilesystemError::Client { .. }
+                | NativeFilesystemError::Paths { .. }
+                | NativeFilesystemError::BootstrapIdentity { .. } => Code::B0108.into(),
+                NativeFilesystemError::Shutdown { .. }
+                | NativeFilesystemError::Reply
+                | NativeFilesystemError::Sequence
+                | NativeFilesystemError::Outcome { .. }
+                | NativeFilesystemError::Panic
+                | NativeFilesystemError::Tracking => Code::B1003.into(),
+            },
+        }
+    }
+}
+
+impl ConfigError {
+    /// The message code of this refusal; one exhaustive match.
+    pub(crate) fn code(&self) -> ::diagnostics::Kind {
+        use ::diagnostics::Code;
+        match self {
+            Self::ExperimentalFeatureUnavailable { .. }
+            | Self::Contract { .. }
+            | Self::Process { .. }
+            | Self::ToolGrammar { .. }
+            | Self::ToolSelection { .. }
+            | Self::Mcp { .. }
+            | Self::Telemetry { .. }
+            | Self::Workspace { .. }
+            | Self::Read { .. }
+            | Self::Parse { .. }
+            | Self::BoxName { .. }
+            | Self::EmptyWorkload
+            | Self::SuppliedIdentity { .. }
+            | Self::RemovedKey { .. }
+            | Self::NotUtf8 { .. } => Code::B0101.into(),
+            Self::AuthorityRead { .. }
+            | Self::AuthorityChanged { .. }
+            | Self::Filesystem { .. } => Code::B0102.into(),
+            Self::PolicyRead { .. } | Self::PolicyInvalid { .. } => Code::B0103.into(),
+            Self::Credential { .. }
+            | Self::SecretSource { .. }
+            | Self::SecretFetch { .. }
+            | Self::Locator { .. } => Code::B0104.into(),
+            Self::RecordVersion { .. }
+            | Self::RecordIdentity { .. }
+            | Self::IdentityMismatch { .. } => Code::B0105.into(),
+            Self::Disclosure { .. } | Self::RecordWrite { .. } => DEFECT,
+        }
+    }
 }
 
 impl std::fmt::Display for BoxError {
@@ -42,6 +233,10 @@ pub(crate) enum Internal {
 
     #[error(transparent)]
     Daemon(#[from] DaemonError),
+
+    /// The agent's own program is not installed, which [`BoxError::agent_not_found`] marks.
+    #[error(transparent)]
+    AgentNotFound(Box<Internal>),
 
     #[error(transparent)]
     Executable(#[from] ExecutableError),
@@ -81,6 +276,10 @@ pub(crate) enum Internal {
         history: PathBuf,
         found: HistoryFound,
     },
+
+    /// The policy history could not be flushed when the box stopped.
+    #[error("{0}")]
+    HistoryFlush(policy::PolicyError),
 
     #[error("credential setup failed: {0}")]
     Credential(#[from] credentials::CredentialError),
@@ -180,6 +379,12 @@ pub(crate) enum McpSchemaError {
         "MCP server {server:?} uses credential placement {placement:?}, which schema discovery does not support"
     )]
     UnsupportedPlacement { server: String, placement: String },
+
+    #[error(
+        "MCP server {server:?} reads its secret from credsd, which `box run` reads and schema \
+         discovery does not: generate the schema from a box.toml without this server"
+    )]
+    CredsdSecret { server: String },
 
     #[error(transparent)]
     Policy(#[from] policy::McpSchemaError),
@@ -379,6 +584,11 @@ pub(crate) enum LayoutError {
 
     #[error("unsafe box directory {path}: {reason}")]
     UnsafeDirectory { path: PathBuf, reason: String },
+
+    /// The box directory holds something other than this box's valid record: a folder that is
+    /// not a box, or a record that was edited. Same text as `UnsafeDirectory`, a different cause.
+    #[error("unsafe box directory {path}: {reason}")]
+    NotThisBox { path: PathBuf, reason: String },
 
     #[error("cannot remove {path}: {source}")]
     Remove {
@@ -601,6 +811,44 @@ pub(crate) enum SuperviseError {
 
     #[error("workload process control failed: {reason}")]
     Control { reason: String },
+
+    /// A library caller's `on_ready` callback refused the run.
+    #[error("workload process control failed: on_ready callback failed: {source}")]
+    Callback { source: std::io::Error },
+
+    /// Native policy was enabled after preparation for the caller's callback.
+    #[cfg_attr(
+        not(all(target_os = "linux", feature = "native-filesystem-policy")),
+        allow(dead_code)
+    )]
+    #[error(
+        "workload process control failed: native filesystem selection changed after capability preparation; restart with native filesystem policy already enabled"
+    )]
+    NativeSelectionChanged,
+
+    /// An `[[agent.ingress]]` listener could not be bound or relayed.
+    #[error("workload process control failed: {reason}")]
+    Ingress { reason: String },
+
+    /// Native filesystem policy could not be set up or kept running.
+    #[cfg_attr(not(feature = "native-filesystem-policy"), allow(dead_code))]
+    #[error("workload process control failed: {reason}")]
+    Native { reason: String },
+
+    /// Native filesystem policy failed after the workload started, or did not stop cleanly.
+    #[cfg_attr(
+        not(all(target_os = "linux", feature = "native-filesystem-policy")),
+        allow(dead_code)
+    )]
+    #[error("workload process control failed: {reason}")]
+    NativeDuringRun { reason: String },
+
+    /// The run failed, and its shutdown failed too; the run's failure names the code.
+    #[error("workload process control failed: {outcome}; shutdown also failed: {shutdown}")]
+    AlsoShutdown {
+        outcome: Box<BoxError>,
+        shutdown: Box<BoxError>,
+    },
 }
 
 /// How far containment got before it failed.
@@ -718,6 +966,256 @@ mod tests {
                 error.to_string().contains(expected),
                 "{error} must mention {expected:?}"
             );
+        }
+    }
+
+    /// Each refusal names the code of its cause, and a Box defect names none.
+    #[test]
+    fn refusals_name_their_code() {
+        use ::diagnostics::{Code, Kind, Severity};
+        let cases: [(BoxError, Kind); 36] = [
+            (
+                SuperviseError::NativeDuringRun {
+                    reason: "native request deadline exceeded".into(),
+                }
+                .into(),
+                Code::B1003.into(),
+            ),
+            (
+                SuperviseError::Diagnostics {
+                    source: std::io::Error::other("replay"),
+                }
+                .into(),
+                Kind::Uncoded(Severity::Error),
+            ),
+            (ConfigError::EmptyWorkload.into(), Code::B0101.into()),
+            (
+                SuperviseError::Callback {
+                    source: std::io::Error::other("refused"),
+                }
+                .into(),
+                Code::B0112.into(),
+            ),
+            (
+                SuperviseError::NativeSelectionChanged.into(),
+                Code::B0112.into(),
+            ),
+            (
+                SuperviseError::Native {
+                    reason: "native filesystem selection changed after capability preparation; restart with native filesystem policy already enabled".into(),
+                }
+                .into(),
+                Code::B0108.into(),
+            ),
+            (
+                SuperviseError::Ingress {
+                    reason: "binding the ingress 127.0.0.1:8080: in use".into(),
+                }
+                .into(),
+                Code::B0704.into(),
+            ),
+            (
+                SuperviseError::AlsoShutdown {
+                    outcome: Box::new(DaemonError::NoProxyPort.into()),
+                    shutdown: Box::new(
+                        Internal::HistoryFlush(policy::PolicyError::Evaluation("full".into()))
+                            .into(),
+                    ),
+                }
+                .into(),
+                Code::B0110.into(),
+            ),
+            (
+                Internal::HistoryFlush(policy::PolicyError::Evaluation("full".into())).into(),
+                Code::P0303.into(),
+            ),
+            (
+                SuperviseError::Wait {
+                    source: std::io::Error::other("gone"),
+                }
+                .into(),
+                Kind::Uncoded(Severity::Error),
+            ),
+            (
+                ConfigError::PolicyRead {
+                    path: "policy.dw".into(),
+                    source: std::io::Error::other("gone"),
+                }
+                .into(),
+                Code::B0103.into(),
+            ),
+            (
+                Internal::Policy(policy::PolicyError::UnknownAction("x".into())).into(),
+                Code::B0103.into(),
+            ),
+            (
+                ConfigError::Credential {
+                    host: "api.example.com".into(),
+                    reason: "no locator".into(),
+                }
+                .into(),
+                Code::B0104.into(),
+            ),
+            (
+                Internal::CredentialProjection("unset".into()).into(),
+                Code::B0104.into(),
+            ),
+            (
+                Internal::HistoryDisagreesWithRecord {
+                    committed: true,
+                    history: "history".into(),
+                    found: HistoryFound::Absent,
+                }
+                .into(),
+                Code::B0105.into(),
+            ),
+            (
+                ExecutableError::NotOnPath {
+                    program: "claude".into(),
+                }
+                .into(),
+                Code::B0116.into(),
+            ),
+            (
+                BoxError::from(ExecutableError::NotOnPath {
+                    program: "claude".into(),
+                })
+                .agent_not_found(),
+                Code::B0114.into(),
+            ),
+            (
+                containment::ContainmentError::PathNotFound("/missing".into()).into(),
+                Code::B0115.into(),
+            ),
+            (LayoutError::NoOperatorHome.into(), Code::B0122.into()),
+            (
+                LayoutError::NotThisBox {
+                    path: "/box".into(),
+                    reason: "it is not empty and contains no valid private record".into(),
+                }
+                .into(),
+                Code::B0105.into(),
+            ),
+            (
+                LayoutError::UnsafeDirectory {
+                    path: "/box".into(),
+                    reason: "writable by others".into(),
+                }
+                .into(),
+                Code::B0122.into(),
+            ),
+            (
+                policy::BindingRefusal::UnreadableProgram {
+                    program_path: "/usr/bin/git".into(),
+                    reason: "denied".into(),
+                }
+                .into(),
+                Code::B0116.into(),
+            ),
+            (
+                policy::BindingRefusal::AnotherEngine.into(),
+                Kind::Uncoded(Severity::Error),
+            ),
+            (
+                InstallationError::Changed {
+                    path: "/box".into(),
+                }
+                .into(),
+                Code::B0117.into(),
+            ),
+            (
+                TrampolineError::SetupFailed {
+                    stage: SetupStage::Apply,
+                    detail: None,
+                }
+                .into(),
+                Code::B0119.into(),
+            ),
+            (
+                TrampolineError::SetupFailed {
+                    stage: SetupStage::Exec,
+                    detail: None,
+                }
+                .into(),
+                Code::B0120.into(),
+            ),
+            (
+                TrampolineError::SetupFailed {
+                    stage: SetupStage::ConfigRead,
+                    detail: None,
+                }
+                .into(),
+                Code::B0108.into(),
+            ),
+            (McpDiscoveryError::NoOutcome.into(), Code::B0109.into()),
+            (DaemonError::NoProxyPort.into(), Code::B0110.into()),
+            (
+                Internal::Telemetry(telemetry::TelemetryError::Config {
+                    reason: "no target".into(),
+                })
+                .into(),
+                Code::T0103.into(),
+            ),
+            (
+                ConfigError::Filesystem {
+                    table: "[agent]".into(),
+                    entry: "~/.ssh".into(),
+                    reason: "a credential store".into(),
+                }
+                .into(),
+                Code::B0102.into(),
+            ),
+            (
+                ConfigError::RecordVersion {
+                    found: 9,
+                    expected: 1,
+                }
+                .into(),
+                Code::B0105.into(),
+            ),
+            (
+                DaemonError::AlreadyRunning { name: "b".into() }.into(),
+                Code::B0106.into(),
+            ),
+            (
+                TrampolineError::SetupFailed {
+                    stage: SetupStage::TargetEnvironment,
+                    detail: None,
+                }
+                .into(),
+                Code::B0108.into(),
+            ),
+            (
+                ShellError::Bind {
+                    source: std::io::Error::other("in use"),
+                }
+                .into(),
+                Code::B0111.into(),
+            ),
+            (
+                TrampolineError::StatusProtocol {
+                    reason: "byte 9".into(),
+                }
+                .into(),
+                Kind::Uncoded(Severity::Error),
+            ),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(error.code(), expected, "{error}");
+        }
+        #[cfg(all(target_os = "macos", feature = "native-filesystem-policy"))]
+        for (error, expected) in [
+            (NativeFilesystemError::Runtime, Code::B0121),
+            (NativeFilesystemError::Sdk, Code::B0121),
+            (NativeFilesystemError::Allocation, Code::B0108),
+        ] {
+            let error: BoxError = error.into();
+            assert_eq!(error.code(), expected.into(), "{error}");
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let relay: BoxError = RelayError::Ingress(ingress::IngressError::NotReady).into();
+            assert_eq!(relay.code(), Code::B0704.into(), "{relay}");
         }
     }
 

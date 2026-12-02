@@ -6,7 +6,10 @@ The snapshot keeps what was collected before success or failure and stays unchan
 `strands-box-cli-telemetry` [owns collection and serialization](decisions.md#telemetry-owns-observation-and-payload-construction). The CLI passes loaded sources
 and resolved targets at the preparation steps. The fields follow the pinned schema, which the repository holds as
 [`crates/cli/telemetry/tests/fixtures/box.schema.json`](../../../crates/cli/telemetry/tests/fixtures/box.schema.json),
-copied from the telemetry service's `schema/box.schema.json` at revision `f8b2541`, and the telemetry
+copied from the telemetry service's `schema/box.schema.json` as of
+[telemetry-service#29](https://github.com/strands-agents/telemetry-service/pull/29) at `c950b808`, which adds the
+optional `shutdown` field `core_failure_code`, with its descriptions reworded to name Box and the CLI.
+The service must accept that field before a release sends it. The telemetry
 tests check each payload against it.
 The schema describes startup latency from invocation start. The CLI uses the narrower
 launch-preparation boundary below; the schema's validation rules are unchanged.
@@ -17,7 +20,7 @@ context construction and identity persistence.
 ## Delivery
 
 `Session::delivering` connects event capture to `Delivery`. Each event is one compact JSON
-`POST` to `https://telemetry.strandsagents.com/box/ping`, with
+`POST`, sent by default to `https://telemetry.strandsagents.com/box/ping`, with
 `Content-Type: application/json` and `User-Agent: box/<version>`, where `<version>` is the
 `context.box_version` the events carry. The request has no authentication header or cookies.
 The service accepts the existing envelope and returns 204. It does not deduplicate requests,
@@ -51,11 +54,15 @@ progress can finish later. The worker retains a clone of the instance lock until
 ends, even if the caller returns first. A request already in progress when the run ends can
 use the whole budget. There is no disk queue, and a crash or process exit can lose events.
 
-The `test-transport` feature replaces the service destination with
-`BOX_TEST_TELEMETRY_ENDPOINT`. It accepts only HTTP URLs with a literal loopback address
-and no credentials, and bypasses HTTP proxies. A missing or invalid value disables delivery.
-Production builds ignore the variable. The CLI dev dependency enables this feature during
-Cargo tests. CI checks, the corpus, and the nightly agent workloads build with the production
+`Delivery` reads `BOX_TEST_TELEMETRY_ENDPOINT` before choosing the destination. A present value
+must pass the [local capture URL checks](../../cli/cli.md#environment-variables); otherwise,
+delivery is disabled with no fallback to the service. Reading the raw environment value keeps
+an empty or non-UTF-8 override distinct from an absent variable. Local HTTP delivery bypasses
+proxies.
+
+When the variable is absent, ordinary builds use the service endpoint. The `test-transport`
+feature disables that default. The CLI dev dependency enables this feature during Cargo tests.
+CI checks, the corpus, and the nightly agent workloads build with the production
 transport and set `BOX_TELEMETRY=0`; downloadable trial builds send events, and so does a
 package that `Release Box` builds. Local package smoke checks use the
 [caller's installation identity](decisions.md#smoke-telemetry-follows-the-callers-identity).
@@ -116,10 +123,10 @@ diagnostic text. `ProfileMissing`, and a `ProfilePath` whose file is not found, 
 map to `unknown`.
 `NotOnHost` does not distinguish the agent from another missing host input.
 
-The current invocation's `box_started` control record with outcome `ok` confirms that the Core
-box run started. It gives `box_launched: true` and `failure_reason: null`. Core emits this
-record after its initial preparation and before workload spawn. Later workload failures do not
-reverse the launch result. An error during Core's initial preparation can leave no lifecycle
+The current invocation's `workload_started` control record with outcome `ok` confirms the
+launch. It gives `box_launched: true` and `failure_reason: null`.
+[Core's control-plane records](../../user/telemetry.md#a-control-plane-record) say when Core
+writes it. Later workload failures do not reverse the launch result. An error during Core's initial preparation can leave no lifecycle
 records.
 A nonzero Core exit does not establish a preparation failure.
 
@@ -140,7 +147,8 @@ preparation, it creates a `Session` with one invocation and the collected
 context. A preparation failure's run event goes out with shutdown, without waiting for launch
 evidence. Successful preparation waits for `workload_started` before it sends the run event. A
 run whose workload never starts sends it with shutdown.
-If observation ends without that evidence, the session emits `null` for all three run fields.
+If observation ends without that evidence, the session emits `null` for all three run fields,
+including when Core refused the run after `box_started`.
 Preparation failures also give `startup_latency_ms: null`. Every field is required; unavailable
 values serialize as `null`.
 Missing records alone do not establish that no box started.
@@ -159,7 +167,7 @@ new record. The reader retains partial lines appended after the boundary until t
 
 Lifecycle observation accepts only `strands-box.control` logs with the Core service and source
 attributes.
-It reads `box_started` and `workload_started` with outcome `ok`, and `box_stopped` with outcome
+It reads `workload_started` with outcome `ok`, and `box_stopped` with outcome
 `ok` or `refused`.
 Old records and relayed agent records cannot supply evidence for this invocation. Missing or
 unreadable records leave the corresponding observations unknown.
@@ -200,8 +208,17 @@ The event contains no raw refusal reason.
 | `zero` or `nonzero` | `null` | The CLI result is known; Core's stop outcome is unavailable. |
 
 The schema permits `zero` with `refused`, but the current Core error path produces a
-nonzero CLI result. These fields do not expose a workload exit code, signal, or specific Core
-error category.
+nonzero CLI result. These fields do not expose a workload exit code or signal.
+
+`core_failure_code` names the failure that ended Core's run, by its
+[message code](../../user/message-codes.md), such as `B0114`, or `uncoded` for a Box defect.
+`Launch::run_with_telemetry` passes a `strands_box::run_events` sender to Core, reads the one
+`RunEvent::Refused` after Core returns, and hands its code to `Session::core_failure_code` before
+`finish`. The code is the one Core's stderr line prints. It arrives even when Core fails before it
+opens telemetry, where `core_outcome` is `null`. It is `null` when Core reports no failure: the
+run succeeded, the workload exited nonzero, or the CLI failed before Core ran.
+The CLI always sends the field, but the schema does not require it, so shutdown events from
+released CLIs that lack it still validate.
 
 The shutdown event retains the invocation's IDs and context. A crash or force-kill can prevent
 it. Its absence does not establish a crash, and its exit outcome does not establish that the
