@@ -1,5 +1,6 @@
 //! Load-time judgement of the path, program, host, and address literals a rule compares.
 
+use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 
@@ -190,9 +191,9 @@ pub(crate) fn judge_naming(
         let est = policy.to_json().map_err(|error| {
             PolicyError::Schema(format!("{rule} cannot be inspected at load: {error}"))
         })?;
-        let mut comparisons = Vec::new();
-        collect(&est["conditions"], &mut comparisons);
-        for (attribute, comparison) in comparisons {
+        let mut found = Collected::default();
+        collect(&est["conditions"], &mut found);
+        for (attribute, comparison) in found.comparisons {
             let Some(checks) = scope.checks(&attribute) else {
                 continue;
             };
@@ -222,6 +223,19 @@ pub(crate) fn judge_naming(
                     });
                 }
             }
+        }
+        if let Some(attribute) = unjudged_read(&scope, &est["conditions"], &found.judged) {
+            let text = format!(
+                "{rule} reads context.input.{attribute} in a condition whose spelling cannot be \
+                 judged, so a literal no decision can equal would load unnoticed; compare it \
+                 with a string literal using ==, !=, or like, or a set of literals using \
+                 .contains, .containsAny, or .containsAll"
+            );
+            let rules = rule_of(policy.id().as_ref()).into_iter().collect();
+            return Err(Refused::new(
+                PolicyError::UnsupportedClause(text.clone()),
+                vec![crate::check::Finding::new(text).with_rules(rules)],
+            ));
         }
     }
     Ok(warnings)
@@ -1083,37 +1097,107 @@ pub(crate) fn rule_name(policy: &Policy) -> String {
     }
 }
 
+/// What [`collect`] read out of one rule's conditions.
+#[derive(Default)]
+struct Collected {
+    comparisons: Vec<(String, Comparison)>,
+    /// The reads of a checked attribute that a recognised shape accounts for, by node address.
+    judged: HashSet<*const Value>,
+}
+
 /// Every comparison of `context.input.<attribute>` with a literal, anywhere in `node`.
-fn collect(node: &Value, out: &mut Vec<(String, Comparison)>) {
+///
+/// A record or a set around both operands is the comparison it wraps: records compare field by
+/// field, and a set holds the attribute when any of its members equals the literal. `contains`,
+/// `containsAny`, and `containsAll` compare each member of the set they are called on with each
+/// member they are given.
+fn collect(node: &Value, out: &mut Collected) {
     match node {
         Value::Array(items) => items.iter().for_each(|item| collect(item, out)),
         Value::Object(fields) => {
             if let Some(operands) = fields.get("==") {
-                for (side, other) in [("left", "right"), ("right", "left")] {
-                    if let Some(attribute) = input_attribute(&operands[side])
-                        && let Some(literal) = string_value(&operands[other])
-                    {
-                        out.push((attribute, Comparison::Equals(literal)));
-                    }
-                }
+                compare(&operands["left"], &operands["right"], out);
             }
             if let Some(operands) = fields.get("like")
                 && let Some(attribute) = input_attribute(&operands["left"])
                 && let Some(elements) = pattern_elements(&operands["pattern"])
             {
-                out.push((attribute, Comparison::Like(elements)));
+                out.judged.insert(std::ptr::from_ref(&operands["left"]));
+                out.comparisons
+                    .push((attribute, Comparison::Like(elements)));
             }
-            if let Some(operands) = fields.get("contains")
-                && let Some(attribute) = input_attribute(&operands["right"])
-                && let Some(Value::Array(members)) = operands["left"].get("Set")
-            {
-                for literal in members.iter().filter_map(string_value) {
-                    out.push((attribute.clone(), Comparison::Equals(literal)));
+            if let Some(operands) = fields.get("contains") {
+                for member in set_members(&operands["left"]) {
+                    compare(member, &operands["right"], out);
+                }
+            }
+            for method in ["containsAny", "containsAll"] {
+                if let Some(operands) = fields.get(method) {
+                    for member in set_members(&operands["left"]) {
+                        for other in set_members(&operands["right"]) {
+                            compare(member, other, out);
+                        }
+                    }
                 }
             }
             fields.values().for_each(|value| collect(value, out));
         }
         _ => {}
+    }
+}
+
+/// Collect what equating `left` with `right` compares, looking through matching records and sets.
+fn compare(left: &Value, right: &Value, out: &mut Collected) {
+    for (side, other) in [(left, right), (right, left)] {
+        if let Some(attribute) = input_attribute(side)
+            && let Some(literal) = string_value(other)
+        {
+            out.judged.insert(std::ptr::from_ref(side));
+            out.comparisons
+                .push((attribute, Comparison::Equals(literal)));
+        }
+    }
+    if let (Some(Value::Object(left_fields)), Some(Value::Object(right_fields))) =
+        (left.get("Record"), right.get("Record"))
+    {
+        for (name, left_value) in left_fields {
+            if let Some(right_value) = right_fields.get(name) {
+                compare(left_value, right_value, out);
+            }
+        }
+    }
+    for left_member in set_members(left) {
+        for right_member in set_members(right) {
+            compare(left_member, right_member, out);
+        }
+    }
+}
+
+/// The members of a set literal, or none for any other expression.
+fn set_members(node: &Value) -> &[Value] {
+    node.get("Set")
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice)
+}
+
+/// The first checked attribute `scope` judges that `node` reads where no recognised shape accounts
+/// for the read, or `None` when every read is accounted for.
+fn unjudged_read(scope: &Scope, node: &Value, judged: &HashSet<*const Value>) -> Option<String> {
+    match node {
+        Value::Array(items) => items
+            .iter()
+            .find_map(|item| unjudged_read(scope, item, judged)),
+        Value::Object(fields) => {
+            if let Some(attribute) = input_attribute(node) {
+                return (scope.checks(&attribute).is_some()
+                    && !judged.contains(&std::ptr::from_ref(node)))
+                .then_some(attribute);
+            }
+            fields
+                .values()
+                .find_map(|value| unjudged_read(scope, value, judged))
+        }
+        _ => None,
     }
 }
 
@@ -2345,6 +2429,57 @@ mod tests {
         }
     }
 
+    /// The shapes that wrap the attribute or the literal reach the same judgement as a bare `==`.
+    #[test]
+    fn a_wrapped_comparison_and_each_set_method_judge_the_literal() {
+        for condition in [
+            r#"{p: context.input.path} == {p: "/Users/me/x"}"#,
+            r#"{p: "/Users/me/x"} == {p: context.input.path}"#,
+            r#"{p: context.input.path, q: 1} == {p: "/Users/me/x", q: 1}"#,
+            r#"{outer: {p: context.input.path}} == {outer: {p: "/Users/me/x"}}"#,
+            r#"[context.input.path] == ["/Users/me/x"]"#,
+            r#"["/Users/me/x"] == [context.input.path]"#,
+            r#"[context.input.path, "~/y"] == ["~/y", "/Users/me/x"]"#,
+            r#"[{p: context.input.path}] == [{p: "/Users/me/x"}]"#,
+            r#"[context.input.path].contains("/Users/me/x")"#,
+            r#"[context.input.path].containsAny(["/Users/me/x"])"#,
+            r#"[context.input.path].containsAny(["~/y", "/Users/me/x"])"#,
+            r#"["/Users/me/x"].containsAny([context.input.path])"#,
+            r#"[context.input.path].containsAll(["/Users/me/x"])"#,
+            r#"["/Users/me/x"].containsAll([context.input.path])"#,
+            r#"["/Users/me/x", "~/y"].contains(context.input.path)"#,
+        ] {
+            let policies = parsed(&format!(
+                r#"forbid(principal, action == Box::Action::"fs:read", resource)
+                when {{ {condition} }};"#
+            ));
+            let error = judge(&policies, &anchored()).unwrap_err().to_string();
+            assert!(error.contains("write \"~/x\""), "{condition}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_wrapped_comparison_of_a_sound_literal_loads() {
+        for condition in [
+            r#"{p: context.input.path} == {p: "~/x"}"#,
+            r#"[context.input.path] == ["/etc/hosts"]"#,
+            r#"[context.input.path].contains("~/x")"#,
+            r#"[context.input.path].containsAny(["~/x", "/etc/hosts"])"#,
+            r#"["~/x"].containsAll([context.input.path])"#,
+            // Neither side names the attribute, so no literal is compared with a reported path.
+            r#"{p: "/Users/me/x"} == {p: "/Users/me/x"}"#,
+        ] {
+            let policies = parsed(&format!(
+                r#"forbid(principal, action == Box::Action::"fs:read", resource)
+                when {{ {condition} }};"#
+            ));
+            assert!(
+                judge(&policies, &anchored()).is_ok(),
+                "{condition} compares a spelling a decision reads"
+            );
+        }
+    }
+
     /// Off macOS `/System/Volumes/Data/…` is an ordinary directory beside the home, not the home,
     /// so a literal spelled through it is not refused and `~/…` never stands for it.
     #[test]
@@ -2389,5 +2524,76 @@ mod tests {
             .with_firmlink_alias(true)
             .homes();
         assert_eq!(lookalike.len(), 2, "{lookalike:?}");
+    }
+
+    /// A rule that reads a judged attribute in a shape the judge does not model is refused, so a
+    /// shape added to the language later is a startup refusal and not a silent dead rule.
+    #[test]
+    fn a_read_of_a_path_attribute_in_a_shape_the_judge_cannot_read_is_refused() {
+        for condition in [
+            r#"context.input.path == (if context.input has operation then "/Users/me/x" else "~/y")"#,
+            r#"context.input.path == context.input.path"#,
+            r#"[context.input.path, context.input.path].contains(context.input.path)"#,
+            r#"[context.input.path] == [context.input.path]"#,
+        ] {
+            let policies = parsed(&format!(
+                r#"@id("opaque")
+                forbid(principal, action == Box::Action::"fs:read", resource)
+                when {{ {condition} }};"#
+            ));
+            let error = judge(&policies, &anchored()).unwrap_err().to_string();
+            assert!(
+                error.contains("rule @id(\"opaque\") reads context.input.path"),
+                "{condition}: {error}"
+            );
+            assert!(error.contains("cannot be judged"), "{condition}: {error}");
+        }
+    }
+
+    /// The fail-closed refusal names the shapes the judge reads, so the operator can respell.
+    #[test]
+    fn the_fail_closed_refusal_names_the_attribute_the_rule_reads() {
+        let policies = parsed(
+            r#"permit(principal, action == Box::Action::"shell:spawn", resource)
+            when { context.input.program_path == context.input.program };"#,
+        );
+        let error = judge(&policies, &anchored()).unwrap_err().to_string();
+        assert!(
+            error.contains("reads context.input.program_path"),
+            "{error}"
+        );
+    }
+
+    /// Every use of an attribute the judge accounts for, or that decides nothing about a spelling,
+    /// still loads.
+    #[test]
+    fn a_read_the_judge_accounts_for_or_cannot_misjudge_loads() {
+        for condition in [
+            r#"context.input has path && context.input.path == "~/x""#,
+            r#"!(context.input.path == "~/x")"#,
+            r#"context.input.path like "~/*" && !(context.input.path like "~/.ssh/*")"#,
+            r#"context.input.path == "~/x" || context.input.path == "~/y""#,
+            r#"if context.input.operation == Box::FsReadOperation::"read_content" then context.input.path like "~/*" else false"#,
+            r#"context.input.operation == Box::FsReadOperation::"read_content""#,
+        ] {
+            let policies = parsed(&format!(
+                r#"forbid(principal, action == Box::Action::"fs:read", resource)
+                when {{ {condition} }};"#
+            ));
+            assert!(
+                judge(&policies, &anchored()).is_ok(),
+                "{condition} must load"
+            );
+        }
+    }
+
+    /// The attribute of another family is not judged, so a read of it is not an unjudged read.
+    #[test]
+    fn a_network_rule_reading_a_url_path_is_not_an_unjudged_read() {
+        let policies = parsed(
+            r#"permit(principal, action == Box::Action::"http:request", resource)
+            when { context.input.path == context.input.method };"#,
+        );
+        assert!(judge(&policies, &anchored()).is_ok());
     }
 }
