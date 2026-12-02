@@ -180,7 +180,8 @@ fn the_list_numbers_drafts_oldest_first_and_show_prints_what_would_be_sent() {
     }
     assert_eq!(body["schema_version"], 2);
     assert_eq!(body["event_name"], "strands.feedback.report");
-    assert_eq!(attributes["strands.feedback.source"], "agent");
+    assert_eq!(attributes["strands.feedback.author"], "agent");
+    assert_eq!(attributes["strands.feedback.role"], "workload");
     let fingerprint = attributes["strands.feedback.fingerprint"].as_str();
     assert_eq!(fingerprint.unwrap().len(), 16);
     // The report carries an ID of its own, made once, and never the one that telemetry sends.

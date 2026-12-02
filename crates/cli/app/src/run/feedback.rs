@@ -225,7 +225,8 @@ impl Launcher {
             other => other,
         };
         let mut attributes = Map::new();
-        attributes.insert("strands.feedback.source".into(), "agent".into());
+        attributes.insert("strands.feedback.author".into(), "agent".into());
+        attributes.insert("strands.feedback.role".into(), "workload".into());
         attributes.insert(
             "strands.feedback.fingerprint".into(),
             fingerprint(&report).into(),
