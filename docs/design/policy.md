@@ -309,15 +309,9 @@ with the old directory. Box batches history writes.*
 <a id="periodic-persistence-by-default"></a>
 ### Periodic persistence
 
-Dogwood checks for 1,000 pending events or one second of pending history at each
-submission. Reaching either threshold triggers a flush. Box also starts a separate
-one-second timer to flush history while idle. See the [operator guide](../user/policy.md#history-persistence-and-process-crashes)
-for the effect on builds that previously persisted each event.
-
-A process crash before a successful flush can lose recent requests and outcomes.
-After restart, a history rule can therefore see fewer events and admit additional
-requests under a count-based limit. The timer flushes while Box is idle, but its
-one-second interval is a polling cadence, not a maximum persistence delay.
+Hosted Box selects periodic persistence and owns the timer that saves idle history.
+The [operator guide](../user/policy.md#history-persistence-and-process-crashes) describes
+the flush thresholds, the crash-recovery window, and migration from per-event builds.
 
 After successful startup, explicit hosted shutdown stops and joins event producers before stopping the timer and
 flushing the remaining history. A recorded timer failure stops the workload, and a final

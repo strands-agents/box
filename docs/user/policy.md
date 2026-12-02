@@ -521,10 +521,9 @@ credentials you care about.
 ## History persistence and process crashes
 
 Box batches policy-history writes in every build. Accepted events affect decisions during
-the run before those events necessarily reach disk. The engine checks persistence
-thresholds of 1,000 events or one second when an event arrives. A separate one-second
-timer also persists pending history while Box is idle. This interval is a polling
-target, not a maximum persistence delay.
+the run before those events necessarily reach disk. On each submission, Dogwood flushes if 1,000 events are pending or the oldest
+pending event has waited at least one second. A separate timer attempts a flush every
+second, including while Box is idle. A delayed or failed flush can leave older events pending.
 
 If the box's trusted process crashes or is killed before a completed flush, recent
 requests and outcomes can be lost. After restart, a count-based limit can admit

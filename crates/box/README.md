@@ -320,13 +320,9 @@ destination allowlist exists beside it.
 
 Box batches policy-history writes in every build, including `--no-default-features` builds.
 
-Box selects thresholds of 1,000 events or one second, checked when an event arrives,
-and owns a separate one-second timer that also flushes while Box is idle. One second
-is a polling target, not a maximum persistence delay. A process crash before a
-completed flush can lose recent requests and outcomes. After restart, a count-based
-limit can admit requests that the missing events would have denied.
-See the [operator guide](../../docs/user/policy.md#history-persistence-and-process-crashes)
-for the impact on builds that previously persisted each event.
+The [operator guide](../../docs/user/policy.md#history-persistence-and-process-crashes)
+gives the flush thresholds, explains which events a crash can lose, and describes the
+impact on builds that previously persisted each event.
 
 After successful startup, explicit shutdown first stops the workload, closes policy reload and discovery admission,
 and joins the broker, discovery, native monitoring, and gateway connection workers.

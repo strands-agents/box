@@ -1050,12 +1050,10 @@ excludes checkpoint, rewind, branch, tamper evidence, an audit record, atomic co
 external effect, and any history shared between boxes.
 
 Hosted `run` selects Dogwood's periodic persistence and starts a timer on the same engine.
-The engine checks thresholds of 1,000 events or one second when an event arrives. The timer
-also attempts a flush each second while Box is idle. A process crash can lose requests and outcomes
-since the last successful flush. After restart, a history rule can admit requests that those missing
-events would have denied. The timer's interval is a
-polling cadence, not a maximum persistence delay. After successful startup, explicit hosted
-shutdown stops the workload and
+The [operator guide](../user/policy.md#history-persistence-and-process-crashes) specifies the flush
+thresholds. Box accepts the loss of requests and outcomes since the last successful flush. After
+restart, a rule can admit requests that those missing events would have denied. After successful
+startup, explicit hosted shutdown stops the workload and
 joins the broker, discovery, native monitoring, and gateway connection workers before stopping
 the timer and performing its final flush. Gateway shutdown interrupts client sockets and joins
 workers after their existing outcome handling finishes. Recorded timer

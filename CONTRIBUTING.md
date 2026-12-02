@@ -93,23 +93,17 @@ Notes on the test suites:
 
 ### History persistence
 
-Box batches history in default builds and builds with `--no-default-features`. On Linux x86-64,
-Linux ARM64, and macOS, continuous integration checks crash recovery in the default build. It
-also checks that the idle timer and clean shutdown save pending history with default features disabled.
+Box batches history in every build. The default and `--no-default-features` commands
+currently select the same features. Continuous integration checks crash recovery,
+idle writes, and clean shutdown on Linux x86-64, Linux ARM64, and macOS.
 
-To check crash recovery, build the binaries and run the killed-process tests:
+To run the history checks locally:
 
 ```sh
 cargo build --locked -p strands-box -p strands-box-containment --bins
 cargo test --locked -p strands-box --test box_killed_run -- --show-output
+cargo test --locked -p strands-box --lib run::hosted::tests::hosted_ -- --show-output
 cargo test --locked -p strands-box-policy --test idle_history_flush
-```
-
-To check idle and shutdown writes with default features disabled:
-
-```sh
-cargo build --locked -p strands-box -p strands-box-containment --bins --no-default-features
-cargo test --locked -p strands-box --no-default-features --lib run::hosted::tests::hosted_ -- --show-output
 ```
 
 On Linux, follow the namespace and launcher-image setup in the

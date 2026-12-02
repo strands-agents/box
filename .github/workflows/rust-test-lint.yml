@@ -235,16 +235,11 @@ jobs:
       - name: Check the native filesystem test package (macOS only)
         if: ${{ !cancelled() && matrix.os == 'macos-latest' && matrix.part == 'others' && inputs.filter == '' }}
         run: |
+          cargo test --locked -p strands-box --test macos_file_enforcement
           cargo test --manifest-path test-native-filesystem/Cargo.toml --locked --no-run
           cargo test --manifest-path test-native-filesystem/Cargo.toml --locked --test bridge -- --nocapture
           cargo fmt --manifest-path test-native-filesystem/Cargo.toml --check
           cargo clippy --manifest-path test-native-filesystem/Cargo.toml --locked --all-targets --all-features -- -D warnings
-
-      - name: Test native startup without native enforcement in default and no-default-features builds (macOS only)
-        if: ${{ !cancelled() && matrix.os == 'macos-latest' && matrix.part == 'others' && inputs.filter == '' }}
-        run: |
-          cargo test --locked -p strands-box --test macos_file_enforcement
-          cargo test --locked -p strands-box --no-default-features --test macos_file_enforcement
 
       - name: Test signed receipt checker (macOS only)
         if: ${{ !cancelled() && matrix.os == 'macos-latest' && matrix.part == 'others' && inputs.filter == '' }}
@@ -264,8 +259,7 @@ jobs:
           echo "Native startup-refusal tests, the native test package, and the receipt checker passed. The adapter and configuration tests run in Unit Tests (box, macos-latest). The full signed native enforcement suite did not run." >> "$GITHUB_STEP_SUMMARY"
           echo "Signed receipt freshness: ${RECEIPT_OUTCOME} (informational only)." >> "$GITHUB_STEP_SUMMARY"
 
-      # Both builds batch history. Exercise crash recovery in the default build and the
-      # idle and shutdown flushes with default features disabled, apart from the all-feature tests.
+      # Exercise crash recovery and the history worker in the standard build.
       - name: "History persistence (default): build Box and launcher binaries"
         id: history_default_build
         if: ${{ !cancelled() && matrix.part == 'others' && inputs.filter == '' }}
@@ -312,39 +306,26 @@ jobs:
               raise SystemExit("Expected one passing crash-recovery test with no ignored or filtered cases.")
           PYTHON
 
-      - name: "History persistence (no default features): build Box and launcher binaries"
-        id: history_no_defaults_build
-        if: ${{ !cancelled() && matrix.part == 'others' && inputs.filter == '' }}
-        env:
-          CARGO_INCREMENTAL: "0"
-        run: cargo build --locked -p strands-box -p strands-box-containment --bins --no-default-features
-
-      - name: "History persistence (no default features): install launcher images (Linux only)"
-        if: ${{ !cancelled() && runner.os == 'Linux' && steps.history_no_defaults_build.outcome == 'success' }}
-        run: |
-          install -m 0755 target/debug/strands-box-sock-alias target/debug/deps/strands-box-sock-alias
-          install -m 0755 target/debug/strands-box-contain-trampoline target/debug/deps/strands-box-contain-trampoline
-
-      - name: "History persistence (no default features): test idle and shutdown flushes"
-        if: ${{ !cancelled() && steps.history_no_defaults_build.outcome == 'success' }}
+      - name: "History persistence (default): test the idle history timer"
+        if: ${{ !cancelled() && steps.history_default_build.outcome == 'success' }}
         shell: bash
         env:
           CARGO_INCREMENTAL: "0"
           EXPERIMENTAL_X86_SUPPORT: ${{ runner.os == 'Linux' && runner.arch == 'X64' && 'TRUE' || '' }}
         run: |
           set -o pipefail
-          cargo test --locked -p strands-box --no-default-features --lib \
-            run::hosted::tests::hosted_ -- --show-output 2>&1 | tee no-defaults-history.log
+          cargo test --locked -p strands-box --lib \
+            run::hosted::tests::hosted_ -- --show-output 2>&1 | tee default-history.log
           python3 - <<'PYTHON'
           from pathlib import Path
           import re
 
-          output = Path("no-defaults-history.log").read_text()
+          output = Path("default-history.log").read_text()
           lines = re.sub(r"\x1b\[[0-9;]*m", "", output).splitlines()
           for name in ("hosted_idle_timer_flushes_pending_history_without_shutdown",
                        "hosted_shutdown_flushes_pending_history_without_dropping_the_engine"):
               if f"test run::hosted::tests::{name} ... ok" not in lines:
-                  raise SystemExit(f"Expected the build without default features to run and pass {name}.")
+                  raise SystemExit(f"Expected the standard build to run and pass {name}.")
           PYTHON
 
       - name: Upload history persistence output
@@ -354,7 +335,7 @@ jobs:
           name: history-persistence-${{ matrix.os }}
           path: |
             crash-recovery-default.log
-            no-defaults-history.log
+            default-history.log
           if-no-files-found: warn
 
   # The deterministic containment suite (test-integ/) on macOS: the macOS leg of
