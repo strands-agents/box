@@ -103,7 +103,7 @@ The service is outside this repository. `box` expects `POST` of the body above a
 answer: `202` moves the draft to `sent/` with the `id` that the answer holds, and any other status keeps the draft and
 prints the status and the service's `error`. The address has no default in this version, so
 `send` stops when `BOX_FEEDBACK_ENDPOINT` is not set. It takes an `https` URL, or an `http` URL on
-this machine for a local receiver. `box` follows no redirect: the operator approved one address,
+this machine for a local receiver, and refuses one that holds a user name or password. `box` follows no redirect: the operator approved one address,
 so a redirect is an answer and the draft stays. A plain `http` address is on this machine, so `box`
 uses no proxy for it. The request's `User-Agent` is `box/` and the version in `service.version`.
 

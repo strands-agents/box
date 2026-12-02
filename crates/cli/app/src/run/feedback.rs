@@ -101,16 +101,16 @@ fn plain(table: &Value, name: &str, limit: usize) -> String {
         .collect()
 }
 
-/// Whether reports may go to `endpoint`: `https` anywhere, `http` only on this machine.
-fn allowed_endpoint(endpoint: &str) -> bool {
-    let Ok(url) = reqwest::Url::parse(endpoint) else {
-        return false;
-    };
-    match url.scheme() {
+/// The address `endpoint` spells, when reports may go to it: `https` anywhere, `http` only on this
+/// machine, and no user name or password.
+fn allowed_endpoint(endpoint: &str) -> Option<reqwest::Url> {
+    let url = reqwest::Url::parse(endpoint).ok()?;
+    let allowed = match url.scheme() {
         "https" => url.host_str().is_some(),
         "http" => matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost")),
         _ => false,
-    }
+    };
+    (allowed && url.username().is_empty() && url.password().is_none()).then_some(url)
 }
 
 impl Launcher {
@@ -399,7 +399,7 @@ impl Launcher {
     }
 
     /// The address reports go to, once there is a terminal to ask on and the address is allowed.
-    fn feedback_endpoint(&self, interactive: bool) -> Result<String, Error> {
+    fn feedback_endpoint(&self, interactive: bool) -> Result<reqwest::Url, Error> {
         if !interactive {
             return Err(failed(
                 "box feedback send asks before it sends, and there is no terminal to ask on",
@@ -410,18 +410,17 @@ impl Launcher {
                 "no feedback address is set; set {ENDPOINT} to the address that takes reports"
             ))
         })?;
-        if !allowed_endpoint(&endpoint) {
-            return Err(failed(format!(
-                "{ENDPOINT} must be an https address, or an http address on this machine"
-            )));
-        }
-        Ok(endpoint)
+        allowed_endpoint(&endpoint).ok_or_else(|| {
+            failed(format!(
+                "{ENDPOINT} must be an https address, or an http address on this machine, with no user name or password"
+            ))
+        })
     }
 
     /// Send `body` for `draft`, and on success move the draft to the sent folder.
     fn feedback_post(
         &self,
-        endpoint: &str,
+        endpoint: &reqwest::Url,
         draft: &Draft,
         body: &Body,
         output: &mut impl Write,
@@ -429,7 +428,7 @@ impl Launcher {
         let kept =
             |why: String| failed(format!("the report was not sent: {why}; the draft is kept"));
         // Plain http is allowed only to this machine, so it never goes through a proxy.
-        let local = endpoint.starts_with("http://");
+        let local = endpoint.scheme() == "http";
         let client = reqwest::blocking::Client::builder();
         let client = if local { client.no_proxy() } else { client };
         let response = client
@@ -440,7 +439,7 @@ impl Launcher {
             .build()
             .and_then(|client| {
                 client
-                    .post(endpoint)
+                    .post(endpoint.as_str())
                     .header(reqwest::header::CONTENT_TYPE, "application/json")
                     .body(body.text.clone())
                     .send()

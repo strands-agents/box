@@ -330,8 +330,15 @@ fn send_refuses_without_a_terminal_an_address_or_a_safe_address() {
         !ok && error.contains("set BOX_FEEDBACK_ENDPOINT"),
         "{error}"
     );
-    let (ok, _, error) = home.send("1", Some("http://example.com/box/feedback"), "y\n");
+    // The answer is no, so a check that stops refusing an address still sends nothing to it.
+    let (ok, _, error) = home.send("1", Some("http://example.com/box/feedback"), "n\n");
     assert!(!ok && error.contains("must be an https address"), "{error}");
+    let (ok, _, error) = home.send(
+        "1",
+        Some("https://ann:secret@example.com/box/feedback"),
+        "n\n",
+    );
+    assert!(!ok && error.contains("no user name or password"), "{error}");
     assert!(home.draft(1).exists());
 }
 
@@ -602,30 +609,36 @@ fn an_edit_writes_the_home_folder_as_a_tilde() {
 
 #[test]
 fn a_report_to_this_machine_does_not_go_through_a_proxy() {
-    let home = Home::with(&["first"]);
-    let proxy = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    proxy.set_nonblocking(true).unwrap();
-    let (endpoint, bodies) = receiver(202, r#"{"id":"7c1e"}"#);
-    let mut command = home.command(&["send", "1"]);
-    command
-        .env(
-            "BOX_FEEDBACK_ENDPOINT",
-            endpoint.replace("127.0.0.1", "localhost"),
-        )
-        .env(
-            "HTTP_PROXY",
-            format!("http://{}", proxy.local_addr().unwrap()),
-        )
-        .env(
-            "http_proxy",
-            format!("http://{}", proxy.local_addr().unwrap()),
+    // A URL's scheme is the same in either case.
+    for spelling in ["http://localhost", "HTTP://localhost"] {
+        let home = Home::with(&["first"]);
+        let proxy = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        proxy.set_nonblocking(true).unwrap();
+        let (endpoint, bodies) = receiver(202, r#"{"id":"7c1e"}"#);
+        let mut command = home.command(&["send", "1"]);
+        command
+            .env(
+                "BOX_FEEDBACK_ENDPOINT",
+                endpoint.replace("http://127.0.0.1", spelling),
+            )
+            .env(
+                "HTTP_PROXY",
+                format!("http://{}", proxy.local_addr().unwrap()),
+            )
+            .env(
+                "http_proxy",
+                format!("http://{}", proxy.local_addr().unwrap()),
+            );
+        let sent = on_terminal(command, "y\n");
+        assert!(sent.0, "{spelling}: {}", sent.2);
+        bodies
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .unwrap();
+        assert!(
+            proxy.accept().is_err(),
+            "{spelling}: the report went to the proxy"
         );
-    let sent = on_terminal(command, "y\n");
-    assert!(sent.0, "{}", sent.2);
-    bodies
-        .recv_timeout(std::time::Duration::from_secs(20))
-        .unwrap();
-    assert!(proxy.accept().is_err(), "the report went to the proxy");
+    }
 }
 
 #[test]
