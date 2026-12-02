@@ -444,9 +444,9 @@ impl Launcher {
         let status = response.status();
         let answer: Value = response.json().unwrap_or_default();
         if status != reqwest::StatusCode::ACCEPTED {
-            let reason = text(&answer, "error");
+            let reason = plain(&answer, "error", 200);
             let reason = if reason.is_empty() {
-                text(&answer, "message")
+                plain(&answer, "message", 200)
             } else {
                 reason
             };

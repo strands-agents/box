@@ -424,6 +424,16 @@ fn a_refused_report_stays_in_the_queue_and_names_the_reason() {
 }
 
 #[test]
+fn a_refusal_from_the_service_cannot_write_control_characters_to_the_operators_terminal() {
+    let home = Home::with(&["first"]);
+    let (endpoint, _bodies) = receiver(400, r#"{"error":"long\u001b]0;retitled\u0007"}"#);
+    let (ok, _, error) = home.send("1", Some(&endpoint), "y\n");
+    assert!(!ok, "{error}");
+    assert!(error.contains("long]0;retitled"), "{error:?}");
+    assert!(!error.contains(['\u{1b}', '\u{7}']), "{error:?}");
+}
+
+#[test]
 fn a_draft_that_breaks_a_rule_waits_for_an_edit_before_it_can_be_sent() {
     let home = Home::with(&["fine"]);
     let mut draft = home.read(1);
