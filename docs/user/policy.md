@@ -800,8 +800,10 @@ wildcard to silence it: that widens a `permit` to the home.
 The warning clears only when the rule reaches what the pattern reaches under the home:
 
 - `like "~*"`, or `like "~/*"` together with `== "~"`.
-- The home-relative form of the pattern: `~` followed by the rest of the pattern after the home, such
-  as `like "~/.ssh/*"` beside `like "/*/.ssh/*"`.
+- Every home-relative form the warning lists: `~` followed by the rest of the pattern after the
+  home, such as `like "~/.ssh/*"` beside `like "/*/.ssh/*"`, or `like "~/*.pem"` beside
+  `like "/*.pem"`, where the wildcard reaches past the end of the home. A rule that carries only some
+  of the forms keeps the warning.
 - An `unless` clause that leaves the home out, `unless { context.input.path like "~/*" }`.
 
 A comparison with only part of what the pattern reaches, such as `like "~/project/*"` beside
@@ -827,7 +829,9 @@ policy: warning[P0104]: rule @id("deny_homes") compares context.input.path with 
 policy: warning[P0104]: rule @id("project_read") compares context.input.path with the pattern "/Users/*/project/*", which can match the operator home only in its absolute spelling; a path under the operator home is spelled ~/…, so the pattern may leave the home out. To cover what the pattern reaches under the home, also compare with like "~/project/*" in the same rule
 ```
 
-A pattern that can end at the home in more than one place lists one form for each.
+A pattern that can end at the home in more than one place lists one form for each, and the rule
+needs all of them. A wildcard that runs past the end of the home gives `~/*` and what follows it, so
+`like "/*.pem"` lists `like "~/*.pem"` and not the whole home.
 
 A pattern that cannot match the home, such as `"/etc/*"`, loads.
 

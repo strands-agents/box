@@ -107,7 +107,7 @@ pub enum PolicyWarning {
         /// The pattern as written.
         pattern: String,
         /// The home-relative patterns that compare what the pattern reaches under the home, such as
-        /// `~/.ssh/*` for `/*/.ssh/*`. Empty when the pattern reaches the whole home.
+        /// `~/.ssh/*` for `/*/.ssh/*`. Empty when the pattern reaches the whole home, which `~` and `~/*` cover.
         counterparts: Vec<String>,
     },
     /// A `program` literal holds a path separator, so it matches only that spelling of the first word.
@@ -169,7 +169,13 @@ impl std::fmt::Display for PolicyWarning {
                 } else {
                     let forms: Vec<String> = counterparts
                         .iter()
-                        .map(|counterpart| format!("like \"{counterpart}\""))
+                        .map(|counterpart| {
+                            if counterpart == "~" {
+                                format!("\"{counterpart}\"")
+                            } else {
+                                format!("like \"{counterpart}\"")
+                            }
+                        })
                         .collect();
                     write!(
                         formatter,
@@ -1082,31 +1088,44 @@ fn tokens_of(elements: &[PatternElement]) -> Vec<Option<char>> {
         .collect()
 }
 
-/// Whether `tokens` match all of `text`.
-fn matches_whole(tokens: &[Option<char>], text: &[char]) -> bool {
-    match tokens.split_first() {
-        None => text.is_empty(),
-        Some((None, rest)) => (0..=text.len()).any(|taken| matches_whole(rest, &text[taken..])),
-        Some((Some(literal), rest)) => text
-            .split_first()
-            .is_some_and(|(first, tail)| first == literal && matches_whole(rest, tail)),
-    }
-}
-
-/// The home-relative forms of a `/`-rooted pattern: for each place the pattern can end at a home,
-/// `~` followed by the rest of the pattern, so `/*/.ssh/*` gives `~/.ssh/*`.
+/// The home-relative forms of a `/`-rooted pattern: one for each place the pattern can be when it
+/// has matched a whole home, written as the pattern's remainder under `~`.
+///
+/// A state at a `/` token gives `~/` and what follows it, so `/*/.ssh/*` gives `~/.ssh/*`. A state
+/// at a wildcard, which the pattern's wildcard ran past the end of the home to reach, gives `~/*`
+/// and what follows it, so `/*.pem` gives `~/*.pem`; when a `/` follows that wildcard, the state at
+/// the `/` already gives the form, so the wildcard state adds none. A state at the end of the
+/// pattern gives `~`. The pattern's own wildcards are kept, so a counterpart never widens the rule
+/// past what the pattern reaches, and none starts with a wildcard.
 fn home_counterparts(elements: &[PatternElement], homes: &[String]) -> Vec<Vec<Option<char>>> {
     let tokens = tokens_of(elements);
-    let mut counterparts = Vec::new();
+    let mut counterparts: Vec<Vec<Option<char>>> = Vec::new();
     for home in homes.iter().filter(|home| home.as_str() != "/") {
-        let home: Vec<char> = home.chars().collect();
-        for split in 1..tokens.len() {
-            if tokens[split] == Some('/') && matches_whole(&tokens[..split], &home) {
-                let mut counterpart = vec![Some('~')];
-                counterpart.extend_from_slice(&tokens[split..]);
+        for index in home_states(&tokens, home) {
+            let counterpart = match tokens.get(index) {
+                None => vec![Some('~')],
+                Some(Some('/')) => {
+                    let mut form = vec![Some('~'), Some('/')];
+                    form.extend_from_slice(&tokens[index + 1..]);
+                    form
+                }
+                Some(None) if tokens.get(index + 1) != Some(&Some('/')) => {
+                    let mut form = vec![Some('~'), Some('/'), None];
+                    form.extend_from_slice(&tokens[index + 1..]);
+                    form
+                }
+                Some(_) => continue,
+            };
+            if !counterparts.contains(&counterpart) {
                 counterparts.push(counterpart);
             }
         }
+    }
+    let whole = vec![Some('~'), Some('/'), None];
+    // A pattern that reaches the home itself and everything under it is told to compare with the
+    // whole home, which is what those two forms are together.
+    if counterparts.contains(&vec![Some('~')]) && counterparts.contains(&whole) {
+        counterparts.clear();
     }
     counterparts
 }
@@ -1135,9 +1154,9 @@ fn spelled(counterparts: &[Vec<Option<char>>]) -> Vec<String> {
 /// Whether the rule's other comparisons of `attribute` reach what a pattern above the home reaches
 /// under it, or leave the home out on purpose in an `unless` clause.
 ///
-/// What covers the home: `like "~*"`; `like "~/*"` with `== "~"` beside it; or one of the
-/// `counterparts`. A partial comparison such as `like "~/project/*"` or `== "~"` alone covers no
-/// more than it names. What leaves the home out on purpose: `like "~*"` or `like "~/*"` in an
+/// What covers the home: `like "~*"`; `like "~/*"` with `== "~"` beside it; or every one of the
+/// `counterparts`, the message asks for all of them. A partial comparison such as
+/// `like "~/project/*"` or `== "~"` alone covers no more than it names. What leaves the home out on purpose: `like "~*"` or `like "~/*"` in an
 /// `unless` clause.
 fn covers_home(
     attribute: &str,
@@ -1165,18 +1184,26 @@ fn covers_home(
         });
     likes.contains(&tilde_any)
         || (likes.contains(&tilde_slash_any) && names_the_home_itself)
-        || likes.iter().any(|like| counterparts.contains(like))
+        || (!counterparts.is_empty()
+            && counterparts.iter().all(|counterpart| {
+                (*counterpart == tilde && names_the_home_itself) || likes.contains(counterpart)
+            }))
         || patterns(excluded)
             .iter()
             .any(|like| *like == tilde_any || *like == tilde_slash_any)
 }
 
 /// Whether `elements` match some path that is `home` or sits under it, in its absolute spelling.
-///
-/// The pattern is run over the characters of `home`, and what it has left must match what follows
-/// a path under the home: nothing, or a separator and anything after it.
 fn reaches_under(elements: &[PatternElement], home: &str) -> bool {
-    let tokens = tokens_of(elements);
+    !home_states(&tokens_of(elements), home).is_empty()
+}
+
+/// Where the pattern can stand, as an index into `tokens`, once it has matched all of `home`, and
+/// what it has left matches what follows a path under the home: nothing, or a separator and
+/// anything after it. Empty when the pattern reaches no path that is `home` or sits under it.
+///
+/// The pattern is run over the characters of `home`.
+fn home_states(tokens: &[Option<char>], home: &str) -> BTreeSet<usize> {
     // A wildcard may match nothing, so a state at one is also a state past it.
     let widen = |states: &mut BTreeSet<usize>| {
         let mut pending: Vec<usize> = states.iter().copied().collect();
@@ -1203,13 +1230,12 @@ fn reaches_under(elements: &[PatternElement], home: &str) -> bool {
         }
         widen(&mut next);
         if next.is_empty() {
-            return false;
+            return next;
         }
         states = next;
     }
+    states.retain(|&index| matches!(tokens.get(index), None | Some(None | Some('/'))));
     states
-        .iter()
-        .any(|&index| matches!(tokens.get(index), None | Some(None | Some('/'))))
 }
 
 /// Whether a path literal starts where every reported path starts: at `/`, or at the operator home.
@@ -3211,6 +3237,9 @@ mod tests {
             "/*/*/x",
             "/*",
             "/Users/*",
+            "/*.pem",
+            "/*secret*",
+            "/*/me",
         ] {
             for effect in ["forbid", "permit"] {
                 let warning =
@@ -3226,7 +3255,13 @@ mod tests {
                 } else {
                     counterparts
                         .iter()
-                        .map(|counterpart| format!(r#"context.input.path like "{counterpart}""#))
+                        .map(|counterpart| {
+                            if counterpart == "~" {
+                                r#"context.input.path == "~""#.to_string()
+                            } else {
+                                format!(r#"context.input.path like "{counterpart}""#)
+                            }
+                        })
                         .collect()
                 };
                 let condition = format!(
@@ -3244,5 +3279,107 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A wildcard that runs past the end of the home is not a `/` the advice can split at, and the
+    /// advice still names the narrow form, never the whole home.
+    #[test]
+    fn a_wildcard_that_runs_past_the_home_is_spelled_under_the_home() {
+        for (pattern, counterparts) in [
+            ("/*.pem", vec!["~/*.pem"]),
+            ("/*secret*", vec!["~/*secret*"]),
+            ("/*/me", vec!["~/me", "~"]),
+        ] {
+            for effect in ["forbid", "permit"] {
+                let warning =
+                    above_home_warning(effect, &format!(r#"context.input.path like "{pattern}""#));
+                let PolicyWarning::PatternAboveHome {
+                    counterparts: suggested,
+                    ..
+                } = &warning
+                else {
+                    panic!("{effect} {pattern}: {warning:?}");
+                };
+                assert_eq!(suggested, &counterparts, "{effect} {pattern}");
+                let text = warning.to_string();
+                assert!(
+                    !text.contains("like \"~/*\""),
+                    "{effect} {pattern} must not suggest the whole home: {text}"
+                );
+                assert!(
+                    counterparts
+                        .iter()
+                        .all(|counterpart| text.contains(&format!("\"{counterpart}\""))),
+                    "{effect} {pattern}: {text}"
+                );
+            }
+        }
+        for condition in [
+            r#"context.input.path like "/*.pem" || context.input.path like "~/*.pem""#,
+            r#"context.input.path like "/*secret*" || context.input.path like "~/*secret*""#,
+        ] {
+            let policies = parsed(&format!(
+                r#"permit(principal, action == Box::Action::"fs:read", resource)
+                when {{ {condition} }};"#
+            ));
+            assert_eq!(
+                judge(&policies, &anchored()).unwrap(),
+                vec![],
+                "{condition}"
+            );
+        }
+        let pem = above_home_warning("permit", r#"context.input.path like "/*.pem""#).to_string();
+        assert!(
+            pem.ends_with(
+                "To cover what the pattern reaches under the home, also compare with like \
+                 \"~/*.pem\" in the same rule"
+            ),
+            "{pem}"
+        );
+    }
+
+    /// Every counterpart the message names is needed: one of two leaves part of the home out.
+    #[test]
+    fn a_comparison_beside_the_pattern_must_cover_every_suggested_counterpart() {
+        let loads = |condition: &str| {
+            let policies = parsed(&format!(
+                r#"permit(principal, action == Box::Action::"fs:read", resource)
+                when {{ {condition} }};"#
+            ));
+            judge(&policies, &anchored()).unwrap()
+        };
+        for condition in [
+            r#"context.input.path like "/*/*/x" || context.input.path like "~/x""#,
+            r#"context.input.path like "/*/*/x" || context.input.path like "~/*/x""#,
+        ] {
+            assert!(
+                matches!(
+                    loads(condition).as_slice(),
+                    [PolicyWarning::PatternAboveHome { .. }]
+                ),
+                "{condition}"
+            );
+        }
+        let both = r#"context.input.path like "/*/*/x" || context.input.path like "~/x" || context.input.path like "~/*/x""#;
+        assert_eq!(loads(both), vec![], "{both}");
+    }
+
+    /// Where the firmlink names the home too, the pattern is run over that name as well.
+    #[test]
+    fn a_pattern_over_the_firmlink_home_is_judged_with_the_other_home_names() {
+        let policies = parsed(
+            r#"permit(principal, action == Box::Action::"fs:read", resource)
+            when { context.input.path like "/System/*.pem" };"#,
+        );
+        let warnings = judge(&policies, &anchored_on_macos()).unwrap();
+        let [PolicyWarning::PatternAboveHome { counterparts, .. }] = warnings.as_slice() else {
+            panic!("{warnings:?}");
+        };
+        assert_eq!(counterparts, &vec!["~/*.pem".to_string()]);
+        assert_eq!(
+            judge(&policies, &anchored()).unwrap(),
+            vec![],
+            "off macOS the firmlink is not the home"
+        );
     }
 }
