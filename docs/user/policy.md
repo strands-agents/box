@@ -767,6 +767,16 @@ when { context.input.path == "secret.env" };
 policy compares an inert literal: rule @id("no_env_files") compares context.input.path with "secret.env", and a path is spelled from the root as /… or from the operator home as ~/…; write "/…" or "~/…", or compare with like "*/secret.env" to match it in any directory
 ```
 
+The check reads the literal wherever a rule compares it with the attribute: in `==`, `like`, or a
+set's `.contains`, `.containsAny`, or `.containsAll`, and around a record or a set that holds both
+sides, as in `[context.input.path] == ["/Users/dev/project/notes.md"]`. A rule that reads a path,
+program, or host attribute in a shape the check cannot read, such as comparing it with another
+attribute, does not load:
+
+```text
+policy uses an unsupported clause: rule @id("project_read") reads context.input.path in a condition whose spelling cannot be judged, so a literal no decision can equal would load unnoticed; compare it with a string literal using ==, !=, or like, or a set of literals using .contains, .containsAny, or .containsAll
+```
+
 A pattern that starts with `/` and can match the home or a path under it, such as `"/*"` or
 `"/Users/*"`, holds only for the absolute spelling of that path, which a decision never reports for
 the operator's home. The rule still matches paths outside the home, so it loads, whether it permits
@@ -1123,8 +1133,7 @@ record says it has not run but the history holds events:
 strands-box: error[B0105]: policy staging failed: the box record is committed, but the history /Users/dev/.box/<name>/private/dogwood.redb is absent. Wipe the box directory to start again.
 ```
 
-A first run that stops after Box stores the record and before it opens the history leaves the box
-in this state too.
+A first run that is killed right after Box stores the record, before it opens the history, leaves the box in this state too.
 
 The text varies: the record `is committed` or `is not committed`, and the history `is absent`,
 `is empty`, or `holds <n> bytes`. The run also refuses when the engine cannot read the history

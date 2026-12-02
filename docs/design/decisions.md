@@ -1157,8 +1157,8 @@ reserved keyword. That namespace holds the server's generated actions and its in
 entity types. Tool arguments stay typed under `context.input`. Staging refuses a fragment whose
 declarations reach outside its own namespace, and refuses any fragment that claims `Box`, which is
 reserved for the built-in schema. Two different server names can normalize to the same namespace, so
-generation and composition refuse the collision. The authored server name and its namespace can
-differ in punctuation.
+loading `box.toml`, generation, and composition refuse the collision. The authored server name and
+its namespace can differ in punctuation.
 
 <a id="generated-argument-types-are-lowered-so-a-rule-compares-plain-values"></a>
 ### Generated argument types are lowered, so a rule compares plain values
