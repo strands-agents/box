@@ -1290,6 +1290,58 @@ fn a_file_that_does_not_parse_and_is_newer_than_its_run_waits_for_the_next_run()
 }
 
 #[test]
+fn a_run_that_fails_still_queues_the_report_its_agent_left() {
+    let scene = Scene::new();
+    feedback_probe(&scene);
+    let script =
+        format!(r#"printf '%s' '{FEEDBACK_REPORT}' > "$TMPDIR/box-feedback/curl.json"; exit 3"#);
+    let output = scene
+        .command(&scene.workspace(), "reporter", &["-c", &script])
+        .output()
+        .expect("box runs");
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(3), "{said}");
+    assert_eq!(feedback_drafts(&scene).len(), 1, "{said}");
+}
+
+#[test]
+fn a_report_sent_more_than_a_week_ago_can_be_drafted_again() {
+    let scene = Scene::new();
+    feedback_probe(&scene);
+    let report = serde_json::from_str(FEEDBACK_REPORT).expect("JSON");
+    let report = strands_box_cli_feedback::validate(&report).expect("a report");
+    let sent = scene.home().join(".strands/box/feedback/sent");
+    std::fs::create_dir_all(&sent).expect("the sent folder");
+    let copy = sent.join("old.json");
+    let fingerprint = strands_box_cli_feedback::fingerprint(&report);
+    std::fs::write(
+        &copy,
+        serde_json::json!({ "fingerprint": fingerprint }).to_string(),
+    )
+    .expect("a copy");
+    let days = Duration::from_secs(8 * 24 * 60 * 60);
+    std::fs::File::options()
+        .write(true)
+        .open(&copy)
+        .expect("the copy")
+        .set_modified(std::time::SystemTime::now() - days)
+        .expect("an old time");
+    let script = format!(r#"printf '%s' '{FEEDBACK_REPORT}' > "$TMPDIR/box-feedback/curl.json""#);
+    let output = scene
+        .command(&scene.workspace(), "reporter", &["-c", &script])
+        .output()
+        .expect("box runs");
+    succeeded(&output);
+    assert!(!copy.exists(), "the old copy expired");
+    assert_eq!(
+        feedback_drafts(&scene).len(),
+        1,
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn an_agent_that_links_its_feedback_folder_elsewhere_removes_nothing_there() {
     let scene = Scene::new();
     let inbox = feedback_probe(&scene);
