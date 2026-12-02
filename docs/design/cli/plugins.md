@@ -128,8 +128,13 @@ of a profile is. `plugin::check_sources` checks it, and these checks cover both 
   `~`, or a path under `~`, and such a path after the `=` of a `<flag>=<path>` element, whether
   or not something is there: a folder, or a file that is absent, under a write grant is one that
   the box can fill before a later run. It also refuses such a path that holds a write grant. It
-  reads each element as written, so a path that `{ref}` completes when Box Core runs the program
-  is not checked. For
+  checks each later element that holds `{ref}` once more as Box Core completes it: for each
+  reference that the profile names in the source's scheme, with the name of that reference in
+  place of `{ref}`. It checks that path also without each `..` step, which it cannot follow
+  through a folder that is absent (`compile::completed_paths`). `plugin::reference_names` takes
+  the name as Box Core reads it: the reference of a route or an MCP server as written, and the
+  reference of a telemetry target without the white space at its ends.
+  A message about such a path names the reference. For
   a tool or an MCP server, it checks a later element only when it is an existing file, because
   that program runs in its sandbox. It checks each `#!` interpreter that element 0 starts as it
   checks a later element, a program
@@ -141,7 +146,8 @@ of a profile is. `plugin::check_sources` checks it, and these checks cover both 
   because the program runs outside every sandbox (`Error::SourceProgramUnderWrite`). Each of them
   that lies in the workspace, the run's storage, or a box home, as written or real, stops the
   compile too, whatever the project access, as a `program` value does (`compile::writable_root`).
-  An element under `~` is read under the home for this check too.
+  An element under `~` is read under the home for this check too, and so is a path that a
+  reference completes.
   `mcp::check_links` then refuses each of them that reaches its file through a
   link in a write grant, as for an `[mcp.<name>]` command.
 - A source takes no `when`, at any depth. So the declared schemes are the same on every host and
