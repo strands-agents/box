@@ -24,6 +24,10 @@ output  = "json"
 # identity, such as EKS Pod Identity. `AWS_EC2_METADATA_DISABLED` lets the child read instance
 # metadata only where a bare `aws://` route does.
 AWS_PROFILE                            = { from = "env:AWS_PROFILE" }
+# aws also takes the profile name from this variable. Without it, aws in the box uses the
+# `default` profile, and not the one that your shell chose. A bare `aws://` route does not read
+# it (see README.md).
+AWS_DEFAULT_PROFILE                    = { from = "env:AWS_DEFAULT_PROFILE" }
 AWS_REGION                             = { from = "env:AWS_REGION" }
 AWS_DEFAULT_REGION                     = { from = "env:AWS_DEFAULT_REGION" }
 AWS_ROLE_ARN                           = { from = "env:AWS_ROLE_ARN" }

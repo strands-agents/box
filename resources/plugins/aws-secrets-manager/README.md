@@ -49,6 +49,12 @@ in it. Two references to the same secret with different keys read it only once.
 `~/.aws`. On your own machine, set `AWS_PROFILE` to a profile in `~/.aws/config` before `box run`,
 or run the box under a tool that exports keys, such as `aws-vault exec work -- box run claude`.
 
+`aws` also reads `AWS_DEFAULT_PROFILE` when `AWS_PROFILE` isn't set. A route whose key is a bare
+`aws://` ([AWS credentials](../../../docs/cli/credentials.md#aws-credentials)) takes the profile
+name only from `AWS_PROFILE`. So with only `AWS_DEFAULT_PROFILE` set, `aws` reads your secret as
+that profile, and such a route signs as the `default` profile, or as the next identity that it
+finds. Set `AWS_PROFILE` to use one identity for both.
+
 ## What aws gets from your shell
 
 `aws` runs with your home folder, a `PATH` of `/usr/bin:/bin`, and only these variables, when your
@@ -56,7 +62,7 @@ shell sets them.
 
 Settings:
 
-- `AWS_PROFILE`, `AWS_REGION`, `AWS_DEFAULT_REGION`
+- `AWS_PROFILE`, `AWS_DEFAULT_PROFILE`, `AWS_REGION`, `AWS_DEFAULT_REGION`
 - `AWS_ROLE_ARN`, `AWS_WEB_IDENTITY_TOKEN_FILE`
 - `AWS_CONTAINER_CREDENTIALS_FULL_URI`, `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`,
   `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE`
