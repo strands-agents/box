@@ -39,8 +39,7 @@ struct Body {
     text: String,
 }
 
-/// Why a draft cannot be sent as it is, without control characters: the rule can name a field that
-/// the agent chose.
+/// Why a draft cannot be sent as it is, without control characters.
 fn problem(draft: &Value) -> Option<String> {
     draft.get("problem")?.as_str()?;
     Some(plain(draft, "problem", 200))
@@ -114,14 +113,12 @@ fn allowed_endpoint(endpoint: &str) -> Option<reqwest::Url> {
 }
 
 impl Launcher {
-    /// The folder that holds the drafts waiting for the operator. It is in the Box home, which
-    /// `box` lets no profile grant for writing, so no agent changes a queued report.
+    /// The folder in the Box home that holds the drafts waiting for the operator.
     fn feedback_queue(&self) -> PathBuf {
         self.host.box_home.join("feedback/drafts")
     }
 
-    /// The operator's home folder as `box` knows it and as the shell names it, longest first. A
-    /// report writes each as `~`.
+    /// The operator's home folder as `box` knows it and as the shell names it, longest first.
     fn feedback_homes(&self) -> Vec<String> {
         let mut homes = vec![self.host.home.display().to_string()];
         homes.extend(self.host.variable("HOME").filter(|home| *home != homes[0]));
@@ -129,9 +126,8 @@ impl Launcher {
         homes
     }
 
-    /// The random ID that this installation's reports carry, made on first use. It is not the ID
-    /// that telemetry sends, so the service can limit reports from one installation and cannot
-    /// join a report to that installation's telemetry.
+    /// The random ID that this installation's reports carry, made on first use and never the ID
+    /// that telemetry sends.
     fn feedback_id(&self) -> Result<String, Error> {
         use std::io::Read as _;
         use std::os::unix::fs::OpenOptionsExt as _;
@@ -600,8 +596,7 @@ impl Launcher {
     }
 
     /// The folder an agent drafts its reports in: `box-feedback` in the temporary folder that the
-    /// run's `box.toml` at `config` gives the agent. Only a temporary folder in the profile's
-    /// storage counts: a profile can point `TMPDIR` at the project, and `box` empties this folder.
+    /// run's `box.toml` at `config` gives the agent, when that folder is in the profile's storage.
     fn feedback_inbox(&self, config: &Path) -> Option<PathBuf> {
         let config: toml::Value = toml::from_str(&std::fs::read_to_string(config).ok()?).ok()?;
         let temporary = Path::new(config.get("agent")?.get("env")?.get("TMPDIR")?.as_str()?);

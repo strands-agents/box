@@ -139,9 +139,7 @@ fn in_name(character: char) -> bool {
     character.is_alphanumeric() || character == '_' || character == '-'
 }
 
-/// `text` with each of `homes` written as `~` where it is a whole path prefix, so a report names
-/// no user through a home folder. `/home/ann` is not part of `/home/annabel`, `/home/ann.bak` or
-/// `/mnt/home/ann`, and it is the home folder at the end of a sentence.
+/// `text` with each of `homes` written as `~` where it is a whole path prefix.
 fn home_as_tilde_in(text: &str, homes: &[String]) -> String {
     let mut out = text.to_owned();
     for home in homes.iter().filter(|home| home.len() > 1) {
@@ -261,10 +259,6 @@ pub fn replace(path: &Path, value: &Value) -> io::Result<()> {
 
 /// Remove each waiting draft and each copy of a sent report that `box` last wrote more than
 /// [`KEEP`] before `now`, and return how many drafts went.
-///
-/// A draft that is old may be about a problem that is fixed. Removing the copy of a sent report
-/// lets the same problem be drafted again, so a problem that is still there is heard about again.
-/// The age is the file's own time, which `box` sets, never a time the agent wrote.
 pub fn expire(drafts: &Path, now: std::time::SystemTime) -> usize {
     let old = |path: &Path| {
         std::fs::symlink_metadata(path).is_ok_and(|file| {
@@ -372,15 +366,8 @@ fn known_text(raw: &Value) -> Map<String, Value> {
         .collect()
 }
 
-/// Move the reports an agent wrote into `inbox` to the queue in `drafts`, which the agent cannot reach.
-///
-/// The agent owns `inbox`, so nothing in it is trusted. An `inbox` that is a link is left alone,
-/// and each entry is opened in the open folder without following a link. An entry that is not a
-/// small regular JSON object is removed, as is anything past [`RUN_CAP`]. A report whose
-/// fingerprint matches a waiting draft adds one to that draft's `seen`, and one that matches a
-/// sent report is dropped. A report that breaks a rule is queued with the rule in `problem` and
-/// only its known text fields, cleaned and uncut. Each of `homes` is written as `~`. `drafts` must
-/// exist.
+/// Move the reports an agent wrote into `inbox` to the existing queue folder `drafts`, which the
+/// agent cannot reach, and leave a file that does not parse and is newer than `started`.
 pub fn ingest(
     inbox: &Path,
     drafts: &Path,
