@@ -1050,6 +1050,8 @@ excludes checkpoint, rewind, branch, tamper evidence, an audit record, atomic co
 external effect, and any history shared between boxes.
 
 Hosted `run` selects Dogwood's periodic persistence and starts a timer on the same engine.
+Box uses this policy in every build so operators can tell what survives a crash without
+knowing which Cargo features the binary was built with.
 The [operator guide](../user/policy.md#history-persistence-and-process-crashes) specifies the flush
 thresholds. Box accepts the loss of requests and outcomes since the last successful flush. After
 restart, a rule can admit requests that those missing events would have denied. After successful
