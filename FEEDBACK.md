@@ -12,8 +12,12 @@ report in full before it leaves your machine.
 
 ## How it works
 
-- The agent drafts a report by writing a small file into its own temporary folder, which every
-  profile already lets it write. It gets no new tool and no new access, and it cannot send anything.
+- The agent drafts a report by writing a small JSON file into `box-feedback/` in its own temporary
+  folder, which every profile already lets it write. It gets no new tool and no new access, and it
+  cannot send anything.
+- The packs that come with `box` do not ask their agent to draft reports yet. That guidance comes
+  in a later version, with the address that reports go to. Until then, a draft appears only when
+  you ask your agent to write one into that folder.
 - When the run ends, `box` checks each file against the report's limits and moves it into a queue
   outside the box. It removes a file that is not a report, keeps at most 3 reports from one
   run, and counts a repeat of a report that is waiting or sent in place of queuing it again. A
@@ -30,7 +34,7 @@ report in full before it leaves your machine.
 
 | What | Detail |
 | --- | --- |
-| The agent's report | A kind (`refusal`, `confusing_error`, `missing_guidance`, `tool_differs`, or `other`), whether the agent got past the problem, a title, what it was trying to do, what it tried, and what Box said. It can add its guess at the cause and what would have helped. Each field has a length limit. A report over a limit is not cut: `box feedback` will not send it until you shorten it. From a report that breaks a rule, `box` keeps only these fields. |
+| The agent's report | A kind (`kind`: `refusal`, `confusing_error`, `missing_guidance`, `tool_differs`, or `other`), whether the agent got past the problem (`unblocked`: `yes`, `no`, or `workaround`), a title (`title`), what it was trying to do (`goal`), what it tried (`tried`), and what Box said (`box_output`). It can add its guess at the cause (`likely_cause`) and what would have helped (`suggestion`). Each field has a length limit. A report over a limit is not cut: `box feedback` will not send it until you shorten it. From a report that breaks a rule, `box` keeps only these fields. |
 | Feedback ID | A random ID in `~/.strands/box/feedback/id`, made the first time you look at a report. It is not the ID that usage telemetry sends, so a report cannot be matched to your telemetry. The service uses it to limit how many reports one installation sends. |
 | Build | The `box` version, and the operating system and processor type. |
 | Fingerprint | A short hash of the kind and of what Box said, so the team can group reports of one problem. |
@@ -42,10 +46,9 @@ report in full before it leaves your machine.
 `box` writes your home folder as `~` in every field, so a path under it does not hold your user
 name.
 `box` adds nothing else: no prompts, agent output, file contents, profile or policy text, or
-environment. The agent is told to leave secrets and file contents out, and `box` replaces text
-that looks like a known kind of credential with `[redacted]`. The agent writes the rest freely,
-so read a draft before you send it, and edit or discard it when it says more than you want to
-share.
+environment. `box` replaces text that looks like a known kind of credential with `[redacted]`.
+The agent writes the rest freely, so read a draft before you send it, and edit or discard it when
+it says more than you want to share.
 
 ## How long we keep the data
 

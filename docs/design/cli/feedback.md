@@ -14,7 +14,7 @@ and [feedback is not telemetry](decisions.md#feedback-is-its-own-route-and-never
 
 | Step | Where | What happens |
 | --- | --- | --- |
-| Draft | The agent's temporary folder, `box-feedback/` in `${{ storage.tmp }}` | The agent writes one JSON file for each distinct failure, with its own file tool. |
+| Draft | The agent's temporary folder, `box-feedback/` in `${{ storage.tmp }}` | The agent writes one JSON file for each report, with its own file tool. |
 | Queue | `box run`, as it ends | `box` moves each report to `feedback/drafts/` in the Box home and says how many drafts wait. |
 | Review | `box feedback` | The operator lists, reads, edits, discards, or sends each draft. |
 | Send | `box feedback send` | `box` prints the exact body, asks, and posts it to the address in `BOX_FEEDBACK_ENDPOINT`. A copy goes to `feedback/sent/`. |
@@ -24,19 +24,13 @@ already gives its agent a temporary folder that it can write.
 
 ## How the agent learns to draft
 
-Each agent pack's guidance has a "Report trouble with the box" section. It says when to report,
-which fields a report holds, and their limits. The folder differs for each run, so the pack names it
-where it names the profile:
+No pack that comes with `box` tells its agent to draft a report in this version. That guidance
+comes in a later version, with the address that reports go to. Until then a draft is a JSON file
+that the operator asks the agent to write into `box-feedback/` in the run's temporary folder.
 
-- `@box/claude`, `@box/pi`, and `@box/codex` end their per-run line with the folder,
-  `${{ storage.tmp }}/box-feedback`.
-- `@box/kiro` has no per-run text, and the box's shell has none of the agent's variables. Its
-  guidance places the folder from the home folder, which the shell knows: Kiro CLI's home and
-  temporary folders are `home` and `tmp` in the same storage, so the folder is
-  `$HOME/../tmp/box-feedback`.
-
-The guidance tells the agent to use its file tool. The box's shell does not have the agent's
-variables, so a shell command cannot read `TMPDIR`.
+The folder differs for each profile, and the box's shell does not have the agent's variables, so a
+shell command cannot read `TMPDIR`. A pack's guidance has to name the folder and tell the agent to
+use its file tool.
 
 ## What `box run` does with the folder
 
@@ -123,4 +117,3 @@ editor needs the terminal.
 | Report rules, cleaning, fingerprint, and `ingest` | `crates/cli/feedback/src/lib.rs` |
 | `box feedback` against a temporary home and a local receiver, with the questions asked on a pseudo-terminal | `crates/cli/app/tests/feedback.rs` |
 | A real run queues the report that its agent wrote, and counts a repeat | `a_report_the_agent_leaves_in_its_temporary_folder_is_queued_when_the_run_ends` in `crates/cli/app/tests/engine.rs` |
-| Each pack's guidance and folder | `crates/cli/pack-tests/` |

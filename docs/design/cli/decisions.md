@@ -2018,8 +2018,8 @@ trusted process: it changes the frozen broker protocol and stored records. A fol
 under the operator's home: it needs a grant and a policy rule in every profile.
 
 **Cost.** A report that breaks a limit is not returned to the agent to shorten. It waits with the
-reason, and the operator edits or discards it. The box's shell lacks the agent's `TMPDIR`, so each
-pack names the folder for the run. A run that is killed leaves its reports for the next run of the
+reason, and the operator edits or discards it. The box's shell lacks the agent's `TMPDIR`, so a
+pack's guidance has to name the folder for the run. A run that is killed leaves its reports for the next run of the
 profile. A repeat is judged by the report's kind and Box's message, so for the 7 days that
 `box` keeps the copy of a sent report, a later problem with the same message is dropped even when
 it concerns another file.

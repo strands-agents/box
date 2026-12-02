@@ -530,9 +530,10 @@ code.
 
 ## box feedback
 
-Review the reports your agent drafted about trouble with Box, and send the ones you approve. Your
-agent drafts a short report each time Box gets in its way, because its pack's guidance asks it to.
-The drafts wait on your machine, and `box run` tells you when it ends:
+Review the reports your agent drafted about trouble with Box, and send the ones you approve. The
+packs that come with `box` do not ask their agent to draft reports yet, so a draft appears only
+when you ask your agent to write one. The drafts wait on your machine, and `box run` tells you
+when it ends:
 
 ```text
 box: 2 feedback drafts are waiting; review them with: box feedback list
