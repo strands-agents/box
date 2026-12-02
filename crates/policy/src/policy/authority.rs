@@ -644,7 +644,7 @@ impl Authority {
         let Ok(live) = self.live.lock() else {
             return (Decision::internal_fault(), None);
         };
-        Self::refine_tool_call_locked(
+        self.refine_tool_call_locked(
             &live,
             live.engine.request_schema(),
             governed,
@@ -673,14 +673,14 @@ impl Authority {
         let request_schema = match proposal.request_schema(server, fragment) {
             Ok(schema) => schema,
             Err(error) => {
-                eprintln!("policy: warn: {error}; denying");
+                diagnostics::diag!(P0202, "{error}; denying");
                 return (Decision::internal_fault(), None);
             }
         };
         let Ok(live) = self.live.lock() else {
             return (Decision::internal_fault(), None);
         };
-        Self::refine_tool_call_locked(
+        self.refine_tool_call_locked(
             &live,
             &request_schema,
             governed,
@@ -691,6 +691,7 @@ impl Authority {
     }
 
     fn refine_tool_call_locked(
+        &self,
         live: &LiveAuthority,
         request_schema: &RequestSchema,
         governed: &GovernedBox,
@@ -737,7 +738,7 @@ impl Authority {
             },
             // An explicit `forbid`, an internal fault, or an allow — enforce as decided, unless
             // log-only mode lets a recorded `forbid` through.
-            other => other.unenforced_when(self.lets_denials_through(&live), pending.is_some()),
+            other => other.unenforced_when(self.lets_denials_through(live), pending.is_some()),
         };
         // Only a call that goes on to the server owes a response.
         let pending = pending.filter(|_| decision.is_allow());
