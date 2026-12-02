@@ -61,7 +61,8 @@ the profile name only from `AWS_PROFILE`. So `aws` and such a route can use two 
   as the `AWS_DEFAULT_PROFILE` profile. The route signs as the `AWS_PROFILE` profile.
 
 To use one identity for both, set `AWS_PROFILE` and unset `AWS_DEFAULT_PROFILE`, or set both to
-the same profile. `aws --version` prints the version of your `aws`.
+the same profile. `box profile show` prints the copy of `aws` that the box runs. Run that copy
+with `--version` to see its version.
 
 ## What aws gets from your shell
 
@@ -98,8 +99,10 @@ each key.
 
 ## Limitations
 
-- The secret must be in the region that `aws` uses: set `AWS_DEFAULT_REGION`, or `region` in your
-  AWS profile. AWS CLI version 2 also reads `AWS_REGION`, and version 1 doesn't. `aws` doesn't take the region from an ARN.
+- The secret must be in the region that `aws` uses. AWS CLI version 2 takes the region from
+  `AWS_REGION`, then from `AWS_DEFAULT_REGION`, then from `region` in your AWS profile. AWS CLI
+  version 1 doesn't read `AWS_REGION`. So set both variables to the region of the secret, or set
+  neither and set `region` in your AWS profile. `aws` doesn't take the region from an ARN.
 - Keep the AWS profile that the plugin uses in `~/.aws/config` or `~/.aws/credentials`. The plugin
   doesn't pass `AWS_CONFIG_FILE` or `AWS_SHARED_CREDENTIALS_FILE`, because the box protects only
   the folders that the plugin lists. So `aws` doesn't see a file that one of them points to.
