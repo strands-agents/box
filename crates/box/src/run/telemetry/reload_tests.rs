@@ -63,6 +63,7 @@ fn attempt() -> EffectAttempt<'static> {
         path: "/mcp",
         body_bytes: 7,
         intercepted: false,
+        websocket: false,
         mcp: Some(McpFrame::ToolCall {
             server: "demo",
             tool: "add",
@@ -101,11 +102,14 @@ fn reload_after(
     });
     let engine = Arc::new(engine.observed_by(observer.clone()));
     with_running_policy(Arc::clone(&engine), || {
-        let interceptor = EgressDecisionInterceptor::over(EgressPolicyInterceptor::into_handle(
-            engine,
-            Principal::agent(),
-            GovernedBox::assigned("reload-egress"),
-        ));
+        let interceptor = EgressDecisionInterceptor::over(
+            EgressPolicyInterceptor::into_handle(
+                engine,
+                Principal::agent(),
+                GovernedBox::assigned("reload-egress"),
+            ),
+            super::DecisionRecorder::discarding(),
+        );
         let worker_interceptor = Arc::clone(&interceptor);
         let request = std::thread::spawn(move || {
             let result = worker_interceptor.intercept(&attempt()).map(|_| ());

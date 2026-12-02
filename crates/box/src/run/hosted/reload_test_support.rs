@@ -58,7 +58,11 @@ pub(crate) fn with_running_policy(policy: Arc<PolicyEngine>, test: impl FnOnce()
         RUNNING_POLICY
             .lock()
             .unwrap()
-            .replace((policy, collector))
+            .replace((
+                policy,
+                collector,
+                crate::record::config::Enforcement::Enforce
+            ))
             .is_none()
     );
     struct Clear;

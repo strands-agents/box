@@ -1,25 +1,31 @@
 //! The workload side: hyper reads each request and writes each response.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::future::Future;
+use std::io;
 use std::net::TcpStream;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Poll;
 
-use http_body_util::Full;
-use hyper::body::{Bytes, Incoming};
+use hyper::body::{Body, Incoming};
 use hyper::header::{HeaderName, HeaderValue, PROXY_AUTHORIZATION};
 use hyper::upgrade::OnUpgrade;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::time::Sleep;
 use tokio_rustls::TlsAcceptor;
 
 use crate::audit::RequestId;
+use crate::client::http::{ResponseCompletion, ResponseProgress, ResponseState};
 use crate::error::{ProxyError, Result};
+use crate::intercept::mitm::body::ResponseBody;
 use crate::intercept::mitm::connect::{self, ConnectRequest};
 use crate::intercept::mitm::l7::{self, WorkloadResponse};
 use crate::intercept::mitm::listener::open_governed_upstream;
-use crate::intercept::mitm::{SharedState, http1, tls};
+use crate::intercept::mitm::{BackendDial, SharedState, http1, tls};
+use crate::proxy::websocket::{self, Handshake};
 use crate::transport::socket::{self, Counted, HeadCopy, MAX_HEAD_BYTES, Socket, WriteCount};
 
 /// Serve one connection. `connect_only` refuses plain HTTP, for the AF_UNIX transport.
@@ -33,8 +39,9 @@ pub(crate) fn serve_connection<C: Socket>(
             .into_async()
             .map_err(|e| ProxyError::Io(format!("client socket: {e}")))?;
         let tunnel = Cell::new(None);
-        serve(client, |request, head| {
-            first_request(request, head, state, connect_only, &tunnel)
+        let completion = ResponseCompletion::default();
+        serve(client, &completion, |request, head| {
+            first_request(request, head, state, connect_only, &tunnel, &completion)
         })
         .await?;
         match tunnel.take() {
@@ -49,6 +56,9 @@ struct Tunnel {
     upgrade: OnUpgrade,
     connect: ConnectRequest,
     upstream: TcpStream,
+    /// The backend the upstream leg presents, or `None` when the dial stays on the original
+    /// destination.
+    backend: Option<BackendDial>,
     correlation: RequestId,
 }
 
@@ -59,6 +69,7 @@ async fn first_request(
     state: &SharedState,
     connect_only: bool,
     tunnel: &Cell<Option<Tunnel>>,
+    completion: &ResponseCompletion,
 ) -> Result<WorkloadResponse> {
     // Read before `read_request` strips this hop-by-hop header.
     let token = request
@@ -77,9 +88,10 @@ async fn first_request(
         let connect = ConnectRequest { host, port };
         let correlation = RequestId::unique();
         // Open the upstream before the CONNECT ack, so a denial opens no socket.
-        let upstream = match admit(state, &connect, token.as_deref(), &correlation) {
-            Ok(upstream) => upstream,
-            Err(refusal) => return Ok(refusal),
+        let (upstream, backend) = match admit(state, &connect, token.as_deref(), &correlation, None)
+        {
+            Ok(opened) => opened,
+            Err(refusal) => return Ok(*refusal),
         };
 
         // Every tunnel is terminated and inspected. A TLS failure drops it, never a downgrade.
@@ -87,6 +99,7 @@ async fn first_request(
             upgrade: hyper::upgrade::on(&mut request),
             connect,
             upstream,
+            backend,
             correlation,
         }));
         // The upstream is open; acknowledge the CONNECT.
@@ -97,6 +110,8 @@ async fn first_request(
     }
 
     // A plain `http://` request: the same decisions, with no TLS and no CONNECT ack.
+    let handshake =
+        (websocket::classify(&request) != Handshake::None).then(|| request.method().clone());
     let max_body = state.config.response_limits.max_body_bytes;
     let Ok(parsed) = http1::read_request(&head, request.into_body(), max_body).await else {
         return Ok(WorkloadResponse::bare(400));
@@ -105,34 +120,76 @@ async fn first_request(
     let Some((host, port, origin_target)) = connect::parse_absolute_target(&parsed.target) else {
         return Ok(WorkloadResponse::bare(400));
     };
-    let connect = ConnectRequest { host, port };
+    // A listed host's port 80 is decided and sent as port 443 over TLS, exactly as a CONNECT to it.
+    let (connect, upgraded) = connect::plain_destination(&state.config.upgrade_http, host, port);
     let correlation = RequestId::unique().with_headers(&parsed.headers);
-    let upstream = match admit(state, &connect, token.as_deref(), &correlation) {
-        Ok(upstream) => upstream,
-        Err(refusal) => return Ok(refusal),
+    let refused = handshake.map(|method| (method, l7::judged_path(&origin_target)));
+    let refused = refused
+        .as_ref()
+        .map(|(method, path)| (method.as_str(), path.as_str()));
+    let (upstream, backend) = match admit(state, &connect, token.as_deref(), &correlation, refused)
+    {
+        Ok(opened) => opened,
+        Err(refusal) => return Ok(*refusal),
     };
-    l7::forward_plain(
+    let forwarded = l7::forward_plain(
         upstream,
+        backend.as_ref(),
         &connect,
         parsed,
         origin_target,
+        upgraded,
         state,
         correlation,
+        completion,
     )
-    .await
+    .await;
+    Ok(answered(&connect, backend.as_ref(), forwarded))
 }
 
-/// The token check, then the connect decisions and the pinned upstream socket.
+/// The forwarded response, or a failure that says why, with the reason and any backend on stderr.
+fn answered(
+    connect: &ConnectRequest,
+    backend: Option<&BackendDial>,
+    forwarded: Result<WorkloadResponse>,
+) -> WorkloadResponse {
+    forwarded.unwrap_or_else(|error| {
+        let via = backend
+            .map(|dial| format!(" (backend {}:{})", dial.host, dial.port))
+            .unwrap_or_default();
+        diagnostics::diag!(
+            B0501,
+            "egress request to {}:{}{via} failed: {error}",
+            connect.host,
+            connect.port
+        );
+        WorkloadResponse::failure(error.http_status(), error.to_string().as_bytes())
+    })
+}
+
+/// The token check, then the connect decisions and the pinned upstream socket. The optional
+/// [`BackendDial`] names the backend the upstream leg must present when the destination re-routes.
 fn admit(
     state: &SharedState,
     connect: &ConnectRequest,
     token: Option<&str>,
     correlation: &RequestId,
-) -> std::result::Result<TcpStream, WorkloadResponse> {
+    plain_handshake: Option<(&str, &str)>,
+) -> std::result::Result<(TcpStream, Option<BackendDial>), Box<WorkloadResponse>> {
     if !connect::token_ok(state.config.expected_token.as_deref(), token) {
-        return Err(WorkloadResponse::bare(407));
+        return Err(Box::new(WorkloadResponse::bare(407)));
     }
-    open_governed_upstream(state, connect, correlation).map_err(|error| error.response())
+    if let Some(request) = plain_handshake {
+        return Err(Box::new(l7::deny(
+            state,
+            connect,
+            request,
+            "websocket: handshake on a plaintext request",
+            correlation.clone(),
+            WorkloadResponse::refusal(403, b"WebSocket requires TLS"),
+        )));
+    }
+    open_governed_upstream(state, connect, correlation).map_err(|error| Box::new(error.response()))
 }
 
 /// Terminate the workload's TLS in the tunnel, and serve its request.
@@ -149,19 +206,45 @@ async fn intercept_tls(tunnel: Tunnel, state: &SharedState) -> Result<()> {
     let Tunnel {
         connect,
         upstream,
+        backend,
         correlation,
         ..
     } = tunnel;
-    serve(client, |request, head| async move {
+    let completion = ResponseCompletion::default();
+    let (completion, pending) = (&completion, &Cell::new(None));
+    serve(client, completion, |mut request, head| async move {
+        let handshake = websocket::classify(&request)
+            .map(|key| websocket::Upgrade::new(key, hyper::upgrade::on(&mut request)));
         let max_body = state.config.response_limits.max_body_bytes;
-        let parsed = http1::read_request(&head, request.into_body(), max_body).await?;
-        l7::forward_tls(parsed, upstream, &connect, state, correlation).await
+        let parsed = match http1::read_request(&head, request.into_body(), max_body).await {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                return Ok(WorkloadResponse::refusal(400, error.to_string().as_bytes()));
+            }
+        };
+        let forwarded = l7::forward_tls(
+            (parsed, handshake),
+            upstream,
+            backend.as_ref(),
+            &connect,
+            state,
+            correlation,
+            completion,
+        )
+        .await;
+        let mut response = answered(&connect, backend.as_ref(), forwarded);
+        pending.set(response.relay.take());
+        Ok(response)
     })
-    .await
+    .await?;
+    match pending.take() {
+        Some(relay) => relay.serve(state.config.upstream_read_deadline).await,
+        None => Ok(()),
+    }
 }
 
 /// Serve one request with hyper, and record the release outcome once the response is written.
-async fn serve<S, H, F>(client: S, handle: H) -> Result<()>
+async fn serve<S, H, F>(client: S, completion: &ResponseCompletion, handle: H) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     H: FnOnce(Request<Incoming>, Vec<u8>) -> F,
@@ -172,6 +255,8 @@ where
     let stream = Counted::new(client, writes.clone(), Some(head.clone()));
     let handle = Cell::new(Some(handle));
     let release = Cell::new(None);
+    let progress = RefCell::new(None::<(ResponseProgress, Pin<Box<Sleep>>)>);
+    let progress = &progress;
     let (handle, release, writes, head) = (&handle, &release, &writes, &head);
     let service = hyper::service::service_fn(move |request| async move {
         let handle = handle
@@ -184,36 +269,84 @@ where
         if let Some(permit) = response.release.take() {
             release.set(Some((permit, writes.get().accepted)));
         }
+        if let Some(receipt) = response.progress.take() {
+            let deadline = Box::pin(tokio::time::sleep_until(receipt.deadline));
+            *progress.borrow_mut() = Some((receipt, deadline));
+        }
         Ok::<_, ProxyError>(hyper_response(response))
     });
-    let served = hyper::server::conn::http1::Builder::new()
-        .keep_alive(false)
-        .half_close(true)
-        .auto_date_header(false)
-        .max_headers(64)
-        .max_buf_size(MAX_HEAD_BYTES)
-        .serve_connection(TokioIo::new(stream), service)
-        .with_upgrades()
-        .await;
-    if let Some((permit, start)) = release.take() {
-        let error = served.as_ref().err().map(|error| socket::error_kind(error));
-        permit
-            .record_outcome(writes.get().outcome(start, error))
-            .map_err(|error| {
-                ProxyError::Io(format!(
-                    "recording governed response outcome after I/O: {error}"
-                ))
-            })?;
+    let mut connection = Box::pin(
+        hyper::server::conn::http1::Builder::new()
+            .half_close(true)
+            .auto_date_header(false)
+            .max_headers(64)
+            .max_buf_size(MAX_HEAD_BYTES)
+            .serve_connection(TokioIo::new(stream), service)
+            .with_upgrades(),
+    );
+    let mut shutdown_failed = false;
+    let served = std::future::poll_fn(|cx| {
+        if let Poll::Ready(result) = connection.as_mut().poll(cx) {
+            shutdown_failed = result.as_ref().is_err_and(hyper::Error::is_shutdown);
+            return Poll::Ready(
+                result.map_err(|error| io::Error::new(socket::error_kind(&error), error)),
+            );
+        }
+        if let Some((receipt, deadline)) = progress.borrow_mut().as_mut()
+            && matches!(receipt.state(), ResponseState::Receiving)
+            && deadline.as_mut().poll(cx).is_ready()
+        {
+            receipt.fail(io::ErrorKind::TimedOut);
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "upstream deadline passed",
+            )));
+        }
+        Poll::Pending
+    })
+    .await;
+    drop(connection);
+    let release = release.take().map(|(permit, start)| {
+        let mut error = served.as_ref().err().map(io::Error::kind);
+        let mut complete = served.is_ok() || shutdown_failed;
+        if let Some((receipt, _)) = progress.borrow().as_ref() {
+            match receipt.state() {
+                ResponseState::Received => {}
+                ResponseState::Receiving => complete = false,
+                ResponseState::Failed(kind) => {
+                    complete = false;
+                    error = Some(kind);
+                }
+            }
+        }
+        (
+            permit,
+            writes.get().response_outcome(start, error, complete),
+        )
+    });
+    let drained = completion.finish().await;
+    if let Some((permit, outcome)) = release {
+        permit.record_outcome(outcome).map_err(|error| {
+            ProxyError::Io(format!(
+                "recording governed response outcome after I/O: {error}"
+            ))
+        })?;
     }
-    served.map_err(|error| ProxyError::Io(format!("serving the workload: {error}")))
+    served
+        .and(drained)
+        .map_err(|error| ProxyError::Io(format!("serving the workload: {error}")))
 }
 
 /// The response as hyper writes it. hyper frames a body itself, so a stale length is dropped.
-fn hyper_response(response: WorkloadResponse) -> Response<Full<Bytes>> {
-    let keep_length = response.body.is_empty() && response.status != 204;
-    let mut out = Response::new(Full::new(Bytes::from(response.body)));
+fn hyper_response(response: WorkloadResponse) -> Response<ResponseBody> {
+    let keep_length = response.body.is_end_stream() && response.status != 204;
+    let mut out = Response::new(response.body);
     *out.status_mut() = StatusCode::from_u16(response.status).unwrap_or(StatusCode::BAD_GATEWAY);
     *out.extensions_mut() = response.header_case;
+    if response.status != 101 {
+        let close = HeaderValue::from_static("close");
+        out.headers_mut().insert(hyper::header::CONNECTION, close);
+    }
     if let Some(reason) = response.reason {
         out.extensions_mut()
             .insert(hyper::ext::ReasonPhrase::from_static(reason.as_bytes()));
@@ -234,8 +367,14 @@ fn hyper_response(response: WorkloadResponse) -> Response<Full<Bytes>> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+    use std::task::Context;
+
+    use tokio::io::ReadBuf;
+
     use super::*;
     use crate::boundary::HeaderMap;
+    use crate::effect::{ClaimedEffectPermit, EffectOutcome, EffectPermit};
 
     fn response(status: u16, body: &[u8]) -> WorkloadResponse {
         let mut headers = HeaderMap::new();
@@ -244,9 +383,11 @@ mod tests {
             status,
             reason: None,
             headers,
-            body: body.to_vec(),
+            body: body.to_vec().into(),
             release: None,
             header_case: Default::default(),
+            progress: None,
+            relay: None,
         }
     }
 
@@ -262,5 +403,94 @@ mod tests {
         assert_eq!(length(200, b"").as_deref(), Some("42"));
         assert_eq!(length(200, b"abc"), None);
         assert_eq!(length(204, b""), None);
+    }
+
+    #[test]
+    fn a_shutdown_error_after_a_full_flush_keeps_the_release_completed() {
+        struct ShutdownFails {
+            request: &'static [u8],
+            written: Arc<Mutex<Vec<u8>>>,
+            flushed: bool,
+        }
+
+        impl AsyncRead for ShutdownFails {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buffer: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                let length = self.request.len().min(buffer.remaining());
+                buffer.put_slice(&self.request[..length]);
+                self.request = &self.request[length..];
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl AsyncWrite for ShutdownFails {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                bytes: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.written.lock().unwrap().extend_from_slice(bytes);
+                self.flushed = false;
+                Poll::Ready(Ok(bytes.len()))
+            }
+
+            fn poll_flush(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                self.flushed = true;
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                assert!(self.flushed, "HTTP delivery must flush before shutdown");
+                Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)))
+            }
+        }
+
+        struct RecordingPermit(Arc<Mutex<Vec<EffectOutcome>>>);
+
+        impl EffectPermit for RecordingPermit {
+            fn record_outcome(self: Box<Self>, outcome: EffectOutcome) -> io::Result<()> {
+                self.0.lock().unwrap().push(outcome);
+                Ok(())
+            }
+
+            fn mark_indeterminate(self: Box<Self>) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(EffectOutcome::Indeterminate { accepted_bytes: 0 });
+            }
+        }
+
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let outcomes = Arc::new(Mutex::new(Vec::new()));
+        let permit = ClaimedEffectPermit::new(Box::new(RecordingPermit(outcomes.clone())));
+        let transport = ShutdownFails {
+            request: b"GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+            written: written.clone(),
+            flushed: false,
+        };
+        let completion = ResponseCompletion::default();
+        let error = socket::block_on(serve(transport, &completion, |_, _| async move {
+            let mut reply = response(200, b"complete body");
+            reply.release = Some(permit);
+            Ok(reply)
+        }))
+        .unwrap()
+        .unwrap_err();
+
+        assert!(
+            matches!(error, ProxyError::Io(ref message) if message.contains("shutting down")),
+            "the shutdown failure must still reach the caller: {error}"
+        );
+        let written = written.lock().unwrap();
+        assert!(written.starts_with(b"HTTP/1.1 200 "));
+        assert!(written.ends_with(b"\r\n\r\ncomplete body"));
+        assert_eq!(
+            *outcomes.lock().unwrap(),
+            vec![EffectOutcome::Completed(written.len())]
+        );
     }
 }

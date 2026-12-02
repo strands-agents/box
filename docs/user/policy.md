@@ -1,4 +1,4 @@
-# Policy
+# Policy language
 
 A policy is the `policy.dw` file of `permit` and `forbid` rules that decides each request the
 workload makes through the box's trusted process (the part of Box that runs outside the box and
@@ -10,9 +10,6 @@ Audience: an operator who wants to write or change a policy. [Write a policy and
 decided](tutorials/first-policy.md) walks through a first one, and [the action
 vocabulary](policy/actions.md) lists every field a rule can read.
 
-> **Status.** The action vocabulary and the context fields can change before 1.0.0. Pin the Box
-> build you install (`./box-core/box --version`).
-
 ## When the box asks policy
 
 Four parts of the box ask policy, each about its own boundary:
@@ -22,8 +19,9 @@ Four parts of the box ask policy, each about its own boundary:
   `fs:*`.
 - **Monty**, the Python interpreter the box runs for the agent's scripts. It asks once per file
   operation, as `fs:*`.
-- **The egress gateway.** It asks once per connection, as `net:connect`, once per HTTP request, as
-  `http:request`, and once per MCP request over HTTP, as `mcp:call`.
+- **The egress gateway.** It asks once per connection, as `net:connect`, and once per HTTP request,
+  as `http:request`. It asks `mcp:call` for MCP requests whose host matches a declared server,
+  except the protocol methods listed in the [action reference](policy/actions.md#mcp).
 - **The MCP broker.** It asks once per request to a local MCP server, as `mcp:call`. On a
   `tools/call` it asks a second time, as the tool's own generated action. At startup it asks once
   for each declared server, as `shell:spawn`.
@@ -83,6 +81,9 @@ these shapes:
 - `because the request could not be evaluated.`: the engine hit an internal fault, and it denied
   the request.
 
+A denial of an experimental [tool grammar](config.md#toolnamegrammar) action reads the same way,
+on the path of the program. The decision log names the grammar action.
+
 Each caller shows the text in its own form:
 
 - **A shell command** prints it on stderr. A command the policy refused exits `126`. When policy
@@ -95,33 +96,41 @@ Each caller shows the text in its own form:
 - **An MCP call** receives a JSON-RPC error with code `-32001` and the text, followed by the method
   in parentheses.
 
-Two refusals look like a denial, and no `permit` lifts them:
+Three refusals look like a denial, and no `permit` lifts them:
 
 - **A path inside the box directory, or the `box.toml` or `policy.dw` this run loaded, is refused
   whatever the policy says.** The decision log records the cause as `enforcement`, and
   [step 4 of the tutorial](tutorials/first-policy.md#step-4-read-the-decision-log) shows how to read
   it. [What Box always enforces](security.md#what-box-always-enforces) states the rule.
+- **A program that a tool grammar binds, run by its bound name after its file was replaced or
+  removed, or run by the agent under a name that only a stdio `[mcp.<name>]` declares, is refused
+  whatever the policy says.** The tail is `[tool-grammar]`, then the
+  reason, then `No policy can permit it.` [`shell:spawn`](shell.md#shellspawn) states the cases.
 - **A file tool of the harness itself fails with "operation not permitted" on macOS, or "no such
   file or directory" on Linux, and the decision log holds no record.** The path is outside every
   `[agent.filesystem]` list. Add it to a list in `box.toml` if the agent is meant to reach it.
 
 ## The actions
 
-The box ships ten actions in four categories, and generates one more for each MCP tool it
-discovers. [The action vocabulary](policy/actions.md) lists the fields of each one.
+The box ships eleven actions in four categories, and generates one more for each MCP tool it
+discovers. Each experimental [tool grammar](config.md#toolnamegrammar) adds its own `Tool::<name>`
+actions. [The action vocabulary](policy/actions.md) lists the fields of each one.
 
 - **[Filesystem](policy/actions.md#filesystem)**: a file operation in Strands Shell or Monty.
   `fs:read`, `fs:write`, `fs:delete`, `fs:move`, and the reserved `fs:other`.
 - **[Network](policy/actions.md#network)**: an outbound call through the egress gateway. Each call
   is two decisions: `net:connect` for the connection, before TLS, and `http:request` for each
-  request inside it, after TLS on an HTTPS connection.
+  request inside it, after TLS on an HTTPS connection. A WebSocket handshake is
+  `websocket:connect` in place of `http:request`.
 - **[Shell](policy/actions.md#shell)**: a command line in Strands Shell, judged once after the
   shell resolves its first word to a program. `shell:exec` for a program the shell implements, such
   as `cat` or `grep`, and `shell:spawn` for a program of the surrounding OS, such as `git`, and for
   the start of each stdio MCP server `box.toml` declares.
-- **[MCP](policy/actions.md#mcp)**: a request to an MCP server. `mcp:call` for each request, on
-  every method, and one generated `<server>::Action::"<tool>"` for each discovered tool, decided
-  on a `tools/call` after `mcp:call` permitted it.
+- **[MCP](policy/actions.md#mcp)**: a request through a declared MCP server, with
+  [host-based matching](mcp.md#remote-destination-matching) for remote servers.
+  `mcp:call` decides each request except the protocol methods listed in the action reference.
+  One generated `<server>::Action::"<tool>"` per discovered tool decides a `tools/call` after
+  `mcp:call` permitted it.
 
 ## Common rules
 
@@ -158,10 +167,18 @@ strands-shell: tee: policy denied this operation on '~/project/notes.md' [policy
 - The rule counts `fs:write::response` events with result `completed`, which the box records when a
   content write finishes. A refused write does not count, and a write still in flight does not count
   yet, so a burst of writes started together can exceed the budget by the size of the burst.
+- In the Shell, a redirect, `tee`, or `cp` records `descriptor_issued` when it opens the file, not
+  `completed`, so this rule doesn't count it. Only a time change from `touch` records `completed`.
+  A Python `open(path, "w")` empties the file and isn't counted either; each write on its handle is.
+  [What a temporal rule observes](policy/actions.md#what-a-temporal-rule-observes) has the rule.
+- A `touch` changes a file's times as a `write_content` write, so it counts toward the budget. Only
+  a plain `touch` that creates a file doesn't count; with `-d`, `-t`, or `-r` it then sets the new
+  file's times, and that counts.
 - The `when` clause limits the `forbid` to content writes. A `mkdir` is `fs:write` with operation
   `create_dir`, so the budget leaves it alone. A rename is `fs:move`, and a delete is `fs:delete`;
   each needs its own rule.
-- The count persists across a restart of the box and across an edit to another rule.
+- The persisted count survives a restart of the box and an edit to another rule. A process
+  crash can lose recent events; see [history persistence](#history-persistence-and-process-crashes).
 
 For an exact count of attempts, including refused ones, replace the predicate inside
 `formerly within 1h ( … )` with:
@@ -175,14 +192,14 @@ happens at load when a budget is written as a `permit`.
 
 ### A rate limit on one host
 
-At most sixty completed requests to one host in ten minutes. The sixty-first is refused until the
-oldest counted request is more than ten minutes old. Write it beside a `permit` for `api.github.com`
-on `http:request`, such as the `github_request` rule in
+This rule refuses new requests to `api.github.com` when Box has recorded at least sixty response
+outcomes for that host in the last ten minutes. Pending exchanges do not count yet. Write it
+beside a `permit` for `api.github.com` on `http:request`, such as the `github_request` rule in
 [the `[egress.<name>]` table](egress.md#example).
 
 ```text
 @id("github_rate_limit")
-@description("At most 60 requests to api.github.com completed in 10 minutes.")
+@description("Refuse requests when at least 60 response outcomes for api.github.com were recorded in the last 10 minutes.")
 forbid (principal, action == Box::Action::"http:request", resource)
 when { context.input.host == "api.github.com" }
 when temporal {
@@ -196,8 +213,11 @@ when temporal {
 };
 ```
 
-- The rule counts `http:request::response` events for the host, which the box records when the
-  reply arrives. A refused request does not count, and one still in flight does not count yet.
+- The rule counts `http:request::response` events for the host, using their recording times for
+  the ten-minute window. The gateway records the outcome when the exchange ends, including failure
+  or timeout. A refused request or a request that definitely failed to reach upstream does not
+  count. Pending exchanges do not count yet, so several requests can pass before earlier exchanges
+  end. Those requests can make the total exceed the limit.
 - The `when` clause scopes the `forbid` to the one host, so a request to any other host is
   unaffected. The same shape on `net:connect` limits connections rather than requests.
 - The agent receives a `403` whose body names the rule, as `[policy: github_rate_limit]`, and its
@@ -408,6 +428,162 @@ policy denied this operation on 'example.com:443' [default-deny]: No permit poli
 A `[egress.<name>]` table with no matching permit leaves the host unreachable. A permit with no
 binding sends the request with a placeholder in place of the secret, which the provider rejects.
 
+### Reach a service on your machine
+
+The agent reaches `http://host.box.internal:4259`, a service on your machine's loopback, and no other
+port there ([a service on your machine](egress.md#a-service-on-your-machine)):
+
+```text
+@id("local_llm_connect")
+permit (principal, action == Box::Action::"net:connect", resource)
+when { context.input.host == "host.box.internal" && context.input.port == 4259 };
+
+@id("local_llm_request")
+permit (principal, action == Box::Action::"http:request", resource)
+when { context.input.host == "host.box.internal" && context.input.port == 4259 };
+```
+
+The gateway decides `net:connect` on the name, then on the address it dials, `ip4 = "127.0.0.1"`.
+So a forbid on loopback addresses also refuses the name. To keep it, exclude the name:
+
+```text
+@id("no_loopback")
+forbid (principal, action == Box::Action::"net:connect", resource)
+when {
+  context.input has ip4 && context.input.ip4 like "127.*" &&
+  context.input.host != "host.box.internal"
+};
+```
+
+A permit on the name doesn't admit `127.0.0.1:4259`, and a wildcard host permit includes the name.
+
+## Log-only mode
+
+Log-only mode trials a policy without enforcing it. Box decides every action as usual, but a denial
+from a `forbid`, or from no `permit` matching, doesn't block: the action goes ahead and Box records
+what the policy would have denied. Use it to see what a new or generated policy would block on real
+work before you enforce it.
+
+Turn it on with the table form of the `policy` key in `box.toml`:
+
+```toml
+[policy]
+source      = "policy.dw"
+enforcement = "log_only"      # "enforce" is the default
+```
+
+Each would-deny is recorded as a denial that Box didn't enforce, and it names every rule that would
+have blocked the action, across all its steps, so one trial finds them all. The `policy_installed`
+record states the mode on every run. [A decision](telemetry.md#a-decision) lists the keys.
+
+To list what a trial would have denied, filter the decision records on
+`strands.box.policy.would_deny.ids`. This prints each record's action, resource, and the rules
+that would have blocked it:
+
+```sh
+jq -r 'select(.resourceLogs) | .resourceLogs[].scopeLogs[]
+  | select(.scope.name == "strands-box.policy") | .logRecords[]
+  | .attributes | map({(.key): (.value | if has("arrayValue") then (.arrayValue.values | map(.stringValue) | join(","))
+      elif has("boolValue") then .boolValue else .stringValue end)}) | add
+  | select(has("strands.box.policy.would_deny.ids"))
+  | "\(.["strands.box.policy.action"]) \(.["strands.box.policy.resource"]) \(.["strands.box.policy.would_deny.ids"])"' \
+  <box_dir>/private/telemetry/records.jsonl
+```
+
+A line such as `fs:move ~/agent-home/b.txt no-read-a,no-move-onto-b` is a move that ran in the
+trial, and that the rules `no-read-a` and `no-move-onto-b` would block once you enforce the policy.
+
+Some denials still block in log-only mode, so a missing or broken policy doesn't fail open:
+
+- a policy that isn't installed yet (`policy_pending`);
+- a rule that fails to evaluate (`internal_fault`);
+- an MCP tool whose rule can never validate;
+- the reachable-paths floor, the sandbox, and credential isolation, which aren't policy.
+
+An action log-only mode lets through really happens, so history records its real outcome. A later
+rule that depends on it, such as "allow `git push` only after `npm test` passed", sees what actually
+ran. After the first would-deny, a run can take a path an enforcing run wouldn't, so decisions after
+`first_flip` are an approximation.
+
+**A box keeps one history across modes.** When you switch the same box from `log_only` to
+`enforce`, the enforcing run inherits what the trial did, because those actions really happened. A
+budget over the last hour counts the bytes a trial sent, and an "only after the tests passed" rule
+is met by a trial's test run. To start enforcing with no trial behind it, run the trial in its own
+`box_dir`, or [start with fresh history](#start-with-fresh-history-after-a-dogwood-upgrade) before
+you enforce.
+
+**The policy protects nothing during a trial.** On the Shell and Monty path the policy is the only
+thing between the workload and your home directory, credential files, and cloud metadata. The egress
+gateway attaches each bound credential to a request the policy would deny. Box prints this on stderr
+at startup. Run trials only where that's acceptable, such as a disposable VM or a host with no
+credentials you care about.
+
+## History persistence and process crashes
+
+Box batches policy-history writes by default. Accepted events affect decisions during
+the run before those events necessarily reach disk. The engine checks persistence
+thresholds of 1,000 events or one second when an event arrives. A separate one-second
+timer also persists pending history while Box is idle. This interval is a polling
+target, not a maximum persistence delay.
+
+If the box's trusted process crashes or is killed before a completed flush, recent
+requests and outcomes can be lost. After restart, a count-based limit can admit
+additional requests because those events no longer count. A normal shutdown stops
+and joins event producers before the final history flush. A recorded timer failure
+stops the workload, and a final-flush failure makes the run fail. Shutdown has no
+fixed completion deadline; an [active upstream exchange](egress.md#errors-and-exit-codes) can delay it.
+
+To use per-event persistence, build Box and its helpers from the repository root with
+the default `experimental-idle-flush` Cargo feature disabled:
+
+```sh
+cargo build --release --locked -p strands-box -p strands-box-containment --no-default-features
+```
+
+The resulting build waits for persistence when submitting each event. An operation can
+still finish before its outcome is recorded. To retain the native filesystem policy build
+feature, also pass `--features native-filesystem-policy`;
+[its runtime selection](native-filesystem-policy.md) remains separate.
+`--all-features` or `--features experimental-idle-flush` enables batching again.
+This selection happens when Box is built; there is no `box.toml` setting for it.
+See [getting started](getting-started.md#step-1-download-box) for the source checkout and helper installation.
+
+## Start with fresh history after a Dogwood upgrade
+
+This upgrade to Dogwood 1.1.2 requires a new box directory. If the configured directory contains
+unsupported history, Box refuses to start the workload. The error directs you to start with a new
+box directory; Box does not erase or convert the old history. Later restarts reuse the new history.
+
+A new directory starts with no recorded activity. Counts and usage budgets start over. An earlier
+read no longer satisfies a rule that requires that read before a write. If those resets are not
+acceptable, keep using the existing build and box directory.
+
+To use the new build with fresh history:
+
+1. Stop the old Box run.
+2. Copy its configuration beside the original as `box-1.1.2.toml`. Keep the original configuration
+   and the complete old box directory intact.
+3. In the copy, set `box_dir` to a new absolute path outside the workload workspace. Its parent
+   directory must exist. Keep the policy, tool grammar, credential references, and workload settings.
+4. Check each `[telemetry.<label>]` table in the copy. For a target with `kind = "file"` whose
+   `destination` points inside the old box directory, change `destination` to an absolute path under
+   the new directory's `private/` directory. Keep the target's other settings. Otherwise, the new
+   build continues to write telemetry records to the old directory.
+5. Run the new Box executable with the copied configuration:
+
+   ```sh
+   ./box-core/box run --config /absolute/path/to/box-1.1.2.toml
+   ```
+
+Replace the configuration path with your copy's absolute path. `run` creates the new box state
+and starts the configured workload. Keeping the configuration beside the original preserves
+relative policy paths. Credential references must still resolve in the operator environment.
+If `[agent] workspace` is absent, run from the same working directory as before.
+
+Do not copy generated box state or `private/dogwood.redb` into the new directory. Retaining the
+old directory keeps its history available to the old build. Activity in the new directory does
+not appear in the old one; there is no conversion between them.
+
 ## Troubleshooting load failures
 
 The box validates `policy.dw` before it starts. It refuses to start on a policy it cannot read, or
@@ -416,7 +592,7 @@ on a policy with a rule it can prove will never match (the refusals call such a 
 has run before keeps its state.
 
 ```text
-strands-box: error: policy file /Users/you/box-tutorial/my-box/policy.dw will not load: <refusal>
+strands-box: error[B0103]: policy file /Users/you/box-tutorial/my-box/policy.dw will not load: <refusal>
 ```
 
 Each refusal below is the text after `will not load: `. Two numberings appear. `rule N` counts from
@@ -429,7 +605,7 @@ with the line and column in the file, and often a hint in parentheses, such as
 When the box suspects a rule is inert but cannot prove it, it prints a warning and starts:
 
 ```text
-strands-box: warning: <finding>
+policy: warning[<code>]: <finding>
 ```
 
 ### The rule does not parse
@@ -538,10 +714,28 @@ when temporal {
 policy fails schema validation: temporal window `48h` exceeds the maximum allowed window `24h` set by the event schema's `max_window`; shorten this window to at most `24h`, or raise `max_window` in the event schema at line 3, column 3 (every temporal `within` window is capped by the event schema's `max_window` (default 24h); either shorten this window or raise the cap with a `max_window = <interval>` directive at the top of the event schema)
 ```
 
+An MCP call always records `::response`, even when the server replies with an error, so it never
+records `::error`. A predicate on `mcp:call::error`, or on a tool action's `::error`, can't match:
+
+```text
+forbid (principal, action == Box::Action::"shell:exec", resource)
+when temporal { formerly within 1h ( Box::Action::"mcp:call"::error{ input.server: "github" } ) };
+```
+
+```text
+policy uses an unsupported clause: the forbid rule with no @id (rule 1): a temporal predicate names Box::Action::"mcp:call"::error; Box records every MCP outcome as `::response`, so the predicate cannot match; name `::response` instead
+```
+
 ### A literal that nothing can match
 
-A path under the operator's home is reported `~/…`, and a directory is reported without a trailing
-slash. The refusal names the spelling to write:
+A path under the operator's home is reported `~/…`, and the home itself is reported `~`. A directory
+outside the operator's home keeps its absolute path. Every reported path is canonical: it starts with
+`/` or `~`, holds no `//`, `.`, or `..` segment, and has no trailing slash. A rule that compares a path
+spelled any other way, such as `"secret.env"` or `"/tmp/../etc/passwd"`, can never match, so Box refuses
+the rule. To match a name in any directory, start the pattern with `*/`. The check also covers
+`context.input.program_path` on `shell:spawn` and `context.input.cwd` on `shell:exec` and
+`shell:spawn`. It doesn't cover a path in a temporal predicate. The refusal names the spelling to
+write:
 
 ```text
 @id("project_read")
@@ -563,6 +757,26 @@ when { context.input.path like "~/project/" };
 policy compares an inert literal: rule @id("project_read") compares context.input.path with the pattern "~/project/", and a directory is spelled without a trailing slash; write "~/project"
 ```
 
+```text
+@id("no_env_files")
+forbid (principal, action == Box::Action::"fs:read", resource)
+when { context.input.path == "secret.env" };
+```
+
+```text
+policy compares an inert literal: rule @id("no_env_files") compares context.input.path with "secret.env", and a path is spelled from the root as /… or from the operator home as ~/…; write "/…" or "~/…", or compare with like "*/secret.env" to match it in any directory
+```
+
+The check reads the literal wherever a rule compares it with the attribute: in `==`, `like`, or a
+set's `.contains`, `.containsAny`, or `.containsAll`, and around a record or a set that holds both
+sides, as in `[context.input.path] == ["/Users/dev/project/notes.md"]`. A rule that reads a path,
+program, or host attribute in a shape the check cannot read, such as comparing it with another
+attribute, does not load:
+
+```text
+policy uses an unsupported clause: rule @id("project_read") reads context.input.path in a condition whose spelling cannot be judged, so a literal no decision can equal would load unnoticed; compare it with a string literal using ==, !=, or like, or a set of literals using .contains, .containsAny, or .containsAll
+```
+
 A host reaches policy in lowercase and without a trailing dot:
 
 ```text
@@ -581,6 +795,124 @@ Two other host spellings each get their own refusal:
   `context.input.port` for the port.
 - **An internationalized domain**, such as `bücher.example`. The gateway sees the punycode form, so
   write `xn--bcher-kva.example`.
+
+A pinned address reaches policy as two fields, one per address family. `ip4` holds the IPv4
+address, as a dotted quad. `ip6` holds the IPv6 address, compressed and in lowercase. Each needs its
+own `has` guard, so a rule that covers both families gives each one its own clause:
+
+```text
+@id("metadata_addresses")
+forbid (principal, action == Box::Action::"net:connect", resource)
+when {
+  (context.input has ip4 && (
+    context.input.ip4 like "169.254.*" ||
+    context.input.ip4 == "168.63.129.16" ||
+    context.input.ip4 == "100.100.100.200")) ||
+  (context.input has ip6 && (
+    context.input.ip6 == "fd00:ec2::254" ||
+    context.input.ip6 like "fe8*" || context.input.ip6 like "fe9*" ||
+    context.input.ip6 like "fea*" || context.input.ip6 like "feb*"))
+};
+```
+
+That is longer than one clause over both families would be. What you get for it is that you can tell
+from the rule which addresses it will match.
+
+#### Which field matches what
+
+**`ip4` matches an IPv4 address however it arrives, when Box recognises the wrapping.** A
+destination that reaches the box as an IPv6 encoding of an IPv4 address carries the IPv4 address on
+`ip4` as well. So one `ip4 like "169.254.*"` covers the dotted quad and every encoding in the table
+below, and you need no clause per encoding.
+
+**`ip6` matches the wire form**: the address the gateway dials. A destination that arrives
+wrapped carries both fields, so `ip6 like "64:ff9b::*"` refuses every address routed through the
+well-known NAT64 translator, whatever IPv4 address each one carries. Use `ip6` when the route is
+what you care about and `ip4` when the endpoint is.
+
+**A dual-stack destination needs a clause per family.** A host that resolves to both an IPv4 and an
+IPv6 address raises one `net:connect` per pinned address, and each carries only the fields its own
+address has. A rule that names `ip4` alone leaves the IPv6 address to whatever else the policy says.
+
+**An IPv4 destination carries no `ip6`.** Box never computes an IPv6 form for one, because a single
+IPv4 address has many IPv6 encodings and none of them is the address that was dialled.
+
+| The destination arrives as | `ip4` | `ip6` |
+|---|---|---|
+| `169.254.169.254` | `169.254.169.254` | absent |
+| `::ffff:169.254.169.254` (IPv4-mapped) | `169.254.169.254` | `::ffff:169.254.169.254` |
+| `::169.254.169.254` (IPv4-compatible) | `169.254.169.254` | `::a9fe:a9fe` |
+| `2002:a9fe:a9fe::` (6to4) | `169.254.169.254` | `2002:a9fe:a9fe::` |
+| `2001::5601:5601` (Teredo) | `169.254.169.254` | `2001::5601:5601` |
+| `64:ff9b::a9fe:a9fe` (NAT64, well-known prefix) | `169.254.169.254` | `64:ff9b::a9fe:a9fe` |
+| `::ffff:0:a9fe:a9fe` (IPv4-translated) | `169.254.169.254` | `::ffff:0:a9fe:a9fe` |
+| `64:ff9b:1::a9fe:a9fe` (NAT64, local use) | **absent** | `64:ff9b:1::a9fe:a9fe` |
+| an address on a network's own NAT64 prefix | **absent** | the address as dialled |
+| `fd00:ec2::254` | absent | `fd00:ec2::254` |
+
+**Where `ip4` is absent, an `ip4` rule does not fire.** The last two rows are the ones to watch. RFC
+6052 lets a network choose its own NAT64 prefix and RFC 7050 exists so a host can discover it; Box
+takes no such prefix as configuration, so it cannot tell such an address from any other IPv6
+address. On a network like that, pin the destination with `ip6` or with `host`, not with `ip4`.
+
+#### Address spellings that refuse to load
+
+Each field is held to its own spelling at load, and the refusal names the form to write.
+
+- **An IPv6 literal on `ip4`, or an IPv4 literal on `ip6`.** The refusal names the other field.
+- **An IPv6 address that is not compressed and lowercase**, such as `64:FF9B::A9FE:A9FE`. Write
+  `64:ff9b::a9fe:a9fe`. An IPv4-mapped form keeps its dotted quad, so `::ffff:a9fe:a9fe` is written
+  `::ffff:169.254.169.254`.
+- **An address that carries a port**, such as `169.254.169.254:80` or `[2001:db8::1]:443`. Write the
+  address alone, and compare `context.input.port` for the port.
+- **An address in brackets**, such as `[2001:db8::1]`. Write it without them.
+- **Anything that is no IP address**, such as `metadata.example` or `169.254.169.254/32`. These
+  fields hold the address the gateway pinned; compare `context.input.host` to pin a name.
+
+A `like` pattern that holds a wildcard is not held to a whole address, because the addresses a
+wildcard admits cannot be listed. So `context.input.ip4 like "169.254.*"` loads as written, and so
+does `context.input.ip6 like "64:ff9b::*"`. A wildcard pattern reaches whatever its own field holds:
+`ip6 like "fe8*"` reaches an `fe80::` link-local address, and `ip6 like "64:ff9b::*"` reaches every
+address on the well-known translator prefix and also an address outside it whose spelling starts the
+same way, such as `64:ff9b::1:a9fe:a9fe`.
+
+Each piece of the pattern between the wildcards is still held to the characters its field holds.
+`ip4` holds digits and `.`, and `ip6` holds digits, `a` to `f`, `:`, and `.`. So two more mistakes
+refuse to load:
+
+- **A pattern with an uppercase letter**, such as `ip6 like "64:FF9B::*"`. `like` is case-sensitive
+  and `ip6` is always lowercase, so that `forbid` could never fire. Write `64:ff9b::*`.
+- **A pattern of the other family**, such as `ip4 like "fd00:ec2:*"`. The refusal names `ip6`.
+- **An `ip6` pattern with a dotted quad anywhere but in `::ffff:` and the quad**, such as
+  `ip6 like "64:ff9b::169.254.*"`, `ip6 like "::169.254.*"`, or `ip6 like "::ffff:0:169.254.*"`. The
+  IPv4-mapped form is the one wire form written with a dotted quad, and it is exactly `::ffff:` and
+  the quad. So each of those could never fire. RFC 6052 writes a NAT64 address that way and RFC 6145
+  writes a translated one as `::ffff:0:` and a quad, which is why this mistake is easy to reach for.
+  Write the hexadecimal groups, as `64:ff9b::a9fe:*`, or compare `ip4` to name the address it
+  carries. A pattern whose wildcard could cover the rest of `::ffff:` is not refused, such as
+  `ip6 like "::*169.254.*"`, because what that wildcard admits cannot be listed.
+
+What this does not catch is a wildcard pattern whose pieces are all plausible but whose prefix no
+address takes, such as `ip6 like "::ffff:a9fe:*"`. A mapped address is written with a dotted quad, so
+that pattern misses the mapped addresses it looks aimed at. But `::ffff:a9fe:a9fe:0` is a real
+address it does match, so the load cannot prove it inert. Check an `ip6` pattern against the table
+above.
+
+A `when temporal` clause is not judged either. History keeps the spelling each event was recorded
+with, so a temporal clause can still need an older one. Earlier shell events can carry an absolute
+`cwd` below the operator's home. A predicate on `~/project` does not match those events, and Box does
+not translate their stored values.
+
+An absolute `cwd` predicate below the operator home can match older events but misses new
+`shell:exec` and `shell:spawn` events. A `forbid` that depends on those matches can stop denying
+commands. The loader accepts these temporal predicates without a warning.
+
+Editing a history rule starts it with empty state, including edits that match both spellings.
+Plan how to preserve active budgets before upgrading a box with these predicates.
+
+**A box can hold address events that this vocabulary cannot read.** An event recorded by an earlier
+build carries one address field, and a predicate on `ip4` or `ip6` does not match it. There is no
+rewind, so a counting rule that spans such a build starts its count again.
 
 Two spellings load with a warning. The first compares `program` with a path. `program` holds the
 name the first word resolved to; a binary of the surrounding OS is a `shell:spawn`, and its resolved
@@ -640,6 +972,32 @@ when { context.input.path like "*/secrets.env" };
 Actions are in the same family when their names start the same way before the `:`. So
 `fs:read`, `fs:write`, and `fs:delete` can share one rule, and `net:connect` and `http:request`
 can't. Each MCP tool action is a family of its own.
+
+### A rule that lists a built-in action beside an MCP tool's action
+
+An action list can't name a built-in action, such as `fs:read`, beside an MCP tool's action, or
+the actions of two servers. Box can't check the list until the server reports its tools, and it
+never checks a list of mixed kinds at all. So the rule would never take effect, and the built-in
+action would go unenforced. This rule refuses to load:
+
+```text
+@id("both_doors")
+forbid (principal, action in [Box::Action::"fs:read", filesrv::Action::"read_file"], resource);
+```
+
+```text
+policy lists actions of more than one namespace: rule @id("both_doors") lists [Box::Action::"fs:read"] beside [filesrv::Action::"read_file"], and an action list of more than one namespace never takes effect; write one rule for each namespace
+```
+
+To fix it, write one rule for each:
+
+```text
+@id("both_doors_file")
+forbid (principal, action == Box::Action::"fs:read", resource);
+
+@id("both_doors_tool")
+forbid (principal, action == filesrv::Action::"read_file", resource);
+```
 
 A rule that checks `context.input` and names no action gets the same error. Name the action the
 rule is for in its scope, as `action == Box::Action::"fs:read"`. A test such as
@@ -708,7 +1066,7 @@ policy writes a cap as a permit: rule @id("write_budget") (rule 2) carries a tem
 startup:
 
 ```text
-strands-box: warning: rule @id("write_budget") (rule 2) carries a temporal clause beside rule @id("project_writes") (rule 1), which also permits that action; the budget is inert for every request the other rule admits, so write a cap as a forbid
+policy: warning[P0103]: rule @id("write_budget") (rule 2) carries a temporal clause beside rule @id("project_writes") (rule 1), which also permits that action; the budget is inert for every request the other rule admits, so write a cap as a forbid
 ```
 
 **Loads**, with no warning, when the temporal `permit` is the only permit for its action, or when
@@ -736,14 +1094,45 @@ refuses when the record says the box has run but the history is missing or empty
 record says it has not run but the history holds events:
 
 ```text
-strands-box: error: policy staging failed: the box record is committed, but the history /Users/dev/.box/<name>/private/dogwood.redb is absent. Wipe the box directory to start again.
+strands-box: error[B0105]: policy staging failed: the box record is committed, but the history /Users/dev/.box/<name>/private/dogwood.redb is absent. Wipe the box directory to start again.
 ```
+
+A first run that stops after Box stores the record and before it opens the history leaves the box
+in this state too.
 
 The text varies: the record `is committed` or `is not committed`, and the history `is absent`,
 `is empty`, or `holds <n> bytes`. The run also refuses when the engine cannot read the history
 file, with `policy staging failed: ` and the engine's own reason, and the file is left as found.
 Remove the box directory to start again, as [getting started](getting-started.md#clean-up)
 describes.
+
+The run also refuses history stamped more than five minutes ahead of the system clock. This
+happens when the clock moved back after the box last ran, or when someone edited the history file:
+
+```text
+strands-box: error[B0103]: policy staging failed: policy staging history failure: durable timestamp <t> is <n> ns ahead of the current clock <now>, exceeding the maximum allowed future skew of 300000000000 ns; refusing the operation rather than issuing future-dated timestamps
+```
+
+If the clock moves back more than five minutes during a run, the box denies each request and prints
+`policy: warning[P0202]: durable timestamp ...; denying` on stderr. Requests are decided again once
+the clock is within five minutes of the newest history timestamp. If an action finished while the
+clock was that far back, the box keeps its record and prints
+`policy: warning[P0202]: an earlier outcome is not recorded yet: ...; denying` for each request
+until the record is saved. Once the clock is within five minutes again, the box retries it when another
+request or completed outcome arrives, or when the run shuts down. Requests are decided normally
+after the record is saved. If the run ends while the clock
+is still more than five minutes behind, or the process is killed, that action doesn't count toward
+any limit after a restart. A time-zone change does not move this clock.
+
+In the default build, the background history timer also retries the kept record after
+the clock recovers. With batching disabled, retry occurs on a later request, another completed
+outcome, or shutdown. The timer does not stop the run for this clock delay. Each timer call still
+persists events the engine already accepted while it waits to record the completed action.
+Storage failures still stop the run. Shutdown reports an error if a completed action remains
+unrecorded after its final attempt.
+
+Correct the system clock, or remove the box directory to start again, as
+[getting started](getting-started.md#clean-up) describes.
 
 ## See also
 

@@ -13,19 +13,22 @@ The public API describes one complete request and applies it once:
 
 | Item | Role |
 |------|------|
-| `ContainmentConfig` | Complete validated request: path grants, network, process reach modes, and an explicit backend override. Fields are private, and the type *is* the wire format — it serializes itself, and each field that holds an invariant validates itself on load. |
+| `ContainmentConfig` | Complete validated request: path grants, selected incoming mount sources, network, process reach modes, and an explicit backend override. Fields are private, and the type *is* the wire format — it serializes itself, and each field that holds an invariant validates itself on load. |
 | `ContainmentConfig::allow` | Grant one `Operation` at one `Scope` on one path. A path needing read and write takes two calls. |
 | `ContainmentConfig::prepare_filesystem_path` / `allow_prepared` | Resolve a path's identity once, inspect it, then consume that same identity in a grant — the TOCTOU-free route for a path the caller must also use for something else. |
+| `ContainmentConfig::receive_mounts_from` | Select an already-opened directory for incoming Linux mounts. Retain its approved identity without adding access grants. Other platforms refuse this builder. |
 | `PreparedFilesystemPath` | Opaque existing path identity prepared once by containment. Callers read its canonical path and its kind, then consume it in a grant. |
 | `Operation`, `Scope` | The grant vocabulary: `Exec`/`Read`/`Write`/`Connect`/`Metadata` by `File`/`Dir`/`Root`. |
 | `Network`, and the signal, process-info, IPC and backend-override enums | Typed arguments for `ContainmentConfig` builders. |
 | `Containment::apply(&config, egress_handoff, confirm_fd, native_filesystem_handoff)` | Detect the host backend and irreversibly contain the calling process. |
 | `ContainmentError`, `Platform` | Matchable failure and platform values. |
+| `ForbiddenClass`, `ContainmentError::forbidden_class` | What a floor row protects, and the class of the row that refused a grant. |
 
-The crate root exports **13 names**: `Containment`, `ContainmentConfig`,
-`ContainmentError`, `Platform`, `PreparedFilesystemPath`, `Operation`, `Scope`,
-`Network`, `BackendOverride`, `IpcMode`, `ProcessInfoMode`, `SignalMode`, and
-`home_relative_path_refusal`. The last one is the deny-only floor's own predicate,
+The crate root exports **19 names**: `Containment`, `ContainmentConfig`,
+`ContainmentError`, `ContainmentWarning`, `ForbiddenClass`, `Platform`,
+`PreparedFilesystemPath`, `Operation`, `Scope`, `Network`, `BackendOverride`,
+`IpcMode`, `ProcessInfoMode`, `SignalMode`, `os_minimum_cells`, `os_runtime_cells`,
+`validate_grant`, `validate_grants`, and `home_relative_path_refusal`. The last one is the deny-only floor's own predicate,
 which judges a `~/`-relative spelling at authoring time so a caller that holds no
 resolved path still gets the one refusal this crate owns.
 Two further items are not in that count:
@@ -60,13 +63,17 @@ localhost port that already exists. The Linux namespace launcher **refuses**
 that nothing can accept on.
 
 The third argument, `confirm_fd`, is an optional setup-status pipe writer.
-The Linux reaper writes a status byte when the filesystem view is ready.
-The supervisor uses that byte to confirm startup before a long-lived workload exits.
-macOS ignores this argument because successful `exec` closes the status pipe.
+The Linux launcher preserves it in the workload and reports namespace setup failures through it.
+The reaper writes byte `6` after its own setup completes.
+Its waiting processes then close their copies.
+The macOS backend leaves this descriptor to the trampoline.
+The trampoline owns the completion protocol described below.
 
-The fourth argument, `native_filesystem_handoff`, reserves an optional Unix stream
-for native filesystem registration. This preparation does not implement that registration.
-Pass `None`. A supplied handoff returns `UnsupportedCapability` before backend selection.
+The fourth argument, `native_filesystem_handoff`, is an optional Unix stream to the
+trusted native filesystem monitor. On Linux, it transfers the notification listener
+and filesystem root, then waits for registration before the workload runs.
+Pass `None` when native filesystem checks are disabled.
+Builds without Linux native filesystem support refuse a supplied handoff.
 
 A successful `apply` returns `()`. Kernel enforcement remains active until the
 process exits and is inherited by child processes and across `exec`. There is no
@@ -75,14 +82,44 @@ the process or returns a `ContainmentError`. Treat every error as incomplete
 containment — terminate the process, do not execute the workload, and do not
 reuse the process.
 
+### Receive incoming Linux mounts from approved directories
+
+`ContainmentConfig::receive_mounts_from(path, &directory)` selects where the Linux sandbox
+receives filesystems mounted later. The caller must first approve the open `File` for that
+directory and supply its canonical absolute path. The builder retains a duplicate handle
+and refuses a path that no longer names that object. It adds no read, write, or execute grants.
+
+For example, after policy checks approve `approved_directory` and its canonical
+`approved_path`, add the selection to the process's existing configuration:
+
+```rust,ignore
+let config = config.receive_mounts_from(&approved_path, &approved_directory)?;
+```
+
+The directory must already be a dedicated mount point with an upstream connection.
+Its grants must cover the whole directory with read, write, and executable access; a covering
+parent grant is sufficient. Existing broad execution for tool processes can provide the
+execution coverage. Intersecting refusals and protected paths prevent setup.
+The backend preserves source restrictions and validates the connection before workload code runs.
+Future mounts retain the trusted publisher's options and contents; Box does not add restrictions
+to each arrival. See [the mount design](../../team/designs/0009-storage-mounts.md) for the supported
+source arrangement and the publisher's responsibilities.
+
+The selection and its required object identity travel in the configuration's `receiving_mounts`
+field. Loading rejects missing identities and changed directories. Keep the originating handles
+alive until the receiving process loads the configuration. The backend closes its source pins
+after verifying the completed mount view, before workload execution. No source descriptor or new
+readiness protocol is added to the trampoline interface. An omitted or empty selection keeps
+ordinary private-mount behavior. Other platforms reject nonempty selections.
+
 ### Grants describe access, not callers
 
 A grant is a path, one `Operation`, and one `Scope` — nothing about who asked for
 it. Backends render a grant by its cell, so the same `allow` call serves a
 composition layer and an ordinary caller alike, and no caller can obtain a
-widening it could not also write as a plain grant. This is also why there is one
-`apply` rather than one entry point per backend: a request that describes only
-access has nothing backend-specific left to dispatch on.
+widening it could not also write as a plain grant. Incoming mount selections are separate
+from these access grants. The single `apply` entry point selects the platform backend and
+refuses capabilities that the backend cannot support.
 
 **Nine cells are legal and six are refused by the vocabulary itself**, so no
 backend ever sees a pair it cannot render. `Exec` at `Dir` or `Root` is refused
@@ -104,6 +141,14 @@ validation can re-resolve it and prove it still lands on the same identity, whic
 is what closes the window between authorization and apply.
 
 ## macOS Profile
+
+`ContainmentConfig::allow_file_watching` permits lookup of `com.apple.FSEvents`.
+It defaults to off and is independent of `allow_runtime_services`.
+FSEvents can disclose denied names and event metadata, including outside the granted paths and
+from past events, as well as the host-wide event count and each volume's history identifier.
+A root process can also delete any volume's event history. The caller must disclose that cost
+when selecting it. Apart from that deletion, filesystem and other service rules do not change.
+Linux ignores this setting.
 
 The macOS backend always applies
 [`src/backend/macos/seatbelt-agent.sb`](src/backend/macos/seatbelt-agent.sb). The file is
@@ -128,7 +173,7 @@ shape:
 | `Metadata` + `Dir` | `file-read-metadata` on the literal and its ancestors, and no data rule at all |
 | `Metadata` + `Root` | ancestor metadata, and `file-read-metadata` over the subtree |
 | `Write` + `File` | `file-write*` on that literal |
-| `Write` + `Root` | `file-write*` over the subtree, and two denies pinning the root's own identity |
+| `Write` + `Root` | Six named write operations over the subtree (contents, create, unlink, extended attributes, mode, and times), and two denies pinning the root's own identity. With `allow_file_attributes`, also `file-write*` over the subtree, with the flags, owner, ACL, and Finder information operations denied again. Linux ignores the builder |
 | `Connect` + `File` | `network-outbound` on that socket path |
 
 **One block per cell, and every cell repeats.** The profile has a placeholder per
@@ -156,15 +201,16 @@ that file's metadata.
 ### The minimum process authority the profile grants
 
 An execute grant renders exactly two lines on one canonical literal, and the
-profile grants the unscoped fork once:
+profile grants the unscoped fork and the signal to its own children once:
 
 ```scheme
 (allow process-exec (literal "<granted executable>"))
 (allow file-read-metadata (literal "<granted executable>"))
 (allow process-fork)
+(allow signal (target children))
 ```
 
-Three properties of that block:
+Four properties of that block:
 
 - **The paired `file-read-metadata` is required, and it is not a widening.** A
   `PATH` search stats each candidate before it execs it. A program that can be
@@ -179,6 +225,12 @@ Three properties of that block:
   processes without limit, and process exhaustion is an unbounded residual.
   Closing it needs a separate resource boundary. Descendants inherit the profile,
   so the fork expands no filesystem, network, or exec authority.
+- **A contained process signals only the children it forked.** A harness stops
+  a child it started; without the grant `kill` refuses with `EPERM`, and a
+  harness that waits for the child to stop waits out its own timeout. A child
+  inherits the profile, so the signal reaches no authority the sender lacks.
+  Every other target stays refused, the box's own trusted process included.
+  `CN-I-03` proves both arms. On Linux the PID namespace already permits it.
 - **The crate recognizes an execute grant by its shape, not by the role the
   caller assigns it.** An alias is
   simply a second execute-only file, so the profile needs no `{{EXECUTABLE_PATH}}`
@@ -272,6 +324,18 @@ names an inherited descriptor for compact pre-exec failure reporting, and must
 not be `0`, `1`, or `2`. `--relay-control-fd` carries the workload's egress
 listener back to the box, and is Linux-only.
 
+Byte `128` reports completed preparation.
+Failure bytes `1` through `5` report configuration read, configuration validation, apply, environment decode, or executable launch failure.
+The trampoline writes `128` after apply, environment decode, and working-directory selection, immediately before its executable launch attempt.
+A launch failure can therefore produce `128, 5`. The supervisor requires both completion markers on Linux, waits for channel closure, and lets a failure byte override completion.
+Channel closure without all required markers is a protocol failure. A successful executable launch closes the workload's descriptor through `FD_CLOEXEC`.
+
+The completion marker confirms preparation, not successful executable launch or application readiness.
+A process killed between the marker and the executable launch can also close the channel without a failure byte.
+The pipe cannot distinguish that interval from a successful executable launch.
+The reader rejects the obsolete completion byte `0` immediately, so mixed helper versions cannot retain a streaming setup wait.
+Buffered execution still reports the process outcome. Streaming users must use their application protocol to establish application readiness.
+
 The digest and target-environment carrier are supervisor-owned internal launch
 metadata, not `ContainmentConfig` fields or user policy.
 `strands-box-contain-trampoline` starts with an empty ambient environment, reads the exact config
@@ -281,6 +345,15 @@ calls `Containment::apply`. The supervisor retains the temporary directory only
 through helper read/unlink, not for the workload lifetime. Only after apply
 succeeds does the trampoline install the target environment and execute the
 command in the same process.
+
+On Linux, serialized authorizing grants carry their recorded device, inode, and object type.
+An inode identifies one filesystem object on a device. Denials omit the identity field.
+Loading reopens each path and refuses an identity mismatch before applying the sandbox.
+Keep the originating `ContainmentConfig` alive through loading so its open references prevent reuse of the recorded object identifiers.
+Box retains this configuration for the launched process's lifetime.
+
+Older configurations can omit this identity field and bind the object when loaded.
+Older trampolines reject the added field. Use the library and trampoline from the same build.
 
 The caller finds `strands-box-contain-trampoline` beside its own executable and
 nowhere else; no configuration key names another path. The caller assumes its
@@ -316,9 +389,12 @@ The production facade selects on the platform and, on Linux, on the architecture
 | host | selection |
 |------|-----------|
 | macOS | Seatbelt, and the one checked-in profile above. |
-| Linux, ARM64 (`aarch64`) | The namespace launcher under `src/backend/linux/namespace/`. |
+| Linux, ARM64 (`aarch64`) or x86-64 (`x86_64`) | The namespace launcher under `src/backend/linux/namespace/`. |
 | Linux, any other architecture | `ContainmentError::PlatformUnsupported`, carrying the reason. |
 | Windows and other targets | `ContainmentError::PlatformUnsupported`. |
+
+This table describes the standalone containment library. See the
+[Box interface](../box/README.md#the-interface) for application startup requirements.
 
 Landlock was considered as the Linux mechanism and rejected: it restricts the calling process in
 place and expresses no right that denies all network, which is the default mode, so a contained
@@ -326,13 +402,21 @@ child would keep unrestricted network. The launcher builds the filesystem view t
 forks into it instead.
 
 On Linux, `apply` returns in a different process than the one that called it.
-The launcher unshares a PID namespace and forks twice: the caller waits, a
+The launcher unshares a PID namespace and forks twice: the caller serves filesystem queries and waits, a
 reaper becomes namespace PID 1, and the workload is namespace PID 2, where
 `apply` returns `Ok`. Before it forks the workload, PID 1 sets
 `PR_SET_DUMPABLE` to `0`, so the workload cannot open PID 1 memory through
 procfs. If that setup step fails, PID 1 reports an apply failure before it exits.
 No post-apply code may depend on `getpid()` being stable across the call. The
 exit status propagates outward unchanged.
+
+After the workload executes its program, the original caller handles `statfs` notifications with only
+`CAP_SYS_PTRACE` in the sandbox's private user namespace. The workload transfers its listener before
+execution. The caller returns the actual filesystem type and geometry, with capacity, inode counts,
+and identifiers set to zero. A direct `apply` caller that does not execute a program can receive a
+refusal because its inherited memory still belongs to an ancestor user namespace. See
+[Linux filesystem metadata](../../docs/design/containment.md#linux-filesystem-metadata) for path,
+process-memory, and lifecycle limits.
 
 Run the macOS enforcement proof on a macOS host:
 

@@ -1,5 +1,7 @@
-//! Load-time judgement of the path, program, and host literals a rule compares.
+//! Load-time judgement of the path, program, host, and address literals a rule compares.
 
+use std::collections::HashSet;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 
 use cedar_policy::{ActionConstraint, EntityUid, Policy, PolicySet};
@@ -9,7 +11,7 @@ use serde_json::Value;
 use crate::PolicyError;
 use crate::check::{Refused, RuleRef};
 use crate::schema::action::FS_OTHER;
-use crate::schema::attr::{HOST, PATH, PROGRAM, PROGRAM_PATH};
+use crate::schema::attr::{CWD, HOST, IP4, IP6, PATH, PROGRAM, PROGRAM_PATH, REMOVED_IP};
 
 const BOX_ACTION_TYPE: &str = "Box::Action";
 
@@ -83,6 +85,17 @@ pub enum PolicyWarning {
     },
 }
 
+impl PolicyWarning {
+    /// The message code a printed warning of this kind carries.
+    pub fn code(&self) -> diagnostics::Code {
+        match self {
+            Self::HomeAfterWildcard { .. } => diagnostics::Code::P0101,
+            Self::ProgramSpelledAsPath { .. } => diagnostics::Code::P0102,
+            Self::InertTemporalPermit { .. } => diagnostics::Code::P0103,
+        }
+    }
+}
+
 impl std::fmt::Display for PolicyWarning {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -152,9 +165,9 @@ pub(crate) fn judge_naming(
         let est = policy.to_json().map_err(|error| {
             PolicyError::Schema(format!("{rule} cannot be inspected at load: {error}"))
         })?;
-        let mut comparisons = Vec::new();
-        collect(&est["conditions"], &mut comparisons);
-        for (attribute, comparison) in comparisons {
+        let mut found = Collected::default();
+        collect(&est["conditions"], &mut found);
+        for (attribute, comparison) in found.comparisons {
             let Some(checks) = scope.checks(&attribute) else {
                 continue;
             };
@@ -185,6 +198,19 @@ pub(crate) fn judge_naming(
                 }
             }
         }
+        if let Some(attribute) = unjudged_read(&scope, &est["conditions"], &found.judged) {
+            let text = format!(
+                "{rule} reads context.input.{attribute} in a condition whose spelling cannot be \
+                 judged, so a literal no decision can equal would load unnoticed; compare it \
+                 with a string literal using ==, !=, or like, or a set of literals using \
+                 .contains, .containsAny, or .containsAll"
+            );
+            let rules = rule_of(policy.id().as_ref()).into_iter().collect();
+            return Err(Refused::new(
+                PolicyError::UnsupportedClause(text.clone()),
+                vec![crate::check::Finding::new(text).with_rules(rules)],
+            ));
+        }
     }
     Ok(warnings)
 }
@@ -200,6 +226,55 @@ pub(crate) fn names_only_reserved_action(policy: &Policy) -> bool {
         && uids.iter().all(|uid| {
             uid.type_name().to_string() == BOX_ACTION_TYPE && uid.id().escaped() == FS_OTHER
         })
+}
+
+/// Refuse a network rule that names `context.input.ip`, which no action carries.
+pub(crate) fn refuse_removed_address_attribute(
+    policies: &PolicySet,
+    rule_of: &dyn Fn(&str) -> Option<RuleRef>,
+) -> Result<(), Refused> {
+    for policy in policies.policies() {
+        if Scope::of(policy) != Some(Scope::Network) {
+            continue;
+        }
+        let rule = rule_name(policy);
+        let est = policy.to_json().map_err(|error| {
+            PolicyError::Schema(format!("{rule} cannot be inspected at load: {error}"))
+        })?;
+        if !names_removed_address(&est["conditions"]) {
+            continue;
+        }
+        let text = format!(
+            "{rule} reads context.input.{REMOVED_IP}, which no action carries; a destination \
+             address reads as context.input.{IP4} for the IPv4 address it is or carries, and as \
+             context.input.{IP6} for the IPv6 wire form, each behind its own \"has\" guard"
+        );
+        let rules = rule_of(policy.id().as_ref()).into_iter().collect();
+        return Err(Refused::new(
+            PolicyError::Schema(text.clone()),
+            vec![crate::check::Finding::new(text).with_rules(rules)],
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `node` reads or guards `context.input.ip` anywhere.
+fn names_removed_address(node: &Value) -> bool {
+    match node {
+        Value::Array(items) => items.iter().any(names_removed_address),
+        Value::Object(fields) => {
+            for operator in [".", "has"] {
+                if let Some(access) = fields.get(operator)
+                    && access.get("attr").and_then(Value::as_str) == Some(REMOVED_IP)
+                    && access.get("left").is_some_and(is_context_input)
+                {
+                    return true;
+                }
+            }
+            fields.values().any(names_removed_address)
+        }
+        _ => false,
+    }
 }
 
 /// Refuse a rule that reads `context.input` and does not constrain its action to one family
@@ -222,6 +297,56 @@ pub(crate) fn refuse_input_across_families(
         }
     }
     Ok(())
+}
+
+/// Refuse a rule whose action list names actions of more than one action type.
+///
+/// Cedar refuses a set of mixed types ("elements of a set must have compatible types"), so a list
+/// that names a `Box::Action` beside an MCP tool's action, or the actions of two servers, never
+/// validates, whether or not a tool's schema has staged. A rule that names a tool action then stays
+/// pending, and a pending rule is dropped when discovery finishes: the rest of its arms would
+/// silently stop being enforced.
+pub(crate) fn refuse_mixed_action_namespaces(
+    policies: &PolicySet,
+    rule_of: &dyn Fn(&str) -> Option<RuleRef>,
+) -> Result<(), Refused> {
+    for policy in policies.policies() {
+        let ActionConstraint::In(uids) = policy.action_constraint() else {
+            continue;
+        };
+        let mut types: Vec<(String, Vec<&EntityUid>)> = Vec::new();
+        for uid in &uids {
+            let type_name = uid.type_name().to_string();
+            match types.iter_mut().find(|(known, _)| *known == type_name) {
+                Some((_, actions)) => actions.push(uid),
+                None => types.push((type_name, vec![uid])),
+            }
+        }
+        if types.len() < 2 {
+            continue;
+        }
+        let rule = rule_name(policy);
+        let groups: Vec<String> = types
+            .iter()
+            .map(|(_, actions)| join_actions(actions))
+            .collect();
+        let text = format!(
+            "{rule} lists {}, and an action list of more than one namespace never takes effect; \
+             write one rule for each namespace",
+            groups.join(" beside ")
+        );
+        let rules = rule_of(policy.id().as_ref()).into_iter().collect();
+        return Err(Refused::new(
+            PolicyError::MixedActionNamespaces(text.clone()),
+            vec![crate::check::Finding::new(text).with_rules(rules)],
+        ));
+    }
+    Ok(())
+}
+
+fn join_actions(uids: &[&EntityUid]) -> String {
+    let named: Vec<String> = uids.iter().map(|uid| uid.to_string()).collect();
+    format!("[{}]", named.join(", "))
 }
 
 fn input_across_families(policy: &Policy, rule: &str, conditions: &Value) -> Option<String> {
@@ -259,11 +384,11 @@ fn input_across_families(policy: &Policy, rule: &str, conditions: &Value) -> Opt
     ))
 }
 
-/// The prefix before `:` of a `Box::Action`, the action type of a tool pack action, or the whole
+/// The prefix before `:` of a `Box::Action`, the action type of a tool grammar action, or the whole
 /// action for any other.
 fn input_family(uid: &EntityUid) -> String {
     let mut namespace = uid.type_name().namespace_components();
-    if namespace.next() == Some(crate::pack::PACK_NAMESPACE) && namespace.next().is_some() {
+    if namespace.next() == Some(crate::grammar::TOOL_NAMESPACE) && namespace.next().is_some() {
         return uid.type_name().to_string();
     }
     let id = uid.id().escaped();
@@ -286,7 +411,7 @@ enum Scope {
 /// Which judgements apply to one attribute under one scope.
 #[derive(Debug, Clone, Copy)]
 struct Checks {
-    trailing_slash: bool,
+    path: bool,
 }
 
 impl Scope {
@@ -316,7 +441,8 @@ impl Scope {
             Some(Self::Filesystem)
         } else if id.starts_with("shell:") {
             Some(Self::Shell)
-        } else if id.starts_with("net:") || id.starts_with("http:") {
+        } else if id.starts_with("net:") || id.starts_with("http:") || id.starts_with("websocket:")
+        {
             Some(Self::Network)
         } else {
             None
@@ -325,12 +451,10 @@ impl Scope {
 
     fn checks(self, attribute: &str) -> Option<Checks> {
         match (self, attribute) {
-            (Self::Filesystem, PATH) | (Self::Shell, PROGRAM | PROGRAM_PATH) => Some(Checks {
-                trailing_slash: true,
-            }),
-            (Self::Network, HOST) => Some(Checks {
-                trailing_slash: false,
-            }),
+            (Self::Filesystem, PATH) | (Self::Shell, PROGRAM | PROGRAM_PATH | CWD) => {
+                Some(Checks { path: true })
+            }
+            (Self::Network, HOST | IP4 | IP6) => Some(Checks { path: false }),
             _ => None,
         }
     }
@@ -340,12 +464,29 @@ fn judge_literal(attribute: &str, literal: &str, homes: &[String], checks: Check
     if attribute == HOST {
         return judge_host_literal(literal);
     }
+    if attribute == IP4 || attribute == IP6 {
+        return judge_address(attribute, &format!("\"{literal}\""), literal);
+    }
     if attribute == PROGRAM {
         return if literal.contains('/') {
             Finding::ProgramPath(literal.to_string())
         } else {
             Finding::Sound
         };
+    }
+    if checks.path && !is_anchored(literal) {
+        return Finding::Inert(format!(
+            "compares context.input.{attribute} with \"{literal}\", and a path is spelled from \
+             the root as /… or from the operator home as ~/…; {}",
+            relative_advice(literal)
+        ));
+    }
+    if checks.path && has_dot_segment(literal, true, true) {
+        return Finding::Inert(format!(
+            "compares context.input.{attribute} with \"{literal}\", and a path is spelled \
+             without \"//\", \".\", or \"..\" segments; {}",
+            canonical_advice(literal, homes)
+        ));
     }
     if let Some(home) = home_prefix(literal, homes) {
         let corrected = home_relative(literal, home, false);
@@ -354,7 +495,7 @@ fn judge_literal(attribute: &str, literal: &str, homes: &[String], checks: Check
              operator home is spelled ~/…; write \"{corrected}\""
         ));
     }
-    if checks.trailing_slash && has_trailing_slash(literal) {
+    if checks.path && has_trailing_slash(literal) {
         let corrected = literal.trim_end_matches('/');
         return Finding::Inert(format!(
             "compares context.input.{attribute} with \"{literal}\", and a directory is spelled \
@@ -374,6 +515,14 @@ fn judge_pattern(
     if attribute == HOST {
         return judge_host_pattern(elements, &pattern);
     }
+    if attribute == IP4 || attribute == IP6 {
+        return match elements {
+            [PatternElement::Literal(text)] => {
+                judge_address(attribute, &format!("the pattern \"{pattern}\""), text)
+            }
+            _ => judge_address_pattern(attribute, elements, &pattern),
+        };
+    }
     if attribute == PROGRAM {
         let names_a_path = elements
             .iter()
@@ -384,12 +533,37 @@ fn judge_pattern(
             Finding::Sound
         };
     }
+    if checks.path
+        && let Some(PatternElement::Literal(first)) = elements.first()
+        && !is_anchored_prefix(first)
+    {
+        return Finding::Inert(format!(
+            "compares context.input.{attribute} with the pattern \"{pattern}\", and a path is \
+             spelled from the root as /… or from the operator home as ~/…; start the pattern \
+             with / or ~/, or with */ to match it in any directory"
+        ));
+    }
+    if checks.path
+        && elements.iter().enumerate().any(|(index, element)| {
+            matches!(element, PatternElement::Literal(text) if has_dot_segment(
+                text,
+                index == 0,
+                index + 1 == elements.len(),
+            ))
+        })
+    {
+        return Finding::Inert(format!(
+            "compares context.input.{attribute} with the pattern \"{pattern}\", and a path is \
+             spelled without \"//\", \".\", or \"..\" segments; {}",
+            pattern_advice(elements)
+        ));
+    }
     if let Some(PatternElement::Literal(first)) = elements.first()
         && let Some(home) = home_prefix(first, homes)
     {
         let corrected = format!(
             "{}{}",
-            home_relative(first, home, true),
+            home_relative(first, home, elements.len() > 1),
             render(&elements[1..])
         );
         return Finding::Inert(format!(
@@ -397,7 +571,7 @@ fn judge_pattern(
              the operator home is spelled ~/…; write \"{corrected}\""
         ));
     }
-    if checks.trailing_slash
+    if checks.path
         && let Some(PatternElement::Literal(last)) = elements.last()
         && last.ends_with('/')
         && pattern != "/"
@@ -433,6 +607,211 @@ fn judge_host_literal(literal: &str) -> Finding {
         ));
     }
     Finding::Sound
+}
+
+/// An address literal a pinned destination can equal under `attribute`, which it can only when
+/// the literal is of that attribute's family and is already that family's own spelling.
+fn judge_address(attribute: &str, subject: &str, literal: &str) -> Finding {
+    let inert = |advice: String| {
+        Finding::Inert(format!("compares context.input.{attribute} with {advice}"))
+    };
+    let Ok(address) = literal.parse::<IpAddr>() else {
+        return inert(format!(
+            "{subject}, which no pinned destination address can equal; {}",
+            unpinnable_advice(attribute, literal)
+        ));
+    };
+    let Some(canonical) = canonical_under(attribute, address) else {
+        return inert(format!(
+            "{subject}, and {}",
+            other_family_advice(attribute, address)
+        ));
+    };
+    if canonical != literal {
+        return inert(format!(
+            "{subject}, and {}; write \"{canonical}\"",
+            spelling_rule(attribute)
+        ));
+    }
+    Finding::Sound
+}
+
+/// An address pattern whose every literal element holds only characters that attribute's own
+/// spelling holds, as [`judge_host_pattern`] does for a host.
+///
+/// The addresses a wildcard admits cannot be listed, so nothing else about the pattern is judged.
+fn judge_address_pattern(attribute: &str, elements: &[PatternElement], pattern: &str) -> Finding {
+    let literals: Vec<&str> = elements
+        .iter()
+        .filter_map(|element| match element {
+            PatternElement::Literal(text) => Some(text.as_str()),
+            PatternElement::Wildcard => None,
+        })
+        .collect();
+    let inert = |advice: String| {
+        Finding::Inert(format!(
+            "compares context.input.{attribute} with the pattern \"{pattern}\", which no pinned \
+             destination address can match; {advice}"
+        ))
+    };
+    // A ":" names the other family, whatever else the pattern holds, so it decides the advice.
+    if attribute == IP4 && literals.iter().any(|text| text.contains(':')) {
+        return inert(format!(
+            "an IPv4 address holds no \":\"; compare context.input.{IP6} to name an IPv6 address"
+        ));
+    }
+    if literals
+        .iter()
+        .any(|text| text.chars().any(char::is_uppercase))
+    {
+        let lowercase = render(&lowercased(elements));
+        return inert(format!(
+            "an address is spelled in lowercase; write \"{lowercase}\""
+        ));
+    }
+    if attribute == IP6 && literals.iter().any(|text| text.contains('.')) && !mapped_quad(elements)
+    {
+        return inert(format!(
+            "an IPv6 address holds a dotted quad in \"::ffff:\" and the quad alone; write the \
+             hexadecimal groups, or compare context.input.{IP4} to name the IPv4 address it carries"
+        ));
+    }
+    for text in literals {
+        if let Some(character) = text
+            .chars()
+            .find(|character| !is_address_char(attribute, *character))
+        {
+            return inert(format!(
+                "an address holds no \"{}\"; context.input.{attribute} holds only {}",
+                character.escape_debug(),
+                address_characters(attribute)
+            ));
+        }
+    }
+    Finding::Sound
+}
+
+/// Whether an IPv6 pattern can reach the one wire form that holds a dotted quad, which is
+/// `::ffff:` and a dotted quad and nothing else.
+fn mapped_quad(elements: &[PatternElement]) -> bool {
+    let quad = |text: &str| text.chars().all(|c| c.is_ascii_digit() || c == '.');
+    let (head, rest) = match elements.split_first() {
+        Some((PatternElement::Wildcard, _)) => return true,
+        Some((PatternElement::Literal(text), rest)) => (text, rest),
+        None => return false,
+    };
+    // A head that stops inside "::ffff:" leaves the rest of it to the wildcard that follows.
+    if "::ffff:".starts_with(head.as_str())
+        && matches!(rest.first(), Some(PatternElement::Wildcard))
+    {
+        return true;
+    }
+    head.strip_prefix("::ffff:").is_some_and(quad)
+        && rest.iter().all(|element| match element {
+            PatternElement::Literal(text) => quad(text),
+            PatternElement::Wildcard => true,
+        })
+}
+
+/// Whether a pinned address under `attribute` ever holds `character`.
+fn is_address_char(attribute: &str, character: char) -> bool {
+    if attribute == IP4 {
+        character.is_ascii_digit() || character == '.'
+    } else {
+        character.is_ascii_digit() || matches!(character, 'a'..='f' | ':' | '.')
+    }
+}
+
+/// Every character a pinned address under `attribute` holds.
+fn address_characters(attribute: &str) -> &'static str {
+    if attribute == IP4 {
+        "digits and \".\""
+    } else {
+        "digits, \"a\" to \"f\", \":\", and \".\""
+    }
+}
+
+/// What `attribute` holds, and what to compare for an address of the other family.
+///
+/// An IPv6 form that carries an IPv4 address reaches `ip4` as that address, so a literal of that
+/// shape names both choices: the carried address, or this one wire form.
+fn other_family_advice(attribute: &str, address: IpAddr) -> String {
+    if attribute == IP4 {
+        if let Some(carried) = crate::address::ip4(address) {
+            return format!(
+                "context.input.{IP4} holds an IPv4 address; write \"{carried}\" to reach every \
+                 encoding that carries it, or compare context.input.{IP6} to reach this one wire \
+                 form"
+            );
+        }
+        return format!(
+            "context.input.{IP4} holds an IPv4 address; compare context.input.{IP6} instead"
+        );
+    }
+    format!("context.input.{IP6} holds an IPv6 address; compare context.input.{IP4} instead")
+}
+
+/// `address` as `attribute` spells it, or `None` when the address is of the other family.
+fn canonical_under(attribute: &str, address: IpAddr) -> Option<String> {
+    if attribute == IP4 {
+        crate::address::ip4(address).filter(|_| address.is_ipv4())
+    } else {
+        crate::address::ip6(address)
+    }
+}
+
+/// How `attribute` spells the address it holds.
+fn spelling_rule(attribute: &str) -> &'static str {
+    if attribute == IP4 {
+        "an IPv4 address is spelled as a dotted quad"
+    } else {
+        "an IPv6 address is spelled compressed and in lowercase, and keeps the dotted quad of an \
+         IPv4-mapped form"
+    }
+}
+
+/// Why no pinned address equals `literal`, which parses as no [`IpAddr`].
+fn unpinnable_advice(attribute: &str, literal: &str) -> String {
+    if literal.is_empty() {
+        return "an address is never empty".to_string();
+    }
+    if let Some(within) = address_before_port(literal) {
+        return match canonical_under(attribute, within) {
+            Some(canonical) => format!(
+                "an address carries no port; write \"{canonical}\" and compare context.input.port"
+            ),
+            None => other_family_advice(attribute, within),
+        };
+    }
+    if let Some(within) = bracketed(literal).and_then(|inner| inner.parse().ok()) {
+        return match canonical_under(attribute, within) {
+            Some(canonical) => format!("an address carries no brackets; write \"{canonical}\""),
+            None => other_family_advice(attribute, within),
+        };
+    }
+    let family = if attribute == IP4 { "IPv4" } else { "IPv6" };
+    format!(
+        "context.input.{attribute} holds the {family} address the gateway pinned; compare \
+         context.input.{HOST} to pin a name"
+    )
+}
+
+/// The address `literal` holds before a numeric port suffix, as `[v6]:port` or `v4:port`; a bare
+/// IPv6 prefix with one group too many reads as neither.
+fn address_before_port(literal: &str) -> Option<IpAddr> {
+    let (address, port) = literal.rsplit_once(':')?;
+    if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    match bracketed(address) {
+        Some(inner) => inner.parse().ok(),
+        None => address.parse::<Ipv4Addr>().ok().map(IpAddr::V4),
+    }
+}
+
+/// What `literal` holds inside `[…]`.
+fn bracketed(literal: &str) -> Option<&str> {
+    literal.strip_prefix('[')?.strip_suffix(']')
 }
 
 /// A host pattern whose every literal element holds only bytes a bound host holds.
@@ -556,10 +935,113 @@ fn home_relative(literal: &str, home: &str, keep_trailing_slash: bool) -> String
         rest.trim_end_matches('/')
     };
     if rest.is_empty() {
-        "~".to_string()
+        if keep_trailing_slash && literal.ends_with('/') {
+            "~/".to_string()
+        } else {
+            "~".to_string()
+        }
     } else {
         format!("~/{rest}")
     }
+}
+
+/// Whether a path literal starts where every reported path starts: at `/`, or at the operator home.
+fn is_anchored(literal: &str) -> bool {
+    literal.starts_with('/') || literal == "~" || literal.starts_with("~/")
+}
+
+/// Whether a pattern's leading literal can begin a reported path.
+fn is_anchored_prefix(first: &str) -> bool {
+    first.starts_with('/')
+        || (first.starts_with('~') && (first.len() == 1 || first[1..].starts_with('/')))
+}
+
+/// Whether `text` holds an empty, `.`, or `..` segment that no reported path holds.
+fn has_dot_segment(text: &str, starts: bool, ends: bool) -> bool {
+    // A segment counts only when `text` shows both of its ends: `starts` when nothing precedes
+    // `text`, and `ends` when nothing follows it, so a wildcard beside it may still complete a name
+    // such as `..config`. A trailing slash is left to its own refusal.
+    let body = if ends {
+        text.strip_suffix('/').unwrap_or(text)
+    } else {
+        text
+    };
+    let segments: Vec<&str> = body.split('/').collect();
+    let last = segments.len() - 1;
+    segments.iter().enumerate().any(|(index, segment)| {
+        let whole = (index > 0 || starts) && (index < last || ends);
+        let anchor = index == 0 && starts;
+        whole && !anchor && matches!(*segment, "" | "." | "..")
+    })
+}
+
+/// What to write in place of a relative path literal.
+fn relative_advice(literal: &str) -> String {
+    let named = !literal.is_empty()
+        && literal
+            .split('/')
+            .all(|segment| !matches!(segment, "" | "." | ".."));
+    if named {
+        let escaped = literal.replace('*', "\\*");
+        format!(
+            "write \"/…\" or \"~/…\", or compare with like \"*/{escaped}\" to match it in any \
+             directory"
+        )
+    } else {
+        "write \"/…\" or \"~/…\"".to_string()
+    }
+}
+
+/// What to write in place of a non-canonical path literal, resolved and then spelled `~/…` when it
+/// falls under the operator home.
+fn canonical_advice(literal: &str, homes: &[String]) -> String {
+    if literal.starts_with('/') {
+        let normalized = crate::path::normalize_virtual(literal);
+        let normalized = normalized.to_string_lossy();
+        let corrected = match home_prefix(&normalized, homes) {
+            Some(home) => home_relative(&normalized, home, false),
+            None => normalized.into_owned(),
+        };
+        return format!("write \"{corrected}\"");
+    }
+    let rest = literal.strip_prefix('~').unwrap_or(literal);
+    match resolved_under_home(rest) {
+        Some(resolved) if resolved.is_empty() => "write \"~\"".to_string(),
+        Some(resolved) => format!("write \"~/{resolved}\""),
+        None => RESOLVE_ADVICE.to_string(),
+    }
+}
+
+/// What to write in place of a pattern whose literal holds a non-canonical segment.
+fn pattern_advice(elements: &[PatternElement]) -> &'static str {
+    let climbs = elements.iter().any(|element| {
+        matches!(element, PatternElement::Literal(text) if text.split('/').any(|segment| segment == ".."))
+    });
+    if climbs {
+        RESOLVE_ADVICE
+    } else {
+        "remove the empty and . segments"
+    }
+}
+
+/// The advice for a `..` segment that names the parent of the directory before it.
+const RESOLVE_ADVICE: &str =
+    "resolve each .. against the directory before it, as /a/b/../c names /a/c";
+
+/// The segments of a home-relative path after resolving `.` and `..`, or `None` when a `..` climbs
+/// out of the operator home.
+fn resolved_under_home(rest: &str) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    for segment in rest.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            named => parts.push(named),
+        }
+    }
+    Some(parts.join("/"))
 }
 
 fn has_trailing_slash(literal: &str) -> bool {
@@ -589,32 +1071,47 @@ pub(crate) fn rule_name(policy: &Policy) -> String {
     }
 }
 
+/// What [`collect`] read out of one rule's conditions.
+#[derive(Default)]
+struct Collected {
+    comparisons: Vec<(String, Comparison)>,
+    /// The reads of a checked attribute that a recognised shape accounts for, by node address.
+    judged: HashSet<*const Value>,
+}
+
 /// Every comparison of `context.input.<attribute>` with a literal, anywhere in `node`.
-fn collect(node: &Value, out: &mut Vec<(String, Comparison)>) {
+///
+/// A record or a set around both operands is the comparison it wraps: records compare field by
+/// field, and a set holds the attribute when any of its members equals the literal. `contains`,
+/// `containsAny`, and `containsAll` compare each member of the set they are called on with each
+/// member they are given.
+fn collect(node: &Value, out: &mut Collected) {
     match node {
         Value::Array(items) => items.iter().for_each(|item| collect(item, out)),
         Value::Object(fields) => {
             if let Some(operands) = fields.get("==") {
-                for (side, other) in [("left", "right"), ("right", "left")] {
-                    if let Some(attribute) = input_attribute(&operands[side])
-                        && let Some(literal) = string_value(&operands[other])
-                    {
-                        out.push((attribute, Comparison::Equals(literal)));
-                    }
-                }
+                compare(&operands["left"], &operands["right"], out);
             }
             if let Some(operands) = fields.get("like")
                 && let Some(attribute) = input_attribute(&operands["left"])
                 && let Some(elements) = pattern_elements(&operands["pattern"])
             {
-                out.push((attribute, Comparison::Like(elements)));
+                out.judged.insert(std::ptr::from_ref(&operands["left"]));
+                out.comparisons
+                    .push((attribute, Comparison::Like(elements)));
             }
-            if let Some(operands) = fields.get("contains")
-                && let Some(attribute) = input_attribute(&operands["right"])
-                && let Some(Value::Array(members)) = operands["left"].get("Set")
-            {
-                for literal in members.iter().filter_map(string_value) {
-                    out.push((attribute.clone(), Comparison::Equals(literal)));
+            if let Some(operands) = fields.get("contains") {
+                for member in set_members(&operands["left"]) {
+                    compare(member, &operands["right"], out);
+                }
+            }
+            for method in ["containsAny", "containsAll"] {
+                if let Some(operands) = fields.get(method) {
+                    for member in set_members(&operands["left"]) {
+                        for other in set_members(&operands["right"]) {
+                            compare(member, other, out);
+                        }
+                    }
                 }
             }
             fields.values().for_each(|value| collect(value, out));
@@ -623,11 +1120,66 @@ fn collect(node: &Value, out: &mut Vec<(String, Comparison)>) {
     }
 }
 
-/// `path`, `program_path`, `program`, or `host` when `node` is `context.input.<that>`.
+/// Collect what equating `left` with `right` compares, looking through matching records and sets.
+fn compare(left: &Value, right: &Value, out: &mut Collected) {
+    for (side, other) in [(left, right), (right, left)] {
+        if let Some(attribute) = input_attribute(side)
+            && let Some(literal) = string_value(other)
+        {
+            out.judged.insert(std::ptr::from_ref(side));
+            out.comparisons
+                .push((attribute, Comparison::Equals(literal)));
+        }
+    }
+    if let (Some(Value::Object(left_fields)), Some(Value::Object(right_fields))) =
+        (left.get("Record"), right.get("Record"))
+    {
+        for (name, left_value) in left_fields {
+            if let Some(right_value) = right_fields.get(name) {
+                compare(left_value, right_value, out);
+            }
+        }
+    }
+    for left_member in set_members(left) {
+        for right_member in set_members(right) {
+            compare(left_member, right_member, out);
+        }
+    }
+}
+
+/// The members of a set literal, or none for any other expression.
+fn set_members(node: &Value) -> &[Value] {
+    node.get("Set")
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice)
+}
+
+/// The first checked attribute `scope` judges that `node` reads where no recognised shape accounts
+/// for the read, or `None` when every read is accounted for.
+fn unjudged_read(scope: &Scope, node: &Value, judged: &HashSet<*const Value>) -> Option<String> {
+    match node {
+        Value::Array(items) => items
+            .iter()
+            .find_map(|item| unjudged_read(scope, item, judged)),
+        Value::Object(fields) => {
+            if let Some(attribute) = input_attribute(node) {
+                return (scope.checks(&attribute).is_some()
+                    && !judged.contains(&std::ptr::from_ref(node)))
+                .then_some(attribute);
+            }
+            fields
+                .values()
+                .find_map(|value| unjudged_read(scope, value, judged))
+        }
+        _ => None,
+    }
+}
+
+/// The checked attribute when `node` reads a path, program, host, or address under `context.input`.
 fn input_attribute(node: &Value) -> Option<String> {
     let access = node.get(".")?;
     let attribute = access.get("attr")?.as_str()?;
-    if ![PATH, PROGRAM_PATH, PROGRAM, HOST].contains(&attribute) {
+    if ![PATH, PROGRAM_PATH, PROGRAM, CWD, HOST, IP4, IP6].contains(&attribute) {
         return None;
     }
     is_context_input(access.get("left")?).then(|| attribute.to_string())
@@ -700,8 +1252,9 @@ mod tests {
         source.parse().expect("the policy parses")
     }
 
-    /// The scope refusal, then the spelling judge, in load order.
+    /// The removed-attribute refusal, the scope refusal, then the spelling judge, in load order.
     fn judge(policies: &PolicySet, operator: &Operator) -> Result<Vec<PolicyWarning>, PolicyError> {
+        refuse_removed_address_attribute(policies, &|_| None).map_err(Refused::into_error)?;
         refuse_input_across_families(policies, &|_| None).map_err(Refused::into_error)?;
         super::judge(policies, operator)
     }
@@ -785,6 +1338,164 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("write \"~/*\""), "{error}");
+    }
+
+    /// Every reported path starts at `/` or the operator home, so a relative literal or pattern
+    /// guards nothing.
+    #[test]
+    fn a_relative_path_is_refused_in_a_literal_and_in_a_pattern() {
+        for (rule, expected) in [
+            (
+                r#"context.input.path == "secret.env""#,
+                "compares context.input.path with \"secret.env\", and a path is spelled from \
+                 the root as /… or from the operator home as ~/…; write \"/…\" or \"~/…\", or \
+                 compare with like \"*/secret.env\" to match it in any directory",
+            ),
+            (r#"context.input.path like ".ssh/*""#, "\".ssh/*\""),
+            (r#"context.input.path == "~user/notes""#, "\"~user/notes\""),
+            (
+                r#"context.input.path == "build*.log""#,
+                "like \"*/build\\*.log\"",
+            ),
+            (r#"context.input.path like "~user/*""#, "\"~user/*\""),
+        ] {
+            let policies = parsed(&format!(
+                r#"forbid(principal, action == Box::Action::"fs:read", resource)
+                when {{ {rule} }};"#
+            ));
+            let error = judge(&policies, &Operator::unanchored())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(expected) && error.contains("from the root as /…"),
+                "{rule}: {error}"
+            );
+        }
+        let shell = parsed(
+            r#"forbid(principal, action == Box::Action::"shell:spawn", resource)
+            when { context.input.program_path == "bin/tool" || context.input.cwd == "project" };"#,
+        );
+        assert!(judge(&shell, &Operator::unanchored()).is_err());
+    }
+
+    /// A reported path is canonical, so a literal with an empty, `.`, or `..` segment guards nothing.
+    #[test]
+    fn a_dot_segment_is_refused_in_a_literal_and_in_a_pattern() {
+        for (rule, expected) in [
+            (
+                r#"context.input.path == "/tmp/../etc/passwd""#,
+                "write \"/etc/passwd\"",
+            ),
+            (
+                r#"context.input.path == "/etc//passwd""#,
+                "write \"/etc/passwd\"",
+            ),
+            (r#"context.input.path == "~/./notes""#, "write \"~/notes\""),
+            (
+                r#"context.input.path == "~/project/../other/secrets.env""#,
+                "write \"~/other/secrets.env\"",
+            ),
+            (r#"context.input.path == "~/../etc""#, "resolve each .."),
+            (
+                r#"context.input.path like "~/work/../*""#,
+                "resolve each ..",
+            ),
+            (
+                r#"context.input.path like "*/./secret""#,
+                "remove the empty and . segments",
+            ),
+            (r#"context.input.path like "*/..""#, "resolve each .."),
+        ] {
+            let policies = parsed(&format!(
+                r#"forbid(principal, action == Box::Action::"fs:read", resource)
+                when {{ {rule} }};"#
+            ));
+            let error = judge(&policies, &Operator::unanchored())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(expected) && error.contains("segments"),
+                "{rule}: {error}"
+            );
+        }
+    }
+
+    /// An absolute literal under the home with a `..` segment is resolved before it is spelled
+    /// `~/…`, so the advice names a spelling that loads.
+    #[test]
+    fn a_dot_segment_under_the_home_is_resolved_before_it_is_spelled_from_the_home() {
+        let operator = Operator::unanchored().anchored_at("/home/dev");
+        for (rule, expected) in [
+            (
+                r#"context.input.path == "/home/dev/project/../secrets.env""#,
+                "write \"~/secrets.env\"",
+            ),
+            (
+                r#"context.input.path == "/home/dev/../other/x""#,
+                "write \"/home/other/x\"",
+            ),
+        ] {
+            let policies = parsed(&format!(
+                r#"forbid(principal, action == Box::Action::"fs:read", resource)
+                when {{ {rule} }};"#
+            ));
+            let error = judge(&policies, &operator).unwrap_err().to_string();
+            assert!(error.contains(expected), "{rule}: {error}");
+        }
+        let pattern = parsed(
+            r#"forbid(principal, action == Box::Action::"fs:read", resource)
+            when { context.input.path like "/home/dev/a/../*" };"#,
+        );
+        let error = judge(&pattern, &operator).unwrap_err().to_string();
+        assert!(error.contains("resolve each .."), "{error}");
+    }
+
+    /// A pattern over everything under the home keeps the separator after `~`, since `~*` also
+    /// matches the home itself.
+    #[test]
+    fn a_pattern_over_the_whole_home_is_spelled_with_its_separator() {
+        let policies = parsed(
+            r#"forbid(principal, action == Box::Action::"fs:read", resource)
+            when { context.input.path like "/home/dev/*" };"#,
+        );
+        let error = judge(&policies, &Operator::unanchored().anchored_at("/home/dev"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("write \"~/*\""), "{error}");
+
+        for (pattern, expected) in [
+            ("/home/dev/", "write \"~\""),
+            ("/home/dev/project/", "write \"~/project\""),
+        ] {
+            let policies = parsed(&format!(
+                r#"forbid(principal, action == Box::Action::"fs:read", resource)
+                when {{ context.input.path like "{pattern}" }};"#
+            ));
+            let error = judge(&policies, &Operator::unanchored().anchored_at("/home/dev"))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(expected), "{pattern}: {error}");
+        }
+    }
+
+    /// A wildcard may complete a name that starts or ends with dots, and a leading wildcard matches
+    /// any prefix, so these patterns load.
+    #[test]
+    fn a_pattern_a_wildcard_completes_is_sound() {
+        let policies = parsed(
+            r#"forbid(principal, action == Box::Action::"fs:read", resource)
+            when {
+                context.input.path like "*secret*" ||
+                context.input.path like "*..config" ||
+                context.input.path like "*/.ssh/*" ||
+                context.input.path like "*../x" ||
+                context.input.path like "/tmp/..*" ||
+                context.input.path like "~/.ssh/*" ||
+                context.input.path like "~*" ||
+                context.input.path == "~"
+            };"#,
+        );
+        assert!(judge(&policies, &Operator::unanchored()).is_ok());
     }
 
     #[test]
@@ -1021,16 +1732,18 @@ mod tests {
             ("XN--Bcher-Kva.example", "xn--bcher-kva.example"),
             ("2001:DB8::1", "2001:db8::1"),
         ] {
-            let policies = parsed(&format!(
-                r#"@id("block_host")
-                forbid(principal, action == Box::Action::"net:connect", resource)
-                when {{ context.input.host == "{literal}" }};"#
-            ));
-            let error = judge(&policies, &Operator::unanchored())
-                .unwrap_err()
-                .to_string();
-            assert!(error.contains("rule @id(\"block_host\")"), "{error}");
-            assert!(error.contains(&format!("write \"{canonical}\"")), "{error}");
+            for action in ["net:connect", "websocket:connect"] {
+                let policies = parsed(&format!(
+                    r#"@id("block_host")
+                    forbid(principal, action == Box::Action::"{action}", resource)
+                    when {{ context.input.host == "{literal}" }};"#
+                ));
+                let error = judge(&policies, &Operator::unanchored())
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains("rule @id(\"block_host\")"), "{error}");
+                assert!(error.contains(&format!("write \"{canonical}\"")), "{error}");
+            }
         }
     }
 
@@ -1225,6 +1938,356 @@ mod tests {
         assert!(error.contains("write \"api.example.com\""), "{error}");
     }
 
+    /// A network rule that names the removed `ip` attribute is refused, in each shape a rule can
+    /// name it, and the refusal names both replacements.
+    #[test]
+    fn a_network_rule_that_names_the_removed_address_attribute_is_refused() {
+        for condition in [
+            r#"context.input has ip"#,
+            r#"context.input.ip == "169.254.169.254""#,
+            r#"context.input has ip && context.input.ip like "169.254.*""#,
+            r#""169.254.169.254" == context.input.ip"#,
+            r#"["169.254.169.254"].contains(context.input.ip)"#,
+            r#"context.input.ip.isInRange(ip("10.0.0.0/8"))"#,
+        ] {
+            let policies = parsed(&format!(
+                r#"@id("block_address")
+                forbid(principal, action == Box::Action::"net:connect", resource)
+                when {{ {condition} }};"#
+            ));
+            let error = judge(&policies, &Operator::unanchored())
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("rule @id(\"block_address\")"), "{error}");
+            assert!(
+                error.contains("reads context.input.ip, which no action carries"),
+                "{condition}: {error}"
+            );
+            assert!(error.contains("context.input.ip4"), "{condition}: {error}");
+            assert!(error.contains("context.input.ip6"), "{condition}: {error}");
+        }
+    }
+
+    /// A tool's own schema may declare an `ip` argument, so only a network rule is judged.
+    #[test]
+    fn a_tool_rule_that_names_ip_is_a_tool_argument_and_loads() {
+        let tool = parsed(
+            r#"forbid(principal, action == alpha::Action::"deploy", resource)
+            when { context.input.ip == "64:ff9b::a9fe:a9fe" };"#,
+        );
+        assert!(judge(&tool, &Operator::unanchored()).is_ok());
+    }
+
+    /// Each attribute holds one family, so a literal of the other family is refused with the
+    /// attribute to compare instead.
+    #[test]
+    fn an_address_literal_of_the_other_family_is_refused_with_the_attribute_that_holds_it() {
+        for (attribute, literal, advice) in [
+            ("ip4", "fd00:ec2::254", "compare context.input.ip6 instead"),
+            (
+                "ip6",
+                "169.254.169.254",
+                "compare context.input.ip4 instead",
+            ),
+            // An IPv6 form that carries an IPv4 address names both choices, because the carried
+            // address reaches every encoding and the wire form reaches only itself.
+            (
+                "ip4",
+                "::ffff:169.254.169.254",
+                "write \"169.254.169.254\" to reach every encoding that carries it, or compare \
+                 context.input.ip6 to reach this one wire form",
+            ),
+            (
+                "ip4",
+                "64:ff9b::a9fe:a9fe",
+                "write \"169.254.169.254\" to reach every encoding that carries it",
+            ),
+        ] {
+            let policies = parsed(&format!(
+                r#"@id("wrong_family")
+                forbid(principal, action == Box::Action::"net:connect", resource)
+                when {{ context.input has {attribute} && context.input.{attribute} == "{literal}" }};"#
+            ));
+            let error = judge(&policies, &Operator::unanchored())
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("rule @id(\"wrong_family\")"), "{error}");
+            assert!(error.contains(advice), "{attribute} {literal}: {error}");
+        }
+    }
+
+    /// Each attribute carries one spelling, so every other spelling of its own family is refused
+    /// with the one a decision reads.
+    #[test]
+    fn an_address_literal_is_refused_with_the_spelling_a_decision_reads() {
+        for (attribute, literal, canonical) in [
+            ("ip6", "::ffff:a9fe:a9fe", "::ffff:169.254.169.254"),
+            ("ip6", "::169.254.169.254", "::a9fe:a9fe"),
+            ("ip6", "2001:0:0:0:0:0:5601:5601", "2001::5601:5601"),
+            ("ip6", "64:ff9b::169.254.169.254", "64:ff9b::a9fe:a9fe"),
+            ("ip6", "64:FF9B::A9FE:A9FE", "64:ff9b::a9fe:a9fe"),
+            ("ip6", "::ffff:0:169.254.169.254", "::ffff:0:a9fe:a9fe"),
+            (
+                "ip6",
+                "FD00:00EC:0000:0000:0000:0000:0000:0254",
+                "fd00:ec::254",
+            ),
+            ("ip6", "FE80::1", "fe80::1"),
+        ] {
+            let policies = parsed(&format!(
+                r#"@id("block_address")
+                forbid(principal, action == Box::Action::"net:connect", resource)
+                when {{ context.input has {attribute} && context.input.{attribute} == "{literal}" }};"#
+            ));
+            let error = judge(&policies, &Operator::unanchored())
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("rule @id(\"block_address\")"), "{error}");
+            assert!(
+                error.contains(&format!("write \"{canonical}\"")),
+                "{attribute} {literal}: {error}"
+            );
+        }
+    }
+
+    /// Every spelling a pinned address reads as must load, so the judge refuses nothing an
+    /// operator needs.
+    #[test]
+    fn a_canonical_address_literal_is_sound() {
+        for (attribute, literal) in [
+            ("ip4", "169.254.169.254"),
+            ("ip4", "127.0.0.1"),
+            ("ip4", "0.0.0.0"),
+            ("ip6", "fd00:ec2::254"),
+            ("ip6", "2001:db8::1"),
+            ("ip6", "::"),
+            ("ip6", "::1"),
+            ("ip6", "::ffff:169.254.169.254"),
+            ("ip6", "64:ff9b::a9fe:a9fe"),
+            ("ip6", "64:ff9c::a9fe:a9fe"),
+            ("ip6", "64:ff9b:1::a9fe:a9fe"),
+            ("ip6", "64:ff9b::1:a9fe:a9fe"),
+        ] {
+            let policies = parsed(&format!(
+                r#"forbid(principal, action == Box::Action::"net:connect", resource)
+                when {{ context.input has {attribute} && context.input.{attribute} == "{literal}" }};"#
+            ));
+            assert!(
+                judge(&policies, &Operator::unanchored()).is_ok(),
+                "{attribute} {literal:?} is a spelling a decision reads and must load"
+            );
+        }
+    }
+
+    #[test]
+    fn an_address_literal_that_no_pinned_address_can_equal_is_refused() {
+        for (attribute, literal, advice) in [
+            ("ip4", "169.254.169.254:80", "write \"169.254.169.254\""),
+            ("ip6", "[2001:db8::1]:443", "write \"2001:db8::1\""),
+            ("ip6", "[2001:db8::1]", "carries no brackets"),
+            // A port or a bracket around an address of the other family names that family.
+            ("ip4", "[2001:db8::1]", "compare context.input.ip6 instead"),
+            (
+                "ip6",
+                "169.254.169.254:80",
+                "compare context.input.ip4 instead",
+            ),
+            ("ip4", "", "an address is never empty"),
+            (
+                "ip4",
+                "169.254.169.254/32",
+                "holds the IPv4 address the gateway pinned",
+            ),
+            (
+                "ip4",
+                "metadata.example",
+                "holds the IPv4 address the gateway pinned",
+            ),
+            // One group too many splits like a port, and names no port in the advice.
+            (
+                "ip6",
+                "2001:db8::1:2:3:4:5:6",
+                "holds the IPv6 address the gateway pinned",
+            ),
+            (
+                "ip6",
+                "fe80::1%eth0",
+                "holds the IPv6 address the gateway pinned",
+            ),
+        ] {
+            let policies = parsed(&format!(
+                r#"forbid(principal, action == Box::Action::"net:connect", resource)
+                when {{ context.input has {attribute} && context.input.{attribute} == "{literal}" }};"#
+            ));
+            let error = judge(&policies, &Operator::unanchored())
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(advice), "{attribute} {literal:?}: {error}");
+        }
+    }
+
+    /// A pattern with a wildcard is judged by nothing, because an address a wildcard admits
+    /// cannot be enumerated; a pattern with none is judged as the literal it is.
+    #[test]
+    fn an_address_pattern_is_judged_only_when_it_holds_no_wildcard() {
+        let wildcards = parsed(
+            r#"forbid(principal, action == Box::Action::"net:connect", resource)
+            when { (context.input has ip4 && context.input.ip4 like "169.254.*")
+                   || (context.input has ip6 && (context.input.ip6 like "64:ff9b::*"
+                   || context.input.ip6 like "fe8*")) };"#,
+        );
+        assert!(
+            judge(&wildcards, &Operator::unanchored())
+                .expect("a pattern loads")
+                .is_empty()
+        );
+
+        let exact = parsed(
+            r#"forbid(principal, action == Box::Action::"net:connect", resource)
+            when { context.input has ip6 && context.input.ip6 like "64:FF9B::A9FE:A9FE" };"#,
+        );
+        let error = judge(&exact, &Operator::unanchored())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("the pattern \"64:FF9B::A9FE:A9FE\""),
+            "{error}"
+        );
+        assert!(error.contains("write \"64:ff9b::a9fe:a9fe\""), "{error}");
+    }
+
+    /// A wildcard leaves the addresses unlistable, but each literal element still holds only the
+    /// characters that attribute's spelling holds. A case slip is the mistake this catches: `ip6`
+    /// is always lowercase and `like` is case-sensitive.
+    #[test]
+    fn an_address_pattern_whose_literal_holds_a_character_no_address_holds_is_refused() {
+        for (attribute, pattern, advice) in [
+            ("ip6", "64:FF9B::*", "write \"64:ff9b::*\""),
+            ("ip6", "FE8*", "write \"fe8*\""),
+            (
+                "ip4",
+                "fd00:ec2:*",
+                "an IPv4 address holds no \":\"; compare context.input.ip6",
+            ),
+            (
+                "ip4",
+                "169.254.*/*",
+                "an address holds no \"/\"; context.input.ip4 holds only digits and \".\"",
+            ),
+            (
+                "ip6",
+                "fe80::1%*",
+                "an address holds no \"%\"; context.input.ip6 holds only digits, \"a\" to \"f\"",
+            ),
+            (
+                "ip6",
+                "64:ff9b::169.254.*",
+                "an IPv6 address holds a dotted quad in \"::ffff:\" and the quad alone",
+            ),
+            (
+                "ip6",
+                "::169.254.*",
+                "compare context.input.ip4 to name the IPv4 address it carries",
+            ),
+            (
+                "ip6",
+                "::ffff:0:169.254.*",
+                "an IPv6 address holds a dotted quad in \"::ffff:\" and the quad alone",
+            ),
+            (
+                "ip6",
+                "::ffff:a9fe:1.*",
+                "an IPv6 address holds a dotted quad in \"::ffff:\" and the quad alone",
+            ),
+        ] {
+            let policies = parsed(&format!(
+                r#"@id("pattern")
+                forbid(principal, action == Box::Action::"net:connect", resource)
+                when {{ context.input has {attribute} && context.input.{attribute} like "{pattern}" }};"#
+            ));
+            let error = judge(&policies, &Operator::unanchored())
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(advice), "{attribute} {pattern}: {error}");
+        }
+    }
+
+    #[test]
+    fn an_ipv6_pattern_that_can_reach_a_dotted_quad_loads() {
+        for pattern in [
+            "::ffff:169.254.*",
+            "::ffff:*.254",
+            "*169.254.*",
+            "::*169.254.*",
+            "::ff*169.254.*",
+            "::ffff*.254",
+            "::ffff:0*169.254.*",
+        ] {
+            let policies = parsed(&format!(
+                r#"@id("pattern")
+                forbid(principal, action == Box::Action::"net:connect", resource)
+                when {{ context.input has ip6 && context.input.ip6 like "{pattern}" }};"#
+            ));
+            assert!(
+                judge(&policies, &Operator::unanchored()).is_ok(),
+                "{pattern} reaches the IPv4-mapped form, so the judge cannot prove it inert"
+            );
+        }
+    }
+
+    /// An address literal is judged only as a pinned destination, so a rule outside `net:*`
+    /// keeps it and a rule that names no action is refused for its scope.
+    #[test]
+    fn an_address_literal_under_no_action_is_refused_for_its_scope_and_not_its_spelling() {
+        let broad = parsed(
+            r#"forbid(principal, action, resource)
+            when { context has input && context.input has ip6
+                && context.input.ip6 == "64:FF9B::A9FE:A9FE" };"#,
+        );
+        let error = judge(&broad, &Operator::unanchored())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("constrains no action"), "{error}");
+        assert!(!error.contains("write \"64:ff9b::a9fe:a9fe\""), "{error}");
+
+        let tool = parsed(
+            r#"forbid(principal, action == alpha::Action::"deploy", resource)
+            when { context.input.ip6 == "64:FF9B::A9FE:A9FE" };"#,
+        );
+        assert!(
+            judge(&tool, &Operator::unanchored()).is_ok(),
+            "an address under a tool action is a tool argument"
+        );
+
+        let pinned = parsed(
+            r#"forbid(principal, action == Box::Action::"net:connect", resource)
+            when { context.input.ip6 == "64:FF9B::A9FE:A9FE" };"#,
+        );
+        let error = judge(&pinned, &Operator::unanchored())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("write \"64:ff9b::a9fe:a9fe\""),
+            "the same literal under net:connect is a pinned address: {error}"
+        );
+    }
+
+    /// The address arm reaches the reversed-operand and set-membership shapes.
+    #[test]
+    fn a_reversed_operand_and_a_set_membership_judge_the_address() {
+        let reversed = parsed(
+            r#"forbid(principal, action == Box::Action::"net:connect", resource)
+            when { "::FFFF:A9FE:A9FE" == context.input.ip6 };"#,
+        );
+        assert!(judge(&reversed, &Operator::unanchored()).is_err());
+
+        let set = parsed(
+            r#"forbid(principal, action == Box::Action::"net:connect", resource)
+            when { ["169.254.169.254", "64:ff9b::a9fe:a9fe"].contains(context.input.ip4) };"#,
+        );
+        assert!(judge(&set, &Operator::unanchored()).is_err());
+    }
+
     /// A literal and a pattern give one reason for a host that normalizes to nothing.
     #[test]
     fn a_host_that_normalizes_to_nothing_is_never_empty_in_both_shapes() {
@@ -1242,5 +2305,127 @@ mod tests {
                 .to_string();
             assert!(error.contains("a host is never empty"), "{source}: {error}");
         }
+    }
+
+    /// The shapes that wrap the attribute or the literal reach the same judgement as a bare `==`.
+    #[test]
+    fn a_wrapped_comparison_and_each_set_method_judge_the_literal() {
+        for condition in [
+            r#"{p: context.input.path} == {p: "/Users/me/x"}"#,
+            r#"{p: "/Users/me/x"} == {p: context.input.path}"#,
+            r#"{p: context.input.path, q: 1} == {p: "/Users/me/x", q: 1}"#,
+            r#"{outer: {p: context.input.path}} == {outer: {p: "/Users/me/x"}}"#,
+            r#"[context.input.path] == ["/Users/me/x"]"#,
+            r#"["/Users/me/x"] == [context.input.path]"#,
+            r#"[context.input.path, "~/y"] == ["~/y", "/Users/me/x"]"#,
+            r#"[{p: context.input.path}] == [{p: "/Users/me/x"}]"#,
+            r#"[context.input.path].contains("/Users/me/x")"#,
+            r#"[context.input.path].containsAny(["/Users/me/x"])"#,
+            r#"[context.input.path].containsAny(["~/y", "/Users/me/x"])"#,
+            r#"["/Users/me/x"].containsAny([context.input.path])"#,
+            r#"[context.input.path].containsAll(["/Users/me/x"])"#,
+            r#"["/Users/me/x"].containsAll([context.input.path])"#,
+            r#"["/Users/me/x", "~/y"].contains(context.input.path)"#,
+        ] {
+            let policies = parsed(&format!(
+                r#"forbid(principal, action == Box::Action::"fs:read", resource)
+                when {{ {condition} }};"#
+            ));
+            let error = judge(&policies, &anchored()).unwrap_err().to_string();
+            assert!(error.contains("write \"~/x\""), "{condition}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_wrapped_comparison_of_a_sound_literal_loads() {
+        for condition in [
+            r#"{p: context.input.path} == {p: "~/x"}"#,
+            r#"[context.input.path] == ["/etc/hosts"]"#,
+            r#"[context.input.path].contains("~/x")"#,
+            r#"[context.input.path].containsAny(["~/x", "/etc/hosts"])"#,
+            r#"["~/x"].containsAll([context.input.path])"#,
+            // Neither side names the attribute, so no literal is compared with a reported path.
+            r#"{p: "/Users/me/x"} == {p: "/Users/me/x"}"#,
+        ] {
+            let policies = parsed(&format!(
+                r#"forbid(principal, action == Box::Action::"fs:read", resource)
+                when {{ {condition} }};"#
+            ));
+            assert!(
+                judge(&policies, &anchored()).is_ok(),
+                "{condition} compares a spelling a decision reads"
+            );
+        }
+    }
+
+    /// A rule that reads a judged attribute in a shape the judge does not model is refused, so a
+    /// shape added to the language later is a startup refusal and not a silent dead rule.
+    #[test]
+    fn a_read_of_a_path_attribute_in_a_shape_the_judge_cannot_read_is_refused() {
+        for condition in [
+            r#"context.input.path == (if context.input has operation then "/Users/me/x" else "~/y")"#,
+            r#"context.input.path == context.input.path"#,
+            r#"[context.input.path, context.input.path].contains(context.input.path)"#,
+            r#"[context.input.path] == [context.input.path]"#,
+        ] {
+            let policies = parsed(&format!(
+                r#"@id("opaque")
+                forbid(principal, action == Box::Action::"fs:read", resource)
+                when {{ {condition} }};"#
+            ));
+            let error = judge(&policies, &anchored()).unwrap_err().to_string();
+            assert!(
+                error.contains("rule @id(\"opaque\") reads context.input.path"),
+                "{condition}: {error}"
+            );
+            assert!(error.contains("cannot be judged"), "{condition}: {error}");
+        }
+    }
+
+    /// The fail-closed refusal names the shapes the judge reads, so the operator can respell.
+    #[test]
+    fn the_fail_closed_refusal_names_the_attribute_the_rule_reads() {
+        let policies = parsed(
+            r#"permit(principal, action == Box::Action::"shell:spawn", resource)
+            when { context.input.program_path == context.input.program };"#,
+        );
+        let error = judge(&policies, &anchored()).unwrap_err().to_string();
+        assert!(
+            error.contains("reads context.input.program_path"),
+            "{error}"
+        );
+    }
+
+    /// Every use of an attribute the judge accounts for, or that decides nothing about a spelling,
+    /// still loads.
+    #[test]
+    fn a_read_the_judge_accounts_for_or_cannot_misjudge_loads() {
+        for condition in [
+            r#"context.input has path && context.input.path == "~/x""#,
+            r#"!(context.input.path == "~/x")"#,
+            r#"context.input.path like "~/*" && !(context.input.path like "~/.ssh/*")"#,
+            r#"context.input.path == "~/x" || context.input.path == "~/y""#,
+            r#"if context.input.operation == Box::FsReadOperation::"read_content" then context.input.path like "~/*" else false"#,
+            r#"context.input.operation == Box::FsReadOperation::"read_content""#,
+        ] {
+            let policies = parsed(&format!(
+                r#"forbid(principal, action == Box::Action::"fs:read", resource)
+                when {{ {condition} }};"#
+            ));
+            assert!(
+                judge(&policies, &anchored()).is_ok(),
+                "{condition} must load"
+            );
+        }
+    }
+
+    /// The attribute of another family is not judged, so a read of it is not an unjudged read.
+    #[test]
+    fn a_network_rule_reading_a_url_path_is_not_an_unjudged_read() {
+        let policies = parsed(
+            r#"permit(principal, action == Box::Action::"http:request", resource)
+            when { context.input.path == context.input.method };"#,
+        );
+        assert!(judge(&policies, &anchored()).is_ok());
     }
 }

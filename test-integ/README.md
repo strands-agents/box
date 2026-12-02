@@ -33,15 +33,18 @@ containment regression and is a missing binary.
 
 In CI this is `.github/workflows/containment-deterministic.yml`, called from
 `ci.yml` so it reports under the single `CI Gate` status. It runs on
-`ubuntu-24.04-arm` and `macos-latest` on the plain `pull_request` trigger: the
+`ubuntu-24.04-arm` and `ubuntu-24.04` (x86-64) on the plain `pull_request` trigger: the
 suite needs no secrets, so a fork PR runs it with a read-only token and no
-approval gate is required for safety.
+approval gate is required for safety. The macOS run is the job
+`Rust / Containment (macos-latest)` of `rust-test-lint.yml`.
 
-### Both platforms block
+### All three runners block
 
-The Ubuntu ARM64 and macOS jobs both affect `CI Gate`. The repository requires that status
-before merging. Linux uses ARM64 because the namespace backend refuses other architectures.
-The Linux job enables unprivileged user namespaces before the suite starts.
+The Ubuntu ARM64 and Ubuntu x86-64 jobs, and the macOS steps, each affect `CI Gate`.
+The repository requires that status before merging.
+Both Linux jobs enable unprivileged user namespaces before the suite starts.
+Neither Linux architecture requires an environment opt-in.
+These tests do not qualify a release package.
 
 Each job writes the per-case table to its summary and uploads the verdict and logs.
 A recorded platform exclusion remains a skip, not evidence that its assertions ran.
@@ -51,6 +54,14 @@ A recorded platform exclusion remains a skip, not evidence that its assertions r
 Use the [Linux target tests](../docs/dev/linux-target-tests.md) to check an installed package
 without Cargo or cloud credentials on the target. The runner reuses the Phase 3 lifecycle probe
 and writes separate deployment evidence. It does not replace this deterministic suite.
+
+## Native runtime helpers
+
+`src/runtime.rs` owns native Python discovery, verified runtime grants, and developer-tool configuration.
+Its unit tests live in `src/runtime/tests.rs` beside that implementation.
+The library keeps the existing exported names, so integration cases retain their imports.
+These helper unit tests do not prove that a contained workload can use the selected runtime.
+The platform integration cases provide that separate evidence.
 
 ## Add a test case — one file in the right folder
 
@@ -107,7 +118,30 @@ fresh `DET_BOX_ROOT` in `~/.det-harness-boxes/` and removes it after the suite. 
 `cargo test` leaves its boxes in `~/.det-harness-boxes/`; remove that directory when no suite
 is running.
 
+### Extend shared helpers
+
+Keep each integration case in its category folder, with its own identifier and platform declaration.
+Use `src/scenarios.rs` for setup and expected results that several execution routes share.
+Keep commands, interpreter checks, and route-specific refusal checks in each case.
+`MoveReplacement` shows this pattern for Shell and Monty.
+
+`src/process.rs` owns host control output, concurrent workload execution, and child cleanup.
+Use `host_output(&mut Command)` to start a copied executable directly on the host.
+It retries only executable-busy startup errors every 10 milliseconds for up to two seconds.
+The caller receives the original process output or error and retains its status, output, and policy checks.
+
+Cleanup first requests normal shutdown, so Box can stop its workload groups.
+After five seconds it force-stops the direct child. A timeout remains a failed result even if shutdown exits successfully.
+Its tests in `src/process/tests.rs` check helper behavior with local subprocesses.
+These are harness unit tests, not integration evidence for Box containment.
+
 ### The fixture API (`b: &BoxFixture`)
+
+The workspace and its `out/` directory stay writable. Configured tool commands use separate
+copies in the sibling `tools/` directory, outside every process's write grants. Native probes
+stay in `out/`; a case grants that directory execution with `with_exec_tree()`. Use
+`install_tool()` before declaring a compiled probe as a tool. For a native control, keep the
+original probe path so the control runs with the agent's grants.
 
 Two routes lead into the box, and a case must pick the one its enforcement point lives on:
 

@@ -33,8 +33,10 @@ fn contained(config: &ContainmentConfig, directory: &Path, arguments: &[&str]) -
 
 #[test]
 fn a_contained_build_runs_its_library_and_a_new_launch_keeps_operator_bytes_private() {
-    if !cfg!(target_arch = "aarch64") {
-        println!("skipping: Linux containment supports ARM64 (aarch64), not this architecture");
+    if !cfg!(any(target_arch = "aarch64", target_arch = "x86_64")) {
+        println!(
+            "skipping: Linux containment supports ARM64 (aarch64) or x86-64 (x86_64), not this architecture"
+        );
         return;
     }
     let directory = tempfile::tempdir().unwrap();
@@ -128,15 +130,26 @@ int main(int argc, char **argv) {
         &project,
         &[app.to_str().unwrap(), note.to_str().unwrap()],
     );
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("writable dependency"));
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let execute = execute
+        .allow(project.join("libbuilt.so"), Operation::Exec, Scope::File)
+        .unwrap();
+    let output = contained(
+        &execute,
+        &project,
+        &[app.to_str().unwrap(), note.to_str().unwrap()],
+    );
     assert!(
         output.status.success(),
-        "new contained launch failed: {output:?}"
+        "explicitly authorized library launch failed: {output:?}"
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("BUILT_LIBRARY_RAN"), "{stdout}");
     assert!(stdout.contains("OPERATOR_BYTES_REFUSED"), "{stdout}");
     eprintln!(
-        "contained build and run: passed; writable app with private library: passed; ungranted read: refused"
+        "contained build and run: passed; implicit writable library: refused; explicit library execution: passed; ungranted read: refused"
     );
 
     let output = contained(

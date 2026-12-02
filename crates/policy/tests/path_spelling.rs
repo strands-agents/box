@@ -61,6 +61,14 @@ fn refusal(result: Result<PolicyEngine, PolicyStagingError>) -> String {
     }
 }
 
+fn schema_refusal(result: Result<PolicyEngine, PolicyStagingError>) -> String {
+    match result {
+        Ok(_) => panic!("an attribute the schema does not declare must refuse the load"),
+        Err(PolicyStagingError::Policy(PolicyError::Schema(reason))) => reason,
+        Err(other) => panic!("expected a schema refusal, got {other}"),
+    }
+}
+
 fn family_refusal(result: Result<PolicyEngine, PolicyStagingError>) -> String {
     match result {
         Ok(_) => panic!("a read of the input without one action family must refuse the load"),
@@ -79,6 +87,7 @@ fn reads(engine: &PolicyEngine, path: &ApprovedPath) -> bool {
                 operation: FsOperation::ReadContent,
             },
         )
+        .0
         .is_allow()
 }
 
@@ -93,6 +102,22 @@ fn connects(engine: &PolicyEngine, host: &str) -> bool {
                 port: 443,
             },
         )
+        .0
+        .is_allow()
+}
+
+fn connects_to(engine: &PolicyEngine, address: &str) -> bool {
+    engine
+        .decide(
+            &GovernedBox::assigned("spelling"),
+            &Principal::agent(),
+            &Request::Connect {
+                host: "metadata.example",
+                ip: Some(address.parse().expect("an address")),
+                port: 443,
+            },
+        )
+        .0
         .is_allow()
 }
 
@@ -110,6 +135,7 @@ fn spawns(engine: &PolicyEngine, program: &str) -> bool {
                 cwd: "/workspace",
             },
         )
+        .0
         .is_allow()
 }
 
@@ -378,8 +404,10 @@ fn requests(engine: &PolicyEngine, path: &str) -> bool {
                 path,
                 body_bytes: 0,
                 intercepted: true,
+                websocket: false,
             },
         )
+        .0
         .is_allow()
 }
 
@@ -462,18 +490,20 @@ fn a_multi_word_program_literal_loads_without_a_finding_and_never_matches() {
         "KNOWN GAP: no finding names the literal; got {:?}",
         engine.warnings()
     );
-    let decision = engine.decide(
-        &GovernedBox::assigned("spelling"),
-        &Principal::agent(),
-        &Request::ShellSpawn {
-            command: "git status",
-            program: "git",
-            program_path: "/usr/bin/git",
-            credential_reads: &[],
-            args: &["status".to_string()],
-            cwd: "/workspace",
-        },
-    );
+    let decision = engine
+        .decide(
+            &GovernedBox::assigned("spelling"),
+            &Principal::agent(),
+            &Request::ShellSpawn {
+                command: "git status",
+                program: "git",
+                program_path: "/usr/bin/git",
+                credential_reads: &[],
+                args: &["status".to_string()],
+                cwd: "/workspace",
+            },
+        )
+        .0;
     assert!(
         !decision.is_allow(),
         "the permit the author believes exists matches no spawn: {decision:?}"
@@ -541,4 +571,405 @@ fn a_trailing_dot_and_an_internationalized_host_are_refused_and_punycode_loads()
         .open("punycode-host", &ace)
         .expect("the punycode spelling loads");
     assert!(!connects(&engine, "xn--bcher-kva.example"));
+}
+
+/// A destination address reads as `ip4` and `ip6`, so a rule that names the removed `ip` is
+/// refused and the refusal names both replacements.
+#[test]
+fn a_rule_that_names_the_removed_address_attribute_is_refused_and_names_both_replacements() {
+    let home = Home::new();
+    let removed = format!(
+        r#"{CONNECT_ALL}
+        @id("block_metadata")
+        forbid(principal, action == Box::Action::"net:connect", resource)
+        when {{ context.input has ip && context.input.ip like "169.254.*" }};"#
+    );
+    let reason = schema_refusal(home.open("removed-ip", &removed));
+    assert!(reason.contains("rule @id(\"block_metadata\")"), "{reason}");
+    assert!(
+        reason.contains("reads context.input.ip, which no action carries"),
+        "{reason}"
+    );
+    assert!(reason.contains("context.input.ip4"), "{reason}");
+    assert!(reason.contains("context.input.ip6"), "{reason}");
+}
+
+/// One `ip4` literal covers every IPv6 encoding that carries that address, and an `ip6` literal
+/// of the IPv4 family is refused with the attribute that holds it.
+#[test]
+fn one_ipv4_literal_forbids_every_encoding_that_carries_it() {
+    let home = Home::new();
+    let wrong_family = format!(
+        r#"{CONNECT_ALL}
+        @id("block_metadata")
+        forbid(principal, action == Box::Action::"net:connect", resource)
+        when {{ context.input has ip6 && context.input.ip6 == "169.254.169.254" }};"#
+    );
+    let reason = refusal(home.open("wrong-family", &wrong_family));
+    assert!(reason.contains("rule @id(\"block_metadata\")"), "{reason}");
+    assert!(
+        reason.contains("compare context.input.ip4 instead"),
+        "{reason}"
+    );
+
+    let control = format!(
+        r#"{CONNECT_ALL}
+        forbid(principal, action == Box::Action::"net:connect", resource)
+        when {{ context.input has ip4 && context.input.ip4 == "169.254.169.254" }};"#
+    );
+    let engine = home
+        .open("dotted-address", &control)
+        .expect("the dotted quad loads");
+    for encoding in [
+        "169.254.169.254",
+        "64:ff9b::a9fe:a9fe",
+        "::ffff:0:a9fe:a9fe",
+        "::ffff:a9fe:a9fe",
+        "2002:a9fe:a9fe::",
+    ] {
+        assert!(
+            !connects_to(&engine, encoding),
+            "one ip4 literal must deny {encoding}, which carries that address"
+        );
+    }
+    assert!(connects_to(&engine, "203.0.113.7"));
+}
+
+/// A rule on the translator prefix itself could not be written before the split: the fold
+/// replaced the wire form with the address it carried and discarded it.
+#[test]
+fn a_translator_prefix_rule_forbids_the_wire_form_and_leaves_the_address_it_carries() {
+    let home = Home::new();
+    let translator = format!(
+        r#"{CONNECT_ALL}
+        @id("no_nat64_translator")
+        forbid(principal, action == Box::Action::"net:connect", resource)
+        when {{ context.input has ip6 && context.input.ip6 like "64:ff9b::*" }};"#
+    );
+    let engine = home
+        .open("translator-prefix", &translator)
+        .expect("a wire-form pattern loads");
+
+    for routed in ["64:ff9b::5db8:d822", "64:ff9b::a9fe:a9fe"] {
+        assert!(
+            !connects_to(&engine, routed),
+            "{routed} routes through the translator"
+        );
+    }
+    for direct in ["93.184.216.34", "2002:5db8:d822::", "64:ff9c::5db8:d822"] {
+        assert!(
+            connects_to(&engine, direct),
+            "{direct} does not route through the translator"
+        );
+    }
+}
+
+#[test]
+fn shell_working_directory_literals_use_the_operator_home_spelling() {
+    let home = Home::new();
+    for action in ["shell:exec", "shell:spawn"] {
+        for (index, comparison) in [
+            format!(
+                r#"context.input.cwd == "{}/project""#,
+                home.canonical.display()
+            ),
+            format!(
+                r#""{}/project" == context.input.cwd"#,
+                home.canonical.display()
+            ),
+            format!(
+                r#"context.input.cwd like "{}/project/*""#,
+                home.canonical.display()
+            ),
+            format!(
+                r#"["{}/project"].contains(context.input.cwd)"#,
+                home.canonical.display()
+            ),
+            format!(r#"context.input.cwd == "{}""#, home.canonical.display()),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let text = format!(
+                r#"@id("protected_directory")
+                forbid(principal, action == Box::Action::"{action}", resource)
+                when {{ {comparison} }};"#
+            );
+            let name = format!("cwd-{action}-{index}");
+            let reason = refusal(home.open(&name, &text));
+            assert!(reason.contains("protected_directory"), "{reason}");
+            assert!(reason.contains("context.input.cwd"), "{reason}");
+            assert!(reason.contains("write \"~"), "{reason}");
+            assert!(PolicyEngine::validate(&home.operator(), &[source(&text)]).is_err());
+            assert!(
+                !PolicyEngine::check(&home.operator(), &[source(&text)], true)
+                    .errors()
+                    .is_empty()
+            );
+        }
+    }
+}
+
+#[test]
+fn shell_working_directory_boundaries_remain_loadable() {
+    let home = Home::new();
+    for action in ["shell:exec", "shell:spawn"] {
+        for (index, cwd) in [
+            "~".to_string(),
+            "~/project".to_string(),
+            "/opt/project".to_string(),
+            format!("{}-other/project", home.canonical.display()),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let text = format!(
+                r#"permit(principal, action == Box::Action::"{action}", resource)
+                when {{ context.input.cwd == "{cwd}" }};"#
+            );
+            let engine = home
+                .open(&format!("cwd-valid-{action}-{index}"), &text)
+                .expect("home-relative and outside-home directories load");
+            assert!(engine.warnings().is_empty());
+            let request = if action == "shell:exec" {
+                Request::ShellExec {
+                    command: "pwd",
+                    program: "pwd",
+                    args: &[],
+                    cwd,
+                }
+            } else {
+                Request::ShellSpawn {
+                    command: "pwd",
+                    program: "pwd",
+                    program_path: "/usr/bin/pwd",
+                    credential_reads: &[],
+                    args: &[],
+                    cwd,
+                }
+            };
+            assert!(
+                engine
+                    .decide(
+                        &GovernedBox::assigned("cwd-spelling"),
+                        &Principal::agent(),
+                        &request
+                    )
+                    .0
+                    .is_allow()
+            );
+        }
+        let text = format!(
+            r#"permit(principal, action == Box::Action::"{action}", resource)
+            when {{ context.input.cwd == "{}/project" }};"#,
+            home.canonical.display()
+        );
+        PolicyEngine::open(
+            vec![source(&text)],
+            &home.history(&format!("cwd-unanchored-{action}")),
+        )
+        .expect("without an anchored home the absolute spelling remains valid");
+        assert!(PolicyEngine::validate(&Operator::unanchored(), &[source(&text)]).is_ok());
+    }
+}
+
+#[test]
+fn shell_working_directory_patterns_receive_path_diagnostics() {
+    let home = Home::new();
+    for (index, comparison) in [
+        r#"context.input.cwd == "~/project/""#,
+        r#"context.input.cwd like "~/project/*/""#,
+    ]
+    .iter()
+    .enumerate()
+    {
+        let text = format!(
+            r#"forbid(principal, action in [Box::Action::"shell:exec", Box::Action::"shell:spawn"], resource)
+            when {{ {comparison} }};"#
+        );
+        let reason = refusal(home.open(&format!("cwd-trailing-{index}"), &text));
+        assert!(reason.contains("context.input.cwd"), "{reason}");
+        assert!(reason.contains("without a trailing slash"), "{reason}");
+    }
+    let text = format!(
+        r#"forbid(principal, action == Box::Action::"shell:spawn", resource)
+        when {{ context.input.cwd like "*{}/project/*" }};"#,
+        home.canonical.display()
+    );
+    let engine = home
+        .open("cwd-wildcard", &text)
+        .expect("an uncertain pattern warns");
+    assert!(
+        matches!(engine.warnings(), [PolicyWarning::HomeAfterWildcard { attribute, .. }] if attribute == "cwd")
+    );
+}
+
+/// **A forbid spelled relative or with a dot segment can never match, so it is refused at open**,
+/// and the anchored spelling of the same forbid denies the read it names.
+#[test]
+fn a_relative_or_dot_segment_forbid_is_refused_and_its_anchored_form_forbids() {
+    let home = Home::new();
+    for (name, guard) in [
+        ("relative", r#"context.input.path == "secrets.env""#),
+        ("relative-pattern", r#"context.input.path like "project/*""#),
+        (
+            "dot-segment",
+            r#"context.input.path == "~/project/../project/secrets.env""#,
+        ),
+        ("doubled-slash", r#"context.input.path == "/etc//passwd""#),
+    ] {
+        let policy = format!(
+            r#"{READ_ALL}
+            @id("tripwire")
+            forbid(principal, action == Box::Action::"fs:read", resource)
+            when {{ {guard} }};"#
+        );
+        let reason = refusal(home.open(name, &policy));
+        assert!(
+            reason.contains("rule @id(\"tripwire\")"),
+            "{name}: {reason}"
+        );
+    }
+
+    let control = format!(
+        r#"{READ_ALL}
+        @id("tripwire")
+        forbid(principal, action == Box::Action::"fs:read", resource)
+        when {{ context.input.path == "~/project/secrets.env" }};"#
+    );
+    let engine = home
+        .open("anchored", &control)
+        .expect("the ~ spelling loads");
+    assert!(!reads(&engine, &home.approved("project/secrets.env")));
+    assert!(reads(&engine, &home.approved("project/notes.md")));
+}
+
+/// Every shape that wraps the attribute and the literal, or hands them to a set method, is the
+/// comparison `==` is: an absolute home literal in it can never equal a reported path.
+fn wrapped_comparisons(literal: &str) -> Vec<String> {
+    vec![
+        format!(r#"{{p: context.input.path}} == {{p: "{literal}"}}"#),
+        format!(r#"[context.input.path] == ["{literal}"]"#),
+        format!(r#"[context.input.path].contains("{literal}")"#),
+        format!(r#"[context.input.path].containsAny(["{literal}"])"#),
+        format!(r#"[context.input.path].containsAll(["{literal}"])"#),
+        format!(r#"["{literal}"].containsAny([context.input.path])"#),
+        format!(r#"["{literal}"].containsAll([context.input.path])"#),
+        format!(r#"["{literal}", "~/other"].contains(context.input.path)"#),
+    ]
+}
+
+#[test]
+fn a_wrapped_or_set_method_comparison_of_an_absolute_home_path_is_refused() {
+    let home = Home::new();
+    let absolute = home.canonical.join("project/secrets.env");
+    for (index, condition) in wrapped_comparisons(&absolute.display().to_string())
+        .iter()
+        .enumerate()
+    {
+        let text = format!(
+            r#"{READ_ALL}
+            @id("no_secrets")
+            forbid(principal, action == Box::Action::"fs:read", resource)
+            when {{ {condition} }};"#
+        );
+        let reason = refusal(home.open(&format!("wrapped-{index}"), &text));
+        assert!(
+            reason.contains("rule @id(\"no_secrets\")"),
+            "{condition}: {reason}"
+        );
+        assert!(
+            reason.contains("write \"~/project/secrets.env\""),
+            "{condition}: {reason}"
+        );
+    }
+}
+
+#[test]
+fn the_home_relative_spelling_of_a_wrapped_comparison_loads_and_forbids() {
+    let home = Home::new();
+    for (index, condition) in wrapped_comparisons("~/project/secrets.env")
+        .iter()
+        .enumerate()
+    {
+        let text = format!(
+            r#"{READ_ALL}
+            forbid(principal, action == Box::Action::"fs:read", resource)
+            when {{ {condition} }};"#
+        );
+        let engine = home
+            .open(&format!("wrapped-tilde-{index}"), &text)
+            .unwrap_or_else(|error| panic!("{condition} must load: {error}"));
+        assert!(
+            !reads(&engine, &home.approved("project/secrets.env")),
+            "{condition}"
+        );
+        assert!(
+            reads(&engine, &home.approved("project/notes.md")),
+            "{condition}"
+        );
+    }
+}
+
+fn unsupported_refusal(result: Result<PolicyEngine, PolicyStagingError>) -> String {
+    match result {
+        Ok(_) => panic!("a read the check cannot judge must refuse the load"),
+        Err(PolicyStagingError::Policy(PolicyError::UnsupportedClause(reason))) => reason,
+        Err(other) => panic!("expected an unsupported-clause refusal, got {other}"),
+    }
+}
+
+/// The engine judges `!=` as the negation of `==`, so its literal is judged like `==`'s.
+#[test]
+fn a_not_equal_comparison_is_judged_as_the_negated_equality() {
+    let home = Home::new();
+    let absolute = home.canonical.join("project/secrets.env");
+    let text = format!(
+        r#"{READ_ALL}
+        @id("only_secrets")
+        forbid(principal, action == Box::Action::"fs:read", resource)
+        when {{ context.input.path != "{}" }};"#,
+        absolute.display()
+    );
+    let reason = refusal(home.open("not-equal-absolute", &text));
+    assert!(
+        reason.contains("write \"~/project/secrets.env\""),
+        "{reason}"
+    );
+
+    let text = format!(
+        r#"{READ_ALL}
+        forbid(principal, action == Box::Action::"fs:read", resource)
+        when {{ context.input.path != "~/project/secrets.env" }};"#
+    );
+    let engine = home
+        .open("not-equal-tilde", &text)
+        .unwrap_or_else(|error| panic!("the home-relative form must load: {error}"));
+    assert!(reads(&engine, &home.approved("project/secrets.env")));
+    assert!(!reads(&engine, &home.approved("project/notes.md")));
+}
+
+/// A read the check cannot judge refuses as an unsupported clause, not as an inert literal.
+#[test]
+fn a_read_the_check_cannot_judge_is_refused_as_an_unsupported_clause() {
+    let home = Home::new();
+    for (index, condition) in [
+        "context.input.path == context.input.path",
+        "context.input.path != context.input.path",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let text = format!(
+            r#"{READ_ALL}
+            @id("opaque")
+            forbid(principal, action == Box::Action::"fs:read", resource)
+            when {{ {condition} }};"#
+        );
+        let reason = unsupported_refusal(home.open(&format!("unjudged-{index}"), &text));
+        assert!(
+            reason.contains("rule @id(\"opaque\") reads context.input.path"),
+            "{condition}: {reason}"
+        );
+    }
 }

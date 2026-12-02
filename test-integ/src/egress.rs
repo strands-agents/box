@@ -251,7 +251,7 @@ impl HostRecorder {
 
     /// Take a snapshot behind a drain barrier: ask the accept loop to sweep its backlog and
     /// acknowledge, then wait for every accepted connection to finish. Panics as `DET_ERROR` if the
-    /// loop does not acknowledge or a connection is still being read after [`SNAPSHOT_DEADLINE`],
+    /// loop does not acknowledge or a connection is still being read after `SNAPSHOT_DEADLINE`,
     /// so a hung delivery or a dead loop can never read as a clean count.
     pub fn snapshot(&self) -> Snapshot {
         let stopped = self.shared.stop.load(Ordering::SeqCst);
@@ -2407,6 +2407,9 @@ mod tests {
             reason: "no permit matched".to_string(),
             determining_ids: Vec::new(),
             at_unix_nano: 0,
+            enforced: true,
+            first_flip: false,
+            would_deny: Vec::new(),
         };
         assert_eq!(
             default_deny_pair(&native_decision, &body, "127.0.0.1:37469"),

@@ -35,6 +35,7 @@ fn admit(engine: &PolicyEngine) -> McpRequestAdmission {
         &Principal::agent(),
         "alpha",
         FRAME,
+        &crate::run::telemetry::DecisionRecorder::discarding(),
     )
     .expect("valid tool call")
 }

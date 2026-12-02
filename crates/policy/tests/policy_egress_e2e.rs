@@ -84,7 +84,7 @@ fn interceptor_maps_connect_request_and_the_response_phase() {
         .record_outcome(EffectOutcome::Completed(100))
         .expect("local outcome recording succeeds");
     interceptor
-        .intercept(&response_attempt(443, 84))
+        .intercept(&response_attempt(443))
         .expect("response release is allowed")
         .record_outcome(EffectOutcome::Completed(120))
         .expect("local outcome recording succeeds");
@@ -131,7 +131,7 @@ fn the_request_is_decided_and_the_release_is_not() {
         .expect("http:request allows the request")
         .mark_indeterminate();
     request_only
-        .intercept(&response_attempt(443, 0))
+        .intercept(&response_attempt(443))
         .expect("the release takes no decision, so it is admitted")
         .mark_indeterminate();
 
@@ -142,7 +142,7 @@ fn the_request_is_decided_and_the_release_is_not() {
         "an unpermitted request must be refused"
     );
     nothing
-        .intercept(&response_attempt(443, 0))
+        .intercept(&response_attempt(443))
         .expect("the release is admitted whatever policy says")
         .mark_indeterminate();
 }
@@ -195,12 +195,12 @@ fn connect_authorizes_the_exact_host_and_port() {
     );
 }
 
-/// The address the gateway pinned reaches history as the connect outcome's `ip`.
+/// The address the gateway pinned reaches history as the connect outcome's `ip4`.
 ///
 /// A probe connect on port 9001 is refused once history holds a `net:connect::response` on the
 /// pinned address, so the field a rule reads comes from the attempt the gateway raised.
 #[test]
-fn the_pinned_address_reaches_history_as_the_connect_outcomes_ip() {
+fn the_pinned_address_reaches_history_as_the_connect_outcomes_ip4() {
     let interceptor = egress_interceptor(
         r#"
         permit(principal, action == Box::Action::"net:connect", resource)
@@ -210,7 +210,7 @@ fn the_pinned_address_reaches_history_as_the_connect_outcomes_ip() {
         when { context.input.port == 9001 }
         when temporal {
             formerly within 3600s (
-                Box::Action::"net:connect"::response{ input.ip: "192.0.2.1" }
+                Box::Action::"net:connect"::response{ input.ip4: "192.0.2.1" }
             )
         };
         "#,
@@ -241,7 +241,7 @@ fn the_pinned_address_reaches_history_as_the_connect_outcomes_ip() {
 
     assert!(
         interceptor.intercept(&probe).is_err(),
-        "a rule keyed on `input.ip` must read the address the gateway pinned"
+        "a rule keyed on `input.ip4` must read the address the gateway pinned"
     );
 }
 
@@ -253,18 +253,18 @@ fn request_attempt(port: u16, body_bytes: usize) -> EffectAttempt<'static> {
         path: "/v1/messages",
         body_bytes,
         intercepted: true,
+        websocket: false,
         mcp: None,
     }
 }
 
-fn response_attempt(port: u16, body_bytes: usize) -> EffectAttempt<'static> {
+fn response_attempt(port: u16) -> EffectAttempt<'static> {
     EffectAttempt::ResponseRelease {
         host: "api.github.com",
         port,
         method: "POST",
         path: "/v1/messages",
         status: 201,
-        body_bytes,
     }
 }
 
@@ -282,6 +282,7 @@ fn mcp_request_attempt(
         path: "/mcp",
         body_bytes: 64,
         intercepted: false,
+        websocket: false,
         mcp: Some(McpFrame::ToolCall {
             server,
             tool,
@@ -539,6 +540,7 @@ fn request_to_host(host: &'static str) -> EffectAttempt<'static> {
         path: "/",
         body_bytes: 0,
         intercepted: true,
+        websocket: false,
         mcp: None,
     }
 }
@@ -590,4 +592,70 @@ fn a_host_wildcard_admits_the_subdomain_and_refuses_the_apex_until_a_clause_name
     for host in ["example.net", "example.com.evil.net"] {
         assert_default_denied(&apex_named_too, host);
     }
+}
+
+/// Whether `src` permits the gateway's `net:connect` legs for `host:port`: the host before the
+/// map, then the mapped address.
+fn connects(src: &str, host: &'static str, port: u16, address: &str) -> bool {
+    let interceptor = egress_interceptor(src);
+    let address: SocketAddr = format!("{address}:{port}").parse().unwrap();
+    [
+        EffectAttempt::Resolve { host, port },
+        EffectAttempt::Connect {
+            host,
+            port,
+            address,
+            http_visibility: true,
+        },
+    ]
+    .iter()
+    .all(|attempt| match interceptor.intercept(attempt) {
+        Ok(permit) => {
+            permit.mark_indeterminate();
+            true
+        }
+        Err(_) => false,
+    })
+}
+
+/// A permit on `host.box.internal` and one port, as the docs show it.
+const LOCAL_LLM: &str = r#"
+permit (principal, action == Box::Action::"net:connect", resource)
+when { context.input.host == "host.box.internal" && context.input.port == 4259 };
+"#;
+
+#[test]
+fn permit_is_per_port() {
+    assert!(connects(LOCAL_LLM, "host.box.internal", 4259, "127.0.0.1"));
+    assert!(!connects(LOCAL_LLM, "host.box.internal", 5432, "127.0.0.1"));
+}
+
+#[test]
+fn name_permit_not_literal_loopback() {
+    assert!(!connects(LOCAL_LLM, "127.0.0.1", 4259, "127.0.0.1"));
+    assert!(!connects(LOCAL_LLM, "localhost", 4259, "127.0.0.1"));
+}
+
+/// The address leg sees `ip4 = "127.0.0.1"`, so a loopback forbid also refuses the name, and an
+/// exception on the name opens it again.
+#[test]
+fn ip_forbid_still_applies() {
+    let forbid = r#"forbid (principal, action == Box::Action::"net:connect", resource)
+        when { context.input has ip4 && context.input.ip4 like "127.*" };"#;
+    let excepted = r#"forbid (principal, action == Box::Action::"net:connect", resource)
+        when { context.input has ip4 && context.input.ip4 like "127.*" &&
+               context.input.host != "host.box.internal" };"#;
+    let host = "host.box.internal";
+    assert!(!connects(
+        &format!("{LOCAL_LLM}{forbid}"),
+        host,
+        4259,
+        "127.0.0.1"
+    ));
+    assert!(connects(
+        &format!("{LOCAL_LLM}{excepted}"),
+        host,
+        4259,
+        "127.0.0.1"
+    ));
 }
