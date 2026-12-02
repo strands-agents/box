@@ -15,8 +15,8 @@ state, and one selects the workload:
 
 | Input | Kind | Spelled | What it decides |
 |---|---|---|---|
-| Policy | authority | `policy` in the config file | Which effects this box may cause, decided per request. Scoped to this box |
-| Credentials | authority | `[egress.<name>]` in the config file | Which secret is attached once a request is permitted |
+| Policy | authority | `policy` in the config file | Which effects this box may cause, decided per request. Scoped to this box. In log-only mode a denial is recorded and the effect goes ahead |
+| Credentials | authority | `[egress.<name>]` in the config file | Which secret is attached once a request is permitted, which in log-only mode includes a request the policy would deny |
 | Identity and state | state | `name` in the config file, and `RunOptions::box_id` for a library caller | Which box this is, and where it keeps its persistent state |
 | Workload | selection | `[agent] command` in the config file, and `run`'s trailing argv | Which process runs |
 
@@ -130,14 +130,36 @@ event metadata, the host-wide event count, and each volume's history identifier.
 also delete any volume's event history. Box prints these limitations at startup. See
 [file watching](../../docs/user/config.md#file-watching).
 
-`filesystem` holds eight lists — `read`, `write`, `read_file`, `write_file`, `list`, `metadata`,
-`exec`, and `deny` — and also takes `deny_write`, which keeps an existing directory inside a
-`write` directory read-only. A tool and a local MCP server take `deny_write` too.
+`filesystem` holds nine permission lists: `read`, `write`, `read_file`, `write_file`, `list`,
+`metadata`, `exec`, `deny`, and `deny_write`. The `deny_write` list keeps an existing directory
+inside a `write` directory read-only. A tool and a local MCP server take `deny_write` too.
 They give this process's own filesystem calls direct reach, because an
 unmodified coding agent's `Read`, `Write` and `Edit` issue those calls and containment refuses every
 one. A directory entry is recursive, and a file entry is exact. `write` does not imply `read`. Linux
 is the residual: a writable bind reads there, and the startup disclosure says so on that entry's
 line.
+
+On Linux, `filesystem.receive_mounts` in `box.toml` selects directories where the agent, a tool,
+or a local MCP server receives host-mounted filesystems. Each process has its own selection.
+Selection adds no native grant or hosted policy permission. The agent needs whole-directory read,
+write, and execution grants; tools and servers need read and write grants under their existing
+execution rules.
+Box rejects intersecting denied or protected paths and incompatible native filesystem policy.
+
+For Shell and Monty, see [hosted filesystem roots](../../docs/user/config.md#hosted-filesystem-roots).
+That section defines which selections extend hosted access, the required path spelling, and the
+separate policy and protected-path checks.
+
+Each selected directory must already be a dedicated mount point connected to an upstream publisher.
+Box verifies the approved directory identity and prepares the receiving connection before the process
+starts. Linux delivers later mounts directly. Future arrivals keep the trusted publisher's options;
+Box does not add restrictions to them. No experimental feature flag is required.
+
+An empty or omitted selection keeps private mount behavior on Linux. On macOS, any `receive_mounts`
+key rejects configuration loading, including an empty array. The removed
+`[experimental-features] linux-storage-mounts` key is an error at either value. See
+[incoming mount declarations](../../docs/user/config.md#incoming-mount-declarations) for setup
+requirements and the permission contract.
 
 Without experimental native filesystem policy, no `fs:*` decision records these operations, so the box prints each grant
 on stderr when it starts. A grant that would expose the box's own directory is refused, which
@@ -373,23 +395,24 @@ secret.ref   = "aws://prod"
 |---|---|---|
 | `destinations` | required | One or more destinations this secret is attached at. Each is an exact host, a `*.` suffix wildcard, an explicit `:port`, and a path prefix or `/*suffix`. Not a regex. |
 | `protocol` | `http` | What the destination speaks. `mcp` makes the gateway parse JSON-RPC frames and raise `mcp:call`; `http` is an ordinary request. |
-| `secret.ref` | required unless a backend is declared | `env://NAME`, `aws://profile` (static keys), a bare `aws://` (the AWS default credential chain), or a reference in a scheme that a `[secret-source.<scheme>]` table declares. No other scheme. See below. Beside a backend it must be `env://`, and it is phantom-only: the box provisions the placeholder and strips it, and never injects the real destination credential (the backend handles the destination's auth). |
-| `secret.env` | `NAME` for `env://NAME` | Experimental: refused unless `[experimental-features] secret-sources = true`. The workload variable that holds the phantom. Required with a declared scheme. With `env://NAME` it is optional and equals `NAME`. A signed route and a backend `auth` take none. Two entries with one variable and different references are refused. |
+| `secret.ref` | required unless a backend is declared | `env://NAME`, `aws://profile` (static keys), a bare `aws://` (the AWS default credential chain), `credsd://credential` (a credential the credsd daemon serves by that name), or a reference in a scheme that a `[secret-source.<scheme>]` table declares. No other scheme. See below. Beside a backend it must be `env://`, and it is phantom-only: the box provisions the placeholder and strips it, and never injects the real destination credential (the backend handles the destination's auth). |
+| `secret.env` | `NAME` for `env://NAME` | The workload variable that holds the phantom. Required with a declared scheme. With `env://NAME` it is optional and equals `NAME`. Optional with a credsd token; without it the token route needs `secret.inject = "always"`. A signed route and a backend `auth` take none. Two entries with one variable and different references are refused. |
+| `secret.type` | `aws`, with a warning | `credsd://` only: `aws` signs in the boundary, and `token` attaches the credential's access token behind a phantom and refreshes it near expiry. It accepts the placement keys of an `env://` route. Refused with every other scheme. A token route needs `secret.env` or `secret.inject = "always"`. |
 | `backends.url` | — | A single backend this destination re-routes to, as `scheme://host[:port][/prefix]` (`https` or `http`; a path prefix is allowed, a query or fragment is not). Box dials the backend, presents the backend host (SNI, certificate, and `Host`), prepends the `url`'s path prefix to the agent's path, and keeps the original destination and path in policy and audit. At most one. |
 | `backends.auth.ref` | — | `env://NAME`, or a reference in a declared scheme, for the backend's own token. The box attaches it (no phantom; it takes `backends.auth.header`, `backends.auth.placement`, `backends.auth.prefix`, `backends.auth.param`, but no `env`, `inject`, or `phantom_prefix`). A signed (`aws://` or `credsd://`) auth is refused, and an auth needs an `https` backend. |
 | `secret.placement` | `header` | Where the credential lands: `header`, `basic_auth`, or `query_param`. |
 | `secret.header` | `Authorization` | The header the credential is attached under. `header` placement only. |
 | `secret.prefix` | `Bearer ` for `Authorization`, else empty | Literal text prepended to the credential in the header value. `header` placement only, and carries no braces. |
 | `secret.param` | required for `query_param` | The query-parameter name the credential is attached under. |
-| `secret.inject` | `phantom` | When the gateway attaches the real secret. `phantom` attaches it only to a request that carries the route's phantom, and refuses any other; `always` attaches it to every request to the destinations, and warns. `env://` and a declared scheme only. |
-| `secret.phantom_prefix` | `strands_box_` | The literal prefix the minted phantom carries, before its random suffix. `env://` and a declared scheme only, so a harness that checks its key format accepts the phantom. |
+| `secret.inject` | `phantom` | When the gateway attaches the real secret. `phantom` attaches it only to a request that carries the route's phantom, and refuses any other; `always` attaches it to every request to the destinations, and warns. `env://`, a declared scheme, and a credsd token only. |
+| `secret.phantom_prefix` | `strands_box_` | The literal prefix the minted phantom carries, before its random suffix. `env://`, a declared scheme, and a credsd token only, so a harness that checks its key format accepts the phantom. |
 
-The entry carries no credential-type key, so a `secret.type` on any scheme is an unknown key the box
-refuses.
+Only a `credsd://` reference takes `secret.type`, because only its reference does not say what it
+holds. The type is fixed when the configuration loads, before the box contacts the daemon, because a
+token route mints a phantom at open and a signed route does not.
 
 **A `[secret-source.<scheme>]` table declares the host program that reads a secret for a scheme.**
-It is experimental: it needs `[experimental-features] secret-sources = true`. The `secret.env` key
-needs the same switch. The table takes `protocol`, `command`, `output`, `pass-env`, `pass-secret-env`, `reads`, and
+It is experimental: it needs `[experimental-features] secret-sources = true`. The table takes `protocol`, `command`, `output`, `pass-env`, `pass-secret-env`, `reads`, and
 `deny`, and `credentials::SecretSourceCommand` checks the first five. A reference in that scheme is
 then valid on an egress route and a remote MCP server (with `secret.env`), and on a backend
 `auth.ref` and a telemetry `secret.ref` (with no placeholder variable). An `env://NAME` or
@@ -477,6 +500,8 @@ Refused, each at startup with the destination named:
 | `destinations = ["*.*"]` | A misplaced wildcard names no destination. |
 | `destinations = [""]` | A destination must name a host. |
 | `destinations = ["api.test:0"]` | The port must be 1–65535. |
+| `destinations = [".api.test"]`, `["api..test"]`, `["bücher.example"]`, or `["10.5"]` | No connecting host can equal it, and a resolver reads a name that ends in a number as an IPv4 address. Write the host without an empty label, and an internationalized name in its punycode (`xn--`) form. A trailing dot is removed at load, so `api.test.` loads as `api.test`. |
+| A `[mcp.x] type = "http"` destination `*.example.com` | The gateway recognizes a remote MCP server by its exact host. |
 | `secret.ref = ""` | A destination alone is a reachability claim. |
 | `secret.ref = "STRIPE_KEY"` | A bare name is not a URI. |
 | `secret.ref = "env://PATH"` | The box sets that variable itself. |
@@ -488,6 +513,7 @@ Refused, each at startup with the destination named:
 | A signed (`aws://`/`credsd://`) `secret` beside a backend | A re-routed destination secret is phantom-only, so it must be `env://`; a signed secret mints no phantom to strip. |
 | Two `[[egress.x.backends]]` tables | At most one backend per destination in this version. |
 | A backend `url` with a query or fragment | A backend is an origin plus an optional path prefix; merging a query or sending a fragment is request rewriting. |
+| A backend `url` host that another entry re-routes or declares as a remote MCP server | The box dials a backend directly, so the dial would skip that re-route or the server's `mcp:call` decisions. |
 | A backend entry whose destination is not one exact host (a path, a wildcard, or several destinations) | A re-route is matched per connection (host and port), and the box presents the backend host on the wire, so anything but one exact host would bypass the backend or reach it with the agent's host lost. |
 | A signed (`aws://`/`credsd://`) `backends.auth` | A re-route rewrites the `Host`, which invalidates a SigV4 signature. |
 | A `backends.auth` on an `http` backend | A credential does not ride a plaintext upstream. |
@@ -681,6 +707,8 @@ Use `RunOptions::terminal` to supply the workload's terminal and `RunOptions::on
 to start host threads after hardening and signal registration, before workload setup.
 Use `RunOptions::policy_decisions` to receive each policy decision in memory as the box makes it
 (see [Policy decisions for a library caller](#policy-decisions-for-a-library-caller)).
+Use `RunOptions::events` to learn, in memory, why the box itself failed
+(see [Run events for a library caller](#run-events-for-a-library-caller)).
 Use `RunOptions::box_id` to give a new box your own ID, such as
 `my-app-3f9a1c0e7b2d4a6f`: a prefix of 1 to 15 letters, digits, `.`, `_`, or `-`, then `-` and 16
 lowercase hexadecimal digits. Box stores it, prints it, and labels telemetry with it. A box that
@@ -752,6 +780,33 @@ receive it as their `include` lists select. `recv` waits for the next decision. 
 ended and the channel is empty, it returns an error, and `try_recv` and `recv_timeout` return
 `Disconnected`, so the reader above stops with the run. While the run goes on, they return `Empty`
 and `Timeout` instead.
+
+## Run events for a library caller
+
+A program that runs a box through the library can learn what happened to the run without reading
+its stderr or a records file. Make a channel with `run_events()`, pass its sender in
+`RunOptions::events`, and read the receiver after `run` returns.
+
+```rust
+let (sender, receiver) = strands_box::run_events();
+let code = strands_box::run(config, workload, strands_box::RunOptions {
+    events: Some(sender),
+    ..Default::default()
+});
+while let Ok(event) = receiver.try_recv() {
+    match event {
+        strands_box::RunEvent::Refused { code } => eprintln!("box failed: {code:?}"),
+        _ => {}
+    }
+}
+```
+
+When the box itself ends the run, before or after its workload starts, it sends one
+`RunEvent::Refused` with the [message code](../../docs/user/message-codes.md) of the failure's
+stderr line, such as `B0101` or `B0114`. The code holds no path, host, or message; the message
+still goes to stderr. An error or warning in a run that keeps going, and a workload that exits
+non-zero, send nothing. The channel is unbounded, so no event is dropped. `RunEvent` may gain
+variants, so match it with a wildcard arm.
 
 ## Running
 

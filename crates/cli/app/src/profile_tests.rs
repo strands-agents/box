@@ -1,3 +1,6 @@
+#[path = "receive_mounts_tests.rs"]
+mod receive_mounts_tests;
+
 #[path = "native_filesystem_policy_tests.rs"]
 mod native_filesystem_policy_tests;
 
@@ -161,6 +164,7 @@ impl Scene {
                 box_dir: &instance.box_directory,
                 storage: &storage,
                 os: context.os,
+                arch: "aarch64",
                 packs: Some(packs),
             },
         )
@@ -14020,6 +14024,30 @@ mod search {
                 "type = \"program\"\nprogram = \"mine\"\nsearch = [1]",
                 "is a list of folders",
             ),
+            (
+                "type = \"program\"\ninstallation = [\"npm\"]",
+                "`[inputs.mine.path] installation` needs `program`",
+            ),
+            (
+                "type = \"program\"\nprogram = \"mine\"\ninstallation = \"npm\"",
+                "installation` is a list of the layouts that resolve a program: npm",
+            ),
+            (
+                "type = \"program\"\nprogram = \"mine\"\ninstallation = []",
+                "installation` is a list of the layouts that resolve a program: npm",
+            ),
+            (
+                "type = \"program\"\nprogram = \"mine\"\ninstallation = [\"homebrew\"]",
+                "installation` is a list of the layouts that resolve a program: npm",
+            ),
+            (
+                "type = \"program\"\nprogram = \"mine\"\ninstallation = [\"yarn\"]",
+                "installation` is a list of the layouts that resolve a program: npm",
+            ),
+            (
+                "type = \"program\"\nprogram = \"mine\"\ninstallation = [\"npm\", \"npm\"]",
+                "names \"npm\" twice",
+            ),
         ] {
             scene.share(
                 "mine",
@@ -14712,9 +14740,16 @@ fn the_shipped_node_pack_reads_the_hosts_file() {
     } else {
         "/etc/hosts"
     };
-    let expected: Vec<String> = std::fs::canonicalize(hosts)
-        .map(|path| vec![path.display().to_string()])
-        .unwrap_or_default();
+    let shell = std::fs::canonicalize("/bin")
+        .expect("the /bin folder")
+        .join("sh");
+    let expected: Vec<String> = std::iter::once(shell.display().to_string())
+        .chain(
+            std::fs::canonicalize(hosts)
+                .ok()
+                .map(|path| path.display().to_string()),
+        )
+        .collect();
     assert_eq!(resolved.tool["node"].filesystem.read_file, expected);
 }
 

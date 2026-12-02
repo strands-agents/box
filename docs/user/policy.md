@@ -169,6 +169,8 @@ strands-shell: tee: policy denied this operation on '~/project/notes.md' [policy
   yet, so a burst of writes started together can exceed the budget by the size of the burst.
 - In the Shell, a redirect, `tee`, or `cp` records `descriptor_issued` when it opens the file, not
   `completed`, so this rule doesn't count it. Only a time change from `touch` records `completed`.
+  A Python `open(path, "w")` empties the file and isn't counted either; each write on its handle is.
+  [What a temporal rule observes](policy/actions.md#what-a-temporal-rule-observes) has the rule.
 - A `touch` changes a file's times as a `write_content` write, so it counts toward the budget. Only
   a plain `touch` that creates a file doesn't count; with `-d`, `-t`, or `-r` it then sets the new
   file's times, and that counts.
@@ -455,6 +457,67 @@ when {
 
 A permit on the name doesn't admit `127.0.0.1:4259`, and a wildcard host permit includes the name.
 
+## Log-only mode
+
+Log-only mode trials a policy without enforcing it. Box decides every action as usual, but a denial
+from a `forbid`, or from no `permit` matching, doesn't block: the action goes ahead and Box records
+what the policy would have denied. Use it to see what a new or generated policy would block on real
+work before you enforce it.
+
+Turn it on with the table form of the `policy` key in `box.toml`:
+
+```toml
+[policy]
+source      = "policy.dw"
+enforcement = "log_only"      # "enforce" is the default
+```
+
+Each would-deny is recorded as a denial that Box didn't enforce, and it names every rule that would
+have blocked the action, across all its steps, so one trial finds them all. The `policy_installed`
+record states the mode on every run. [A decision](telemetry.md#a-decision) lists the keys.
+
+To list what a trial would have denied, filter the decision records on
+`strands.box.policy.would_deny.ids`. This prints each record's action, resource, and the rules
+that would have blocked it:
+
+```sh
+jq -r 'select(.resourceLogs) | .resourceLogs[].scopeLogs[]
+  | select(.scope.name == "strands-box.policy") | .logRecords[]
+  | .attributes | map({(.key): (.value | if has("arrayValue") then (.arrayValue.values | map(.stringValue) | join(","))
+      elif has("boolValue") then .boolValue else .stringValue end)}) | add
+  | select(has("strands.box.policy.would_deny.ids"))
+  | "\(.["strands.box.policy.action"]) \(.["strands.box.policy.resource"]) \(.["strands.box.policy.would_deny.ids"])"' \
+  <box_dir>/private/telemetry/records.jsonl
+```
+
+A line such as `fs:move ~/agent-home/b.txt no-read-a,no-move-onto-b` is a move that ran in the
+trial, and that the rules `no-read-a` and `no-move-onto-b` would block once you enforce the policy.
+
+Some denials still block in log-only mode, so a missing or broken policy doesn't fail open:
+
+- a policy that isn't installed yet (`policy_pending`);
+- a rule that fails to evaluate (`internal_fault`);
+- an MCP tool whose rule can never validate;
+- the reachable-paths floor, the sandbox, and credential isolation, which aren't policy.
+
+An action log-only mode lets through really happens, so history records its real outcome. A later
+rule that depends on it, such as "allow `git push` only after `npm test` passed", sees what actually
+ran. After the first would-deny, a run can take a path an enforcing run wouldn't, so decisions after
+`first_flip` are an approximation.
+
+**A box keeps one history across modes.** When you switch the same box from `log_only` to
+`enforce`, the enforcing run inherits what the trial did, because those actions really happened. A
+budget over the last hour counts the bytes a trial sent, and an "only after the tests passed" rule
+is met by a trial's test run. To start enforcing with no trial behind it, run the trial in its own
+`box_dir`, or [start with fresh history](#start-with-fresh-history-after-a-dogwood-upgrade) before
+you enforce.
+
+**The policy protects nothing during a trial.** On the Shell and Monty path the policy is the only
+thing between the workload and your home directory, credential files, and cloud metadata. The egress
+gateway attaches each bound credential to a request the policy would deny. Box prints this on stderr
+at startup. Run trials only where that's acceptable, such as a disposable VM or a host with no
+credentials you care about.
+
 ## History persistence and process crashes
 
 Box batches policy-history writes by default. Accepted events affect decisions during
@@ -529,7 +592,7 @@ on a policy with a rule it can prove will never match (the refusals call such a 
 has run before keeps its state.
 
 ```text
-strands-box: error: policy file /Users/you/box-tutorial/my-box/policy.dw will not load: <refusal>
+strands-box: error[B0103]: policy file /Users/you/box-tutorial/my-box/policy.dw will not load: <refusal>
 ```
 
 Each refusal below is the text after `will not load: `. Two numberings appear. `rule N` counts from
@@ -542,7 +605,7 @@ with the line and column in the file, and often a hint in parentheses, such as
 When the box suspects a rule is inert but cannot prove it, it prints a warning and starts:
 
 ```text
-strands-box: warning: <finding>
+policy: warning[<code>]: <finding>
 ```
 
 ### The rule does not parse
@@ -666,9 +729,13 @@ policy uses an unsupported clause: the forbid rule with no @id (rule 1): a tempo
 ### A literal that nothing can match
 
 A path under the operator's home is reported `~/…`, and the home itself is reported `~`. A directory
-is reported without a trailing slash. The check also covers `context.input.cwd` on `shell:exec` and
-`shell:spawn`. A directory outside the operator's home keeps its absolute path. The refusal names the
-spelling to write:
+outside the operator's home keeps its absolute path. Every reported path is canonical: it starts with
+`/` or `~`, holds no `//`, `.`, or `..` segment, and has no trailing slash. A rule that compares a path
+spelled any other way, such as `"secret.env"` or `"/tmp/../etc/passwd"`, can never match, so Box refuses
+the rule. To match a name in any directory, start the pattern with `*/`. The check also covers
+`context.input.program_path` on `shell:spawn` and `context.input.cwd` on `shell:exec` and
+`shell:spawn`. It doesn't cover a path in a temporal predicate. The refusal names the spelling to
+write:
 
 ```text
 @id("project_read")
@@ -688,6 +755,34 @@ when { context.input.path like "~/project/" };
 
 ```text
 policy compares an inert literal: rule @id("project_read") compares context.input.path with the pattern "~/project/", and a directory is spelled without a trailing slash; write "~/project"
+```
+
+```text
+@id("no_env_files")
+forbid (principal, action == Box::Action::"fs:read", resource)
+when { context.input.path == "secret.env" };
+```
+
+```text
+policy compares an inert literal: rule @id("no_env_files") compares context.input.path with "secret.env", and a path is spelled from the root as /… or from the operator home as ~/…; write "/…" or "~/…", or compare with like "*/secret.env" to match it in any directory
+```
+
+The operator's home is recognised under each name it has: as written in `box.toml`, with its
+symlinks resolved, and, on macOS only, through the `/System/Volumes/Data` prefix that names the same
+files. On other platforms that prefix is an ordinary directory beside the home, so a literal under
+it is not the home, and a path reached through it is reported by its full spelling, never as `~/…`.
+On macOS, a path reached through the prefix is reported as `~/…` as well, so the rule the refusal
+asks for is the rule that fires. A literal such as `"/System/Volumes/Data/Users/dev/.ssh/*"` is refused with `write "~/.ssh/*"`,
+as `"/Users/dev/.ssh/*"` is. A path beside the home, or elsewhere on the data volume, loads.
+
+The check reads the literal wherever a rule compares it with the attribute: in `==`, `like`, or a
+set's `.contains`, `.containsAny`, or `.containsAll`, and around a record or a set that holds both
+sides, as in `[context.input.path] == ["/Users/dev/project/notes.md"]`. A rule that reads a path,
+program, or host attribute in a shape the check cannot read, such as comparing it with another
+attribute, does not load:
+
+```text
+policy uses an unsupported clause: rule @id("project_read") reads context.input.path in a condition whose spelling cannot be judged, so a literal no decision can equal would load unnoticed; compare it with a string literal using ==, !=, or like, or a set of literals using .contains, .containsAny, or .containsAll
 ```
 
 A host reaches policy in lowercase and without a trailing dot:
@@ -979,7 +1074,7 @@ policy writes a cap as a permit: rule @id("write_budget") (rule 2) carries a tem
 startup:
 
 ```text
-strands-box: warning: rule @id("write_budget") (rule 2) carries a temporal clause beside rule @id("project_writes") (rule 1), which also permits that action; the budget is inert for every request the other rule admits, so write a cap as a forbid
+policy: warning[P0103]: rule @id("write_budget") (rule 2) carries a temporal clause beside rule @id("project_writes") (rule 1), which also permits that action; the budget is inert for every request the other rule admits, so write a cap as a forbid
 ```
 
 **Loads**, with no warning, when the temporal `permit` is the only permit for its action, or when
@@ -1007,11 +1102,10 @@ refuses when the record says the box has run but the history is missing or empty
 record says it has not run but the history holds events:
 
 ```text
-strands-box: error: policy staging failed: the box record is committed, but the history /Users/dev/.box/<name>/private/dogwood.redb is absent. Wipe the box directory to start again.
+strands-box: error[B0105]: policy staging failed: the box record is committed, but the history /Users/dev/.box/<name>/private/dogwood.redb is absent. Wipe the box directory to start again.
 ```
 
-A first run that stops after Box stores the record and before it opens the history leaves the box
-in this state too.
+A first run that is killed right after Box stores the record, before it opens the history, leaves the box in this state too.
 
 The text varies: the record `is committed` or `is not committed`, and the history `is absent`,
 `is empty`, or `holds <n> bytes`. The run also refuses when the engine cannot read the history
@@ -1023,15 +1117,15 @@ The run also refuses history stamped more than five minutes ahead of the system 
 happens when the clock moved back after the box last ran, or when someone edited the history file:
 
 ```text
-strands-box: error: policy staging failed: policy staging history failure: durable timestamp <t> is <n> ns ahead of the current clock <now>, exceeding the maximum allowed future skew of 300000000000 ns; refusing the operation rather than issuing future-dated timestamps
+strands-box: error[B0103]: policy staging failed: policy staging history failure: durable timestamp <t> is <n> ns ahead of the current clock <now>, exceeding the maximum allowed future skew of 300000000000 ns; refusing the operation rather than issuing future-dated timestamps
 ```
 
 If the clock moves back more than five minutes during a run, the box denies each request and prints
-`policy: warn: durable timestamp ...; denying` on stderr. Requests are decided again once the clock
-is within five minutes of the newest history timestamp. If an action finished while the clock was
-that far back, the box keeps its record and prints
-`policy: warn: an earlier outcome is not recorded yet: ...; denying` for each request until the
-record is saved. Once the clock is within five minutes again, the box retries it when another
+`policy: warning[P0202]: durable timestamp ...; denying` on stderr. Requests are decided again once
+the clock is within five minutes of the newest history timestamp. If an action finished while the
+clock was that far back, the box keeps its record and prints
+`policy: warning[P0202]: an earlier outcome is not recorded yet: ...; denying` for each request
+until the record is saved. Once the clock is within five minutes again, the box retries it when another
 request or completed outcome arrives, or when the run shuts down. Requests are decided normally
 after the record is saved. If the run ends while the clock
 is still more than five minutes behind, or the process is killed, that action doesn't count toward

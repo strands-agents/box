@@ -156,6 +156,11 @@ impl ContainmentBackend for NamespaceBackend {
         confirm_fd: Option<std::os::fd::RawFd>,
         native_filesystem_handoff: Option<&std::os::unix::net::UnixStream>,
     ) -> Result<(), ContainmentError> {
+        if native_filesystem_handoff.is_some() && !config.receiving_mounts().is_empty() {
+            return Err(unenforceable(
+                "incoming mounts cannot be combined with native filesystem policy checks",
+            ));
+        }
         // Repeat live pathname validation at this backend's last safe point, per the
         // `ContainmentBackend` contract.
         config.require_live_path_identities()?;
@@ -465,7 +470,10 @@ fn reaper_exit_code(mut wait: impl FnMut(&mut libc::c_int) -> std::io::Result<()
 
 fn close_reaper_descriptors(keep: &[libc::c_int], confirm_fd: Option<libc::c_int>) {
     if let Err(error) = authority::close_inherited_descriptors(keep) {
-        eprintln!("strands-box: namespace reaper could not close descriptors: {error}");
+        diagnostics::diag!(
+            H0501,
+            "namespace reaper could not close descriptors: {error}"
+        );
         write_confirm_byte(confirm_fd, APPLY_FAILURE_BYTE);
         // SAFETY: PID 1 exits before the workload starts, terminating the namespace.
         unsafe { libc::_exit(127) };
@@ -474,8 +482,9 @@ fn close_reaper_descriptors(keep: &[libc::c_int], confirm_fd: Option<libc::c_int
 
 fn protect_reaper_memory(confirm_fd: Option<libc::c_int>) {
     if let Err(error) = authority::refuse_process_memory_access() {
-        eprintln!(
-            "strands-box: namespace reaper could not refuse process-memory access \
+        diagnostics::diag!(
+            H0501,
+            "namespace reaper could not refuse process-memory access \
              ({error:?}); killing the namespace rather than starting a workload \
              from a reachable PID 1"
         );
@@ -490,8 +499,9 @@ fn drop_reaper_authority(confirm_fd: Option<libc::c_int>) {
     let locked = authority::set_no_new_privileges();
     if dropped.is_err() || locked.is_err() {
         write_confirm_byte(confirm_fd, APPLY_FAILURE_BYTE);
-        eprintln!(
-            "strands-box: namespace reaper could not drop its own authority \
+        diagnostics::diag!(
+            H0501,
+            "namespace reaper could not drop its own authority \
              ({dropped:?}, {locked:?}); killing the namespace rather than \
              supervising from a privileged PID 1"
         );
@@ -550,7 +560,10 @@ fn establish_pid_namespace_and_reaper(
             .and_then(|_| authority::set_no_new_privileges())
             .and_then(|_| authority::refuse_process_memory_access());
         if let Err(error) = hardened {
-            eprintln!("strands-box: filesystem query supervisor could not drop authority: {error}");
+            diagnostics::diag!(
+                H0502,
+                "filesystem query supervisor could not drop authority: {error}"
+            );
             write_confirm_byte(confirm_fd, APPLY_FAILURE_BYTE);
             // SAFETY: exit closes an incomplete lifetime handshake or triggers the armed parent-death signal.
             unsafe { libc::_exit(127) };
@@ -581,7 +594,7 @@ fn establish_pid_namespace_and_reaper(
     if let Err(error) = view.materialize() {
         // Printed because the reaper cannot return a `Result`: without this, a
         // failure here is only exit 127 and the cause is invisible.
-        eprintln!("strands-box: namespace reaper could not build the view: {error}");
+        diagnostics::diag!(H0501, "namespace reaper could not build the view: {error}");
         write_confirm_byte(confirm_fd, APPLY_FAILURE_BYTE);
         // SAFETY: PID 1 exiting kills the namespace, which is the right response to
         // being unable to build the boundary at all.
@@ -642,6 +655,39 @@ mod tests {
 
     /// The default request shape this backend accepts: every reach mode isolated,
     /// which is also `ContainmentConfig::new`'s default.
+    #[test]
+    fn receiving_mounts_refuse_a_native_filesystem_handoff_before_setup() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().canonicalize().unwrap().join("selected");
+        std::fs::create_dir(&path).unwrap();
+        let directory = std::fs::File::open(&path).unwrap();
+        let config = ContainmentConfig::new()
+            .receive_mounts_from(&path, &directory)
+            .unwrap();
+        let (handoff, _other) = std::os::unix::net::UnixStream::pair().unwrap();
+        // The absent path bounds both calls before any namespace operation, even if the
+        // incompatibility guard regresses. The guarded call must refuse this combination first.
+        std::fs::rename(&path, path.with_file_name("moved")).unwrap();
+        let error = NamespaceBackend::new()
+            .apply(&config, None, None, Some(&handoff))
+            .unwrap_err();
+        assert!(
+            error.to_string().contains(
+                "incoming mounts cannot be combined with native filesystem policy checks"
+            ),
+            "{error}"
+        );
+        let error = NamespaceBackend::new()
+            .apply(&config, None, None, None)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("cannot inspect approved incoming mount"),
+            "{error}"
+        );
+    }
+
     fn acceptable() -> ContainmentConfig {
         ContainmentConfig::new()
     }

@@ -635,7 +635,11 @@ only when its first request names no cursor and each later request names the cur
 previous page returned on the same connection. Box holds the reply to the last page until it stages
 the schema. The client therefore cannot see a tool before Box enforces its rules. A list that does
 not change the catalog commits nothing. A list that changes it replaces it, and a refused list keeps
-a stdio server's accepted catalog. We replaced discovery that made Box page the server itself. That
+a stdio server's accepted catalog. A tool whose schema doesn't generate, or doesn't compose with the
+Box schema, on its own is left out of the catalog with a warning, so its calls are refused and the
+server's other tools stay usable. Refusing the whole server was rejected, because one tool that the
+operator can't change cost every tool on it. We replaced discovery that made Box page the server
+itself. That
 approach made the broker an MCP client and required two discovery models. If the client stops
 paging, Box never stages the server and refuses its tool calls. A server the MCP client never lists
 stays undiscovered, and a terminal server failure stops a later open from starting another process
@@ -683,6 +687,21 @@ authored `forbid` would never see them. Once rewritten, each hook command reache
 and raises `shell:exec`, and each file it touches raises its own `fs:*`. The alias forwards a hook's finite stdin to the Shell, so a hook reads its payload with a Shell
 command such as `cat` or `jq`, or with a program that the Shell starts in its own sandbox. Plugin
 hooks remain broken because most of them exec a script.
+
+<a id="core-writes-stderr-only-through-diag-and-codes-each-kind"></a>
+### Box Core writes stderr only through `diag!`, and codes each kind of message but internal failures
+
+Every Box Core message reaches stderr through `diagnostics::diag!` as
+`<source>: <severity>[<code>]: <text>`, and clippy refuses any other stderr write in Core crates.
+Each kind of message, one cause the reader can act on rather than one error type, has one code;
+the registry sets its source and severity. An internal failure the reader can only report has no
+code. The format is a convention on a shared stream, not an authenticated channel.
+
+**Rejected.** Codes only for messages a reader acts on today: an uncoded kind cannot be
+explained later.
+
+**Cost.** Each new kind of message needs a code and a row on `message-codes.md`. A reader must not
+treat a coded line as proof that Box wrote it.
 
 ## Policy
 
@@ -1138,15 +1157,15 @@ reserved keyword. That namespace holds the server's generated actions and its in
 entity types. Tool arguments stay typed under `context.input`. Staging refuses a fragment whose
 declarations reach outside its own namespace, and refuses any fragment that claims `Box`, which is
 reserved for the built-in schema. Two different server names can normalize to the same namespace, so
-generation and composition refuse the collision. The authored server name and its namespace can
-differ in punctuation.
+loading `box.toml`, generation, and composition refuse the collision. The authored server name and
+its namespace can differ in punctuation.
 
 <a id="generated-argument-types-are-lowered-so-a-rule-compares-plain-values"></a>
 ### Generated argument types are lowered, so a rule compares plain values
 
 The generator lowers JSON schema types that the policy language cannot represent directly: an `enum`
 field drops the enum and keeps its base type, a number or float becomes an integer, and a nullable
-`["X","null"]` collapses to `X`. The runtime then types the raw JSON against the lowered fragment,
+`["X","null"]` collapses to `X`. The runtime types the declared argument fields against the lowered fragment,
 so a rule writes a normal comparison on a plain value. Wrapping the value into an enum entity at
 runtime was rejected, because an enum entity cannot be compared to a string. Lowering loses
 information. The schema no longer enforces an enum's allowed-value set, so a rule must restrict
@@ -2683,6 +2702,51 @@ contain at most 64 characters, and use only the RFC 3986 unreserved set. A custo
 looks like a real key, so a reader of a log or a bug report can no longer recognize it as a
 placeholder.
 
+
+<a id="a-credsd-route-declares-its-credential-type"></a>
+### A credsd route declares its credential type, because explicit is better than implicit
+
+A `credsd://NAME` reference does not say what credsd holds under that name, so the route names it
+with `secret.type`: `aws` for session credentials Box signs with, or `token` for an access token
+Box attaches. The type is explicit so that a reader of `box.toml` sees how each secret is used, and
+so that AWS is not a special case that a route gets by saying nothing. A route with no type signs
+as `aws` and warns for now, and a later release requires the key. The startup preflight checks each
+declared type against the kind credsd lists, and a mismatch stops the box.
+
+The type also lets Box settle a route without the daemon. When the configuration loads, Box decides
+which keys the route accepts, which `secret.env` variable the composed environment holds, and what
+the stored record says. The vault mints the placeholder later, when it opens after the preflight.
+
+**Rejected.** Inferring the type from the daemon's reply: a route's keys and stored record would
+depend on what credsd holds when the box starts, and `box.toml` could not be checked without the
+daemon. Inferring it from the other keys, such as `secret.env` for a token: the kind becomes a side
+effect of unrelated keys, and it fails when credsd adds a third kind. Keeping `aws` as the
+permanent default for a route with no type: AWS stays a special case.
+
+**Cost.** An operator states what credsd already knows. An existing AWS route warns until it names
+its type, and a record that names it moves to version 43.
+
+<a id="a-credsd-token-is-read-at-startup-and-near-its-expiry"></a>
+<a id="a-credsd-token-is-read-once-at-startup"></a>
+### A credsd token is read at startup and again near its expiry
+
+A token route reads its access token when the vault opens, before the workload starts. If the daemon
+names an expiry, the first request near or past it reads the token again, and the workload keeps
+the same placeholder. The daemon issues tokens; Box only asks for the current one. A token with no
+expiry is held for the run, as an `env://` route or a secret source holds its secret. Routes that
+name one token under one placeholder variable share one read and one refresh, and two variables
+for one token are allowed, as they are for a declared secret source, with one read each.
+
+**Rejected.** Reading the token once and holding it for the run: a long-running agent outlives a
+short-lived token, such as an OAuth client-credentials token, even when the daemon has a fresh one.
+Fetching the token on each request: it puts the daemon on every request's path.
+
+**Cost.** Redaction must follow a changing value, so each response is scrubbed with the token its
+request carried, and a library caller with an expiring token must attach through
+`Vault::attach_with_redactor`. A failed refresh serves the old token until it expires, and after that refuses
+requests until a later refresh succeeds. Refreshes after a failure back off, so a daemon that has
+just recovered can wait up to 10 seconds for the next read.
+
 ## Telemetry
 
 <a id="one-collector-per-box-in-the-trusted-process"></a>
@@ -2835,14 +2899,16 @@ prints the count once, on one stderr line, when the run ends. Each failed export
 line, with its cause, only when `STRANDS_BOX_TELEMETRY_DEBUG` is set, because a vendor that is down
 would print a line on each export interval. A relayed agent span does not take part in the shutdown
 drain, so a shutdown can lose one in flight; a refusal cannot be lost that way. A record that the SDK's own
-queue refuses is not counted. Every exit runs the same drain. A box that fails before its workload
+queue refuses is counted and reported, but not kept. Every exit runs the same drain. A box that fails before its workload
 starts therefore still records its stop.
 
 <a id="the-effective-decision-is-the-canonical-record"></a>
 ### The effective decision from the enforcement point is the canonical record
 
 The enforcement point submits one record after all policy gates and deny-only floors finish. It
-records a permit before starting the effect, or a denial before returning the refusal. The box does
+records a permit before starting the effect, or a denial before returning the refusal; in
+[log-only mode](#log-only-mode-turns-only-a-recorded-policy-denial-into-an-allow) a policy denial
+it let through is recorded as a denial, marked unenforced, before the effect starts. The box does
 not record the raw engine verdict, because a floor can refuse what policy permitted and a bootstrap
 pass can permit what policy denied. The record names every policy that determined it, in
 `strands.box.policy.determining.ids`, and a cause in `strands.box.policy.cause`, one of `permitted`,

@@ -126,7 +126,7 @@ secret.ref = "aws://my-profile"
 | `langfuse` | spans | `secret.ref`, and `destination` for a region or a self-hosted Langfuse |
 | `langsmith` | spans | `secret.ref`, and optionally `project` and `destination` |
 | `cloudwatch_logs` | log records | `region`, `log_group`, `log_stream`, and an `aws://` or `credsd://` `secret.ref` |
-| `cloudwatch_traces` | spans | `region`, and an `aws://` or `credsd://` `secret.ref` |
+| `cloudwatch_traces` | spans | `region`, an `aws://` or `credsd://` `secret.ref`, and optionally `log_group` and `log_stream` together |
 
 A vendor that takes only spans is sent no log or metric batch. That is the one exception to the rule
 that the workload's log records and metrics reach every target.
@@ -136,7 +136,7 @@ that the workload's log records and metrics reach every target.
 ### The credential
 
 `secret.ref` names where the box reads the key: `env://NAME` or `secret://NAME` for a variable in the
-environment of `strands-box run`, `aws://PROFILE` or `credsd://ENVIRONMENT` for a SigV4 signature, or
+environment of `strands-box run`, `aws://PROFILE` or `credsd://NAME` for a SigV4 signature, or
 a reference in a scheme that a [`[secret-source.<scheme>]`](config.md#secret-sourcescheme) table
 declares. The box holds the key in a vault of its own for each target, and attaches it on each
 request. A literal key is refused, and so is a `file://` reference. An `op://` reference is refused
@@ -156,7 +156,7 @@ credential it attached from that answer, so an endpoint that echoes a refused ke
 key in your logs:
 
 ```text
-strands-box: telemetry export failed: https://cloud.langfuse.com/api/public/otel/v1/traces answered 401 Unauthorized: ...
+telemetry: warning[T0102]: telemetry export failed: https://cloud.langfuse.com/api/public/otel/v1/traces answered 401 Unauthorized: ...
 ```
 
 ## The workload's own signals
@@ -177,6 +177,9 @@ Box binds one loopback port for the workload and sets three variables in its env
 
 Box owns every name that begins with `OTEL_EXPORTER_OTLP_`, so `[agent] env` may not set one. The
 receiver answers `/v1/traces`, `/v1/logs`, and `/v1/metrics`, and answers `404` on every other route.
+It relays one payload at a time. It answers a payload that arrives during a relay with `503` and
+`Retry-After: 2`. An exporter that retries, as the OpenTelemetry Python and JavaScript OTLP/HTTP
+exporters do, sends that payload again.
 
 The exporter switches belong to the workload, so write them in `[agent] env`:
 
@@ -217,6 +220,17 @@ log record's `event_name` field is `strands.box.policy.decision`, and the scope 
 
 `strands.box.policy.verdict` holds `deny` or `permit`. `strands.box.policy.cause` holds one of six
 values: `permitted`, `forbidden`, `no_match`, `policy_pending`, `internal_fault`, and `enforcement`.
+
+In [log-only mode](policy.md#log-only-mode), a denial that Box let through keeps `verdict = deny` and
+the policy's own cause and rules, and also carries `strands.box.policy.enforced = false`. The run's
+first such denial also carries `strands.box.policy.first_flip = true`, because later decisions can
+differ from what an enforcing run would decide. `strands.box.policy.would_deny.ids` lists every
+rule that would have denied the action, across all its steps and gates, in the order decided; a
+missing `permit` appears as `<default-deny>`. A record Box applied carries `would_deny.ids` too
+when a step log-only let through came before what really blocked the action, such as the kernel or
+a floor, so a trial still finds that rule. An applied record never carries `enforced` or
+`first_flip`, so `verdict == "deny"` finds every would-deny, and `enforced` separates them from real
+blocks.
 
 A record whose cause is `internal_fault` also carries the key `error.type`, with the value
 `strands.box.policy.evaluation_error`.
@@ -326,11 +340,14 @@ A control-plane record states one change to the authority this box holds. The sc
 | `strands.box.control.subject` | what the operation was about |
 | `strands.box.control.reason` | why a refusal happened |
 | `strands.box.control.detail` | further text the operation carries |
+| `strands.box.control.enforcement` | on `policy_installed`, how the policy's verdicts apply: `enforce` or `log_only` |
 
 A `workload_started` record states that the box finished its setup and the workload is running inside
-its containment. The box writes `box_started` before it installs the policy and builds the sandbox, and
+its containment. The box writes `box_started` before it records `policy_installed` and builds the sandbox, and
 `workload_started` once the workload's `exec` succeeds. The subject is the box's name. A run whose
 containment or `exec` fails has no `workload_started` record, and its `box_stopped` is `refused`.
+
+The first run of a box directory installs the policy in the history before it opens the collector. When that run stops before the collector opens, no `policy_installed` record names the install. The next run records `policy_installed` for the policy that it installs.
 
 A `secret_fetched` record states one read of a secret through a
 [declared secret source](config.md#secret-sourcescheme), when the box starts. The subject is the
@@ -403,7 +420,8 @@ A telemetry error stops the run before the workload starts, so the agent never r
 the reason on stderr and exits `1`.
 
 Exit `1` alone does not prove that Box refused, because a workload is free to exit `1` as well. The
-message does: Box prefixes every line it prints with `strands-box:`.
+message does: a telemetry refusal reads `telemetry: error[T0103]: ...`. See
+[message codes](message-codes.md).
 
 | What the operator sees | Cause |
 |---|---|
@@ -415,6 +433,7 @@ message does: Box prefixes every line it prints with `strands-box:`.
 | ``a `<kind>` target sets `<key>` itself, so leave it out`` | A vendor kind names a key it sets. |
 | `` `<key>` does not apply to a `<kind>` target `` | A key belongs to another kind. |
 | ``a `cloudwatch_logs` target needs `log_group` and `log_stream` `` | A CloudWatch Logs target names no group or stream. |
+| ``a `cloudwatch_traces` target names `log_group` and `log_stream` together, or neither`` | A CloudWatch traces target names one of the two without the other. |
 | ``needs `region`, an AWS region such as `us-west-2` `` | A CloudWatch target names no region, or an invalid one. |
 | `` `secret.ref` names no scheme this box reads `` | The reference is a literal value, or its scheme is not `env://`, `secret://`, `aws://`, `credsd://`, or a [declared scheme](config.md#secret-sourcescheme). A declared scheme with nothing after `://` is refused in the same way. |
 | `its destination is neither https nor loopback` | A credential would cross the network in the clear. |
@@ -424,18 +443,26 @@ message does: Box prefixes every line it prints with `strands-box:`.
 Each message names the table it came from.
 
 A target that fails while the box runs loses the record, and Box does not retry. When the run ends,
-Box prints one line on stderr if an export to a configured target failed, or if the final export did
-not finish in time:
+Box prints one line on stderr if any of these happened:
+
+- The telemetry queue was full and refused a record, or a record was still queued when the final
+  export stopped. This count is records, counted once for each target that missed them: a record
+  that two targets missed counts twice.
+- An export to a configured target failed. This count is exports, not records: one export can carry
+  many records.
+- The final export did not finish in time.
 
 ```text
-strands-box: warning: telemetry records were lost: 2 exports to the configured targets failed
+telemetry: warning[T0101]: telemetry records were lost: 441 records were dropped before export to the configured targets
+telemetry: warning[T0101]: telemetry records were lost: 2 exports to the configured targets failed
 ```
 
-The count is exports, not records: one export can carry many records. The run's exit code does not
-change. The line does not cover everything that can be lost: a record that the telemetry queue
-refuses when it is full, an agent payload that Box refuses, a batch that a slow target does not
-accept before its export deadline while the box runs, and a relayed payload still in flight at
-shutdown are not counted. So the absence of this line does not prove that nothing was lost.
+When more than one cause applies, the line names each of them. The run's exit code does not change.
+
+The line does not cover everything that can be lost. It does not count an agent payload that Box
+refuses, a batch that a slow target does not accept before its export deadline while the box runs,
+or a relayed payload still in flight at shutdown. So the absence of this line does not prove that
+nothing was lost.
 
 Set `STRANDS_BOX_TELEMETRY_DEBUG` to also print each failed export as it happens, with its cause. See
 [Failed sends](#failed-sends).
