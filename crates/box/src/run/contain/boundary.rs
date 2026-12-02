@@ -1602,7 +1602,7 @@ pub(crate) mod environment {
     pub(crate) const WORKLOAD_USER: &str = "strands-box";
 
     /// The proxy routing Core sets. Yarn 2 and later read only the `YARN_` names.
-    pub(crate) const PROXY_NAMES: [&str; 6] = [
+    const PROXY_NAMES: [&str; 6] = [
         "HTTP_PROXY",
         "HTTPS_PROXY",
         "http_proxy",
@@ -3108,7 +3108,14 @@ mod tests {
         );
         let environment = environment_of(&leaf);
         let proxy = format!("http://127.0.0.1:{}", fixture.attachment.proxy_port);
-        for name in environment::PROXY_NAMES {
+        for name in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "YARN_HTTP_PROXY",
+            "YARN_HTTPS_PROXY",
+        ] {
             assert_eq!(environment.get(name), Some(&proxy), "{name}");
         }
         assert_eq!(environment["NODE_USE_ENV_PROXY"], "1");
