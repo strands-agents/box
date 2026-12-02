@@ -9,8 +9,8 @@ use std::time::{Instant, SystemTime};
 use chrono::{DateTime, Utc};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use strands_box_cli::{
-    Cleaned, CreatedProfile, Error, HeldBoxes, Launch, Launcher, NewProfile, OutputFormat,
-    Preparation, RecordsOptions, Report, Terminal, is_profile_path, json_line, validate_name,
+    CreatedProfile, Error, HeldBoxes, Launch, Launcher, NewProfile, OutputFormat, Preparation,
+    RecordsOptions, Report, Terminal, is_profile_path, json_line, validate_name,
 };
 use strands_box_cli_telemetry::{
     COMPLETION_BUDGET, ExitOutcome, Invocation, LaunchOutcome, Session,
@@ -32,7 +32,8 @@ Examples:
   box run claude            Start the claude profile in this folder
   box profile create        Pick an agent and set up a profile
   box profile list          See your profiles and starters
-  box runs list             See saved box runs"
+  box runs list             See saved box runs
+  box explain B0102         Explain a code in a Box message"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -68,24 +69,6 @@ Tip: Create a new profile with {}.", styled(true, Report::ACCENT, "box profile c
         #[arg(last = true)]
         args: Vec<OsString>,
     },
-    /// Remove saved boxes and their records. A box that is still running is kept.
-    #[command(after_help = "Examples:
-  box clean <BOX_ID>   Remove one saved box
-  box clean --all      Remove every saved box
-
-Find box IDs with box runs list. Profiles and storage are kept.")]
-    #[command(group = clap::ArgGroup::new("target").required(true).args(["box_id", "all"]))]
-    Clean {
-        /// The box to remove, from `box runs list`.
-        #[arg(value_name = "BOX_ID")]
-        box_id: Option<String>,
-        /// Remove every saved box that is not running.
-        #[arg(long)]
-        all: bool,
-        /// Remove without asking first.
-        #[arg(long)]
-        no_ask: bool,
-    },
     /// Inspect saved box runs.
     Runs {
         #[command(subcommand)]
@@ -114,6 +97,18 @@ Examples:
     Telemetry {
         #[command(subcommand)]
         command: TelemetryCommand,
+    },
+    /// Show what a Box message code means and what to do about it.
+    #[command(after_help = "Examples:
+  box explain B0102                 Explain strands-box: error[B0102]
+  box explain P0201 --format json   Print the explanation as JSON")]
+    Explain {
+        /// The code in a message such as `policy: warning[P0201]: ...`.
+        #[arg(value_parser = parse_code)]
+        code: String,
+        /// Print text or one JSON object.
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
     },
 }
 
@@ -470,15 +465,25 @@ fn main() -> ExitCode {
             .expect("parsed subcommand belongs to the command");
         selected = matches;
     }
+    if let Command::Explain { code, format } = &cli.command {
+        let explained = strands_box_cli::explain(code, *format, &mut std::io::stdout().lock());
+        return finish(
+            match explained {
+                Err(Error::ExplainOutput { source })
+                    if source.kind() == std::io::ErrorKind::BrokenPipe =>
+                {
+                    Ok(ExitCode::SUCCESS)
+                }
+                result => result.map(|()| ExitCode::SUCCESS),
+            },
+            context,
+        );
+    }
     if let Err(error) = strands_box_cli::check_box_home() {
         return finish(Err(error), context);
     }
     let result = match cli.command {
-        Command::Clean {
-            box_id,
-            all: _,
-            no_ask,
-        } => clean(box_id.as_deref(), no_ask).map(|()| None),
+        Command::Explain { .. } => unreachable!("explained above"),
         Command::Run {
             profile,
             box_id,
@@ -640,6 +645,18 @@ fn list_runs(profile: Option<&str>, format: OutputFormat) -> Result<(), Error> {
             Ok(())
         }
         result => result,
+    }
+}
+
+fn parse_code(value: &str) -> Result<String, String> {
+    let bytes = value.as_bytes();
+    if bytes.len() == 5
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1..].iter().all(u8::is_ascii_digit)
+    {
+        Ok(value.to_ascii_uppercase())
+    } else {
+        Err("a code is a letter and four digits, such as P0201".to_owned())
     }
 }
 
@@ -1355,51 +1372,6 @@ fn list(output: &mut dyn Write) -> Result<(), Error> {
         );
     }
     Ok(())
-}
-
-fn clean(box_id: Option<&str>, no_ask: bool) -> Result<(), Error> {
-    let launcher = Launcher::from_host();
-    let root = launcher.runs_root();
-    if let Some(id) = box_id {
-        launcher.find_run(id)?;
-        ask(no_ask, &format!("Remove box {id} and its records?"))?;
-        launcher.remove_run(id)?;
-        eprintln!("box: removed box {id} from {}", root.display());
-        return Ok(());
-    }
-    let found = launcher.runs()?.len();
-    if found == 0 {
-        eprintln!("box: no saved boxes in {}", root.display());
-        return Ok(());
-    }
-    ask(
-        no_ask,
-        &format!(
-            "Remove {} and {} records? A box that is still running is kept.",
-            boxes(found),
-            if found == 1 { "its" } else { "their" }
-        ),
-    )?;
-    let mut cleaned = Cleaned::default();
-    let result = launcher.remove_runs(&mut cleaned);
-    eprintln!(
-        "box: removed {} from {}",
-        boxes(cleaned.removed),
-        root.display()
-    );
-    if !cleaned.running.is_empty() {
-        eprintln!(
-            "box: kept {} that {} still running: {}",
-            boxes(cleaned.running.len()),
-            if cleaned.running.len() == 1 {
-                "is"
-            } else {
-                "are"
-            },
-            cleaned.running.join(", ")
-        );
-    }
-    result
 }
 
 fn profile_clean_box(names: &[String], id: &str, no_ask: bool) -> Result<(), Error> {

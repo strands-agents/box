@@ -197,6 +197,10 @@ fn a_dnf_install_reads_named_folders_of_usr_and_npm_runs_the_node_its_line_names
         strings(&npm["filesystem"]["read"]),
         [
             project,
+            npm["env"]["npm_config_cache"]
+                .as_str()
+                .expect("npm's cache in its storage")
+                .to_string(),
             text(&trees.path("usr/lib/nodejs20/lib/node_modules")),
             scratch("npm"),
             text(&bin),
@@ -295,11 +299,17 @@ fn homebrew_support_follows_the_executable_and_needs_no_prefix_input() {
         ],
         "{node}"
     );
-    let hosts: Vec<String> = Path::new("/private/etc/hosts")
+    let shell = Path::new("/bin")
         .canonicalize()
-        .ok()
-        .iter()
-        .map(|path| text(path))
+        .expect("the /bin folder")
+        .join("sh");
+    let hosts: Vec<String> = std::iter::once(text(&shell))
+        .chain(
+            Path::new("/private/etc/hosts")
+                .canonicalize()
+                .ok()
+                .map(|path| text(&path)),
+        )
         .collect();
     assert_eq!(
         node["filesystem"]
@@ -373,7 +383,7 @@ mod installation_grants {
         let profile = home.join(".strands/box/profiles/test/profile.toml");
         let box_dir = home.join(".strands/box/r/test/box");
         let storage = home.join(".strands/box/storage/test");
-        crate::profile::Profile::parse(text, &profile)
+        crate::profile::Profile::parse(text, &profile, crate::VERSION)
             .expect("a profile")
             .resolve(
                 None,
@@ -393,6 +403,7 @@ mod installation_grants {
                     box_dir: &box_dir,
                     storage: &storage,
                     os: "macos",
+                    arch: "aarch64",
                     tool_cache: None,
                     packs: None,
                 },

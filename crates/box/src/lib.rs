@@ -25,10 +25,15 @@ use command::cli::{Cli, Command, PolicyCommand};
 
 pub use policy::{Finding, Location, Policy, PolicyCheck, RuleRef};
 pub use run::decisions::{
-    PolicyDecision, PolicyDecisionReceiver, PolicyDecisionSender, policy_decisions,
+    DecisionEnforcement, PolicyDecision, PolicyDecisionReceiver, PolicyDecisionSender,
+    policy_decisions,
 };
+pub use run::events::{RunEvent, RunEventReceiver, RunEventSender, run_events};
 
 static STARTED: AtomicBool = AtomicBool::new(false);
+
+/// The voice of every message this crate writes with `diagnostics::diag!`.
+const DIAGNOSTIC_SOURCE: ::diagnostics::Source = ::diagnostics::Source::StrandsBox;
 
 /// Optional terminal attachment and host initialization for one run.
 #[derive(Default)]
@@ -43,6 +48,9 @@ pub struct RunOptions<'a> {
     /// The channel that receives each policy decision of the run as it is made; a full channel
     /// drops the decision rather than delay it.
     pub policy_decisions: Option<PolicyDecisionSender>,
+    /// The channel that receives what happens to the run, such as the kind of a failure of the
+    /// box itself; no event is ever dropped.
+    pub events: Option<RunEventSender>,
 }
 
 /// Run the existing Box command with a configuration.
@@ -53,11 +61,16 @@ pub fn run(config: PathBuf, workload: Vec<OsString>, options: RunOptions<'_>) ->
         let error = error::ConfigError::SuppliedIdentity {
             found: found.to_string(),
         };
-        eprintln!("strands-box: error: {error}");
+        ::diagnostics::diag!({ error.code() }, "{error}");
+        refuse(options.events.as_ref(), error.code());
         return ExitCode::FAILURE;
     }
     if STARTED.swap(true, Ordering::SeqCst) {
-        eprintln!("strands-box: refusing to run: this process already attempted to run a box");
+        ::diagnostics::diag!(
+            B0106,
+            "refusing to run: this process already attempted to run a box"
+        );
+        refuse(options.events.as_ref(), ::diagnostics::Code::B0106.into());
         return ExitCode::FAILURE;
     }
 
@@ -67,6 +80,14 @@ pub fn run(config: PathBuf, workload: Vec<OsString>, options: RunOptions<'_>) ->
         },
         options,
     )
+}
+
+/// Tell the caller's channel, if it gave one, the code of the box's own failure, as its stderr
+/// line prints it.
+pub(crate) fn refuse(events: Option<&RunEventSender>, code: ::diagnostics::Kind) {
+    if let Some(events) = events {
+        events.send(RunEvent::Refused { code });
+    }
 }
 
 /// Replace the running box's authored policies with the supplied text.

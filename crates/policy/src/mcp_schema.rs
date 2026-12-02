@@ -3,6 +3,7 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
+    fmt,
 };
 
 use cedar_policy::{Schema, SchemaFragment};
@@ -13,6 +14,9 @@ use crate::schema::{SCHEMA_SRC, cedar_identifier, mcp_action_namespace};
 
 const SCHEMA_STUB: &str = include_str!("../schema/mcp.cedarschema");
 const SCHEMA_STUB_NAMESPACE: &str = "Server";
+
+/// A generated record whose undeclared input fields are opaque to policy.
+pub(crate) const OPEN_RECORD_ANNOTATION: &str = "box_open_record";
 
 #[derive(Debug)]
 struct GeneratedShape {
@@ -115,11 +119,7 @@ pub fn generate_mcp_schema(server: &str, tools_list: &str) -> Result<String, Mcp
 /// `outputSchema` when none fails alone; `None` when no tool declares one.
 fn without_unreadable_outputs(server: &str, tools_list: &str) -> Option<String> {
     let mut response = serde_json::from_str::<serde_json::Value>(tools_list).ok()?;
-    let pointer = if response.pointer("/result/tools").is_some() {
-        "/result/tools"
-    } else {
-        "/tools"
-    };
+    let pointer = tools_pointer(&response);
     let tools = response
         .pointer_mut(pointer)
         .and_then(serde_json::Value::as_array_mut)?;
@@ -149,6 +149,140 @@ fn without_unreadable_outputs(server: &str, tools_list: &str) -> Option<String> 
     removed.then(|| response.to_string())
 }
 
+/// One MCP tool that Box leaves out of its server's schema, because the tool's own schema does not
+/// generate or does not compose with the Box schema.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OmittedTool {
+    /// The declared server name.
+    pub server: String,
+    /// The tool name, as the server lists it.
+    pub tool: String,
+    /// Why the tool's schema does not generate or compose.
+    pub reason: String,
+}
+
+impl fmt::Display for OmittedTool {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "MCP server {:?} tool {:?} is left out, and its calls are refused: {}",
+            self.server, self.tool, self.reason
+        )
+    }
+}
+
+/// [`generate_mcp_schema`], leaving out each tool whose schema does not generate and compose with
+/// the Box entity types alone, or refusing the server with the whole list's error when nothing or
+/// everything fails alone or the remaining tools still fail together.
+pub fn generate_mcp_schema_with_omissions(
+    server: &str,
+    tools_list: &str,
+) -> Result<(String, Vec<OmittedTool>), McpSchemaError> {
+    let error = match schema_with_box_entities(server, tools_list) {
+        Ok(schema) => return Ok((schema, Vec::new())),
+        Err(error) => error,
+    };
+    let Ok(mut response) = serde_json::from_str::<serde_json::Value>(tools_list) else {
+        return Err(error);
+    };
+    let pointer = tools_pointer(&response);
+    let Some(tools) = response
+        .pointer_mut(pointer)
+        .and_then(serde_json::Value::as_array_mut)
+        .map(std::mem::take)
+    else {
+        return Err(error);
+    };
+    let mut kept = Vec::with_capacity(tools.len());
+    let mut omitted = Vec::new();
+    let mut names = BTreeSet::new();
+    for tool in tools {
+        let Some(name) = tool.get("name").and_then(serde_json::Value::as_str) else {
+            return Err(error);
+        };
+        let name = name.to_string();
+        // A name listed twice is ambiguous, so the server is refused as it is without omissions.
+        if !names.insert(name.clone()) {
+            return Err(error);
+        }
+        let slot = response
+            .pointer_mut(pointer)
+            .expect("the tools array was just read");
+        *slot = serde_json::Value::Array(vec![tool]);
+        let alone = schema_with_box_entities(server, &response.to_string());
+        let slot = response
+            .pointer_mut(pointer)
+            .expect("the tools array was just written");
+        let tool = std::mem::take(slot);
+        let serde_json::Value::Array(mut tool) = tool else {
+            unreachable!("the slot holds the array written above")
+        };
+        let tool = tool.pop().expect("the array holds the one tool");
+        match alone {
+            Ok(_) => kept.push(tool),
+            Err(refusal) => omitted.push(OmittedTool {
+                server: server.to_string(),
+                tool: name,
+                reason: refusal_reason(&refusal),
+            }),
+        }
+    }
+    if omitted.is_empty() || kept.is_empty() {
+        return Err(error);
+    }
+    *response
+        .pointer_mut(pointer)
+        .expect("the tools array was just read") = serde_json::Value::Array(kept);
+    let schema = schema_with_box_entities(server, &response.to_string()).map_err(|_| error)?;
+    Ok((schema, omitted))
+}
+
+/// [`generate_mcp_schema`], refused unless the schema of a list with a `$ref` also composes with
+/// `Box::Agent` and `Box::Resource`, the only Box types a server schema names.
+fn schema_with_box_entities(server: &str, tools_list: &str) -> Result<String, McpSchemaError> {
+    const BOX_ENTITIES: &str = "namespace Box { entity Agent; entity Resource; }";
+    let schema = generate_mcp_schema(server, tools_list)?;
+    // Only a `$ref` can make a type cycle, the failure that generation alone misses. A list
+    // without one skips this composition, which `stage_mcp_schema` repeats with the Box schema.
+    if !tools_list.contains("\"$ref\"") {
+        return Ok(schema);
+    }
+    let composition = |source: &str| McpSchemaError::Composition {
+        reason: source.to_string(),
+    };
+    let fragments = [BOX_ENTITIES, schema.as_str()]
+        .into_iter()
+        .map(|source| {
+            SchemaFragment::from_cedarschema_str(source)
+                .map(|(fragment, _)| fragment)
+                .map_err(|error| composition(&error.to_string()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Schema::from_schema_fragments(fragments).map_err(|error| composition(&error.to_string()))?;
+    Ok(schema)
+}
+
+/// The JSON Pointer to the tools array of a tools/list response or result.
+fn tools_pointer(response: &serde_json::Value) -> &'static str {
+    if response.pointer("/result/tools").is_some() {
+        "/result/tools"
+    } else {
+        "/tools"
+    }
+}
+
+/// The refusal of `error` without the server name that [`OmittedTool`] already states.
+fn refusal_reason(error: &McpSchemaError) -> String {
+    match error {
+        McpSchemaError::Description { reason, .. }
+        | McpSchemaError::Generate { reason, .. }
+        | McpSchemaError::Render { reason, .. }
+        | McpSchemaError::Composition { reason } => reason.clone(),
+        McpSchemaError::GeneratedShape { reason, .. } => (*reason).to_string(),
+        other => other.to_string(),
+    }
+}
+
 /// [`generate_mcp_schema`] for one tools/list response, with no retry.
 fn generate_from_tools(server: &str, tools_list: &str) -> Result<String, McpSchemaError> {
     refuse_reserved_namespace(server)?;
@@ -158,8 +292,19 @@ fn generate_from_tools(server: &str, tools_list: &str) -> Result<String, McpSche
     // *entity* and a JSON `number` to an opaque `Number` entity — neither of which the raw value a
     // tool call carries can satisfy, so the request fails schema conformance. See `lower_arg_types`.
     let tools_with_output = tools_declaring_output(tools_list);
-    let compatible_tools_list = make_unsupported_schema_references_opaque(tools_list);
+    let compatible_tools_list =
+        make_unsupported_schema_references_opaque(tools_list).map_err(|reason| {
+            McpSchemaError::Generate {
+                server: server.to_string(),
+                reason: reason.to_string(),
+            }
+        })?;
     let tools_list = lower_arg_types(&compatible_tools_list);
+    let (tools_list, open_record_marker) =
+        mark_open_records(&tools_list).map_err(|reason| McpSchemaError::Generate {
+            server: server.to_string(),
+            reason: reason.to_string(),
+        })?;
     let (tools_list, argument_names) = identify_arguments(&tools_list);
     let description = ServerDescription::from_json_str(&tools_list).map_err(|source| {
         McpSchemaError::Description {
@@ -274,6 +419,7 @@ fn generate_from_tools(server: &str, tools_list: &str) -> Result<String, McpSche
                 reason,
             }
         })?;
+        annotate_open_records(&mut definition_value, &open_record_marker);
         finish_namespace(
             &mut definition_value,
             &server_namespace,
@@ -613,6 +759,150 @@ fn lower_arg_types(tools_list: &str) -> String {
     value.to_string()
 }
 
+/// Carry input object openness through the generator with a collision-free temporary property.
+fn mark_open_records(tools_list: &str) -> Result<(String, String), &'static str> {
+    let Ok(mut response) = serde_json::from_str::<serde_json::Value>(tools_list) else {
+        return Ok((tools_list.to_string(), String::new()));
+    };
+    let mut taken = BTreeSet::new();
+    collect_property_names(&response, &mut taken);
+    let mut marker = "boxOpenRecord".to_string();
+    while taken.contains(&marker) {
+        marker.push('_');
+    }
+    fn mark(schema: &mut serde_json::Value, marker: &str, root: bool) -> Result<(), &'static str> {
+        if root && let Some(wrapped) = schema.get_mut("json") {
+            return mark(wrapped, marker, true);
+        }
+        let Some(object) = schema.as_object_mut() else {
+            return Ok(());
+        };
+        // The SDK ignores sibling constraints on these wrappers, so projection could open them.
+        if !root
+            && !object.contains_key("type")
+            && object.get("additionalProperties") == Some(&serde_json::Value::Bool(false))
+            && ["$ref", "anyOf", "oneOf"]
+                .iter()
+                .any(|key| object.contains_key(*key))
+        {
+            return Err(
+                "additionalProperties: false on an untyped $ref, anyOf, or oneOf wrapper is \
+                 unsupported; put the restriction on the object schema",
+            );
+        }
+        let is_object = root
+            || object.get("type").is_some_and(|ty| {
+                ty == "object"
+                    || ty
+                        .as_array()
+                        .is_some_and(|types| types.iter().any(|ty| ty == "object"))
+            });
+        if is_object && object.get("additionalProperties") != Some(&serde_json::Value::Bool(false))
+        {
+            // Dynamic keys cannot be named by typed policy; their declared siblings still can.
+            if object
+                .get("additionalProperties")
+                .is_some_and(serde_json::Value::is_object)
+            {
+                object.remove("additionalProperties");
+            }
+            if let Some(properties) = object
+                .entry("properties")
+                .or_insert_with(|| serde_json::json!({}))
+                .as_object_mut()
+            {
+                properties.insert(marker.to_string(), serde_json::json!({"type": "boolean"}));
+            }
+        }
+        for (key, child) in object.iter_mut() {
+            match key.as_str() {
+                "properties" | "$defs" => {
+                    if let Some(schemas) = child.as_object_mut() {
+                        for schema in schemas.values_mut() {
+                            mark(schema, marker, false)?;
+                        }
+                    }
+                }
+                _ if SCHEMA_KEYWORDS.contains(&key.as_str()) => {
+                    if let Some(schemas) = child.as_array_mut() {
+                        for schema in schemas {
+                            mark(schema, marker, false)?;
+                        }
+                    } else {
+                        mark(child, marker, false)?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+    let tools = match &mut response {
+        serde_json::Value::Object(object) => match object.get_mut("result") {
+            Some(serde_json::Value::Object(result)) => {
+                if let Some(definitions) = result
+                    .get_mut("$defs")
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    for schema in definitions.values_mut() {
+                        mark(schema, &marker, false)?;
+                    }
+                }
+                result
+                    .get_mut("tools")
+                    .and_then(serde_json::Value::as_array_mut)
+                    .map(|tools| tools.iter_mut().collect::<Vec<_>>())
+                    .unwrap_or_default()
+            }
+            Some(_) => Vec::new(),
+            None => vec![&mut response],
+        },
+        serde_json::Value::Array(tools) => tools.iter_mut().collect(),
+        _ => Vec::new(),
+    };
+    for tool in tools {
+        let Some(tool) = tool.as_object_mut() else {
+            continue;
+        };
+        let input = if tool.contains_key("parameters") {
+            "parameters"
+        } else {
+            "inputSchema"
+        };
+        if let Some(schema) = tool.get_mut(input) {
+            mark(schema, &marker, true)?;
+        }
+        if let Some(definitions) = tool
+            .get_mut("$defs")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            for schema in definitions.values_mut() {
+                mark(schema, &marker, false)?;
+            }
+        }
+    }
+    Ok((response.to_string(), marker))
+}
+
+/// Replace the generator-only property with metadata on each open record's common type.
+fn annotate_open_records(namespace: &mut serde_json::Value, marker: &str) {
+    let Some(types) = namespace
+        .get_mut("commonTypes")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return;
+    };
+    for ty in types.values_mut() {
+        if ty
+            .get_mut("attributes")
+            .and_then(serde_json::Value::as_object_mut)
+            .is_some_and(|attributes| attributes.remove(marker).is_some())
+        {
+            ty["annotations"] = serde_json::json!({OPEN_RECORD_ANNOTATION: "true"});
+        }
+    }
+}
+
 /// Recursively lower schema nodes: remove `enum`, and lower each `type` to base types.
 fn lower_schema_node(value: &mut serde_json::Value) {
     match value {
@@ -934,14 +1224,100 @@ pub fn compose_action_schema(generated: &[(&str, &str)]) -> Result<String, McpSc
     crate::ToolGrammars::default().compose_action_schema(generated)
 }
 
-fn make_unsupported_schema_references_opaque(tools_list: &str) -> Cow<'_, str> {
+fn make_unsupported_schema_references_opaque(
+    tools_list: &str,
+) -> Result<Cow<'_, str>, &'static str> {
     let Ok(mut response) = serde_json::from_str::<serde_json::Value>(tools_list) else {
-        return Cow::Borrowed(tools_list);
+        return Ok(Cow::Borrowed(tools_list));
     };
-    if !make_unsupported_schema_references_opaque_in(&mut response) {
-        return Cow::Borrowed(tools_list);
+    let tools = match &response {
+        serde_json::Value::Array(tools) => tools.iter().collect::<Vec<_>>(),
+        serde_json::Value::Object(object) => match object.get("result") {
+            Some(result) => result
+                .get("tools")
+                .and_then(serde_json::Value::as_array)
+                .map(|tools| tools.iter().collect())
+                .unwrap_or_default(),
+            None => vec![&response],
+        },
+        _ => Vec::new(),
+    };
+    for tool in tools {
+        let Some(input) = tool.get("parameters").or_else(|| tool.get("inputSchema")) else {
+            continue;
+        };
+        let input = input.get("json").unwrap_or(input);
+        // The SDK reads only root properties; refuse alternatives before a $ref can erase them.
+        if (input.get("anyOf").is_some() || input.get("oneOf").is_some())
+            && !root_union_preserves_fields(input)
+        {
+            return Err(
+                "root anyOf or oneOf uses unsupported alternatives; put the union in an \
+                 object property",
+            );
+        }
     }
-    Cow::Owned(response.to_string())
+    if !make_unsupported_schema_references_opaque_in(&mut response) {
+        return Ok(Cow::Borrowed(tools_list));
+    }
+    Ok(Cow::Owned(response.to_string()))
+}
+
+fn root_union_preserves_fields(input: &serde_json::Value) -> bool {
+    let Some(properties) = input
+        .get("properties")
+        .and_then(serde_json::Value::as_object)
+        .filter(|properties| !properties.is_empty())
+    else {
+        return false;
+    };
+    input.get("$ref").is_none()
+        && ["anyOf", "oneOf"].iter().all(|keyword| {
+            input.get(keyword).is_none_or(|alternatives| {
+                alternatives.as_array().is_some_and(|alternatives| {
+                    !alternatives.is_empty()
+                        && alternatives
+                            .iter()
+                            .all(|schema| is_constraint_only_schema(schema, Some(properties)))
+                })
+            })
+        })
+}
+
+fn is_constraint_only_schema(
+    schema: &serde_json::Value,
+    declared_properties: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> bool {
+    schema.as_object().is_some_and(|schema| {
+        schema
+            .iter()
+            .all(|(keyword, value)| match keyword.as_str() {
+                "required" | "minProperties" | "maxProperties" | "title" | "description"
+                | "$comment" | "const" | "enum" | "type" => true,
+                "not" => is_constraint_only_schema(value, declared_properties),
+                "properties" => value.as_object().is_some_and(|properties| {
+                    properties.iter().all(|(name, constraint)| {
+                        declared_properties
+                            .and_then(|properties| properties.get(name))
+                            .is_some_and(|declared| {
+                                // A reference or unknown type can hide sibling properties from the SDK.
+                                let nested = if declared.get("$ref").is_none()
+                                    && declared.get("type").and_then(serde_json::Value::as_str)
+                                        == Some("object")
+                                {
+                                    declared
+                                        .get("properties")
+                                        .and_then(serde_json::Value::as_object)
+                                } else {
+                                    None
+                                };
+                                is_constraint_only_schema(constraint, nested)
+                            })
+                    })
+                }),
+                _ => false,
+            })
+    })
 }
 
 fn make_unsupported_schema_references_opaque_in(value: &mut serde_json::Value) -> bool {
@@ -1332,6 +1708,143 @@ mod tests {
         }
     }
 
+    /// The four tools of #637: `get_zone` generates, and each other one fails in its own way.
+    const ONE_GOOD_THREE_BAD: &str = r##"{"result":{"tools":[
+        {"name":"get_zone","inputSchema":{"type":"object",
+            "properties":{"zone_id":{"type":"string"}}}},
+        {"name":"create_account","inputSchema":{"type":"object",
+            "properties":{"account":{"$ref":"#/$defs/create-account"}},
+            "$defs":{"create-account":{"type":"object"}}}},
+        {"name":"bulk_write","inputSchema":{"type":"object",
+            "$defs":{"rows":{"type":"array","items":{"type":"object"}}}}},
+        {"name":"validate_rule","inputSchema":{"type":"object",
+            "$defs":{"Group":{"type":"array","items":{"$ref":"#/$defs/Group"}}}}}
+    ]}}"##;
+
+    fn omitted_names(omitted: &[OmittedTool]) -> Vec<&str> {
+        omitted.iter().map(|tool| tool.tool.as_str()).collect()
+    }
+
+    #[test]
+    fn a_tool_whose_schema_does_not_generate_is_left_out_and_the_rest_compose() {
+        assert!(
+            generate_mcp_schema("repro", ONE_GOOD_THREE_BAD)
+                .and_then(|schema| validate_mcp_schema_composition(&[("repro", &schema)]))
+                .is_err(),
+            "the whole list does not generate and compose"
+        );
+        let (schema, omitted) = generate_mcp_schema_with_omissions("repro", ONE_GOOD_THREE_BAD)
+            .expect("the server generates without its bad tools");
+        assert_eq!(
+            omitted_names(&omitted),
+            ["create_account", "bulk_write", "validate_rule"]
+        );
+        assert!(schema.contains(r#"action "get_zone""#), "{schema}");
+        for tool in ["create_account", "bulk_write", "validate_rule"] {
+            assert!(!schema.contains(&format!("action \"{tool}\"")), "{schema}");
+        }
+        validate_mcp_schema_composition(&[("repro", &schema)])
+            .expect("the schema composes with the Box schema");
+    }
+
+    #[test]
+    fn each_left_out_tool_names_its_server_tool_and_reason() {
+        let (_, omitted) = generate_mcp_schema_with_omissions("repro", ONE_GOOD_THREE_BAD)
+            .expect("the server generates without its bad tools");
+        assert_eq!(
+            omitted[0].to_string(),
+            "MCP server \"repro\" tool \"create_account\" is left out, and its calls are \
+             refused: unexpected token `-`"
+        );
+        assert!(
+            omitted[2]
+                .reason
+                .contains("cycle in common type references"),
+            "a tool that fails only against the Box schema is left out too: {:?}",
+            omitted[2]
+        );
+    }
+
+    #[test]
+    fn a_list_that_generates_leaves_out_nothing_and_keeps_its_schema() {
+        let (schema, omitted) =
+            generate_mcp_schema_with_omissions("Tool", TOOLS).expect("the schema generates");
+        assert!(omitted.is_empty());
+        assert_eq!(
+            schema,
+            generate_mcp_schema("Tool", TOOLS).expect("the schema generates")
+        );
+    }
+
+    #[test]
+    fn a_server_definition_stays_available_to_a_tool_tried_alone() {
+        let tools = r##"{"result":{
+            "$defs":{"Zone":{"type":"object","properties":{"id":{"type":"string"}}}},
+            "tools":[
+                {"name":"get_zone","inputSchema":{"type":"object",
+                    "properties":{"zone":{"$ref":"#/$defs/Zone"}}}},
+                {"name":"create_account","inputSchema":{"type":"object",
+                    "$defs":{"create-account":{}}}}
+            ]}}"##;
+        let (schema, omitted) = generate_mcp_schema_with_omissions("repro", tools)
+            .expect("the server generates without its bad tool");
+        assert_eq!(omitted_names(&omitted), ["create_account"]);
+        assert!(schema.contains(r#"action "get_zone""#), "{schema}");
+    }
+
+    #[test]
+    fn a_server_that_lists_one_tool_twice_is_still_refused() {
+        let tools = r#"{"result":{"tools":[
+            {"name":"x","inputSchema":{"type":"object","properties":{"v":{"type":"string"}}}},
+            {"name":"x","inputSchema":{"type":"object","$defs":{"x-y":{}}}},
+            {"name":"y","inputSchema":{"type":"object"}}
+        ]}}"#;
+        let strict = generate_mcp_schema("repro", tools)
+            .expect_err("the strict schema is refused")
+            .to_string();
+        let lenient = generate_mcp_schema_with_omissions("repro", tools)
+            .expect_err("the duplicate still refuses the server")
+            .to_string();
+        assert_eq!(lenient, strict);
+    }
+
+    #[test]
+    fn a_server_is_still_refused_when_every_tool_fails_alone() {
+        let tools = r#"{"result":{"tools":[
+            {"name":"a","inputSchema":{"type":"object","$defs":{"a-b":{}}}},
+            {"name":"b","inputSchema":{"type":"object","$defs":{"c-d":{}}}}
+        ]}}"#;
+        let strict = generate_mcp_schema("repro", tools)
+            .expect_err("the strict schema is refused")
+            .to_string();
+        let lenient = generate_mcp_schema_with_omissions("repro", tools)
+            .expect_err("the server is still refused")
+            .to_string();
+        assert_eq!(lenient, strict);
+    }
+
+    #[test]
+    fn a_server_is_still_refused_when_the_kept_tools_do_not_generate_together() {
+        let tools = r#"{"result":{"tools":[
+            {"name":"bad","inputSchema":{"type":"object","$defs":{"a-b":{}}}},
+            {"name":"zone-id","inputSchema":{"type":"object"}},
+            {"name":"zone_id","inputSchema":{"type":"object"}}
+        ]}}"#;
+        for alone in ["zone-id", "zone_id"] {
+            let list = format!(
+                r#"{{"result":{{"tools":[{{"name":"{alone}","inputSchema":{{"type":"object"}}}}]}}}}"#
+            );
+            generate_mcp_schema("repro", &list).expect("each kept tool generates alone");
+        }
+        let strict = generate_mcp_schema("repro", tools)
+            .expect_err("the strict schema is refused")
+            .to_string();
+        let lenient = generate_mcp_schema_with_omissions("repro", tools)
+            .expect_err("the kept tools still clash, so the server is refused")
+            .to_string();
+        assert_eq!(lenient, strict);
+    }
+
     const TOOLS: &str = r#"
     {
         "result": {
@@ -1620,6 +2133,26 @@ mod tests {
     }
 
     #[test]
+    fn malformed_additional_properties_are_not_erased() {
+        for additional in [
+            serde_json::json!(7),
+            serde_json::json!("invalid"),
+            serde_json::json!([]),
+        ] {
+            let tools = serde_json::json!({"result": {"tools": [{
+                "name": "send",
+                "inputSchema": {"type": "object", "properties": {
+                    "input": {"type": "object", "additionalProperties": additional}
+                }}
+            }]}});
+            assert!(
+                generate_mcp_schema("cf", &tools.to_string()).is_err(),
+                "{additional}"
+            );
+        }
+    }
+
+    #[test]
     fn an_argument_name_below_each_schema_keyword_keeps_its_exact_name() {
         let tools = serde_json::json!({"result": {"tools": [{
             "name": "send",
@@ -1645,6 +2178,7 @@ mod tests {
                     },
                     "labels": {
                         "type": "object",
+                        "properties": {"label-key": {"type": "string"}},
                         "additionalProperties": {
                             "type": "object",
                             "properties": {"label-value": {"type": "string"}}
@@ -1656,12 +2190,16 @@ mod tests {
         }]}});
         let generated =
             generate_mcp_schema("cf", &tools.to_string()).expect("the schema generates");
-        for name in ["x-name", "zone-id", "first-key", "label-value"] {
+        for name in ["x-name", "zone-id", "first-key", "label-key"] {
             assert!(
                 generated.contains(&format!("\"{name}\"?: String")),
                 "{name}\n{generated}"
             );
         }
+        assert!(
+            !generated.contains("label-value"),
+            "undeclared label contents are opaque to policy\n{generated}"
+        );
         assert!(
             generated.contains("type send_Input_x__cedar = {"),
             "an identifier that already parses keeps the type name it had before\n{generated}"

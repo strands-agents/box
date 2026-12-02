@@ -173,8 +173,7 @@ fn credential_steps(routes: &[Route], declared: &BTreeMap<String, Option<String>
                  AWS SSO or aws login profile."
             ),
             CredentialSource::AwsDefaultChain(route) => format!(
-                "The {route} route signs with your default AWS identity. Box Core warns on each \
-                 request."
+                "The {route} route signs with your default AWS identity. Box Core warns about it."
             ),
             CredentialSource::Source(hosts, scheme, plugin) => {
                 let program = match plugin {
@@ -326,10 +325,15 @@ impl CreatedProfile {
         let _ = writeln!(out, "\n{}", paint.section("Policy"));
         let _ = writeln!(out, "  {}", paint.wrap(self.policy_summary().trim(), 2));
         let mut notes = Vec::new();
-        if let Some((program, _)) = self.missing() {
-            notes.push(format!(
-                "{program} is not on this host. Install it before running."
-            ));
+        if let Some((program, missing)) = self.missing() {
+            notes.push(if missing.contains(crate::lang::PASSED_OVER) {
+                format!(
+                    "{program} is not on this host as a program the box can run: {}.",
+                    shown_text(&self.home, missing)
+                )
+            } else {
+                format!("{program} is not on this host. Install it before running.")
+            });
         }
         if !self.discovery.tools.skipped.is_empty() {
             notes.push(format!(
@@ -358,7 +362,7 @@ impl CreatedProfile {
         }
         let _ = writeln!(
             out,
-            "\n  Details: {}",
+            "\n  Details, from a project folder: {}",
             paint.accent(&format!("box profile show {}", self.name))
         );
         out

@@ -427,7 +427,7 @@ impl Settings {
             }
             text = document.to_string();
         }
-        let mut profile = Profile::parse(&text, path)?;
+        let mut profile = Profile::parse(&text, path, crate::VERSION)?;
         if let Some(saved) = saved.filter(|saved| saved.table == profile.table) {
             text = saved.text.clone();
             profile = saved.clone();
@@ -798,6 +798,7 @@ impl NewProfile {
             self.profiles
                 .clone()
                 .unwrap_or_else(|| crate::run::profiles_root(&self.settings.host.box_home)),
+            crate::VERSION,
         )
     }
 
@@ -1029,6 +1030,7 @@ impl NewProfile {
             box_dir: &box_dir,
             storage: &storage,
             os: self.settings.host.os,
+            arch: self.settings.host.arch,
             packs: lookup.vendored.as_deref(),
         };
         let layers = profile.layers(None, &lookup)?;
@@ -1335,6 +1337,7 @@ mod tests {
             box_home: PathBuf::from("/home/you/.strands/box"),
             search_path: "/usr/bin:/bin".into(),
             os: std::env::consts::OS,
+            arch: std::env::consts::ARCH,
             variables,
             answers: Vec::new(),
             root: false,

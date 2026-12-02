@@ -73,6 +73,25 @@ an input's value. A pack makes an agent run as it runs on the host, and never ex
 binds `${{ pack }}` in it to that file's folder. Then it merges the files and fills in every other
 placeholder.
 
+### Incoming mount selections
+
+`filesystem.receive_mounts` selects directories for one agent, tool, or local MCP server.
+`lang::is_receive_mounts` keeps this selection separate from access lists, so it never adds
+a read, write, or execute grant. Pack composition appends selections for the same process;
+resolution fills path placeholders, expands `~/`, and removes duplicate strings without
+resolving links or expanding wildcards. Box Core validates the selected directories and
+pins their identities when it prepares each process.
+
+`profile::Filesystem` stores an optional list so compilation preserves explicit `[]` separately
+from omission. After evaluating `when`, the resolver rejects a present selection on macOS,
+including an empty list. Compilation carries the selection to the same process in `box.toml`
+and adds no experimental feature switch or policy rule. The CLI accepts native read, write, and execute access only for an `exec` entry that exactly
+matches the same process's selected directory. A covering ancestor `exec` entry is refused with
+an instruction to name the selected directory and other executable directories separately.
+The exception applies only to generic executable-directory checks. Configured commands,
+command files, search-path directories, secret sources, and protected state keep their existing
+write protections, even when they overlap a selection. There is no deferred filesystem resolution.
+
 ## An example
 
 `box profile create claude --with bedrock --option bedrock.region=us-east-1 --policy open` writes
@@ -168,7 +187,11 @@ with `.`. A name in `packs` or `extend` holds no placeholder.
 Every pack starts with `[pack]`. Its keys are in
 [`[pack]`](../../cli/packs-reference.md#pack). `lang::check_kind` checks the header, and refuses
 any other key in it, before it loads the packs that the pack extends: `name` must be the name that
-imports the pack, and `engine` is a floor that `box` compares with its own version. The load takes
+imports the pack. Before that, `lang::take_requires` checks the file's `[requires]` against
+`box`'s own version and takes the table out, so the merge never sees it. It does the same for a
+plugin and for the profile, and checks `box` before any other requirement. `Profile::parse` takes
+the profile's `[requires]` out before its own key checks, so a profile for a later `box` gets the
+version before a key of `[banner]` or `policies` that the later `box` added. The load takes
 `extend` out of the header and keeps it at the top of the table. `box profile show` prints each
 pack's `name` and `version` in the order that `packs` and `extend` name them: a pack, then the
 packs it extends, and each pack once.
@@ -385,6 +408,9 @@ A `search` entry is one of these:
 2. `box` follows each link to the real file.
 3. `box` passes over a candidate that is not an executable file, that is a script whose `#!` line
    runs node, or that lies in the workspace, the run's storage, or `~/.strands/box`, as written or real.
+   With `installation = ["npm"]`, a node script that an npm global installation holds is replaced by
+   the program it starts ([A layout that resolves the program](#a-layout-that-resolves-the-program)),
+   and a launcher of another package manager is passed over with its manager's name.
 4. The first candidate that remains is the value, as its real path.
 
 An `[options]` or `from` value of an input with `program` passes the same checks, and its value
@@ -729,6 +755,52 @@ Node from Homebrew. The npm layout takes the first `node_modules` folder in the 
 the other named folder matches take the last occurrence. Every match needs at least one folder
 before it. A path component is literal: a `*` in a host path matches only a folder of that name.
 
+#### A layout that resolves the program
+
+A `program` input can name `installation = ["npm"]` beside `program` and `search`. `npm` is the
+only layout that resolves a program; another value, a duplicate, or an empty list stops the load,
+and `installation` without `program` stops it too. It grants nothing by itself, and the agent gets
+no `node_modules` tree from it. When a candidate of the search, or an `[options]` or `from` value,
+is a node script, `install_layout::resolve_program` reads which native program it starts:
+
+1. The launcher's real file lies in `<prefix>/lib/node_modules/<package>/`, and the package's
+   `package.json` `bin`, normalized as npm does, maps the program name to that file.
+2. Each key of `optionalDependencies` is looked up from the package folder up to
+   `<prefix>/lib/node_modules`, in Node's ancestor order. The nearest existing folder shadows the
+   others.
+3. A platform package fits the host when npm's `checkList` accepts its `os`, `cpu`, and `libc`
+   for the host in npm's names. The host's libc comes from the text of `/usr/bin/ldd`, as npm reads
+   it, and a declared `libc` with no known host libc does not fit. On macOS on arm64 an `x64`
+   package fits too, because macOS runs it; an `arm64` package that fits comes first. Two that fit
+   stop the search.
+4. The program is the platform package's own `bin` entry for the name, else the `entrypoint` of a
+   `vendor/<target>/codex-package.json` with `layoutVersion` 1 and a `target` that names its
+   folder. No other file is the program.
+
+Steps 1 to 3 and the `bin` entry of step 4 read only npm's own metadata, so they apply to any
+package that ships its program in platform packages. The `codex-package.json` manifest is the one
+entry point that a single package defines; another package with no `bin` in its platform package
+needs its own entry point in `install_layout::entrypoint`. A package whose install script replaces
+its `bin` file with the native program needs no resolution, because the candidate is not a node
+script.
+
+Each folder and file is opened by descriptor below the installation, and a link, a special file,
+a file over 1 MiB, or a folder of over 1024 entries stops the resolution with the reason. The
+launcher, each `package.json`, the manifest, each folder that the lookup tried, and the program
+are checked like a program: none may lie in the workspace, the run's storage, `~/.strands/box`, or
+under a write grant of the agent, a tool, or an MCP server. The resolver runs no program. A host
+process that replaces a file after the check and before the box starts is not detected.
+
+These launchers are not resolved, and the search names each one's manager: a pnpm `#!/bin/sh`
+wrapper or a path in a pnpm store, a Volta shim, a Yarn Classic global, and a Bun global. A Yarn
+Plug'n'Play launcher is a node script outside `node_modules`, and the search passes over it. Any
+other native program in these installations passes as on any other path. A manager whose tree
+holds real `node_modules` folders with no links, such as Bun or Yarn Classic, needs a new step 1
+that finds its package folder; steps 2 to 4 stay the same. A pnpm store links each dependency,
+and the resolver refuses every link, so pnpm needs a lookup that follows its links. A Volta shim
+and a pnpm `#!/bin/sh` wrapper are not node scripts, so each needs its own way to name its
+package.
+
 A Homebrew receipt stays below the keg's physical root. Each dependency name consists of safe path
 components, and its last component names the formula. `<prefix>/opt/<formula>` must resolve below
 `<prefix>/Cellar/<formula>`, which itself contains no links. Resolution repeats for that physical
@@ -1008,8 +1080,9 @@ packs do something that the sections above do not show:
   key.
 - [`@box/pi`](../../../resources/packs/pi/pack.toml) is started by node. A `[tool.pi]` table finds
   the script that npm installs, and the agent's command names it by `tool.pi.root`.
-- `@box/go` keeps GOPATH and its caches in the project, and `@box/uv` its cache and the Pythons it
-  downloads.
+- `@box/go`, `@box/cargo`, and `@box/npm` keep their download caches in their own
+  [tool storage](#tool-storage). `@box/uv` keeps its cache and the Pythons it downloads in the
+  project.
 - `@box/npx`, `@box/uvx`, `@box/pnpx`, and `@box/bunx` also start MCP servers
   ([Launcher packs](#launcher-packs)).
 
@@ -1064,8 +1137,11 @@ The row's keys, their values, and their defaults are in
 directory, or more than one name, stops the load. `Resolver::edit` reads `kind`, `keep`, `set`,
 and `fill` together: `kind` comes with `keep`, `set`, or `fill`, and never without one of them,
 and the file name selects no format. `keep` paths and `set` keys are key paths, as in
-`[[mcp-servers]] key`. `sync` is refused beside any of them for now. An agent row with a link
-`mode` stops the load ([Tool storage](#tool-storage)).
+`[[mcp-servers]] key`. `sync` is refused beside any of them for now, and so is `exclude`, which
+names entries of a folder by file name. `exclude` also needs `sync = true`: only a `sync` update
+checks the copy against it on each run, so on a row without `sync` an `exclude` added after the
+first copy would leave the named file in the box with no line. An agent row with a link `mode` stops the load
+([Tool storage](#tool-storage)).
 
 An optional row whose source uses an environment-sourced input as a directory prefix first
 checks that root.
@@ -1092,7 +1168,27 @@ For each row, `box run` does this:
    - A link out of the source is followed if its target passes the step 2 checks.
    - `box` leaves out a link that fails the checks, a broken link, a link that loops back, a file
      it cannot read, and anything that is not a file or a folder.
-4. **Move it into place.** `box` builds the copy in the run directory, where no box can reach. It
+   - `box` leaves out each entry, at any depth, whose name the row's `exclude` lists, before it
+     follows a link of that name. A name matches whole and without regard to case, because macOS
+     file systems usually ignore case, so `MCP.json` is read as `mcp.json`. `exclude` takes no
+     pattern, and a name with `*`, `?`, or `[` stops the load. The walk that a `sync` update makes
+     of the host is the same walk, so an entry that `exclude` names never comes in. A copy from an
+     earlier run that a later `exclude` names stays in storage, because `box` deletes nothing the
+     box may hold. Each run and `box profile show` name it in a `kept` line, not as gone from the
+     host, until the operator deletes it. A
+     source that is one file, with `exclude`, stops the run.
+4. **Check that nothing changed.** `box` notes each host file's device, inode, size, and
+   modification and change times when it plans the copy. It compares them when it opens the file,
+   and again for every file once the whole copy is made. A file that changed or went in that time
+   fails the copy, so a copy of a database and its journal comes from one moment. `box` then plans
+   the row again and tries again, three times in all. When the files still change, the run stops
+   with `Error::Unsettled`, which names the file, before the box starts. Going on without the copy
+   would let the agent make the target itself, and the copy would then never be made. This is a
+   check that the files held still, not a database snapshot: `box` reads no file's format. Only a
+   first copy makes it. A `sync` update keeps its device and inode check, so a run does not stop
+   each time the host agent writes a synced file, and a file written during an update is fixed
+   by the next one.
+5. **Move it into place.** `box` builds the copy in the run directory, where no box can reach. It
    opens each folder on the way to the target's folder without following a link, makes a
    missing folder inside the one it holds open, and moves the copy into the last one. A link on the
    way stops the run. The move replaces nothing, so a target that appeared since step 1 is kept.
@@ -1565,7 +1661,7 @@ wins over a `permit`. Box Core rejects duplicate `@id` values across authored an
 | A copy carries a credential into the box | Each pack names only the files its agent needs, and `box` copies only what a row names and does not judge what a file holds ([decisions.md](decisions.md#the-packs-decide-what-is-copied)). The one exception is a `reads` or `deny` path of a declared secret source. A copy row or a tool's link row whose source meets one, as written or real, stops the load. A link that a copy follows to one is left out ([What stays on the host](plugins.md#what-stays-on-the-host)). |
 | A copy reads what a box planted | A source, and each link that a copy follows, cannot reach the workspace, the run's storage, `~/.strands/box`, or a write grant, as written or real. `box`'s own packs in `~/.strands/box` are the exception, because a run cannot write them. |
 | A box redirects a later copy | A copy is built in the run directory, out of every box's reach. `box` opens each folder on the way to the target without following a link, and moves the copy into the folder it holds open, so a folder that a box swaps for a link receives nothing. The move replaces nothing: a target that exists, a link included, is left alone, except that a row with `set` rewrites its values and stops the run at a link or a hard link, and a row with `fill` adds what it lacks and leaves a link or a hard link alone ([copies](#copies)). |
-| A source file changes after the check | `box` copies a file only when the file it opens has the device and inode it planned. |
+| A source file changes after the check | A first copy takes a file only when the file it opens has the device, inode, size, and times it planned, and reaches storage only when every file still has them once the copy is made ([copies](#copies)). A `sync` update reads a file only when it has the device and inode it planned. |
 | The box rewrites what a later run trusts | The policy forbids writes, deletes, and moves in `~/.strands/box` except the run's own storage, and `box run` refuses a write grant there ([decisions.md](decisions.md#a-run-cannot-write-what-a-later-run-trusts)). |
 | A grant follows a link the box planted | A filesystem entry that resolves through a link stops the run when the link is inside a place a box can write: the workspace, the run's storage, `~/.strands/box`, or a write grant of the agent, a tool, or a stdio MCP server. `box` checks each entry after it fills in the profile, and it compares the real folder that holds the link. So a link above such a place is followed, such as `/tmp` on macOS or a home folder that is a link. |
 | A box plants an MCP configuration for a later run | A `[[mcp-servers]]` `file` that is, holds, or lies in the workspace, the run's storage, `~/.strands/box`, or a write grant, as written or real, is not read ([decisions.md](decisions.md#no-file-a-box-can-write-is-an-input)). |

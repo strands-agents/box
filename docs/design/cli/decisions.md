@@ -15,7 +15,7 @@ pull request that changes what an entry says fixes that entry.
   - [Box Core helper programs stay beside `box`](#box-finds-box-core-at-an-explicit-path)
   - [The packs that `box` ships are separate resource files](#the-starters-are-files-beside-box)
   - [The command is `box`](#the-command-is-box)
-  - [The macOS `box` has its own identifier and signs through Box Core's setup](#box-signs-through-box-core)
+  - [The macOS `box` shares Box Core's identifier and signing setup](#box-signs-through-box-core)
   - [`box` supports macOS and Linux](#box-supports-macos-only)
   - [Packs and profiles are their own crate](#packs-and-profiles-are-their-own-crate)
 - **Profiles and packs**
@@ -102,6 +102,8 @@ pull request that changes what an entry says fixes that entry.
   - [A command that removes state never also starts a box](#removing-state-never-starts-a-box)
   - [Each `box profile` removal command removes one kind of state, by name or `--all`](#reset-with-no-name-removes-every-profile)
   - [A starter answers from the host first, and `box` asks only at a terminal](#box-asks-only-at-a-terminal)
+- **Corpus**
+  - [The corpus's scripted layer gates pack coverage, and a toolchain's first pack is a corpus pack](#the-scripted-layer-gates-pack-coverage)
 
 ## Box Core
 
@@ -169,38 +171,26 @@ does not install Box Core's own `box` binary.
 **Rejected.** The tried `~/.box` home is short, but collides with the Box.com CLI.
 
 **Cost.** Box Core's binary is also `box`. An operator who puts both on `PATH` runs the first
-one, and the CLI and its macOS identifier must stay distinct from Box Core's. See
-[the signing entry](#box-signs-through-box-core). The default home has no fallback: profiles and
-saved telemetry choices under the former home are not loaded.
+one. Both use [the same macOS signing identity](#box-signs-through-box-core). The default home
+has no fallback: profiles and saved telemetry choices under the former home are not loaded.
 
 <a id="box-signs-through-box-core"></a>
-### The macOS `box` has its own identifier and signs through Box Core's setup
+### The macOS `box` shares Box Core's identifier and signing setup
 
-`crates/cli/app/Info.plist` gives `box` the identifier `com.amazon.strands.box-cli`, and the two
-helpers keep Box Core's `com.amazon.strands.box`. For ordinary packages,
-`scripts/macos-release-cli.py` signs all three in one request for Box Core's application, with
-Box Core's AWS role and notarization credential. The reusable `CLI release` workflow runs it, and
-`Release Box` calls that workflow, so one release publishes both Box Core and `box`. The signing
-service signs each program with the identifier in its plist. macOS does not treat the CLI and Box Core's `box` as one program, for example in the
-access list of a keychain item.
+The CLI and its helpers use Box Core's `com.amazon.strands.box` macOS identifier and share its
+signing role and notarization credential. A signed experimental native app uses the matching
+Developer ID profile with Endpoint Security authorization. The reusable `CLI release` workflow
+runs inside `Release Box`, so one release publishes both Box Core and `box`.
 
-A signed experimental native package keeps that identity separation and shared service setup.
-It signs the helpers first, then signs a CLI app bundle with a separate distribution profile
-for `com.amazon.strands.box-cli`. The profile must authorize Endpoint Security, Apple's API for
-authorizing file operations. `CD_SIGNER_CLI_PROFILE_NAME` selects it. A missing or mismatched
-profile stops signing; configuring it and granting access remain administrator actions.
+**Rejected.** The tried separate CLI identifier lets macOS access rules distinguish the CLI from
+Box Core, but adds separate registration and native capability provisioning for the same product.
+A separate signing role: the shared service already signs both packages.
 
-**Rejected.** Box Core's identifier for the CLI: macOS would treat the CLI and Box Core's `box` as
-one program.
-A separate service role for ordinary CLI signing: the shared setup already signs that package.
-Reusing the Core application profile for native CLI signing: its application identifier does
-not authorize the CLI.
-
-**Cost.** Two maintainers, one to start a run and one to approve it, can produce a program that
-is signed and notarized under the configured Apple team.
-Box Core and `box` use one AWS role and one bucket, under `box-release/`, and one change to the
-notarization secret changes the credential for both. Native CLI signing also needs an authorized
-CLI distribution profile. Local script tests do not establish that this permission is granted.
+**Cost.** Box Core and the CLI trust the same signing role and notarization credential. For
+operator consequences and older-release support, see
+[macOS upgrades and permissions](../../cli/install.md#upgrade-or-choose-a-version).
+Sharing the identifier does not prove native enforcement; the signed package must pass the
+protected macOS validation run.
 
 <a id="box-supports-macos-only"></a>
 ### `box` supports macOS and Linux
@@ -224,7 +214,7 @@ parses a profile and its packs, resolves them against a host, and compiles `box.
 `policy.dw`. `crates/cli/app` owns the operator: the commands, `box run` and its terminal, starters,
 `create`, `detect`, Box Core's policy check, and the call into Box Core. The profile crate names
 no CLI module, and the CLI passes in what only it knows, such as its version for a pack's
-`engine` floor (`Lookup::version`). This follows Box Core, whose `strands-box-policy` owns
+`[requires] box` floor (`Lookup::version`). This follows Box Core, whose `strands-box-policy` owns
 Dogwood end to end. Both crates link `strands-box`, because a tool grammar and a read grant are
 Box Core's rules, and the profile crate asks Box Core instead of copying them. The modules moved
 whole, so git follows each file to its new path, and the CLI imports each one it names at its old
@@ -503,18 +493,24 @@ fix then needs two changes.
 child-execution boundary.
 
 <a id="an-installation-pack-names-a-layout"></a>
-### Installation layouts are host discovery in code, and a tool names the ones that apply
+### Installation layouts are host discovery in code, and a tool or a program input names the ones that apply
 
 `install_layout::Layout` discovers Homebrew kegs and receipts, Python environments, and npm
 trees. Discovery is code, not pack data. Tools name layouts with `installation`; detected MCP
 servers get every layout. The npm read boundary includes the containing `node_modules` tree so
-dependencies beside the package are readable.
+dependencies beside the package are readable. A layout can also resolve which file is the
+program: a `program` input's `installation = ["npm"]` replaces an npm launcher with the native
+program of its platform package, from npm's own metadata and the package's entry point, and adds
+no read.
 
 **Rejected.** Installation packs: matching rules add fields and patterns that can overgrant,
 while a pack that only names a layout repeats its name. Per-package grants from manifests:
 narrower reads require more dependency resolution logic.
 
-**Cost.** A new layout needs a `box` change, and a reviewer audits its grants in Rust. An npm
+**Cost.** A new layout needs a `box` change, and a reviewer audits its grants in Rust. The npm
+resolution follows npm's own metadata for any package, but finds the program only through a `bin`
+entry of the platform package or the one package-specific manifest it knows, Codex's; other
+package managers' launchers are refused by name. An npm
 read grant includes unrelated packages in that tree. An unmatched server reads its program's
 whole folder through `directory`, and a profile cannot narrow a server's layouts.
 
@@ -913,7 +909,7 @@ placeholder that the gateway swaps, as for a remote server: a local server names
 each server would need a route first.
 
 **Cost.** The key stays in `~/.strands/box/r/<run>/box.toml`, which the agent cannot read, until
-`box clean`. The agent can plant files in the workspace, or under a `HOME` that lies in
+`box profile clean`. The agent can plant files in the workspace, or under a `HOME` that lies in
 it, that the server reads or loads at start, and so get the key.
 
 <a id="a-detected-server-reads-its-install-directory"></a>
@@ -1232,7 +1228,7 @@ entry with no secret.
 SDK default credential chain, so the box carries the host's ambient identity from the environment, a
 static-keys profile, a web identity, the container endpoint, or instance metadata. The "Next" list
 that `box profile create` prints names an `[egress.<name>]` route that signs this way, and Box Core
-warns on each request for any site that uses the bare form. `box` adds no refusal over `~/.aws`.
+warns once at startup for any site that uses the bare form. `box` adds no refusal over `~/.aws`.
 
 A bare `aws://` reads the same AWS configuration, and runs the same `credential_process` in Box
 Core's trusted process, as the `aws://<profile>` form that `box` already accepts. So a bare route
@@ -1244,7 +1240,7 @@ stays refused. A policy rule does not enter into it: Box Core enforces `[agent.f
 and this floor in the OS, below policy.
 
 **Rejected.** Refuse the bare form, and make the operator write `aws://<profile>`. A named profile
-is a narrower identity, but Box Core supports and discloses the bare form and warns on each request,
+is a narrower identity, but Box Core supports and discloses the bare form and warns once at startup,
 so refusing it blocks an operator whose host identity is an instance role, a container endpoint, or
 a web identity, which no profile file holds.
 
@@ -1263,8 +1259,8 @@ can be wider than a named profile and which the operator cannot narrow in the pr
 floor stops a box from writing the default credential paths, but not a config file that
 `AWS_CONFIG_FILE` or `AWS_SHARED_CREDENTIALS_FILE` moves elsewhere, nor a store the operator names
 exactly; keeping those out of a write grant is the invoker's. A route that an operator adds by
-editing `profile.toml`, or that a pack adds after create, is disclosed only by Box Core's warning on
-each signed request, not by the create "Next" list. The shipped Bedrock packs sign with a bare
+editing `profile.toml`, or that a pack adds after create, is disclosed only by Box Core's startup
+warning, not by the create "Next" list. The shipped Bedrock packs sign with a bare
 route by default, so on a cloud machine a Bedrock profile signs as the machine's own role unless the
 operator picks a key.
 
@@ -1301,7 +1297,7 @@ timing.
 
 **Cost.** A run without `--box-id` starts each `when temporal` rule empty. A reused box carries its
 history to every workspace: a limit counts all of them, and a gate opened in one stays open in the
-next. A rule that names a path sees only events at that path. `box clean` removes kept boxes too.
+next. A rule that names a path sees only events at that path. `box profile clean` removes kept boxes too.
 
 <a id="box-core-uses-the-box-id"></a>
 ### Box Core uses the box ID that `box` mints
@@ -1420,8 +1416,8 @@ could interrupt the agent. Restart the agent without a banner: Box Core allows o
 to start a run in each `box` process.
 
 **Cost.** A crash or a failure to start the banner disables it for the rest of the run.
-A stuck update can leave the banner frozen. `box` shows saved messages after it restores the
-terminal and keeps only the first 32 KiB. Temporary output delays do not stop the agent.
+A stuck update can leave the banner frozen. `box` shows recent errors after it restores the
+terminal. Temporary output delays do not stop the agent.
 Final output waits are limited so a blocked terminal cannot hold up normal shutdown indefinitely.
 A disconnected terminal still stops the run.
 
@@ -1556,9 +1552,8 @@ process can then read FSEvents, which discloses names of paths it cannot read
 because the disclosure reaches past the process's own grants.
 
 **Cost.** A pack that sets the key discloses names for its program in every profile that names
-the pack, and the profile does not say so. Box Core's startup line does, but a run in a terminal
-shows it only when the run fails, as for `file-attributes`. Otherwise the operator sees the key
-only in `box profile show --full`.
+the pack, and the profile does not say so. The operator can see the key in `box profile show --full`
+or read Box Core's startup line in the terminal run's [log](../../cli/files.md#profile-storage-and-runs).
 
 <a id="only-a-profile-turns-off-a-tools-network-containment"></a>
 ### Only a profile turns off a tool's network containment
@@ -1599,8 +1594,8 @@ agent keeps between runs, such as its configuration directory and its temporary 
 the workspace: tried first, and each directory that a run started in got new folders.
 `<workspace>/.claude-config` and `<workspace>/.tmp` failed the same way.
 
-**Cost.** A tool pack's `CARGO_HOME`, `CARGO_TARGET_DIR`, or `npm_config_cache` are paths in
-the workspace, so that tool writes there. A tool's `TMPDIR`, which `box` sets, is its own
+**Cost.** A tool pack's cache or build output, such as `CARGO_TARGET_DIR` or `@box/node`'s
+`npm_config_cache`, can be a path in the workspace, so that tool writes there. A tool's `TMPDIR`, which `box` sets, is its own
 folder `tool-tmp/<tool>` in the run's directory, beside the box folder, emptied when the run
 starts. So it adds nothing to the workspace, and neither the agent, another tool, nor another run
 can read or change a tool's temporary files. The agent and the tools still share the workspace.
@@ -1886,17 +1881,16 @@ that the source answers.
 <a id="removing-state-never-starts-a-box"></a>
 ### A command that removes state never also starts a box
 
-`box clean <BOX_ID>` removes one run directory, and `box clean --all` removes every run
-directory whose box is not running. Neither starts a box or takes a profile. A running box keeps
-its run directory, because its configuration and records are in it. `box clean <BOX_ID>` refuses a
-running box before it asks. `--all` keeps each running box and names it.
+No command that removes boxes also starts one. A running box keeps its run directory, because its
+configuration and records are in it. Which boxes each command removes, and how it refuses a running
+box, is in [the removal commands](#reset-with-no-name-removes-every-profile).
 
 **Rejected.** `box run --clean-up claude`, which cleaned up and then ran: tried first. One command
 that removes old boxes and starts a new one reads as two commands. `box run --clean-up
 [--box-id <BOX_ID>]`: tried next. A flag on `run` reads as a way to run, and it removed running
 boxes.
 
-**Cost.** `box clean` cannot stop a box, so the operator exits it first. A box counts as running
+**Cost.** `box profile clean` cannot stop a box, so the operator exits it first. A box counts as running
 while its `box run` process lives, so an agent that outlives a killed `box run` is not kept.
 
 <a id="reset-with-no-name-removes-every-profile"></a>
@@ -1921,19 +1915,23 @@ folder, so an entry there that is not a profile goes too.
 <a id="box-asks-only-at-a-terminal"></a>
 ### A starter answers from the host first, and `box` asks only at a terminal
 
-A starter first answers what the agent's host settings decide, at a terminal and without one
-([detection](detection.md)). `box` then asks only when stdin and stderr are terminals. With no
-terminal, `box profile reset` and `box clean` refuse unless the operator gives
+A starter first answers what the agent's host settings decide ([detection](detection.md)). `box`
+then asks only when stdin and stderr are terminals. At a terminal it still asks each question that
+detection answered, with the detected choice as the preset, because detection reads no key, so a
+choice whose only sign is a key, such as the Anthropic API or a Claude subscription, has no
+`detect`. With no
+terminal, `box profile reset` and `box profile clean` refuse unless the operator gives
 `--no-ask`, and a starter takes defaults or stops with the flag that answers
 ([starters](starters.md#without-a-terminal)). The policy question has no default there, so it
 stops `box` until `--policy` answers it. A profile that runs the agent the way the host runs
 it is worth more than one script writing the same profile on every machine.
 
 **Rejected.** Remove without asking when there is no terminal: a script could then delete a
-profile by accident. Detection only as the prompt's default: the operator would confirm each
-detected answer at a terminal, but a script would then get a different profile than a terminal on
-the same host. Earlier this entry rejected a starter that answers before it asks, because only a
-prompt could name a provider; a starter's choices now name it.
+profile by accident. Skip a question that detection answered at a terminal: a Bedrock setting
+then hid the API-key choices, and only Review showed what was picked. Detection only as the
+prompt's default, with no answer without a terminal: a script would then get a different profile
+than Enter at a terminal on the same host. Earlier this entry rejected a starter that answers
+before it asks, because only a prompt could name a provider; a starter's choices now name it.
 
 **Cost.** One script writes different profiles on two hosts whose agent settings differ, and no
 one confirms the detected answers. A script that removes state passes `--no-ask`, and a script
@@ -1980,3 +1978,27 @@ that asks before it reads outside its project asks for one more folder. Each hel
 starts with one line that a person does not need. The guide repeats rules that `docs/cli/` also
 states. Tests keep the parts a parser or the command line can check aligned, and review keeps
 the rest.
+
+## Corpus
+
+<a id="the-scripted-layer-gates-pack-coverage"></a>
+### The corpus's scripted layer gates pack coverage, and a toolchain's first pack is a corpus pack
+
+The scripted layer runs each cell's fixed commands in a box under the `corpus` profile, with no
+model, so its result changes only when a pack, the profile, or Box Core changes. It is the gate on
+pack coverage: dispatch it on a branch before a pack change merges, and it runs each night, and a
+row that differs from its `expect` fails ([corpus](corpus.md#where-each-layer-runs)). The agent
+layer runs a real harness on the cell's prompt. It is the real measure of a first-use session, and
+it runs on a schedule. A toolchain that `box` ships no pack for gets a pack in `test-corpus/packs/`
+first, and the pack moves to `resources/packs/` when `box` ships it to operators.
+
+**Rejected.** Gate on the agent layer: a model takes another path on each run, so a changed result
+does not point at a pack change. Write each new pack in `resources/packs/`: a pack there joins
+`box profile create`'s `--tools` list, so every operator is offered a pack that only the corpus uses.
+Run the bench on each pull request that changes a pack: a run takes about 35 minutes of macOS
+runners, the same runners that pull request CI waits on.
+
+**Cost.** A green scripted cell proves only the commands that its script names. A model that runs
+another command can still meet a wall that only the agent layer finds. Nothing runs the bench on a
+pull request, so the gate holds only when the author dispatches it on the branch. A regression it
+misses shows on the next scheduled run, after the change has merged.
