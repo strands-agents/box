@@ -25,17 +25,31 @@ The [editable diagram](images/security-enforcement.drawio) preserves the shapes 
 
 ### Processes and files
 
-On macOS, Box applies the sandbox before the configured program starts.
+On supported macOS and Linux systems, Box applies the sandbox before the configured program starts.
 [Failed setup prevents startup](decisions.md#every-failed-or-unsupported-apply-refuses-the-workload),
 so the program cannot start under weaker restrictions. Child processes
 [inherit the restrictions](decisions.md#children-inherit-the-boundary).
 The [containment guide](containment.md#what-a-box-guarantees) scopes these guarantees and explains
 the platform dependencies.
 
-A [direct filesystem grant replaces individual policy decisions](decisions.md#a-direct-grant-replaces-the-policy-decision).
-Policy does not decide each use, and a policy refusal cannot revoke the grant.
-For requests through the box's trusted process, policy can permit access beyond the workload's
-direct grants. The [two enforcement paths](containment.md#two-kinds-of-enforcement) show this difference.
+Suppose the agent opens `notes.txt` in a directory it can read. By default, the OS checks its
+sandbox grants. That read produces no policy event. If the agent asks Strands Shell to read the
+same file, the trusted interpreter checks policy. Policy can refuse the Shell request even when the
+agent can open the file directly. It can also authorize Shell to read beyond the agent's grants.
+
+The experimental `native-filesystem-policy` setting in `box.toml` adds policy checks to selected
+native file operations. It requires explicit enablement and supports separate selections for the
+agent, tools, and local servers. For `notes.txt`, the selected process can need policy permission
+to open the file. Later reads through that open handle can proceed without another check. Selecting an unavailable mechanism prevents startup. See the
+[platform prerequisites and operation coverage](../user/native-filesystem-policy.md).
+
+| Access or failure | Who enforces it and what happens |
+|---|---|
+| Configured paths and channels | Box builds OS grants from the configuration. An operator can grant additional file paths and loopback ports. A direct connection to a granted port does not acquire gateway policy checks. |
+| Writable executable | Box warns at startup when a write grant reaches a workload executable. A build may compile and run a test binary in the same directory. The grant also lets the workload replace the binary before its next execution. Box still protects its own files. The [containment lifecycle tests](../../crates/containment/tests/lifecycle.rs) check both warning and refusal. See the [write and execute decision](decisions.md#write-plus-execute-warns-and-does-not-refuse). |
+| Inherited handles | The launcher closes unrelated open file descriptors before the workload runs. Standard input, output, and error can remain connected to the caller. Separate [Linux](../../crates/containment/tests/inherited_handles_linux.rs) and [macOS](../../crates/containment/tests/inherited_handles_macos.rs) tests check which handles reach the workload. |
+| Process information | Linux gives the workload its own process namespace and corresponding `/proc` view. The macOS sandbox allows self-inspection and limited information about direct children. These controls do not guarantee that workloads sharing files cannot observe one another. See [platform differences](platform-differences.md). |
+| Policy trial | In log-only mode the policy engine can allow a request after recording that a rule forbade it or that no rule permitted it. An absent policy or an evaluation failure still denies the request. Failure to apply containment still prevents launch. The [policy tests](../../crates/policy/tests/log_only_mode.rs) compare both modes. See the [log-only decision](decisions.md#log-only-mode-turns-only-a-recorded-policy-denial-into-an-allow). |
 
 ### Outbound network access
 
@@ -95,13 +109,18 @@ The [egress guide](egress.md#how-credentials-are-added) explains the route and i
 
 ### Policy history and audit coverage
 
-Policy history covers requests that reach the policy engine. A direct file operation raises no
+Policy history covers requests that reach the policy engine. With native filesystem policy disabled, a direct file operation raises no
 policy decision, so a later rule cannot use that history to detect the read.
 Policy history is not a complete audit record. It provides no evidence of tampering.
 An operation can finish without a recorded outcome if Box stops before recording it. See [history limits](policy.md#durable-history).
 The operator must assess whether the available records meet the deployment's audit needs.
 
-### Remote services and code executed elsewhere
+### Tool servers, workload output, and code executed elsewhere
+
+Box starts each configured local standard-input/output tool server in its own sandbox. A remote
+server runs under its provider’s controls. For an interactive workload, Box passes terminal output
+through unchanged. The terminal or other consumer must treat those bytes as hostile and decide how
+to display them. See the [output decision](decisions.md#box-does-not-filter-workload-output).
 
 Box can control a request to a remote service, but it cannot contain that service or control
 its actions after an allowed request. The operator decides whether to trust it with the data

@@ -1,25 +1,25 @@
 <a id="tenets-unless-you-know-better-ones"></a>
 # Tenets
 
-These tenets state how Box should protect an agent workload. They are open to revision when a
+These tenets state how Box protects the surrounding system from a hostile workload. They are open to revision when a
 better principle is proposed. When tenets conflict, the one listed first takes priority.
 
 1. **Assume the agent is compromised.** Enforcement fails closed and runs beyond the agent's reach.
    Controls inside the boundary provide additional restrictions but cannot establish the boundary
-   themselves. No single mechanism is foolproof. Every prior system we studied failed open or trusted
-   the code that connected its parts.
+   themselves. Box relies on the operating system and its own trusted process to enforce these restrictions.
 
-2. **The agent never holds the secret.** Box adds credentials at the boundary and scopes them to the
-   destination. Authorization checks who sends the request as well as where it goes. An allowed
-   endpoint can still receive private data if anything in the sandbox can use it.
+2. **Keep brokered credential values outside the workload.** The gateway adds real credentials to
+   permitted requests. Processes in the same box can use the same credential route. A binding
+   grants no permission by itself. Direct access to a credential file can reveal its contents.
 
 3. **Secure by default, workable by default.** A developer can use their chosen framework with an
    agent that is contained from startup and can still do its job. Major frameworks work without
    adaptation. Convenience never justifies a default that fails open.
 
-4. **Record each decision and its reason.** Every allow and deny must be reconstructable, including
-   the request, its caller, and the reason. State the limits of the records. Traffic that Box does not
-   terminate has connection-level records. Telemetry must not expose credentials inside the boundary.
+4. **Explain policy decisions and their limits.** Record the request, caller, and reason for decisions
+   that reach policy. Ordinary direct file reads produce no policy event. An interruption can lose
+   recent history. Traffic that Box does not terminate has connection-level records. Keep real
+   credential values out of workload-visible telemetry.
 
 5. **Keep definitions portable and state platform guarantees.** The same agent definition runs on a
    laptop, in a container, and inside a MicroVM, using open standards and multiple protocols. Use each
@@ -36,7 +36,7 @@ better principle is proposed. When tenets conflict, the one listed first takes p
 
 ## Non-goals
 
-- **Cross-tenant isolation.** The box protects one operator's agent workload. The hosting platform,
+- **Cross-tenant isolation.** Box restricts one operator's workload. The hosting platform,
   such as Nitro/KVM, isolates tenants. Multi-agent controls within one workload, such as sub-agent
   delegation and attenuation, are in scope.
 - **Enterprise zero-trust network products.** Box is not a network mesh. Binding each request to its
