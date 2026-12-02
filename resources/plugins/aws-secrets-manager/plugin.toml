@@ -1,4 +1,6 @@
-# Read secrets from AWS Secrets Manager with the AWS command-line program, aws.
+# Read secrets from AWS Secrets Manager with the AWS command-line program, aws. aws 2.27.52 read
+# a secret through this plugin on macOS. aws 2.34.48 and aws 1.46.3 accept the command below, and
+# the notes on the profile variables come from those two versions.
 [plugin]
 name    = "@box/aws-secrets-manager"
 version = 1
@@ -24,9 +26,10 @@ output  = "json"
 # identity, such as EKS Pod Identity. `AWS_EC2_METADATA_DISABLED` lets the child read instance
 # metadata only where a bare `aws://` route does.
 AWS_PROFILE                            = { from = "env:AWS_PROFILE" }
-# aws also takes the profile name from this variable. Without it, aws in the box uses the
-# `default` profile, and not the one that your shell chose. A bare `aws://` route does not read
-# it (see README.md).
+# aws also takes the profile name from this variable: aws 2.34.48 only when AWS_PROFILE is not
+# set, and aws 1.46.3 before AWS_PROFILE. Without it, aws in the box uses the `default` profile
+# when your shell sets only this variable. With it, aws in the box chooses the profile as aws in
+# your shell does. A bare `aws://` route does not read it (see README.md).
 AWS_DEFAULT_PROFILE                    = { from = "env:AWS_DEFAULT_PROFILE" }
 AWS_REGION                             = { from = "env:AWS_REGION" }
 AWS_DEFAULT_REGION                     = { from = "env:AWS_DEFAULT_REGION" }

@@ -40,7 +40,9 @@ env   = ["OP_SERVICE_ACCOUNT_TOKEN", "OP_CONNECT_TOKEN"]
 # passes no XDG_CONFIG_HOME or OP_CONFIG_DIR, because `paths` cannot follow the folder they name.
 # On macOS, with only HOME set, op reads the 1Password app's settings in the Group Containers
 # folder, and the app keeps its sockets there. On Linux, the app keeps the socket of its SSH
-# agent in ~/.1password, and a grant on that socket lets a workload sign with the keys of the vault.
+# agent in ~/.1password. A workload with a grant on that socket can ask the agent to sign with an
+# SSH key of the vault. 1Password's pages say that the app asks you to approve each new
+# application for a key, and then signs for it until the app locks or quits.
 paths = ["${{ home }}/.config/op", "${{ home }}/.op",
          "${{ home }}/Library/Group Containers/2BUA8C4S2C.com.1password",
          "${{ home }}/.1password"]
