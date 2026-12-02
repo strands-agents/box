@@ -462,8 +462,10 @@ pub fn ingest(
                 if let Some(first) = waiting.get(&fingerprint) {
                     if let Ok(bytes) = std::fs::read(first)
                         && let Ok(mut draft) = serde_json::from_slice::<Value>(&bytes)
+                        && let Some(object) = draft.as_object_mut()
                     {
-                        draft["seen"] = (draft["seen"].as_u64().unwrap_or(1) + 1).into();
+                        let seen = object.get("seen").and_then(Value::as_u64).unwrap_or(1) + 1;
+                        object.insert("seen".into(), seen.into());
                         replace(first, &draft)?;
                     }
                     remove(&name);
