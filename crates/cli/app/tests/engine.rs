@@ -1348,6 +1348,8 @@ fn a_temporary_folder_spelled_out_of_storage_is_not_the_agents_inbox() {
 fn a_feedback_folder_in_the_project_is_not_the_agents_inbox() {
     let scene = Scene::new();
     // The probe's temporary folder is its workspace. A project can hold a folder of this name.
+    // Storage exists, so the refusal is that the temporary folder is outside it.
+    std::fs::create_dir_all(scene.home().join(".strands/box/storage")).expect("storage");
     let folder = scene.workspace().join("box-feedback");
     std::fs::create_dir_all(&folder).expect("a folder");
     std::fs::write(folder.join("report.json"), FEEDBACK_REPORT).expect("a file");
