@@ -10,11 +10,17 @@ pub struct ContextBuilder {
 }
 
 impl ContextBuilder {
-    /// System metadata and the CLI's normalized release version.
-    pub fn new(version: &str) -> Result<Self, Error> {
+    /// System metadata, normalized release versions, and the linked Core source commit.
+    pub fn new(
+        box_version: &str,
+        core_version: &str,
+        core_commit: Option<&str>,
+    ) -> Result<Self, Error> {
         Ok(Self {
             context: RunContext::new(
-                version,
+                box_version,
+                core_version,
+                core_commit,
                 std::env::consts::OS,
                 sysinfo::System::os_version().ok(),
                 std::env::consts::ARCH,

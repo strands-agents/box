@@ -22,6 +22,25 @@ const _: () = {
     assert!(env!("CARGO_PKG_VERSION_MAJOR").len() <= 4);
     assert!(env!("CARGO_PKG_VERSION_MINOR").len() <= 4);
     assert!(env!("CARGO_PKG_VERSION_PATCH").len() <= 4);
+    let core_version = strands_box::VERSION.as_bytes();
+    let mut component_len = 0;
+    let mut index = 0;
+    while index < core_version.len() {
+        if core_version[index] == b'.' {
+            assert!(
+                component_len <= 4,
+                "Core version exceeds telemetry schema bounds"
+            );
+            component_len = 0;
+        } else {
+            component_len += 1;
+        }
+        index += 1;
+    }
+    assert!(
+        component_len <= 4,
+        "Core version exceeds telemetry schema bounds"
+    );
 };
 
 pub(crate) struct Observations(ContextBuilder);
@@ -29,8 +48,8 @@ pub(crate) struct Observations(ContextBuilder);
 impl Default for Observations {
     fn default() -> Self {
         Self(
-            ContextBuilder::new(VERSION)
-                .expect("the CLI release version fits the telemetry schema"),
+            ContextBuilder::new(VERSION, strands_box::VERSION, strands_box::GIT_COMMIT)
+                .expect("the CLI and linked Core build metadata fits the telemetry schema"),
         )
     }
 }

@@ -209,7 +209,9 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         Invocation::new(
             InstallationId::load_or_create(directory.path()).unwrap(),
-            ContextBuilder::new("1.2.3").unwrap().finish(),
+            ContextBuilder::new("1.2.3", "4.5.6", None)
+                .unwrap()
+                .finish(),
             Instant::now(),
             SystemTime::UNIX_EPOCH + Duration::from_secs(10),
         )
@@ -339,7 +341,7 @@ mod tests {
     fn events_keep_context_and_ids_while_each_invocation_gets_a_fresh_id() {
         let directory = tempfile::tempdir().unwrap();
         let installation_id = InstallationId::load_or_create(directory.path()).unwrap();
-        let mut context = ContextBuilder::new("1.2.3").unwrap();
+        let mut context = ContextBuilder::new("1.2.3", "4.5.6", None).unwrap();
         context.profile(b"policies = []\n");
         let context = context.finish();
         let started = Instant::now() - std::time::Duration::from_secs(1);
@@ -371,7 +373,7 @@ mod tests {
     #[test]
     fn shutdown_uses_the_completion_time_and_keeps_the_invocation_envelope() {
         let directory = tempfile::tempdir().unwrap();
-        let mut context = ContextBuilder::new("1.2.3").unwrap();
+        let mut context = ContextBuilder::new("1.2.3", "4.5.6", None).unwrap();
         context.profile(b"policies = [\"policy.dw\"]\n");
         let invocation = Invocation::new(
             InstallationId::load_or_create(directory.path()).unwrap(),
@@ -415,8 +417,11 @@ mod tests {
             None,
         ));
         assert_eq!(early["data"]["invocation_duration_ms"], 0);
-        // A released CLI sends no `core_failure_code`; the schema must still accept its shutdown event.
+        // Older clients omitted Core build metadata and the shutdown failure code.
         let mut released = refused_without_code(&invocation, completed);
+        let context = released["context"].as_object_mut().unwrap();
+        context.remove("core_version");
+        context.remove("core_commit");
         released["data"]
             .as_object_mut()
             .unwrap()
@@ -463,7 +468,7 @@ mod tests {
         use crate::{ActionCatalog, Decision, DecisionInterval, Verdict};
 
         let directory = tempfile::tempdir().unwrap();
-        let mut context = ContextBuilder::new("1.2.3").unwrap();
+        let mut context = ContextBuilder::new("1.2.3", "4.5.6", None).unwrap();
         context.profile(b"policies = [\"policy.dw\"]\n");
         let invocation = Invocation::new(
             InstallationId::load_or_create(directory.path()).unwrap(),

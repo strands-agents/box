@@ -381,7 +381,7 @@ mod tests {
 
     fn invocation() -> Invocation {
         let directory = tempfile::tempdir().unwrap();
-        let mut context = ContextBuilder::new("1.2.3").unwrap();
+        let mut context = ContextBuilder::new("1.2.3", "4.5.6", None).unwrap();
         context.profile(b"policies = [\"policy.dw\"]\n");
         Invocation::new(
             InstallationId::load_or_create(directory.path()).unwrap(),

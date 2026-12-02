@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-04/schema#",
   "title": "BoxTelemetryPing",
-  "description": "One Box telemetry event or an array of events. Every event records a persistent installation ID, a generated invocation ID, the invocation's context snapshot (repeated unchanged on every event of the invocation), and event data. Payload strings are fixed enums, a normalized numeric version, generated UUIDs, a profile hash, or built-in pack IDs verified by the client against its bundled catalog.",
+  "description": "One Box telemetry event or an array of events. Every event records a persistent installation ID, a generated invocation ID, the invocation's context snapshot (repeated unchanged on every event of the invocation), and event data. Payload strings are fixed enums, normalized numeric versions, a Core source commit, generated UUIDs, a profile hash, or built-in pack IDs verified by the client against its bundled catalog.",
   "oneOf": [
     {
       "$ref": "#/definitions/event"
@@ -89,6 +89,20 @@
           "minLength": 5,
           "maxLength": 14,
           "pattern": "^(0|[1-9][0-9]{0,3})\\.(0|[1-9][0-9]{0,3})\\.(0|[1-9][0-9]{0,3})$"
+        },
+        "core_version": {
+          "description": "Box Core library version normalized to MAJOR.MINOR.PATCH. Omit prerelease labels and build metadata. Each component is at most four digits. Optional for clients that do not report it.",
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 14,
+          "pattern": "^(0|[1-9][0-9]{0,3})\\.(0|[1-9][0-9]{0,3})\\.(0|[1-9][0-9]{0,3})$"
+        },
+        "core_commit": {
+          "description": "Git commit ID of the linked Box Core source, from trusted build metadata. Null means that metadata is unavailable. Optional for clients that do not report it. Never substitute the CLI or another application's commit.",
+          "type": ["string", "null"],
+          "minLength": 40,
+          "maxLength": 40,
+          "pattern": "^[0-9a-f]{40}$"
         },
         "os_family": {
           "type": "string",
