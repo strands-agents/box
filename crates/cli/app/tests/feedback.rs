@@ -369,6 +369,10 @@ fn a_no_sends_nothing_and_keeps_the_draft() {
     // Nothing listens here, so a request would fail the command.
     let (ok, said, error) = home.send("1", Some("http://127.0.0.1:9/box/feedback"), "n\n");
     assert!(ok, "{error}");
+    assert!(
+        said.contains("Send this report to http://127.0.0.1:9/box/feedback? [y/N]"),
+        "{said}"
+    );
     assert!(said.ends_with("Not sent. The draft is kept.\n"), "{said}");
     assert!(home.draft(1).exists());
 }
@@ -466,6 +470,10 @@ fn send_without_a_number_goes_through_every_draft_until_the_operator_stops() {
     command.env("BOX_FEEDBACK_ENDPOINT", &endpoint);
     let (ok, said, error) = on_terminal(command, "y\nd\nn\nq\nn\n");
     assert!(ok, "{error}");
+    assert!(
+        said.contains(&format!("Send this report to {endpoint}? [y] send")),
+        "{said}"
+    );
     assert!(said.contains("Draft 4 of 5"), "{said}");
     assert!(!said.contains("Draft 5 of 5"), "q stops the walk: {said}");
     assert!(said.ends_with("Sent 1, discarded 1, kept 3.\n"), "{said}");
@@ -583,7 +591,7 @@ fn a_report_over_the_size_the_service_takes_is_refused_before_the_question() {
     let (ok, said, error) = home.send("1", Some("http://127.0.0.1:9/box/feedback"), "y\n");
     assert!(!ok && error.contains("the limit is 8192"), "{error}");
     assert!(
-        !said.contains("Report this issue"),
+        !said.contains("Send this report"),
         "refused before the question: {said}"
     );
     assert!(home.draft(1).exists());

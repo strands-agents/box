@@ -1,7 +1,7 @@
 # Feedback reports
 
 An agent in a box can draft a short report when Box itself gets in its way. The operator reads
-each draft and decides whether it goes to the Strands Agents team. This page says how a draft is
+each draft and decides whether it goes to the address in `BOX_FEEDBACK_ENDPOINT`. This page says how a draft is
 made, where it waits, and what is sent. [`box feedback`](../../cli/cli.md#box-feedback) is the
 operator's side, and [`FEEDBACK.md`](../../../FEEDBACK.md) says what a report holds.
 

@@ -2,9 +2,9 @@
 
 An agent working in a box can draft a short report when Box itself gets in its way: a refusal, an
 error it could not act on, missing guidance, or a Box program that behaves unlike the real one.
-You review each draft, and it is sent to the Strands Agents team only when you approve it.
-[`box feedback`](docs/cli/cli.md#box-feedback) is the command that lists, shows, edits, discards,
-and sends them.
+You review each draft, and it is sent only when you approve it, to the address that you set in
+`BOX_FEEDBACK_ENDPOINT`. [`box feedback`](docs/cli/cli.md#box-feedback) is the command that lists,
+shows, edits, discards, and sends them.
 
 Feedback is separate from [usage telemetry](CLI_TELEMETRY.md). Telemetry never holds command text
 or paths. A feedback report can, because the agent writes it in its own words, so you see every

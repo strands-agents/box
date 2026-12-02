@@ -488,8 +488,7 @@ impl Launcher {
         let (draft, _) = self.feedback_draft(number)?;
         let body = self.feedback_body(&draft.value)?;
         say(output, &format!("{}\n", body.text))?;
-        say(output, &format!("It goes to {endpoint}.\n"))?;
-        if !answer_yes("Report this issue to the Box team?", input, output)? {
+        if !answer_yes(&format!("Send this report to {endpoint}?"), input, output)? {
             return say(output, "Not sent. The draft is kept.\n");
         }
         self.feedback_post(&endpoint, &draft, &body, output)
@@ -507,7 +506,6 @@ impl Launcher {
         if waiting.is_empty() {
             return say(output, "No feedback drafts are waiting.\n");
         }
-        say(output, &format!("Reports go to {endpoint}.\n"))?;
         let (mut sent, mut discarded) = (0, 0);
         for (index, draft) in waiting.iter().enumerate() {
             say(
@@ -524,7 +522,9 @@ impl Launcher {
             say(output, &format!("{}\n", body.text))?;
             say(
                 output,
-                "Report this issue to the Box team? [y] send, [n] keep, [d] discard, [q] stop: ",
+                &format!(
+                    "Send this report to {endpoint}? [y] send, [n] keep, [d] discard, [q] stop: "
+                ),
             )?;
             let _ = output.flush();
             let mut answer = String::new();
