@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use cedar_policy::{ActionConstraint, EntityUid, Policy, PolicySet};
 use egress_gateway::{is_bindable_host, normalize_host};
@@ -10,22 +10,35 @@ use serde_json::Value;
 
 use crate::PolicyError;
 use crate::check::{Refused, RuleRef};
+use crate::path::{FIRMLINK_ALIAS, home_names_with};
 use crate::schema::action::FS_OTHER;
 use crate::schema::attr::{CWD, HOST, IP4, IP6, PATH, PROGRAM, PROGRAM_PATH, REMOVED_IP};
 
 const BOX_ACTION_TYPE: &str = "Box::Action";
 
 /// The operator a policy loads for.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Operator {
     home: Option<PathBuf>,
+    /// Whether the macOS data-volume firmlink names the home too. Fixed by the platform; a field
+    /// only so a test can judge both arms on one host.
+    firmlink_alias: bool,
+}
+
+impl Default for Operator {
+    fn default() -> Self {
+        Self::unanchored()
+    }
 }
 
 impl Operator {
     /// An operator with no stated home, so no literal is judged against one.
     #[must_use]
     pub fn unanchored() -> Self {
-        Self { home: None }
+        Self {
+            home: None,
+            firmlink_alias: FIRMLINK_ALIAS,
+        }
     }
 
     /// State the home a rule's path literal is spelled `~/…` under.
@@ -35,12 +48,20 @@ impl Operator {
         self
     }
 
-    /// Every spelling of the home a literal is judged against: as stated, and canonical.
+    /// State whether the data-volume firmlink names the home, whatever the platform.
+    #[cfg(test)]
+    fn with_firmlink_alias(mut self, firmlink_alias: bool) -> Self {
+        self.firmlink_alias = firmlink_alias;
+        self
+    }
+
+    /// Every spelling of the home a literal is judged against: as stated, as canonical, and, on
+    /// macOS, each of those through the `/System/Volumes/Data` firmlink.
     fn homes(&self) -> Vec<String> {
         let Some(home) = &self.home else {
             return Vec::new();
         };
-        let mut homes = Vec::new();
+        let mut homes: Vec<String> = Vec::new();
         for candidate in [Some(home.clone()), home.canonicalize().ok()]
             .into_iter()
             .flatten()
@@ -50,8 +71,13 @@ impl Operator {
             };
             let trimmed = text.trim_end_matches('/');
             let spelling = if trimmed.is_empty() { "/" } else { trimmed };
-            if !homes.iter().any(|known| known == spelling) {
-                homes.push(spelling.to_string());
+            for name in home_names_with(Path::new(spelling), self.firmlink_alias) {
+                let Some(name) = name.to_str() else {
+                    continue;
+                };
+                if !homes.iter().any(|known| known == name) {
+                    homes.push(name.to_string());
+                }
             }
         }
         homes
@@ -2307,6 +2333,102 @@ mod tests {
         }
     }
 
+    /// The operator on macOS, where the firmlink names the home. Stated, so the macOS arm is
+    /// judged on every host.
+    fn anchored_on_macos() -> Operator {
+        anchored().with_firmlink_alias(true)
+    }
+
+    /// The macOS firmlink names the same file as the path without it, so a literal spelled through
+    /// it is the home-relative path it names; a sibling or another path on the data volume is not.
+    #[test]
+    fn the_firmlink_spelling_of_the_home_is_refused_with_the_home_relative_form() {
+        for (comparison, written) in [
+            (
+                r#"context.input.path == "/System/Volumes/Data/Users/me/.ssh/id""#,
+                "~/.ssh/id",
+            ),
+            (
+                r#"context.input.path == "/System/Volumes/Data/Users/me""#,
+                "~",
+            ),
+            (
+                r#"context.input.path == "/System/Volumes/Data/Users/me/./x""#,
+                "~/x",
+            ),
+            (
+                r#"context.input.path == "/System/Volumes/Data/Users//me/x""#,
+                "~/x",
+            ),
+            (
+                r#"context.input.path like "/System/Volumes/Data/Users/me/.ssh/*""#,
+                "~/.ssh/*",
+            ),
+            (
+                r#"context.input.path like "/System/Volumes/Data/Users/me/*""#,
+                "~/*",
+            ),
+            (
+                r#"["~/ok", "/System/Volumes/Data/Users/me/x"].contains(context.input.path)"#,
+                "~/x",
+            ),
+        ] {
+            let policies = parsed(&format!(
+                r#"forbid(principal, action == Box::Action::"fs:read", resource)
+                when {{ {comparison} }};"#
+            ));
+            let error = judge(&policies, &anchored_on_macos())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(&format!("write \"{written}\"")),
+                "{comparison}: {error}"
+            );
+        }
+
+        for (action, comparison) in [
+            (
+                "shell:spawn",
+                r#"context.input.cwd == "/System/Volumes/Data/Users/me/project""#,
+            ),
+            (
+                "shell:exec",
+                r#"context.input.program_path == "/System/Volumes/Data/Users/me/bin/tool""#,
+            ),
+        ] {
+            let policies = parsed(&format!(
+                r#"forbid(principal, action == Box::Action::"{action}", resource)
+                when {{ {comparison} }};"#
+            ));
+            let error = judge(&policies, &anchored_on_macos())
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("write \"~/"), "{comparison}: {error}");
+        }
+    }
+
+    /// A sibling of the home is not the home under either name.
+    #[test]
+    fn a_sibling_of_the_home_loads_under_the_firmlink_spelling() {
+        for comparison in [
+            r#"context.input.path == "/System/Volumes/Data/Users/meow/x""#,
+            r#"context.input.path == "/System/Volumes/Data/opt/x""#,
+            r#"context.input.path == "/System/Volumes/Data""#,
+            r#"context.input.path like "/System/Volumes/Data/Users/meow/*""#,
+            r#"context.input.path like "/System/Volumes/Data/opt/*""#,
+            r#"context.input.path like "/System/Volumes/Data*""#,
+        ] {
+            let policies = parsed(&format!(
+                r#"forbid(principal, action == Box::Action::"fs:read", resource)
+                when {{ {comparison} }};"#
+            ));
+            assert!(
+                judge(&policies, &anchored_on_macos()).is_ok(),
+                "{comparison}"
+            );
+        }
+    }
+
     /// The shapes that wrap the attribute or the literal reach the same judgement as a bare `==`.
     #[test]
     fn a_wrapped_comparison_and_each_set_method_judge_the_literal() {
@@ -2356,6 +2478,52 @@ mod tests {
                 "{condition} compares a spelling a decision reads"
             );
         }
+    }
+
+    /// Off macOS `/System/Volumes/Data/…` is an ordinary directory beside the home, not the home,
+    /// so a literal spelled through it is not refused and `~/…` never stands for it.
+    #[test]
+    fn off_macos_the_firmlink_spelling_is_not_the_home() {
+        let off = anchored().with_firmlink_alias(false);
+        for comparison in [
+            r#"context.input.path == "/System/Volumes/Data/Users/me/.ssh/id""#,
+            r#"context.input.path == "/System/Volumes/Data/Users/me""#,
+            r#"context.input.path like "/System/Volumes/Data/Users/me/*""#,
+        ] {
+            let policies = parsed(&format!(
+                r#"forbid(principal, action == Box::Action::"fs:read", resource)
+                when {{ {comparison} }};"#
+            ));
+            assert!(judge(&policies, &off).is_ok(), "{comparison}");
+        }
+        assert_eq!(off.homes(), vec!["/Users/me".to_string()]);
+    }
+
+    #[test]
+    fn the_homes_a_literal_is_judged_against_hold_the_firmlink_spelling_once() {
+        let homes = anchored_on_macos().homes();
+        assert_eq!(
+            homes,
+            vec![
+                "/Users/me".to_string(),
+                "/System/Volumes/Data/Users/me".to_string()
+            ]
+        );
+        let root = Operator::unanchored()
+            .anchored_at("/")
+            .with_firmlink_alias(true)
+            .homes();
+        assert_eq!(root, vec!["/".to_string()]);
+        let already = Operator::unanchored()
+            .anchored_at("/System/Volumes/Data/Users/me")
+            .with_firmlink_alias(true)
+            .homes();
+        assert_eq!(already, vec!["/System/Volumes/Data/Users/me".to_string()]);
+        let lookalike = Operator::unanchored()
+            .anchored_at("/System/Volumes/DataX/me")
+            .with_firmlink_alias(true)
+            .homes();
+        assert_eq!(lookalike.len(), 2, "{lookalike:?}");
     }
 
     /// A rule that reads a judged attribute in a shape the judge does not model is refused, so a

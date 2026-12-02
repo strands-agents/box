@@ -408,6 +408,9 @@ The inert-rule check sorts each rule into one of three classes:
   make it match.
   The path checks include `cwd` on `shell:exec` and `shell:spawn`: an absolute literal below the
   operator's home must use `~/…` instead.
+  The home is judged under each name it has: as stated and as canonical. The macOS
+  `/System/Volumes/Data` firmlink adds a name on macOS only; see
+  [the operator home](../user/policy.md#a-literal-that-nothing-can-match).
   The check reads a literal through a record or a set around both operands, and through
   `contains`, `containsAny`, and `containsAll`. It also refuses, as an unsupported clause, a rule
   that reads a `context.input` path, program, or host attribute where it cannot read the
