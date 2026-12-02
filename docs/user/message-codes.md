@@ -151,7 +151,7 @@ is what you intended.
 
 | Code | Severity | Meaning | What to do |
 |---|---|---|---|
-| `B0201` | note | The process has direct sandbox grants for these paths. By default, direct access produces no policy decision. | Check each path. Remove an entry from the filesystem lists if the process must not reach it. See [`[agent.filesystem]` and `[tool.<name>.filesystem]`](config.md#agentfilesystem-and-toolnamefilesystem). |
+| `B0201` | note | A process reaches these paths directly, with no policy decision. | This describes default access. For a process with [native filesystem policy](native-filesystem-policy.md), Box also checks supported operations. Check each path. Remove an entry from the filesystem lists if the process must not reach it. See [`[agent.filesystem]` and `[tool.<name>.filesystem]`](config.md#agentfilesystem-and-toolnamefilesystem). |
 | `B0202` | note | A process's filesystem grant reaches a credential store. | Remove the grant unless the process needs that store. See [`[agent.filesystem]` and `[tool.<name>.filesystem]`](config.md#agentfilesystem-and-toolnamefilesystem). |
 | `B0203` | note | A secret source runs a host program outside every sandbox, or skips a path it protects. | See [how a run reads the secrets](config.md#how-a-run-reads-the-secrets) and [what Box protects](config.md#what-box-protects). |
 | `B0204` | note | The egress gateway also trusts root certificates from this host's trust store. | See [networks that re-sign TLS](egress.md#networks-that-re-sign-tls). |
