@@ -704,8 +704,7 @@ async fn handle_client_frame(
                 .await;
             }
             if notification {
-                protocol_2026_07_28::cancel_request(&request, exchange)
-                    .map_err(|refusal| refuse_frame(exchange, refusal))?;
+                protocol_2026_07_28::cancel_request(&request, exchange)?;
             }
             if method == "tools/list" {
                 if exchange.connection.phase != McpConnectionPhase::Active {
@@ -2165,7 +2164,7 @@ done"#
                 (
                     "initialized twice",
                     true,
-                    r#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}"#,
+                    r#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{"again":true}}"#,
                     "arrived before initialize completed",
                 ),
                 (
