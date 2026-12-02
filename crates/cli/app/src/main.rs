@@ -973,6 +973,7 @@ fn run(
     banner: Option<bool>,
 ) -> Result<ExitCode, Error> {
     let started = Instant::now();
+    let began = std::time::SystemTime::now();
     let launcher = run_launcher(banner);
     let (launch, session) = prepare_run(
         name,
@@ -986,7 +987,7 @@ fn run(
     let id = launch.name().to_owned();
     let config = launch.config().to_path_buf();
     let result = launch.run_with_telemetry(args, session);
-    launcher.feedback_notice(&id, &config);
+    launcher.feedback_notice(&id, &config, began);
     result
 }
 

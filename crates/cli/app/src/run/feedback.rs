@@ -553,9 +553,9 @@ impl Launcher {
         )
     }
 
-    /// Queue the reports the agent left during the run whose `box.toml` is `config`, and say when
-    /// drafts are waiting.
-    pub fn feedback_notice(&self, box_id: &str, config: &Path) {
+    /// Queue the reports the agent left during the run that began at `started` and whose `box.toml`
+    /// is `config`, and say when drafts are waiting.
+    pub fn feedback_notice(&self, box_id: &str, config: &Path, started: SystemTime) {
         let queue = self.feedback_queue();
         let base = super::box_home_base(&self.host.home, &self.host.box_home);
         // Before the inbox is read, so a report sent more than 7 days ago can be drafted again.
@@ -567,7 +567,16 @@ impl Launcher {
             .feedback_inbox(config)
             .filter(|inbox| inbox.symlink_metadata().is_ok_and(|inbox| inbox.is_dir()))
             .filter(|_| create_real_directory(&queue, base).is_ok())
-            .and_then(|inbox| ingest(&inbox, &queue, Some(box_id), &self.feedback_homes()).ok())
+            .and_then(|inbox| {
+                ingest(
+                    &inbox,
+                    &queue,
+                    Some(box_id),
+                    &self.feedback_homes(),
+                    started,
+                )
+                .ok()
+            })
             .unwrap_or_default();
         if taken.repeats > 0 {
             eprintln!(

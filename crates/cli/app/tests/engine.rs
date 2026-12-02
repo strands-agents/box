@@ -1268,6 +1268,28 @@ fn a_report_the_agent_leaves_in_its_temporary_folder_is_queued_when_the_run_ends
 }
 
 #[test]
+fn a_file_that_does_not_parse_and_is_newer_than_its_run_waits_for_the_next_run() {
+    let scene = Scene::new();
+    let inbox = feedback_probe(&scene);
+    let run = |script: &str| {
+        let output = scene
+            .command(&scene.workspace(), "reporter", &["-c", script])
+            .output()
+            .expect("box runs");
+        succeeded(&output);
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    // Half of a report, as another run of the profile leaves while it is still writing.
+    let said = run(r#"printf '%s' '{"kind":"refus' > "$TMPDIR/box-feedback/half.json""#);
+    assert!(!said.contains("feedback"), "{said}");
+    assert!(inbox.join("half.json").is_file(), "the file stays");
+    // The next run began after the file was written, so the file is not a report.
+    let said = run("true");
+    assert!(said.contains("box: discarded 1 feedback file(s)"), "{said}");
+    assert!(!inbox.join("half.json").exists());
+}
+
+#[test]
 fn an_agent_that_links_its_feedback_folder_elsewhere_removes_nothing_there() {
     let scene = Scene::new();
     let inbox = feedback_probe(&scene);

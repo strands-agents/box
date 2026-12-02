@@ -50,7 +50,8 @@ in one run, and takes those oldest first:
 
 | Entry | Result |
 | --- | --- |
-| A link, an empty folder, a file over 16 KiB, or anything that is not a JSON object | Removed. A folder that holds something stays. |
+| A file that does not parse as JSON and was written after this run began | Left for the next run of the profile. Two runs of one profile share the folder, and the other run may still be writing the file. |
+| A link, an empty folder, a file over 16 KiB, or anything else that is not a JSON object | Removed. A folder that holds something stays. |
 | A report whose fingerprint matches a waiting draft | Removed, and that draft's `seen` goes up by one. |
 | A report whose fingerprint matches a sent report | Removed. |
 | A fourth new report in one run | Removed. |
