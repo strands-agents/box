@@ -2,6 +2,9 @@
 
 #![warn(missing_docs, unreachable_pub)]
 
+/// The voice of this crate's stderr messages, which `diagnostics::diag!` reads.
+const DIAGNOSTIC_SOURCE: diagnostics::Source = diagnostics::Source::Policy;
+
 mod adapters;
 mod address;
 mod cap;
@@ -18,6 +21,8 @@ mod error;
     )
 )]
 mod grammar;
+#[cfg(feature = "experimental-idle-flush")]
+mod history_flush;
 mod mcp_input;
 mod mcp_schema;
 mod observe;
@@ -38,7 +43,7 @@ mod test_event_schema;
 mod test_history;
 
 #[cfg(feature = "egress-adapter")]
-pub use adapters::egress::EgressPolicyInterceptor;
+pub use adapters::egress::{EgressPolicyInterceptor, ReplyReader};
 #[cfg(feature = "script-adapter")]
 pub use adapters::script::{
     RenameDestination, ScriptPermit, ScriptPolicyInterceptor, ScriptRefusal,
@@ -55,10 +60,11 @@ pub use dogwood::event_schema_source;
 pub use error::{PolicyDiagnostic, PolicyError, PolicyStagingError};
 pub use grammar::{BindingRefusal, GrammarBindings, ToolGrammar, ToolGrammarError, ToolGrammars};
 pub use mcp_schema::{
-    McpSchemaError, compose_action_schema, generate_mcp_schema, validate_mcp_schema_composition,
+    McpSchemaError, OmittedTool, compose_action_schema, generate_mcp_schema,
+    generate_mcp_schema_with_omissions, validate_mcp_schema_composition,
 };
 pub use observe::DecisionObserver;
-pub use outcome::{Delivery, FsResult, Outcome};
+pub use outcome::{Delivery, FsResult, McpReply, Outcome, PendingToolResponse};
 pub use path::{ApprovedPath, PathRefusal, PathResolver};
 pub use policy::{
     ENGINE_ID, EffectivePolicy, Policy, PolicyEngine, SELF_DEFENDED_FILES, SchemaStage,
@@ -66,3 +72,6 @@ pub use policy::{
 pub use request::{FsAccess, FsOperation, Principal, Request, RequestId};
 pub use schema::GovernedBox;
 pub use spelling::{Operator, PolicyWarning};
+
+#[cfg(feature = "experimental-idle-flush")]
+pub use history_flush::{HistoryFlushSnapshot, HistoryFlusher};

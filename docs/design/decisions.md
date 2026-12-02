@@ -4,10 +4,15 @@ This page records the reasons for Box's design. Each entry states a decision and
 residual risks, or required precautions. It also names a rejected alternative when that explains the
 decision.
 
-> This is a historical record of design choices. An entry explains the reasoning at the time of the
-> decision and can fall behind the code. The code owns current behaviour. Use an entry to understand
-> the reasoning, then read its named tests or crate to check current behaviour. Correct an entry if
-> it disagrees with the code.
+> An entry explains the reasoning at the time of the decision. The log can lag the code, and the
+> code owns current behaviour. Use an entry to understand the reasoning, then read the code and its
+> tests to check current behaviour. A change that goes against an entry either fits the code to the
+> entry or rewrites the entry, and a human approves the rewrite. A pull request that changes what
+> an entry says fixes that entry.
+
+An entry belongs here only when the user decided a choice that refuses or redirects a later change to a
+different part of Box. New and rewritten entries have a paragraph, then **Rejected.**, then
+**Cost.**, and name no test.
 
 Each entry has a stable anchor. Code and other documents link an entry by that anchor, so do not
 rename one.
@@ -68,22 +73,37 @@ constrains what the program does.
 ## The box
 
 <a id="linux-evaluation-requires-explicit-consent"></a>
-### Linux startup does not require an environment opt-in
+### Linux ARM64 startup does not require an environment opt-in
 
-The Linux command line and library validate configuration without an environment opt-in.
+The Linux ARM64 command line and library validate configuration without an environment opt-in.
 `EXPERIMENTAL_LINUX_SUPPORT` has no effect, including when an existing script sets it to `TRUE`. An
-extra environment gate would require every caller and test to supply consent separately from
-configuration. The cost is that the variable no longer prevents accidental Linux use. Host
+extra environment gate would require every ARM64 caller and test to supply consent separately from
+configuration. The cost is that the variable no longer prevents accidental Linux ARM64 use. Host
 requirements, process hardening, filesystem grants, and containment checks still apply. A missing or
 invalid configuration still fails before a workload starts.
 
-Stable releases can include Linux ARM64, and `publish_linux=false` retains a macOS-only stable
-release without a workflow revert. Keeping Linux in preview only would prevent an accepted Linux
-build from using the stable channel. The release owner must establish Linux readiness before
-publishing its archive. Linux previews always include ARM64 Linux and leave the latest stable
-release unchanged. Removing the startup flag does not authorize a release or establish security
+Every release, stable or Linux preview, includes macOS and Linux ARM64. The release workflow has no
+input that omits Linux ARM64, and only the Linux x86-64 archive is optional, through `publish_linux_x86`. An input
+that omits ARM64 would let a release drop a supported platform by accident.
+The x86-64 archive is selected by default and can be omitted with `publish_linux_x86=false`.
+The release owner must establish Linux readiness before each release. Linux previews leave the latest
+stable release unchanged. Removing the startup flag does not authorize a release or establish security
 acceptance. The native filesystem policy experiment retains its separate configuration and Cargo
 feature controls.
+
+<a id="linux-x86-startup-requires-explicit-consent"></a>
+### Linux x86-64 startup does not require an environment opt-in
+
+The Linux x86-64 command line and library use configuration-driven startup without a separate
+consent variable. `EXPERIMENTAL_X86_SUPPORT` has no effect, including when an existing script sets
+it to `TRUE`. Filesystem grants, syscall restrictions, and operating system prerequisites still apply.
+
+**Rejected.** The former experimental startup variable required a separate step for each caller
+and test without changing what the sandbox permits.
+
+**Cost.** The variable no longer prevents accidental x86-64 execution. Operators must qualify their
+environment and workloads; removing the gate does not authorize publication or establish security
+acceptance. The release workflow keeps its separate `publish_linux_x86` archive selector.
 
 <a id="native-filesystem-policy-requires-explicit-selection"></a>
 ### Native filesystem policy requires explicit selection
@@ -365,7 +385,7 @@ access to it.
 one translator takes that type with a launch role. A spec holds four fields. `command` names the
 program and its fixed leading arguments. `workspace` sets the initial working directory and grants
 nothing. `env` supplies the literal environment with no inheritance from the surrounding OS.
-`filesystem` lists the paths the process's own syscalls can reach. It has eight lists for `[agent]`
+`filesystem` lists the paths the process's own syscalls can reach. It has nine lists for `[agent]`
 and six for `[tool.<name>]`. A tool refuses `metadata` and `exec` by name because its sandbox
 already discovers metadata and runs its toolchain through broad exec. Before this, the agent table
 and the tool table had grown apart, each with its own grant keys and its own translation. With one
@@ -398,8 +418,8 @@ the operator's home, because it runs as the operator and looks for its session t
 <a id="direct-filesystem-reach-is-declared-and-disclosed"></a>
 ### Direct filesystem reach is declared in the configuration and disclosed at startup
 
-`[agent.filesystem]` carries eight lists: `read`, `write`, `read_file`, `write_file`, `list`,
-`metadata`, `exec`, and `deny`. Each entry names one path on the surrounding OS that the process's
+`[agent.filesystem]` carries nine lists: `read`, `write`, `read_file`, `write_file`, `list`,
+`metadata`, `exec`, `deny`, and `deny_write`. Each entry names one path on the surrounding OS that the process's
 own syscalls can reach. Directory entries are recursive and file entries are exact. Paths are
 absolute or `~`-relative, with no wildcard syntax. `write` does not imply `read`. These keys let an
 unmodified coding agent edit files in a box. Its native file tools issue direct syscalls. When the
@@ -442,6 +462,31 @@ move executed outside the workload's mount namespace.
 
 A path these lists name does not join the Shell's reachable set, so `read = ["~/vendor/sdk"]` makes
 the agent's own read work while `cat` through the Shell stays refused.
+
+<a id="a-read-entry-may-name-a-link-to-a-file"></a>
+### A read entry may name a link to a file
+
+A `read` or `read_file` entry may name a symbolic link to a file, such as `/usr/bin/cc`. The grant is
+the file the link resolves to, and the box also shows that file at the link's name, read-only. A
+program runs a helper by the name `PATH` finds. Granting only the target left that name missing,
+so cargo failed with `linker 'cc' not found` on Linux. The links in between, such as
+`/etc/alternatives/cc`, are not granted: Linux binds the file at the named path, and macOS allows
+reading the metadata of each link on the way, linked folders included. For a linked folder below
+the link's own folder, such as `current` in `helper -> current/file`, the path asked for through it,
+`current/file`, is granted the same way, because macOS tests that path's existence before it
+follows `current`. A linked folder anywhere else, such as `current` in
+`~/.local/bin/java -> ~/.sdkman/candidates/java/current/bin/java` or `/tmp` in a link to
+`/tmp/build/out`, gets no such path, so on macOS the link's own name may still fail to open. The grant is built from one lookup of the link, compared
+with the file the run approved, so a hop swapped after the spawn check is refused rather than
+granted. We rejected granting the folders that hold the links, such as
+`/usr/bin` or `/etc/alternatives`, because that grants every file in them. The link must sit in its
+own real folder, and every other list still refuses a link. A link inside a credential store is
+refused, because the store exception resolves the entry again at each spawn, and the link could be
+pointed at another file of the store during a run. A write, exec, list or metadata grant
+through a link would act on a name the operator did not state as that file.
+`a_read_entry_naming_a_link_to_a_file_reads_by_both_names`,
+`a_read_entry_naming_a_link_through_a_linked_folder_reads_by_both_names` and
+`a_link_hop_swapped_after_the_spawn_check_is_refused` pin it.
 
 <a id="the-runtime-minimum-is-two-sets-and-the-agent-takes-the-smaller-one"></a>
 ### The runtime minimum is two sets, and the agent takes only the smaller one
@@ -503,16 +548,18 @@ input inside its parent's boundary because native descendants raise no new decis
 <a id="ca-trust-is-a-per-process-environment-value"></a>
 ### CA trust is a per-process environment value, not a system trust store
 
-Box composes six CA environment names for each process and sets each one to the gateway's CA:
+Box composes six CA environment names for each gateway-routed process and sets each one to the
+gateway's CA:
 `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `CODEX_CA_CERTIFICATE`, `AWS_CA_BUNDLE`,
 `REQUESTS_CA_BUNDLE`, and `GIT_SSL_CAINFO`. The general alternative is one system trust store, which
 on macOS is the keychain, and a contained process can neither reach nor change it. Most runtimes
 honour `SSL_CERT_FILE`. `botocore` instead reads `AWS_CA_BUNDLE`, and the libcurl in Apple git reads
 only `GIT_SSL_CAINFO`. Setting a name a runtime ignores costs nothing, so the rule is "every name a
 supported runtime reads", and the list grows when a runtime is added. Box reserves each name and
-refuses a table that states one at startup. Letting the workload choose a CA bundle would let it
+refuses a gateway table that states one at startup. Letting the workload choose a CA bundle would let it
 choose a trust root. A CA name is trust and never authorization, and the gateway stays the one
-outbound boundary.
+outbound boundary. A native-egress process gets none of these names, and its table may set them; see
+[a native-egress process keeps its own proxy and trust settings](#a-native-egress-process-keeps-its-own-proxy-and-trust-settings).
 
 <a id="an-mcp-server-is-one-configuration-table"></a>
 ### Every MCP server is one `[mcp.<name>]` table, and its start is a policy decision
@@ -528,6 +575,32 @@ server. A forbid or an absent permit leaves it unstarted, as
 `absent_start_permit_refuses_the_server_and_it_never_runs` checks. A remote credential is always a
 `secret.ref` locator and never a literal token, and the box never parses a harness's own
 configuration file to find one.
+
+<a id="mcp-nonmatches-retain-ordinary-agent-execution"></a>
+### MCP non-matches retain ordinary execution inside the agent sandbox
+
+An MCP alias selects ordinary execution only after the broker reports a valid command non-match,
+so a shared launcher remains usable without new agent authority.
+Refusing every non-match makes a server declaration hide unrelated calls to the same launcher.
+The cost is that a mistyped server command can run under the agent's grants without Box's MCP tool
+checks, so the broker records the non-match as a `strands.box.mcp.unmatched` diagnostic.
+Policy denials, ambiguous matches, and invalid routing responses do not select this path, as
+`only_a_valid_nonmatch_response_can_execute_fallback` and the admission tests check.
+The alias uses direct execution, requires a shebang for scripts, and stops on unexpected lookup
+errors; it does not acquire an implicit shell to make a program run.
+`ordinary_fallback_keeps_agent_grants_and_never_receives_server_secrets` pins the retained sandbox
+and the absence of server credentials.
+
+<a id="mcp-executable-filenames-name-their-aliases"></a>
+### MCP executable filenames name their aliases
+
+A stdio MCP `command` names the executable to launch, as a bare name or an absolute path.
+The executable's filename names the alias the agent calls, including when the executable is outside
+`PATH`. The path as written keeps the invocation name of a symbolic link, while policy checks the
+resolved executable identity. We rejected separate `alias` or `executable` fields because the
+filename supplies the invocation name without another configuration choice. The cost is that two
+executable paths with the same filename and identical fixed arguments cannot select different
+servers; the existing exact-match precedence and wildcard-overlap rules apply to the derived alias.
 
 <a id="a-stdio-mcp-server-runs-contained"></a>
 ### Every stdio MCP server runs contained, in its own sandbox
@@ -562,7 +635,11 @@ only when its first request names no cursor and each later request names the cur
 previous page returned on the same connection. Box holds the reply to the last page until it stages
 the schema. The client therefore cannot see a tool before Box enforces its rules. A list that does
 not change the catalog commits nothing. A list that changes it replaces it, and a refused list keeps
-a stdio server's accepted catalog. We replaced discovery that made Box page the server itself. That
+a stdio server's accepted catalog. A tool whose schema doesn't generate, or doesn't compose with the
+Box schema, on its own is left out of the catalog with a warning, so its calls are refused and the
+server's other tools stay usable. Refusing the whole server was rejected, because one tool that the
+operator can't change cost every tool on it. We replaced discovery that made Box page the server
+itself. That
 approach made the broker an MCP client and required two discovery models. If the client stops
 paging, Box never stages the server and refuses its tool calls. A server the MCP client never lists
 stays undiscovered, and a terminal server failure stops a later open from starting another process
@@ -607,9 +684,24 @@ fails with `EPERM: operation not permitted, posix_spawn '/bin/sh'` for every hoo
 reaches stderr, and `run` exits 0, so the operator sees no failure. Granting `process-exec` on
 `/bin/sh` would make it work, but the commands the hook issues would then raise no decision, so an
 authored `forbid` would never see them. Once rewritten, each hook command reaches the mediated Shell
-and raises `shell:exec`, and each file it touches raises its own `fs:*`. Two limits remain. A hook
-that reads its payload on stdin sees nothing because the alias forwards no input. Plugin hooks
-remain broken because most of them exec a script.
+and raises `shell:exec`, and each file it touches raises its own `fs:*`. The alias forwards a hook's finite stdin to the Shell, so a hook reads its payload with a Shell
+command such as `cat` or `jq`, or with a program that the Shell starts in its own sandbox. Plugin
+hooks remain broken because most of them exec a script.
+
+<a id="core-writes-stderr-only-through-diag-and-codes-each-kind"></a>
+### Box Core writes stderr only through `diag!`, and codes each kind of message but internal failures
+
+Every Box Core message reaches stderr through `diagnostics::diag!` as
+`<source>: <severity>[<code>]: <text>`, and clippy refuses any other stderr write in Core crates.
+Each kind of message, one cause the reader can act on rather than one error type, has one code;
+the registry sets its source and severity. An internal failure the reader can only report has no
+code. The format is a convention on a shared stream, not an authenticated channel.
+
+**Rejected.** Codes only for messages a reader acts on today: an uncoded kind cannot be
+explained later.
+
+**Cost.** Each new kind of message needs a code and a row on `message-codes.md`. A reader must not
+treat a coded line as proof that Box wrote it.
 
 ## Policy
 
@@ -625,13 +717,38 @@ restriction. A capability returns `Result<Vec<Mutation>, String>`, containing ed
 never an allow. `egress-gateway` keeps no dependency on `policy` at all. Do not add a second allow
 path, and do not give a mechanism its own verdict to save a round trip.
 
+The one exception is
+[log-only mode](#log-only-mode-turns-only-a-recorded-policy-denial-into-an-allow), where the
+engine itself lets a recorded policy denial go ahead.
+
+<a id="log-only-mode-turns-only-a-recorded-policy-denial-into-an-allow"></a>
+### Log-only mode turns only a recorded policy denial into an allow
+
+`PolicyEngine::log_only` lets an engine return `Allow` for a `forbid` or a missing `permit`, so a
+builder can trial a policy on real work. It does so only for a request that entered history, so
+the outcome is recorded as it happened. The `Allow` carries `would_deny` and the denial's rule, and
+the observer sees that same verdict. An absent policy, a pending one, an evaluation fault, and a
+degraded MCP tool still deny, so a missing or broken policy never fails open.
+
+**Rejected.** Showing the observer the real denial while the caller gets the allow, because every
+record would then reconcile two answers for one request. A new `Decision` variant, which every
+caller would have to handle.
+
+**Cost.** The policy protects nothing while the mode is on. Code that reads an `Allow` must check
+`would_deny` before treating it as a permit the policy gave.
+
 <a id="no-connection-is-opaque-to-the-boundary"></a>
-### The gateway terminates every connection, so no tunnel is opaque
+### The gateway terminates every connection, and copies bytes only for a decided WebSocket
 
 An interceptor must see each request and each response effect, so the gateway always terminates TLS.
-Box no longer supports opaque tunnelling, splicing, or raw byte copying. A connection whose
-plaintext the boundary cannot read cannot raise `http:request` and would bypass that authorization.
-The box cannot reach a plaintext or non-HTTP upstream over `CONNECT`.
+Box does not support opaque tunnelling or splicing. A connection whose plaintext the boundary cannot
+read cannot raise `http:request` and would bypass that authorization. The one stream that the gateway
+copies as raw bytes is a WebSocket, after `websocket:connect` permits its handshake and the server
+answers `101`. Policy decides nothing after the `101`, and the gateway reads no frame, so it redacts
+no credential in a message. A decision for each message lost, because it cost policy time on every
+message and no customer asked for a rule on single messages. The cost is
+that a permit on a handshake admits the whole WebSocket, so the box can reach a non-HTTP stream
+inside one. Over `CONNECT`, the box cannot reach a plaintext or non-HTTP upstream in any other way.
 
 <a id="the-ssrf-and-metadata-floor-is-compiled-beneath-policy"></a>
 ### Cloud-metadata protection is policy, and the gateway holds no destination list
@@ -646,7 +763,9 @@ first group runs from `fe80` to `febf`. EC2's IPv6 endpoint uses the single `ip6
 `fd00:ec2::254`, without the surrounding unique-local range.
 
 A box has this protection only if its policy contains the forbids. A policy without them can reach
-metadata. A new metadata endpoint is a policy change, not a Core release, and it reaches an existing
+metadata. The gateway's one fixed refusal is its own listening address, which is self-dial protection
+and not a destination choice ([the gateway never dials its own
+listener](#the-gateway-never-dials-its-own-listener)). A new metadata endpoint is a policy change, not a Core release, and it reaches an existing
 box only when that box's policy is edited.
 
 <a id="deny-overrides-composition-with-no-compiled-rule-tier"></a>
@@ -833,9 +952,12 @@ pins Python.
 There is no credential action in the schema. An operator declares a binding in `box.toml`, and that
 binding says only which secret is attached to a request the policy already permits. Reachability
 stays the policy's decision alone, so a binding never opens a destination, and the two must name the
-same host. There is no spelling for ambient credentials: an empty `aws://` body does not parse,
-because Box must not silently use credentials from the environment. A secret travels over TLS only.
-See [credentials require TLS](#a-secret-rides-only-tls).
+same host. A bare `aws://` body parses and names the AWS default credential provider chain, so a
+binding can sign with the host's ambient identity; this is not silent, because the box warns once at
+startup and records a distinct default-chain acquisition for each request. See
+[a bare aws:// resolves the default credential chain](#a-bare-aws-resolves-the-default-credential-chain).
+A secret travels over TLS only, except to `host.box.internal`. See [credentials require
+TLS](#a-secret-rides-only-tls).
 
 <a id="temporal-rules-ride-the-closed-context"></a>
 <a id="a-temporal-rule-rides-the-same-closed-context-as-an-ordinary-rule"></a>
@@ -907,17 +1029,67 @@ Callers must retain each token until its effect ends, and existing unlabeled eve
 `durable_http_history_preserves_one_identifier_for_each_operation` pins request/result pairing.
 
 <a id="history-is-durable-per-box-and-has-no-rewind"></a>
-### History is durable per box, and it offers no rewind and no audit record
+### Box batches history by default and accepts loss before a completed flush
 
 One box owns one engine, one policy source set, and one history file, and a restart reuses that
-file. `open` recovers a decision-equivalent history before returning an authority. If recovery
+file. `open` recovers decision-equivalent state from the saved history before returning an authority. If recovery
 fails, it returns an error. The box never falls back to empty or partial history. The engine
 timestamps each event from the trusted system wall clock. Callers cannot supply timestamps. If the
 clock steps backwards, each append advances one nanosecond until it catches up. This can keep a
-restriction active longer than the apparent interval. A policy edit applies prospectively. A
-temporal identity that still matches keeps its state, and an unmatched identity starts empty. The
-contract excludes checkpoint, rewind, branch, tamper evidence, an audit record, atomic commit across
-an external effect, and any history shared between boxes.
+restriction active longer than the apparent interval. The engine allows the newest timestamp to run
+at most five minutes ahead of the clock. Beyond that, `open` refuses the history, and during a run
+each append fails, until the clock comes within five minutes of the newest timestamp or the operator
+removes the box directory. An outcome refused this way is kept and recorded before the next decision
+or at shutdown, and every request is denied until it is. Without that bound, one forged
+future-stamped event would pin every later timestamp one nanosecond past it, so every earlier real
+event would leave its window and no later event would expire. A forged event within the bound can
+still hold timestamps ahead for up to five minutes. A policy edit applies prospectively. A temporal
+identity that still matches keeps its state, and an unmatched identity starts empty. The contract
+excludes checkpoint, rewind, branch, tamper evidence, an audit record, atomic commit across an
+external effect, and any history shared between boxes.
+
+Box enables the `experimental-idle-flush` Cargo feature by default to reduce per-event
+persistence work. Hosted `run` selects Dogwood's periodic durability interface and starts an
+independent timer on the existing policy engine, so pending history can be flushed even when
+events stop arriving. It checks thresholds of 1,000 events or one second when an event arrives
+and uses a separate one-second timer. A build with `--no-default-features` retains per-event
+persistence. The default accepts the loss of recent
+requests and outcomes if the process crashes before a successful flush; after restart, a history
+rule can admit requests that those missing events would have denied. The timer's interval is a
+polling cadence, not a maximum persistence delay. After successful startup, explicit hosted
+shutdown stops the workload and
+joins the broker, discovery, native monitoring, and gateway connection workers before stopping
+the timer and performing its final flush. Gateway shutdown interrupts client sockets and joins
+workers after their existing outcome handling finishes, in both persistence modes. Recorded timer
+failures stop the workload; final-flush failures make the run fail. Each flush retries completed
+outcomes retained after a recording failure, then persists events the engine has already accepted.
+Explicit and final flushes return an error if any outcome remains refused. Timer ticks keep retrying
+an outcome delayed only by a backward clock change without treating that delay as a failure.
+Other recording and storage failures remain errors. An earlier run failure remains visible alongside
+a shutdown failure. If native monitoring cannot stop, Box reports the failure and joins the timer
+without an additional final flush. Cleanup after a startup error remains best effort: a native-monitor
+stop failure can leave callbacks active while the timer destructor attempts a flush. Startup
+still returns an error; this path does not certify that all producers stopped. Destruction
+remains a fallback that reports failures to stderr.
+
+The policy crate's matching feature exposes `PolicyEngine::set_periodic_history` to select
+persistence thresholds, `PolicyEngine::flush_history` to persist submitted history explicitly,
+and `PolicyEngine::start_history_flusher` to start one owned timer for that engine.
+`HistoryFlusher` owns the timer: `HistoryFlusher::snapshot` observes completed calls, and
+`HistoryFlusher::shutdown` joins the worker, attempts a final flush, and returns observed errors.
+`HistoryFlusher::stop` joins without that final flush when producers cannot stop.
+`HistoryFlushSnapshot` carries call counts, elapsed time, and retained errors, not a count of
+persisted events. These interfaces keep Dogwood's engine-library types private. The policy
+crate's feature alone does not change `PolicyEngine::open`: it uses per-event persistence until
+its caller selects periodic persistence. Box makes that selection in its default composition. See the
+[policy persistence interface](../../crates/policy/README.md#experimental-idle-history-flushing)
+for the caller contract.
+
+`a_timer_calls_flush_without_event_submissions` pins idle timer calls, and
+`killing_before_the_first_timer_tick_still_loses_pending_history` pins the accepted crash-loss
+boundary. `idle_timer_preserves_history_after_sigkill` checks recovery after completed timer
+flushes.
+
 
 <a id="a-temporal-rule-names-one-action"></a>
 ### A temporal rule names one action, so a budget does not span a family
@@ -948,6 +1120,8 @@ human-review mechanism must fail closed: a timeout, a backend error, an explicit
 missing backend all resolve to deny. A backend may resolve only an approval the engine already
 emitted. It must never turn a deny into an allow. Until then, gate a risky action with a `forbid`
 and a second run.
+[Log-only mode](#log-only-mode-turns-only-a-recorded-policy-denial-into-an-allow) is not an
+approval: it is set for the engine's whole life and never pauses for a person.
 
 <a id="mcp-authorization-is-two-gates"></a>
 ### An MCP tool call passes two gates, and the second is not default-deny
@@ -991,7 +1165,7 @@ differ in punctuation.
 
 The generator lowers JSON schema types that the policy language cannot represent directly: an `enum`
 field drops the enum and keeps its base type, a number or float becomes an integer, and a nullable
-`["X","null"]` collapses to `X`. The runtime then types the raw JSON against the lowered fragment,
+`["X","null"]` collapses to `X`. The runtime types the declared argument fields against the lowered fragment,
 so a rule writes a normal comparison on a plain value. Wrapping the value into an enum entity at
 runtime was rejected, because an enum entity cannot be compared to a string. Lowering loses
 information. The schema no longer enforces an enum's allowed-value set, so a rule must restrict
@@ -1010,16 +1184,30 @@ bypass an argument constraint. Each accepted schema installs more of the rule se
 makes the authority ready. Every install retains unchanged policy identities and their temporal
 state, so an incremental install replays no history.
 
+A per-tool rule that the previous run stored also stays installed while discovery is pending, so it
+keeps its history across a restart. Dogwood gives a removed rule no state, and adds it back with
+empty history, so removing it until its schema arrived reset the rule at every start. Box keeps a
+stored rule when its text is unchanged, its head names only per-tool actions, and it validates
+against the server schemas that the stored history declares. The tools that the rule decides stay
+held until their schemas stage, so a schema from the previous run decides no call. When the real
+schema arrives, the rule keeps its history if that
+schema validates it, and Box removes it otherwise. The cost is that a rule whose head names a Box
+action, and that reads per-tool history in a `temporal` clause, still starts with empty history
+at each run. Keeping it would let it decide requests from the previous run's schema.
+
 <a id="a-server-whose-discovery-a-policy-denies-degrades-alone"></a>
 ### A denied tool list leaves its dependent rules unloaded until recovery
 
 A policy can deny `tools/list` for a server and still carry a per-tool rule that needs its discovered
-catalog. Box starts with that rule unloaded and refuses the tool calls it can identify as subject to
-it. A later permitted list can load the rule and clear those refusals only when the complete policy
-validates and commits. Until then, the rule stays inert, and a diagnostic on stderr and a telemetry
-record name the servers it still needs. Refusing the whole policy at load was rejected because one
-server's mistake would also block the model, shell, and other servers. The cost is that `validate`
-does not report the contradiction, so the operator learns of it from the startup warning.
+catalog. Box starts with that rule unloaded, or installed from the previous run without deciding
+calls while discovery is pending, and refuses the tool calls it can identify as subject to it. When
+discovery finishes without the schema, Box removes a rule that it kept from the previous run, so
+that rule loses its history. A later permitted list can load the rule and clear those refusals only
+when the complete policy validates and commits. Until then, the rule stays inert, and a diagnostic
+on stderr and a telemetry record name the servers it still needs. Refusing the whole policy at load
+was rejected because one server's mistake would also block the model, shell, and other servers. The
+cost is that `validate` does not report the contradiction, so the operator learns of it from the
+startup warning.
 
 <a id="the-policy-crate-exposes-one-facade"></a>
 ### The policy crate exposes one facade
@@ -1139,16 +1327,25 @@ forbid (principal, action in [Tool::git::Action::"*", Tool::git::Action::"unmode
 <a id="a-tool-grammar-binds-on-the-program-file-and-the-called-name"></a>
 ### A tool grammar binds by its program name, on the program file's identity and the name it was called by, and any other name of that file is a `shell:spawn`
 
-A tool grammar names one program, and it binds every `[tool]` whose command calls that program name.
-A grammar on `[tool.git]` with `program = "git"` at `/usr/bin/git` also covers `[tool.brew_git]` at
+A tool grammar names one program through its `program`, the name the agent types to run the tool. A
+grammar on `[tool.git]` with `program = "git"` at `/usr/bin/git` also covers `[tool.brew_git]` at
 `/opt/homebrew/bin/git`, because both run `git`. One program name therefore has at most one grammar.
 Box refuses a second grammar with the same `program` and names both tables. Letting two grammars
 share a program was rejected, because both would match the same tools. Table order would then select
-which grammar reads a command. A stdio `[mcp.<name>]` whose command calls that program name binds
-the same way, so its start is decided as the grammar's action.
+which grammar reads a command. A stdio `[mcp.<name>]`, or a `[tool]` with no grammar of its own,
+binds the same way when its command calls that program name, so a server's start is decided as the
+grammar's action.
+
+The grammar's own `[tool]` binds under its `program`, the name the agent types, even when its command
+names a link-resolved file: `[tool.npm] command = [".../npm/bin/npm-cli.js"]` with
+`program = "npm"` binds under `npm`, not under `npm-cli.js`. When the last component of the command
+isn't the `program`, Box resolves the `program` at startup on the same `PATH` that the Shell
+searches at runtime, and refuses the grammar unless it reaches the tool's own file. So a `git`
+grammar still cannot sit on a tool that runs `gh`. A server or another tool whose command names
+`npm-cli.js` calls the program by another name, so the npm grammar doesn't bind it.
 
 For each tool, Box binds the grammar to a pair: the identity of the resolved program file, and the
-name the program was called by. The identity is the file's device and inode on the surrounding OS. A
+name the program is called by, which is the grammar's `program` for the grammar's own tool. The identity is the file's device and inode on the surrounding OS. A
 hard link or symbolic link to a bound file therefore refers to the same identity. A command is
 parsed with a tool grammar only when both halves match one binding. The file identity alone isn't
 enough, because several programs can share one binary. mise runs every tool it manages through one
@@ -1171,27 +1368,35 @@ launcher, every other name would become a spawn that no policy can permit, so a 
 `unmodeled` action was also rejected. When several grammars bind one file, no single grammar owns
 the name, and a rule that permits `unmodeled` would admit a program that the operator never named.
 
-Box refuses a spawn of a bound file before the policy decision in three cases, and no rule can
+Box refuses a spawn before the policy decision in four cases, and no rule can
 permit any of them. The first is a replaced file: the bound path or link now leads to another file,
 for example after an update while the box runs. The second is a bare name whose bound file is gone
 or replaced, so `PATH` would find another file. A new file therefore cannot claim a grammar's
-permits under a bound name. The third is an agent spawn under a name that only a stdio
-`[mcp.<name>]` declares for that file. An `[mcp]` server's name counts only for that server's
+permits under a bound name. The third is an agent spawn of a file that a grammar binds, under a name
+that only a stdio `[mcp.<name>]` declares for that file. An `[mcp]` server's name counts only for that server's
 start, because the start and an agent spawn under the same spelling make the same `shell:spawn`
-request, and the permit the server needs would otherwise let the agent skip the grammar. Box also
-refuses bindings that another policy engine issued, so the bindings that decide a spawn are always
-those of the engine that decides it.
+request, and the permit the server needs would otherwise let the agent skip the grammar. The fourth
+is a server start whose called name matches an installed grammar but whose program file lacks a
+matching startup binding. This includes a program that was missing or unreadable at Box startup.
+Box refuses that start instead of applying a general `shell:spawn` permit. Box also refuses bindings
+that another policy engine issued, so the bindings that decide a spawn are always those of the
+engine that decides it.
 
-The cost has four parts. Two binaries of one program can't have different grammars: `/usr/bin/git`
+The cost has five parts. Two binaries of one program can't have different grammars: `/usr/bin/git`
 and `/opt/homebrew/bin/git` both read with the one git grammar. A bound file called by a name that no
 grammar binds is governed only by `shell:spawn`. That includes `make` through the macOS launcher,
 `python` through the mise shim binary, and a link `g` to a bound `git` that the workload can create
 where it can write. A `shell:spawn` permit that matches the bound file's `program_path` therefore
 admits each other name of it, so pin each `shell:spawn` permit on both `program` and `program_path`.
 An update that replaces a bound binary while the box runs refuses its bound names until the box
-restarts. A grammar also covers only the files that a `[tool]` or a stdio `[mcp.<name>]` runs. A copy
-of a bound binary at another path, or the same program reached through an unbound shim binary, is
-decided by the `shell:spawn` rules and not by its grammar.
+restarts. A grammar also covers only the files that a `[tool]` or a stdio `[mcp.<name>]` runs. For an
+agent spawn, an unbound copy at another path or the same program reached through an unbound shim binary is
+decided by `shell:spawn`, after the refusal checks above. A server whose called name matches an
+installed grammar must instead satisfy its startup binding. An unused missing server program does
+not prevent Box startup, but a newly installed or previously unreadable executable requires a new
+Box run with that file readable and executable. A retry in the same run can use an already-bound
+file under the same called name, provided the existing replacement checks pass. This keeps server
+startup on demand without letting an agent-created file claim a grammar's permissions by name.
 
 ## Containment
 
@@ -1242,8 +1447,8 @@ On Linux, Box builds the boundary from namespaces, a mount view, and a syscall p
 rejects Landlock as the baseline, because no Landlock right denies all network at any ABI version,
 so a contained child would keep unrestricted network. Box does not probe the kernel ABI version. A
 gate based on that probe once refused every kernel Box ships on. Platform and architecture alone
-select the mechanism. macOS uses Seatbelt, and Linux on ARM64 uses the namespace launcher. Box
-refuses every other Linux architecture by name.
+select the mechanism. macOS uses Seatbelt, and Linux on ARM64 or x86-64 uses the namespace launcher.
+Box refuses other Linux architectures by name.
 
 <a id="containment-ends-with-the-contained-process"></a>
 ### The sandbox ends with the contained process
@@ -1344,9 +1549,10 @@ reaches the operator as the serializer's parse-error text, reported verbatim.
 <a id="localhost-names-the-ports-the-workload-reaches"></a>
 ### Loopback network access names the ports the workload reaches, and no count bounds them
 
-The loopback network mode carries two lists, one for outbound connect and one for listen. Only
-`connect` renders. Both backends refuse a non-empty `listen`, so the field does not yet support
-inbound binds. Box refuses an empty connect list because it would select loopback access without
+The loopback network mode carries two lists, one for outbound connect and one for listen. Both
+render: Seatbelt port rules on macOS, and sockets from the namespace's PID 1 on Linux
+([ingress relay design](../../team/designs/0003-ingress-relay.md)). Box refuses an empty connect
+list because it would select loopback access without
 granting any. It also refuses repeated entries. No count bounds the lists, because a limit there
 would refuse a composition the caller authorized, at a layer that cannot see what was asked for.
 Every entry is loopback and policy still decides each request, so this list cannot become a
@@ -1370,14 +1576,48 @@ a box state directory created after launch, stay residual risks.
 
 A caller can load authority before the sandbox applies, for example a certificate bundle. It passes
 the opened regular file and its canonical path to one of two configuration methods. Both record the
-device and inode, require the file to have one filesystem name, and revalidate path and identity at
-each backend's last safe point. One method also subtracts writes, for a file that sits below a wider
-writable grant; the other grants no access at all, for a file outside every writable grant.
+device and inode and require one filesystem name. They revalidate the path and identity at each
+backend's last safe point. One method also subtracts writes for a file below a wider writable grant.
+The other grants no access for a file outside every writable grant.
 
 A third method pins a configured tool's program. It records the file's link count and requires the
-same count during revalidation. Box accepts a program with several names only when the user running
-Box cannot write it through any name. A backend may make the file non-executable if it cannot preserve both write subtraction and
+same count during revalidation. Box first rules out workload writes through its other names.
+On macOS and Linux, Box can establish this by scanning every process's declared writable
+directories before the workload starts. The broker and each platform's native boundary prevent
+later creation of writable filesystem paths to those programs. Linux can skip a scan when Box
+counts every hard-link name in the program's own directory and verifies the mount layout for
+a directory named in a write grant or requested change. Other paths retain the existing
+identity checks. The program and both directories must share one ext4, XFS, or tmpfs mount
+that exposes the filesystem's root (`/`). No other mount may share its device or mount point,
+or sit at or below the program's directory or the checked path. Box reads the mount table before and after counting and requires both results
+to match. Another mounted path does not increase the file's hard-link count, so counting names
+alone cannot rule out writes. Each shortcut check has a 30-second budget, checked between
+filesystem calls; a blocked call must return first.
+Box repeats the checks before each skip. Any unmet condition, inspection error, or timeout
+falls back to the bounded recursive scan. macOS retains that scan for directory targets.
+File identity and link-count verification at launch still apply.
+
+A backend may make the file non-executable if it cannot preserve both write subtraction and
 write-xor-execute. Callers must not rely on write protection to preserve an execute grant.
+
+<a id="a-directory-inside-a-write-grant-can-be-write-protected"></a>
+### A directory inside a write grant can be write-protected
+
+`deny_write` names a directory inside a `write` directory. The agent can read it and run the
+programs that an `exec` grant covers there, but it cannot write anything below it. A Python virtual
+environment in a writable project is the case this serves: the operator creates it before the box
+starts, and the agent runs it but cannot replace it. Containment records the directory's device and
+inode and revalidates them at the backend's last safe point. macOS denies writes and hard links
+below the directory after the write root, and pins the directories between it and the write root.
+Linux overlays a read-only bind on the directory, which keeps execution when an `exec` grant covers
+it. A write protection grants nothing, so it is not a `deny` entry and not an operation. The
+agent, each tool, and each local MCP server take it, because a process that can write the directory's parent can replace the programs
+the agent runs from it, so each writer needs its own protection. A tool's leaf box keeps it with
+broad exec. As with a denial, the guarantee covers paths below the directory, so a file there that also has a hard link in a writable directory stays a residual risk.
+`a_write_protected_tree_runs_its_programs_and_refuses_writes` and
+`a_leaf_runs_from_a_write_protected_tree_and_refuses_writes` check each backend, and
+`a_deny_write_directory_reads_and_refuses_writes_inside_a_write_tree` and
+`a_deny_write_directory_refuses_writes_for_every_process` check the box.
 
 <a id="the-deny-only-floors-run-beneath-every-backend"></a>
 ### The deny-only floors run beneath every backend, in one module
@@ -1561,6 +1801,30 @@ retains its existing execution restrictions. Linux keeps automatic temporary mou
 and protected files non-executable. `cn_x_04` tests execution and library loading from tool output,
 with agent denials on both platforms.
 
+<a id="a-jit-runtime-maps-executable-memory-on-linux"></a>
+#### A JIT runtime maps executable memory on Linux
+
+A JIT runtime such as Node, Java, or Bun writes the code it compiles into memory and then runs it.
+Linux refused that memory, so V8 and the JVM aborted, Bun fell back to its interpreter, and Python
+`ctypes` could not build a libffi callback. A box now permits writable-and-executable `mmap` and
+`mprotect` with `PROT_EXEC` in every process. `memfd_create`, descriptor `execveat`,
+`pkey_mprotect`, and the `noexec` mounts stay refused, so the kernel never maps or starts a file
+outside the process's exec grants.
+
+The cost is that a process can run code it writes into memory, not only code its mount view admits.
+A runtime that calls native code, such as Python through `ctypes` or Java through its foreign
+function API, can run any bytes this way, including a readable program it copies into memory. For
+such a runtime, a read grant on a program works like an exec grant. That code is still bound by the
+system-call filter, the filesystem grants, and the network policy. This gives up a hardening
+measure, not an authority, and its effect on kernel-exploit risk is not quantified.
+
+We chose this over a per-table opt-in for two reasons. macOS has no counterpart rule: Seatbelt does
+not govern anonymous memory, so a macOS box already lets every process write code and run it. And
+the exec view already treats a granted interpreter or FFI runtime as able to run any authored data,
+so a key would add a setting without closing a route.
+`a_box_runs_generated_code_that_stays_contained` pins that generated code runs and stays inside the
+other restrictions.
+
 <a id="native-egress-is-an-operator-declared-leaf-escape"></a>
 #### Native egress is an operator-declared escape from a tool's or server's sandbox, recorded as a downgrade
 
@@ -1580,6 +1844,46 @@ network namespace. It reaches the public and private networks, the machine's loo
 the instance metadata endpoint. Treat this flag as a host-network trust grant for one named tool or
 server, never a default.
 
+<a id="a-native-egress-process-keeps-its-own-proxy-and-trust-settings"></a>
+#### A native-egress process keeps its own proxy and trust settings
+
+A program with `contain_egress = false` connects as it would on the host. Box adds no proxy or CA
+setting of its own for it, and refuses none. Before this rule, Box set the gateway's proxy
+variables and CA on every process. A client that reads `HTTPS_PROXY`, such as Go, `gh`, `reqwest`
+or `curl`, then sent its traffic through the gateway anyway, and the escape did nothing. Box now
+sets none of `HTTP_PROXY`, `HTTPS_PROXY`, `http_proxy`, `https_proxy`, `NODE_USE_ENV_PROXY`,
+`NO_PROXY`, `no_proxy`, and the six CA names for that program, and grants no read of the gateway's
+CA. That table's `env` may set any of those thirteen names, for a company proxy or a company CA
+bundle. A table that names a file still needs a `read_file` entry for it. A gateway table and the
+agent still refuse them, because the gateway's CA must win for the gateway to read the traffic.
+
+Box sets no default CA file, on either platform. A fixed file changes which roots a client trusts.
+On macOS, `/private/etc/ssl/cert.pem` holds only Apple's shipped roots, and a client such as
+`rustls-native-certs` reads only that file when `SSL_CERT_FILE` is set. It then misses roots that an
+administrator added to the keychain, such as a TLS-inspection root, and fails inside the box where it
+works on the host. On Linux, each distribution keeps its bundle in a different place, so one fixed
+path would be wrong on some. A tool pack that knows a client reads only a file sets that file in
+the table's `env`. A distribution whose bundle under `/etc/ssl` is a link into another tree, such as
+`/etc/pki` on Amazon Linux and Fedora, needs a `read` entry for that tree.
+
+On macOS, many clients verify a certificate through Apple's trust check, which asks the
+`com.apple.trustd.agent` and `com.apple.SecurityServer` services. The sandbox denied both, so Go
+1.26, Go 1.27 with an older `go.mod`, Rust's `rustls-platform-verifier` and `native-tls`, and very
+likely Swift failed every check. A native-egress profile now allows a lookup of these two services,
+as the program has on the host. `native-tls` needs `SecurityServer`; the others need only trustd.
+A gateway profile and the agent get neither service: the gateway's per-run CA is not in the keychain,
+so they would gain nothing.
+
+The cost is service reach on macOS. `SecurityServer` also serves the keychain and authorization.
+On a Mac, a throwaway generic password in the login keychain stayed unreadable with both services
+allowed, because Box still refuses reads of the keychain files. So the program reaches the host's
+services, but not the host's keychain files. Data-protection and iCloud keychain items were not
+tested. Their service, `secd`, stays denied. The startup disclosure states the rule on a
+`native trust:` line under the `native egress:` line.
+`a_native_egress_leaf_gets_no_proxy_or_ca_from_core_and_keeps_its_own`,
+`only_a_native_egress_table_may_set_the_proxy_and_ca_names`, and
+`only_a_native_egress_leaf_renders_the_trust_services` hold the rule.
+
 <a id="a-leaf-reaches-the-host-startup-runtime-services"></a>
 #### Agents get account lookup; tool and MCP server sandboxes can also request network startup services
 
@@ -1594,30 +1898,41 @@ gains neither `net.*` reads nor a routing socket, while tool and MCP server sand
 in gain no lookup. `account_lookup_is_allowed_but_preferences_services_remain_denied` checks live
 account lookup and preference-service denials against successful outside controls.
 
+<a id="file-watching-requires-explicit-acceptance-of-metadata-disclosure"></a>
+### File watching requires explicit acceptance of metadata disclosure
+
+The approved `file-watching = true` option is an explicit exception to the four-inputs authority test because it grants access to event metadata that policy does not judge and that can extend beyond the process's filesystem grants.
+This exception accepts possible disclosure of denied names and event metadata, including outside the workspace and from past events; direct file-content and write restrictions remain in force.
+Box permits FSEvents only for each process table that opts in, so the default remains off and the agent's selection does not enable its tools or local MCP servers.
+Automatically permitting FSEvents for tools would restore directory watching without the operator accepting this additional authority.
+On macOS, Box discloses the limitation for every selected table before the agent starts, including stdio MCP servers that remain unstarted, and repeats the disclosure when a server starts.
+Linux retains its existing watcher behavior.
+
 ## Interpreters
 
-Box runs two interpreters for the workload: the vendored Strands Shell, and Monty, which is the
-Python interpreter.
+Box runs two interpreters for the workload: Strands Shell, and Monty, which is the Python
+interpreter.
 
 <a id="interpreters-are-vendored-not-the-host-shell"></a>
-### Box runs a vendored interpreter, never the host OS's shell
+### Box runs a pinned Strands Shell, never the host OS's shell
 
-Box runs every shell command the agent issues through Strands Shell, an open-source interpreter that
-Box vendors at a pinned revision. It never runs `bash` or `zsh` from the surrounding OS for the
-agent's sandbox. A tool's or MCP server's sandbox runs programs of the surrounding OS, a shell
-included, inside that sandbox. A harness runs a real shell for its command tool, so Box gives it
-something with the same exit codes, the same stdout and stderr shape, and the same argument
-conventions. Each filesystem operation is a Rust method call that Box intercepts before acting. The
-Shell does not make that operation as a syscall on its own authority. Box vendors the interpreter
-instead of writing one, because upstream already holds the parser, the pipelines, the control flow,
-and more than fifty builtins. Box must keep every builtin on the interception path. Updating the
-vendored interpreter requires a merge, and Box must fix upstream defects it encounters.
+Box runs every shell command the agent issues through Strands Shell, an open-source interpreter. Box
+builds against a pinned upstream revision, `754a534`, and holds no copy of its source. It never runs
+`bash` or `zsh` from the surrounding OS for the agent's sandbox. A tool's or MCP server's sandbox
+runs programs of the surrounding OS, a shell included, inside that sandbox. A harness runs a real
+shell for its command tool, so Box gives it something with the same exit codes, the same stdout and
+stderr shape, and the same argument conventions. Each filesystem operation is a call on Box's own
+kernel, which Box intercepts before acting. The Shell does not make that operation as a syscall on
+its own authority. Box uses the interpreter instead of writing one, because upstream already holds
+the parser, the pipelines, the control flow, and more than fifty builtins. Box must keep every
+builtin on the interception path. A Shell defect that Box needs fixed is fixed upstream, and Box
+moves its pin to the revision that holds the fix.
 
 <a id="the-interpreters-run-in-the-trusted-process"></a>
 ### Both interpreters run in the box's trusted process, and that is stated residual risk
 
 The Shell and Monty run in the `run` process. That process is outside the sandbox boundary, and it
-holds the policy engine, the interception CA key, and the resolved secrets. The vendored Shell
+holds the policy engine, the interception CA key, and the resolved secrets. Strands Shell
 always embeds a Lua 5.4 C interpreter, which the workload reaches through the `lua` builtin. The
 Shell is therefore not a small interpreter with no `unsafe` code. Monty has weaker memory-safety
 guarantees. The pinned version contains 46 `unsafe` blocks, including a custom raw-pointer heap. We
@@ -1695,31 +2010,51 @@ not covered.
 <a id="shell-network-goes-through-the-egress-gateway"></a>
 ### Box's kernel wrapper sends the Shell's HTTP through the egress gateway
 
-Box owns the Shell's HTTP step. `CallKernel::http_request` does not hand a request to the vendored
-backend. The wrapper refuses every request when the box has no gateway. Otherwise, it runs the private-address floor and sends the request with its own client. That client dials the box's egress gateway on loopback,
+Box owns the Shell's HTTP step. `box_shell::ShellKernel::http_request` does not hand a request to
+the Shell's `VfsKernel`. It refuses every request when the box has no gateway. Otherwise, it runs the
+private-address floor and hands the request to the box's `GatewayNetwork`, which sends it with its
+own client. That client dials the box's egress gateway on loopback,
 trusts only the gateway's interception CA, and follows no redirect, so each `curl -L` hop is a new
-request through the wrapper. It ignores `curl -k`. The backend keeps its own network off, so the
-vendored client can't dial even if a call skips the wrapper. The gateway stays the one authority for
+request through the wrapper. It ignores `curl -k`. `ShellKernel` serves HTTP itself, so the Shell's
+own client in `VfsKernel` is never reached. The gateway stays the one authority for
 `net:connect` and `http:request`, and the Shell resolves no credential and attaches no secret.
 
-The alternative was proxy fields on the vendored `VfsKernel`, set through
-`ShellBuilder::egress_proxy`. Upstream Shell doesn't have that feature and Box won't propose it, and
-the builder calls did nothing once Box supplied its own kernel.
+The alternative was proxy fields on the Shell's `VfsKernel`, set through a builder call. Upstream
+Shell doesn't have that feature and Box won't propose it, and a builder call does nothing once Box
+supplies its own kernel.
+
+**An `https://` request opens its own CONNECT tunnel.** The gateway refuses a denied host at the
+CONNECT, with `403` and the reason. reqwest's tunnel drops the body of that response, so the Shell
+reported a refusal as a failed name lookup (`curl` exit 6). `GatewayNetwork` therefore sends an
+`https://` request with hyper and rustls over a tunnel it opens itself, and a marked refusal at the
+CONNECT keeps its reason. Plain `http://` stays on reqwest. A preflight CONNECT was rejected because
+it records a second `net:connect` decision for each request, which `when temporal` rules count. A
+reqwest connector was rejected because reqwest runs the tunnel inside its own connector and returns
+no response from it. The cost is two clients, which must send the same request with the same trust,
+default headers, and Basic credentials from the URL. One function reads the response for both, so
+the marker check, the refusal bound, and the body limit have one copy. The request tests in
+`kernel/tests/egress.rs` run each `curl` over `http://` and `https://`, which pins that the two
+clients send the same request. `a_refused_tunnel_fails_curl_with_the_gateways_reason` pins the
+reason. A Monty `fetch` still uses reqwest, so its `https://` refusals still lose the
+reason.
 
 The wrapper governs only requests that reach the kernel's HTTP step. A future Shell network command
-that builds its own client would skip it. A test in `shell_egress_client_guard.rs` fails if a client
-is built in the Shell sources outside `vfs_kernel.rs` and `shell.rs`, but that check is a lint and
-not a guarantee.
+that builds its own client would skip it. A test in `shell_dependency_guard.rs` fails if a client
+is built in the Shell sources outside `vfs_kernel.rs`, but that check is a lint and not a guarantee.
 
 <a id="a-gateway-refusal-never-reports-success"></a>
 ### A gateway refusal never reaches the workload as a successful response
 
 The gateway issues the origin's leaf certificate when it intercepts a request. A refusal inside that
 tunnel would reach the Shell as an ordinary HTTP status. `curl` exits 0 for any status unless the
-caller passes `-f`. The gateway therefore adds a header to each response it writes. Box's kernel
-wrapper converts that response to a permission-denied error. `curl` then prints one reason line and
-exits 1. The marker identifies who wrote the refusal. It does not authorize the request, which the
-gateway already refused. `kernel.rs::a_marked_refusal_fails_curl` pins it.
+caller passes `-f`. The gateway therefore adds a header to each response it writes: `refused` on a
+refusal, and `failed` on a request it didn't refuse but couldn't complete. Box's kernel wrapper
+converts a refusal to a permission-denied error, so `curl` prints one reason line and exits 1. It
+converts a failure to a transport error, so `curl` prints `curl: (6)` and the reason, and exits 6. A
+script can tell the two apart by exit status. The marker identifies who wrote the response. It does
+not authorize the request. `a_marked_refusal_fails_curl` pins it for `http://`,
+`a_marked_refusal_inside_a_tunnel_fails_curl` for `https://`, and
+`a_marked_failure_fails_curl_as_a_transport_error_on_both_schemes` for a failure.
 
 **The conversion is the kernel wrapper's alone, and Monty does not have it.** A Monty `fetch` builds
 its own client and never reads the marker, so a denied request reaches the script as an ordinary
@@ -1729,27 +2064,45 @@ answer. This remains an open residual risk.
 <a id="python-in-the-shell-is-monty"></a>
 ### A workload reaches Monty two ways, and Box judges both on its one policy
 
-The workload reaches Monty by running the `python3` alias directly through the broker or by typing
-`python` or `python3` in the hosted Shell. The Shell forwards source to Monty through a script
-interface. Both routes run one Monty VM per request, and Box judges both as the same principal under
-its one policy engine, so no route reaches an interpreter that policy does not see. Without the
-second route a `python` typed in the Shell exited 127, so an agent that reaches interpreters only
-through its shell never reached Monty.
+The workload reaches Monty by running the `python3` alias or by typing `python` or `python3` in the
+hosted Shell. The alias sends its name and arguments to the Shell, so both ways reach the Shell's
+own `python3`, which forwards source to Monty through a script interface. Each run is one Monty VM
+per request, and Box judges both ways as the same principal under its one policy engine, so no route
+reaches an interpreter that policy does not see. Without the Shell's `python3` a `python` typed in
+the Shell exited 127, so an agent that reaches interpreters only through its shell never reached
+Monty.
 
-The direct route adds an outer request timeout. A script file argument through the Shell can also
-reach a bind, while the direct alias cannot.
+The Shell's deadline bounds both ways, and the Shell reads a script file argument under policy.
+The broker refuses a request that opens Monty without the Shell, so a `shell:exec` decision covers
+every route. With `monty = false`, both ways reach whatever the Shell's `python3` resolves to
+instead ([a bare `python` name means Monty unless the operator turns Monty off](#a-bare-python-name-always-means-monty)).
 
 <a id="a-bare-python-name-always-means-monty"></a>
-### A bare `python` name always means Monty, so a host interpreter needs its absolute path
+### A bare `python` name means Monty unless the operator turns Monty off, and then it is an ordinary program
 
-The Shell's registered `python` and `python3` commands win over any host interpreter on `PATH`, and
-over a declared `[tool.<name>]` table that names a host interpreter. So `python --version` returns a
-Monty identifying string, and `python3 -m venv` fails. That precedence prevents a declared tool from
-taking over the bare name. This is a known gap. A workload that runs an interpreter by its own
-absolute path, or runs a virtual environment's `python` by absolute path, reaches the host OS's
-Python under the `[tool.<name>]` table whose `command` names that path. Monty is stateless and
-refuses the interactive frames, so a `python` with no `-c` and no script file refuses instead of
-opening a REPL.
+While Monty is on, which is the default, the Shell's `python` and `python3` win over any host
+interpreter on `PATH` and over a declared `[tool.python3]` or `[tool.python]`. So
+`python --version` returns a Monty identifying string, and `python3 -m venv` fails with a refusal
+that says how to turn real Python on. Startup names a Python table that Monty leaves unused.
+
+`monty = false` at the top of `box.toml` turns Monty off for the box. Box then installs no Monty
+runner, and both names resolve the way any other program the Shell starts does: a tool whose command
+file is named `python3` or `python` answers that name, and otherwise the host's `PATH` decides. The
+spawn meets its own `shell:spawn` decision. Nothing falls back to Monty. With Monty off, Box treats
+the Python tool like any other tool: it adds no grants and doesn't inspect the install, so the
+operator lists what Python reads and writes, and keeps the interpreter's install out of every write
+grant and every `fs:write` rule. Box's check on a configured command still refuses a write grant
+that can change the tool's command or its path, but not one that reaches the rest of a venv.
+
+Why a box-level switch rather than a per-tool one: Monty is part of the Shell, not a tool, and one
+bare name runs one program, so the choice is the box's. A box that never sets the key keeps Monty,
+so existing configurations don't change on upgrade, and a record with `monty = false` needs record
+version 37, so an older build refuses it rather than running Monty again.
+
+We rejected a Box that recognizes Python installs and grants and protects them itself. It made Box
+know Python's layouts and it widened grants no policy decision covers, when a declared tool already
+says what the operator wants. Monty is stateless and refuses the interactive frames, so a `python`
+with no `-c` and no script file refuses instead of opening a REPL.
 
 <a id="monty-is-judged-at-the-effect-level-alone"></a>
 ### Monty is judged at the effect level alone, above two deny-only floors
@@ -1793,13 +2146,12 @@ means a broker or interpreter fault.
 
 The interpreter stops a script after 2 minutes of execution time, from inside its own run loop, so
 `while True: pass` stops even when the script makes no OS call. Time suspended on the surrounding OS
-does not count against that budget. Box adds a fixed outer wall-clock limit to direct Python calls,
-plus limits of 60 seconds for each `fetch`, 3 minutes for all sleeps, 10,000 suspensions, and 1 MiB
-for each `os.urandom` call.
+does not count against that budget. Box adds limits of 60 seconds for each `fetch`, 3 minutes for
+all sleeps, 10,000 suspensions, and 1 MiB for each `os.urandom` call.
 
-Python invoked through Shell shares the enclosing call's configured deadline and broker grace
-period. It does not receive a separate five-minute allowance. Monty's limits also apply. A shorter
-Shell deadline can expire first, although synchronous execution can delay its check. Box never
+Python runs through the Shell, so it shares the enclosing call's configured deadline and broker grace
+period. Monty's limits also apply. A shorter Shell deadline can expire first, although synchronous
+execution can delay its check. Box never
 shortens a sleep. A sleep that would exceed the total raises `TimeoutError` before waiting, as
 `a_sleep_longer_than_the_total_raises_at_once` checks. `a_script_stops_at_its_suspension_limit` and
 `urandom_above_its_cap_is_a_catchable_python_error` pin two of them. Monty refuses one allocation
@@ -1854,21 +2206,22 @@ its sandbox has no route to the broker either.
 
 <a id="the-box-runs-a-host-binary-through-the-spawn-host-seam"></a>
 <a id="box-runs-a-host-binary-through-a-spawn-seam-that-the-shell-names-and-box-implements"></a>
-### The Shell declares the spawn hook, and Box implements it
+### The Shell hands a command it does not implement to Box, and Box runs it
 
-The Shell declares the `spawn_host` hook and calls the implementation its embedder installs. Box installs an implementation that selects a tool, translates its process spec into a boundary, and runs the program. The split
-exists because the Shell crate depends on neither the containment crate nor the policy crate, so the
-Shell owns the interpreter boundary and Box owns operating system enforcement. The interface returns
-buffered stdout and stderr plus a status. A long operation such as a large `git clone` therefore
-does not stream. This hook differs from the upstream Shell, as recorded in `UPSTREAM.md`.
+The Shell calls the `command_fallback` handler of its kernel for a command it does not implement.
+`box_shell::ShellKernel` resolves the program, decides `shell:spawn`, and runs the program through
+the `HostSpawner` Box installs, which selects a tool, translates its process spec into a boundary,
+and runs it. `python` and `python3` go to the Monty runner Box installs instead. The split exists
+because neither the Shell nor `box_shell` depends on the containment crate or the policy crate, so
+they own the interpreter boundary and Box owns operating system enforcement. The hook returns buffered stdout and stderr plus a status. A long operation such as a
+large `git clone` therefore does not stream. A name no tool or program answers to keeps status 127.
 
 <a id="the-spawn-host-seam-fails-closed"></a>
 ### With no contained spawner installed, a host binary is refused and not run uncontained
 
-The spawn hook defaults to unsupported. With no hook installed there is no contained path, so a host
-binary is refused rather than run with the crate's built-in fork and exec inside the box's trusted
-process. An embedder must install that built-in explicitly to opt in to uncontained execution, and
-nothing installs it by default. `a_host_binary_is_refused_when_no_spawn_hook_is_installed` pins it.
+With no `HostSpawner` installed there is no contained path, so `ShellKernel` refuses a host binary
+with status 126 rather than run it in the box's trusted process. Nothing runs a host binary any
+other way. `run/broker/kernel/tests/fallback.rs::a_host_binary_is_refused_when_no_spawner_is_installed` pins it.
 Forgetting to install the hook therefore refuses the binary instead of running it without a sandbox.
 
 <a id="a-tool-reaches-only-the-paths-its-own-lists-name"></a>
@@ -1885,18 +2238,25 @@ operator must read that disclosure. No tool grant can name the box directory, wh
 `a_tool_grant_cannot_expose_the_box_directory` pins.
 
 <a id="a-host-binary-resolves-on-the-operator-path"></a>
-### A host binary resolves against the operator's real `PATH`, and the longest command prefix selects the tool
+### A bare name that a tool answers to runs that tool's file, any other name resolves on the operator's `PATH`, and the longest command prefix selects the tool
 
-The Shell resolves a host binary against the operator's real host `PATH`, with `/usr/bin:/bin` as
-the fallback, so Box finds a tool under Homebrew, nvm, or mise. Each process searches its table's
-`env.PATH` if present. Otherwise, it uses the operator's real `PATH`, then the fallback if neither
-exists. Selection compares the canonical resolved path of each tool's program with the program the
-workload invoked, and compares the tool's fixed leading arguments with the head of the argv. The
-longest matching `command` wins, so `[tool.git-read]` and `[tool.git-push]` can differ only in their
-fixed arguments, which `the_longest_matching_command_prefix_selects_the_tool` pins. Box names a
-program by its canonical identity for the `shell:spawn` decision, for selection, and for
-credentials, and the spawn hook runs only an identity that was bound to an existing file when the decision was made. `shell:spawn` stays the one control on whether a program runs; a larger `PATH` changes
-only where Box finds a permitted program.
+A `[tool]` with no grammar, or whose grammar's `program` is that name, answers to the last
+component of its `command` element 0, unless the Shell implements that name. A bare name that a
+tool answers to runs the file that the tool opened at startup, through `Kernel::host_program`,
+whatever is first on `PATH`. A tool with fixed leading arguments claims its name too. When tools
+with different command paths answer to one name, the operator's `PATH` decides if it finds one of
+those paths, and else the tool whose label is the name runs. Any other bare name resolves against
+the operator's real `PATH`, or the table's own `env.PATH`. The table label as the name lost because
+it makes a label such as `brew_git` a command and changes what `python` runs for a
+`[tool.python]` on `python3`. The longest matching `command` prefix selects the tool, which
+`the_longest_matching_command_prefix_selects_the_tool` pins, and
+`a_bare_name_runs_the_tool_that_declares_it_when_another_file_is_first_on_path` pins the name rule.
+Box names a program by its canonical identity for the `shell:spawn` decision, for selection, and
+for credentials, and the spawn hook runs only an identity that was bound to an existing file when
+the decision was made. `shell:spawn`, or a grammar action, stays the one control on whether a
+program runs. A second program of a tool's name that the agent reaches through `exec` no longer
+runs by its bare name, which runs the tool's file or is refused, so it needs its own `[tool]` or its
+path.
 
 <a id="the-caller-spelling-becomes-argument-zero"></a>
 ### The identity selects the program, and the caller's spelling becomes `argv[0]`
@@ -1922,13 +2282,46 @@ cleartext hazard at once, but it also blocks a legitimate local `http://` endpoi
 reach any host the policy permits, including hosts beyond loopback. The accepted residual risk is
 that the box carries cleartext to a permitted host, so anything on that path can read the traffic.
 
-<a id="a-secret-rides-only-tls"></a>
-### Credentials require TLS
+<a id="host-box-internal-names-the-surrounding-oss-loopback"></a>
+### `host.box.internal` names the surrounding OS's loopback, and policy grants it per port
 
-A bare-host credential pattern matches port 80 as well as 443, and a target carries no scheme, so a
-cleartext request to a credential-bound host would otherwise receive the real secret. The plain-HTTP
-path therefore refuses with `403` when any credential control matches the destination, before the gateway applies request controls. The destination determines this refusal. Request content cannot opt out of it. An
-operator cannot bind a credential to a plain `http://` upstream, not even a local one.
+Inside a box, `localhost` stays the box's own loopback. The reserved name `host.box.internal` is the
+surrounding OS's loopback: the gateway decides the name, maps it to `127.0.0.1` with no DNS lookup,
+and decides that address before it dials. No starter policy permits it. The `box` label avoids a
+real machine named `host.internal`.
+
+**Rejected.** Letting an operator clear `NO_PROXY`: it sends all loopback traffic to the host,
+which breaks the agent's own servers, and it cannot name one port.
+
+**Cost.** IPv4 only. A loopback `ip4` forbid also refuses the name, and a wildcard host permit
+includes it.
+
+<a id="the-gateway-never-dials-its-own-listener"></a>
+### The gateway never dials its own listener
+
+The gateway refuses a dial to its own listening address before policy decides the address, because
+the gateway would connect to itself. The refusal is a deny-only floor and decides no other
+destination.
+
+**Rejected.** Leaving it to policy: the gateway's port changes on each run, so no rule can name it.
+
+**Cost.** The gateway holds one fixed refusal of its own. The telemetry collector's port stays
+reachable through the name when a policy permits it.
+
+<a id="a-secret-rides-only-tls"></a>
+### Credentials require TLS, except to `host.box.internal`
+
+A bare-host credential pattern matches port 80 as well as 443, so a cleartext request to a bound
+host would otherwise receive the real secret. The plain-HTTP path therefore refuses with `403` when
+any credential matches the destination, and request content cannot opt out. The one exception,
+which the maintainer approved, is `host.box.internal` when every matching route names it exactly,
+with a port, and no backend re-routes it, because a local LLM gateway seldom speaks TLS.
+
+**Rejected.** Exempting every loopback destination, which a literal address or a wildcard route
+could reach.
+
+**Cost.** Plain HTTP does not authenticate the server, so the secret goes to whatever process holds
+the port. Box refuses an `[[agent.ingress]]` port, which leads back to the agent.
 
 <a id="the-plain-path-binds-its-own-destination-and-reports-its-transport"></a>
 ### The plain path binds its own destination and reports its transport truthfully
@@ -1939,6 +2332,47 @@ the upstream routes on, so a virtual-host name cannot bypass the decision. The r
 `intercepted` flag is true on the TLS path and false on the plain path. A rule that permits only
 TLS-terminated traffic therefore continues to refuse cleartext. The parser drops a URL fragment,
 because a fragment is client-only and must never reach an origin server.
+
+<a id="a-listed-host-is-upgraded-from-plain-http-to-https-in-the-gateway"></a>
+### A listed host's plain HTTP is upgraded to HTTPS in the gateway
+
+`[gateway] upgrade_http` lists hosts whose plain `http://` request to port 80 the gateway decides
+and sends as `https://` on port 443. The gateway, not the workload, then does the TLS handshake,
+against its own upstream roots and with the host as SNI. The reason is macOS. A runtime that checks
+certificates with the macOS platform verifier, such as rustup, cannot trust the per-run CA,
+because the box CA is [an environment value and not in the keychain](#ca-trust-is-a-per-process-environment-value),
+so its HTTPS through the gateway fails with `OSStatus -26276`. Sent as plain `http://`, the same
+request needs no workload trust at all. Policy decides the upgraded request on port 443, as it decides
+a `CONNECT` to that host, so the list grants no reach that a permit does not. The obvious
+alternative was to let such a tool skip the gateway, which loses the per-request decision and the
+credential swap for that tool and everything it starts, such as cargo behind rustup's proxy. The
+list is box-wide and not per route, because the hop it changes is the workload's own, before any
+route matches. The cost is that the hop from the workload to the gateway is cleartext. It stays on
+the machine, and the gateway's TLS leg protects the rest. The workload's leg is still plain, so the
+request reports `intercepted` false and [a secret still rides only TLS](#a-secret-rides-only-tls).
+rustup still checks each package against the SHA-256 hash in its channel manifest, and the
+manifest itself reaches the workload through the gateway's TLS leg.
+`a_listed_plain_request_reaches_a_tls_upstream_judged_on_443` and
+`a_credential_on_an_upgraded_plain_request_is_refused` pin it.
+
+<a id="the-gateway-trusts-the-hosts-roots-and-no-grant-writes-them"></a>
+### The gateway trusts the host's roots for upstream servers, and no grant may write them
+
+The gateway checks each upstream certificate against its built-in roots and the roots the host
+trusts: the macOS keychain, the Linux system bundle, or the files that `SSL_CERT_FILE` and
+`SSL_CERT_DIR` name for `box run`. It reads them once, at start. A network that re-signs TLS puts its
+root in the host's store, so the box reaches what the host reaches with no setting. A writable grant
+that reaches a path those variables name stops the box, because a root written there would vouch for
+every upstream on a later run. The Shell and Python refuse to change those paths too, whatever policy
+permits.
+
+**Rejected.** A `box.toml` key that names a root file: it adds a frozen key and makes the operator
+export a root the host already trusts. The operating system's own verifier: on macOS it drops the
+built-in roots, and its revocation checks reach the network outside policy.
+
+**Cost.** Each root the host trusts can vouch for any host that policy permits, and a re-signing proxy
+reads every credential the gateway adds. A `box.toml` grant over a hard link elsewhere to a root file
+is not judged. On macOS, a set `SSL_CERT_FILE` replaces the keychain.
 
 <a id="a-remote-mcp-tool-call-passes-a-second-gate"></a>
 ### A remote MCP tool call passes a second gate after the transport gate
@@ -1987,6 +2421,117 @@ policy denies](#a-server-whose-discovery-a-policy-denies-degrades-alone) describ
 fault is fatal to the box. Putting that orchestration inside the policy engine was rejected, because
 it would change the policy facade to perform coordination the box already owns.
 
+<a id="a-destination-re-routes-to-one-backend"></a>
+### A destination re-routes to one backend, named as a base URL
+
+An `[egress.<name>]` entry carries one `[[egress.<name>.backends]]` table, and the box dials that
+backend in place of the destination. The table holds a `url` as a base URL
+(`scheme://host[:port][/prefix]`) and an optional `auth`. The word is backend, not target, because
+open-source proxies use backend for this and the box already uses target for what the agent wants to
+reach. The `url` path is a prefix the box joins in front of the agent's request path, which is origin
+substitution, not request rewriting, so a query or a fragment on the `url` is refused. The launch
+limit is one backend, so routing rules across several are not yet possible. A backend entry names
+exactly one destination with an exact host: the re-route is matched per connection, on host and port,
+before the path is known, and the box presents the backend host on the wire, so a path, a wildcard,
+or several destinations would bypass the backend or reach it with the agent's host lost. The operator
+writes one entry per host. `more_than_one_backend_is_refused`, `a_backend_destination_is_one_exact_host`,
+`a_backend_destination_may_not_carry_a_path`, and `a_single_backend_loads_and_resolves_its_target` pin
+the shape.
+
+<a id="a-re-route-is-authorized-on-the-original-destination"></a>
+### A re-route is authorized on the original destination, and the address check moves to the backend
+
+Policy authorizes the agent's intent, which is the original destination, and the re-route itself is a
+Box action with no policy action of its own, like credential injection. The box runs the `net:connect`
+host check on the original destination before DNS, so a denied destination resolves nothing, and no
+new action is added. The box then resolves the backend, pins its addresses, and runs the per-address
+`net:connect` check on each backend address with the original host and port still in the context, so
+the metadata and private-range `forbid` floor reads the real dialled IP as `ip4` or `ip6` and refuses
+a backend that resolves to a metadata or private address. The box never resolves or dials the original
+destination, and a backend that resolves to nothing fails closed with no fallback. A backend action
+was rejected, because it would either lose the policy on the destination when one backend serves many,
+or let the agent reach the backend directly once it learns the URL. The cost: the metadata protection
+holds only while the operator keeps the standard `forbid` rules, the same contract a direct destination
+has. `a_backend_reroutes_the_dial_to_the_backend_address` pins that the address check runs on the
+backend address.
+
+<a id="a-re-routed-request-presents-the-backend-as-its-origin"></a>
+### A re-routed request presents the backend as its origin
+
+The box dials the backend host and port, sets the TLS name and the certificate check and the `Host`
+header to the backend host, uses the backend scheme for the upstream leg, and joins the backend path
+prefix in front of the agent's path. The original host and the agent's own path stay what policy and
+the audit record judge, and only the bytes sent to the backend carry the backend host and the joined
+path. The `Host` rewrite runs after the request's authority is bound to the `CONNECT` authority, so a
+workload cannot pivot to a host the box did not authorize. Preserving the original `Host` for a
+forward-proxy backend was rejected for launch, because it needs the backend to read the original
+destination and route onward, which the box does not build. The cost: a backend that routes by the
+original `Host` is not reachable yet. `prefixed_target_prepends_the_backend_prefix` pins the join and
+the `OPTIONS *` edge.
+
+<a id="a-backend-carries-its-own-box-owned-credential"></a>
+### A re-route presents a box-owned backend token, and the destination secret is phantom-only
+
+A re-routed entry carries two credentials, both keyed by the original destination and opened in one
+vault, so one control carries the whole re-route. The backend `auth` is the box's own token: it
+attaches unconditionally at the backend connection, mints no phantom, and provisions no workload
+variable, so `inject` and `phantom_prefix` are refused. The destination's own `secret` is
+phantom-only: the box provisions its placeholder to the workload (so the agent's credential-shaped
+code works) and strips it from the request, and never injects the real destination credential,
+because the backend handles the destination's auth downstream. On the same header the strip runs
+before the backend token attaches, so the backend token wins and no placeholder rides upstream.
+A backend `auth` of `aws://` is SigV4-signed over the **backend** host: the gateway signs the
+re-routed request AFTER it rewrites the `Host` to the backend and joins the path, so the signature
+covers exactly the bytes the backend receives, under the service and region the `aws://` auth states
+([where a re-route signs a backend auth](#where-a-re-route-signs-a-backend-auth-of-aws)). The backend
+host is a gateway or custom domain with no derivable scope, so the `aws://` auth states an explicit
+`aws.service` and `aws.region`, which the loader requires. Box never guesses a vendor's host shape.
+A `credsd://` backend `auth` stays refused (out of scope); an
+`auth` on a plaintext `http` backend is refused, because a credential must ride TLS; and a signed
+destination `secret` beside a backend is refused, because it mints no phantom to strip. Because the
+box never reads the destination secret's value, a re-routed entry launches with
+its variable unset, which is the case a backend exists for. When one `env://` variable is named by both a
+re-routed entry and a direct entry, the workload holds one placeholder: the direct route's
+Strict-checked phantom, which the re-routed host's unconditional strip removes just the same. The
+cost: a backend authenticates with an `env://` box-owned token or an `aws://` signature over the
+backend host; `credsd://`, and a signature over the ORIGINAL host (which a future URL rewrite would
+need), are not reachable yet. `backend_auth_routes_are_box_owned_and_key_by_the_original_destination`,
+`a_destination_secret_beside_a_backend_is_phantom_only`, `a_credsd_backend_auth_is_refused`,
+`a_backend_auth_needs_an_https_backend`,
+`a_backend_strip_phantom_opens_without_the_destination_secret_set`,
+`a_shared_variable_keeps_the_ordinary_phantom_and_drops_the_backend_duplicate`, and the credentials
+crate's `box_owned_route_attaches_the_real_secret_with_no_phantom`,
+`strip_phantom_route_mints_a_placeholder_and_attaches_nothing`, and
+`a_backend_aws_auth_signs_over_the_backend_host` pin the rules.
+
+<a id="where-a-re-route-signs-a-backend-auth-of-aws"></a>
+### A re-route signs an `aws://` backend auth in the gateway, after the Host rewrite, over the backend host
+
+The gateway signs an `aws://` backend auth after it rewrites the `Host` to the backend and joins the
+path, so the signed `Host` and path are the ones the backend receives. As for a destination
+signature, it resolves the credentials for each request and strips the inbound signing headers
+before it signs. Eight headers that the gateway sends stay out of the signature. The gateway writes
+`Content-Length` and `Connection` itself when it forwards the request, so a signature over the
+workload's values could cover a value that isn't sent. `X-Amzn-Trace-Id`, `traceparent`,
+`tracestate`, `baggage`, `User-Agent`, and `Expect` can change between the box and AWS. For example,
+X-Ray rewrites `X-Amzn-Trace-Id` in transit, so a signature over it fails at an AgentCore Gateway.
+These six are among the 14 headers that botocore doesn't sign. The rest of the 14 are hop-by-hop
+headers, which the gateway removes before it signs. `Connection` is in both groups: the gateway
+removes the workload's value before it signs and writes its own when it forwards. An `env://`
+backend token still attaches before the rewrite, because a static token doesn't depend on the
+`Host`.
+
+**Rejected.** The earlier design signed every header that leaves except `Content-Length` and
+`Connection`, and an AgentCore Gateway refused each call that carried a trace header. Signing before
+the rewrite would sign the original destination as the `Host`, so the signature wouldn't match the
+bytes sent. Signing in the box instead of the gateway can't work, because only the gateway holds the
+bytes of each request.
+
+**Cost.** A proxy or a service that terminates TLS between the box and AWS can change an unsigned
+header, and the signature still verifies. The list is a copy of botocore's, so it must follow
+botocore's changes. The signature covers the backend host as written in `backends.url`, so a future
+URL rewrite that changes the sent host must derive the service and region again.
+
 ## Credentials
 
 <a id="the-workload-holds-a-phantom-and-the-gateway-holds-the-secret"></a>
@@ -2018,7 +2563,10 @@ credential exists.
 The box here is the whole of what one `box.toml` declares: the agent's sandbox, the box's trusted
 process, and every sandbox it starts for a tool or an MCP server. Every request and response flows
 inside it. Every process in the box gets every egress route that `box.toml` declares: the agent,
-each tool, and each MCP server hold every route's phantom or placeholder. Every process in the box
+each tool, and each MCP server hold every route's phantom or placeholder. The hosted Shell runs in
+the trusted process and holds them too. A command that the agent sends through its shell alias
+expands a route's variable to that route's phantom or placeholder.
+`the_shell_holds_the_workloads_phantom_and_never_the_secret` checks this. Every process in the box
 shares one gateway, and the gateway cannot tell which process made a call. An `aws://` route
 generates no phantom. Every process gets the same public placeholder keys, and the gateway signs
 matching requests with the real credentials. An `env://` route with `secret.inject = "always"`
@@ -2065,10 +2613,17 @@ remain in its heap without wiping.
 <a id="an-undeliverable-credential-is-refused-at-load"></a>
 ### A credential the box cannot deliver is refused when the config loads
 
-A box egress entry may name the `env://` or `aws://` credential scheme. Every other scheme is
-refused when the config loads, and the message names the accepted set. The credentials crate also
-resolves `file://` and `op://`. Box cannot deliver those credentials, so egress entries cannot name
-those schemes. `an_undeliverable_credential_scheme_is_refused` pins the refusal.
+A box egress entry can name the `env://`, `aws://`, or `credsd://` credential scheme, or a scheme
+that a `[secret-source.<scheme>]` table declares. Every other scheme is refused when the config
+loads, and the message names the accepted set. A provider scheme such as `op://` is valid only when
+its provider is declared: the declaration names the host program that reads the secret, and
+`secret.env` names the variable that holds the placeholder. The credentials crate also resolves
+`file://`, and it has a built-in `op://` source. Box does not use them for a route. `file` is a
+reserved scheme that no table can declare. The built-in `op://` source has no declaration, so Box
+does not know which program runs, or which paths and variables hold the credential of the vault.
+So an entry cannot name `file://`, and it cannot name `op://` without a declaration. The cost is
+that an operator declares each provider, because Box finds no provider from a scheme alone.
+`an_undeliverable_credential_scheme_is_refused` pins the refusal.
 
 <a id="endpoint-breadth-is-refused-by-the-parsed-pattern"></a>
 ### Endpoint breadth is refused by the parsed pattern, and never by its text
@@ -2087,14 +2642,42 @@ input. Deleting a box-side check moves its refusal one phase later, so the opera
 broken config after the box starts. Do not delete one because the other exists.
 
 <a id="a-provider-refuses-an-identity-it-cannot-honour"></a>
-### A credential provider refuses an identity it cannot honour, instead of substituting one
+<a id="a-bare-aws-resolves-the-default-credential-chain"></a>
+### Both aws:// forms resolve through the AWS SDK and share one risk
 
-The environment-backed AWS provider reads the ambient `AWS_*` variables, so it cannot resolve a
-named profile. It never falls back to the ambient identity, because a credential that is not the one
-the operator named is a silent authority change. A named profile resolves through the AWS profile
-chain, with one exception refused by name: `credential_process`. Honouring it would make the box's
-trusted process run a program that `~/.aws/config` names, and no floor defends that file, so it
-would violate the rule against running workload-named programs in the trusted process.
+`aws://PROFILE` and a bare `aws://` both resolve through the AWS SDK credential providers, so they
+share one capability, but through different providers so the audit never lies. `aws://PROFILE`
+resolves only the named profile, through a profile provider: it reads that profile's static keys,
+`credential_process`, assume-role, or web identity, never the ambient `AWS_*` keys or instance
+metadata, and a missing profile is refused rather than falling through to the ambient identity. A
+bare `aws://` resolves the default credential provider chain: the environment, the profile files,
+web identity, the container endpoint, then instance metadata. A named profile records its own
+acquisition and a bare form records the default chain, so the audit names what actually signed.
+Building the named form from the default chain with a pinned profile name was rejected, because that
+chain keeps the environment provider in front of the profile and falls through a missing profile to
+instance metadata, so a named route could sign as the ambient identity while the audit still claimed
+the profile. The earlier split, where `aws://PROFILE` read static keys only and refused
+`credential_process` as a boundary, is also gone: it made the named form weaker than the unscoped one
+and drove operators to set `AWS_PROFILE` and use a bare `aws://`, which signed as the profile but
+mislabelled the audit as the default chain.
+
+The credentials crate owns the SDK (`aws-config`, an HTTP/TLS stack, and a current-thread runtime on
+a dedicated worker thread), because the crate that already resolves AWS routes owns every AWS
+credential path; the box crate injecting a resolver across a seam was rejected for splitting that
+ownership. The reserved tokens `aws://@instance-role` and `aws://@container-role`, and
+`aws://default`, were rejected, the last because `default` is a real profile and the overlap would
+be a silent identity substitution. The SDK's `sso` and `credentials-login` providers are compiled
+out (`default-features = false`), so neither form resolves an AWS SSO or `aws login` profile; such a
+profile is refused, and the refusal names the missing provider.
+
+The cost: the SDK, a runtime, and a TLS stack link into the one process that holds every resolved
+plaintext; and a workload with write access to `~/.aws` can name a `credential_process` program the
+trusted process runs outside the sandbox, which is remote code execution
+([how access choices change the risk](limitations.md#how-access-choices-change-the-risk)). This
+residual now covers a named profile as well as the bare form. The bare form also signs with the
+host's ambient identity, so the box warns once at startup; `require_scoped_aws_profile` refuses
+the bare form, but it does not gate a named profile that declares `credential_process`. The one
+mitigation that covers both is keeping `~/.aws` unwritable by the workload.
 
 <a id="a-route-may-set-the-phantom-check-to-advisory"></a>
 ### A route may attach its secret always, not only against the phantom
@@ -2119,6 +2702,51 @@ contain at most 64 characters, and use only the RFC 3986 unreserved set. A custo
 looks like a real key, so a reader of a log or a bug report can no longer recognize it as a
 placeholder.
 
+
+<a id="a-credsd-route-declares-its-credential-type"></a>
+### A credsd route declares its credential type, because explicit is better than implicit
+
+A `credsd://NAME` reference does not say what credsd holds under that name, so the route names it
+with `secret.type`: `aws` for session credentials Box signs with, or `token` for an access token
+Box attaches. The type is explicit so that a reader of `box.toml` sees how each secret is used, and
+so that AWS is not a special case that a route gets by saying nothing. A route with no type signs
+as `aws` and warns for now, and a later release requires the key. The startup preflight checks each
+declared type against the kind credsd lists, and a mismatch stops the box.
+
+The type also lets Box settle a route without the daemon. When the configuration loads, Box decides
+which keys the route accepts, which `secret.env` variable the composed environment holds, and what
+the stored record says. The vault mints the placeholder later, when it opens after the preflight.
+
+**Rejected.** Inferring the type from the daemon's reply: a route's keys and stored record would
+depend on what credsd holds when the box starts, and `box.toml` could not be checked without the
+daemon. Inferring it from the other keys, such as `secret.env` for a token: the kind becomes a side
+effect of unrelated keys, and it fails when credsd adds a third kind. Keeping `aws` as the
+permanent default for a route with no type: AWS stays a special case.
+
+**Cost.** An operator states what credsd already knows. An existing AWS route warns until it names
+its type, and a record that names it moves to version 43.
+
+<a id="a-credsd-token-is-read-at-startup-and-near-its-expiry"></a>
+<a id="a-credsd-token-is-read-once-at-startup"></a>
+### A credsd token is read at startup and again near its expiry
+
+A token route reads its access token when the vault opens, before the workload starts. If the daemon
+names an expiry, the first request near or past it reads the token again, and the workload keeps
+the same placeholder. The daemon issues tokens; Box only asks for the current one. A token with no
+expiry is held for the run, as an `env://` route or a secret source holds its secret. Routes that
+name one token under one placeholder variable share one read and one refresh, and two variables
+for one token are allowed, as they are for a declared secret source, with one read each.
+
+**Rejected.** Reading the token once and holding it for the run: a long-running agent outlives a
+short-lived token, such as an OAuth client-credentials token, even when the daemon has a fresh one.
+Fetching the token on each request: it puts the daemon on every request's path.
+
+**Cost.** Redaction must follow a changing value, so each response is scrubbed with the token its
+request carried, and a library caller with an expiring token must attach through
+`Vault::attach_with_redactor`. A failed refresh serves the old token until it expires, and after that refuses
+requests until a later refresh succeeds. Refreshes after a failure back off, so a daemon that has
+just recovered can wait up to 10 seconds for the next read.
+
 ## Telemetry
 
 <a id="one-collector-per-box-in-the-trusted-process"></a>
@@ -2142,32 +2770,94 @@ crate because it requires a newer major version of an HTTP client that two other
 That dependency would put two TLS stacks in the process holding the CA key.
 
 <a id="a-target-is-a-file-or-an-otlp-endpoint"></a>
-### A target is a file or an OTLP endpoint, and no other type parses
+### A target is a file or an OTLP endpoint, and a vendor kind expands to an OTLP endpoint
 
-`box.toml` accepts `file` and `otlp`. Any other exporter name is refused when the config loads, and
-the refusal names the two that exist. For a vendor this build does not support directly, run a
-separate OTLP collector with that vendor's exporter. Point an `otlp` target at the collector's port.
+`box.toml` accepts six kinds: `file`, `otlp`, `langfuse`, `langsmith`, `cloudwatch_logs`, and
+`cloudwatch_traces`. It refuses any other kind when the config loads. The collector has two exporters
+only, a file and OTLP over HTTP. When the config loads, the box expands each vendor kind into the `otlp`
+target that it stands for, with the vendor's path, headers, payloads, and credential placement, and
+stores that target, which `a_vendor_kind_expands_to_its_otlp_target` pins. A vendor kind refuses each
+key that it sets itself, so an operator cannot override half of a vendor's settings
+(`a_vendor_kind_refuses_what_it_sets_or_lacks`). A `vendor` key beside `kind = "otlp"` was rejected,
+because it states the type of the target two times. Each vendor's path and headers are box code, so a
+change at the vendor needs a new build, and any other vendor is reached with `kind = "otlp"` and its
+settings written out.
 
 <a id="every-box-records-by-default"></a>
 ### Every box records by default, to a file the workload cannot reach
 
-An absent `telemetry` key means one `file` target that takes every signal: every effective denial
-and permit, the box's own control-plane records, and the harness's relayed spans, logs, and metrics.
-A box that makes a thousand decisions without recording any cannot be audited. The default provides
-those records even when the operator has configured nothing. The file sits in the box's own private
-tree, which a deny-only floor refuses to the workload whatever a permit says. A declared target
-replaces the default instead of adding to it. The file has no size bound or rotation.
+An absent `telemetry` key means one `file` target that takes every signal but tool calls: every
+effective denial and permit, the box's own control-plane records and MCP routing diagnostics, and
+the harness's relayed spans, logs, and metrics. A box that makes a thousand decisions without
+recording any cannot be audited. The default provides those records even when the operator has
+configured nothing. The file sits in the box's own private tree, which a deny-only floor refuses to
+the workload whatever a permit says. A declared target replaces the default instead of adding to it.
+The file has no size bound or rotation.
 
 <a id="a-target-names-a-set-of-signals"></a>
-### A target names a set of signals, and an absent list takes every signal
+### A target names a set of signals, an absent list takes every signal but tool calls, and `accepts` narrows by payload
 
-`[telemetry.<label>] include` takes five words: `deny` and `permit` name the two effective verdicts,
-`trace` names the agent's relayed spans and the box's own control-plane records, and `logs` and
-`metrics` name the agent's relayed log and metric records. A target names a set, with no ordering,
-and no signal contains another. A target that names no `include` receives every signal, which
-`an_absent_include_takes_every_signal` pins. An empty list, a repeated word, and a misspelled word
-are each refused before the box exists. The box relays harness signals without producing them. The
-harness's exporter settings determine whether those records exist.
+`[telemetry.<label>] include` takes six words: `deny` and `permit` name the two effective verdicts,
+`trace` names the agent's relayed spans and the box's own control-plane records. `logs` names the
+agent's relayed log records and the box's unmatched MCP routing diagnostics. `metrics` names the
+agent's relayed metric records. `mcp_tool_calls` names each MCP tool call and how it ended. A target
+names a set, with no ordering, and no signal contains another. A target that names no `include`
+receives every signal except `mcp_tool_calls`, which
+`an_absent_include_takes_every_signal_but_tool_calls` pins; see [MCP tool-call values reach only a
+target that asks for them](#mcp-tool-call-values-reach-only-a-target-that-asks-for-them). An empty
+list, a repeated word, and a misspelled word are each refused before the box exists. The agent's log
+records and metrics reach every target whatever `include` names. `accepts` on an `otlp` target is a
+second filter, by OTLP payload and not by signal: the exporter sends no `traces`, `logs`, or
+`metrics` batch that the list leaves out, which `a_traces_only_target_is_sent_no_other_payload`
+pins. Each vendor kind stores one payload, so a Langfuse target receives no log or metric batch,
+because Langfuse answers `404` on those routes and each batch would count as a loss. The cost is
+that an operator who reads only `include` can expect a log record that an `accepts` list keeps out.
+The box relays harness signals without producing them. The harness's exporter settings determine
+whether those records exist.
+
+<a id="mcp-tool-call-values-reach-only-a-target-that-asks-for-them"></a>
+### MCP tool-call values reach only a target that asks for them, in clear text
+
+A policy author, or a tool that drafts policy from the decision log, learns rules from what an
+agent's tool calls carried and how they ended. So the box records each MCP tool call's arguments
+when the call is decided, and how it ended with its `structuredContent` when it ends, on stdio and
+http alike. These values are what the agent and the server chose, so either can hold a secret, and a
+target can be a vendor's endpoint.
+
+The values go on a `strands-box.mcp` log record, never on a decision or its span, as maps of
+flattened fields in clear text. Only a target that names `mcp_tool_calls` in its `include` receives
+that record. A target with no `include`, including the box's own default file, doesn't, and at
+startup Box prints one stderr line for each target that does. Naming the word is the operator's
+choice of who may read every argument and output. The record is a log and never a span, so a target
+that accepts no logs, such as a Langfuse target, can't name the word
+(`tool_calls_need_a_target_that_accepts_logs`). Keys arrive as the tool wrote them.
+`only_a_target_naming_tool_calls_receives_them_in_clear_text` and
+`startup_discloses_each_telemetry_target_that_takes_tool_calls` pin both halves.
+
+This follows managed MCP gateways, which log each `tools/call` request and response body whole to
+the customer's own log store and leave access to its permissions. Box can't assume a target is the
+operator's own, so the opt-in is per target, absent by default, and disclosed.
+
+The cost is that a target naming `mcp_tool_calls` receives any secret a tool takes or returns. Over
+http it also makes Box read every tool reply, and those copies share the gateway's budget with the
+replies per-tool rules read, so under many concurrent large replies a rule's read can be abandoned
+and record `indeterminate`, which fails closed. `a_reply_is_read_when_a_target_takes_tool_calls`
+pins the read. A call refused before the per-tool check, by `mcp:call` or because the tool isn't
+listed, is recorded too, because it shows what the agent tried. Values keep their JSON type, so
+`true` and `"true"` stay apart.
+
+Rejected:
+
+- **A list of fields per server and tool.** Operators rarely wrote the MCP servers they run, so they
+  can't know which fields are sensitive, and each list goes stale as the server changes.
+- **Field names to every target, values only where named.** A key can be data, such as a token used
+  as a map key, and no rule of shape tells it from a plain name.
+- **A sensitivity marker from the MCP server.** MCP has no field-level marker. The open proposal,
+  SEP-1913, marks a whole call or result. A marker the author forgot would reveal the field.
+- **Exporting from policy history.** Dogwood removes every raw event at each snapshot and keeps only
+  the state its rules read, and a run holds the history file locked.
+- **Values on the decision record.** One record reaches every target that receives its verdict, and
+  its span carries it too.
 
 <a id="the-strands-box-namespace-is-reserved"></a>
 ### `strands.box.` is reserved, and the collector strips it from an agent's payload at every level
@@ -2204,23 +2894,28 @@ on that port.
 <a id="delivery-is-best-effort"></a>
 ### Delivery is best effort, and a record can be lost
 
-When delivery to a target fails, the collector prints to stderr and loses the record. A relayed
-agent span does not take part in the shutdown drain, so a shutdown can lose one in flight; a refusal
-cannot be lost that way. A record that the SDK's own queue refuses is not counted. Every exit runs
-the same drain. A box that fails before its workload starts therefore still records its stop.
+When delivery to a target fails, the collector loses the record and counts the loss. The drain
+prints the count once, on one stderr line, when the run ends. Each failed export prints its own
+line, with its cause, only when `STRANDS_BOX_TELEMETRY_DEBUG` is set, because a vendor that is down
+would print a line on each export interval. A relayed agent span does not take part in the shutdown
+drain, so a shutdown can lose one in flight; a refusal cannot be lost that way. A record that the SDK's own
+queue refuses is counted and reported, but not kept. Every exit runs the same drain. A box that fails before its workload
+starts therefore still records its stop.
 
 <a id="the-effective-decision-is-the-canonical-record"></a>
 ### The effective decision from the enforcement point is the canonical record
 
 The enforcement point submits one record after all policy gates and deny-only floors finish. It
-records a permit before starting the effect, or a denial before returning the refusal. The box does
+records a permit before starting the effect, or a denial before returning the refusal; in
+[log-only mode](#log-only-mode-turns-only-a-recorded-policy-denial-into-an-allow) a policy denial
+it let through is recorded as a denial, marked unenforced, before the effect starts. The box does
 not record the raw engine verdict, because a floor can refuse what policy permitted and a bootstrap
 pass can permit what policy denied. The record names every policy that determined it, in
 `strands.box.policy.determining.ids`, and a cause in `strands.box.policy.cause`, one of `permitted`,
 `forbidden`, `no_match`, `policy_pending`, `internal_fault`, and `enforcement`.
 
 <a id="every-box-record-is-both-a-span-and-a-log-record"></a>
-### Every box record is both a span and a log record
+### Each decision and control record is both a span and a log record
 
 Each effective decision produces one internal span and one audit log record that share a trace ID
 and a span ID. The span marks the instant the enforcement point submits the decision, so it measures
@@ -2229,6 +2924,8 @@ control-plane operation names that root as its parent, so one trace covers the b
 decision is exported even when the caller's parent is unsampled, because a sampling flag must not
 suppress policy evidence. `decisions_export_spans_and_matching_logs_with_request_parentage` pins the
 contract.
+An unmatched MCP route produces only a log record because it states neither a policy decision nor
+an execution outcome.
 
 <a id="correlation-context-is-a-hint-and-never-authority"></a>
 ### Correlation context is a hint, and never evidence of authority
@@ -2237,9 +2934,11 @@ A decision uses caller-supplied context to join the caller's trace: the alias en
 Shell or Monty call, the request headers for HTTP egress, and `params._meta` for an MCP frame. Every
 box record carries `strands.box.run.id`, generated once per `run`. The box copies named fields only,
 bounds their size, and validates before it retains anything. Tool arguments, prompts, authorization
-headers, and arbitrary baggage are excluded, and a caller-supplied identifier is never evidence of
-caller identity. Roughly half of all decisions arrive unparented and join by `strands.box.run.id`
-alone.
+headers, and arbitrary baggage are excluded from correlation context, and a caller-supplied
+identifier is never evidence of caller identity. A tool call's arguments are recorded only on its
+own record, and reach only a target that names `mcp_tool_calls`; see [MCP tool-call values reach
+only a target that asks for them](#mcp-tool-call-values-reach-only-a-target-that-asks-for-them).
+Roughly half of all decisions arrive unparented and join by `strands.box.run.id` alone.
 
 <a id="the-policy-attribute-names-are-this-products-own"></a>
 ### The policy attribute names are this product's own, and the set is fixed
@@ -2250,7 +2949,8 @@ authorization, so this namespace is authoritative here, and the set is fixed bec
 indexes on these keys. Standard keys identify the operation where one exists: `server.address`,
 `server.port`, `http.request.method`, `file.path`, `process.command`, `process.command_args`, and
 `process.working_directory`. `url.full` and `process.command_line` stay excluded, because each
-routinely carries a secret.
+routinely carries a secret. A tool call's arguments and answer stay off the decision for the same
+reason, and go on a tool-call record under `strands.box.mcp.tool.*`.
 
 `.cause` is mandatory and must agree with `.verdict`. `DecisionRecord` holds a `DecisionCause`
 rather than an option. A permit defaults to `Permitted`, a deny defaults to `Forbidden`, and
@@ -2280,12 +2980,12 @@ see when a permit depended on more than one policy. Removing it would lose that 
 A reader that needs the caller's parent as an attribute must read the log record.
 
 <a id="a-shell-record-names-only-a-literal-argument"></a>
-### A shell record names an argument only when the script stated it literally
+### A shell record names an argument only when it is a plain flag
 
-The record reports an argument whose word was literal in the submitted script, and for an expanded
-word reports it only when it is a path or a plain flag. Every other argument becomes `<redacted>`,
-because the Shell holds arguments after expansion, so `echo $(cat secret.txt)` would otherwise write
-the file's contents into the record. A shape test alone cannot distinguish `pipefail` from
-`hunter2`. Provenance distinguishes them because the literal word already appears in a file the
-operator can read. The policy engine never receives provenance, because a decision is about what
-runs and not about how a word was spelled.
+The record reports a plain flag, and every other argument becomes `<redacted>`. The Shell holds
+arguments after expansion, so `echo $(cat secret.txt)` would otherwise write the file's contents
+into the record, and a shape test alone cannot distinguish `pipefail` from `hunter2`. The Shell does
+not say which words the script stated, so no argument counts as literal, and a literal word is
+redacted too. The cost is audit detail: a record names the program and the directory, and the path
+a command read is named by that read's own `fs:read` decision. The alternative was a literal-word
+mask on each command the Shell hands to Box, which upstream does not have.

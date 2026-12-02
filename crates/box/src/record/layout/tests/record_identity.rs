@@ -12,7 +12,7 @@ fn configured_box(operator_home: &Path, parent: &Path) -> (PathBuf, String) {
     let mut opened = with_operator_home(operator_home, || {
         BoxRoot::open_directory(&root).expect("empty box opens")
     });
-    opened.settle_identity().expect("box identity");
+    opened.settle_identity(None).expect("box identity");
     let record = record_for(&opened);
     opened
         .initialize_first_use(&record)
@@ -470,4 +470,139 @@ fn a_marker_under_the_first_use_mode_refuses_and_is_not_re_initialized() {
         assert_eq!(children(&private), [RECORD_FILE, PRIVATE_COMMIT_FILE]);
         assert_eq!(children(&root), [PRIVATE_DIRECTORY]);
     }
+}
+
+fn configured_box_as(operator_home: &Path, parent: &Path, supplied: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = parent.join("box");
+    std::fs::create_dir(&root).expect("caller-owned box directory");
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+        .expect("private root mode");
+    let mut opened = with_operator_home(operator_home, || {
+        BoxRoot::open_directory(&root).expect("empty box opens")
+    });
+    opened
+        .settle_identity(Some(supplied))
+        .expect("a supplied identity settles");
+    let mut record = record_for(&opened);
+    record.version = crate::record::config::SUPPLIED_IDENTITY_RECORD_VERSION;
+    opened
+        .initialize_first_use(&record)
+        .expect("first use completes");
+    root
+}
+
+#[cfg(unix)]
+#[test]
+fn a_supplied_identity_names_a_new_box_and_survives_reopen() {
+    let operator_home = tempfile::tempdir().expect("operator home");
+    let parent = tempfile::tempdir().expect("box parent");
+    let supplied = "claude-code-wit-3f9a1c0e7b2d4a6f";
+    let root = configured_box_as(operator_home.path(), parent.path(), supplied);
+
+    for again in [None, Some(supplied)] {
+        let mut reopened = with_operator_home(operator_home.path(), || {
+            BoxRoot::open_directory(&root).expect("a configured box opens")
+        });
+        reopened
+            .settle_identity(again)
+            .expect("the stored identity settles");
+        assert!(reopened.is_configured());
+        assert_eq!(reopened.box_id(), supplied);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_supplied_identity_that_differs_from_the_stored_one_is_refused() {
+    let operator_home = tempfile::tempdir().expect("operator home");
+    let parent = tempfile::tempdir().expect("box parent");
+    let (generated_root, generated) = configured_box(operator_home.path(), parent.path());
+    let supplied_parent = tempfile::tempdir().expect("second box parent");
+    let supplied_root = configured_box_as(
+        operator_home.path(),
+        supplied_parent.path(),
+        "probe-3f9a1c0e7b2d4a6f",
+    );
+
+    for (root, stored, other) in [
+        (
+            &generated_root,
+            generated.as_str(),
+            "probe-3f9a1c0e7b2d4a6f",
+        ),
+        (
+            &supplied_root,
+            "probe-3f9a1c0e7b2d4a6f",
+            "probe-0000000000000000",
+        ),
+    ] {
+        let mut reopened = with_operator_home(operator_home.path(), || {
+            BoxRoot::open_directory(root).expect("a configured box opens")
+        });
+        let error = reopened
+            .settle_identity(Some(other))
+            .expect_err("a different identity must be refused");
+        let message = error.to_string();
+        assert!(
+            message.contains(&format!("box ID {other:?} does not match"))
+                && message.contains(&format!("whose ID is {stored:?}")),
+            "{message}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_malformed_supplied_identity_is_refused_before_the_box_has_one() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let operator_home = tempfile::tempdir().expect("operator home");
+    let parent = tempfile::tempdir().expect("box parent");
+    let root = parent.path().join("box");
+    std::fs::create_dir(&root).expect("caller-owned box directory");
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+        .expect("private root mode");
+    for malformed in [
+        "",
+        "probe",
+        "probe-3f9a1c0e",
+        "probe-3F9A1C0E7B2D4A6F",
+        "-probe-3f9a1c0e7b2d4a6f",
+        ".probe-3f9a1c0e7b2d4a6f",
+        "pro/be-3f9a1c0e7b2d4a6f",
+        "claude-code-with-3f9a1c0e7b2d4a6f",
+    ] {
+        let mut opened = with_operator_home(operator_home.path(), || {
+            BoxRoot::open_directory(&root).expect("empty box opens")
+        });
+        let error = opened
+            .settle_identity(Some(malformed))
+            .expect_err("a malformed identity must be refused");
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("box ID {malformed:?} is invalid")),
+            "{error}"
+        );
+        assert!(!root.join(PRIVATE_DIRECTORY).join(RECORD_FILE).exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn no_supplied_identity_generates_one_as_before() {
+    let operator_home = tempfile::tempdir().expect("operator home");
+    let parent = tempfile::tempdir().expect("box parent");
+    let (_root, generated) = configured_box(operator_home.path(), parent.path());
+    assert!(
+        generated
+            .strip_prefix("box-")
+            .is_some_and(|digits| digits.len() == 16
+                && digits
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())),
+        "{generated}"
+    );
 }

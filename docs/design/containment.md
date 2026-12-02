@@ -12,6 +12,10 @@ mechanism.
 > Platform scope. Unless a section explicitly states Linux behavior, this page describes operating
 > system enforcement and guarantees on macOS.
 
+Linux ARM64 and x86-64 startup require no environment opt-in. The Linux namespace
+launcher applies the sandbox restrictions before the workload starts. Configuration
+validation and the required operating system permissions still apply.
+
 ## Two kinds of enforcement
 
 Box restricts the agent in two ways, and they cover different paths to a resource:
@@ -103,6 +107,9 @@ A box makes five guarantees:
 - Every descendant of a contained process inherits its sandbox restrictions. Replacing the program
   with another one preserves those restrictions. Nothing widens a box after it applies. See
   [children inherit the boundary](decisions.md#children-inherit-the-boundary).
+  On Linux x86-64, Box permits both `fork` and `clone` for child-process creation.
+  A child created with `fork` inherits the parent's syscall filters and namespaces,
+  which define its isolated view of the system.
 - The sandbox protects the operator's files, credentials, and network from what runs inside. It
   doesn't make the box's own contents confidential, and it doesn't govern code the agent writes and
   gets run somewhere else. See [the sandbox protects the surrounding
@@ -140,11 +147,26 @@ the same four plus `network`. One translator turns each of them into a set of sa
   both families, so `LD_BIND_NOW` gets `LoadsCode` even though that variable need not load code. `NotAbsolute` identifies a relative `HOME` or `TMPDIR`. Callers can use these kinds to drop
   Box-supplied names and reject names that load code without copying Box's lists. This check does
   not cover a credential's `env://` name, for which Box also refuses `HOME` and `PATH`.
+  `reserved_env(name)` returns the kind of a name Box reserves, as a `ReservedEnv`, or `None` for a
+  name it leaves to the operator. `GatewayProxy` is a proxy name and `GatewayCaFile` a CA file name.
+  Box sets both only in a process whose egress goes through the gateway, so a table with
+  `contain_egress = false` may set them, and it needs a `read_file` entry for a CA file. `SetByBox`
+  is `PWD`, `USER`, or an OTLP exporter name, which Box sets in every process. `LoadsCode` is a name
+  that loads code before a program's first line, which a credential cannot take.
 
-- `filesystem` lists name paths and their access modes. The agent takes eight: `read`, `write`,
-  `read_file`, `write_file`, `list`, `metadata`, `exec`, and `deny`. A tool and a local MCP server
-  take the same lists without `metadata` and `exec`. A directory entry covers its tree, and a file
+- `filesystem` lists name paths and their access modes. The agent takes nine: `read`, `write`,
+  `read_file`, `write_file`, `list`, `metadata`, `exec`, `deny`, and `deny_write`. A tool and a
+  local MCP server take the same
+  lists without `metadata` and `exec`. A directory entry covers its tree, and a file
   entry is exact. `write` doesn't imply `read`.
+
+On Linux, the trusted process prepares filesystem grants for each new sandbox launch.
+It keeps open references to the objects it approved and sends their recorded identities to the launcher.
+The launcher reopens each grant's path and refuses a different object before applying the sandbox.
+
+This check covers the handoff for one launch. It compares object identity, not file contents.
+A replacement directory can be selected when grants are prepared for a later launch.
+Configured tool commands and denied paths retain their separate identity checks.
 
 ### Script interpreter grants on Linux
 
@@ -163,6 +185,13 @@ Each check uses the file identity resolved from the script's path spelling. Expl
 protected paths, and Box state remain outside the accepted grants. Discovery cannot use a grant
 added for an earlier interpreter to authorize a later interpreter. A required spelling can expose
 the same authorized file inside the sandbox without adding authority over another file.
+
+A script a process creates at run time gets no discovery, and names its interpreter by the host's
+spelling, such as `#!/bin/sh`. The Linux view copies each host link from a top-level name into
+`/usr`, such as `/bin -> usr/bin`, and mounts every path written through such a link at its `/usr`
+name, so a grant, loader bind, or refusal of `/bin/bash` sits at `/usr/bin/bash`. The kernel
+then finds a granted `/usr/bin/sh` under `/bin/sh`. A link resolves only to paths the view binds,
+so it adds no reach (`a_bin_sh_script_runs_through_the_hosts_bin_link`).
 
 Box discovers shared-library dependencies from executable-file grants that existed before it
 inspected the script. Preserving an interpreter's spelling adds no new source for dependency
@@ -208,7 +237,11 @@ floors](decisions.md#the-deny-only-floors-run-beneath-every-backend). The floors
   disclosed](decisions.md#direct-filesystem-reach-is-declared-and-disclosed).
 - Box refuses direct writable grants that can overwrite a configured command or replace its path,
   including its symbolic-link route and enclosing directories. The check covers the agent, every
-  tool, and every local MCP server.
+  tool, and every local MCP server. The program of a declared secret source gets the same check.
+- Grants cannot reach a path that a declared secret source lists in `reads` or `deny`: the path,
+  a path inside it, or a directory that holds it. A write grant also cannot reach the directory
+  that holds a symbolic link on the way to one. Each sandbox also denies those paths. A
+  credential store in those lists loses its exact-name exception.
 - Box refuses writable grants that can change its executable, containment launcher, socket-alias
   image, or the macOS package launcher when present. This includes hard-link names, mounted aliases,
   and enclosing directories. The check covers every process's grants. See [installation
@@ -219,7 +252,8 @@ The credential store and system tree paths are listed in
 list for every platform. The other floors depend on the run.
 
 A library caller can check a path with `check_read_grant`. It uses the same function that checks a
-`read` entry in `box.toml`. It refuses an absent path, a symbolic link, a noncanonical spelling, or
+`read` entry in `box.toml`. It refuses an absent path, a symbolic link to a directory or through a
+linked folder, a noncanonical spelling, or
 a path rejected by a deny-only check. It reports that a credential-store path needs an explicit
 grant. The caller receives the decision without the underlying list, whose rows contain a class and
 an `exact` or `overlap` rule.
@@ -257,27 +291,160 @@ the switch.
 
 Linux renders nothing for this switch.
 
+### File watching on macOS
+
+FSEvents is unavailable unless the operator selects `file-watching` for that process.
+The selection adds one Mach lookup grant for `com.apple.FSEvents`.
+It changes no direct filesystem grant and adds no other service lookup.
+The agent, each tool, and each local MCP server select it independently.
+Descendants running within that sandbox receive the same service access.
+Linux ignores this selection.
+
+We make this access [an explicit process choice](decisions.md#file-watching-requires-explicit-acceptance-of-metadata-disclosure)
+because permitting the service does not constrain its subscriptions to declared filesystem grants.
+FSEvents can disclose denied names and event metadata for removed or renamed paths and some historical paths.
+An ancestor subscription can extend that disclosure outside the workspace.
+FSEvents also discloses the host-wide event count and each volume's history identifier.
+The event stream bypasses `fs:*` policy decisions, including experimental native filesystem mediation.
+Direct content and write checks still apply, except that a root process can delete any volume's event history.
+They do not provide filename or activity confidentiality through this service.
+The [configuration reference](../user/config.md#file-watching) gives the option and its startup disclosure.
+
 ### Linux root sandbox launches
 
-A Linux sandbox workload keeps the launcher's underlying file identity after Box removes its
-capabilities. If root starts the workload, new files and symbolic links in granted directories can
-therefore belong to root in the surrounding OS. A separate privileged program can follow one of
-those links outside the workload's grants.
+Linux accepts sandbox directory write grants from root and non-root launchers.
+Each write grant requires covering read access and passes the protected-path checks.
+Box clears every capability set before the workload starts and retains the filesystem and syscall restrictions.
+Existing-file write grants permit writes to their named files, and `/tmp` provides private writable storage.
 
-Box refuses sandbox directory write grants when the launcher's real or effective user ID is zero. It
-checks the composed grants during validation and again before entering the namespaces. The
-restriction applies to agent, tool, and local-server workloads. Existing-file writes, read-only
-directories, and private `/tmp` storage remain available. Directory writes require a non-root
-launch, including when an outer container presents the launcher as user ID zero. This check uses the
-launcher's current user namespace; it does not resolve arbitrary mappings into ancestor namespaces.
+A Linux sandbox workload keeps the launcher's underlying file identity after Box removes its capabilities.
+A root launch can create root-owned files and symbolic links inside explicitly granted directories.
+The sandbox grants bound the workload's own filesystem access.
+They do not bound a separate program that later acts on those entries with its own authority.
+[A direct write grant can alter inputs another process reads](decisions.md#a-direct-grant-replaces-the-policy-decision).
 
-Shell and Python filesystem requests run in the trusted process under policy and reach checks. They
-do not use sandbox grants, and permitted file creation retains that process's file identity. This
-startup restriction does not protect later privileged consumers of those files.
+*Figure 1: Root-owned output and filesystem reach. A root workload can write to a directory with
+covering read and write grants. Its sandbox still refuses access to a file that no grant exposes.
+A separate program outside Box uses its own permissions when it reads the output or accesses other files.*
 
-macOS retains root file creation inside granted directories. Seatbelt path denials do not establish
-protection against later privileged consumers of those entries. This Linux change does not test or
-change that macOS behavior.
+![Inside the surrounding operating system, a Linux sandbox contains a root workload with cleared capabilities. A write grant connects the workload to root-owned output in a directory with read and write grants. A separate program outside Box later reads that output. A red dashed path shows refused workload reads and writes to a file outside its grants. A separate path lets the other program access that file only if its own permissions allow it.](images/linux-root-write-grants.png)
+
+[Editable diagram source](images/linux-root-write-grants.drawio).
+
+Shell and Python filesystem requests run in the box's trusted process under policy and reach checks.
+Permitted file creation retains that process's file identity.
+Those checks govern the requested operation, not later actions by a separate program.
+
+macOS also retains root file creation inside granted directories.
+Seatbelt path denials govern the sandboxed process's own access.
+
+### Linux incoming mounts
+
+Box launches build a private filesystem view except at explicitly selected
+`filesystem.receive_mounts` directories. At those directories, Box establishes a one-way receiving
+connection before the process starts. Linux propagates later mounts directly; no background watcher,
+copy of file contents, or Runtime readiness handshake is involved. See
+[the configuration reference](../user/config.md#incoming-mount-declarations) for the permission contract.
+
+The Linux mount planner receives each selected storage directory through `ContainmentConfig`. Each directory must already be a dedicated mount point with an upstream
+connection. This implementation pins and verifies each selected mount by its own mount ID.
+A shared parent alone cannot satisfy that check. This is a planner requirement, not a Linux
+limitation on receiving mounts beneath an ordinary directory. The internal planner requires
+covering writable and executable grants and rejects intersecting protected paths; these checks
+do not replace Core's per-process permission checks.
+
+During setup, this path keeps sources attached, binds the selected subtrees into the sandbox,
+and makes unrelated mounts private. A bind makes the same filesystem visible at another path;
+it does not copy file contents. Source identity and child-mount checks reject a changed source
+or an incomplete bind. An unbindable child, which Linux omits from recursive binds, causes
+startup refusal. A source that changes during setup can require a startup retry. Checks after
+the root switch verify that each selected directory remains connected and unrelated paths do not.
+
+Setup preserves existing source restrictions within selected storage. Ordinary parent and
+sibling grants must still provide their requested permissions; Box refuses startup if they
+cannot. Shared mount-table parsing and descriptor-based mount identity checks support both
+ordinary grants and selected storage.
+
+Future mounts retain the trusted publisher's
+options and contents: Box does not add read-only, `noexec`, `nosuid`, or `nodev` restrictions to
+those arrivals. These options respectively block writes, executable file mappings, privilege
+gains through executable file attributes, and device-node use. Core's per-process checks
+are described below. Omitting the selection leaves ordinary launches unchanged.
+
+### Core validation of incoming mount selections
+
+Core checks the directories in one process's `filesystem.receive_mounts`
+selection. It runs during run-wide judgment and again when translating an agent, configured tool,
+or local MCP server's launch. The agent must grant the whole directory read, write, and execute
+access. A tool or local MCP server must grant read and write access; its existing execution rules
+already cover those grants. A covering parent grant is sufficient. Child and exact-file grants are not.
+Provider read-only or execution restrictions do not reduce these configuration requirements.
+
+The checker rejects overlapping selections and any intersection with a denied path, a write-protected
+path, Box's state directory, or loaded authority sources. Restrictions on absent descendants also
+cause rejection. Existing configured-command and installed-program protections still run. The
+native filesystem policy cannot be combined with a nonempty selection. No mount feature flag is
+required on Linux. macOS rejects declarations through its existing configuration checks.
+
+Each selected directory stays open while the checker compares permissions and protected paths.
+Coverage and identity comparisons follow parent directories from this open object, rather than
+reopening the selected pathname. Path comparisons also preserve restrictions on future descendants.
+These checks visit permission paths and their ancestors; they do not list all storage contents.
+Existing command-alias scans retain their separate behavior.
+
+The translated boundary passes each already-open directory to
+`ContainmentConfig::receive_mounts_from`. This method records its canonical path and mandatory object
+identity separately from access grants. Core retains the open object through launch; the serialized
+configuration cannot silently adopt another directory at the same pathname. The existing opened
+configuration file and digest bind the handoff to the bytes Core prepared.
+
+The trampoline loads the configuration and checks each identity again. The Linux planner checks
+the selected directory against the lowered grants, then captures the corresponding mount in its
+current namespace. It retains the existing mount-ID and connection checks before and after setup.
+The setup process releases its pins through the existing cleanup before workload execution; the
+workload gains no source descriptor. Core retains its own approved objects through launch. A failed
+check prevents that process from running.
+
+The startup disclosure names each selected path and its whole-directory permission contract.
+On-demand local MCP servers are disclosed before the agent starts and again when the server starts.
+
+### Linux filesystem metadata
+
+After execution, Linux workloads can use `statfs` to identify the filesystem behind an absolute path in their sandbox view.
+The result preserves the filesystem type, block and fragment sizes, maximum filename length, and mount flags.
+Box returns zero for capacity, free space, inode counts, filesystem identifiers, and reserved bytes.
+Programs can select database behavior for network filesystems without reading surrounding-OS storage usage.
+Programs that need actual free-space counts cannot obtain them through this query.
+Relative paths return `EOPNOTSUPP`, and `fstatfs` remains denied.
+
+A seccomp notification sends each query to the existing launcher outside the workload's PID namespace.
+The launcher copies the pathname and pins the requesting process's root through a private procfs descriptor.
+It resolves the copied path with `openat2` and `RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS`, then queries the pinned result.
+Ungranted files remain absent, and read-only binds remain read-only.
+The launcher writes only the sanitized bytes with `process_vm_writev`, which rejects read-only output mappings.
+It never asks the kernel to continue the original `statfs` call.
+
+*Figure 1: A filesystem query during Codex startup. Box writes filtered information into Codex's output buffer. A separate status reply completes the paused call.*
+
+![Codex requests filesystem information from Linux. The kernel pauses the call and notifies the Box launcher. The launcher resolves the path within Codex's filesystem view and queries the resolved filesystem. It writes filtered information into Codex's output buffer: filesystem type, block and fragment sizes, filename limit, and mount flags retain their actual values; capacity, free space, file counts, filesystem identifier, and reserved bytes are zero. A separate success reply tells Linux to complete the call. The original statfs call does not run.](images/statfs-query-flow.png)
+
+The [editable diagram](images/statfs-query-flow.drawio) contains the same query flow.
+
+The launcher retains only `CAP_SYS_PTRACE` within this sandbox's private user namespace.
+Its bounding, inheritable, and ambient capability sets are empty, and it sets `no_new_privs` and becomes non-dumpable.
+The kernel's capability checks prevent this authority from accessing process memory in surrounding-OS user namespaces.
+The namespace reaper and workload retain their existing capability removal.
+Program execution establishes the workload's memory in the sandbox user namespace.
+Direct `Containment::apply` callers that continue without execution can retain memory owned by an ancestor user namespace, so the query can be refused.
+Box preserves this refusal rather than weakening process-memory checks.
+Hosts that prohibit process-memory access can also refuse these queries.
+
+The workload installs the notification filter and transfers its listener before its final syscall restrictions and execution.
+A failed handoff prevents execution.
+After a fatal service error, the launcher exits; the reaper's existing parent-death signal terminates the namespace.
+Request validation rejects canceled notifications, but does not make a numeric process identifier an atomic lifetime reference.
+The kernel's user-namespace checks independently restrict memory access, and both trusted launcher processes are excluded as query targets.
+Filesystem lookup and statistics can block in the kernel, which can delay launcher exit handling.
 
 ### Linux file permission changes
 
@@ -287,7 +454,10 @@ it does not prevent them from being stored on that file.
 
 The syscall restriction filter rejects either bit in `fchmod`, `fchmodat`, and `fchmodat2`. It also
 rejects either bit in `mkdirat` and in the creation mode of `openat` when `O_CREAT` or `O_TMPFILE`
-is present. It checks the low 32 bits that the kernel uses. An `openat` call without creation flags
+is present. On x86-64, the same restrictions apply to `chmod` and `mkdir`. Their mode is the
+second argument; the `*at` calls take it in the third argument. The same creation checks apply to
+x86-64 `open`, whose flags and mode precede their `openat` positions by one argument. The filter
+checks the low 32 bits that the kernel uses. An `open` or `openat` call without creation flags
 ignores the mode argument, so that unused argument does not cause a refusal. The permit filter
 continues to exclude ownership-changing calls, `openat2`, and `mknodat`. Ordinary writes and
 permitted compiler output remain available. Executable-bit changes require a requested mode without
@@ -478,21 +648,56 @@ box's trusted process](decisions.md#a-host-binary-runs-in-a-contained-leaf-box).
 
 Box resolves every configured tool command before the workload starts and keeps an open handle to
 its file. Tool selection uses this startup identity, and the launcher checks the identity before
-execution. Box refuses a command file with multiple hard links when the user running Box can write
-it. Another name could expose the same contents to writes. Box accepts multiple names for a file
-that this user cannot write through any name, such as a root-owned system program. The kernel
-refuses writes through each name. Before each launch of a program with multiple names, Box requires
-the same link count, owner, group, and mode, and checks again that this user cannot write the file.
+execution. A hard link is another name for the same file. A write through either name changes the
+command's contents. Box accepts multiple names when ownership and access checks rule out operator
+writes through every name, such as for a root-owned system program.
+
+On macOS and Linux, Box can also accept a command with multiple hard links that the operator can
+write. Before the workload starts, Box scans the declared writable directories of the agent,
+every tool, and every local MCP server, including subdirectories excluded by `deny`.
+The scan must finish without finding a hard-link name for the command. Each tree has one
+30-second inspection budget, shared across its recursive calls, and a depth limit of 128
+directory levels. An unreadable entry, expired budget, or excessive depth prevents startup.
+Box checks elapsed time between filesystem calls and before accepting completion; it cannot
+interrupt a blocked filesystem call. Separate trees receive separate budgets, so this does
+not bound total startup time. The command's own path, its symbolic-link routes, and their
+enclosing directories must remain outside writable grants.
+
+Before each launch, a command with multiple hard links must retain its link count, owner, group,
+and mode. Box also repeats the write-access check for a command admitted through ownership and
+access checks.
+
+[Tool grammars](../user/config.md#toolnamegrammar) do not require a single hard link.
+They bind the executable file and the called name; other names follow the
+[`shell:spawn`](../user/shell.md#shellspawn) rules.
 
 An identity check detects replacement, but an in-place overwrite keeps the same identity. Direct
-writable-grant refusals and the broker's mutation checks protect the program's contents. This
-protection covers the program in element 0 of `[tool.<name>] command`. Libraries, plugins, and
-scripts named only in arguments still follow their own access checks. The file handle does not
-freeze bytes against changes by other processes in the surrounding OS.
+writable-grant refusals and the broker's mutation checks protect the program's contents.
 
-That `shell:spawn` decision is the only policy decision a tool raises for itself. After it, the tool
-makes its own system calls, which its sandbox restricts. Opening a file produces no `fs:*` decision,
-and its children raise no decisions of their own. See [a tool reaches only what its own lists
+On macOS, Seatbelt refuses a new hard link or a rename when its source lies outside the process's
+write grants. Creating a symbolic link does not grant write access to its target.
+
+On Linux, command paths stay on read-only mounts. Distinct writable grant targets use separate
+bind mounts, even when their files share one filesystem. The kernel refuses hard links and
+renames across those mount boundaries. Native programs can create hard links within one writable
+mount. A write through a symbolic link still meets the target mount's restrictions.
+
+For commands admitted through scanning, the broker inspects directories before changing them.
+It refuses the change if a directory contains one of their hard-link names or the scan cannot
+finish within the same inspection limits.
+
+This protection covers the program in element 0 of
+`[tool.<name>] command`. Libraries, plugins, and scripts named only in arguments still follow
+their own access checks. The file handle does not freeze bytes against changes by other processes
+in the surrounding OS.
+
+The interactive agent retains its standard input, output, and error
+descriptors. Explicitly supplying a file or directory through those descriptors can carry access
+outside the sandbox view.
+
+After Box authorizes a tool launch, the tool makes its own system calls, which its sandbox
+restricts. Opening a file produces no `fs:*` decision, and its children raise no decisions of
+their own. See [a tool reaches only what its own lists
 name](decisions.md#a-tool-reaches-only-the-paths-its-own-lists-name).
 
 A tool's sandbox grants more access than the agent's. A toolchain needs to run helpers that cannot
@@ -601,10 +806,13 @@ boundary.
 
 Strands Shell and Monty run in Box's trusted process, outside every sandbox. We run them there so
 one policy engine decides for the whole box. See [the interpreters run in the box's trusted
-process](decisions.md#the-interpreters-run-in-the-trusted-process). Each one asks policy before it
-touches a file, then applies the reachable paths check. This check also refuses changes to
-configured tool programs and the installed trusted binaries, including changes to their enclosing
-paths. Reads remain subject to policy. These checks are separate from the agent's own grants.
+process](decisions.md#the-interpreters-run-in-the-trusted-process).
+
+Each one asks policy before it touches a file, then applies the reachable paths check. This check also refuses changes to
+configured tool programs, the programs of declared secret sources, and the installed trusted
+binaries, including changes to their enclosing paths. Before changing a directory, it also scans
+for hard-link names of commands admitted through the startup scan. Reads remain subject to policy.
+These checks are separate from the agent's own grants.
 
 No additional check protects credential paths from the interpreters. A broad `fs:read` permit lets
 Strands Shell read `~/.aws`, even though no grant could give the agent that path. See [credential
@@ -617,7 +825,8 @@ permits to the paths the task needs.
 
 A remote MCP server runs on another machine, so no box contains it. Naming a server in `box.toml`
 doesn't authorize a connection to it. The egress gateway decides the connection and each request,
-and policy decides each tool call. See [an MCP tool call passes two
+and policy decides each tool call to a [matching configured host](../user/mcp.md#remote-destination-matching).
+See [an MCP tool call passes two
 gates](decisions.md#mcp-authorization-is-two-gates). Three protocol methods pass without an MCP
 decision: `server/discover`, `ping`, and `subscriptions/listen`. See [the protocol floor is
 narrow](decisions.md#four-mcp-methods-are-never-gated). What the server does after an allowed call

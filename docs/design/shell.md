@@ -19,9 +19,11 @@ shell](decisions.md#interpreters-are-vendored-not-the-host-shell).
 An alias is a small client program in the agent's sandbox, named `zsh`, `bash`, or `sh`, that
 forwards a command to the box's trusted process over a local socket. The broker is the part of that
 process that accepts the alias's connection and hands the command to the Shell. The reachable paths
-check is deny-only and runs after policy. It refuses a path outside the operator's home, the agent's
-home, and the workspace, a path inside the box directory, and the `box.toml` and policy this run
-loaded, whatever a `permit` says.
+check is deny-only and runs after policy. It refuses host filesystem access outside the
+[hosted filesystem roots](../user/config.md#hosted-filesystem-roots), inside the box directory, and
+to the `box.toml` and policy this run loaded, whatever a `permit` says. See the
+[operation sequence](architecture.md#one-command-from-the-agent-to-the-file) for how the resolver,
+policy, and protected-path checks work together.
 
 ## How a command reaches the Shell
 
@@ -32,8 +34,19 @@ agent's sandbox, under the agent's own filesystem grants, and sends its text. Po
 text, never the file name. A tool's sandbox gets no alias and can't connect to the broker, so a
 `bash` that a tool runs is the host OS's `bash`, inside that tool's sandbox.
 
-The alias sends one command and closes. Interpreter state does not persist between requests, so a
-variable exported in one `zsh -c` is unset in the next.
+The alias sends one command, with the directory it was run from, and closes. The `python3` and
+`python` aliases are the alias too: each sends its name and its arguments as a list, and the broker
+quotes each argument as one literal word before the Shell parses the command. Interpreter state does
+not persist between requests, so a variable exported in one `zsh -c` is unset in the next.
+
+The Shell starts each command in the workspace. When the alias sends another directory, the broker
+moves the Shell there through the same `fs:read` decision, with operation `change_dir`, that a `cd`
+gets. The broker also refuses a directory outside the hosted roots, both as the alias spelled it
+and as the Shell resolved it. The Shell holds `/`, `/tmp`, and a few other directories only in
+memory, so a command run in one of them would read and write nothing on the surrounding OS.
+If policy refuses, the directory is outside the hosted roots, or the path isn't a directory, the
+command doesn't run. The alias doesn't fall back to the workspace: when it can't
+tell which directory it was run from, it refuses to send the command.
 
 ## How the Shell decides a command
 
@@ -86,7 +99,8 @@ flowchart TD
 A command the Shell implements raises `shell:exec`. That covers its builtins, shell functions the
 command defines, and its own commands, such as `cat`, `grep`, `jq`, and `curl`. See [the full
 list](../user/shell.md#what-runs-where). A `python` or `python3` typed in the Shell runs in Monty,
-Box's Python interpreter. See [a workload reaches Monty two
+Box's Python interpreter, unless `box.toml` sets `monty = false`; then each is an external program
+like any other. See [a workload reaches Monty two
 ways](decisions.md#python-in-the-shell-is-monty).
 
 When a Shell command and an external program share a name, the Shell command takes precedence. For
@@ -109,8 +123,8 @@ and one for each command it runs.
 
 Each file operation the command makes is one `fs:*` decision, on the path the Shell resolved, with
 every symbolic link followed. Reading, listing, `cd`, and checking whether a file can run are
-`fs:read`. Writing, creating a directory, `chmod`, and `ln -s` are `fs:write`. Removing a file or a
-directory is `fs:delete`, and a rename is `fs:move`.
+`fs:read`. Writing, `touch`, creating a directory, `chmod`, and `ln -s` are `fs:write`. Removing a
+file or a directory is `fs:delete`, and a rename is `fs:move`.
 
 Use `context.input.path` to scope reach to a directory. Use `context.input.operation`, which names
 which of the operations above it was, to allow listing a directory without allowing reads of its
@@ -124,11 +138,12 @@ when { context.input.path like "~/src/project/*" };
 forbid (principal, action == Box::Action::"fs:write", resource)
 when { context.input.operation == Box::FsWriteOperation::"set_permissions" };
 ```
- Paths outside the operator's home, the agent's home, and the workspace are in memory. The Shell
-binds those three directories to their real paths, so writes there change files on disk. Every other
-path, such as `/tmp`, exists only in the Shell's own memory, and policy still decides each operation
-on it. That memory belongs to one command, so a file written to `/tmp` is gone after the command
-ends.
+The Shell binds each hosted root to its real path, so permitted writes there change files on disk.
+At an approved agent receiving directory, fresh operations see filesystems the trusted publisher
+mounts there, including nested mounts and replacements. Selecting the directory grants no policy
+permission. Every other path, such as `/tmp`, exists only in the Shell's own memory, and policy still
+decides each operation on it. That memory belongs to one command, so a file written to `/tmp` is gone
+after the command ends.
 
 The reachable paths check runs after policy, so a history rule still sees an attempt the check
 refuses, and the decision log records that refusal as the check's.
@@ -153,12 +168,21 @@ every `fs:read` permit to a path. See [where policy sits](./policy.md#where-poli
 
 ### Programs outside the Shell
 
-A program the Shell doesn't implement raises `shell:spawn`. A bare name is looked up on the `PATH`
-of the box's trusted process, which is the `PATH` of the host OS's shell where the operator ran `box
-run`, with `/usr/bin:/bin` as the fallback. A name with a `/` is that path, relative to the Shell's
-working directory. Either way, the Shell resolves every link, and `program_path` is the file that
-will run, and the program gets the agent's spelling as its `argv[0]`. See [a program resolves on the
-operator's `PATH`](decisions.md#a-host-binary-resolves-on-the-operator-path).
+A program the Shell doesn't implement raises `shell:spawn`. A bare name that a `[tool]` answers to,
+the last part of its `command` element 0, runs that tool's file, which Box opened and checked at
+startup. Any other bare name is looked up on the `PATH` of the box's trusted process, which is the
+`PATH` of the host OS's shell where the operator ran `box run`, with `/usr/bin:/bin` as the
+fallback. A name with a `/` is that path, relative to the Shell's working directory. Either way, the Shell resolves every link, and `program_path` is the file that
+will run, and the program gets the agent's spelling as its `argv[0]`. See [a bare name runs its tool's
+file](decisions.md#a-host-binary-resolves-on-the-operator-path).
+
+The program reads the stdin of the command that runs it. Box's trusted process copies that input
+into a pipe to the program's sandbox while the program runs. When the program exits, Box drops the
+input it didn't read. Strands Shell keeps a command's input once it hands the command to Box, so the
+commands after the program read no input either way, and dropping the rest loses nothing. A
+command whose input is already at its end, or closed, gives the program `/dev/null`, because a
+tool chooses what to read by the kind of stdin it holds. The program's output comes back whole
+when it exits, and the Shell writes it to the command's own output.
 
 Use `context.input.program_path` to allow a program by its resolved file, which reads as `~/…` under
 the operator's home, as a path does. `program` and the argument fields work as they do for
@@ -234,7 +258,14 @@ The Shell uses distinct exit statuses so a harness can identify the outcome: `12
 fails the command the way the operation's own error would. The
 [reference](../user/shell.md#exit-statuses) lists each status and its message.
 
-## Execution deadlines
+<a id="execution-deadlines"></a>
+## Execution limits
+
+The stored configuration supplies `max_input` and `max_output` whenever the broker constructs
+Strands Shell, including each new call. Omitted sizes retain the 256 KiB input and 1 MiB output
+defaults; an explicit `0` disables the corresponding Shell size limit. The output limit also bounds
+script files that Shell loads with `source`, and the broker applies it to each `curl` response body.
+The broker's framing and streamed-output budgets remain separate.
 
 **Each call uses the operator's execution limit.** The operator sets
 [`limits.shell.timeout`](../user/config.md#limits), keeps the 30-second default, or selects
@@ -255,9 +286,9 @@ same before returning a call result. These checks reject a late result, but neit
 synchronous work nor undo effects already performed.
 
 Monty's 120-second active execution limit and 180-second cumulative sleep limit also apply,
-including with `shell.timeout = false`. A finite Shell allowance can expire first. The direct
-Python aliases retain their separate limits. A broker that stops making progress can leave a
-Shell alias waiting; the alias's wait is not proof that the call has stopped.
+including with `shell.timeout = false`. A finite Shell allowance can expire first. The Python
+aliases reach Monty through the Shell, so the same limits apply to them. A broker that stops making
+progress can leave a Shell alias waiting; the alias's wait is not proof that the call has stopped.
 
 ## Example: find the to-dos and stage them
 

@@ -11,7 +11,7 @@ use crate::sources::{
     AwsAcquisition, AwsResolution, AwsSource, CREDSD_SCHEME, CredsdClient,
     credsd_session_credentials,
 };
-use crate::vault::OpaqueBinding;
+use crate::vault::{OpaqueBinding, StripBinding};
 use crate::{
     CredentialError, InjectMode, Locator, PhantomCheck, RequestId, Result, Vault, sign_request,
 };
@@ -39,7 +39,8 @@ impl Vault {
         &self,
         binding: &OpaqueBinding,
         req: &Outbound<'_>,
-    ) -> Result<Attachment> {
+        paired: bool,
+    ) -> Result<(Attachment, Option<crate::ResponseRedactor>)> {
         // Read the phantom the harness placed, wherever it placed it. A `Strict` route fails closed
         // on an absent or mismatched placeholder; an `Advisory` route warns and attaches anyway,
         // for a workload the box cannot seed the placeholder into.
@@ -71,77 +72,64 @@ impl Vault {
                             .to_string(),
                     ));
                 }
-                PhantomCheck::Advisory => {
-                    self.warn(&format!(
-                        "attaching the real credential to {host} against {against}: the route sets \
-                         secret.inject = \"always\", so the box injects without a matching placeholder",
-                        host = req.destination.host,
-                    ));
-                    advisory = Some(against);
-                }
+                PhantomCheck::Advisory => advisory = Some(against),
             }
         }
 
-        let mut attachment = attach_secret(binding);
+        let mut attachment = Attachment::new();
+        let redactor = binding.attach(&mut attachment, paired)?;
+        // The harness may have placed the phantom at a *different* location than the one the secret
+        // attaches to. `attach_secret` clears the attach location; when the harness location differs,
+        // clear that one too so the phantom never rides upstream.
+        strip_location(binding.harness(), &mut attachment)?;
+
         if let Some(against) = advisory {
+            self.warn(&format!(
+                "attaching the real credential to {host} against {against}: the route sets \
+                 secret.inject = \"always\", so the box injects without a matching placeholder",
+                host = req.destination.host,
+            ));
             // Journalled on the gateway's allow decision (with the destination and requester
             // correlation the vault does not hold), so an advisory injection is reconstructable.
             attachment.note_advisory(format!("inject = always, against {against}"));
         }
 
-        // The harness may have placed the phantom at a *different* location than the one the secret
-        // attaches to. `attach_secret` clears the attach location; when the harness location differs,
-        // clear that one too so the phantom never rides upstream.
-        match binding.harness() {
-            InjectMode::Header { header_name, .. } => {
-                attachment.strip_header(header_name.as_deref().unwrap_or(DEFAULT_CRED_HEADER));
-            }
-            InjectMode::BasicAuth => attachment.strip_header(DEFAULT_CRED_HEADER),
-            InjectMode::QueryParam { name, .. } => attachment.strip_query_param(name.clone()),
-            // A `UrlPath` harness location has no standalone strip: clearing a phantom spliced into the
-            // path means rewriting the whole path, which only a `UrlPath` *attach* does. When the attach
-            // rewrites the path the phantom is overwritten and there is nothing to do; when it does not,
-            // the phantom would ride upstream beside the real secret, so refuse the exchange.
-            InjectMode::UrlPath { .. } if !attachment.rewrites_path() => {
-                return Err(CredentialError::UnsupportedInjectType(
-                    "the phantom is spliced into the request path but the credential attaches \
-                     elsewhere, so the path phantom cannot be cleared; pair a url_path harness \
-                     location with a url_path inject mode"
-                        .to_string(),
-                ));
-            }
-            InjectMode::UrlPath { .. } => {}
-        }
-
-        Ok(attachment)
+        Ok((attachment, redactor))
     }
 
-    /// SigV4-sign `req` in-boundary against the AWS `config` bound to its destination.
-    pub(crate) fn sign_aws(&self, config: &Locator, req: &Outbound<'_>) -> Result<Attachment> {
-        // Derive the signing scope from the request host, never from the credential (whose region is a
-        // non-secret hint). An underivable host fails closed rather than signing under a guessed scope.
-        let (service, region) = derive_service_region(req.destination.host).ok_or_else(|| {
-            CredentialError::Credential(format!(
-                "cannot derive an AWS service/region from host {host:?}; refusing to sign with a \
-                 guessed scope",
-                host = req.destination.host,
-            ))
-        })?;
+    /// SigV4-sign `req` in-boundary against the AWS `config` bound to its destination. `scope` is the
+    /// route's explicit `(service, region)`, used verbatim when present (a re-routed backend whose
+    /// host carries no derivable scope); otherwise the scope is derived from the request host.
+    pub(crate) fn sign_aws(
+        &self,
+        config: &Locator,
+        scope: Option<&(String, String)>,
+        req: &Outbound<'_>,
+    ) -> Result<Attachment> {
+        // An explicit route scope wins; else derive from the request host, never from the credential
+        // (whose region is a non-secret hint). An underivable host with no explicit scope fails closed
+        // rather than signing under a guessed scope.
+        let (service, region) = match scope {
+            Some((service, region)) => (service.clone(), region.clone()),
+            None => derive_service_region(req.destination.host).ok_or_else(|| {
+                CredentialError::Credential(format!(
+                    "cannot derive an AWS service/region from host {host:?}; refusing to sign with a \
+                     guessed scope",
+                    host = req.destination.host,
+                ))
+            })?,
+        };
 
         // Session credentials expire, so this resolve happens per request — and therefore gets its own
         // audit record, exactly like a load-time one. A signed route resolves nothing at open,
         // so without this an AWS credential acquisition would never be audited at all.
         let resolution = self.audit_aws_resolve(config)?;
-        if let Some(warning) = resolution.acquisition.warning() {
-            // An ambient fallback is allowed but not silent: it means the request is being signed with
-            // whatever identity the host happens to carry rather than a declared scoped one.
-            self.warn(warning);
-        }
         // The source's return type is the credentials themselves, so there is no "wrong material kind"
         // branch left to get wrong here.
         let credentials = &*resolution.credentials;
 
-        // Strip-then-sign: assemble the cleaned header set, then sign over exactly those headers.
+        // Strip-then-sign: assemble the cleaned header set. The signer signs these headers, but not
+        // the headers in `UNSIGNED_HEADERS`.
         let clean_headers: Vec<(String, String)> = req
             .headers
             .iter()
@@ -181,9 +169,9 @@ impl Vault {
     ///
     /// A `credsd://` locator routes to the credsd client and the AWS delivery adapter; every other
     /// signed locator is the ambient/scoped AWS source. The audit reference names the credsd
-    /// environment; a structured aws route has no such non-secret label, so it keeps the
+    /// credential; a structured aws route has no such non-secret label, so it keeps the
     /// `scheme://structured` form.
-    fn audit_aws_resolve(&self, config: &Locator) -> Result<AwsResolution> {
+    pub(crate) fn audit_aws_resolve(&self, config: &Locator) -> Result<AwsResolution> {
         let request_id = RequestId::new(SIGN_CORRELATION);
         let reference = match config {
             Locator::Uri(uri) if config.scheme() == CREDSD_SCHEME => uri.clone(),
@@ -204,36 +192,36 @@ impl Vault {
         if config.scheme() == CREDSD_SCHEME {
             return self.resolve_credsd(config);
         }
-        AwsSource::with_policy(self.ambient_policy()).resolve(config)
+        AwsSource::with_provider(self.aws_provider(), self.ambient_policy()).resolve(config)
     }
 
-    /// Resolve a `credsd://<environment>` locator to AWS session credentials.
+    /// Resolve a `credsd://<credential>` locator to AWS session credentials.
     ///
-    /// A `credsd` route always names an environment, so there is no unscoped case and no ambient
+    /// A `credsd` route always names a credential, so there is no unscoped case and no ambient
     /// fallback — the acquisition carries no warning.
     fn resolve_credsd(&self, config: &Locator) -> Result<AwsResolution> {
-        let environment = credsd_environment(config)?;
+        let credential = credsd_credential(config)?;
         let socket = self.credsd_socket().ok_or_else(|| {
             CredentialError::KeystoreAccess(format!(
-                "no credsd socket was resolved for environment {environment:?}"
+                "no credsd socket was resolved for credential {credential:?}"
             ))
         })?;
         let client = CredsdClient::new(socket.to_path_buf());
-        let credentials = credsd_session_credentials(&client, environment)?;
+        let credentials = credsd_session_credentials(&client, credential)?;
         Ok(AwsResolution {
             credentials: zeroize::Zeroizing::new(credentials),
-            acquisition: AwsAcquisition::Credsd(environment.to_string()),
+            acquisition: AwsAcquisition::Credsd(credential.to_string()),
         })
     }
 }
 
-/// The environment a `credsd://<environment>` locator names.
-fn credsd_environment(config: &Locator) -> Result<&str> {
+/// The credential a `credsd://<credential>` locator names.
+pub(crate) fn credsd_credential(config: &Locator) -> Result<&str> {
     match config {
         Locator::Uri(uri) => {
-            let (scheme, environment) = uri.split_once("://").ok_or_else(|| {
+            let (scheme, credential) = uri.split_once("://").ok_or_else(|| {
                 CredentialError::Credential(format!(
-                    "malformed credsd credential reference {uri:?} (expected `credsd://<environment>`)"
+                    "malformed credsd credential reference {uri:?} (expected `credsd://<credential>`)"
                 ))
             })?;
             if scheme != CREDSD_SCHEME {
@@ -241,12 +229,12 @@ fn credsd_environment(config: &Locator) -> Result<&str> {
                     "a credsd route needs a credsd:// reference, not {scheme:?}"
                 )));
             }
-            if environment.is_empty() {
+            if credential.is_empty() {
                 return Err(CredentialError::Credential(
-                    "a credsd:// reference names no environment".to_string(),
+                    "a credsd:// reference names no credential".to_string(),
                 ));
             }
-            Ok(environment)
+            Ok(credential)
         }
         Locator::Structured(_) => Err(CredentialError::Credential(
             "a credsd route needs a credsd:// reference, not a structured block".to_string(),
@@ -254,12 +242,44 @@ fn credsd_environment(config: &Locator) -> Result<&str> {
     }
 }
 
-/// Build the strip-phantom + attach-real edits for a validated binding, honoring its inject mode.
-fn attach_secret(binding: &OpaqueBinding) -> Attachment {
-    let secret = binding.secret();
-    let mut attachment = Attachment::new();
+/// Strip the workload's placeholder at the binding's harness location, attaching nothing. For a
+/// re-routed destination's own secret: the real credential is never injected, and no placeholder
+/// rides upstream. A `url_path` harness is refused, as it is on the opaque path. Writes into
+/// `attachment` so it can compose with a box-owned attach in one `attach_for`.
+pub(crate) fn strip_phantom(binding: &StripBinding, attachment: &mut Attachment) -> Result<()> {
+    strip_location(binding.harness(), attachment)
+}
 
-    match binding.inject() {
+/// Strip the placeholder at `location` from `attachment`, so it does not ride upstream. Shared by
+/// `swap_phantom` and `strip_phantom`.
+fn strip_location(location: &InjectMode, attachment: &mut Attachment) -> Result<()> {
+    match location {
+        InjectMode::Header { header_name, .. } => {
+            attachment.strip_header(header_name.as_deref().unwrap_or(DEFAULT_CRED_HEADER));
+        }
+        InjectMode::BasicAuth => attachment.strip_header(DEFAULT_CRED_HEADER),
+        InjectMode::QueryParam { name, .. } => attachment.strip_query_param(name.clone()),
+        // A `UrlPath` harness location has no standalone strip: clearing a phantom spliced into the
+        // path means rewriting the whole path, which only a `UrlPath` *attach* does. When the attach
+        // rewrites the path the phantom is overwritten and there is nothing to do; when it does not,
+        // the phantom would ride upstream beside the real secret, so refuse the exchange.
+        InjectMode::UrlPath { .. } if !attachment.rewrites_path() => {
+            return Err(CredentialError::UnsupportedInjectType(
+                "the phantom is spliced into the request path but the credential attaches \
+                 elsewhere, so the path phantom cannot be cleared; pair a url_path harness \
+                 location with a url_path inject mode"
+                    .to_string(),
+            ));
+        }
+        InjectMode::UrlPath { .. } => {}
+    }
+    Ok(())
+}
+
+/// Write the strip-attach-location + attach-real edits for `inject` into `attachment`, honoring its
+/// mode.
+pub(crate) fn attach_secret(inject: &InjectMode, secret: &str, attachment: &mut Attachment) {
+    match inject {
         InjectMode::Header {
             format,
             header_name,
@@ -294,7 +314,6 @@ fn attach_secret(binding: &OpaqueBinding) -> Attachment {
             attachment.set_query_param(name.clone(), Zeroizing::new(secret.to_string()));
         }
     }
-    attachment
 }
 
 /// Read the phantom the harness placed at `location`.
@@ -362,7 +381,9 @@ pub(crate) fn derive_service_region(host: &str) -> Option<(String, String)> {
         [_, service, region] if *service == "execute-api" => {
             Some(("execute-api".to_string(), (*region).to_string()))
         }
-        // Any other multi-label form is non-standard → fail closed.
+        // Any other multi-label form is non-standard → fail closed. A re-routed backend whose host is
+        // not derivable (a gateway or custom domain) carries an explicit scope on its `aws://` auth
+        // instead (`RouteSpec::aws_scope`), so Box holds no per-vendor host shapes.
         _ => None,
     }
 }
@@ -392,6 +413,220 @@ fn signing_name(endpoint_prefix: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::vault::drain_captured_warnings;
+    use crate::{
+        AwsSessionCredentials, Backend, Destination, DestinationPattern, RouteSpec, Vault,
+        VaultConfig,
+    };
+    use std::sync::Arc;
+
+    /// A provider that returns fixed credentials for any profile, without touching the SDK, the
+    /// process-wide worker, or the host environment — the injectable seam the vault now exposes.
+    #[derive(Debug)]
+    struct FixedProvider;
+
+    impl crate::sources::AwsCredentialProvider for FixedProvider {
+        fn provide(&self, _profile: Option<&str>) -> Result<AwsSessionCredentials> {
+            Ok(AwsSessionCredentials {
+                access_key_id: "AKIATESTONLYNOTREAL".to_string(),
+                secret_access_key: "test-only-not-real".to_string(),
+                session_token: None,
+                region: None,
+            })
+        }
+    }
+
+    /// Open a signed-`aws://` vault over `pattern` with the fake provider injected, sign `requests`
+    /// requests to an AWS host, and return the warnings emitted at open and while signing. Drives the real
+    /// `Vault::sign_aws` path end to end, through the seam a process-wide provider did not allow.
+    fn sign_through_fake(
+        pattern: &str,
+        locator: &str,
+        requests: usize,
+    ) -> (Vec<String>, Vec<String>) {
+        let _ = drain_captured_warnings();
+        let opened = Vault::open_with_aws_provider(
+            VaultConfig::new(Backend::local(), "tenant-a").route(RouteSpec::signed_aws(
+                DestinationPattern::parse(pattern).unwrap(),
+                Locator::parse_uri(locator).unwrap(),
+            )),
+            Arc::new(FixedProvider),
+        )
+        .expect("the signed route opens with the injected provider");
+        let at_open = drain_captured_warnings();
+        let vault = opened.into_vault();
+        for _ in 0..requests {
+            vault
+                .attach_for(Outbound {
+                    destination: Destination {
+                        host: "s3.us-west-2.amazonaws.com",
+                        port: 443,
+                        path: "/",
+                    },
+                    method: "GET",
+                    url: "https://s3.us-west-2.amazonaws.com/",
+                    query: "",
+                    headers: &[],
+                    body: b"",
+                })
+                .expect("the signed route attaches")
+                .expect("a credential is bound for this destination");
+        }
+        (at_open, drain_captured_warnings())
+    }
+
+    /// End to end through `Vault::sign_aws`: a bare `aws://` warns once when the vault opens and
+    /// never on a sign, and a scoped `aws://PROFILE` warns not at all. Hermetic because the injected
+    /// provider resolves the credentials, so no SDK, worker, or `AWS_*` environment is reached.
+    #[test]
+    fn sign_aws_warns_on_bare_and_not_on_scoped() {
+        let (at_open, signing) = sign_through_fake("s3.us-west-2.amazonaws.com:443", "aws://", 1);
+        assert_eq!(
+            at_open.len(),
+            1,
+            "a bare route warns once at open: {at_open:?}"
+        );
+        assert!(
+            at_open[0].starts_with(
+                "strands-box: warning[B0602]: aws:// for s3.us-west-2.amazonaws.com:443 "
+            ),
+            "the warning keeps its prefix and names its destination: {}",
+            at_open[0]
+        );
+        assert!(signing.is_empty(), "a bare sign warns no more: {signing:?}");
+
+        let (at_open, signing) = sign_through_fake("*.amazonaws.com", "aws://prod", 1);
+        assert!(
+            at_open.is_empty() && signing.is_empty(),
+            "a scoped profile emits no warning: {at_open:?} {signing:?}"
+        );
+    }
+
+    /// Each bare route in a vault warns once at open and names its host, and a scoped route warns not.
+    #[test]
+    fn each_bare_route_names_its_host_at_open() {
+        let _ = drain_captured_warnings();
+        let route = |pattern: &str, locator: &str| {
+            RouteSpec::signed_aws(
+                DestinationPattern::parse(pattern).unwrap(),
+                Locator::parse_uri(locator).unwrap(),
+            )
+        };
+        let _opened = Vault::open_with_aws_provider(
+            VaultConfig::new(Backend::local(), "tenant-a")
+                .route(route("bedrock-runtime.us-west-2.amazonaws.com", "aws://"))
+                .route(route("logs.us-west-2.amazonaws.com", "aws://"))
+                .route(route("s3.us-west-2.amazonaws.com", "aws://prod")),
+            Arc::new(FixedProvider),
+        )
+        .expect("the signed routes open with the injected provider");
+        let warnings = drain_captured_warnings();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        for destination in [
+            "bedrock-runtime.us-west-2.amazonaws.com",
+            "logs.us-west-2.amazonaws.com",
+        ] {
+            assert!(
+                warnings.iter().any(|warning| warning.contains(destination)),
+                "{destination} is not named: {warnings:?}"
+            );
+        }
+    }
+
+    /// Two vaults that open the same bare destination, as a telemetry target and its preflight
+    /// do, print its warning once.
+    #[test]
+    fn a_destination_warns_once_across_vaults() {
+        let (first, _) = sign_through_fake("*.us-west-2.amazonaws.com", "aws://", 0);
+        let (second, _) = sign_through_fake("*.us-west-2.amazonaws.com", "aws://", 0);
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert!(
+            second.is_empty(),
+            "the second vault warns again: {second:?}"
+        );
+    }
+
+    /// Many signed requests through a bare `aws://` leave exactly one ambient-identity warning.
+    #[test]
+    fn many_bare_signs_leave_one_ambient_warning() {
+        let (at_open, signing) = sign_through_fake("s3.us-west-2.amazonaws.com", "aws://", 7);
+        let all: Vec<&String> = at_open.iter().chain(&signing).collect();
+        assert_eq!(
+            all.iter()
+                .filter(|warning| warning.contains("machine's AWS identity"))
+                .count(),
+            1,
+            "{all:?}"
+        );
+    }
+
+    /// A signed route strips no trace, agent, or hop-by-hop header, and signs none of them.
+    #[test]
+    fn a_signed_route_keeps_unsigned_headers_on_the_request_and_out_of_the_signature() {
+        let unsigned = [
+            "X-Amzn-Trace-Id",
+            "traceparent",
+            "TraceState",
+            "Baggage",
+            "User-Agent",
+            "Expect",
+            "Keep-Alive",
+        ];
+        let mut headers = vec![
+            (
+                "Host".to_string(),
+                "bedrock-runtime.us-east-1.amazonaws.com".to_string(),
+            ),
+            ("Content-Type".to_string(), "application/json".to_string()),
+        ];
+        headers.extend(
+            unsigned
+                .iter()
+                .map(|name| (name.to_string(), "workload-value".to_string())),
+        );
+        let vault = Vault::open_with_aws_provider(
+            VaultConfig::new(Backend::local(), "tenant-a").route(RouteSpec::signed_aws(
+                DestinationPattern::parse("*.amazonaws.com").unwrap(),
+                Locator::parse_uri("aws://prod").unwrap(),
+            )),
+            Arc::new(FixedProvider),
+        )
+        .expect("the signed route opens with the injected provider")
+        .into_vault();
+        let attachment = vault
+            .attach_for(Outbound {
+                destination: Destination {
+                    host: "bedrock-runtime.us-east-1.amazonaws.com",
+                    port: 443,
+                    path: "/model/m/invoke",
+                },
+                method: "POST",
+                url: "https://bedrock-runtime.us-east-1.amazonaws.com/model/m/invoke",
+                query: "",
+                headers: &headers,
+                body: b"{}",
+            })
+            .expect("the signed route attaches")
+            .expect("a credential is bound for this destination");
+
+        let stripped: Vec<&str> = attachment.strip_headers().collect();
+        for name in unsigned {
+            assert!(
+                !stripped.iter().any(|s| s.eq_ignore_ascii_case(name)),
+                "{name} must stay on the request: {stripped:?}"
+            );
+        }
+        let authorization = attachment
+            .set_headers()
+            .find(|(name, _)| *name == "Authorization")
+            .map(|(_, value)| value.to_string())
+            .expect("a signature");
+        assert!(
+            authorization.contains("SignedHeaders=content-type;host;x-amz-date,"),
+            "{authorization}"
+        );
+    }
 
     #[test]
     fn regional_and_global_hosts_derive_their_scope() {
@@ -432,6 +667,23 @@ mod tests {
         // A host carrying neither suffix is still refused, so this is not "any host signs".
         assert_eq!(derive_service_region("s3.us-east-2.api.example"), None);
         assert_eq!(derive_service_region("evil.com"), None);
+    }
+
+    /// A gateway / prefixed host is NOT derived — Box holds no per-vendor host shapes. A re-routed
+    /// backend over such a host (an AgentCore gateway, a custom domain) carries an explicit
+    /// `(service, region)` on its `aws://` auth instead.
+    #[test]
+    fn a_gateway_host_is_not_derived_and_needs_an_explicit_scope() {
+        assert_eq!(
+            derive_service_region(
+                "passthrough-tr144gw4id.gateway.bedrock-agentcore.us-east-1.amazonaws.com"
+            ),
+            None
+        );
+        assert_eq!(
+            derive_service_region("x.gateway.something-else.us-east-1.amazonaws.com"),
+            None
+        );
     }
 
     /// **A Mantle host signs as `bedrock-mantle`, which is the prefix unchanged.**

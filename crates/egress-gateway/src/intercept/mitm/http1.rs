@@ -5,6 +5,7 @@ use zeroize::Zeroizing;
 
 use crate::boundary::HeaderMap;
 use crate::error::{ProxyError, Result};
+use crate::proxy::websocket::{self, Key, Switched};
 
 /// A parsed HTTP/1.1 request read off the wire.
 #[derive(Debug)]
@@ -274,15 +275,15 @@ where
     })
 }
 
-/// Check the upstream's final response head and return its body without collecting it.
-pub(crate) fn read_response_head<B>(response: hyper::Response<B>) -> Result<(ResponseHead, B)> {
+/// Check the upstream's final response head and return its body without collecting it, and the
+/// proof of a checked `101`. `handshake` is the key of the request's WebSocket handshake.
+pub(crate) fn read_response_head<B>(
+    response: hyper::Response<B>,
+    handshake: Option<&Key>,
+) -> Result<(ResponseHead, B, Option<Switched>)> {
     let (mut head, body) = response.into_parts();
     let status = head.status.as_u16();
-    if status == 101 {
-        return Err(ProxyError::Intercept(
-            "HTTP protocol upgrades are not supported".to_string(),
-        ));
-    }
+    let accepting = websocket::check_reply(handshake, status, &head.headers)?;
     let mut headers = HeaderMap::from_pairs(head.headers.iter().map(|(name, value)| {
         (
             name.as_str().to_string(),
@@ -290,11 +291,19 @@ pub(crate) fn read_response_head<B>(response: hyper::Response<B>) -> Result<(Res
         )
     }));
     let framing = explicit_body_framing(&headers)?;
+    if handshake.is_some() && framing.is_none() && !matches!(status, 101 | 204 | 304) {
+        return Err(ProxyError::Intercept(
+            "a reply to a WebSocket handshake has no body framing".to_string(),
+        ));
+    }
     validate_transfer_coding_version(
         Some(u8::from(head.version == hyper::Version::HTTP_11)),
         framing,
     )?;
     strip_hop_by_hop_headers(&mut headers)?;
+    let switched = accepting
+        .map(|accepting| accepting.check(&headers))
+        .transpose()?;
     // Pass on the header case, not the upstream's reason phrase.
     head.extensions.remove::<hyper::ext::ReasonPhrase>();
     Ok((
@@ -304,6 +313,7 @@ pub(crate) fn read_response_head<B>(response: hyper::Response<B>) -> Result<(Res
             header_case: head.extensions,
         },
         body,
+        switched,
     ))
 }
 
@@ -327,9 +337,25 @@ fn push_header_line(out: &mut String, name: &str, value: &str) {
 
 /// Append the refreshed `Content-Length` header and the blank-line head terminator, formatting the
 /// length in place (no temporary allocation).
-fn write_content_length_and_terminator(out: &mut String, len: usize) {
+fn write_content_length_and_terminator(out: &mut String, method: &str, len: usize) {
     use std::fmt::Write as _;
-    let _ = write!(out, "Content-Length: {len}\r\n\r\n");
+    // RFC 7230 3.3.2: a user agent SHOULD NOT send Content-Length on a request with no body whose
+    // method does not anticipate one. A `Content-Length: 0` on a GET is rejected by some strict
+    // origins (an nginx/CloudFront front answers 400), so omit it; a body-bearing method keeps the
+    // explicit `0` so the origin does not wait for a body.
+    if len > 0 || method_anticipates_body(method) {
+        let _ = write!(out, "Content-Length: {len}\r\n\r\n");
+    } else {
+        out.push_str("\r\n");
+    }
+}
+
+/// Whether the method's semantics anticipate a request body, so an empty body is framed as
+/// `Content-Length: 0` rather than omitted.
+fn method_anticipates_body(method: &str) -> bool {
+    ["POST", "PUT", "PATCH"]
+        .iter()
+        .any(|anticipating| method.eq_ignore_ascii_case(anticipating))
 }
 
 /// A head-buffer capacity that the write cannot exceed, so `out` allocates **once**.
@@ -353,6 +379,7 @@ pub(super) fn write_request(
     target: &str,
     headers: &HeaderMap,
     body_len: usize,
+    websocket: bool,
 ) -> Result<Zeroizing<String>> {
     let nominated = connection_nominated_headers(headers)?;
     // The head buffer is where the attached credential is serialized, so it is wiped on drop. The
@@ -372,8 +399,12 @@ pub(super) fn write_request(
         }
         push_header_line(&mut out, name, value);
     }
-    out.push_str("Connection: close\r\n");
-    write_content_length_and_terminator(&mut out, body_len);
+    out.push_str(if websocket {
+        "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+    } else {
+        "Connection: close\r\n"
+    });
+    write_content_length_and_terminator(&mut out, method, body_len);
     Ok(out)
 }
 
@@ -537,6 +568,40 @@ mod tests {
         assert!(matches!(check(response), Err(ProxyError::Intercept(_))));
     }
 
+    /// A bodyless request whose method does not anticipate a body omits `Content-Length` (RFC 7230
+    /// 3.3.2); a body-bearing method frames its empty body with `Content-Length: 0`, and any request
+    /// with a real body is framed.
+    #[test]
+    fn a_bodyless_get_omits_content_length_but_a_body_method_keeps_it() {
+        let headers = HeaderMap::from_pairs([("Host".to_string(), "h".to_string())]);
+
+        for method in ["GET", "HEAD", "DELETE", "OPTIONS", "get"] {
+            let head = write_request(method, "/zen", &headers, 0, false).unwrap();
+            assert!(
+                !head.to_ascii_lowercase().contains("content-length"),
+                "{method} with no body must omit Content-Length: {}",
+                *head
+            );
+            assert!(
+                head.ends_with("\r\n\r\n"),
+                "{method}: head still terminates"
+            );
+        }
+
+        for method in ["POST", "PUT", "PATCH"] {
+            let head = write_request(method, "/x", &headers, 0, false).unwrap();
+            assert!(
+                head.contains("Content-Length: 0"),
+                "{method} frames its empty body so the origin does not wait: {}",
+                *head
+            );
+        }
+
+        // A GET that does carry a body is framed — the omission is for a *bodyless* request only.
+        let with_body = write_request("GET", "/x", &headers, 5, false).unwrap();
+        assert!(with_body.contains("Content-Length: 5"));
+    }
+
     /// The head buffer never outgrows its estimate, so the credential in it is never `memcpy`'d to a
     /// new allocation and left behind unscrubbed.
     #[test]
@@ -607,7 +672,7 @@ mod tests {
                 push_header_line(&mut out, name, value);
             }
             out.push_str("Connection: close\r\n");
-            write_content_length_and_terminator(&mut out, usize::MAX);
+            write_content_length_and_terminator(&mut out, method, usize::MAX);
 
             assert!(
                 out.len() <= budget,
@@ -623,7 +688,7 @@ mod tests {
     fn write_refreshes_content_length() {
         let mut headers = HeaderMap::new();
         headers.append("Content-Length", "9999"); // stale
-        let s = write_request("POST", "/", &headers, 3).unwrap();
+        let s = write_request("POST", "/", &headers, 3, false).unwrap();
         assert!(s.contains("Content-Length: 3\r\n"));
         assert!(!s.contains("9999"));
     }
@@ -650,7 +715,7 @@ mod tests {
             ("X-End-To-End".to_string(), "keep".to_string()),
         ]);
 
-        let wire = write_request("POST", "/", &headers, 4)
+        let wire = write_request("POST", "/", &headers, 4, false)
             .unwrap()
             .to_ascii_lowercase();
         for removed in [

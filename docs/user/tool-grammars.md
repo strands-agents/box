@@ -15,8 +15,8 @@ This page adds a grammar for `git`, writes rules against it, and then states wha
 governs and what it doesn't. For every key and every startup refusal, see
 [`[tool.<name>.grammar]`](config.md#toolnamegrammar) in the configuration reference.
 
-> **Status.** Tool grammars are experimental. They load only when `box.toml` sets
-> `[experimental-features] tool-grammars = true`, and the format can change before 1.0.0.
+Tool grammars are experimental. They load only when `box.toml` sets
+`[experimental-features] tool-grammars = true`.
 
 ## Before you start
 
@@ -82,16 +82,18 @@ The keys:
 | `format` | The version of the grammar format. Write `1`. A grammar without it is refused. |
 | `version` | The version of this grammar's own content. Version 1 gives the namespace `Tool::git`, and version 2 gives `Tool::git::v2`. |
 | `name` | The name in the policy namespace, so `name = "git"` gives `Tool::git::Action::"push"`. |
-| `program` | The program name the grammar reads. It must be the last part of `command[0]` in its own `[tool]`. |
+| `program` | The program name the grammar reads, which is the name the agent types. When it isn't the last part of `command[0]` in its own `[tool]`, `program` on `PATH` must reach the same file as `command[0]`. |
 | `effects` | Each effect a command can have, with a one-line description. |
-| `global.options` | Options that come before the action's words. Only an action whose `usage` has `[global options]` accepts them. |
+| `global.options` | Options that come before the action's words. Only an action whose `usage` has `[global options]` accepts them. An option with `anywhere = true` can also come between and after the words. An action can give such an option its own effects: declare an option with the same name, `flag`, `value`, and `repeated` in `shell.<action>.options`, and set `overrides = true` on it. It then takes the place of the global one for that action, wherever the line gives it. |
 | `shell.<action>` | One action, such as `shell.push`. |
-| `shell.<action>.usage` | The action's command line. Each `<name>` is an operand, and `<name>...` takes more than one word. |
+| `shell.<action>.usage` | The action's command line. Each `<name>` is an operand, and `<name>...` takes more than one word. A command word, such as `push`, `payment_intents`, `emptyTrash`, or `+send`, holds ASCII letters, digits, `-`, and `_`, starts with a letter or a digit, has a lowercase letter if it has any letter, and can have one `+` in front. An all-uppercase word such as `FILE` is refused, because help text spells an operand that way: write it as `<file>`. It matches only that exact spelling, so `emptytrash` doesn't match `emptyTrash`. A `usage` or an alias whose first command word starts with `+` is refused when any `usage` in the grammar has `[+<toolchain>]`, a selector such as cargo's `+stable`, because the parser reads that word as the selector. `[+<name>]` directly after the program reads a word such as `+beta`, as in `cargo +beta build`, into the field `name` without its `+`. |
 | `shell.<action>.adds` | The effects that every spelling of the action has. |
 | `shell.<action>.options` | The options the action accepts, each with its `flag` spellings. An option with no `value` is a flag. |
-| `shell.<action>.operands` | Effects for an operand that `usage` names. `like` is a pattern: `like = "+*"` matches a refspec that starts with `+`. |
+| `shell.<action>.operands` | Effects for an operand that `usage` names, and for its `[+<name>]` word. `like` is a pattern: `like = "+*"` matches a refspec that starts with `+`. A pattern for a `[+<name>]` word leaves out the `+`, so `like = "nightly*"` matches `+nightly-2026-01-01`, and a pattern that starts with `+` is refused. |
 
 An option or an operand adds effects with `adds`, and takes them away with `removes`.
+[A pattern decides when an effect applies](#a-pattern-decides-when-an-effect-applies) lists the
+pattern keys.
 
 A command line that matches no `usage` is the action `unmodeled`. So is one with an option that its
 action doesn't declare. [A command the grammar can't read](#a-command-the-grammar-cant-read-is-unmodeled)
@@ -142,7 +144,7 @@ Start the box as you do now, for example:
 decides:
 
 ```text
-strands-box: [tool.git]: a spawn of `git` is decided by its tool grammar, and no `shell:spawn` rule applies to it
+strands-box: note[B0208]: [tool.git]: a spawn of `git` is decided by its tool grammar, and no `shell:spawn` rule applies to it
 ```
 
 Read these lines when you add a grammar to a box you already run. Every `shell:spawn` rule about
@@ -207,8 +209,9 @@ has an option the action doesn't declare, so it reads as `unmodeled` and records
 response. Add an option to the `test` action only when the option can't point the tests at another
 crate.
 
-History is durable for each box. A test that passed before you restart the box still allows a
-push after the restart, within the hour.
+Persisted history survives a box restart. A recorded passing test still allows a push within
+the hour after restart if that outcome was saved. A process crash before a completed flush can
+lose the outcome; see [history persistence and process crashes](policy.md#history-persistence-and-process-crashes).
 
 A temporal predicate names one action, and never a group. A predicate such as
 `Tool::git::Action::"*"::response{}` is refused at startup, because history records each action and
@@ -218,8 +221,8 @@ temporal predicate over one action.
 
 ## How a grammar decides a command
 
-A grammar binds a program: it decides each spawn of the file its `[tool]` runs, under the name in
-that `[tool]`'s `command`.
+A grammar binds a program: it decides each spawn of the file its `[tool]` runs, under the
+grammar's `program`, the name the agent types.
 
 ### A grammar action replaces `shell:spawn`
 
@@ -250,6 +253,53 @@ denies all of `git` must name both:
 forbid (principal, action in [Tool::git::Action::"*", Tool::git::Action::"unmodeled"], resource);
 ```
 
+### A pattern decides when an effect applies
+
+An operand, or an option that takes a value, can carry patterns. Its `adds` and `removes` then
+apply only when a value matches:
+
+| Key | What it holds |
+|---|---|
+| `like` | Patterns the value must match. `*` matches any run of characters, and `\*` matches a `*`. Without `like`, every value matches. |
+| `not_like` | Exact values the value must not be. `not_like = ["localhost", "127.0.0.1", "::1"]` matches every address except those three. A `not_like` pattern can't hold `*`, though `\*` matches a `*`. |
+| `case` | `"sensitive"`, the default, or `"insensitive"`. With `"insensitive"`, every pattern of the option or operand, including the patterns in its `when` entries, matches in any letter case. Box folds only the ASCII letters `A` to `Z`. |
+| `when` | A list of entries, each with its own `like`, `not_like`, `adds`, and `removes`, for values that need other effects. Each entry needs `like` or `not_like`. |
+
+A value matches an entry when it matches one of the `like` patterns and none of the `not_like`
+patterns. When an option or an operand has more than one value, such as a repeated option, the
+entry applies when any one value matches.
+
+kubectl reads a resource type in any letter case, and `--address` exposes a port unless it names a
+loopback address:
+
+```toml
+[tool.kubectl.grammar.shell.get]
+usage = "kubectl get [<type>] [<name>...]"
+operands.type = { like = "*secret*", case = "insensitive", adds = ["read_secrets"] }
+
+[tool.kubectl.grammar.shell.port_forward]
+usage = "kubectl port-forward [options] <target> <ports>..."
+options.address = { flag = "--address", value = "required", repeated = true, not_like = ["localhost", "127.0.0.1", "::1"], adds = ["listen_address"] }
+```
+
+`kubectl get SECRETS` has `read_secrets`, and `kubectl port-forward --address 0.0.0.0 pod/web 8080`
+has `listen_address`.
+
+Set `case = "insensitive"` only when the program ignores letter case for that value. Otherwise a
+`removes` takes an effect away, and a `not_like` keeps an effect off, for a spelling that the program
+reads as another value. Box folds only ASCII letters, so a program that also folds other letters,
+such as Go's `strings.ToLower` turning the Kelvin sign `K` into `k`, can read a spelling that a
+`like` pattern doesn't match.
+
+An entry with `not_like` can't have `removes`, and `run` refuses the grammar at startup. That
+entry matches every value except the few it names, so the agent could take an effect away with any
+word it chooses. To remove an effect, list the values that remove it in `like`.
+
+A `not_like` pattern with `*` is refused at startup for the same reason. With
+`like = ["*namespace*"]` and `not_like = ["*gadget*"]`, the agent could type
+`namespaces,gadgets` and the `adds` would no longer apply, though the program still reads
+`namespaces`.
+
 ### A rule covers one grammar
 
 A rule over `Tool::cargo::Action::"*"` can test `context.input.effects` for a cargo effect, and it
@@ -259,10 +309,24 @@ it at startup. Box also refuses a rule that reads `context.input` over a grammar
 
 ### One grammar covers every tool that runs its program
 
-A grammar names one `program`, and it binds every `[tool]` and every stdio `[mcp.<name>]` whose
-command runs that name. A grammar on `[tool.git]` with `program = "git"` also covers a
-`[tool.brew_git]` with `command = ["/opt/homebrew/bin/git"]`, and `run` prints a startup line for
-each. A second grammar with the same `program` is refused.
+A grammar names one `program`, and it binds its own `[tool]` under that name. It also binds every
+other `[tool]` and every stdio `[mcp.<name>]` whose `command[0]` ends in that name. A grammar on
+`[tool.git]` with `program = "git"` also covers a `[tool.brew_git]` with
+`command = ["/opt/homebrew/bin/git"]`, and `run` prints a startup line for each. A second grammar
+with the same `program` is refused.
+
+The grammar's own `[tool]` may name the file that a link leads to. With
+`command = [".../npm/bin/npm-cli.js"]` and `program = "npm"`, the grammar binds that file under
+`npm`, the name the agent types. When the last part of `command[0]` is the `program`, as with
+`git`, the Shell runs that tool's file for the bare name, whatever `PATH` finds first. When it isn't,
+`run` finds `program` on its own `PATH` and starts only when that is the same file. The Shell then
+finds the bare name on that `PATH` too. If another `[tool]` whose file name is the `program` runs a
+different file, the Shell still uses `PATH` for that name, so the grammar keeps deciding it. To make
+the bare name run the grammar's file whatever `PATH` finds, spell `command[0]` as a link whose name is
+the `program`, such as `.../v20/bin/npm`.
+Otherwise it refuses the grammar, so a `git` grammar can't sit on a `[tool.gh]`. Another `[tool]` or
+`[mcp.<name>]` whose command names `npm-cli.js` calls the program by another name, so the npm
+grammar doesn't bind it.
 
 ## Which program files a grammar binds
 
@@ -280,16 +344,26 @@ Links, other names, and copies are decided as follows:
   `[mcp.<name>]` runs a bound file under a name that no `[tool]` declares, `shell:spawn` decides the
   server's start. If the agent calls the file by that name, Box refuses the spawn, and no policy can
   permit it, because the server's start and the agent's spawn would otherwise make the same
-  `shell:spawn` request. A server on a file that no grammar binds isn't affected.
+  `shell:spawn` request. This restriction on agent commands does not apply when no grammar binds
+  the file. Server starts still follow the required-binding check below.
 - **A replaced file is refused.** If the file at a bound path changes while the box runs, for
   example after an update, its bound names stay refused until the box restarts. Box also
   refuses a bare name, such as `git`, when the file bound under that name is gone or replaced. The
   denial has `[tool-grammar]` where a rule `@id` would be, and ends with `No policy can permit it.`
-- **A copy at another path is a different file.** When no `[tool]` runs a copy of `git` at another
-  path, Box decides that copy as `shell:spawn`, and the grammar doesn't decide it.
+- **A local server must satisfy its required grammar binding.** When a stdio server's configured
+  program name matches an installed grammar, its start must use a file Box bound under that name
+  before the workload started. A missing or unreadable server program does not prevent Box startup.
+  When the server is requested, Box refuses its start if that binding is unavailable. A general
+  `shell:spawn` permit cannot replace this check. The rest of Box keeps running.
+  A later link to an already-bound file can satisfy the same file-and-name check on a retry.
+  To use a new or previously unreadable executable, make it readable and executable by the user
+  running Box, then restart Box.
+- **A copy at another path is a different file.** For an ordinary agent command, when no `[tool]`
+  runs a copy of `git` at another path, Box decides that copy as `shell:spawn`.
+  A local server whose program name requires a grammar must satisfy the binding check above.
 
-So a broad `shell:spawn` permit lets another name or a copy of `git` past a `Tool::git` forbid. A
-link such as `g` resolves to the bound file, so a permit that matches only the bound file's
+For ordinary agent commands, a broad `shell:spawn` permit lets another name or a copy of `git` past a
+`Tool::git` forbid. A link such as `g` resolves to the bound file, so a permit that matches only the bound file's
 `context.input.program_path` admits every other name of it. Pin each `shell:spawn` permit on
 both `context.input.program` and `context.input.program_path`, such as `program == "make"` with
 `program_path == "/usr/bin/make"`.
@@ -334,14 +408,22 @@ A grammar reads the command line, and nothing else. It doesn't see:
   `[alias]` entry in `.cargo/config.toml` can make `cargo t` run another cargo command.
 - **Child processes**, as in [What a grammar governs](#what-a-grammar-governs), and **another
   name or a copy of the program**, as in [Which program files a grammar binds](#which-program-files-a-grammar-binds).
+- **Another spelling of a command word.** A command word matches only its exact case. If a program
+  also accepts `EMPTYTRASH` for `emptyTrash`, that line is `unmodeled`, and a forbid on the
+  `emptyTrash` action doesn't apply to it.
 
 The effects are what the command line states, not what the program does. Write rules that stay
 safe when a command does more than its words say.
 
 ## Startup refusals
 
-`run` refuses a grammar problem before it writes any box state, and each message says what is
-wrong. [`[tool.<name>.grammar]`](config.md#toolnamegrammar) lists each refusal with its message.
+`run` refuses invalid grammar definitions and tool configuration before the workload starts.
+Each message says what is wrong. Most of these refusals come before it writes any box state. The check that `program` on `PATH` reaches the
+tool's file comes after `run` opens each tool's program file. [`[tool.<name>.grammar]`](config.md#toolnamegrammar) lists each refusal with its message.
+
+An unavailable server program does not stop startup. A later server-start request can be refused
+when its required grammar binding is unavailable, as described in
+[which program files a grammar binds](#which-program-files-a-grammar-binds).
 
 ## See also
 

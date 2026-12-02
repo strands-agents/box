@@ -14,7 +14,6 @@ pub(crate) mod tls;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 use rustls::ClientConfig;
 
@@ -27,6 +26,7 @@ use crate::error::{ProxyError, Result};
 use crate::seams::Emitter;
 
 pub use handle::MitmHandle;
+pub use tls::HostRoots;
 
 /// Size limits for captured requests and MCP catalog responses.
 #[derive(Debug, Clone)]
@@ -66,6 +66,9 @@ pub struct MitmConfig {
     /// deployment's private CA, or a corporate root the box must trust for the upstream leg. Added on
     /// top of the system roots; never replaces them.
     pub upstream_ca_pems: Vec<String>,
+    /// Add the host's own trusted roots (the macOS keychain, or the Linux bundle) to the upstream
+    /// trust bundle, on top of the built-in roots.
+    pub upstream_host_roots: bool,
     /// Static host→IP overrides applied at resolve time (a supervisor-provided pinned endpoint map —
     /// split-horizon DNS, or a fixed upstream address). When a host is present here it resolves to the
     /// mapped IP with no DNS lookup; the DNS-rebind pin still holds since the connect uses only
@@ -87,6 +90,45 @@ pub struct MitmConfig {
     /// borrow another server's identity. Host-only match (a host registers all its ports). Empty means
     /// no remote MCP servers, and every existing caller keeps today's behavior unchanged.
     pub mcp_servers: Vec<(String, String)>,
+    /// Per-destination backend re-routes. A request whose destination matches the pattern is dialed to
+    /// the [`BackendDial`] instead of the original destination, and the backend is presented on the
+    /// upstream leg (SNI, certificate, and `Host`). The host decision still runs on the original
+    /// destination, and the address decision on the backend address. Empty means no re-route, and
+    /// every existing caller keeps today's behavior unchanged.
+    pub backends: Vec<(credentials::DestinationPattern, BackendDial)>,
+    /// Hosts whose plain `http://` request to port 80 the gateway decides and sends as `https://` on
+    /// port 443. The gateway speaks TLS upstream against the same roots as a CONNECT, with the host as
+    /// SNI, and the workload's leg stays plain, so a credential on such a request is still refused.
+    /// Matched as a whole host, without regard to case or a trailing dot. Empty means no upgrade, and
+    /// every existing caller keeps today's behavior unchanged.
+    pub upgrade_http: Vec<String>,
+}
+
+/// Where a re-routed destination dials, and how the upstream leg speaks to it.
+#[derive(Debug, Clone)]
+pub struct BackendDial {
+    /// The backend host to dial, resolve, and present on the upstream leg.
+    pub host: String,
+    /// The backend port to dial.
+    pub port: u16,
+    /// Whether the upstream leg speaks TLS (the backend scheme is `https`).
+    pub tls: bool,
+    /// A path prefix the gateway prepends to the agent's request path, normalized to empty or
+    /// `/segment...` with no trailing slash. Empty means the agent's path is forwarded unchanged.
+    pub path_prefix: String,
+}
+
+/// The exact host a backend pattern names, dropping an optional `:port`. A backend destination is
+/// validated to an exact host (optional port), with no path and no wildcard, so `as_written` is
+/// `host` or `host:port`.
+fn backend_pattern_host(pattern: &credentials::DestinationPattern) -> String {
+    let written = pattern.as_written();
+    match written.rsplit_once(':') {
+        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+            host.to_string()
+        }
+        _ => written,
+    }
 }
 
 impl Default for MitmConfig {
@@ -98,13 +140,20 @@ impl Default for MitmConfig {
             response_limits: ResponseLimits::default(),
             expected_token: None,
             upstream_ca_pems: Vec::new(),
+            upstream_host_roots: false,
             dns_overrides: Vec::new(),
             upstream_read_deadline: std::time::Duration::from_secs(300),
             max_connections: 256,
             mcp_servers: Vec::new(),
+            backends: Vec::new(),
+            upgrade_http: Vec::new(),
         }
     }
 }
+
+/// The reserved name of the surrounding OS's loopback, the one host a plaintext credential may reach
+/// (docs/design/decisions.md#a-secret-rides-only-tls).
+pub(crate) const HOST_LOOPBACK_NAME: &str = "host.box.internal";
 
 /// The shared, read-only state every connection handler borrows (behind an `Arc`).
 pub(crate) struct SharedState {
@@ -120,6 +169,10 @@ pub(crate) struct SharedState {
     emitter: Box<dyn Emitter>,
     /// The authorization authority for every outbound effect.
     effect_interceptor: Arc<dyn EffectInterceptor>,
+    /// The bytes every reply observer's copy may hold at once.
+    pub(crate) reply_copies: Arc<body::CopyBudget>,
+    /// The TCP address this gateway listens on, which it never dials; `None` for AF_UNIX.
+    pub(crate) listening: Option<SocketAddr>,
 }
 
 impl SharedState {
@@ -131,6 +184,56 @@ impl SharedState {
             .iter()
             .find(|(h, _)| h.eq_ignore_ascii_case(host))
             .map(|(_, ip)| *ip)
+    }
+
+    /// Whether a dial to `address`, in any spelling of a local address, reaches this gateway's own
+    /// listener.
+    fn is_own_listener(&self, address: SocketAddr) -> bool {
+        // An IPv4-mapped address dials its IPv4 address, and a dial to the unspecified address
+        // reaches a local listener, so both compare as the local address they reach.
+        let local = |ip: std::net::IpAddr| ip.is_loopback() || ip.is_unspecified();
+        self.listening.is_some_and(|listening| {
+            let (dialed, bound) = (address.ip().to_canonical(), listening.ip().to_canonical());
+            listening.port() == address.port()
+                && (dialed == bound
+                    || (bound.is_unspecified() && local(dialed))
+                    || (dialed.is_unspecified() && local(bound)))
+        })
+    }
+
+    /// Whether `host` is the reserved loopback name, mapped to a loopback address and not
+    /// re-routed to a backend.
+    pub(crate) fn is_mapped_host_loopback(
+        &self,
+        host: &str,
+        backend: Option<&BackendDial>,
+    ) -> bool {
+        host == HOST_LOOPBACK_NAME
+            && backend.is_none()
+            && self.dns_override(host).is_some_and(|ip| ip.is_loopback())
+    }
+
+    /// The backend `host:port` dials to, if the original destination `host:port` re-routes. Matched by
+    /// the same [`DestinationPattern`](credentials::DestinationPattern) the credential layer uses, so a
+    /// backend applies to exactly the destinations policy and credentials consider. `None` leaves the
+    /// dial on the original destination.
+    fn backend_for(&self, host: &str, port: u16) -> Option<&BackendDial> {
+        let target = crate::boundary::Target::new(host, port);
+        let destination = target.as_destination();
+        self.config
+            .backends
+            .iter()
+            .find(|(pattern, _)| pattern.matches(&destination))
+            .map(|(_, dial)| dial)
+    }
+
+    /// Whether some backend entry re-routes `host` on ANY port. A re-routed host must never fall
+    /// through to a direct dial, so a CONNECT to such a host on a port no entry covers fails closed
+    /// rather than reach the original destination.
+    fn host_reroutes(&self, host: &str) -> bool {
+        self.config.backends.iter().any(|(pattern, _)| {
+            connect::same_host(backend_pattern_host(pattern).trim_start_matches('.'), host)
+        })
     }
 
     /// The remote MCP server name configured for `host`, if any (host-only match).
@@ -146,6 +249,14 @@ impl SharedState {
             .find(|(configured, _)| connect::same_host(configured, host))
             .map(|(_, name)| name.as_str())
     }
+}
+
+/// The one listener the adapter bound, before its accept loop starts.
+enum Bound {
+    /// A TCP listener and the address it bound.
+    Tcp(std::net::TcpListener, SocketAddr),
+    /// An AF_UNIX listener and its path.
+    Unix(std::os::unix::net::UnixListener, PathBuf),
 }
 
 /// The emitter [`MitmInterceptor::start`] installs: it drops each record, so nothing grows unread.
@@ -188,42 +299,24 @@ impl MitmInterceptor {
         let ca = EphemeralCa::generate(config.intercept_ca_dir.as_deref(), ca_file)?;
         let ca_path = ca.ca_path().map(|p| p.to_path_buf());
 
-        // Upstream additive trust bundle: system roots + any configured extra CA PEMs
-        // (a deployment's private CA / corporate root).
-        let upstream_config = Arc::new(tls::upstream_client_config(&config.upstream_ca_pems)?);
+        // Upstream additive trust bundle: the built-in roots, the host's roots when asked, and
+        // any configured extra CA PEMs (a fixture's CA).
+        let (upstream_config, host_roots) =
+            tls::upstream_client_config(&config.upstream_ca_pems, config.upstream_host_roots)?;
+        let upstream_config = Arc::new(upstream_config);
 
-        let state = Arc::new(SharedState {
-            controls,
-            config: config.clone(),
-            ca,
-            upstream_config,
-            emitter,
-            effect_interceptor,
-        });
-
-        let stop = Arc::new(AtomicBool::new(false));
-
-        // Bind exactly one transport. `unix_socket_path: Some(path)` binds ONLY an AF_UNIX
-        // socket — no `TcpListener` is created in that mode — since a workload contained by the
-        // seccomp pin cannot reach a TCP port at all. `None` (the default) keeps today's behavior:
-        // bind `127.0.0.1:0`. Each arm records the transport it bound so the handle never guesses.
-        let (transport, accept_thread) = match &config.unix_socket_path {
+        // Bind exactly one transport, before the state, so the state holds the address it must
+        // never dial. `unix_socket_path: Some(path)` binds ONLY an AF_UNIX socket — no
+        // `TcpListener` is created in that mode — since a workload contained by the seccomp pin
+        // cannot reach a TCP port at all. `None` (the default) binds `127.0.0.1:0`.
+        let bound = match &config.unix_socket_path {
             None => {
-                // Default: bind 127.0.0.1:0.
                 let listener = std::net::TcpListener::bind(config.bind_addr)
                     .map_err(|e| ProxyError::Bind(format!("binding {}: {e}", config.bind_addr)))?;
-                let port = listener
+                let address = listener
                     .local_addr()
-                    .map_err(|e| ProxyError::Bind(format!("reading bound addr: {e}")))?
-                    .port();
-                let accept_thread = {
-                    let state = state.clone();
-                    let stop = stop.clone();
-                    std::thread::spawn(move || {
-                        listener::accept_loop(listener.incoming(), state, stop, false)
-                    })
-                };
-                (BoundTransport::Tcp(port), accept_thread)
+                    .map_err(|e| ProxyError::Bind(format!("reading bound addr: {e}")))?;
+                Bound::Tcp(listener, address)
             }
             Some(path) => {
                 // AF_UNIX-only pin: bind ONLY the UnixListener, never a TcpListener.
@@ -245,17 +338,58 @@ impl MitmInterceptor {
                         ))
                     },
                 )?;
-                let accept_thread = {
-                    let state = state.clone();
-                    let stop = stop.clone();
-                    std::thread::spawn(move || {
-                        listener::accept_loop(listener.incoming(), state, stop, true)
-                    })
-                };
-                (BoundTransport::Unix(path.clone()), accept_thread)
+                Bound::Unix(listener, path.clone())
             }
         };
 
-        Ok(MitmHandle::new(transport, ca_path, stop, accept_thread))
+        let state = Arc::new(SharedState {
+            controls,
+            config: config.clone(),
+            ca,
+            upstream_config,
+            emitter,
+            effect_interceptor,
+            reply_copies: Arc::new(body::CopyBudget::for_limit(
+                config.response_limits.max_body_bytes,
+            )),
+            listening: match &bound {
+                Bound::Tcp(_, address) => Some(*address),
+                Bound::Unix(..) => None,
+            },
+        });
+
+        let connections = Arc::new(listener::Connections::new(config.max_connections));
+
+        // Each arm records the transport it bound so the handle never guesses.
+        let (transport, accept_thread) = match bound {
+            Bound::Tcp(listener, address) => {
+                let accept_thread = {
+                    let state = state.clone();
+                    let connections = connections.clone();
+                    std::thread::spawn(move || {
+                        listener::accept_loop(listener.incoming(), state, connections, false)
+                    })
+                };
+                (BoundTransport::Tcp(address.port()), accept_thread)
+            }
+            Bound::Unix(listener, path) => {
+                let accept_thread = {
+                    let state = state.clone();
+                    let connections = connections.clone();
+                    std::thread::spawn(move || {
+                        listener::accept_loop(listener.incoming(), state, connections, true)
+                    })
+                };
+                (BoundTransport::Unix(path), accept_thread)
+            }
+        };
+
+        Ok(MitmHandle::new(
+            transport,
+            ca_path,
+            connections,
+            accept_thread,
+            host_roots,
+        ))
     }
 }

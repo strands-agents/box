@@ -368,12 +368,12 @@ fn renderer_only_replaces_the_checked_in_placeholders() {
     );
 }
 
-/// The profile reads seven named sysctls, and no eighth.
+/// The profile reads eight named sysctls, and no ninth.
 ///
 /// Whole names rather than a prefix, because a prefix over `kern.` reaches `kern.procargs2`,
 /// which holds another process's argument vector.
 #[test]
-fn the_profile_reads_exactly_seven_named_sysctls() {
+fn the_profile_reads_exactly_eight_named_sysctls() {
     let (_directory, config) = fixed_config();
     let profile = generate_seatbelt_profile(&config).expect("fixed profile");
     let rules = rules(&profile);
@@ -391,6 +391,7 @@ fn the_profile_reads_exactly_seven_named_sysctls() {
             "hw.machine",
             "hw.ncpu",
             "hw.pagesize_compat",
+            "kern.argmax",
             "kern.hostname",
             "kern.osrelease",
             "kern.ostype",
@@ -484,8 +485,8 @@ fn an_execute_grant_reached_through_a_link_chain_renders_metadata_on_every_node(
     let root = directory.path().canonicalize().expect("canonical tempdir");
     let target = root.join("real-agent");
     std::fs::write(&target, "agent").expect("the real program");
-    // Every link target is spelled canonically. A target reached through a link of its own adds an
-    // unrendered node and moves what this test measures.
+    // Every link target is spelled canonically. A target reached through a linked folder adds that
+    // folder's link as a node of its own and moves what this test measures.
     let first = root.join("hop-1");
     let second = root.join("hop-2");
     let route = root.join("hop-3");
@@ -1415,22 +1416,44 @@ fn every_network_allow_names_a_granted_target() {
     }
 }
 
-/// Relaxing `require_expressible` to accept `AllowAll` must not accept the postures it still cannot
-/// express. A `Network::Localhost` with an inbound `listen` port has no lowering on this backend, so
-/// the profile must refuse it rather than silently render a boundary that omits the bind — the
-/// macOS backend surfaces the unexpressible posture instead of masking it.
+/// A listen port renders one bind rule and one inbound rule, each on that port at localhost.
 #[test]
-fn a_localhost_listen_port_is_still_rejected() {
+fn a_localhost_listen_port_renders_one_bind_and_one_inbound_rule() {
     let (_directory, config) = fixed_config();
 
-    let with_listen = config
-        .set_network(Network::localhost().connect(43123).listen(8080))
-        .expect("the portable model accepts a listen port");
-    let refusal = generate_seatbelt_profile(&with_listen)
-        .expect_err("a listen port has no lowering on macOS and must be refused");
+    let without = generate_seatbelt_profile(
+        &config
+            .clone()
+            .set_network(Network::localhost().connect(43123))
+            .expect("one connect port"),
+    )
+    .expect("the profile renders");
+    let with = generate_seatbelt_profile(
+        &config
+            .set_network(Network::localhost().connect(43123).listen(8080))
+            .expect("the portable model accepts a listen port"),
+    )
+    .expect("a listen port renders");
+
+    for operation in ["network-bind", "network-inbound"] {
+        assert_eq!(
+            rules(&with).matches(&format!("(allow {operation}")).count(),
+            rules(&without)
+                .matches(&format!("(allow {operation}"))
+                .count()
+                + 1,
+            "a listen port adds one {operation} rule"
+        );
+        assert!(
+            rules(&with).contains(&format!(
+                "(allow {operation}\n    (local tcp \"localhost:8080\"))"
+            )),
+            "the {operation} rule names the listen port: {with}"
+        );
+    }
     assert!(
-        refusal.to_string().contains("localhost ports"),
-        "the refusal must name the unexpressible network posture: {refusal}"
+        !rules(&with).contains("(remote tcp \"localhost:8080\")"),
+        "a listen port grants no outbound connection to itself: {with}"
     );
 }
 
@@ -1505,6 +1528,26 @@ fn agent_account_lookup_does_not_grant_leaf_network_runtime_services() {
         assert!(
             at < deny_at,
             "runtime-services grant must render before (deny network*): {grant}\n{leaf_profile}"
+        );
+    }
+}
+
+#[test]
+fn file_watching_adds_only_the_exact_fsevents_lookup() {
+    for leaf in [false, true] {
+        let (_directory, mut config) = fixed_config();
+        if leaf {
+            config = config.allow_broad_exec().allow_runtime_services();
+        }
+        let baseline = generate_seatbelt_profile(&config).unwrap();
+        assert!(!baseline.contains("com.apple.FSEvents"));
+        let selected = generate_seatbelt_profile(&config.allow_file_watching()).unwrap();
+        let grant = "(allow mach-lookup (global-name \"com.apple.FSEvents\"))\n";
+        assert_eq!(selected.matches(grant).count(), 1);
+        assert_eq!(
+            selected.replace(grant, ""),
+            baseline,
+            "selecting FSEvents changes no filesystem, network, or other service rule"
         );
     }
 }
@@ -1763,8 +1806,8 @@ fn the_rendered_profile_grants_exactly_these_operations_and_no_others() {
         "file-write-times",
         "file-read-metadata", // path-ancestors of the read-only root
         "file-read*",         // read-only root subtree
-        // One rule holds all seven names, so this stays one entry. The name set has its own
-        // test, `the_profile_reads_exactly_seven_named_sysctls`.
+        // One rule holds all eight names, so this stays one entry. The name set has its own
+        // test, `the_profile_reads_exactly_eight_named_sysctls`.
         "sysctl-read",
         "network-bind",
         "network-inbound",
@@ -2746,9 +2789,9 @@ fn a_second_served_port_renders_one_more_localhost_rule_and_nothing_else() {
     );
 }
 
-/// Listen ports and a telemetry port do not compose, and the refusal says which shape failed.
+/// Listen ports render beside the composition's connect ports, and neither list leaks into the other.
 #[test]
-fn listen_ports_are_still_the_only_network_shape_the_profile_refuses() {
+fn listen_ports_render_beside_the_composition_ports() {
     let (directory, _config) = fixed_config();
     let root = directory.path().canonicalize().expect("canonical tempdir");
     let home_directory = root.join("home");
@@ -2772,12 +2815,27 @@ fn listen_ports_are_still_the_only_network_shape_the_profile_refuses() {
         )
         .expect("the portable model accepts listen ports");
 
-    let error = generate_seatbelt_profile(&config).expect_err("the profile cannot bind");
+    let profile = rules(&generate_seatbelt_profile(&config).expect("the profile renders"));
+    for port in [43123, 43124] {
+        assert!(
+            profile.contains(&format!("(remote tcp \"localhost:{port}\")")),
+            "{profile}"
+        );
+        assert!(
+            !profile.contains(&format!("(local tcp \"localhost:{port}\")")),
+            "{profile}"
+        );
+    }
     assert!(
-        error.to_string().contains("network access other than"),
-        "unexpected error: {error}"
+        profile.contains("(local tcp \"localhost:3000\")"),
+        "{profile}"
+    );
+    assert!(
+        !profile.contains("(remote tcp \"localhost:3000\")"),
+        "{profile}"
     );
 }
+
 /// An execute grant whose CALLER spelling sits inside the read-write root carries the warning.
 ///
 /// The check once compared only the resolved target, and this backend renders
@@ -3027,8 +3085,7 @@ fn a_stated_home_still_anchors_a_row_after_the_wire_round_trip() {
 /// **A wildcard cannot stand in for these names.** `(deny default)` does not reach an operation the
 /// version-1 preamble grants unconditionally, and a wildcard deny does not take one back either — so
 /// three of the eleven below were reachable in a shipped box, and a `fs-snapshot*` line would have
-/// left the one that matters open. The crate's `AGENTS.md` records which three and how it was
-/// measured.
+/// left the one that matters open. The crate's `AGENTS.md` names the three operations.
 ///
 /// The other eight are already refused by the default deny. They are named anyway so each closure can
 /// be falsified by deleting one line.

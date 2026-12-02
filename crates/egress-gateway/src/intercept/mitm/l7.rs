@@ -11,7 +11,7 @@ use crate::audit::RequestId;
 
 use super::body::ResponseBody;
 use super::connect::{ConnectRequest, parse_authority, same_host};
-use super::{SharedState, http1};
+use super::{BackendDial, SharedState, http1};
 use crate::audit::Decision as AuditDecision;
 use crate::audit::EgressDecision;
 use crate::boundary::{HeaderMap, InterceptedRequest, Target};
@@ -21,22 +21,32 @@ use crate::error::{ProxyError, Result};
 use crate::mcp::{
     McpTarget, McpTargetIdentity, canonicalize_mcp_frame, mcp_denial_response, normalize_path,
 };
+use crate::proxy::websocket::{self, Handshake};
 
 /// Check the CONNECT binding of a request read in a TLS tunnel, then run [`run_l7_legs`].
+///
+/// `request` is the parsed request and its WebSocket handshake. When `backend` re-routes the
+/// destination, the upstream leg presents the backend host (SNI, certificate, and `Host`); the
+/// client leg's binding is still checked against the original CONNECT authority, so a workload
+/// cannot pivot.
 pub(crate) async fn forward_tls(
-    mut parsed: http1::ParsedRequest,
+    (mut parsed, handshake): (http1::ParsedRequest, Handshake<websocket::Upgrade>),
     upstream: TcpStream,
+    backend: Option<&BackendDial>,
     connect: &ConnectRequest,
     state: &SharedState,
     correlation: RequestId,
     completion: &ResponseCompletion,
 ) -> Result<WorkloadResponse> {
-    // Check the upstream's TLS name before any request effect.
-    let server_name =
-        rustls::pki_types::ServerName::try_from(connect.host.clone()).map_err(|_| {
-            ProxyError::UpstreamConnect(format!("invalid upstream host {}", connect.host))
-        })?;
-    let upstream = Upstream::new(upstream, Some(server_name), state, completion);
+    // The upstream leg presents the backend host when a backend re-routes, else the original
+    // destination. A TLS backend terminates a fresh handshake to the backend's own certificate; a
+    // plaintext backend forwards without one. With no backend the client's CONNECT leg is mirrored.
+    // The TLS name is checked before any request effect.
+    let (upstream_host, upstream_tls) = match backend {
+        Some(dial) => (dial.host.as_str(), dial.tls),
+        None => (connect.host.as_str(), true),
+    };
+    let upstream = make_upstream(upstream, upstream_host, upstream_tls, state, completion)?;
     let correlation = correlation.with_headers(&parsed.headers);
     // Pre-leg binding: the inner request must name the CONNECT authority, before any mutation.
     if let Err(error) =
@@ -48,34 +58,80 @@ pub(crate) async fn forward_tls(
         return Ok(deny(state, connect, request, &reason, correlation, refusal));
     }
     let target = std::mem::take(&mut parsed.target);
+    let originally_empty_query = has_empty_query(&target);
     let req = intercepted_request(connect, &target, parsed);
 
     // The post-mutation binding re-check is TLS-only, so it rides in as a closure rather than as a
     // flag inside the shared core.
     run_l7_legs(
         connect,
+        backend,
         req,
+        originally_empty_query,
         upstream,
+        // The workload connection is the CONNECT/TLS tunnel, regardless of the backend scheme.
+        true,
         state,
         correlation,
+        handshake,
         |method, target, headers| validate_request_binding(connect, method, target, headers),
     )
     .await
 }
 
+/// Build the upstream leg: a TLS handshake to `host`'s certificate, or a plaintext forward.
+fn make_upstream<'a>(
+    socket: TcpStream,
+    host: &str,
+    tls: bool,
+    state: &SharedState,
+    completion: &'a ResponseCompletion,
+) -> Result<Upstream<'a>> {
+    let server_name = if tls {
+        Some(
+            rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|_| {
+                ProxyError::UpstreamConnect(format!("invalid upstream host {host}"))
+            })?,
+        )
+    } else {
+        None
+    };
+    Ok(Upstream::new(socket, server_name, state, completion))
+}
+
+/// The `Host` authority a re-routed request presents to the backend: `host`, or `host:port` when the
+/// port is not the scheme's default.
+fn backend_host_header(dial: &BackendDial) -> String {
+    let default_port = if dial.tls { 443 } else { 80 };
+    if dial.port == default_port {
+        dial.host.clone()
+    } else {
+        format!("{}:{}", dial.host, dial.port)
+    }
+}
+
 /// Run the request and response legs, and return the response for the workload. `revalidate`
 /// re-checks the CONNECT binding after the credential edit; plain HTTP passes a no-op.
+#[allow(clippy::too_many_arguments)]
 async fn run_l7_legs(
     connect: &ConnectRequest,
+    backend: Option<&BackendDial>,
     mut req: InterceptedRequest,
+    originally_empty_query: bool,
     upstream: Upstream<'_>,
+    // Whether the WORKLOAD connection (agent→box) is TLS, read from the caller — a CONNECT tunnel
+    // (`forward_tls`) is `true`, a plain-HTTP request (`forward_plain`) is `false`. NOT the backend
+    // leg's transport: with a re-route the box→backend leg may differ in scheme, so the plaintext
+    // floor and the judged transport must read the workload side instead.
+    intercepted: bool,
     state: &SharedState,
     correlation: RequestId,
+    handshake: Handshake<websocket::Upgrade>,
     revalidate: impl FnOnce(&str, &str, &HeaderMap) -> Result<()>,
 ) -> Result<WorkloadResponse> {
-    let intercepted = upstream.is_tls();
     let correlation = correlation.with_headers(&req.headers);
-    let correlation = if state.mcp_server_for(&connect.host).is_some() {
+    let mcp = state.mcp_server_for(&connect.host).is_some();
+    let correlation = if mcp {
         correlation.with_mcp(&req.body)
     } else {
         correlation
@@ -104,8 +160,6 @@ async fn run_l7_legs(
     // value instead, so an attempt or a durable record never carries credential material.
     let method = req.method.clone();
     let workload_path = req.target.path.clone();
-    // The target every credential matches, on the request and on its response.
-    let target = req.target.clone();
     let refuse = |reason: &str, refusal: WorkloadResponse| {
         let request = (method.as_str(), workload_path.as_str());
         deny(
@@ -118,20 +172,48 @@ async fn run_l7_legs(
         )
     };
 
+    let handshake = match handshake {
+        Handshake::None => None,
+        Handshake::Malformed(why) => {
+            let refusal = WorkloadResponse::refusal(400, b"malformed WebSocket handshake");
+            return Ok(refuse(why, refusal));
+        }
+        Handshake::WebSocket(_) if mcp => {
+            let refusal = WorkloadResponse::refusal(403, b"WebSocket refused for an MCP server");
+            return Ok(refuse(
+                "websocket: handshake to a remote MCP server",
+                refusal,
+            ));
+        }
+        Handshake::WebSocket(upgrade) => Some(upgrade),
+    };
+    let websocket = handshake.is_some();
+
     // A secret rides only TLS: refuse on the same canonical target the credential match below sees.
-    if !intercepted && state.controls.matches_any(&target.as_destination()) {
+    // The one exception is the reserved loopback name, when it is mapped to loopback, not
+    // re-routed, and every matching route names it exactly: that plaintext leg never leaves the
+    // surrounding OS (docs/design/decisions.md#a-secret-rides-only-tls).
+    let destination = req.target.as_destination();
+    let stays_on_host_loopback = state.is_mapped_host_loopback(&connect.host, backend)
+        && state
+            .controls
+            .every_match_names_host(&destination, super::HOST_LOOPBACK_NAME);
+    if !intercepted && state.controls.matches_any(&destination) && !stays_on_host_loopback {
         return Ok(refuse(
             "credential would attach on a plaintext request; refused — a secret must ride TLS",
             WorkloadResponse::refusal(403, b"credential not permitted on a plaintext request"),
         ));
     }
 
-    if let Err(reason) = state.controls.apply_to_request(&mut req) {
-        return Ok(refuse(
-            &reason,
-            WorkloadResponse::refusal(403, b"blocked by egress control"),
-        ));
-    }
+    let response_checks = match state.controls.apply_exchange_request(&mut req) {
+        Ok(response_checks) => response_checks,
+        Err(reason) => {
+            return Ok(refuse(
+                &reason,
+                WorkloadResponse::refusal(403, b"blocked by egress control"),
+            ));
+        }
+    };
 
     // A capability may annotate this allow — an advisory credential injection records that a secret
     // was attached against an absent or unrecognised placeholder. Journalled on the allow decision
@@ -139,12 +221,34 @@ async fn run_l7_legs(
     let allow_reason = req.advisory_note.take().unwrap_or_default();
 
     // Serialize the fully mutated request before claiming its effect permit.
-    let fwd_target = reconstruct_target(&req.target);
+    // The target the upstream receives. A backend may prepend a path prefix, so the agent's
+    // `/zen` leaves as `/github/zen`. This is the box's action: `workload_path` above (what policy
+    // and audit judge) stays the agent's own path, and the credential match already ran on it. An
+    // explicitly empty query is preserved through `originally_empty_query`.
+    let backend_prefix = backend.map(|dial| dial.path_prefix.as_str()).unwrap_or("");
+    if !backend_prefix.is_empty()
+        && let Some(reason) = escapes_backend_prefix(&workload_path)
+    {
+        return Ok(refuse(
+            reason,
+            WorkloadResponse::refusal(403, b"request path is not a valid address"),
+        ));
+    }
+    let fwd_target = prefixed_target(backend_prefix, &req.target, originally_empty_query);
     if let Err(error) = revalidate(&method, &fwd_target, &req.headers) {
         return Ok(refuse(
             &error.to_string(),
             WorkloadResponse::refusal(error.http_status(), b"request authority rejected"),
         ));
+    }
+    // A re-route presents the backend host to the backend, AFTER the binding re-check above has
+    // confirmed the workload named the original destination. The `Host` the workload sent is the
+    // original (and stays the authorized, judged, and credential-matched identity); only the byte
+    // that leaves for the backend names the backend, so the backend's own edge routes and validates
+    // on its own name
+    // (docs/design/decisions.md#a-re-routed-request-presents-the-backend-as-its-origin).
+    if let Some(dial) = backend {
+        req.headers.set("Host", backend_host_header(dial));
     }
     // Remote MCP door: if this destination is a configured MCP server, classify the JSON-RPC frame
     // so the `mcp:call` gate can run alongside `http:request`. The `server` is config-assigned (the
@@ -166,6 +270,13 @@ async fn run_l7_legs(
         },
         None => None,
     };
+    // The reply to an MCP frame is read by the policy: a tool call's into history, and a catalog
+    // into the staged schema. Ask for it uncompressed; otherwise the workload could hide its own
+    // reply from history, or fail a catalog's staging and leave a rule unenforced, by asking for a
+    // compressed one.
+    if mcp_target.is_some() {
+        req.headers.set("Accept-Encoding", "identity");
+    }
 
     // The serialized request carries the credential the request leg just attached, so the buffer is
     // wiped on drop. This is the last copy on the byte path before the transport takes it (which is
@@ -181,8 +292,46 @@ async fn run_l7_legs(
         }
         _ => Cow::Borrowed(&req.body),
     };
-    let prepared_request =
-        http1::write_request(&method, &fwd_target, &req.headers, forwarded_body.len())?;
+    // A re-routed request whose backend `auth` is `aws://` is SigV4-signed here, over the backend
+    // host and the forwarded bytes — AFTER the `Host` rewrite and the phantom strip, so the signature
+    // covers exactly what the backend receives
+    // (docs/design/decisions.md#where-a-re-route-signs-a-backend-auth-of-aws). A backend with no
+    // signing auth produces no edits. The mutations only set headers, so they touch fields disjoint
+    // from the `forwarded_body` borrow of `req.body`.
+    if let Some(dial) = backend {
+        let original = credentials::Destination {
+            host: &connect.host,
+            port: connect.port,
+            path: &workload_path,
+        };
+        match state.controls.backend_signature_mutations(
+            &original,
+            &method,
+            req.headers.iter(),
+            dial,
+            &fwd_target,
+            &forwarded_body,
+        ) {
+            Ok(mutations) => {
+                for mutation in mutations {
+                    mutation.apply(&mut req.headers, &mut req.target);
+                }
+            }
+            Err(reason) => {
+                return Ok(refuse(
+                    &reason,
+                    WorkloadResponse::refusal(403, b"blocked by egress control"),
+                ));
+            }
+        }
+    }
+    let prepared_request = http1::write_request(
+        &method,
+        &fwd_target,
+        &req.headers,
+        forwarded_body.len(),
+        websocket,
+    )?;
     let request_attempt = EffectAttempt::HttpRequest {
         host: &connect.host,
         port: connect.port,
@@ -190,6 +339,7 @@ async fn run_l7_legs(
         path: &workload_path,
         body_bytes: forwarded_body.len(),
         intercepted,
+        websocket,
         mcp: mcp_target.as_ref().map(|(server, target)| {
             let server = *server;
             match &target.identity {
@@ -213,7 +363,7 @@ async fn run_l7_legs(
             }
         }),
     };
-    let request_permit = match claim_effect(state, &request_attempt) {
+    let mut request_permit = match claim_effect(state, &request_attempt) {
         Ok(permit) => permit,
         Err(error) => {
             let mcp_request = state.mcp_server_for(&connect.host).map(|_| &req.body[..]);
@@ -232,6 +382,16 @@ async fn run_l7_legs(
         &allow_reason,
         correlation.clone(),
     );
+    // A tool call's reply goes to the request permit's observer once it has reached the workload.
+    let reply_observer = mcp_target
+        .as_ref()
+        .filter(|(_, target)| target.method() == "tools/call")
+        .and_then(|_| {
+            let request_id = serde_json::from_slice::<serde_json::Value>(&req.body)
+                .ok()
+                .and_then(|request| request.get("id").map(ToString::to_string));
+            request_permit.reply_observer(request_id.as_deref())
+        });
     // The request permit follows the upstream exchange through its terminal response.
     let cursor = mcp_target
         .as_ref()
@@ -247,17 +407,19 @@ async fn run_l7_legs(
             &method,
             prepared_request,
             Zeroizing::new(forwarded_body),
+            handshake,
         )
         .await;
     let response = match response {
         Ok(response) => response,
         Err(error) => {
-            request_permit.record_outcome(outcome).map_err(|error| {
-                ProxyError::Io(format!("recording upstream request outcome: {error}"))
+            request_permit.record_outcome(outcome).map_err(|_| {
+                ProxyError::Io("recording upstream request outcome failed".to_string())
             })?;
             return Err(error);
         }
     };
+    let relay = response.relay;
     let mut head = response.head;
     let mut body = response.body;
     body.track_request(request_permit, outcome)
@@ -267,7 +429,7 @@ async fn run_l7_legs(
     // line as the reason.
     head.headers.remove(crate::PROXY_ORIGIN_HEADER);
 
-    let controls = match state.controls.response_controls(&mut head.headers, &target) {
+    let controls = match response_checks.controls(&mut head.headers) {
         Ok(controls) => controls,
         Err(_) => {
             return Ok(WorkloadResponse::refusal(
@@ -289,6 +451,13 @@ async fn run_l7_legs(
     }
     let mut progress = Some(body.progress());
     let mut body = ResponseBody::streaming(body, controls.redactors);
+    if let Some(observer) = reply_observer {
+        body = body.observed(
+            observer,
+            state.config.response_limits.max_body_bytes,
+            std::sync::Arc::clone(&state.reply_copies),
+        );
+    }
 
     // Lazy remote MCP discovery: on the workload's `tools/list` to a configured MCP server, stage
     // the response catalog into the authority so the server's per-tool actions reach runtime
@@ -306,8 +475,9 @@ async fn run_l7_legs(
                 body: &captured,
             },
         ) {
-            eprintln!(
-                "strands-box: warning: staging remote MCP catalog for {server:?} failed: {error}"
+            diagnostics::diag!(
+                B0401,
+                "staging remote MCP catalog for {server:?} failed: {error}"
             );
         }
         body = captured.into();
@@ -326,6 +496,10 @@ async fn run_l7_legs(
         Ok(permit) => permit,
         Err(error) => return Ok(interceptor_error(&error, None)),
     };
+    if relay.is_some() {
+        head.headers.set("Upgrade", "websocket");
+        head.headers.set("Connection", "Upgrade");
+    }
 
     Ok(WorkloadResponse {
         status: head.status,
@@ -335,20 +509,29 @@ async fn run_l7_legs(
         release: Some(response_permit),
         header_case: head.header_case,
         progress,
+        relay,
     })
 }
 
-/// Run [`run_l7_legs`] for a plain-HTTP request; `origin_target` is its `/path?query`.
+/// Run [`run_l7_legs`] for a plain-HTTP request; `origin_target` is its `/path?query`. When `backend`
+/// re-routes the destination, the upstream leg dials the backend (with TLS when the backend scheme is
+/// `https`), and `run_l7_legs` rewrites `Host` to the backend. `upgraded` marks a request to a host in
+/// [`MitmConfig::upgrade_http`](super::MitmConfig::upgrade_http), whose upstream leg speaks TLS.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn forward_plain(
     upstream: TcpStream,
+    backend: Option<&BackendDial>,
     connect: &ConnectRequest,
     parsed: http1::ParsedRequest,
     origin_target: String,
+    upgraded: bool,
     state: &SharedState,
     correlation: RequestId,
     completion: &ResponseCompletion,
 ) -> Result<WorkloadResponse> {
-    let upstream = Upstream::new(upstream, None, state, completion);
+    let (upstream_host, upstream_tls) = plain_upstream_leg(backend, &connect.host, upgraded);
+    let upstream = make_upstream(upstream, upstream_host, upstream_tls, state, completion)?;
+    let originally_empty_query = has_empty_query(&origin_target);
     let mut req = intercepted_request(connect, &origin_target, parsed);
 
     // Bind the `Host` header to the URL authority the gateway judged. A plain-HTTP request carries its
@@ -357,25 +540,56 @@ pub(crate) async fn forward_plain(
     // CONNECT authority to bind against, so it normalizes instead: rewrite `Host` to the URL host, so
     // the destination the box authorized is the one the upstream routes on (no vhost smuggling).
     //
-    // The port is omitted only for 80 — plain HTTP's sole default. `http://host:443/` keeps `:443`,
-    // because 443 is not the default under the `http` scheme, and a dropped port would make `Host`
-    // name a different authority than the one authorized.
-    let host_value = if connect.port == 80 {
-        connect.host.clone()
-    } else {
-        format!("{}:{}", connect.host, connect.port)
-    };
-    req.headers.set("Host", host_value);
+    req.headers
+        .set("Host", plain_host_header(connect, upgraded));
 
     run_l7_legs(
         connect,
+        backend,
         req,
+        originally_empty_query,
         upstream,
+        // The workload connection is plain HTTP, regardless of the backend scheme.
+        false,
         state,
         correlation,
+        Handshake::None,
         |_method, _target, _headers| Ok(()),
     )
     .await
+}
+
+/// The host a plain-HTTP request's upstream leg presents, and whether that leg speaks TLS. A backend
+/// decides both. Without one, an upgraded request speaks TLS to its own host, checked against the
+/// gateway's upstream roots, and any other request forwards over plaintext.
+fn plain_upstream_leg<'a>(
+    backend: Option<&'a BackendDial>,
+    host: &'a str,
+    upgraded: bool,
+) -> (&'a str, bool) {
+    match backend {
+        Some(dial) => (dial.host.as_str(), dial.tls),
+        None => (host, upgraded),
+    }
+}
+
+/// The `Host` a plain-HTTP request carries upstream: the authority the gateway judged, without the
+/// port when it is the default of the upstream scheme.
+///
+/// Plain HTTP's only default is 80, so `http://host:443/` keeps `:443`: 443 is not the default
+/// under the `http` scheme, and a dropped port would name a different authority than the one
+/// authorized. An upgraded request goes upstream as `https` on 443, so its `Host` is the bare host.
+fn plain_host_header(connect: &ConnectRequest, upgraded: bool) -> String {
+    let default_port = if upgraded {
+        super::connect::HTTPS_PORT
+    } else {
+        super::connect::HTTP_PORT
+    };
+    if connect.port == default_port {
+        connect.host.clone()
+    } else {
+        format!("{}:{}", connect.host, connect.port)
+    }
 }
 
 /// The boundary request for `parsed`, sent to `connect` with the origin-form `target`.
@@ -411,14 +625,25 @@ pub(crate) struct WorkloadResponse {
     /// The upstream's header case. Without it, hyper writes header names in lowercase.
     pub(crate) header_case: hyper::http::Extensions,
     pub(crate) progress: Option<ResponseProgress>,
+    pub(crate) relay: Option<websocket::Relay>,
 }
 
 impl WorkloadResponse {
-    /// A proxy-originated diagnostic, outside the response-release lifecycle.
-    fn refusal(status: u16, body: &[u8]) -> Self {
+    /// A refusal the gateway originates.
+    pub(crate) fn refusal(status: u16, body: &[u8]) -> Self {
+        Self::originated(status, crate::PROXY_ORIGIN_VALUE, body)
+    }
+
+    /// A failure the gateway originates, for a request it did not refuse but could not complete.
+    pub(crate) fn failure(status: u16, body: &[u8]) -> Self {
+        Self::originated(status, crate::PROXY_FAILURE_VALUE, body)
+    }
+
+    /// A response the gateway originates, marked `origin`, outside the response-release lifecycle.
+    fn originated(status: u16, origin: &str, body: &[u8]) -> Self {
         Self {
             reason: None,
-            headers: proxy_originated_headers(),
+            headers: proxy_originated_headers(origin),
             body: body.to_vec().into(),
             ..Self::bare(status)
         }
@@ -440,6 +665,7 @@ impl WorkloadResponse {
             release: None,
             header_case: hyper::http::Extensions::new(),
             progress: None,
+            relay: None,
         }
     }
 
@@ -466,7 +692,7 @@ fn claim_effect(
 /// The response to an effect refusal or a static interceptor failure.
 pub(super) fn interceptor_error(error: &io::Error, mcp_request: Option<&[u8]>) -> WorkloadResponse {
     if error.kind() != io::ErrorKind::PermissionDenied {
-        return WorkloadResponse::refusal(502, b"effect interceptor unavailable");
+        return WorkloadResponse::failure(502, b"effect interceptor unavailable");
     }
     let message = super::diagnostic::denial_message(error);
     if let Some(response) = mcp_request.and_then(|request| mcp_denial_response(request, &message)) {
@@ -481,12 +707,9 @@ pub(super) fn interceptor_error(error: &io::Error, mcp_request: Option<&[u8]>) -
 }
 
 /// The headers every response the gateway originates carries, and no relayed response does.
-fn proxy_originated_headers() -> crate::boundary::HeaderMap {
+fn proxy_originated_headers(origin: &str) -> crate::boundary::HeaderMap {
     let mut headers = crate::boundary::HeaderMap::new();
-    headers.set(
-        crate::PROXY_ORIGIN_HEADER,
-        crate::PROXY_ORIGIN_VALUE.to_string(),
-    );
+    headers.set(crate::PROXY_ORIGIN_HEADER, origin.to_string());
     headers
 }
 
@@ -511,7 +734,7 @@ pub(crate) fn emit_decision(
 }
 
 /// Record the denial of `request` on `connect`, and return `refusal`, the response that answers it.
-fn deny(
+pub(crate) fn deny(
     state: &SharedState,
     connect: &ConnectRequest,
     request: (&str, &str),
@@ -540,6 +763,53 @@ fn canonicalize_request_path(path: &str) -> std::result::Result<String, String> 
     })
 }
 
+/// Why a canonical path could resolve outside a backend path prefix, or `None` when it cannot.
+fn escapes_backend_prefix(path: &str) -> Option<&'static str> {
+    if path.contains(';') {
+        return Some(
+            "a re-routed path under a backend prefix may not carry `;`: the backend could strip a \
+             path parameter and escape the prefix",
+        );
+    }
+    if path.split('/').any(|segment| {
+        segment
+            .replace("%20", "")
+            .replace("%2B", "")
+            .replace('+', "")
+            .starts_with("..")
+    }) {
+        return Some(
+            "a re-routed path under a backend prefix may not carry a segment that starts with \
+             `..`: the backend could fold it to `..` and escape the prefix",
+        );
+    }
+    let bytes = path.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let octet = path
+                .get(index + 1..index + 3)
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+            if octet.is_none_or(|octet| {
+                matches!(
+                    octet,
+                    b'/' | b'\\' | b'%' | b';' | b'?' | b'#' | 0x00..=0x1f | 0x7f | 0x80..=0xff
+                )
+            }) {
+                return Some(
+                    "a re-routed path under a backend prefix may not carry an encoded separator, \
+                     delimiter, percent sign, control, or non-ASCII octet: the backend could \
+                     decode it and escape the prefix",
+                );
+            }
+            index += 3;
+        } else {
+            index += 1;
+        }
+    }
+    None
+}
+
 /// The `params.cursor` a `tools/list` request names.
 fn list_cursor(body: &[u8]) -> Option<String> {
     let request: serde_json::Value = serde_json::from_slice(body).ok()?;
@@ -550,6 +820,11 @@ fn list_cursor(body: &[u8]) -> Option<String> {
         .map(str::to_string)
 }
 
+pub(crate) fn judged_path(target: &str) -> String {
+    let (path, _) = split_target(target);
+    canonicalize_request_path(&path).unwrap_or(path)
+}
+
 /// Split an origin-form request target into `(path, query)`.
 fn split_target(target: &str) -> (String, String) {
     match target.split_once('?') {
@@ -558,12 +833,37 @@ fn split_target(target: &str) -> (String, String) {
     }
 }
 
-/// Reconstruct the origin-form target (`path[?query]`) from a (possibly mutated) [`Target`].
-fn reconstruct_target(target: &Target) -> String {
-    if target.query.is_empty() {
-        target.path.clone()
+/// Keep an explicitly empty query distinct from an absent query before [`split_target`] runs.
+fn has_empty_query(target: &str) -> bool {
+    target
+        .split_once('?')
+        .is_some_and(|(_, query)| query.is_empty())
+}
+
+/// The origin-form target the upstream receives, with a backend path `prefix` prepended. An empty
+/// `prefix` forwards the agent's target unchanged; otherwise `/zen` becomes `/github/zen`. A target
+/// that is not origin-form (the `*` of `OPTIONS *`) takes no prefix, because a prefix only composes
+/// with a path. `originally_empty_query` preserves an explicitly empty query through the rebuild.
+fn prefixed_target(prefix: &str, target: &Target, originally_empty_query: bool) -> String {
+    let origin = reconstruct_target(target, originally_empty_query);
+    if prefix.is_empty() || !origin.starts_with('/') {
+        origin
     } else {
+        format!("{prefix}{origin}")
+    }
+}
+
+/// Reconstruct the origin-form target (`path[?query]`) from a (possibly mutated) [`Target`].
+fn reconstruct_target(target: &Target, originally_empty_query: bool) -> String {
+    if !target.query.is_empty() {
         format!("{}?{}", target.path, target.query)
+    } else if originally_empty_query && !target.path.contains('?') {
+        // Preserve the workload's empty delimiter, including across header or path edits. A path
+        // rewrite can itself supply a query; do not append a second delimiter to that replacement.
+        // Stripping the last parameter from an originally nonempty query still removes its `?`.
+        format!("{}?", target.path)
+    } else {
+        target.path.clone()
     }
 }
 
@@ -617,19 +917,207 @@ fn validate_request_binding(
 mod tests {
     use super::*;
 
-    /// **A gateway-originated refusal carries the marker.** The client turns the marker into a
-    /// denial, so a refusal this gateway writes must name itself.
+    /// An upgraded request speaks TLS to its own host; a backend still decides the leg.
     #[test]
-    fn a_gateway_refusal_carries_the_marker() {
-        let response = interceptor_error(
-            &io::Error::new(io::ErrorKind::PermissionDenied, "refused"),
-            None,
+    fn an_upgraded_plain_request_speaks_tls_to_its_own_host() {
+        assert_eq!(
+            plain_upstream_leg(None, "static.rust-lang.org", true),
+            ("static.rust-lang.org", true)
         );
         assert_eq!(
-            response.headers.get(crate::PROXY_ORIGIN_HEADER),
-            Some(crate::PROXY_ORIGIN_VALUE),
-            "the gateway's own refusal names itself"
+            plain_upstream_leg(None, "example.com", false),
+            ("example.com", false),
+            "a request that is not upgraded forwards over plaintext, as before"
         );
+        let dial = BackendDial {
+            host: "gw.example.com".to_string(),
+            port: 8080,
+            tls: false,
+            path_prefix: String::new(),
+        };
+        assert_eq!(
+            plain_upstream_leg(Some(&dial), "static.rust-lang.org", true),
+            ("gw.example.com", false),
+            "a backend of the upgraded destination decides the leg, as for a CONNECT to it"
+        );
+    }
+
+    /// The plain-HTTP `Host` omits only the upstream scheme's default port.
+    #[test]
+    fn a_plain_host_header_omits_the_upstream_schemes_default_port() {
+        let to = |port| ConnectRequest {
+            host: "static.rust-lang.org".to_string(),
+            port,
+        };
+        assert_eq!(plain_host_header(&to(80), false), "static.rust-lang.org");
+        assert_eq!(
+            plain_host_header(&to(443), false),
+            "static.rust-lang.org:443",
+            "`http://host:443/` keeps its port, because 443 is not plain HTTP's default"
+        );
+        assert_eq!(
+            plain_host_header(&to(8080), false),
+            "static.rust-lang.org:8080"
+        );
+        assert_eq!(
+            plain_host_header(&to(443), true),
+            "static.rust-lang.org",
+            "an upgraded request goes upstream as https on 443, so its Host is the bare host"
+        );
+    }
+
+    #[test]
+    fn a_path_a_backend_could_fold_out_of_its_prefix_is_refused() {
+        for path in [
+            "/..;/admin",
+            "/..;x/admin",
+            "/a;b",
+            "/.../admin",
+            "/..../admin",
+            "/a/...",
+            "/..%20/admin",
+            "/.%20./admin",
+            "/...%20/admin",
+            "/%20../admin",
+            "/%252e%252e/admin",
+            "/a%252Fb",
+            "/a%255Cb",
+            "/a%2Fb",
+            "/a%5cb",
+            "/a%C0%AFb",
+            "/a%00b",
+            "/a%09b",
+            "/a%7Fb",
+            "/..%3B/admin",
+            "/..%3F/admin",
+            "/..%23/admin",
+            "/a/..b/c",
+            "/..::$INDEX_ALLOCATION/x",
+            "/..%3A%3A$INDEX_ALLOCATION/x",
+            "/..+/x",
+            "/..%2B/x",
+            "/..~/x",
+            "/..,/x",
+            "/%2E%2Ex/admin",
+            "/+..+/x",
+            "/%2B../x",
+            "/%2b../x",
+            "/+../x",
+            "/%20+%2B../x",
+        ] {
+            let canonical = canonicalize_request_path(path);
+            assert!(
+                escapes_backend_prefix(&canonical).is_some(),
+                "{path:?} canonicalizes to {canonical:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_path_that_stays_under_a_backend_prefix_passes() {
+        for path in [
+            "/model/a.b-v1%3A0/converse",
+            "/a.b/c",
+            "/v1.2/x",
+            "/.hidden/x",
+            "/a..b/c",
+            "/a/b../c",
+            "/.a.b/c",
+            "/a+b/c",
+            "/+/x",
+            "/+.hidden/x",
+            "/repos/o/r/contents/docs/My%20File.md",
+            "/v1.0/me/drive/root:/My%20Documents/a.docx:/content",
+            "/.%20/x",
+            "/",
+        ] {
+            let canonical = canonicalize_request_path(path);
+            assert_eq!(
+                escapes_backend_prefix(&canonical),
+                None,
+                "{path:?} canonicalizes to {canonical:?}"
+            );
+        }
+    }
+
+    /// A backend path prefix is prepended to the agent's path; an empty prefix forwards unchanged.
+    #[test]
+    fn prefixed_target_prepends_the_backend_prefix() {
+        let mut t = Target::new("api.github.com".to_string(), 443);
+        t.path = "/zen".to_string();
+        assert_eq!(prefixed_target("/github", &t, false), "/github/zen");
+        assert_eq!(prefixed_target("", &t, false), "/zen");
+
+        // The query rides along after the joined path.
+        t.path = "/search".to_string();
+        t.query = "q=rust".to_string();
+        assert_eq!(
+            prefixed_target("/github", &t, false),
+            "/github/search?q=rust"
+        );
+
+        // A root request under a prefix keeps one slash from the agent path.
+        t.path = "/".to_string();
+        t.query = String::new();
+        assert_eq!(prefixed_target("/github", &t, false), "/github/");
+
+        // An `OPTIONS *` asterisk-form target is not origin-form, so a prefix does not compose with
+        // it: forward `*` unchanged rather than the malformed `/github*`.
+        t.path = "*".to_string();
+        t.query = String::new();
+        assert_eq!(prefixed_target("/github", &t, false), "*");
+    }
+
+    /// The backend `Host` header omits the scheme's default port and keeps any other.
+    #[test]
+    fn backend_host_header_omits_the_default_port() {
+        let dial = |host: &str, port, tls| BackendDial {
+            host: host.to_string(),
+            port,
+            tls,
+            path_prefix: String::new(),
+        };
+        assert_eq!(
+            backend_host_header(&dial("gw.example.com", 443, true)),
+            "gw.example.com"
+        );
+        assert_eq!(
+            backend_host_header(&dial("gw.example.com", 8443, true)),
+            "gw.example.com:8443"
+        );
+        assert_eq!(
+            backend_host_header(&dial("gw.example.com", 80, false)),
+            "gw.example.com"
+        );
+        assert_eq!(
+            backend_host_header(&dial("gw.example.com", 8080, false)),
+            "gw.example.com:8080"
+        );
+        // A TLS backend on port 80 is not the default for https, so the port is kept.
+        assert_eq!(
+            backend_host_header(&dial("gw.example.com", 80, true)),
+            "gw.example.com:80"
+        );
+    }
+
+    /// **A gateway-originated response carries the marker.** The client turns the marker into an
+    /// error, so a refusal or a failure this gateway writes must name itself, and say which it is.
+    #[test]
+    fn a_gateway_response_carries_the_marker() {
+        for (error, origin) in [
+            (
+                io::Error::new(io::ErrorKind::PermissionDenied, "refused"),
+                crate::PROXY_ORIGIN_VALUE,
+            ),
+            (io::Error::other("unavailable"), crate::PROXY_FAILURE_VALUE),
+        ] {
+            let response = interceptor_error(&error, None);
+            assert_eq!(
+                response.headers.get(crate::PROXY_ORIGIN_HEADER),
+                Some(origin),
+                "{error}"
+            );
+        }
     }
 
     #[test]
@@ -734,10 +1222,63 @@ mod tests {
         target.path = canonicalize_request_path(&path);
         target.query = query;
         assert_eq!(
-            reconstruct_target(&target),
+            reconstruct_target(&target, false),
             "/x?%61=%62",
             "the forwarded target keeps the canonical path and the verbatim query"
         );
+    }
+
+    #[test]
+    fn forwarding_preserves_empty_and_absent_queries_through_request_edits() {
+        use crate::boundary::Mutation;
+
+        let header = || Mutation::SetHeader {
+            name: "Authorization".into(),
+            value: Zeroizing::new("fixture".into()),
+        };
+        let strip = || Mutation::StripQueryParam { name: "key".into() };
+        let add = || Mutation::AddQueryParam {
+            name: "key".into(),
+            value: Zeroizing::new("value".into()),
+        };
+        let rewrite = |path: &str| Mutation::RewritePath {
+            path: Zeroizing::new(path.into()),
+        };
+        for (original, mutations, expected) in [
+            ("/report?", vec![], "/report?"),
+            ("/report", vec![], "/report"),
+            ("/report??", vec![], "/report??"),
+            ("/report?format=text", vec![], "/report?format=text"),
+            ("/report?", vec![header()], "/report?"),
+            ("/report?", vec![strip()], "/report?"),
+            ("/report?key=placeholder", vec![strip()], "/report"),
+            ("/report?", vec![add()], "/report?key=value"),
+            (
+                "/report?key=placeholder",
+                vec![strip(), add()],
+                "/report?key=value",
+            ),
+            ("/report?", vec![rewrite("/replacement")], "/replacement?"),
+            (
+                "/report?",
+                vec![rewrite("/replacement?token")],
+                "/replacement?token",
+            ),
+        ] {
+            let (path, query) = split_target(original);
+            let mut target = Target::new("notes", 443);
+            target.path = path;
+            target.query = query;
+            let mut headers = HeaderMap::default();
+            for mutation in mutations {
+                mutation.apply(&mut headers, &mut target);
+            }
+            assert_eq!(
+                reconstruct_target(&target, has_empty_query(original)),
+                expected,
+                "forwarded target after edits to {original}"
+            );
+        }
     }
 
     fn connect(host: &str, port: u16) -> ConnectRequest {

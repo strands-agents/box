@@ -1,4 +1,4 @@
-//! The declared input type of each MCP tool action, and the placement of a union member in it.
+//! MCP arguments projected onto declared fields and placed in their union members.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -21,46 +21,55 @@ pub(crate) struct ToolInputs {
 }
 
 impl ToolInputs {
-    /// Hold the composed schema source, when it declares a union, for the tool actions it names.
+    /// Hold the composed schema source for the tool actions it names.
     pub(crate) fn new<'a>(
         source: &str,
         tool_actions: impl IntoIterator<Item = &'a EntityUid>,
     ) -> Self {
-        let declares_union = source.contains(UNION_MEMBER_PREFIX);
+        let tool_actions: Vec<_> = tool_actions.into_iter().cloned().collect();
         Self {
-            source: declares_union.then(|| source.to_string()),
-            tool_actions: if declares_union {
-                tool_actions.into_iter().cloned().collect()
-            } else {
-                Vec::new()
-            },
+            source: (!tool_actions.is_empty()).then(|| source.to_string()),
+            tool_actions,
             resolved: OnceLock::new(),
         }
     }
 
-    /// The arguments of one tool call with each union member placed in its `typeChoice` record,
-    /// or `None` when the tool's input declares no union.
+    /// Project one tool's open records and place union values in their `typeChoice` records.
     pub(crate) fn conform(
         &self,
         action: &EntityUid,
         arguments: &Value,
     ) -> Result<Option<Value>, PolicyError> {
+        let Some(resolved) = self.resolved()? else {
+            return Ok(None);
+        };
+        resolved.conform(action, arguments)
+    }
+
+    /// A tool's `structuredContent` reduced to the fields its `outputSchema` declares, or `None`
+    /// when the tool declares none or a required field does not conform.
+    pub(crate) fn project_output(&self, action: &EntityUid, structured: &Value) -> Option<Value> {
+        let resolved = self.resolved().ok()??;
+        resolved.project(structured, resolved.outputs.get(action)?)
+    }
+
+    fn resolved(&self) -> Result<Option<&ResolvedInputs>, PolicyError> {
         let Some(source) = &self.source else {
             return Ok(None);
         };
-        let resolved = self
-            .resolved
+        self.resolved
             .get_or_init(|| ResolvedInputs::from_schema(source, &self.tool_actions))
             .as_ref()
-            .map_err(|error| PolicyError::Schema(error.clone()))?;
-        resolved.conform(action, arguments)
+            .map(Some)
+            .map_err(|error| PolicyError::Schema(error.clone()))
     }
 }
 
-/// The resolved input types of the tool actions whose input declares a union.
+/// The resolved input and output types of the tool actions.
 #[derive(Debug)]
 struct ResolvedInputs {
     inputs: HashMap<EntityUid, Value>,
+    outputs: HashMap<EntityUid, Value>,
     common_types: HashMap<String, Value>,
 }
 
@@ -86,8 +95,21 @@ impl ResolvedInputs {
         }
         let mut resolved = Self {
             inputs: HashMap::new(),
+            outputs: HashMap::new(),
             common_types,
         };
+        resolved.outputs = tool_actions
+            .iter()
+            .filter_map(|action| {
+                let (namespace, tool) = crate::schema::mcp_tool_action(action)?;
+                let output = schema
+                    .get(&namespace)?
+                    .get("actions")?
+                    .get(&tool)?
+                    .pointer("/appliesTo/context/attributes/output/attributes/structured")?;
+                Some((action.clone(), output.clone()))
+            })
+            .collect();
         resolved.inputs = tool_actions
             .iter()
             .filter_map(|action| {
@@ -97,22 +119,10 @@ impl ResolvedInputs {
                     .get("actions")?
                     .get(&tool)?
                     .pointer("/appliesTo/context/attributes/input")?;
-                resolved
-                    .contains_union(input)
-                    .then(|| (action.clone(), input.clone()))
+                Some((action.clone(), input.clone()))
             })
             .collect();
         Ok(resolved)
-    }
-
-    fn contains_union(&self, ty: &Value) -> bool {
-        let ty = self.resolve(ty);
-        union_members(ty).is_some()
-            || ty
-                .get("attributes")
-                .and_then(Value::as_object)
-                .is_some_and(|attributes| attributes.values().any(|ty| self.contains_union(ty)))
-            || ty.get("element").is_some_and(|ty| self.contains_union(ty))
     }
 
     fn conform(&self, action: &EntityUid, arguments: &Value) -> Result<Option<Value>, PolicyError> {
@@ -152,6 +162,10 @@ impl ResolvedInputs {
                 let attributes = ty.get("attributes").and_then(Value::as_object);
                 fields
                     .iter()
+                    .filter(|(name, _)| {
+                        !is_open_record(ty)
+                            || attributes.is_some_and(|attributes| attributes.contains_key(*name))
+                    })
                     .map(|(name, field)| {
                         let field = match attributes.and_then(|attributes| attributes.get(name)) {
                             Some(attribute) => self.conform_value(field, attribute)?,
@@ -212,6 +226,7 @@ impl ResolvedInputs {
                 }
                 fields
                     .iter()
+                    .filter(|(name, _)| !is_open_record(ty) || attributes.contains_key(*name))
                     .map(|(name, field)| {
                         self.member_value(field, attributes.get(name)?)
                             .map(|field| (name.clone(), field))
@@ -223,16 +238,99 @@ impl ResolvedInputs {
         }
     }
 
+    /// `value` as `ty` with every undeclared record field dropped, or `None` when a declared field
+    /// is missing or a value does not have its declared type.
+    fn project(&self, value: &Value, ty: &Value) -> Option<Value> {
+        let ty = self.resolve(ty);
+        if let Some(members) = union_members(ty) {
+            return self.union_value(value, members);
+        }
+        match (ty.get("type").and_then(Value::as_str)?, value) {
+            ("Record", Value::Object(fields)) => {
+                let empty = Map::new();
+                let attributes = ty
+                    .get("attributes")
+                    .and_then(Value::as_object)
+                    .unwrap_or(&empty);
+                let mut projected = Map::new();
+                for (name, attribute) in attributes {
+                    let required =
+                        attribute.get("required").and_then(Value::as_bool) != Some(false);
+                    // An optional field that does not conform is dropped like an undeclared
+                    // one, so it costs a rule on another field nothing.
+                    match fields.get(name).filter(|field| !field.is_null()) {
+                        None if required => return None,
+                        None => {}
+                        Some(field) => match self.project(field, attribute) {
+                            Some(field) => {
+                                projected.insert(name.clone(), field);
+                            }
+                            None if required => return None,
+                            None => {}
+                        },
+                    }
+                }
+                Some(Value::Object(projected))
+            }
+            ("Set", Value::Array(items)) => {
+                let element = ty.get("element")?;
+                items
+                    .iter()
+                    .map(|item| self.project(item, element))
+                    .collect::<Option<Vec<_>>>()
+                    .map(Value::Array)
+            }
+            _ => self.member_value(value, ty),
+        }
+    }
+
+    /// Match a union member through array wrappers before projecting its record fields.
+    fn union_member_value(&self, value: &Value, member: &Value) -> Option<Value> {
+        let member = self.resolve(member);
+        if member.get("type").and_then(Value::as_str) == Some("Set")
+            && let Value::Array(items) = value
+        {
+            let element = member.get("element")?;
+            return items
+                .iter()
+                .map(|item| self.union_member_value(item, element))
+                .collect::<Option<Vec<_>>>()
+                .map(Value::Array);
+        }
+        // Extra fields cannot select a named object alternative on their own.
+        // Empty objects and alternatives with no declared fields still match.
+        if is_open_record(member)
+            && let (Some(fields), Some(attributes)) = (
+                value.as_object(),
+                member.get("attributes").and_then(Value::as_object),
+            )
+            && !fields.is_empty()
+            && !attributes.is_empty()
+            && !fields.keys().any(|name| attributes.contains_key(name))
+        {
+            return None;
+        }
+        self.member_value(value, member)
+    }
+
     fn union_value(&self, value: &Value, members: Vec<(&String, &Value)>) -> Option<Value> {
         let placed = members
             .into_iter()
             .filter_map(|(name, member)| {
-                self.member_value(value, member)
+                self.union_member_value(value, member)
                     .map(|member_value| (name.clone(), member_value))
             })
             .collect::<Map<_, _>>();
         (!placed.is_empty()).then_some(Value::Object(placed))
     }
+}
+
+/// Whether the generated schema marks this record's undeclared input fields as opaque.
+fn is_open_record(ty: &Value) -> bool {
+    ty.get("annotations")
+        .and_then(|annotations| annotations.get(crate::mcp_schema::OPEN_RECORD_ANNOTATION))
+        .and_then(Value::as_str)
+        == Some("true")
 }
 
 /// The members of a `typeChoice` record in declaration order, or `None` for any other record.

@@ -52,6 +52,10 @@ pub(crate) struct EffectiveDecision {
     cause: DecisionCause,
     attribution: Vec<PolicyAttribution>,
     subject: Option<telemetry::Subject>,
+    /// Whether Box applied the verdict; `false` for a denial log-only mode let through.
+    enforced: bool,
+    /// Each rule log-only mode let through across the attempt's legs and gates.
+    would_deny: Vec<String>,
 }
 
 /// What determined an effective decision.
@@ -74,6 +78,8 @@ pub(crate) struct ObservedDecision {
     action: String,
     resource: String,
     decision: Decision,
+    /// Each rule log-only mode let through across the attempt, on the observation that decides it.
+    would_deny: Vec<String>,
 }
 
 impl ObservedDecision {
@@ -86,6 +92,31 @@ struct PendingEgressDecision {
     identity: EgressIdentity,
     verdict: AuditDecision,
     effective: EffectiveDecision,
+    /// One remote `tools/call`'s server, tool, and raw arguments, held until the emitter knows
+    /// the request's own context.
+    tool_call: Option<RemoteToolCall>,
+}
+
+/// One remote `tools/call` as the gateway presented it.
+struct RemoteToolCall {
+    server: String,
+    tool: String,
+    arguments: String,
+    /// Where the emitter leaves the call's record for the reply observer to end.
+    record: ToolCallSlot,
+}
+
+/// The record of one permitted remote tool call, filled when its decision is emitted and taken
+/// when its reply ends it. A slot dropped while full ends the call `indeterminate`.
+type ToolCallSlot = Arc<std::sync::Mutex<Option<McpToolCallRecord>>>;
+
+#[cfg(test)]
+thread_local! {
+    /// How many permits this thread wrapped to observe a reply, for the tests that pin when.
+    static OBSERVING_PERMITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many tool-call records this thread built, so a test can see that none was built for a
+    /// box whose targets take none.
+    static TOOL_CALLS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 thread_local! {
@@ -103,6 +134,24 @@ impl EffectiveDecision {
         decision: &Decision,
     ) -> Self {
         match decision {
+            // A denial log-only mode let through keeps the policy's verdict, marked unenforced.
+            Decision::Allow {
+                rule,
+                would_deny: Some(reason),
+                ..
+            } => Self {
+                correlation: telemetry::Correlation::current(),
+                subject: None,
+                action: action.into(),
+                resource: resource.into(),
+                rule: EffectiveRule::Policy(rule.clone()),
+                verdict: EffectiveVerdict::Deny,
+                reason: Some(deny_reason(reason).to_string()),
+                cause: decision_cause(reason),
+                attribution: decision.attribution().to_vec(),
+                enforced: false,
+                would_deny: would_deny_ids([decision]),
+            },
             Decision::Allow { rule, .. } => Self {
                 correlation: telemetry::Correlation::current(),
                 subject: None,
@@ -113,6 +162,8 @@ impl EffectiveDecision {
                 reason: None,
                 cause: DecisionCause::Permitted,
                 attribution: decision.attribution().to_vec(),
+                enforced: true,
+                would_deny: Vec::new(),
             },
             Decision::Deny { reason, rule, .. } => Self {
                 correlation: telemetry::Correlation::current(),
@@ -124,6 +175,8 @@ impl EffectiveDecision {
                 reason: Some(deny_reason(reason).to_string()),
                 cause: decision_cause(reason),
                 attribution: decision.attribution().to_vec(),
+                enforced: true,
+                would_deny: Vec::new(),
             },
         }
     }
@@ -144,6 +197,8 @@ impl EffectiveDecision {
             reason: None,
             cause: DecisionCause::Enforcement,
             attribution: Vec::new(),
+            enforced: true,
+            would_deny: Vec::new(),
         }
     }
 
@@ -164,6 +219,8 @@ impl EffectiveDecision {
             reason: Some(reason.into()),
             cause: DecisionCause::Enforcement,
             attribution: Vec::new(),
+            enforced: true,
+            would_deny: Vec::new(),
         }
     }
 
@@ -174,10 +231,15 @@ impl EffectiveDecision {
         gate: &'static str,
         determined: Option<&ObservedDecision>,
     ) -> Self {
-        match determined.filter(|observed| observed.decision.is_allow()) {
+        let decision = match determined.filter(|observed| observed.decision.is_allow()) {
             Some(observed) => Self::from_policy(action, resource, &observed.decision),
             None => Self::enforcement_permit(action, resource, gate),
-        }
+        };
+        decision.with_would_deny(
+            determined
+                .into_iter()
+                .flat_map(|observed| observed.would_deny.clone()),
+        )
     }
 
     /// A gate's denial, reported as the policy verdict beneath it when the gate kept one.
@@ -188,10 +250,38 @@ impl EffectiveDecision {
         reason: impl Into<String>,
         determined: Option<&ObservedDecision>,
     ) -> Self {
-        match determined.filter(|observed| !observed.decision.is_allow()) {
+        let decision = match determined.filter(|observed| !observed.decision.is_allow()) {
             Some(observed) => Self::from_policy(action, resource, &observed.decision),
             None => Self::enforcement_deny(action, resource, gate, reason),
+        };
+        decision.with_would_deny(
+            determined
+                .into_iter()
+                .flat_map(|observed| observed.would_deny.clone()),
+        )
+    }
+
+    /// One check of a native filesystem operation the kernel refused overall: the gate's refusal,
+    /// naming in `would_deny` the rule of a check log-only mode let through.
+    pub(crate) fn refused_check(
+        action: impl Into<String>,
+        resource: impl Into<String>,
+        decision: &Decision,
+        gate: &'static str,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self::enforcement_deny(action, resource, gate, reason)
+            .with_would_deny(would_deny_ids([decision]))
+    }
+
+    /// Name every rule log-only mode let through across the attempt, when there are any; a
+    /// decision keeps its own when `rules` names none.
+    pub(crate) fn with_would_deny(mut self, rules: impl IntoIterator<Item = String>) -> Self {
+        let rules: Vec<String> = rules.into_iter().collect();
+        if !rules.is_empty() {
+            self.would_deny = rules;
         }
+        self
     }
 
     /// State what this decision was about, under the standard names.
@@ -216,6 +306,8 @@ impl EffectiveDecision {
             reason: None,
             cause: DecisionCause::Enforcement,
             attribution: Vec::new(),
+            enforced: true,
+            would_deny: Vec::new(),
         }
     }
 
@@ -237,6 +329,16 @@ impl EffectiveDecision {
             Some(subject) => record.about(subject),
             None => record,
         };
+        let record = if self.enforced {
+            record
+        } else {
+            record.not_enforced()
+        };
+        let record = if self.would_deny.is_empty() {
+            record
+        } else {
+            record.with_would_deny(self.would_deny)
+        };
         record
             .correlated(self.correlation)
             .caused_by(self.cause)
@@ -254,6 +356,16 @@ impl EffectiveDecision {
     #[cfg(test)]
     pub(crate) fn cause(&self) -> DecisionCause {
         self.cause
+    }
+
+    #[cfg(test)]
+    pub(crate) fn enforced(&self) -> bool {
+        self.enforced
+    }
+
+    #[cfg(test)]
+    pub(crate) fn would_deny(&self) -> &[String] {
+        &self.would_deny
     }
 
     #[cfg(test)]
@@ -284,6 +396,7 @@ impl DecisionObserver for PolicyDecisionObserver {
                     action: action.to_string(),
                     resource: resource.to_string(),
                     decision: decision.clone(),
+                    would_deny: Vec::new(),
                 });
             }
         });
@@ -307,9 +420,15 @@ impl ObservationCapture {
     }
 
     /// The deciding verdict: an adapter asking about several legs stops at the first denial, and
-    /// the last permit stands when every leg allowed.
+    /// the last permit stands when every leg allowed. In log-only mode a let-through denial does
+    /// not stop the legs, so it decides, unless a later leg's real denial stopped the attempt.
     pub(crate) fn last(self) -> Option<ObservedDecision> {
-        self.finish().pop()
+        let observations = self.finish();
+        let index = deciding_index(&observations)?;
+        let would_deny = would_deny_ids(observations.iter().map(|observed| &observed.decision));
+        let mut deciding = observations.into_iter().nth(index)?;
+        deciding.would_deny = would_deny;
+        Some(deciding)
     }
 
     fn finish(mut self) -> Vec<ObservedDecision> {
@@ -350,14 +469,170 @@ pub(crate) fn capture_policy_action(
 /// Preserve the remote MCP gate identity until the egress emitter runs.
 pub(crate) struct EgressDecisionInterceptor {
     inner: Arc<dyn EgressEffectInterceptor>,
+    recorder: Arc<DecisionRecorder>,
+    catalogs: Option<Arc<policy::ToolCatalogs>>,
 }
 
 impl EgressDecisionInterceptor {
-    /// Wrap the policy adapter without changing its public seam.
+    /// Wrap the policy adapter without changing its public seam, reporting no left-out tools.
+    #[cfg(test)]
     pub(crate) fn over(
         inner: Arc<dyn EgressEffectInterceptor>,
+        recorder: Arc<DecisionRecorder>,
     ) -> Arc<dyn EgressEffectInterceptor> {
-        Arc::new(Self { inner })
+        Arc::new(Self {
+            inner,
+            recorder,
+            catalogs: None,
+        })
+    }
+
+    /// [`Self::over`], also warning about each tool that staging a remote catalog leaves out of
+    /// `catalogs`.
+    pub(crate) fn over_reporting(
+        inner: Arc<dyn EgressEffectInterceptor>,
+        recorder: Arc<DecisionRecorder>,
+        catalogs: Arc<policy::ToolCatalogs>,
+    ) -> Arc<dyn EgressEffectInterceptor> {
+        Arc::new(Self {
+            inner,
+            recorder,
+            catalogs: Some(catalogs),
+        })
+    }
+}
+
+/// Observes one remote `tools/call` reply for the record, and passes it to the policy's own
+/// observer unchanged.
+struct ObservedToolReply {
+    inner: Option<Box<dyn egress_gateway::ReplyObserver>>,
+    reader: policy::ReplyReader,
+    record: ToolCallSlot,
+}
+
+impl ObservedToolReply {
+    /// Record how the call ended, from the reply body when one arrived.
+    fn completed(&mut self, body: Option<&[u8]>) {
+        let Some(record) = self.record.lock().ok().and_then(|mut slot| slot.take()) else {
+            return;
+        };
+        let reply = body.and_then(|body| self.reader.reply_in(body));
+        let end = reply
+            .as_ref()
+            .map_or(policy::McpReply::Indeterminate, policy::McpReply::of_reply);
+        record.completed(
+            end,
+            reply
+                .as_ref()
+                .and_then(|reply| reply.pointer("/result/structuredContent")),
+        );
+    }
+}
+
+impl egress_gateway::ReplyObserver for ObservedToolReply {
+    fn complete(&mut self, reply: &[u8]) -> bool {
+        match self.inner.as_mut() {
+            // Defer to the policy's observer, so its early finish is unchanged.
+            Some(inner) => inner.complete(reply),
+            // With no policy observer, finish as soon as the reply has arrived, so a stream the
+            // server holds open releases its copy at the answer.
+            None => self.reader.holds_the_reply(reply),
+        }
+    }
+
+    fn finished(mut self: Box<Self>, reply: &[u8]) {
+        self.completed(Some(reply));
+        if let Some(inner) = self.inner.take() {
+            inner.finished(reply);
+        }
+    }
+
+    fn abandoned(mut self: Box<Self>) {
+        self.completed(None);
+        if let Some(inner) = self.inner.take() {
+            inner.abandoned();
+        }
+    }
+}
+
+impl Drop for ObservedToolReply {
+    // A reply the gateway never read, such as one refused before it streamed, still ends the
+    // call, as the stdio broker records a call whose connection ended.
+    fn drop(&mut self) {
+        self.completed(None);
+    }
+}
+
+/// One permit whose reply the box observes beside the policy's own observer.
+struct ObservingPermit {
+    inner: Box<dyn EgressEffectPermit>,
+    record: ToolCallSlot,
+}
+
+impl EgressEffectPermit for ObservingPermit {
+    fn record_outcome(self: Box<Self>, outcome: egress_gateway::EffectOutcome) -> io::Result<()> {
+        self.inner.record_outcome(outcome)
+    }
+
+    fn mark_indeterminate(self: Box<Self>) {
+        self.inner.mark_indeterminate();
+    }
+
+    fn reply_observer(
+        &mut self,
+        request_id: Option<&str>,
+    ) -> Option<Box<dyn egress_gateway::ReplyObserver>> {
+        let inner = self.inner.reply_observer(request_id);
+        // A permit is wrapped only when a target takes tool calls, so every reply is read. The copy
+        // counts against the gateway's shared budget unless the policy reads the reply anyway.
+        Some(Box::new(ObservedToolReply {
+            inner,
+            reader: policy::ReplyReader::for_request(request_id),
+            record: Arc::clone(&self.record),
+        }))
+    }
+}
+
+/// One recorded MCP tool call that still owes the record of how it ended.
+///
+/// Both transports end it here: `completed` with the reply, or `refused` when the call never ran.
+/// One dropped while open records `indeterminate`, so a path that forgets to end it loses nothing.
+#[must_use = "a tool call records how it ended; dropping it records `indeterminate`"]
+pub(crate) struct McpToolCallRecord {
+    collector: Arc<Collector>,
+    server: String,
+    tool: String,
+    correlation: telemetry::Correlation,
+    open: bool,
+}
+
+impl McpToolCallRecord {
+    /// Record how the call ended, with the tool's `structuredContent` when it declared one.
+    pub(crate) fn completed(mut self, reply: policy::McpReply, output: Option<&serde_json::Value>) {
+        self.end(reply, output);
+    }
+
+    /// End a call that never ran, which records no completion.
+    pub(crate) fn refused(mut self) {
+        self.open = false;
+    }
+
+    fn end(&mut self, reply: policy::McpReply, output: Option<&serde_json::Value>) {
+        if !std::mem::replace(&mut self.open, false) {
+            return;
+        }
+        #[cfg(test)]
+        TOOL_CALLS_BUILT.with(|count| count.set(count.get() + 1));
+        self.collector.mcp_tool_call(
+            telemetry::McpToolCall::completed(&self.server, &self.tool, reply.as_str(), output)
+                .correlated(self.correlation.clone()),
+        );
+    }
+}
+
+impl Drop for McpToolCallRecord {
+    fn drop(&mut self) {
+        self.end(policy::McpReply::Indeterminate, None);
     }
 }
 
@@ -385,11 +660,47 @@ impl EgressEffectInterceptor for EgressDecisionInterceptor {
             } => remote_mcp_decision(frame, refusal, &observations),
             _ => ordinary_egress_decision(&identity, refusal, &observations),
         };
+        // Copy a call's arguments only when some target takes tool-call records, so a box whose
+        // targets take none does no work for them on the enforcement path.
+        let wants_tool_calls = self.recorder.wants_tool_calls();
+        let tool_call = match effect {
+            EgressEffectAttempt::HttpRequest {
+                mcp:
+                    Some(McpFrame::ToolCall {
+                        server,
+                        tool,
+                        arguments,
+                    }),
+                ..
+            } if wants_tool_calls => Some(RemoteToolCall {
+                server: (*server).to_string(),
+                tool: (*tool).to_string(),
+                arguments: (*arguments).to_string(),
+                record: ToolCallSlot::default(),
+            }),
+            _ => None,
+        };
+        // Observe every permitted remote `tools/call` reply, so a completion record states how
+        // the call ended whether or not a per-tool rule named the tool.
+        // Only when some target takes tool-call records: the copy counts against the gateway's
+        // shared budget, so reading a reply nobody records would cost the policy's own reads.
+        let result = match (result, &tool_call) {
+            (Ok(permit), Some(call)) => {
+                #[cfg(test)]
+                OBSERVING_PERMITS.with(|count| count.set(count.get() + 1));
+                Ok(Box::new(ObservingPermit {
+                    inner: permit,
+                    record: Arc::clone(&call.record),
+                }) as Box<dyn EgressEffectPermit>)
+            }
+            (result, _) => result,
+        };
         PENDING_EGRESS_DECISION.with(|pending| {
             pending.borrow_mut().replace(PendingEgressDecision {
                 identity,
                 verdict,
                 effective,
+                tool_call,
             });
         });
 
@@ -401,7 +712,11 @@ impl EgressEffectInterceptor for EgressDecisionInterceptor {
         server: &str,
         reply: egress_gateway::McpListReply<'_>,
     ) -> io::Result<()> {
-        self.inner.stage_mcp_catalog(server, reply)
+        let staged = self.inner.stage_mcp_catalog(server, reply);
+        if let Some(catalogs) = &self.catalogs {
+            crate::run::broker::mcp::report_omitted(catalogs, server);
+        }
+        staged
     }
 }
 
@@ -431,6 +746,7 @@ struct EgressIdentity {
     port: u16,
     method: String,
     path: String,
+    websocket: bool,
 }
 
 impl EgressIdentity {
@@ -444,12 +760,14 @@ impl EgressIdentity {
                 port: *port,
                 method: String::new(),
                 path: String::new(),
+                websocket: false,
             }),
             EgressEffectAttempt::HttpRequest {
                 host,
                 port,
                 method,
                 path,
+                websocket,
                 ..
             } => Some(Self {
                 leg: EgressLeg::Request,
@@ -457,6 +775,7 @@ impl EgressIdentity {
                 port: *port,
                 method: (*method).to_string(),
                 path: (*path).to_string(),
+                websocket: *websocket,
             }),
             _ => None,
         }
@@ -470,6 +789,7 @@ impl EgressIdentity {
             port: decision.port,
             method: decision.method.clone(),
             path: decision.path.clone(),
+            websocket: false,
         }
     }
 
@@ -499,6 +819,7 @@ impl EgressIdentity {
     fn action(&self) -> &'static str {
         match self.leg {
             EgressLeg::Connection => r#"Box::Action::"net:connect""#,
+            EgressLeg::Request if self.websocket => r#"Box::Action::"websocket:connect""#,
             EgressLeg::Request => r#"Box::Action::"http:request""#,
         }
     }
@@ -517,8 +838,9 @@ fn ordinary_egress_decision(
     refusal: Option<String>,
     observations: &[ObservedDecision],
 ) -> EffectiveDecision {
-    let determined = observations.last();
-    match refusal {
+    let determined = deciding(observations);
+    let would_deny = would_deny_ids(observations.iter().map(|observed| &observed.decision));
+    let decision = match refusal {
         Some(refusal) => EffectiveDecision::gate_deny(
             identity.action(),
             identity.resource(),
@@ -532,7 +854,53 @@ fn ordinary_egress_decision(
             "egress",
             determined,
         ),
+    };
+    decision.with_would_deny(would_deny)
+}
+
+/// The verdict that decides an attempt over `observations`: the first denial log-only mode let
+/// through, since in log-only mode a denial does not stop the later gates, else the last verdict.
+fn deciding(observations: &[ObservedDecision]) -> Option<&ObservedDecision> {
+    observations.get(deciding_index(observations)?)
+}
+
+/// Each rule that would have denied one of `decisions` and that log-only mode let through, in the
+/// order decided, named as its record names it.
+pub(crate) fn would_deny_ids<'a>(decisions: impl IntoIterator<Item = &'a Decision>) -> Vec<String> {
+    let mut rules: Vec<String> = Vec::new();
+    for decision in decisions {
+        let Decision::Allow {
+            rule,
+            attribution,
+            would_deny: Some(_),
+            ..
+        } = decision
+        else {
+            continue;
+        };
+        let named = attribution
+            .first()
+            .map_or_else(|| rule.as_str().to_string(), policy_identifier);
+        if !rules.contains(&named) {
+            rules.push(named);
+        }
     }
+    rules
+}
+
+/// Which of `observations` decides the attempt: a real denial in the last leg stopped it, so that
+/// leg; otherwise the first denial log-only mode let through; otherwise the last verdict.
+fn deciding_index(observations: &[ObservedDecision]) -> Option<usize> {
+    let last = observations.len().checked_sub(1)?;
+    if !observations[last].decision.is_allow() {
+        return Some(last);
+    }
+    Some(
+        observations
+            .iter()
+            .position(|observed| observed.decision.would_deny().is_some())
+            .unwrap_or(last),
+    )
 }
 
 fn remote_mcp_decision(
@@ -540,6 +908,27 @@ fn remote_mcp_decision(
     refusal: Option<String>,
     observations: &[ObservedDecision],
 ) -> EffectiveDecision {
+    remote_mcp_record(frame, refusal, observations).with_would_deny(would_deny_ids(
+        observations.iter().map(|observed| &observed.decision),
+    ))
+}
+
+fn remote_mcp_record(
+    frame: &McpFrame<'_>,
+    refusal: Option<String>,
+    observations: &[ObservedDecision],
+) -> EffectiveDecision {
+    if refusal.is_none()
+        && let Some(flipped) = observations
+            .iter()
+            .find(|observed| observed.decision.would_deny().is_some())
+    {
+        return EffectiveDecision::from_policy(
+            &flipped.action,
+            &flipped.resource,
+            &flipped.decision,
+        );
+    }
     let last = observations.last();
     if refusal.is_none() {
         if matches!(
@@ -633,17 +1022,25 @@ fn mcp_resource(frame: &McpFrame<'_>) -> String {
 /// The box-owned sink for final policy enforcement point decisions.
 pub(crate) struct DecisionRecorder {
     collector: Option<Arc<Collector>>,
+    decisions: Option<Arc<super::decisions::PolicyDecisionSender>>,
     correlation: Option<telemetry::Correlation>,
+    /// Whether this run has recorded a denial that was not enforced, shared by every copy.
+    flipped: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(test)]
     recorded: Arc<std::sync::Mutex<Vec<EffectiveDecision>>>,
 }
 
 impl DecisionRecorder {
-    /// Bind effective decision recording to this box's collector.
-    pub(crate) fn over(collector: Arc<Collector>) -> Arc<Self> {
+    /// Bind effective decision recording to this box's collector and the caller's decision channel.
+    pub(crate) fn over(
+        collector: Arc<Collector>,
+        decisions: Option<super::decisions::PolicyDecisionSender>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             collector: Some(collector),
+            decisions: decisions.map(Arc::new),
             correlation: None,
+            flipped: Arc::default(),
             #[cfg(test)]
             recorded: Arc::new(std::sync::Mutex::new(Vec::new())),
         })
@@ -652,7 +1049,9 @@ impl DecisionRecorder {
     pub(crate) fn for_request(&self, correlation: telemetry::Correlation) -> Arc<Self> {
         Arc::new(Self {
             collector: self.collector.clone(),
+            decisions: self.decisions.clone(),
             correlation: Some(correlation),
+            flipped: Arc::clone(&self.flipped),
             #[cfg(test)]
             recorded: Arc::clone(&self.recorded),
         })
@@ -673,8 +1072,64 @@ impl DecisionRecorder {
         if let Ok(mut recorded) = self.recorded.lock() {
             recorded.push(decision.clone());
         }
+        let enforced = decision.enforced;
+        let mut record = decision.into_record();
+        // After the first denial Box let through, the run can drift from what enforcing would do.
+        if !enforced && !self.flipped.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            record = record.first_flip();
+        }
+        if let Some(decisions) = &self.decisions {
+            decisions.send(&record);
+        }
         if let Some(collector) = &self.collector {
-            collector.record(decision.into_record());
+            collector.record(record);
+        }
+    }
+
+    /// Whether any target takes tool-call records, so the box reads a remote reply only for one.
+    pub(crate) fn wants_tool_calls(&self) -> bool {
+        self.collector
+            .as_ref()
+            .is_some_and(|collector| collector.accepts(telemetry::Signal::McpToolCalls))
+    }
+
+    /// Record one decided MCP tool call, and return what records how it ends; `None` when no
+    /// target takes MCP tool calls.
+    ///
+    /// `arguments` is the call's JSON text, and text that does not parse records no field. The
+    /// returned record reuses `correlation`, so the call's two records join on every transport.
+    pub(crate) fn mcp_tool_called(
+        &self,
+        server: &str,
+        tool: &str,
+        arguments: &str,
+        correlation: telemetry::Correlation,
+    ) -> Option<McpToolCallRecord> {
+        if !self.wants_tool_calls() {
+            return None;
+        }
+        let collector = Arc::clone(self.collector.as_ref()?);
+        #[cfg(test)]
+        TOOL_CALLS_BUILT.with(|count| count.set(count.get() + 1));
+        let arguments = serde_json::from_str(arguments).unwrap_or(serde_json::Value::Null);
+        collector.mcp_tool_call(
+            telemetry::McpToolCall::called(server, tool, &arguments)
+                .correlated(correlation.clone()),
+        );
+        Some(McpToolCallRecord {
+            collector,
+            server: server.to_string(),
+            tool: tool.to_string(),
+            correlation,
+            open: true,
+        })
+    }
+
+    pub(crate) fn mcp_unmatched(&self, program: &str, arguments: &[String]) {
+        if let Some(collector) = &self.collector {
+            collector.mcp_unmatched(
+                telemetry::McpUnmatched::new(program, arguments).correlated(self.request_context()),
+            );
         }
     }
 
@@ -682,7 +1137,9 @@ impl DecisionRecorder {
     pub(crate) fn discarding() -> Arc<Self> {
         Arc::new(Self {
             collector: None,
+            decisions: None,
             correlation: None,
+            flipped: Arc::default(),
             recorded: Arc::new(std::sync::Mutex::new(Vec::new())),
         })
     }
@@ -723,13 +1180,29 @@ impl Emitter for EgressDecisionRecorder {
         .mcp(request.context("jsonrpc_request_id"))
         .request(Some(request.as_str()));
         let identity = EgressIdentity::emitted(&decision);
-        if let Some(mut effective) = PENDING_EGRESS_DECISION.with(|pending| {
+        if let Some((mut effective, tool_call)) = PENDING_EGRESS_DECISION.with(|pending| {
             let held = pending.borrow_mut().take()?;
             (held.verdict == decision.decision && held.identity.is(&identity))
-                .then_some(held.effective)
+                .then_some((held.effective, held.tool_call))
         }) {
-            effective.correlation = correlation;
+            effective.correlation = correlation.clone();
             effective.subject = Some(identity.subject());
+            // Every decided remote `tools/call` states its own arguments, allowed or refused, so a
+            // reader learns what was asked for and not only what was judged.
+            if let Some(call) = tool_call
+                && let Some(record) = self.recorder.mcp_tool_called(
+                    &call.server,
+                    &call.tool,
+                    &call.arguments,
+                    correlation,
+                )
+            {
+                // A permitted call is ended by its reply; a refused one never ran.
+                match (decision.decision, call.record.lock()) {
+                    (AuditDecision::Allow, Ok(mut slot)) => *slot = Some(record),
+                    _ => record.refused(),
+                }
+            }
             self.recorder.record(effective);
             return;
         }
@@ -783,18 +1256,31 @@ fn deny_reason(reason: &DenyReason) -> &'static str {
     }
 }
 
-/// Open this box's collector from its stored record.
+/// Open this box's collector from its stored record, with each target's secret read through
+/// `secrets`.
 pub(crate) fn open(
     layout: &crate::record::layout::BoxRoot,
     stored: &crate::record::config::Record,
+    secrets: &crate::run::secret_sources::TelemetrySecrets,
 ) -> Result<Arc<Collector>, BoxError> {
     let directory = layout.telemetry_directory();
     layout.create_child_directory(&directory)?;
 
-    let request =
-        crate::record::config::telemetry::config_for(&stored.box_id, &stored.telemetry, layout)?;
+    let mut request = crate::record::config::telemetry::config_for(
+        &stored.box_id,
+        &stored.telemetry,
+        layout,
+        &stored.declared_sources()?,
+        secrets.backend(),
+    )?;
+    if std::env::var_os(FAILURE_REPORT_VARIABLE).is_some_and(|value| !value.is_empty()) {
+        request = request.reporting_failures();
+    }
     Ok(Arc::new(telemetry::open(request)?))
 }
+
+/// The operator's variable that prints each failed telemetry batch to stderr with its full cause.
+const FAILURE_REPORT_VARIABLE: &str = "STRANDS_BOX_TELEMETRY_DEBUG";
 
 #[cfg(test)]
 mod tests {
@@ -803,6 +1289,321 @@ mod tests {
     use policy::{EgressPolicyInterceptor, GovernedBox, Policy, PolicyEngine, Principal};
     use std::path::PathBuf;
     use std::sync::Mutex;
+
+    /// A remote catalog that leaves a tool out is reported by the box, which takes the left-out
+    /// tools from the catalogs as it stages the list.
+    #[test]
+    fn a_remote_catalog_reports_the_tools_it_leaves_out() {
+        let history = tempfile::tempdir().expect("history directory");
+        let policy = Arc::new(
+            PolicyEngine::open_staged(
+                &policy::Operator::unanchored(),
+                vec![Policy {
+                    origin: PathBuf::from("left-out.dw"),
+                    text: r#"permit(principal, action == Box::Action::"mcp:call", resource);"#
+                        .to_string(),
+                }],
+                &history.path().join("dogwood.redb"),
+            )
+            .expect("the staged policy opens"),
+        );
+        let catalogs = Arc::new(policy::ToolCatalogs::new(
+            Arc::clone(&policy),
+            [("demo".to_string(), policy::McpServerKind::Http)],
+        ));
+        let inner = EgressPolicyInterceptor::into_handle_with_discovery(
+            policy,
+            Principal::agent(),
+            GovernedBox::assigned("test-box"),
+            vec![("mcp-fixture.demo".to_string(), "demo".to_string())],
+            Arc::clone(&catalogs),
+            Arc::new(|| {}),
+        );
+        let interceptor = EgressDecisionInterceptor::over_reporting(
+            inner,
+            DecisionRecorder::discarding(),
+            Arc::clone(&catalogs),
+        );
+        let body = serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": {"tools": [
+            {"name": "read", "inputSchema": {"type": "object"}},
+            {"name": "create_account", "inputSchema": {"type": "object",
+                "properties": {"account": {"$ref": "#/$defs/create-account"}},
+                "$defs": {"create-account": {"type": "object"}}}}
+        ]}})
+        .to_string();
+        interceptor
+            .stage_mcp_catalog(
+                "demo",
+                egress_gateway::McpListReply {
+                    session: None,
+                    cursor: None,
+                    body: body.as_bytes(),
+                },
+            )
+            .expect("the list stages without its unreadable tool");
+        assert_eq!(catalogs.require_listed("demo", "read"), Ok(()));
+        assert_eq!(
+            catalogs.require_listed("demo", "create_account"),
+            Err(policy::CatalogRefusal::NotListed)
+        );
+        assert!(
+            catalogs.take_omitted("demo").is_empty(),
+            "the box took the left-out tool to report it"
+        );
+    }
+
+    #[test]
+    fn a_request_recorder_sends_to_the_callers_channel() {
+        let (sender, receiver) = crate::policy_decisions(4);
+        let recorder = DecisionRecorder {
+            collector: None,
+            decisions: Some(Arc::new(sender)),
+            flipped: Arc::default(),
+            correlation: None,
+            recorded: Arc::new(Mutex::new(Vec::new())),
+        };
+        recorder
+            .for_request(telemetry::Correlation::current())
+            .record(EffectiveDecision::enforcement_deny(
+                r#"Box::Action::"net:connect""#,
+                "example.net:443",
+                "egress",
+                "refused",
+            ));
+        let decision = receiver
+            .try_recv()
+            .expect("the per-request recorder kept the channel");
+        assert_eq!(
+            (
+                decision.permitted,
+                decision.action.as_str(),
+                decision.rule.as_str(),
+                decision.cause.as_str()
+            ),
+            (false, "net:connect", "enforcement:egress", "enforcement")
+        );
+    }
+
+    /// **A native check log-only mode let through, in an operation the kernel refused overall, is
+    /// the gate's refusal that still names the rule in `would_deny`**, so a trial loses no rule and
+    /// no record says a log-only policy blocked something; a real permit is the gate's refusal.
+    #[test]
+    fn a_refused_native_check_keeps_the_rule_log_only_let_through() {
+        let flipped = connect_decision(
+            r#"permit(principal, action, resource);
+               @id("no-connect")
+               forbid(principal, action == Box::Action::"net:connect", resource);"#,
+            true,
+        );
+        let refused = EffectiveDecision::refused_check(
+            r#"Box::Action::"fs:write""#,
+            "/w/a",
+            &flipped,
+            "native-filesystem-policy",
+            "refused",
+        );
+        assert_eq!(refused.parts().3, EffectiveVerdict::Deny);
+        assert_eq!(
+            refused.cause(),
+            DecisionCause::Enforcement,
+            "the kernel refused it, not the log-only policy"
+        );
+        assert!(refused.enforced);
+        assert_eq!(
+            refused.would_deny,
+            ["no-connect"],
+            "the rule is still named"
+        );
+
+        let permit = connect_decision("permit(principal, action, resource);", false);
+        let gate = EffectiveDecision::refused_check(
+            r#"Box::Action::"fs:write""#,
+            "/w/a",
+            &permit,
+            "native-filesystem-policy",
+            "refused",
+        );
+        assert_eq!(gate.cause(), DecisionCause::Enforcement);
+    }
+
+    /// **A real block after a let-through leg names that leg's rule**, on a record Box applied: it
+    /// carries `would_deny` and no `enforced = false`, so a trial still finds the rule.
+    #[test]
+    fn a_real_block_after_a_let_through_leg_still_names_its_rule() {
+        let flipped = connect_decision(
+            r#"permit(principal, action, resource);
+               @id("no-connect")
+               forbid(principal, action == Box::Action::"net:connect", resource);"#,
+            true,
+        );
+        let capture = ObservationCapture::begin();
+        PolicyDecisionObserver.observed(r#"Box::Action::"fs:read""#, "/w/a", &flipped);
+        let deciding = capture.last().expect("a verdict was observed");
+        let blocked = EffectiveDecision::gate_deny(
+            r#"Box::Action::"fs:read""#,
+            "/w/a",
+            "floor",
+            "refused",
+            Some(&deciding),
+        );
+        assert!(blocked.enforced);
+        assert_eq!(blocked.would_deny, ["no-connect"]);
+        let record = blocked.into_record();
+        assert!(record.enforced());
+        assert_eq!(record.would_deny(), ["no-connect"]);
+    }
+
+    /// One `net:connect` decided by an engine over `policy`, in log-only mode when `log_only` holds.
+    ///
+    /// An empty `policy` stands for one that permits no connection, since an engine with no policy
+    /// at all never lets a denial through.
+    fn connect_decision(policy: &str, log_only: bool) -> Decision {
+        let history = tempfile::tempdir().expect("history directory");
+        let text = if policy.is_empty() {
+            r#"permit(principal, action == Box::Action::"fs:read", resource);"#
+        } else {
+            policy
+        };
+        let sources = vec![Policy {
+            origin: PathBuf::from("policy.dw"),
+            text: text.to_string(),
+        }];
+        let engine = PolicyEngine::open(sources, &history.path().join("dogwood.redb"))
+            .expect("policy opens");
+        let engine = if log_only { engine.log_only() } else { engine };
+        engine
+            .decide(
+                &GovernedBox::assigned("test-box"),
+                &Principal::agent(),
+                &policy::Request::Connect {
+                    host: "example.com",
+                    ip: None,
+                    port: 443,
+                },
+            )
+            .0
+    }
+
+    /// A denial log-only mode let through is recorded as the policy's denial, unenforced, and only
+    /// the run's first one is its first flip, across every per-request copy of the recorder.
+    #[test]
+    fn a_let_through_denial_is_recorded_unenforced_and_the_first_is_the_first_flip() {
+        let (sender, receiver) = crate::policy_decisions(8);
+        let recorder = DecisionRecorder {
+            collector: None,
+            decisions: Some(Arc::new(sender)),
+            flipped: Arc::default(),
+            correlation: None,
+            recorded: Arc::new(Mutex::new(Vec::new())),
+        };
+        let flipped = connect_decision("", true);
+        assert!(flipped.would_deny().is_some(), "{flipped:?}");
+        for _ in 0..2 {
+            recorder
+                .for_request(telemetry::Correlation::current())
+                .record(EffectiveDecision::from_policy(
+                    r#"Box::Action::"net:connect""#,
+                    "example.com:443",
+                    &flipped,
+                ));
+        }
+        recorder.record(EffectiveDecision::enforcement_deny(
+            r#"Box::Action::"net:connect""#,
+            "example.com:443",
+            "egress",
+            "refused",
+        ));
+        let decisions: Vec<_> = std::iter::from_fn(|| receiver.try_recv().ok()).collect();
+        let shape: Vec<_> = decisions
+            .iter()
+            .map(|decision| {
+                (
+                    decision.permitted,
+                    decision.cause.as_str(),
+                    decision.enforcement,
+                )
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                (
+                    false,
+                    "no_match",
+                    crate::DecisionEnforcement::LetThrough { first: true }
+                ),
+                (
+                    false,
+                    "no_match",
+                    crate::DecisionEnforcement::LetThrough { first: false }
+                ),
+                (false, "enforcement", crate::DecisionEnforcement::Applied),
+            ]
+        );
+    }
+
+    /// In log-only mode a denied leg does not stop the next, so the first leg log-only mode let
+    /// through decides the record, not the last permit.
+    #[test]
+    fn the_first_let_through_leg_decides_the_record() {
+        let permit = connect_decision("permit(principal, action, resource);", false);
+        let flipped = connect_decision("", true);
+        assert_eq!(permit.would_deny(), None);
+        let capture = ObservationCapture::begin();
+        for decision in [&permit, &flipped, &permit] {
+            PolicyDecisionObserver.observed(r#"Box::Action::"fs:read""#, "/w/a", decision);
+        }
+        let deciding = capture.last().expect("a verdict was observed");
+        assert_eq!(&deciding.decision, &flipped);
+
+        let capture = ObservationCapture::begin();
+        for decision in [&permit, &permit] {
+            PolicyDecisionObserver.observed(r#"Box::Action::"fs:read""#, "/w/a", decision);
+        }
+        assert_eq!(
+            capture.last().map(|observed| observed.decision),
+            Some(permit.clone()),
+            "with no let-through leg, the last verdict still decides"
+        );
+
+        // Every leg log-only mode let through is named, in order, on the deciding observation.
+        let forbidden = connect_decision(
+            r#"permit(principal, action, resource);
+               @id("no-connect")
+               forbid(principal, action == Box::Action::"net:connect", resource);"#,
+            true,
+        );
+        assert!(forbidden.would_deny().is_some(), "{forbidden:?}");
+        let capture = ObservationCapture::begin();
+        for decision in [&forbidden, &permit, &flipped] {
+            PolicyDecisionObserver.observed(r#"Box::Action::"fs:read""#, "/w/a", decision);
+        }
+        let deciding = capture.last().expect("a verdict was observed");
+        assert_eq!(deciding.would_deny, ["no-connect", "<default-deny>"]);
+        let record = EffectiveDecision::gate_permit(
+            r#"Box::Action::"fs:read""#,
+            "/w/a",
+            "shell",
+            Some(&deciding),
+        );
+        assert_eq!(record.would_deny, ["no-connect", "<default-deny>"]);
+
+        // A later leg's real denial stopped the attempt, so that denial decides the record.
+        let denied = connect_decision(
+            r#"permit(principal, action == Box::Action::"fs:read", resource);"#,
+            false,
+        );
+        assert!(!denied.is_allow(), "{denied:?}");
+        let capture = ObservationCapture::begin();
+        for decision in [&flipped, &denied] {
+            PolicyDecisionObserver.observed(r#"Box::Action::"fs:read""#, "/w/a", decision);
+        }
+        assert_eq!(
+            capture.last().map(|observed| observed.decision),
+            Some(denied),
+            "a real denial in the last leg is what stopped the attempt"
+        );
+    }
 
     #[test]
     fn empty_attribution_keeps_policy_denial_classes_distinct() {
@@ -958,8 +1759,8 @@ mod tests {
             Principal::agent(),
             GovernedBox::assigned("test-box"),
         );
-        let interceptor = EgressDecisionInterceptor::over(policy);
         let recorder = DecisionRecorder::discarding();
+        let interceptor = EgressDecisionInterceptor::over(policy, Arc::clone(&recorder));
         let emitter = EgressDecisionRecorder::over(Arc::clone(&recorder));
 
         let permit = interceptor
@@ -1049,9 +1850,12 @@ mod tests {
     #[test]
     fn raw_verdict_capture_is_scoped_to_decided_egress_attempts() {
         let observed = Arc::new(Mutex::new(Vec::new()));
-        let interceptor = EgressDecisionInterceptor::over(Arc::new(CaptureProbe {
-            observed: Arc::clone(&observed),
-        }));
+        let interceptor = EgressDecisionInterceptor::over(
+            Arc::new(CaptureProbe {
+                observed: Arc::clone(&observed),
+            }),
+            DecisionRecorder::discarding(),
+        );
 
         interceptor
             .intercept(&EgressEffectAttempt::Connect {
@@ -1070,6 +1874,7 @@ mod tests {
                 path: "/",
                 body_bytes: 0,
                 intercepted: true,
+                websocket: false,
                 mcp: None,
             })
             .expect("ordinary HTTP is admitted")
@@ -1120,12 +1925,15 @@ mod tests {
         )
         .expect("policy opens")
         .observed_by(Arc::new(PolicyDecisionObserver));
-        let interceptor = EgressDecisionInterceptor::over(EgressPolicyInterceptor::into_handle(
-            Arc::new(policy),
-            Principal::agent(),
-            GovernedBox::assigned("test-box"),
-        ));
         let recorder = DecisionRecorder::discarding();
+        let interceptor = EgressDecisionInterceptor::over(
+            EgressPolicyInterceptor::into_handle(
+                Arc::new(policy),
+                Principal::agent(),
+                GovernedBox::assigned("test-box"),
+            ),
+            Arc::clone(&recorder),
+        );
         let emitter = EgressDecisionRecorder::over(Arc::clone(&recorder));
 
         interceptor
@@ -1156,6 +1964,7 @@ mod tests {
                 path: "/v1/messages",
                 body_bytes: 0,
                 intercepted: true,
+                websocket: false,
                 mcp: None,
             })
             .err()
@@ -1169,9 +1978,31 @@ mod tests {
             reason: refusal.to_string(),
             correlation: RequestId::new("request"),
         });
+        let handshake = interceptor
+            .intercept(&EgressEffectAttempt::HttpRequest {
+                host: "api.example.com",
+                port: 443,
+                method: "GET",
+                path: "/v1/realtime",
+                body_bytes: 0,
+                intercepted: true,
+                websocket: true,
+                mcp: None,
+            })
+            .err()
+            .expect("no permit names websocket:connect");
+        emitter.emit(EgressDecision {
+            host: "api.example.com".to_string(),
+            port: 443,
+            method: "GET".to_string(),
+            path: "/v1/realtime".to_string(),
+            decision: AuditDecision::Deny,
+            reason: handshake.to_string(),
+            correlation: RequestId::new("handshake"),
+        });
 
         let recorded = recorder.recorded();
-        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded.len(), 3);
 
         let (action, resource, rule, verdict, reason) = recorded[0].parts();
         assert_eq!(action, r#"Box::Action::"net:connect""#);
@@ -1200,6 +2031,177 @@ mod tests {
         assert_eq!(verdict, EffectiveVerdict::Deny);
         assert_eq!(reason, Some("no permit matched"));
         assert_eq!(recorded[1].cause(), DecisionCause::NoMatch);
+
+        let (action, resource, _, verdict, _) = recorded[2].parts();
+        assert_eq!(action, r#"Box::Action::"websocket:connect""#);
+        assert_eq!(resource, "api.example.com:443/v1/realtime");
+        assert_eq!(verdict, EffectiveVerdict::Deny);
+    }
+
+    /// **In log-only mode the gateway sends a request the policy denies, and the record keeps the
+    /// denial.** The request leg is permitted to the gateway, so it emits an allow, and the record
+    /// still says `deny`, unenforced, with the policy's own class.
+    #[test]
+    fn a_log_only_request_leg_goes_ahead_and_records_the_denial() {
+        let history = tempfile::tempdir().expect("history directory");
+        let policy = PolicyEngine::open(
+            vec![Policy {
+                origin: PathBuf::from("policy.dw"),
+                text: r#"permit(principal, action == Box::Action::"net:connect", resource);"#
+                    .to_string(),
+            }],
+            &history.path().join("dogwood.redb"),
+        )
+        .expect("policy opens")
+        .observed_by(Arc::new(PolicyDecisionObserver))
+        .log_only();
+        let recorder = DecisionRecorder::discarding();
+        let interceptor = EgressDecisionInterceptor::over(
+            EgressPolicyInterceptor::into_handle(
+                Arc::new(policy),
+                Principal::agent(),
+                GovernedBox::assigned("test-box"),
+            ),
+            Arc::clone(&recorder),
+        );
+        let emitter = EgressDecisionRecorder::over(Arc::clone(&recorder));
+
+        interceptor
+            .intercept(&EgressEffectAttempt::HttpRequest {
+                host: "api.example.com",
+                port: 443,
+                method: "DELETE",
+                path: "/v1/items/7",
+                body_bytes: 0,
+                intercepted: true,
+                websocket: false,
+                mcp: None,
+            })
+            .expect("log-only mode lets the request through")
+            .mark_indeterminate();
+        emitter.emit(EgressDecision {
+            host: "api.example.com".to_string(),
+            port: 443,
+            method: "DELETE".to_string(),
+            path: "/v1/items/7".to_string(),
+            decision: AuditDecision::Allow,
+            reason: String::new(),
+            correlation: RequestId::new("request"),
+        });
+
+        let recorded = recorder.recorded();
+        let [request] = recorded.as_slice() else {
+            panic!("one decision: {recorded:?}");
+        };
+        let (action, _, _, verdict, reason) = request.parts();
+        assert_eq!(action, r#"Box::Action::"http:request""#);
+        assert_eq!(verdict, EffectiveVerdict::Deny);
+        assert_eq!(reason, Some("no permit matched"));
+        assert_eq!(request.cause(), DecisionCause::NoMatch);
+        assert!(
+            !request.enforced,
+            "the gateway sent it, so the denial was not enforced"
+        );
+    }
+
+    /// **In log-only mode the gateway completes a WebSocket handshake the policy denies, and the
+    /// record keeps the denial as `websocket:connect`, unenforced**, the same as a request leg.
+    #[test]
+    fn a_log_only_websocket_handshake_goes_ahead_and_records_the_denial() {
+        let history = tempfile::tempdir().expect("history directory");
+        let policy = PolicyEngine::open(
+            vec![Policy {
+                origin: PathBuf::from("policy.dw"),
+                text: r#"permit(principal, action == Box::Action::"net:connect", resource);
+@id("no-realtime")
+forbid(principal, action == Box::Action::"websocket:connect", resource);"#
+                    .to_string(),
+            }],
+            &history.path().join("dogwood.redb"),
+        )
+        .expect("policy opens")
+        .observed_by(Arc::new(PolicyDecisionObserver))
+        .log_only();
+        let recorder = DecisionRecorder::discarding();
+        let interceptor = EgressDecisionInterceptor::over(
+            EgressPolicyInterceptor::into_handle(
+                Arc::new(policy),
+                Principal::agent(),
+                GovernedBox::assigned("test-box"),
+            ),
+            Arc::clone(&recorder),
+        );
+        let emitter = EgressDecisionRecorder::over(Arc::clone(&recorder));
+
+        interceptor
+            .intercept(&EgressEffectAttempt::HttpRequest {
+                host: "api.example.com",
+                port: 443,
+                method: "GET",
+                path: "/v1/realtime",
+                body_bytes: 0,
+                intercepted: true,
+                websocket: true,
+                mcp: None,
+            })
+            .expect("log-only mode lets the handshake through")
+            .mark_indeterminate();
+        emitter.emit(EgressDecision {
+            host: "api.example.com".to_string(),
+            port: 443,
+            method: "GET".to_string(),
+            path: "/v1/realtime".to_string(),
+            decision: AuditDecision::Allow,
+            reason: String::new(),
+            correlation: RequestId::new("handshake"),
+        });
+
+        let recorded = recorder.recorded();
+        let [handshake] = recorded.as_slice() else {
+            panic!("one decision: {recorded:?}");
+        };
+        let (action, resource, _, verdict, _) = handshake.parts();
+        assert_eq!(action, r#"Box::Action::"websocket:connect""#);
+        assert_eq!(resource, "api.example.com:443/v1/realtime");
+        assert_eq!(verdict, EffectiveVerdict::Deny);
+        assert_eq!(handshake.cause(), DecisionCause::Forbidden);
+        assert!(
+            !handshake.enforced,
+            "the gateway completed it, so the denial was not enforced"
+        );
+        assert_eq!(handshake.would_deny, ["no-realtime"]);
+    }
+
+    /// **Over http, the first gate log-only mode let through is what the record keeps**, not the
+    /// per-tool permit after it.
+    #[test]
+    fn a_remote_call_records_its_first_let_through_gate() {
+        let flipped = connect_decision("", true);
+        let permit = connect_decision("permit(principal, action, resource);", false);
+        let observed = |action: &str, decision: &Decision| ObservedDecision {
+            action: action.to_string(),
+            resource: "demo/add".to_string(),
+            decision: decision.clone(),
+            would_deny: Vec::new(),
+        };
+        let effective = remote_mcp_decision(
+            &McpFrame::ToolCall {
+                server: "demo",
+                tool: "add",
+                arguments: "{}",
+            },
+            None,
+            &[
+                observed(r#"Box::Action::"http:request""#, &permit),
+                observed(r#"Box::Action::"mcp:call""#, &flipped),
+                observed(r#"demo::Action::"add""#, &permit),
+            ],
+        );
+        let (action, _, _, verdict, _) = effective.parts();
+        assert_eq!(action, r#"Box::Action::"mcp:call""#);
+        assert_eq!(verdict, EffectiveVerdict::Deny);
+        assert_eq!(effective.cause(), DecisionCause::NoMatch);
+        assert!(!effective.enforced);
     }
 
     /// **One exchange's verdict never reaches another exchange's record.** The captured verdict is
@@ -1217,12 +2219,15 @@ mod tests {
         )
         .expect("policy opens")
         .observed_by(Arc::new(PolicyDecisionObserver));
-        let interceptor = EgressDecisionInterceptor::over(EgressPolicyInterceptor::into_handle(
-            Arc::new(policy),
-            Principal::agent(),
-            GovernedBox::assigned("test-box"),
-        ));
         let recorder = DecisionRecorder::discarding();
+        let interceptor = EgressDecisionInterceptor::over(
+            EgressPolicyInterceptor::into_handle(
+                Arc::new(policy),
+                Principal::agent(),
+                GovernedBox::assigned("test-box"),
+            ),
+            Arc::clone(&recorder),
+        );
         let emitter = EgressDecisionRecorder::over(Arc::clone(&recorder));
 
         // Intercepted: one request to `first.example`. Emitted: a different exchange every way it
@@ -1234,6 +2239,7 @@ mod tests {
             path,
             body_bytes: 0,
             intercepted: true,
+            websocket: false,
             mcp: None,
         };
         let emitted = |host: &str, port, method: &str, path: &str| EgressDecision {
@@ -1331,6 +2337,7 @@ mod tests {
             action: r#"Box::Action::"fs:read""#.to_string(),
             resource: "~/secret".to_string(),
             decision: decision.clone(),
+            would_deny: Vec::new(),
         };
 
         // A floor denial over a policy permit.
@@ -1407,6 +2414,327 @@ mod tests {
         assert_eq!(empty, rule);
     }
 
+    /// A recorder over a real collector writing tool-call records to `path`, or over a target
+    /// taking no tool calls.
+    fn tool_call_recorder(
+        path: Option<&std::path::Path>,
+    ) -> (Arc<Collector>, Arc<DecisionRecorder>) {
+        let mut config = telemetry::TelemetryConfig::for_box("demo");
+        if let Some(path) = path {
+            config = config.with_target(
+                telemetry::Target::new(
+                    telemetry::TargetKind::File,
+                    path.to_string_lossy().to_string(),
+                )
+                .receiving(vec![telemetry::Signal::McpToolCalls]),
+            );
+        } else {
+            config = config.with_target(
+                telemetry::Target::new(telemetry::TargetKind::File, "/dev/null".to_string())
+                    .receiving(vec![telemetry::Signal::PolicyDenied]),
+            );
+        }
+        let collector = Arc::new(telemetry::open(config).expect("open the collector"));
+        let recorder = DecisionRecorder::over(Arc::clone(&collector), None);
+        (collector, recorder)
+    }
+
+    /// A remote call admitted and its decision emitted, as the gateway does before it sends.
+    fn admitted(recorder: Arc<DecisionRecorder>) -> Box<dyn EgressEffectPermit> {
+        let permit = capture_probe(Arc::clone(&recorder))
+            .intercept(&remote_tool_attempt(r#"{"a":1}"#))
+            .expect("the call is admitted");
+        EgressDecisionRecorder::over(recorder).emit(remote_tool_emission(AuditDecision::Allow, ""));
+        permit
+    }
+
+    /// A tool-call record that no path ends records one `indeterminate` completion when it drops,
+    /// and a refused one records none, so a missed path loses no record.
+    #[tokio::test]
+    async fn an_unended_tool_call_records_indeterminate_and_a_refused_one_records_nothing() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("tools.jsonl");
+        let (collector, recorder) = tool_call_recorder(Some(&path));
+        let joined = |id: &str| telemetry::Correlation::from_headers(None, None).mcp(Some(id));
+        drop(recorder.mcp_tool_called("demo", "add", r#"{"a":1}"#, joined("dropped")));
+        recorder
+            .mcp_tool_called("demo", "add", r#"{"a":2}"#, joined("refused"))
+            .expect("a target takes tool calls")
+            .refused();
+        recorder
+            .mcp_tool_called("demo", "add", r#"{"a":3}"#, joined("ended"))
+            .expect("a target takes tool calls")
+            .completed(policy::McpReply::Result, None);
+        collector.drained().await;
+
+        let text = std::fs::read_to_string(&path).expect("the tool-call records");
+        let completions: Vec<(String, String)> = text
+            .lines()
+            .flat_map(|line| {
+                let request: serde_json::Value = serde_json::from_str(line).expect("json");
+                request["resourceLogs"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|resource| resource["scopeLogs"].as_array().into_iter().flatten())
+                    .flat_map(|scope| scope["logRecords"].as_array().into_iter().flatten())
+                    .filter(|record| record["eventName"] == "strands.box.mcp.tool.completion")
+                    .map(|record| {
+                        let value = |key: &str| {
+                            record["attributes"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .find(|attribute| attribute["key"] == key)
+                                .and_then(|attribute| attribute["value"]["stringValue"].as_str())
+                                .unwrap_or_default()
+                                .to_string()
+                        };
+                        (
+                            value("jsonrpc.request.id"),
+                            value("strands.box.mcp.tool.reply"),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(
+            completions.len(),
+            2,
+            "the dropped and the ended call each end once; the refused one never ran: {text}"
+        );
+        assert!(
+            completions.contains(&("dropped".to_string(), "indeterminate".to_string())),
+            "{completions:?}"
+        );
+        assert!(
+            completions.contains(&("ended".to_string(), "result".to_string())),
+            "{completions:?}"
+        );
+    }
+
+    /// Over http, a permitted call is ended by its reply, and the completion carries the call's
+    /// own correlation rather than one rebuilt from the reply.
+    #[tokio::test]
+    async fn a_remote_call_is_ended_by_its_reply_with_the_calls_own_correlation() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("tools.jsonl");
+        let (collector, recorder) = tool_call_recorder(Some(&path));
+        let mut permit = admitted(recorder);
+        permit
+            .reply_observer(Some("1"))
+            .expect("a target takes tool calls, so the box reads the reply")
+            .finished(br#"{"jsonrpc":"2.0","id":1,"result":{"content":[]}}"#);
+        collector.drained().await;
+
+        let text = std::fs::read_to_string(&path).expect("the tool-call records");
+        assert_eq!(
+            text.matches("strands.box.mcp.tool.call").count(),
+            1,
+            "{text}"
+        );
+        assert_eq!(
+            text.matches("strands.box.mcp.tool.completion").count(),
+            1,
+            "{text}"
+        );
+        assert_eq!(
+            text.matches(r#""stringValue":"remote-tool""#).count(),
+            2,
+            "the completion carries the call's own request id: {text}"
+        );
+    }
+
+    fn capture_probe(recorder: Arc<DecisionRecorder>) -> Arc<dyn EgressEffectInterceptor> {
+        EgressDecisionInterceptor::over(
+            Arc::new(CaptureProbe {
+                observed: Arc::new(Mutex::new(Vec::new())),
+            }),
+            recorder,
+        )
+    }
+
+    /// A permit whose policy observer reads the reply, as a per-tool rule's does.
+    struct ObservedProbe;
+
+    impl EgressEffectInterceptor for ObservedProbe {
+        fn intercept(
+            &self,
+            _effect: &EgressEffectAttempt<'_>,
+        ) -> io::Result<Box<dyn EgressEffectPermit>> {
+            Ok(Box::new(ObservedPermit))
+        }
+    }
+
+    struct ObservedPermit;
+
+    impl EgressEffectPermit for ObservedPermit {
+        fn record_outcome(
+            self: Box<Self>,
+            _outcome: egress_gateway::EffectOutcome,
+        ) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn mark_indeterminate(self: Box<Self>) {}
+
+        fn reply_observer(
+            &mut self,
+            _request_id: Option<&str>,
+        ) -> Option<Box<dyn egress_gateway::ReplyObserver>> {
+            Some(Box::new(SilentObserver))
+        }
+    }
+
+    struct SilentObserver;
+
+    impl egress_gateway::ReplyObserver for SilentObserver {
+        fn finished(self: Box<Self>, _reply: &[u8]) {}
+
+        fn abandoned(self: Box<Self>) {}
+    }
+
+    /// With no target taking tool calls, the box wraps no permit, even one whose policy observer
+    /// reads the reply: no tool-call record would be written, so the box does no work for it.
+    #[tokio::test]
+    async fn no_permit_is_wrapped_when_no_target_takes_tool_calls() {
+        let wrapped = |recorder: Arc<DecisionRecorder>| {
+            let before = OBSERVING_PERMITS.with(std::cell::Cell::get);
+            EgressDecisionInterceptor::over(Arc::new(ObservedProbe), recorder)
+                .intercept(&remote_tool_attempt(r#"{"a":1}"#))
+                .expect("the call is admitted");
+            OBSERVING_PERMITS.with(std::cell::Cell::get) - before
+        };
+        let (_none, nobody) = tool_call_recorder(None);
+        assert_eq!(
+            wrapped(nobody),
+            0,
+            "nobody takes tool calls, so nothing is wrapped"
+        );
+
+        // The paired positive, so the count above cannot pass on a wrap nothing counts.
+        let directory = tempfile::tempdir().expect("tempdir");
+        let (_some, somebody) = tool_call_recorder(Some(&directory.path().join("t.jsonl")));
+        assert_eq!(
+            wrapped(somebody),
+            1,
+            "a target takes tool calls, so the call is wrapped"
+        );
+    }
+
+    /// With no target taking tool calls, the box builds no tool-call record: neither a call nor a
+    /// completion, and over http it copies no call's arguments.
+    #[tokio::test]
+    async fn no_tool_call_record_is_built_when_no_target_takes_tool_calls() {
+        let built = |recorder: &Arc<DecisionRecorder>| {
+            let before = TOOL_CALLS_BUILT.with(std::cell::Cell::get);
+            if let Some(record) = recorder.mcp_tool_called(
+                "demo",
+                "add",
+                r#"{"a":1}"#,
+                telemetry::Correlation::current(),
+            ) {
+                record.completed(
+                    policy::McpReply::Result,
+                    Some(&serde_json::json!({"sum": 1})),
+                );
+            }
+            TOOL_CALLS_BUILT.with(std::cell::Cell::get) - before
+        };
+        let (_none, nobody) = tool_call_recorder(None);
+        assert_eq!(
+            built(&nobody),
+            0,
+            "nobody takes tool calls, so nothing is built"
+        );
+        let directory = tempfile::tempdir().expect("tempdir");
+        let (_some, somebody) = tool_call_recorder(Some(&directory.path().join("t.jsonl")));
+        assert_eq!(
+            built(&somebody),
+            2,
+            "a target takes tool calls, so both are built"
+        );
+
+        // Over http, the call's arguments are not copied for a box whose targets take none.
+        EgressDecisionInterceptor::over(Arc::new(ObservedProbe), nobody)
+            .intercept(&remote_tool_attempt(r#"{"a":1}"#))
+            .expect("the call is admitted");
+        let copied = PENDING_EGRESS_DECISION.with(|pending| {
+            pending
+                .borrow()
+                .as_ref()
+                .is_some_and(|pending| pending.tool_call.is_some())
+        });
+        assert!(!copied, "no tool call is held for a box that records none");
+    }
+
+    /// With a target taking tool calls, the box reads the reply even when the policy does not,
+    /// and that target receives the tool's `structuredContent` in clear text.
+    #[tokio::test]
+    async fn a_reply_is_read_when_a_target_takes_tool_calls() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("tools.jsonl");
+        let (collector, recorder) = tool_call_recorder(Some(&path));
+        let mut permit = admitted(recorder);
+        let observer = permit
+            .reply_observer(Some("1"))
+            .expect("a target takes tool calls, so the box reads the reply");
+        observer.finished(
+            br#"{"jsonrpc":"2.0","id":1,"result":{"content":[],"structuredContent":{"sum":"raw-sum-77"}}}"#,
+        );
+        collector.drained().await;
+        let text = std::fs::read_to_string(&path).expect("the tool-call records");
+        assert!(text.contains("strands.box.mcp.tool.completion"), "{text}");
+        assert!(
+            text.contains("raw-sum-77"),
+            "the output arrives in clear text: {text}"
+        );
+    }
+
+    /// With no policy observer, the box's own observer finishes at the reply, so a stream the
+    /// server holds open releases its copy at the answer rather than at the end.
+    #[tokio::test]
+    async fn the_box_observer_finishes_at_the_reply_on_a_held_open_stream() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("tools.jsonl");
+        let (collector, recorder) = tool_call_recorder(Some(&path));
+        let mut permit = admitted(recorder);
+        let mut observer = permit
+            .reply_observer(Some("1"))
+            .expect("a target takes tool calls, so the box observes the reply");
+        let progress = b"data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n";
+        assert!(!observer.complete(progress), "progress is not the reply");
+        let replied = [
+            &progress[..],
+            b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[]}}\n\n",
+        ]
+        .concat();
+        assert!(observer.complete(&replied), "the reply has arrived");
+        observer.finished(&replied);
+        collector.drained().await;
+        let text = std::fs::read_to_string(&path).expect("the tool-call records");
+        assert!(text.contains("strands.box.mcp.tool.completion"), "{text}");
+        assert!(text.contains(r#""stringValue":"result""#), "{text}");
+    }
+
+    /// A reply the gateway never read still ends the call, as `indeterminate`, once.
+    #[tokio::test]
+    async fn an_observer_dropped_before_its_reply_records_one_indeterminate_completion() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("tools.jsonl");
+        let (collector, recorder) = tool_call_recorder(Some(&path));
+        let mut permit = admitted(recorder);
+        drop(permit.reply_observer(Some("1")).expect("an observer"));
+        collector.drained().await;
+        let text = std::fs::read_to_string(&path).expect("the tool-call records");
+        assert_eq!(
+            text.matches("strands.box.mcp.tool.completion").count(),
+            1,
+            "{text}"
+        );
+        assert!(text.contains(r#""stringValue":"indeterminate""#), "{text}");
+    }
+
     struct CaptureProbe {
         observed: Arc<Mutex<Vec<bool>>>,
     }
@@ -1445,6 +2773,7 @@ mod tests {
             path: "/mcp",
             body_bytes: arguments.len(),
             intercepted: false,
+            websocket: false,
             mcp: Some(McpFrame::ToolCall {
                 server: "demo",
                 tool: "add",

@@ -103,7 +103,7 @@ pub enum FsAccess {
 pub enum FsOperation {
     /// Open to read file content.
     ReadContent,
-    /// Open to write file content, including an open that creates or truncates.
+    /// Write file content, including an open that creates or truncates, or set a file's times.
     WriteContent,
     /// Read attributes without reading content, following a final symlink or not.
     ReadMetadata,
@@ -228,6 +228,8 @@ pub enum Request<'a> {
         body_bytes: usize,
         /// Whether the request was seen through TLS interception (vs. tunneled).
         intercepted: bool,
+        /// Whether this is a WebSocket handshake, which `websocket:connect` decides.
+        websocket: bool,
     },
     /// One MCP request, with per-tool actions for `tools/call` and `mcp:call` for other methods.
     McpCall {

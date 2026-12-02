@@ -38,7 +38,7 @@ fn an_interrupted_first_record_write_leaves_the_directory_recoverable() {
             "opening must retain the exact interrupted record state"
         );
         opened
-            .settle_identity()
+            .settle_identity(None)
             .expect("the recovered directory receives an identity");
         let record = record_for(&opened);
         opened
@@ -91,7 +91,7 @@ fn an_interrupted_record_does_not_commit_its_identity() {
     });
     assert!(!opened.is_configured());
     opened
-        .settle_identity()
+        .settle_identity(None)
         .expect("the retry receives an uncommitted identity");
     assert_ne!(opened.box_id(), expected);
     let retried = opened.box_id().to_string();
@@ -134,7 +134,7 @@ fn a_crash_after_mode_change_does_not_commit_the_record() {
     });
     assert!(!opened.is_configured());
     opened
-        .settle_identity()
+        .settle_identity(None)
         .expect("the retry receives a new identity");
     assert_ne!(opened.box_id(), uncommitted);
 }
@@ -166,7 +166,7 @@ fn a_crash_during_commit_staging_leaves_first_use_recoverable() {
     });
     assert!(!opened.is_configured());
     opened
-        .settle_identity()
+        .settle_identity(None)
         .expect("the retry receives a new identity");
     let record = record_for(&opened);
     opened
@@ -194,7 +194,7 @@ fn a_record_replaced_during_commit_is_refused_when_reopened() {
     let mut opened = with_operator_home(operator_home.path(), || {
         BoxRoot::open_directory(&root).expect("empty first use opens")
     });
-    opened.settle_identity().expect("box identity");
+    opened.settle_identity(None).expect("box identity");
     let record = record_for(&opened);
     let private = opened
         .create_first_use_private()
@@ -271,13 +271,14 @@ fn a_crash_after_refresh_commit_completes_the_record_install_on_open() {
     let mut opened = with_operator_home(operator_home.path(), || {
         BoxRoot::open_directory(&root).expect("empty box opens")
     });
-    opened.settle_identity().expect("box identity");
+    opened.settle_identity(None).expect("box identity");
     let initial = record_for(&opened);
     opened
         .initialize_first_use(&initial)
         .expect("first use completes");
     let mut updated = initial;
     updated.agent = Some(crate::record::config::process::ProcessSpec {
+        file_watching: false,
         native_filesystem_policy: None,
         command: vec!["/bin/sh".to_string()],
         workspace: None,
@@ -285,6 +286,7 @@ fn a_crash_after_refresh_commit_completes_the_record_install_on_open() {
         filesystem: Default::default(),
         network: None,
         grammar: None,
+        ingress: Vec::new(),
     });
     let updated_text = updated.to_toml().expect("updated record");
 

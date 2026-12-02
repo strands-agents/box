@@ -131,6 +131,7 @@ struct AgentTable {
     metadata: Vec<String>,
     exec: Vec<String>,
     deny: Vec<String>,
+    deny_write: Vec<String>,
     env: Vec<(String, String)>,
 }
 
@@ -145,6 +146,8 @@ pub struct Request {
     policy: PathBuf,
     /// Extra tables appended after `[agent]`: `[egress.*]`, `[mcp.*]`, `[tool.*]`, `[telemetry.*]`.
     config_body: Option<String>,
+    /// Raw `box.toml` lines written before `[agent]`, such as `monty = false`.
+    top_level: Vec<String>,
     /// What the creating run should see in its environment.
     ///
     /// Carried rather than set on this process: an `env://` locator dereferences in
@@ -154,6 +157,8 @@ pub struct Request {
     agent: AgentTable,
     /// Whether the fixture declares an agent home at all.
     with_agent_home: bool,
+    /// Whether the policy's verdicts apply in log-only mode.
+    log_only: bool,
 }
 
 /// A host path as a rule reads it: `~/<relative>` when it is under `home`.
@@ -257,9 +262,11 @@ impl Request {
             name: format!("{name}-{}", std::process::id()),
             policy: PathBuf::new(),
             config_body: None,
+            top_level: Vec::new(),
             environment: Vec::new(),
             agent: AgentTable::default(),
             with_agent_home: true,
+            log_only: false,
         }
     }
 
@@ -294,6 +301,7 @@ impl Request {
             "metadata" => self.agent.metadata.extend(entries),
             "exec" => self.agent.exec.extend(entries),
             "deny" => self.agent.deny.extend(entries),
+            "deny_write" => self.agent.deny_write.extend(entries),
             other => panic!("{other} is not a filesystem list"),
         }
         self
@@ -313,9 +321,27 @@ impl Request {
         self
     }
 
+    /// Add one top-level `box.toml` line, such as `monty = false`. It goes before `[agent]`,
+    /// because a key written after a table header belongs to that table.
+    pub fn top_level(mut self, line: &str) -> Self {
+        self.top_level.push(line.to_string());
+        self
+    }
+
     /// The operator home, so a test can plant a file the run will read.
     pub fn operator_home(&self) -> &Path {
         &self.operator_home
+    }
+
+    /// The workspace's host path, so a test can plant a file before the box exists.
+    pub fn workspace(&self) -> PathBuf {
+        self.operator_home.join("workspace")
+    }
+
+    /// Apply the policy in log-only mode, through the `policy` key's table form.
+    pub fn log_only(mut self) -> Self {
+        self.log_only = true;
+        self
     }
 
     /// Set a variable in the environment the creating run runs with.
@@ -333,7 +359,15 @@ impl Request {
             quoted(&root.display().to_string())
         );
         if !self.policy.as_os_str().is_empty() {
-            toml.push_str("policy = \"policy.dw\"\n");
+            if self.log_only {
+                toml.push_str("policy = { source = \"policy.dw\", enforcement = \"log_only\" }\n");
+            } else {
+                toml.push_str("policy = \"policy.dw\"\n");
+            }
+        }
+        for line in &self.top_level {
+            toml.push_str(line);
+            toml.push('\n');
         }
         toml.push_str(&format!(
             "\n[agent]\ncommand = {{command}}\nworkspace = {}\n",
@@ -357,7 +391,7 @@ impl Request {
                 .collect();
             toml.push_str(&format!("env = {{ {} }}\n", pairs.join(", ")));
         }
-        let lists: [(&str, &[String]); 8] = [
+        let lists: [(&str, &[String]); 9] = [
             ("read", &table.read),
             ("write", &table.write),
             ("read_file", &table.read_file),
@@ -366,6 +400,7 @@ impl Request {
             ("metadata", &table.metadata),
             ("exec", &table.exec),
             ("deny", &table.deny),
+            ("deny_write", &table.deny_write),
         ];
         if lists.iter().any(|(_, entries)| !entries.is_empty()) {
             toml.push_str("\n[agent.filesystem]\n");

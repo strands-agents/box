@@ -448,27 +448,50 @@ impl BoxRoot {
         Ok(private)
     }
 
-    /// Read the existing identity, or generate one for first use.
-    pub(crate) fn settle_identity(&mut self) -> Result<(), BoxError> {
+    /// Read the existing identity, or take `supplied` or a generated one for first use.
+    ///
+    /// Refuses a `supplied` identity that is malformed or that differs from the stored one.
+    pub(crate) fn settle_identity(&mut self, supplied: Option<&str>) -> Result<(), BoxError> {
+        if let Some(identity) = supplied
+            && !crate::record::config::valid_box_identity(identity)
+        {
+            return Err(ConfigError::SuppliedIdentity {
+                found: identity.to_string(),
+            }
+            .into());
+        }
         self.verify_identity()?;
         if self.configured {
-            return Ok(());
+            return self.match_supplied_identity(supplied);
         }
         if self.root_handle.is_some() {
             if self.name.is_empty() {
-                self.name = new_box_identity()?;
+                self.name = first_use_identity(supplied)?;
             }
+            self.match_supplied_identity(supplied)?;
             return self.verify_identity();
         }
         let path = self.record();
         match std::fs::read_to_string(&path) {
             Ok(text) => self.name = Record::parse(&text, &path)?.box_id,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                self.name = new_box_identity()?;
+                self.name = first_use_identity(supplied)?;
             }
             Err(source) => return Err(ConfigError::Read { path, source }.into()),
         }
+        self.match_supplied_identity(supplied)?;
         self.verify_identity()
+    }
+
+    fn match_supplied_identity(&self, supplied: Option<&str>) -> Result<(), BoxError> {
+        match supplied {
+            Some(identity) if identity != self.name => Err(ConfigError::IdentityMismatch {
+                stored: self.name.clone(),
+                supplied: identity.to_string(),
+            }
+            .into()),
+            _ => Ok(()),
+        }
     }
 
     pub(crate) fn is_configured(&self) -> bool {
@@ -1295,6 +1318,13 @@ impl BoxRoot {
     }
 }
 
+fn first_use_identity(supplied: Option<&str>) -> Result<String, BoxError> {
+    match supplied {
+        Some(identity) => Ok(identity.to_string()),
+        None => new_box_identity(),
+    }
+}
+
 fn new_box_identity() -> Result<String, BoxError> {
     let mut bytes = [0_u8; 8];
     std::fs::File::open("/dev/urandom")
@@ -2091,7 +2121,7 @@ fn first_use_contents(
 }
 
 fn no_valid_private_record(root: &Path) -> BoxError {
-    LayoutError::UnsafeDirectory {
+    LayoutError::NotThisBox {
         path: root.to_path_buf(),
         reason: "it is not empty and contains no valid private record".to_string(),
     }
@@ -2099,7 +2129,7 @@ fn no_valid_private_record(root: &Path) -> BoxError {
 }
 
 fn record_identity_mismatch(root: &Path, stored: &str, found: &str) -> BoxError {
-    LayoutError::UnsafeDirectory {
+    LayoutError::NotThisBox {
         path: root.to_path_buf(),
         reason: format!(
             "its record identity is {}, but the committed record has identity {}. Delete the box \
@@ -3332,6 +3362,65 @@ pub(crate) fn resolved_to_its_deepest_existing_ancestor(path: &Path) -> PathBuf 
     }
 }
 
+/// The most symbolic links that one path resolution may pass through.
+const MAXIMUM_LINKS: usize = 40;
+
+/// What the absolute `path` resolves to, and each symbolic link on the way, spelled as the
+/// resolved folder that holds it and its own name; a name that is not there stays as written.
+pub(crate) fn resolved_through_links(path: &Path) -> std::io::Result<(PathBuf, Vec<PathBuf>)> {
+    use std::path::Component;
+    let mut links = Vec::new();
+    let mut resolved = PathBuf::from("/");
+    // The names still to resolve, with the next one last.
+    let mut pending: Vec<std::ffi::OsString> = Vec::new();
+    let push = |pending: &mut Vec<std::ffi::OsString>, target: &Path| {
+        for component in target.components().rev() {
+            match component {
+                Component::Normal(name) => pending.push(name.to_os_string()),
+                Component::ParentDir => pending.push("..".into()),
+                Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+            }
+        }
+    };
+    push(&mut pending, path);
+    while let Some(name) = pending.pop() {
+        if name == ".." {
+            resolved.pop();
+            continue;
+        }
+        let candidate = resolved.join(&name);
+        let is_link = match std::fs::symlink_metadata(&candidate) {
+            Ok(metadata) => metadata.file_type().is_symlink(),
+            // A name that is not there is no link, and no name after it is one.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                false
+            }
+            Err(error) => return Err(error),
+        };
+        if !is_link {
+            resolved = candidate;
+            continue;
+        }
+        if links.len() == MAXIMUM_LINKS {
+            return Err(std::io::Error::other(
+                "the path passes through too many symbolic links",
+            ));
+        }
+        let target = std::fs::read_link(&candidate)?;
+        links.push(candidate);
+        if target.is_absolute() {
+            resolved = PathBuf::from("/");
+        }
+        push(&mut pending, &target);
+    }
+    Ok((resolved, links))
+}
+
 /// Whether `inner` is `outer` or beneath it, by spelling or by on-disk identity.
 pub(crate) fn lies_within(inner: &Path, outer: &Path) -> bool {
     respelled_under(inner, outer).is_some()
@@ -3439,10 +3528,10 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     mod record_identity;
     mod recovery;
-
-    use super::*;
 
     fn valid_record(layout: &BoxRoot) -> String {
         valid_record_at(
@@ -3658,7 +3747,7 @@ mod tests {
         let mut initial = with_operator_home(operator_home.path(), || {
             BoxRoot::open_directory(&root).expect("empty box opens")
         });
-        initial.settle_identity().expect("box identity");
+        initial.settle_identity(None).expect("box identity");
         let record = record_for(&initial);
         initial
             .initialize_first_use(&record)
@@ -3687,7 +3776,7 @@ mod tests {
         let mut opened = with_operator_home(operator_home.path(), || {
             BoxRoot::open_directory(&root).expect("empty box opens")
         });
-        opened.settle_identity().expect("box identity");
+        opened.settle_identity(None).expect("box identity");
         let record = record_for(&opened);
         opened
             .initialize_first_use(&record)
@@ -3722,7 +3811,7 @@ mod tests {
         let mut initial = with_operator_home(operator_home.path(), || {
             BoxRoot::open_directory(&root).expect("empty box opens")
         });
-        initial.settle_identity().expect("box identity");
+        initial.settle_identity(None).expect("box identity");
         let expected = initial.box_id().to_string();
         let record = record_for(&initial);
         initial
@@ -3748,7 +3837,7 @@ mod tests {
             .expect("replacement symlink");
 
         opened
-            .settle_identity()
+            .settle_identity(None)
             .expect("the inspected identity remains settled");
         assert_eq!(opened.box_id(), expected);
         opened
@@ -3775,7 +3864,7 @@ mod tests {
         let mut opened = with_operator_home(operator_home.path(), || {
             BoxRoot::open_directory(&root).expect("interrupted first use opens")
         });
-        opened.settle_identity().expect("box identity");
+        opened.settle_identity(None).expect("box identity");
         let record = record_for(&opened);
         write_partial_record(&private, "inserted");
 
@@ -3809,7 +3898,7 @@ mod tests {
         let mut opened = with_operator_home(operator_home.path(), || {
             BoxRoot::open_directory(&root).expect("interrupted first use opens")
         });
-        opened.settle_identity().expect("box identity");
+        opened.settle_identity(None).expect("box identity");
         let record = record_for(&opened);
         std::fs::rename(private.join(RECORD_FILE), &moved).expect("move opened record");
         write_partial_record(&private, "replacement");
@@ -3844,7 +3933,7 @@ mod tests {
         let mut opened = with_operator_home(operator_home.path(), || {
             BoxRoot::open_directory(&root).expect("interrupted first use opens")
         });
-        opened.settle_identity().expect("box identity");
+        opened.settle_identity(None).expect("box identity");
         let record = record_for(&opened);
         std::fs::rename(&root, &moved).expect("move opened root");
         std::fs::create_dir(&root).expect("replacement root");
@@ -3878,7 +3967,7 @@ mod tests {
         let mut opened = with_operator_home(operator_home.path(), || {
             BoxRoot::open_directory(&root).expect("interrupted first use opens")
         });
-        opened.settle_identity().expect("box identity");
+        opened.settle_identity(None).expect("box identity");
         let record = record_for(&opened);
         std::fs::rename(&private, &moved).expect("move opened private directory");
         std::fs::create_dir(&private).expect("replacement private directory");
@@ -3907,7 +3996,7 @@ mod tests {
         let mut initial = with_operator_home(operator_home.path(), || {
             BoxRoot::open_directory(&root).expect("empty box opens")
         });
-        initial.settle_identity().expect("box identity");
+        initial.settle_identity(None).expect("box identity");
         let record = record_for(&initial);
         initial
             .initialize_first_use(&record)
@@ -3947,7 +4036,7 @@ mod tests {
         let mut initial = with_operator_home(operator_home.path(), || {
             BoxRoot::open_directory(&root).expect("empty box opens")
         });
-        initial.settle_identity().expect("box identity");
+        initial.settle_identity(None).expect("box identity");
         let record = record_for(&initial);
         initial
             .initialize_first_use(&record)
@@ -5140,7 +5229,7 @@ mod tests {
         opened
             .verify_history_matches_record()
             .expect("a box with neither a record nor a history is consistent");
-        opened.settle_identity().expect("a first-use identity");
+        opened.settle_identity(None).expect("a first-use identity");
         let record = record_for(&opened);
         opened
             .initialize_first_use(&record)
