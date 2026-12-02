@@ -52,7 +52,7 @@ access. Review each one before you run:
 | Choice | Why you'd make it | What it allows |
 |---|---|---|
 | Write access to `~/.aws` with any `aws://` route | Let a program manage its own AWS configuration. | **Remote code execution in the box's trusted process.** Both `aws://` forms read `~/.aws/config` through the SDK, which can name a `credential_process` program the trusted process then executes, outside the sandbox. A workload that can write `~/.aws` can run its own program there. A named `aws://PROFILE` resolves `credential_process` just as the bare form does, so it is not a way out. The shipped box has no setting to refuse the bare form, so grant write to `~/.aws` only when every writer is trusted. |
-| Read access to a directory tree | Read a project and its dependencies. | The program reads any file in the tree, with no policy decision for each read. |
+| Read access to a directory tree | Read a project and its dependencies. | By default, direct reads within the granted tree produce no policy decision. |
 | Write access to a directory tree | Produce build output or edit source. | The program changes any file in the tree, including inputs other programs use later. |
 | A filesystem permit that doesn't restrict paths | Let Strands Shell or Monty work across many paths. | The interpreters reach beyond the agent's own grants, with no credential floor beneath them. |
 | A tool, on macOS | Let a compiler or version control tool run its helpers. | Its sandbox runs any helper, loads code from its writable grants, and sees which paths exist across the home. See [a tool's sandbox](containment.md#a-tools-leaf-box). |

@@ -18,7 +18,9 @@ validation and the required operating system permissions still apply.
 
 ## Two kinds of enforcement
 
-Box restricts the agent in two ways, and they cover different paths to a resource:
+By default, Box restricts the agent in two ways. The table and diagram below show this default.
+[Experimental native filesystem policy](../user/native-filesystem-policy.md) adds checks for
+selected file operations by a process and its descendants.
 
 - Operating system enforcement bounds the system calls a process makes itself.
 - Policy decides each request the agent sends to Box.
@@ -79,7 +81,7 @@ flowchart TB
 does.
 
 A policy permit doesn't let the agent read the file with its own system call. A `forbid` doesn't
-take away a filesystem grant either, because no policy decision covers that access. Policy stays the
+take away a filesystem grant either, because the grant belongs to the operating system. Policy stays the
 only authorizer, and operating system enforcement stays beneath it. See [the sandbox applies its
 grants and evaluates no policy](decisions.md#containment-evaluates-no-policy).
 
@@ -495,7 +497,7 @@ control outside the box confirms that the sandbox causes these refusals.
 
 ### How you check a box's reach
 
-Direct access through a filesystem grant produces no policy decision or per-access record. See [a
+By default, direct access through a filesystem grant produces no policy decision or per-access record. See [a
 direct grant replaces the policy
 decision](decisions.md#a-direct-grant-replaces-the-policy-decision). So when the run starts, Box
 prints every grant for the agent and for each declared tool on stderr, including the system paths it
@@ -696,8 +698,8 @@ descriptors. Explicitly supplying a file or directory through those descriptors 
 outside the sandbox view.
 
 After Box authorizes a tool launch, the tool makes its own system calls, which its sandbox
-restricts. Opening a file produces no `fs:*` decision, and its children raise no decisions of
-their own. See [a tool reaches only what its own lists
+restricts. By default, direct file opens by the tool and its children produce no `fs:*` decision.
+Children inherit the tool’s native filesystem policy selection. See [a tool reaches only what its own lists
 name](decisions.md#a-tool-reaches-only-the-paths-its-own-lists-name).
 
 A tool's sandbox grants more access than the agent's. A toolchain needs to run helpers that cannot
@@ -741,7 +743,7 @@ A local MCP server that talks over standard input and output runs in its own san
 the operator gives it no grants. See [a stdio MCP server runs
 contained](decisions.md#a-stdio-mcp-server-runs-contained). A `shell:spawn` decision controls
 whether it starts, and each tool call then passes through the broker for a policy decision. Inside
-its sandbox, the server's own file operations raise no policy decision. Its
+its sandbox, direct file operations produce no policy decision by default. Its
 `[mcp.<name>.filesystem]` table takes six lists, as a tool's does, and refuses `metadata` and
 `exec`.
 
