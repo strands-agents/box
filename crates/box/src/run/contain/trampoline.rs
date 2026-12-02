@@ -3,7 +3,11 @@
 
 use std::ffi::OsString;
 use std::fs::File;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(
+    target_os = "macos",
+    test,
+    all(target_os = "linux", feature = "native-filesystem-policy")
+))]
 use std::io::Write as _;
 #[cfg(unix)]
 use std::io::{Read as _, Seek as _};
@@ -28,13 +32,19 @@ const EXECUTABLE_MARKER: &[u8] =
     b"STRANDS_BOX_CONTAIN_EXECUTABLE_IDENTITY_8E313B0F21A04D3BA52C4E87D493E6C2";
 
 /// A private handshake that holds the trusted trampoline before workload execution.
-#[cfg(all(target_os = "macos", feature = "native-filesystem-policy"))]
+#[cfg(any(
+    all(target_os = "macos", feature = "native-filesystem-policy"),
+    all(target_os = "linux", feature = "native-filesystem-policy")
+))]
 pub(crate) struct LaunchGate {
     parent: std::os::unix::net::UnixStream,
     child: std::os::unix::net::UnixStream,
 }
 
-#[cfg(all(target_os = "macos", feature = "native-filesystem-policy"))]
+#[cfg(any(
+    all(target_os = "macos", feature = "native-filesystem-policy"),
+    all(target_os = "linux", feature = "native-filesystem-policy")
+))]
 impl LaunchGate {
     pub(crate) fn attach(command: &mut Command) -> std::io::Result<Self> {
         let (parent, child) = std::os::unix::net::UnixStream::pair()?;
@@ -44,6 +54,22 @@ impl LaunchGate {
         Ok(Self { parent, child })
     }
 
+    #[cfg(all(target_os = "linux", feature = "native-filesystem-policy"))]
+    pub(crate) fn release_native(
+        mut self,
+        registration: crate::run::native_enforcement::Registration,
+    ) -> std::io::Result<()> {
+        drop(self.child);
+        let mut ready = [0];
+        self.parent.read_exact(&mut ready)?;
+        if ready != *b"R" {
+            return Err(std::io::Error::other("invalid launch handshake"));
+        }
+        self.parent.write_all(b"G")?;
+        registration.register(self.parent)
+    }
+
+    #[cfg(target_os = "macos")]
     pub(crate) fn release(
         mut self,
         register: impl FnOnce() -> std::io::Result<()>,
@@ -66,9 +92,14 @@ const HELPER_NAME: &str = "strands-box-contain-trampoline";
 pub(crate) struct Trampoline {
     #[cfg(all(target_os = "macos", feature = "native-filesystem-policy"))]
     bootstrap: Option<File>,
-    #[cfg(all(target_os = "macos", feature = "native-filesystem-policy"))]
+    #[cfg(any(
+        all(target_os = "macos", feature = "native-filesystem-policy"),
+        all(target_os = "linux", feature = "native-filesystem-policy")
+    ))]
     launch_gate: Option<LaunchGate>,
     setup_status: SetupStatusPipe,
+    /// The background read of the setup status, once [`Trampoline::watch_launch`] started it.
+    launch: Option<std::thread::JoinHandle<Result<Option<SetupStage>, TrampolineError>>>,
 }
 
 impl Trampoline {
@@ -79,7 +110,10 @@ impl Trampoline {
             .ok_or_else(|| std::io::Error::other("missing bootstrap image"))
     }
 
-    #[cfg(all(target_os = "macos", feature = "native-filesystem-policy"))]
+    #[cfg(any(
+        all(target_os = "macos", feature = "native-filesystem-policy"),
+        all(target_os = "linux", feature = "native-filesystem-policy")
+    ))]
     pub(crate) fn take_launch_gate(&mut self) -> Option<LaunchGate> {
         self.launch_gate.take()
     }
@@ -100,12 +134,16 @@ impl Trampoline {
         Ok(Self {
             #[cfg(all(target_os = "macos", feature = "native-filesystem-policy"))]
             bootstrap: None,
-            #[cfg(all(target_os = "macos", feature = "native-filesystem-policy"))]
+            #[cfg(any(
+                all(target_os = "macos", feature = "native-filesystem-policy"),
+                all(target_os = "linux", feature = "native-filesystem-policy")
+            ))]
             launch_gate: None,
             setup_status: SetupStatusPipe {
                 reader,
                 writer: None,
             },
+            launch: None,
         })
     }
 
@@ -117,9 +155,41 @@ impl Trampoline {
         }
     }
 
+    /// Read the setup status in the background, and call `launched` once the workload's `exec`
+    /// succeeded. The status pipe reaches its end at that `exec`, because its writer is
+    /// close-on-exec, so this reports the launch as it happens rather than when the workload exits.
+    /// A containment or `exec` failure never calls `launched`. [`Trampoline::setup_failure`] then
+    /// returns this same read.
+    #[cfg(unix)]
+    pub(crate) fn watch_launch(
+        &mut self,
+        launched: impl FnOnce() + Send + 'static,
+    ) -> Result<(), TrampolineError> {
+        let mut reader = self
+            .setup_status
+            .reader
+            .try_clone()
+            .map_err(|source| TrampolineError::StatusRead { source })?;
+        // The box's own copy of the writer would hold the pipe open past the `exec`.
+        self.close_setup_writer();
+        self.launch = Some(std::thread::spawn(move || {
+            let result = read_setup_failure(&mut reader);
+            if matches!(result, Ok(None)) {
+                launched();
+            }
+            result
+        }));
+        Ok(())
+    }
+
     /// The stage containment failed at, or `None` when it never failed.
     pub(crate) fn setup_failure(&mut self) -> Result<Option<SetupStage>, TrampolineError> {
-        self.setup_status.read_failure()
+        match self.launch.take() {
+            Some(launch) => launch
+                .join()
+                .unwrap_or(Err(TrampolineError::SetupIncomplete)),
+            None => self.setup_status.read_failure(),
+        }
     }
 }
 
@@ -153,7 +223,10 @@ pub(crate) type ImageName<'a> = &'a dyn Fn(&str) -> Result<ImageCache, BoxError>
 
 /// Everything the trampoline needs to launch one workload.
 pub(crate) struct Launch<'a> {
-    #[cfg(all(target_os = "macos", feature = "native-filesystem-policy"))]
+    #[cfg(any(
+        all(target_os = "macos", feature = "native-filesystem-policy"),
+        all(target_os = "linux", feature = "native-filesystem-policy")
+    ))]
     pub(crate) hold_for_registration: bool,
     /// The serialized containment config, and the digest of the exact bytes written.
     pub(crate) config_path: &'a Path,
@@ -180,17 +253,26 @@ pub(crate) struct Launch<'a> {
 }
 
 /// Build the command that runs the workload under containment.
-pub(crate) fn command(launch: Launch<'_>) -> Result<(Command, Trampoline), BoxError> {
-    let helper = locate()?;
-    let prepared = identity_bound_command(&helper, launch.image_name)?;
+pub(crate) fn command(
+    launch: Launch<'_>,
+    installation: &crate::run::installation::TrustedInstallation,
+) -> Result<(Command, Trampoline), BoxError> {
+    let _preparation = installation.prepare();
+    installation.verify()?;
+    let (helper, opened) = installation.launcher();
+    let prepared = identity_bound_command(helper, opened, launch.image_name)?;
     let mut command = prepared.command;
+    crate::run::descriptor_limit::restore_in_child(&mut command);
     let setup_status = SetupStatusPipe::attach(&mut command)?;
     attach_descriptor(&mut command, launch.config_file, "--config-fd")?;
     #[cfg(target_os = "linux")]
     if let Some(control) = launch.relay_control {
         attach_relay_control(&mut command, control)?;
     }
-    #[cfg(all(target_os = "macos", feature = "native-filesystem-policy"))]
+    #[cfg(any(
+        all(target_os = "macos", feature = "native-filesystem-policy"),
+        all(target_os = "linux", feature = "native-filesystem-policy")
+    ))]
     let launch_gate = if launch.hold_for_registration {
         Some(
             LaunchGate::attach(&mut command)
@@ -209,7 +291,11 @@ pub(crate) fn command(launch: Launch<'_>) -> Result<(Command, Trampoline), BoxEr
             #[cfg(all(target_os = "macos", feature = "native-filesystem-policy"))]
             bootstrap: Some(prepared.bootstrap),
             setup_status,
-            #[cfg(all(target_os = "macos", feature = "native-filesystem-policy"))]
+            launch: None,
+            #[cfg(any(
+                all(target_os = "macos", feature = "native-filesystem-policy"),
+                all(target_os = "linux", feature = "native-filesystem-policy")
+            ))]
             launch_gate,
         },
     ))
@@ -271,22 +357,13 @@ fn attach_descriptor(
 }
 
 /// Find `strands-box-contain-trampoline` beside the box's own executable, and nowhere else.
-fn locate() -> Result<PathBuf, BoxError> {
+pub(crate) fn locate() -> Result<PathBuf, BoxError> {
     let current =
         crate::run::installation::executable().map_err(|source| TrampolineError::Missing {
             path: PathBuf::from(HELPER_NAME),
             source,
         })?;
-    let directory = current.parent();
-    #[cfg(test)]
-    let directory = directory.map(|directory| {
-        if directory.file_name() == Some(std::ffi::OsStr::new("deps")) {
-            directory.parent().unwrap_or(directory)
-        } else {
-            directory
-        }
-    });
-    let helper = directory
+    let helper = crate::run::installation::directory(&current)
         .map(|directory| directory.join(HELPER_NAME))
         .ok_or_else(|| TrampolineError::NotExecutable {
             path: current.clone(),
@@ -333,13 +410,19 @@ struct PreparedCommand {
 #[cfg(target_os = "linux")]
 fn identity_bound_command(
     path: &Path,
+    executable: &File,
     _image_name: ImageName<'_>,
 ) -> Result<PreparedCommand, BoxError> {
-    let (executable, mut identity_reader) = open_without_following(path)?;
-    validate_opened(path, &executable, &mut identity_reader)?;
+    let mut identity_reader = executable
+        .try_clone()
+        .map_err(|error| TrampolineError::Open {
+            path: path.to_path_buf(),
+            reason: error.to_string(),
+        })?;
+    validate_opened(path, executable, &mut identity_reader)?;
     // A fresh descriptor for the same open file, above stdio so `Command`'s own
     // stdio setup cannot claim it.
-    let for_exec = duplicate_above_stdio(path, &executable)?;
+    let for_exec = duplicate_above_stdio(path, executable)?;
     let descriptor = for_exec.as_raw_fd();
     let mut command = Command::new(format!("/proc/self/fd/{descriptor}"));
     // SAFETY: the closure only retains an already-open descriptor until exec.
@@ -378,10 +461,16 @@ fn duplicate_above_stdio(path: &Path, executable: &File) -> Result<File, BoxErro
 #[cfg(target_os = "macos")]
 fn identity_bound_command(
     path: &Path,
+    executable: &File,
     image_name: ImageName<'_>,
 ) -> Result<PreparedCommand, BoxError> {
-    let (executable, mut identity_reader) = open_without_following(path)?;
-    validate_opened(path, &executable, &mut identity_reader)?;
+    let mut identity_reader = executable
+        .try_clone()
+        .map_err(|error| TrampolineError::Open {
+            path: path.to_path_buf(),
+            reason: error.to_string(),
+        })?;
+    validate_opened(path, executable, &mut identity_reader)?;
     let materialize = |reason: String| TrampolineError::Materialize {
         path: path.to_path_buf(),
         reason,
@@ -623,6 +712,7 @@ fn rename_at(
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn identity_bound_command(
     _path: &Path,
+    _executable: &File,
     _image_name: ImageName<'_>,
 ) -> Result<PreparedCommand, BoxError> {
     Err(TrampolineError::UnsupportedPlatform {
@@ -632,7 +722,7 @@ fn identity_bound_command(
 }
 
 /// Open `path` for reading without following a final symlink.
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 fn open_without_following(path: &Path) -> Result<(File, File), TrampolineError> {
     let open = |reason: String| TrampolineError::Open {
         path: path.to_path_buf(),
@@ -803,24 +893,7 @@ impl SetupStatusPipe {
 
     #[cfg(unix)]
     fn read_failure(&mut self) -> Result<Option<SetupStage>, TrampolineError> {
-        let mut complete = false;
-        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
-        let mut reaper_ready = !cfg!(target_os = "linux");
-        loop {
-            let mut byte = [0u8; 1];
-            let read = match self.reader.read(&mut byte) {
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                result => result.map_err(|source| TrampolineError::StatusRead { source })?,
-            };
-            match (read, byte[0]) {
-                (0, _) if complete && reaper_ready => return Ok(None),
-                (0, _) => return Err(TrampolineError::SetupIncomplete),
-                (_, SETUP_COMPLETE_BYTE) if !complete => complete = true,
-                #[cfg(target_os = "linux")]
-                (_, REAPER_READY_BYTE) if !reaper_ready => reaper_ready = true,
-                (_, stage) => return SetupStage::decode(stage).map(Some),
-            }
-        }
+        read_setup_failure(&mut self.reader)
     }
 
     #[cfg(not(unix))]
@@ -828,6 +901,29 @@ impl SetupStatusPipe {
         Err(TrampolineError::UnsupportedPlatform {
             os: std::env::consts::OS,
         })
+    }
+}
+
+/// The stage containment failed at, read from the setup-status pipe to its end.
+#[cfg(unix)]
+fn read_setup_failure(reader: &mut File) -> Result<Option<SetupStage>, TrampolineError> {
+    let mut complete = false;
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut reaper_ready = !cfg!(target_os = "linux");
+    loop {
+        let mut byte = [0u8; 1];
+        let read = match reader.read(&mut byte) {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result.map_err(|source| TrampolineError::StatusRead { source })?,
+        };
+        match (read, byte[0]) {
+            (0, _) if complete && reaper_ready => return Ok(None),
+            (0, _) => return Err(TrampolineError::SetupIncomplete),
+            (_, SETUP_COMPLETE_BYTE) if !complete => complete = true,
+            #[cfg(target_os = "linux")]
+            (_, REAPER_READY_BYTE) if !reaper_ready => reaper_ready = true,
+            (_, stage) => return SetupStage::decode(stage).map(Some),
+        }
     }
 }
 
@@ -897,7 +993,10 @@ mod tests {
         image_name: ImageName<'a>,
     ) -> Launch<'a> {
         Launch {
-            #[cfg(all(target_os = "macos", feature = "native-filesystem-policy"))]
+            #[cfg(any(
+                all(target_os = "macos", feature = "native-filesystem-policy"),
+                all(target_os = "linux", feature = "native-filesystem-policy")
+            ))]
             hold_for_registration: false,
             config_path: config,
             config_file: file,

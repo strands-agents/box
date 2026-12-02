@@ -1,6 +1,9 @@
 //! The Linux namespace launcher backend.
 
 pub(crate) mod authority;
+mod filesystem_queries;
+#[cfg(feature = "native-filesystem-policy")]
+mod native_filesystem;
 pub(crate) mod netns;
 pub(crate) mod probe;
 pub(crate) mod reaper;
@@ -91,17 +94,15 @@ impl ContainmentBackend for NamespaceBackend {
         // `AllowAll` is the operator's `contain_egress = false` trust grant: this leaf joins the host
         // network namespace (see `enter_namespaces`) rather than a private, routeless one, so the
         // host's routes are already present and there is nothing to lower here. `Blocked` and
-        // `Localhost` are set up in `apply`. The listen-port refusal below still applies to
-        // `Localhost`; `AllowAll` carries no listen ports.
+        // `Localhost` are set up in `apply`.
 
-        if let Network::Localhost { listen, .. } = config.network()
-            && !listen.is_empty()
+        if let Network::Localhost { connect, listen } = config.network()
+            && let Some(port) = listen.iter().find(|port| connect.contains(port))
         {
-            return Err(unenforceable(
-                "Localhost listen ports: this backend passes one listening \
-                 descriptor into the namespace and has no lowering for an \
-                 inbound bind",
-            ));
+            return Err(unenforceable(&format!(
+                "Localhost listen port {port}: the port is also a connect port, and that port's \
+                 listener already holds it inside the namespace"
+            )));
         }
 
         // Breadth before cell.
@@ -153,8 +154,13 @@ impl ContainmentBackend for NamespaceBackend {
         config: &ContainmentConfig,
         egress_handoff: Option<&std::os::unix::net::UnixStream>,
         confirm_fd: Option<std::os::fd::RawFd>,
-        _native_filesystem_handoff: Option<&std::os::unix::net::UnixStream>,
+        native_filesystem_handoff: Option<&std::os::unix::net::UnixStream>,
     ) -> Result<(), ContainmentError> {
+        if native_filesystem_handoff.is_some() && !config.receiving_mounts().is_empty() {
+            return Err(unenforceable(
+                "incoming mounts cannot be combined with native filesystem policy checks",
+            ));
+        }
         // Repeat live pathname validation at this backend's last safe point, per the
         // `ContainmentBackend` contract.
         config.require_live_path_identities()?;
@@ -162,7 +168,16 @@ impl ContainmentBackend for NamespaceBackend {
 
         // Build the plan and compile both filters before anything irreversible.
         let view = view::MountView::plan(config)?;
-        let filters = syscall::SyscallPolicy::for_config(config.network()).compile()?;
+        let policy = syscall::SyscallPolicy::for_config(config.network());
+        #[cfg(feature = "native-filesystem-policy")]
+        let policy = policy.with_native_filesystem(native_filesystem_handoff.is_some());
+        #[cfg(not(feature = "native-filesystem-policy"))]
+        if native_filesystem_handoff.is_some() {
+            return Err(unenforceable(
+                "native filesystem interception is absent from this build",
+            ));
+        }
+        let filters = policy.compile()?;
 
         // --- From here every step is irreversible for this process.
 
@@ -178,8 +193,9 @@ impl ContainmentBackend for NamespaceBackend {
         // descriptor and that order is the wire contract. A socket's network namespace is fixed
         // when the socket is created, so none of them can be bound anywhere else.
         let mut listeners = Vec::new();
+        let mut connector = None;
         match config.network() {
-            Network::Localhost { connect, .. } => {
+            Network::Localhost { connect, listen } => {
                 // Without a handoff the endpoint would be bound and unreachable: the box could
                 // never accept on it, so every request would hang rather than fail.
                 let handoff = egress_handoff.ok_or_else(|| {
@@ -197,6 +213,16 @@ impl ContainmentBackend for NamespaceBackend {
                     netns::send_descriptor(handoff, &listener)?;
                     listeners.push(listener);
                 }
+                // PID 1 creates each inbound connection's socket in this namespace, on the box's
+                // request, and the box connects it. The workload's copy of the handoff closes at its
+                // `exec`.
+                if !listen.is_empty() {
+                    use std::os::fd::AsRawFd as _;
+                    netns::close_on_exec(handoff.as_raw_fd())?;
+                    connector = Some(reaper::Connector {
+                        handoff: handoff.as_raw_fd(),
+                    });
+                }
             }
             // `Blocked` gets the namespace and no listener, so there is no route.
             Network::Blocked => {}
@@ -209,16 +235,37 @@ impl ContainmentBackend for NamespaceBackend {
         // The PID namespace must exist *before* the view is built, because mounting a fresh `/proc`
         // requires the caller to be inside the PID namespace that procfs will describe.
         let mut keep = vec![0, 1, 2];
+        if let Some(handoff) = native_filesystem_handoff {
+            use std::os::fd::AsRawFd as _;
+            keep.push(handoff.as_raw_fd());
+        }
         keep.extend(confirm_fd);
         {
             use std::os::fd::AsRawFd as _;
             keep.extend(listeners.iter().map(|listener| listener.as_raw_fd()));
         }
-        establish_pid_namespace_and_reaper(&view, &keep, confirm_fd)?;
+        keep.extend(connector.as_ref().map(|connector| connector.handoff));
+        let filesystem_handoff =
+            establish_pid_namespace_and_reaper(&view, &keep, confirm_fd, connector)?;
 
         // Only the workload process reaches here, in the pivoted view.
         authority::drop_all_capabilities()?;
         authority::set_no_new_privileges()?;
+        #[cfg(feature = "native-filesystem-policy")]
+        if let Some(handoff) = native_filesystem_handoff {
+            native_filesystem::handoff(&filters.filesystem_queries, &filesystem_handoff, handoff)
+                .map_err(|error| {
+                apply_failure(format!(
+                    "registering native filesystem interception: {error}"
+                ))
+            })?;
+        }
+        if native_filesystem_handoff.is_none() {
+            filesystem_queries::install(&filters.filesystem_queries, &filesystem_handoff).map_err(
+                |source| apply_failure(format!("installing filesystem query mediation: {source}")),
+            )?;
+        }
+        drop(filesystem_handoff);
         install_syscall_filters(&filters)?;
 
         // Every listener belongs to a relay, and each relay lives in the box.
@@ -421,13 +468,62 @@ fn reaper_exit_code(mut wait: impl FnMut(&mut libc::c_int) -> std::io::Result<()
     }
 }
 
+fn close_reaper_descriptors(keep: &[libc::c_int], confirm_fd: Option<libc::c_int>) {
+    if let Err(error) = authority::close_inherited_descriptors(keep) {
+        diagnostics::diag!(
+            H0501,
+            "namespace reaper could not close descriptors: {error}"
+        );
+        write_confirm_byte(confirm_fd, APPLY_FAILURE_BYTE);
+        // SAFETY: PID 1 exits before the workload starts, terminating the namespace.
+        unsafe { libc::_exit(127) };
+    }
+}
+
+fn protect_reaper_memory(confirm_fd: Option<libc::c_int>) {
+    if let Err(error) = authority::refuse_process_memory_access() {
+        diagnostics::diag!(
+            H0501,
+            "namespace reaper could not refuse process-memory access \
+             ({error:?}); killing the namespace rather than starting a workload \
+             from a reachable PID 1"
+        );
+        write_confirm_byte(confirm_fd, APPLY_FAILURE_BYTE);
+        // SAFETY: PID 1 exiting kills the namespace before any workload starts.
+        unsafe { libc::_exit(127) };
+    }
+}
+
+fn drop_reaper_authority(confirm_fd: Option<libc::c_int>) {
+    let dropped = authority::drop_all_capabilities();
+    let locked = authority::set_no_new_privileges();
+    if dropped.is_err() || locked.is_err() {
+        write_confirm_byte(confirm_fd, APPLY_FAILURE_BYTE);
+        diagnostics::diag!(
+            H0501,
+            "namespace reaper could not drop its own authority \
+             ({dropped:?}, {locked:?}); killing the namespace rather than \
+             supervising from a privileged PID 1"
+        );
+        // The workload is already running with the view, but PID 1 would keep capabilities —
+        // the exact escape this closes.
+        unsafe { libc::_exit(127) };
+    }
+}
+
 fn establish_pid_namespace_and_reaper(
     view: &view::MountView,
     keep: &[libc::c_int],
     confirm_fd: Option<std::os::fd::RawFd>,
-) -> Result<(), ContainmentError> {
+    connector: Option<reaper::Connector>,
+) -> Result<std::os::unix::net::UnixStream, ContainmentError> {
+    use std::os::fd::AsRawFd as _;
+    let proc = filesystem_queries::open_proc()
+        .map_err(|source| apply_failure(format!("pinning the launcher process view: {source}")))?;
     let (parent_control, reaper_control) = std::os::unix::net::UnixStream::pair()
         .map_err(|source| apply_failure(format!("creating reaper lifetime channel: {source}")))?;
+    let (query_parent, query_workload) = std::os::unix::net::UnixStream::pair()
+        .map_err(|source| apply_failure(format!("creating filesystem query handoff: {source}")))?;
     // SAFETY: a single syscall with a constant argument. Affects children only.
     if unsafe { libc::unshare(libc::CLONE_NEWPID) } != 0 {
         return Err(apply_failure(format!(
@@ -448,27 +544,46 @@ fn establish_pid_namespace_and_reaper(
 
     if reaper > 0 {
         drop(reaper_control);
+        drop(query_workload);
+        let preserved = [
+            0,
+            1,
+            2,
+            proc.as_raw_fd(),
+            query_parent.as_raw_fd(),
+            parent_control.as_raw_fd(),
+        ];
+        let mut preserved = preserved.to_vec();
+        preserved.extend(confirm_fd);
+        let hardened = authority::close_inherited_descriptors(&preserved)
+            .and_then(|_| authority::retain_workload_memory_access())
+            .and_then(|_| authority::set_no_new_privileges())
+            .and_then(|_| authority::refuse_process_memory_access());
+        if let Err(error) = hardened {
+            diagnostics::diag!(
+                H0502,
+                "filesystem query supervisor could not drop authority: {error}"
+            );
+            write_confirm_byte(confirm_fd, APPLY_FAILURE_BYTE);
+            // SAFETY: exit closes an incomplete lifetime handshake or triggers the armed parent-death signal.
+            unsafe { libc::_exit(127) };
+        }
         if !reaper::confirm_parent_death(&parent_control) {
             write_confirm_byte(confirm_fd, APPLY_FAILURE_BYTE);
-            // SAFETY: the identifier names this process's unreaped child.
-            unsafe { libc::kill(reaper, libc::SIGKILL) };
+            // SAFETY: exit closes an incomplete lifetime handshake or triggers the armed parent-death signal.
+            unsafe { libc::_exit(127) };
         }
         drop(parent_control);
         close_confirm_descriptor(confirm_fd);
-        // The original caller.
-        let code = reaper_exit_code(|status| {
-            // SAFETY: waiting on this process's own child.
-            if unsafe { libc::waitpid(reaper, status, 0) } != -1 {
-                Ok(())
-            } else {
-                Err(std::io::Error::last_os_error())
-            }
-        });
+        // The original caller retains only scoped process inspection and the notification channel.
+        let code = filesystem_queries::supervise(reaper, proc, query_parent);
         // SAFETY: exiting the launcher process with the run's status.
         unsafe { libc::_exit(code) };
     }
 
     // Namespace PID 1.
+    drop(proc);
+    drop(query_parent);
     drop(parent_control);
     if !reaper::arm_parent_death(&reaper_control) {
         write_confirm_byte(confirm_fd, APPLY_FAILURE_BYTE);
@@ -479,7 +594,7 @@ fn establish_pid_namespace_and_reaper(
     if let Err(error) = view.materialize() {
         // Printed because the reaper cannot return a `Result`: without this, a
         // failure here is only exit 127 and the cause is invisible.
-        eprintln!("strands-box: namespace reaper could not build the view: {error}");
+        diagnostics::diag!(H0501, "namespace reaper could not build the view: {error}");
         write_confirm_byte(confirm_fd, APPLY_FAILURE_BYTE);
         // SAFETY: PID 1 exiting kills the namespace, which is the right response to
         // being unable to build the boundary at all.
@@ -488,22 +603,10 @@ fn establish_pid_namespace_and_reaper(
 
     // Close the reaper's inherited descriptors before forking, so the workload does
     // not inherit them a second time through PID 1.
-    if let Err(error) = authority::close_inherited_descriptors(keep) {
-        eprintln!("strands-box: namespace reaper could not close descriptors: {error}");
-        write_confirm_byte(confirm_fd, APPLY_FAILURE_BYTE);
-        // SAFETY: as above.
-        unsafe { libc::_exit(127) };
-    }
-    if let Err(error) = authority::refuse_process_memory_access() {
-        eprintln!(
-            "strands-box: namespace reaper could not refuse process-memory access \
-             ({error:?}); killing the namespace rather than starting a workload \
-             from a reachable PID 1"
-        );
-        write_confirm_byte(confirm_fd, APPLY_FAILURE_BYTE);
-        // SAFETY: PID 1 exiting kills the namespace before any workload starts.
-        unsafe { libc::_exit(127) };
-    }
+    let mut keep = keep.to_vec();
+    keep.push(query_workload.as_raw_fd());
+    close_reaper_descriptors(&keep, confirm_fd);
+    protect_reaper_memory(confirm_fd);
 
     // Fork the workload.
     let workload = unsafe { libc::fork() };
@@ -516,32 +619,21 @@ fn establish_pid_namespace_and_reaper(
 
     if workload > 0 {
         // Still PID 1.
-        let dropped = authority::drop_all_capabilities();
-        let locked = authority::set_no_new_privileges();
-        if dropped.is_err() || locked.is_err() {
-            write_confirm_byte(confirm_fd, APPLY_FAILURE_BYTE);
-            eprintln!(
-                "strands-box: namespace reaper could not drop its own authority \
-                 ({dropped:?}, {locked:?}); killing the namespace rather than \
-                 supervising from a privileged PID 1"
-            );
-            // The workload is already running with the view, but PID 1 would keep capabilities —
-            // the exact escape this closes.
-            unsafe { libc::_exit(127) };
-        }
+        drop(query_workload);
+        drop_reaper_authority(confirm_fd);
 
         write_confirm_byte(confirm_fd, REAPER_READY_BYTE);
         close_confirm_descriptor(confirm_fd);
 
         // Supervise, then exit. Exiting is what makes the kernel terminate every
         // survivor in the namespace.
-        let code = reaper::supervise(workload);
+        let code = reaper::supervise(workload, connector);
         // SAFETY: terminating namespace PID 1.
         unsafe { libc::_exit(code) };
     }
 
     // The workload process — the only one that returns `Ok`.
-    Ok(())
+    Ok(query_workload)
 }
 
 /// An apply failure carrying this backend's mechanism name.
@@ -563,6 +655,39 @@ mod tests {
 
     /// The default request shape this backend accepts: every reach mode isolated,
     /// which is also `ContainmentConfig::new`'s default.
+    #[test]
+    fn receiving_mounts_refuse_a_native_filesystem_handoff_before_setup() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().canonicalize().unwrap().join("selected");
+        std::fs::create_dir(&path).unwrap();
+        let directory = std::fs::File::open(&path).unwrap();
+        let config = ContainmentConfig::new()
+            .receive_mounts_from(&path, &directory)
+            .unwrap();
+        let (handoff, _other) = std::os::unix::net::UnixStream::pair().unwrap();
+        // The absent path bounds both calls before any namespace operation, even if the
+        // incompatibility guard regresses. The guarded call must refuse this combination first.
+        std::fs::rename(&path, path.with_file_name("moved")).unwrap();
+        let error = NamespaceBackend::new()
+            .apply(&config, None, None, Some(&handoff))
+            .unwrap_err();
+        assert!(
+            error.to_string().contains(
+                "incoming mounts cannot be combined with native filesystem policy checks"
+            ),
+            "{error}"
+        );
+        let error = NamespaceBackend::new()
+            .apply(&config, None, None, None)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("cannot inspect approved incoming mount"),
+            "{error}"
+        );
+    }
+
     fn acceptable() -> ContainmentConfig {
         ContainmentConfig::new()
     }
@@ -698,18 +823,28 @@ mod tests {
             .expect("Localhost is this backend's supported network");
     }
 
-    /// An inbound bind has no lowering, so asking for one is refused rather than silently dropped
-    /// -- a dropped bind port would look like a working listener that no one can reach.
     #[test]
-    fn a_requested_bind_port_is_refused_rather_than_dropped() {
+    fn a_listen_port_validates() {
         let backend = NamespaceBackend::with_probe_result(true);
         let config = acceptable()
             .set_network(Network::localhost().connect(33085).listen(8080))
             .expect("a listen port is a valid request to make");
 
+        backend
+            .validate_config(&config)
+            .expect("a listen port has a lowering");
+    }
+
+    #[test]
+    fn a_listen_port_that_is_also_a_connect_port_is_refused() {
+        let backend = NamespaceBackend::with_probe_result(true);
+        let config = acceptable()
+            .set_network(Network::localhost().connect(33085).listen(33085))
+            .expect("the vocabulary does not compare the two lists");
+
         let error = backend
             .validate_config(&config)
-            .expect_err("a bind port must be refused, not dropped");
+            .expect_err("the connect port's listener already holds the port");
 
         assert!(
             matches!(error, ContainmentError::UnsupportedCapability { .. }),
@@ -1332,6 +1467,84 @@ mod tests {
         libc::WEXITSTATUS(status)
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn x86_access_distinguishes_readable_and_missing_files_under_the_filters() {
+        let directory = tempfile::tempdir().expect("create the access fixture");
+        let present = directory.path().join("present");
+        std::fs::write(&present, b"readable").expect("write the access fixture");
+        let present = std::ffi::CString::new(present.as_os_str().as_encoded_bytes()).unwrap();
+        let missing = std::ffi::CString::new(
+            directory
+                .path()
+                .join("missing")
+                .as_os_str()
+                .as_encoded_bytes(),
+        )
+        .unwrap();
+        let probe = || {
+            for mode in [libc::F_OK, libc::R_OK] {
+                // SAFETY: the live C string names this test's existing readable file.
+                if unsafe { libc::syscall(libc::SYS_access, present.as_ptr(), mode) } != 0 {
+                    return 10;
+                }
+            }
+            // SAFETY: the live C string names an absent child of the same test directory.
+            let result = unsafe { libc::syscall(libc::SYS_access, missing.as_ptr(), libc::F_OK) };
+            if result != -1 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOENT)
+            {
+                return 11;
+            }
+            0
+        };
+        assert_eq!(probe(), 0, "the unfiltered access control must work");
+        let filters = syscall::SyscallPolicy::for_config(&Network::Blocked)
+            .compile()
+            .expect("the filters compile");
+        assert_eq!(
+            in_filtered_child(&filters, probe),
+            0,
+            "10 = an existing readable file was refused, 11 = a missing file did not report ENOENT, 40 = filter installation failed"
+        );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn x86_thread_setup_is_permitted_without_other_arch_commands() {
+        let mut fs_base: libc::c_ulong = 0;
+        // SAFETY: the kernel writes the current thread's base into a valid output slot.
+        let current = unsafe { libc::syscall(libc::SYS_arch_prctl, 0x1003_u64, &mut fs_base) };
+        assert_eq!(current, 0, "the unfiltered thread-state query must work");
+        let filters = syscall::SyscallPolicy::for_config(&Network::Blocked)
+            .compile()
+            .expect("the filters compile");
+        let outcome = in_filtered_child(&filters, || {
+            for high in [0_u64, 1_u64 << 32] {
+                // SAFETY: restoring the existing base preserves this child's thread-local state.
+                if unsafe { libc::syscall(libc::SYS_arch_prctl, high | 0x1002, fs_base) } != 0 {
+                    return 10;
+                }
+                for operation in [0x1003_u64, 0x1004_u64, 0x7fff_ffff_u64] {
+                    let mut observed: libc::c_ulong = 0;
+                    // SAFETY: queries receive a valid output slot; the unknown command has no effect.
+                    let result = unsafe {
+                        libc::syscall(libc::SYS_arch_prctl, high | operation, &mut observed)
+                    };
+                    if result != -1
+                        || std::io::Error::last_os_error().raw_os_error() != Some(libc::EPERM)
+                    {
+                        return 11;
+                    }
+                }
+            }
+            0
+        });
+        assert_eq!(
+            outcome, 0,
+            "10 = thread setup refused, 11 = another architecture command was not denied, 40 = filter installation failed"
+        );
+    }
+
     #[test]
     fn the_event_loop_timer_call_is_permitted_under_the_filters() {
         let filters = syscall::SyscallPolicy::for_config(&Network::Blocked)
@@ -1356,6 +1569,334 @@ mod tests {
             "10 = TIMERFD_CREATE WAS REFUSED WITH EPERM, so uSockets' us_create_timer returns \
              null and Bun panics before the agent runs, 11 = refused with another errno, \
              12 = refused with no errno, 40 = installing the filters failed"
+        );
+    }
+
+    #[test]
+    fn a_child_is_awaited_with_waitid_under_the_filters() {
+        let filters = syscall::SyscallPolicy::for_config(&Network::Blocked)
+            .compile()
+            .expect("the filters compile");
+        let outcome = in_filtered_child(&filters, || {
+            let waitid = |idtype: libc::idtype_t, id: libc::c_long, options: libc::c_int| {
+                // SAFETY: an all-zero siginfo_t is a valid output buffer.
+                let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                // SAFETY: the kernel writes only into the live siginfo_t; rusage is null.
+                let result = unsafe {
+                    libc::syscall(
+                        libc::SYS_waitid,
+                        idtype,
+                        id,
+                        &mut info,
+                        options,
+                        std::ptr::null_mut::<libc::rusage>(),
+                    )
+                };
+                (result, info)
+            };
+            let refused = |result: libc::c_long| {
+                result != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+            };
+            // SAFETY: the grandchild only exits.
+            let child = unsafe { libc::fork() };
+            if child == -1 {
+                return 13;
+            }
+            if child == 0 {
+                // SAFETY: terminating the grandchild with a known status.
+                unsafe { libc::_exit(7) };
+            }
+            let (result, _) = waitid(
+                libc::P_ALL,
+                0,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            );
+            if result != 0 {
+                return if refused(result) { 10 } else { 14 };
+            }
+            // SAFETY: opening a descriptor for this process's own child.
+            let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, child, 0) };
+            if pidfd < 0 {
+                return 15;
+            }
+            let (result, info) = waitid(libc::P_PIDFD, pidfd, libc::WEXITED | libc::WNOWAIT);
+            // SAFETY: closing the descriptor this child just opened.
+            unsafe { libc::close(pidfd as libc::c_int) };
+            // SAFETY: the kernel filled a CLD_EXITED record for a child.
+            if result != 0 || unsafe { info.si_pid() } != child {
+                return if refused(result) { 11 } else { 16 };
+            }
+            let (result, info) = waitid(libc::P_PID, child.into(), libc::WEXITED);
+            // SAFETY: the kernel filled a CLD_EXITED record for a child.
+            if result != 0 || unsafe { info.si_status() } != 7 {
+                return if refused(result) { 12 } else { 17 };
+            }
+            0
+        });
+        assert_eq!(
+            outcome, 0,
+            "10/11/12 = WAITID WAS REFUSED WITH EPERM for P_ALL with WNOHANG, P_PIDFD, or P_PID, \
+             so Go's os/exec fails every child it starts and gh cannot run git, \
+             13 = fork failed, 14/16/17 = waitid failed with another errno or a wrong record, \
+             15 = pidfd_open failed, 40 = installing the filters failed"
+        );
+    }
+
+    #[test]
+    fn a_name_is_created_without_replacing_one_with_renameat2_under_the_filters() {
+        let directory = tempfile::tempdir().expect("create the rename fixture");
+        let name = |leaf: &str| {
+            std::ffi::CString::new(directory.path().join(leaf).as_os_str().as_encoded_bytes())
+                .unwrap()
+        };
+        let (first, second, taken, third) =
+            (name("first"), name("second"), name("taken"), name("third"));
+        let (fourth, fifth) = (name("fourth"), name("fifth"));
+        for leaf in ["first", "taken"] {
+            std::fs::write(directory.path().join(leaf), leaf).expect("write a rename fixture");
+        }
+        let kept = directory.path().join("kept");
+        let filters = syscall::SyscallPolicy::for_config(&Network::Blocked)
+            .compile()
+            .expect("the filters compile");
+        let outcome = in_filtered_child(&filters, || {
+            let renameat2 = |old: &std::ffi::CString, new: &std::ffi::CString, flags: u64| {
+                // SAFETY: both C strings stay live and name this test's own fixture folder.
+                let result = unsafe {
+                    libc::syscall(
+                        libc::SYS_renameat2,
+                        libc::AT_FDCWD,
+                        old.as_ptr(),
+                        libc::AT_FDCWD,
+                        new.as_ptr(),
+                        flags,
+                    )
+                };
+                if result == 0 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error().raw_os_error())
+                }
+            };
+            let noreplace = u64::from(libc::RENAME_NOREPLACE);
+            let exchange = u64::from(libc::RENAME_EXCHANGE);
+            let whiteout = u64::from(libc::RENAME_WHITEOUT);
+            if renameat2(&first, &second, 0).is_err() {
+                return 10;
+            }
+            // The kernel, not the filter, answers a taken name: EEXIST, never EPERM.
+            if renameat2(&second, &taken, noreplace) != Err(Some(libc::EEXIST)) {
+                return 11;
+            }
+            if renameat2(&second, &third, noreplace).is_err() {
+                return 12;
+            }
+            if renameat2(&third, &taken, exchange) != Err(Some(libc::EPERM)) {
+                return 13;
+            }
+            if renameat2(&third, &second, whiteout) != Err(Some(libc::EPERM)) {
+                return 14;
+            }
+            // The kernel reads the flags as an unsigned int, so the filter matches their low 32
+            // bits: a high bit neither refuses NOREPLACE nor hides EXCHANGE or WHITEOUT.
+            let high = 1_u64 << 32;
+            if renameat2(&third, &fourth, high | noreplace).is_err() {
+                return 16;
+            }
+            if renameat2(&fourth, &taken, high | exchange) != Err(Some(libc::EPERM)) {
+                return 17;
+            }
+            if renameat2(&fourth, &fifth, high | whiteout) != Err(Some(libc::EPERM)) {
+                return 18;
+            }
+            // tempfile's persist_noclobber is the call uv's cache lock makes.
+            let persisted = tempfile::NamedTempFile::new_in(directory.path())
+                .map_err(|_| ())
+                .and_then(|file| file.persist_noclobber(&kept).map_err(|_| ()));
+            if persisted.is_err() {
+                return 15;
+            }
+            0
+        });
+        assert_eq!(
+            outcome, 0,
+            "10 = renameat2 with no flags failed, 11 = RENAME_NOREPLACE onto a taken name did not \
+             fail with EEXIST (EPERM means the filter refused it, so tempfile cannot persist a \
+             file and uv cannot take its cache lock), 12 = RENAME_NOREPLACE onto a free name \
+             failed, 13/14 = RENAME_EXCHANGE or RENAME_WHITEOUT was not refused with EPERM, \
+             15 = tempfile's persist_noclobber failed, 16 = a high flag bit refused \
+             RENAME_NOREPLACE, 17/18 = a high flag bit let RENAME_EXCHANGE or RENAME_WHITEOUT \
+             through, 40 = installing the filters failed"
+        );
+        assert!(kept.is_file(), "persist_noclobber must create its new name");
+    }
+
+    #[test]
+    fn a_file_lists_its_attribute_names_but_reads_no_value_under_the_filters() {
+        let directory = tempfile::tempdir().expect("create the xattr fixture");
+        let file = directory.path().join("wheel.whl");
+        std::fs::write(&file, "wheel").expect("write the xattr fixture");
+        let path = std::ffi::CString::new(file.as_os_str().as_encoded_bytes()).unwrap();
+        let held = std::fs::File::open(&file).expect("open the xattr fixture");
+        let descriptor = std::os::fd::AsRawFd::as_raw_fd(&held);
+        let name = c"user.box";
+        // Give the file an attribute before the filters go on, so the names come back non-empty and
+        // `getxattr` has a value to refuse. ext4 and tmpfs from Linux 6.6 accept a `user.` name; a
+        // filesystem that refuses it leaves the file with none, and the name check below is skipped.
+        // SAFETY: both strings and the value stay live for the call.
+        let labelled =
+            unsafe { libc::setxattr(path.as_ptr(), name.as_ptr(), b"hello".as_ptr().cast(), 5, 0) }
+                == 0;
+        let filters = syscall::SyscallPolicy::for_config(&Network::Blocked)
+            .compile()
+            .expect("the filters compile");
+        let outcome = in_filtered_child(&filters, || {
+            let answer = |result: libc::ssize_t| {
+                if result >= 0 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error().raw_os_error())
+                }
+            };
+            let mut names = [0_u8; 256];
+            // SAFETY: the path stays live, and the buffer is writable for its whole length.
+            let listed =
+                unsafe { libc::listxattr(path.as_ptr(), names.as_mut_ptr().cast(), names.len()) };
+            if answer(listed).is_err() {
+                return 10;
+            }
+            let listed = usize::try_from(listed).unwrap_or_default();
+            if labelled
+                && !names[..listed]
+                    .split(|byte| *byte == 0)
+                    .any(|n| n == b"user.box")
+            {
+                return 14;
+            }
+            // SAFETY: the path stays live, and a null buffer of size 0 asks only for the length.
+            if answer(unsafe { libc::llistxattr(path.as_ptr(), std::ptr::null_mut(), 0) }).is_err()
+            {
+                return 11;
+            }
+            // SAFETY: the descriptor is the parent's open file, inherited by this child.
+            if answer(unsafe { libc::flistxattr(descriptor, std::ptr::null_mut(), 0) }).is_err() {
+                return 12;
+            }
+            // SAFETY: both strings stay live, and a null buffer of size 0 asks only for the length.
+            let value =
+                unsafe { libc::getxattr(path.as_ptr(), name.as_ptr(), std::ptr::null_mut(), 0) };
+            if answer(value) != Err(Some(libc::EPERM)) {
+                return 13;
+            }
+            0
+        });
+        drop(held);
+        assert_eq!(
+            outcome, 0,
+            "10/11/12 = listxattr, llistxattr or flistxattr was refused (EPERM fails Python's \
+             shutil.copy2, which treats only ENOTSUP, ENODATA and EINVAL as no attributes), \
+             13 = getxattr was not refused with EPERM, 14 = listxattr did not return the \
+             fixture's user.box name"
+        );
+    }
+
+    #[test]
+    fn select_waits_on_held_descriptors_under_the_filters() {
+        let filters = syscall::SyscallPolicy::for_config(&Network::Blocked)
+            .compile()
+            .expect("the filters compile");
+        let outcome = in_filtered_child(&filters, || {
+            let mut pipe = [0; 2];
+            // SAFETY: the kernel writes two descriptors into the live array.
+            if unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+                return 13;
+            }
+            // SAFETY: writing one byte from a live buffer into this child's own pipe.
+            if unsafe { libc::write(pipe[1], b"x".as_ptr().cast(), 1) } != 1 {
+                return 14;
+            }
+            let ready = |result: libc::c_long, set: &libc::fd_set| -> Option<i32> {
+                if result == -1 {
+                    return Some(
+                        if std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) {
+                            10
+                        } else {
+                            11
+                        },
+                    );
+                }
+                // SAFETY: reading a bit of a live, initialized set.
+                (result != 1 || !unsafe { libc::FD_ISSET(pipe[0], set) }).then_some(12)
+            };
+            let readable = || {
+                // SAFETY: an all-zero fd_set is an empty set.
+                let mut set: libc::fd_set = unsafe { std::mem::zeroed() };
+                // SAFETY: the pipe's read end is far below FD_SETSIZE.
+                unsafe { libc::FD_SET(pipe[0], &mut set) };
+                set
+            };
+            // glibc's select(), which issues pselect6 on ARM64 and whichever call it picks on x86.
+            let mut set = readable();
+            let mut timeout = libc::timeval {
+                tv_sec: 0,
+                tv_usec: 0,
+            };
+            let null = std::ptr::null_mut::<libc::fd_set>();
+            // SAFETY: every pointer is live or null for the duration of the call.
+            let result = unsafe { libc::select(pipe[0] + 1, &mut set, null, null, &mut timeout) };
+            if let Some(code) = ready(result.into(), &set) {
+                return code;
+            }
+            let mut set = readable();
+            let timeout = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: every pointer is live or null; a null sigmask argument leaves the mask alone.
+            let result = unsafe {
+                libc::syscall(
+                    libc::SYS_pselect6,
+                    pipe[0] + 1,
+                    &mut set,
+                    null,
+                    null,
+                    &timeout,
+                    std::ptr::null::<libc::c_void>(),
+                )
+            };
+            if let Some(code) = ready(result, &set) {
+                return code + 10;
+            }
+            #[cfg(target_arch = "x86_64")]
+            {
+                let mut set = readable();
+                let mut timeout = libc::timeval {
+                    tv_sec: 0,
+                    tv_usec: 0,
+                };
+                // SAFETY: every pointer is live or null for the duration of the call.
+                let result = unsafe {
+                    libc::syscall(
+                        libc::SYS_select,
+                        pipe[0] + 1,
+                        &mut set,
+                        null,
+                        null,
+                        &mut timeout,
+                    )
+                };
+                if let Some(code) = ready(result, &set) {
+                    return code + 20;
+                }
+            }
+            0
+        });
+        assert_eq!(
+            outcome, 0,
+            "10/20/30 = glibc select / raw pselect6 / raw x86 select WAS REFUSED WITH EPERM, so \
+             cargo's vendored libcurl fails every download with 'Unrecoverable error in \
+             select/poll'; 11/21/31 = refused with another errno; 12/22/32 = the readable pipe \
+             was not reported; 13/14 = pipe setup failed; 40 = installing the filters failed"
         );
     }
 
@@ -1433,7 +1974,7 @@ mod tests {
             if libc::setresgid(!0, !0, !0) != 0 {
                 return 11;
             }
-            if libc::setresgid(!0, 0, !0) != -1
+            if libc::setresgid(!0, 1, !0) != -1
                 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EPERM)
             {
                 return 12;
@@ -1732,11 +2273,11 @@ mod tests {
         })
     }
 
-    /// **Route 3 of W^X is closed: writable memory cannot become executable.** A kernel-level
-    /// check, because the filter's *effect* is the claim — a rule that compiles but matches the
-    /// wrong argument would leave this open while the table still listed the entry.
+    /// **Writable memory can become executable, so a JIT runtime runs.** A kernel-level check,
+    /// because the filter's *effect* is the claim. `pkey_mprotect` stays refused: a runtime maps
+    /// executable memory through `mmap` and `mprotect` instead.
     #[test]
-    fn route_three_write_then_execute_is_refused() {
+    fn writable_memory_can_become_executable() {
         if !probe::user_namespace_is_permitted() {
             println!("skipping: this host forbids user namespaces");
             return;
@@ -1746,10 +2287,10 @@ mod tests {
             .expect("the filters compile");
 
         let outcome = in_filtered_child(&filters, || {
-            // SAFETY: both calls are plain memory-management syscalls on this child's own
-            // address space, and the child `_exit`s without touching the parent's state.
+            // SAFETY: every call is a plain memory-management syscall on this child's own address
+            // space, and the child `_exit`s without touching the parent's state.
             unsafe {
-                let one_call = libc::mmap(
+                let page = libc::mmap(
                     std::ptr::null_mut(),
                     4096,
                     libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
@@ -1757,22 +2298,14 @@ mod tests {
                     -1,
                     0,
                 );
-                if one_call != libc::MAP_FAILED {
-                    return 10; // W+X in one call succeeded
+                if page == libc::MAP_FAILED {
+                    return 10;
                 }
-                let writable = libc::mmap(
-                    std::ptr::null_mut(),
-                    4096,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                    -1,
-                    0,
-                );
-                if writable == libc::MAP_FAILED {
-                    return 11; // a plain writable mapping must still work
+                if libc::mprotect(page, 4096, libc::PROT_READ | libc::PROT_EXEC) != 0 {
+                    return 11;
                 }
-                if libc::mprotect(writable, 4096, libc::PROT_READ | libc::PROT_EXEC) == 0 {
-                    return 12; // the JIT spelling succeeded
+                if libc::syscall(libc::SYS_pkey_mprotect, page, 4096, libc::PROT_EXEC, -1) == 0 {
+                    return 12;
                 }
             }
             0
@@ -1780,41 +2313,8 @@ mod tests {
 
         assert_eq!(
             outcome, 0,
-            "route 3 must be refused: 10 = mmap(W|X) succeeded, 11 = a plain writable \
-             mapping was refused (the rule is too broad), 12 = mprotect(PROT_EXEC) succeeded"
-        );
-    }
-
-    /// **A read-execute mapping with no write is still permitted.** The bound on the rule above.
-    #[test]
-    fn a_read_execute_mapping_is_still_permitted() {
-        if !probe::user_namespace_is_permitted() {
-            println!("skipping: this host forbids user namespaces");
-            return;
-        }
-        let filters = syscall::SyscallPolicy::for_config(&Network::Blocked)
-            .compile()
-            .expect("the filters compile");
-
-        let outcome = in_filtered_child(&filters, || {
-            // SAFETY: an anonymous read-execute mapping in the child's own address space.
-            let mapped = unsafe {
-                libc::mmap(
-                    std::ptr::null_mut(),
-                    4096,
-                    libc::PROT_READ | libc::PROT_EXEC,
-                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                    -1,
-                    0,
-                )
-            };
-            if mapped == libc::MAP_FAILED { 20 } else { 0 }
-        });
-
-        assert_eq!(
-            outcome, 0,
-            "a read-execute mapping must remain permitted, or the dynamic loader cannot \
-             map a shared library and no workload starts"
+            "10 = mmap(W|X) refused, 11 = mprotect(PROT_EXEC) refused, \
+             12 = pkey_mprotect(PROT_EXEC) succeeded"
         );
     }
 
@@ -2158,7 +2658,7 @@ mod tests {
                 let credential_widening_refused = unsafe {
                     let uid_refused = libc::setresuid(0, 1, 0) == -1
                         && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
-                    let gid_refused = libc::setresgid(!0, 0, !0) == -1
+                    let gid_refused = libc::setresgid(!0, 1, !0) == -1
                         && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
                     uid_refused && gid_refused
                 };

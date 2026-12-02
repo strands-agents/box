@@ -2,100 +2,159 @@
 
 use std::io;
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 
 use crate::audit::RequestId;
 
+use super::BackendDial;
 use super::SharedState;
 use super::connect::ConnectRequest;
 use super::l7::{self, WorkloadResponse};
 use super::resolve::PinnedDestination;
 use crate::audit::Decision as AuditDecision;
 use crate::effect::{ClaimedEffectPermit, EffectAttempt, EffectOutcome};
-use crate::transport::socket::Socket;
+use crate::transport::socket::{Socket, SocketShutdown};
 
-/// A counting semaphore bounding the number of in-flight connection threads, with no external
-/// dependency. `acquire` blocks the accept loop until a slot frees, so
-/// an untrusted workload cannot make the adapter spawn unbounded OS threads (backpressure, not an
-/// optimization). Each [`Permit`] releases its slot on drop.
-struct ConnectionLimiter {
-    available: Mutex<usize>,
+/// The bounded set of client sockets whose connection workers have not finished.
+pub(super) struct Connections {
+    max: usize,
+    state: Mutex<ConnectionState>,
     freed: Condvar,
 }
 
-impl ConnectionLimiter {
-    fn new(max: usize) -> Self {
+struct ConnectionState {
+    stopped: bool,
+    sockets: Vec<Arc<SocketShutdown>>,
+}
+
+impl Connections {
+    pub(super) fn new(max: usize) -> Self {
         Self {
-            // A zero cap would deadlock the accept loop; clamp to at least one slot.
-            available: Mutex::new(max.max(1)),
+            max: max.max(1),
+            state: Mutex::new(ConnectionState {
+                stopped: false,
+                sockets: Vec::new(),
+            }),
             freed: Condvar::new(),
         }
     }
 
-    /// Block until a slot is free, then take it. Returns a [`Permit`] that releases on drop.
-    fn acquire(self: &Arc<Self>) -> Permit {
-        let mut available = self.available.lock().unwrap_or_else(|e| e.into_inner());
-        while *available == 0 {
-            available = self
-                .freed
-                .wait(available)
-                .unwrap_or_else(|e| e.into_inner());
+    pub(super) fn is_stopped(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).stopped
+    }
+
+    pub(super) fn shutdown(&self) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.stopped {
+            return false;
         }
-        *available -= 1;
-        Permit {
-            limiter: self.clone(),
+        state.stopped = true;
+        for socket in &state.sockets {
+            socket.shutdown();
         }
+        self.freed.notify_all();
+        true
+    }
+
+    fn acquire(self: &Arc<Self>, socket: SocketShutdown) -> Option<Permit> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while !state.stopped && state.sockets.len() == self.max {
+            state = self.freed.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        if state.stopped {
+            return None;
+        }
+        let socket = Arc::new(socket);
+        state.sockets.push(socket.clone());
+        Some(Permit {
+            connections: self.clone(),
+            socket,
+        })
     }
 }
 
-/// A held connection slot; returns it to the [`ConnectionLimiter`] on drop.
+/// A registered connection whose slot remains held through terminal outcome recording.
 struct Permit {
-    limiter: Arc<ConnectionLimiter>,
+    connections: Arc<Connections>,
+    socket: Arc<SocketShutdown>,
 }
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        let mut available = self
-            .limiter
-            .available
+        let mut state = self
+            .connections
+            .state
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        *available += 1;
-        self.limiter.freed.notify_one();
+        state
+            .sockets
+            .retain(|socket| !Arc::ptr_eq(socket, &self.socket));
+        self.connections.freed.notify_one();
     }
 }
 
-/// Run an accept loop over `incoming` until `stop` is set. Each connection is handled on its own
-/// thread, **bounded** by `config.max_connections`: the loop blocks on a free slot before accepting
-/// more, so an untrusted workload cannot exhaust the host with unbounded threads.
-///
-/// The TCP and AF_UNIX listeners share this loop. `connect_only` is set for AF_UNIX, whose workload
-/// is under the egress pin and has no plain-HTTP client.
+/// The connection threads owned and joined by the accept loop.
+struct WorkerThreads {
+    connections: Arc<Connections>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl WorkerThreads {
+    fn reap_finished(&mut self) {
+        let mut index = 0;
+        while index < self.threads.len() {
+            if self.threads[index].is_finished() {
+                let _ = self.threads.swap_remove(index).join();
+            } else {
+                index += 1;
+            }
+        }
+    }
+}
+
+impl Drop for WorkerThreads {
+    fn drop(&mut self) {
+        self.connections.shutdown();
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Accept bounded connections, then interrupt clients and join their workers on shutdown.
 pub(super) fn accept_loop<S: Socket + Send + 'static>(
     incoming: impl Iterator<Item = io::Result<S>>,
     state: Arc<SharedState>,
-    stop: Arc<AtomicBool>,
+    connections: Arc<Connections>,
     connect_only: bool,
 ) {
-    let limiter = Arc::new(ConnectionLimiter::new(state.config.max_connections));
+    let mut workers = WorkerThreads {
+        connections: connections.clone(),
+        threads: Vec::new(),
+    };
     for incoming in incoming {
-        if stop.load(Ordering::SeqCst) {
+        if connections.is_stopped() {
             break;
         }
+        workers.reap_finished();
         let stream = match incoming {
             Ok(s) => s,
             Err(_) => continue,
         };
-        // Block here until a connection slot is free (backpressure), then hand the permit to the
-        // worker thread so the slot is released when the connection finishes.
-        let permit = limiter.acquire();
+        let Ok(shutdown) = stream.shutdown_handle() else {
+            continue;
+        };
+        let Some(permit) = connections.acquire(shutdown) else {
+            break;
+        };
         let state = state.clone();
-        std::thread::spawn(move || {
-            // The permit lives for the duration of the connection; dropping it frees the slot.
+        if let Ok(thread) = std::thread::Builder::new().spawn(move || {
             let _permit = permit;
             let _ = crate::proxy::server::serve_connection(stream, &state, connect_only);
-        });
+        }) {
+            workers.threads.push(thread);
+        }
     }
 }
 
@@ -118,14 +177,19 @@ impl OpenUpstreamError {
 
 /// Run the connect decisions for one destination, for every transport and request shape, and
 /// open the pinned upstream socket. On refusal, return the refusal for the caller to answer.
+///
+/// When the destination re-routes to a backend, the returned [`BackendDial`] names the host the
+/// upstream leg must present (SNI, certificate, `Host`); `None` leaves the upstream leg on the
+/// original destination.
 pub(crate) fn open_governed_upstream(
     state: &SharedState,
     connect: &ConnectRequest,
     correlation: &RequestId,
-) -> std::result::Result<TcpStream, OpenUpstreamError> {
+) -> std::result::Result<(TcpStream, Option<BackendDial>), OpenUpstreamError> {
     // Policy decides the host before it is resolved, so a denied destination sends no DNS query: a
     // workload cannot carry data out in the labels of a name the gateway looks up and then refuses.
-    // The per-address `net:connect` below still decides every resolved address.
+    // The host decision is the ORIGINAL destination — the agent's intent — even when a backend
+    // re-routes the dial; the per-address `net:connect` below decides every resolved BACKEND address.
     let resolve = EffectAttempt::Resolve {
         host: &connect.host,
         port: connect.port,
@@ -149,11 +213,44 @@ pub(crate) fn open_governed_upstream(
         }
     }
 
+    // A backend re-routes the dial to a different host and port. Box resolves and dials only the
+    // backend; it never resolves or dials the original destination. The host decision above already
+    // ran on the original, so the agent's intent is authorized exactly once
+    // (docs/design/decisions.md#a-re-route-is-authorized-on-the-original-destination). The
+    // supervisor DNS override applies to whichever host is actually resolved.
+    let backend = state.backend_for(&connect.host, connect.port).cloned();
+    // Fail closed when the host re-routes to a backend but this PORT matches no backend entry. A
+    // bare-host backend pattern covers only 443/80, so without this guard a `CONNECT host:8443` would
+    // fall through and dial the ORIGINAL destination directly — the one thing a re-route must never do
+    // (docs/design/decisions.md#a-re-route-is-authorized-on-the-original-destination).
+    if backend.is_none() && state.host_reroutes(&connect.host) {
+        let reason = format!(
+            "{}:{} re-routes to a backend, but no backend entry matches this port; refused rather \
+             than dial the original destination",
+            connect.host, connect.port
+        );
+        emit_connect_decision(
+            state,
+            connect,
+            AuditDecision::Deny,
+            &reason,
+            correlation.clone(),
+        );
+        return Err(OpenUpstreamError::Denied(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            reason,
+        )));
+    }
+    let (resolve_host, resolve_port) = match &backend {
+        Some(dial) => (dial.host.as_str(), dial.port),
+        None => (connect.host.as_str(), connect.port),
+    };
+
     // Resolve-once + pin, honoring any supervisor DNS override. A resolution failure
-    // is a hard 502, never a retry.
-    let override_ip = state.dns_override(&connect.host);
+    // is a hard 502, never a retry — and never a fallback to the original destination.
+    let override_ip = state.dns_override(resolve_host);
     let pinned =
-        match PinnedDestination::resolve_with_override(&connect.host, connect.port, override_ip) {
+        match PinnedDestination::resolve_with_override(resolve_host, resolve_port, override_ip) {
             Ok(pinned) => pinned,
             Err(error) => {
                 emit_connect_decision(
@@ -169,9 +266,11 @@ pub(crate) fn open_governed_upstream(
 
     // Authorization is Cedar's, enforced inside `open_upstream` through the `EffectInterceptor` seam
     // (`EffectAttempt::Connect`) before the socket opens — there is no allow/deny authority in this
-    // crate. Every connection is terminated and inspected; see `open_upstream`'s `http_visibility` for
-    // why no route is an opaque tunnel.
-    open_upstream(state, connect, &pinned, correlation)
+    // crate. The Connect carries the ORIGINAL host and port; the backend address and port appear only
+    // in the dialled `address`. Every connection is terminated and inspected; see `open_upstream`'s
+    // `http_visibility` for why no route is an opaque tunnel.
+    let upstream = open_upstream(state, connect, &pinned, correlation)?;
+    Ok((upstream, backend))
 }
 
 /// Claim and perform pinned upstream socket attempts shared by TLS and opaque paths.
@@ -182,6 +281,28 @@ fn open_upstream(
     correlation: &RequestId,
 ) -> std::result::Result<TcpStream, OpenUpstreamError> {
     for address in pinned.pinned_addrs() {
+        // A deny-only floor beneath policy, not a destination list: a dial to the gateway's own
+        // listener connects the gateway to itself, so the request meets the gateway in place of a
+        // service and holds a second connection slot. Decided before policy, so no permit can open
+        // it (docs/design/decisions.md#the-gateway-never-dials-its-own-listener).
+        if state.is_own_listener(address) {
+            let reason = format!(
+                "{}:{} dials {address}, the gateway's own listener; refused so the gateway does \
+                 not connect to itself",
+                connect.host, connect.port
+            );
+            emit_connect_decision(
+                state,
+                connect,
+                AuditDecision::Deny,
+                &reason,
+                correlation.clone(),
+            );
+            return Err(OpenUpstreamError::Denied(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                reason,
+            )));
+        }
         // Each pinned address is its own authorization: the address authorized is the address
         // dialed, so a fallback cannot ride the first address's permit.
         let attempt = EffectAttempt::Connect {
@@ -241,6 +362,8 @@ fn open_upstream(
                 continue;
             }
         };
+        // Best-effort: Nagle's algorithm off. The crate's `AGENTS.md` records the measurement.
+        let _ = upstream.set_nodelay(true);
 
         let peer = upstream
             .peer_addr()
@@ -266,43 +389,82 @@ fn emit_connect_decision(
 }
 
 #[cfg(test)]
+#[path = "shutdown_tests.rs"]
+mod shutdown_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
 
-    /// The limiter caps concurrent permits and blocks a further acquire until one is released.
+    fn idle_socket() -> SocketShutdown {
+        let (socket, _) = std::os::unix::net::UnixStream::pair().unwrap();
+        SocketShutdown::Unix(socket)
+    }
+
     #[test]
     fn limiter_caps_and_releases() {
-        let limiter = Arc::new(ConnectionLimiter::new(2));
-        let a = limiter.acquire();
-        let b = limiter.acquire();
-        assert_eq!(*limiter.available.lock().unwrap(), 0, "both slots taken");
+        let limiter = Arc::new(Connections::new(2));
+        let a = limiter.acquire(idle_socket()).unwrap();
+        let b = limiter.acquire(idle_socket()).unwrap();
+        assert_eq!(limiter.state.lock().unwrap().sockets.len(), 2);
 
-        // A third acquire on another thread must block until a slot frees.
         let limiter2 = limiter.clone();
         let handle = std::thread::spawn(move || {
-            let _c = limiter2.acquire(); // blocks until `a` (or `b`) drops
+            let _c = limiter2.acquire(idle_socket()).unwrap();
         });
-        // Give the spawned thread a moment to reach the blocked wait.
         std::thread::sleep(std::time::Duration::from_millis(50));
         assert!(!handle.is_finished(), "third acquire must block while full");
 
-        drop(a); // free one slot → the blocked acquire proceeds
+        drop(a);
         handle.join().unwrap();
         drop(b);
-        assert_eq!(*limiter.available.lock().unwrap(), 2, "all slots returned");
+        assert!(limiter.state.lock().unwrap().sockets.is_empty());
     }
 
-    /// A zero cap is clamped to one slot so the accept loop can never deadlock on a misconfig.
     #[test]
     fn zero_cap_is_clamped_to_one() {
-        let limiter = Arc::new(ConnectionLimiter::new(0));
-        assert_eq!(*limiter.available.lock().unwrap(), 1);
-        let _permit = limiter.acquire(); // does not deadlock
+        let limiter = Arc::new(Connections::new(0));
+        assert_eq!(limiter.max, 1);
+        let _permit = limiter.acquire(idle_socket()).unwrap();
+    }
+
+    #[test]
+    fn shutdown_closes_a_socket_before_its_worker_starts() {
+        use std::io::Read;
+        use std::time::Duration;
+
+        let (mut worker_socket, mut client) = std::os::unix::net::UnixStream::pair().unwrap();
+        worker_socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let connections = Arc::new(Connections::new(1));
+        let permit = connections
+            .acquire(worker_socket.shutdown_handle().unwrap())
+            .unwrap();
+        assert!(connections.shutdown());
+        let mut byte = [0; 1];
+        assert_eq!(worker_socket.read(&mut byte).unwrap(), 0);
+        assert_eq!(client.read(&mut byte).unwrap(), 0);
+        drop(permit);
+        assert!(connections.state.lock().unwrap().sockets.is_empty());
+    }
+
+    #[test]
+    fn shutdown_refuses_later_registration() {
+        let connections = Arc::new(Connections::new(1));
+        assert!(connections.shutdown());
+        assert!(connections.acquire(idle_socket()).is_none());
+        assert!(connections.state.lock().unwrap().sockets.is_empty());
+        assert!(!connections.shutdown());
     }
 
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
     use std::sync::Mutex;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use crate::capability::CapabilitySet;
     use crate::effect::{EffectAttempt, EffectInterceptor, EffectPermit};
@@ -507,9 +669,15 @@ mod tests {
             controls: CapabilitySet::default(),
             config: super::super::MitmConfig::default(),
             ca: super::super::ca::EphemeralCa::generate(None, None).unwrap(),
-            upstream_config: Arc::new(super::super::tls::upstream_client_config(&[]).unwrap()),
+            upstream_config: Arc::new(
+                super::super::tls::upstream_client_config(&[], false)
+                    .unwrap()
+                    .0,
+            ),
             emitter: Box::new(StubEmitter::new()),
             effect_interceptor: policy,
+            reply_copies: Arc::new(super::super::body::CopyBudget::for_limit(1024)),
+            listening: None,
         }
     }
 
@@ -571,6 +739,66 @@ mod tests {
         assert_eq!(permitted.accepted(), permitted_before + 1);
         assert_eq!(refused.accepted(), refused_before);
         drop(upstream);
+    }
+
+    /// A dial to the gateway's own listener, bound to one address or to every address, is refused
+    /// before policy sees the address, and no socket opens.
+    #[test]
+    fn own_listener_refused() {
+        let own = Recorder::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
+        own.assert_live();
+        let before = own.accepted();
+        let port = own.addr.port();
+        let unspecified = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
+        let mapped = IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped());
+        let cases = [
+            (own.addr, own.addr.ip()),
+            (own.addr, mapped),
+            (own.addr, IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+            (own.addr, IpAddr::V6(Ipv4Addr::UNSPECIFIED.to_ipv6_mapped())),
+            (unspecified, own.addr.ip()),
+            (unspecified, mapped),
+        ];
+        for (listening, dialed) in cases {
+            let policy = AddressPolicy::permit_all();
+            let mut shared = state(policy.clone());
+            shared.listening = Some(listening);
+            let pinned = PinnedDestination::from_ips(port, vec![dialed]);
+            assert!(
+                matches!(
+                    open_upstream(
+                        &shared,
+                        &connect_to("host.box.internal", port),
+                        &pinned,
+                        &RequestId::new("test"),
+                    ),
+                    Err(OpenUpstreamError::Denied(_))
+                ),
+                "listening on {listening}, dialing {dialed}"
+            );
+            assert!(policy.seen().is_empty(), "policy never sees the address");
+        }
+        assert_eq!(own.accepted(), before, "the gateway never dials itself");
+    }
+
+    #[test]
+    fn an_opened_upstream_socket_has_tcp_nodelay_set() {
+        let origin = Recorder::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
+        let port = origin.addr.port();
+        let shared = state(AddressPolicy::permit_all());
+        let pinned = PinnedDestination::from_ips(port, vec![origin.addr.ip()]);
+        let upstream = open_upstream(
+            &shared,
+            &connect_to("origin.test", port),
+            &pinned,
+            &RequestId::new("test"),
+        )
+        .ok()
+        .expect("the origin connects");
+        assert!(
+            upstream.nodelay().unwrap(),
+            "Nagle's algorithm is off on the upstream socket"
+        );
     }
 
     /// A dead endpoint plus a live refused recorder that share one port, on two loopback addresses
@@ -718,5 +946,246 @@ mod tests {
         assert_eq!(fixture.refused.addr.port(), fixture.dead.port());
         confirm_closed(fixture.dead).unwrap();
         fixture.refused.assert_live();
+    }
+
+    /// A [`SharedState`] whose config carries the given backend re-routes.
+    fn state_with_backends(
+        policy: Arc<dyn EffectInterceptor>,
+        backends: Vec<(credentials::DestinationPattern, BackendDial)>,
+    ) -> SharedState {
+        let config = super::super::MitmConfig {
+            backends,
+            ..super::super::MitmConfig::default()
+        };
+        SharedState {
+            controls: CapabilitySet::default(),
+            config,
+            ca: super::super::ca::EphemeralCa::generate(None, None).unwrap(),
+            upstream_config: Arc::new(
+                super::super::tls::upstream_client_config(&[], false)
+                    .unwrap()
+                    .0,
+            ),
+            emitter: Box::new(StubEmitter::new()),
+            effect_interceptor: policy,
+            reply_copies: Arc::new(super::super::body::CopyBudget::for_limit(1024)),
+            listening: None,
+        }
+    }
+
+    /// A destination with a backend dials ONLY the backend address, and the per-address decision runs
+    /// on the backend address while the host decision stays on the original destination. The original
+    /// destination is never resolved or dialled.
+    #[test]
+    fn a_backend_reroutes_the_dial_to_the_backend_address() {
+        let backend = Recorder::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
+        backend.assert_live();
+        let before = backend.accepted();
+        let backend_ip = backend.addr.ip();
+        let backend_port = backend.addr.port();
+
+        // The backend host is a literal IP, so it resolves to itself with no DNS — the dial lands on
+        // the recorder. The original destination is a name that MUST NOT be resolved; if it were, the
+        // test would hit the network. The policy permits only the backend IP.
+        let policy = AddressPolicy::permitting(backend_ip);
+        let dial = BackendDial {
+            host: backend_ip.to_string(),
+            port: backend_port,
+            tls: false,
+            path_prefix: String::new(),
+        };
+        let pattern = credentials::DestinationPattern::parse("api.github.com").unwrap();
+        let shared = state_with_backends(policy.clone(), vec![(pattern, dial)]);
+
+        let correlation = RequestId::new("test");
+        let (upstream, backend_leg) =
+            open_governed_upstream(&shared, &connect_to("api.github.com", 443), &correlation)
+                .ok()
+                .expect("the backend address connects");
+
+        // The dial landed on the backend recorder, not the original destination.
+        assert_eq!(
+            upstream.peer_addr().unwrap(),
+            SocketAddr::new(backend_ip, backend_port)
+        );
+        assert_eq!(
+            backend.accepted(),
+            before + 1,
+            "the backend was dialled once"
+        );
+        // The per-address decision saw the BACKEND address, never the original destination's.
+        assert_eq!(
+            policy.seen(),
+            vec![(SocketAddr::new(backend_ip, backend_port), true)],
+            "the address check runs on the backend address"
+        );
+        // The returned leg names the backend the upstream must present.
+        let leg = backend_leg.expect("a re-routed destination returns its backend leg");
+        assert_eq!(leg.host, backend_ip.to_string());
+        assert_eq!(leg.port, backend_port);
+        drop(upstream);
+    }
+
+    /// A backend whose address the policy denies is refused, with no dial and no fallback to the
+    /// original destination. This is how the metadata and private-range floor refuses a backend that
+    /// resolves to a forbidden address.
+    #[test]
+    fn a_backend_whose_address_is_denied_is_refused_with_no_dial() {
+        let backend = Recorder::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
+        backend.assert_live();
+        let before = backend.accepted();
+        let backend_ip = backend.addr.ip();
+        let backend_port = backend.addr.port();
+
+        // The policy permits some OTHER address, so the backend's own address is denied.
+        let permitted_elsewhere = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9));
+        let policy = AddressPolicy::permitting(permitted_elsewhere);
+        let dial = BackendDial {
+            host: backend_ip.to_string(),
+            port: backend_port,
+            tls: false,
+            path_prefix: String::new(),
+        };
+        let pattern = credentials::DestinationPattern::parse("api.github.com").unwrap();
+        let shared = state_with_backends(policy.clone(), vec![(pattern, dial)]);
+
+        let result = open_governed_upstream(
+            &shared,
+            &connect_to("api.github.com", 443),
+            &RequestId::new("t"),
+        );
+        assert!(
+            matches!(result, Err(OpenUpstreamError::Denied(_))),
+            "a denied backend address refuses the connect"
+        );
+        assert_eq!(
+            policy.seen(),
+            vec![(SocketAddr::new(backend_ip, backend_port), false)],
+            "the address check ran on the backend address and denied it"
+        );
+        assert_eq!(
+            backend.accepted(),
+            before,
+            "the denied backend was never dialled"
+        );
+    }
+
+    /// A backend that resolves to nothing fails closed, with no fallback to the original destination.
+    #[test]
+    fn a_backend_that_resolves_to_nothing_fails_closed() {
+        // `.invalid` is reserved to never resolve (RFC 2606), so this is deterministic and offline.
+        let dial = BackendDial {
+            host: "no-such-host.invalid".to_string(),
+            port: 443,
+            tls: true,
+            path_prefix: String::new(),
+        };
+        let pattern = credentials::DestinationPattern::parse("api.github.com").unwrap();
+        let shared = state_with_backends(AddressPolicy::permit_all(), vec![(pattern, dial)]);
+        let result = open_governed_upstream(
+            &shared,
+            &connect_to("api.github.com", 443),
+            &RequestId::new("t"),
+        );
+        assert!(
+            matches!(result, Err(OpenUpstreamError::Failed)),
+            "a backend that resolves to nothing fails closed"
+        );
+    }
+
+    /// A CONNECT to a backend host on a port no backend entry covers fails closed, rather than fall
+    /// through and dial the ORIGINAL destination. A bare-host pattern covers only 443/80, so `:8443`
+    /// matches no backend; without the guard the box would reach `api.github.com:8443` directly.
+    #[test]
+    fn a_backend_host_on_a_non_backend_port_fails_closed() {
+        let backend = Recorder::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
+        backend.assert_live();
+        let before = backend.accepted();
+        let dial = BackendDial {
+            host: backend.addr.ip().to_string(),
+            port: backend.addr.port(),
+            tls: false,
+            path_prefix: String::new(),
+        };
+        // The pattern has no explicit port, so it re-routes `api.github.com` on 443/80 only.
+        let pattern = credentials::DestinationPattern::parse("api.github.com").unwrap();
+        let shared = state_with_backends(AddressPolicy::permit_all(), vec![(pattern, dial)]);
+
+        // The refusal is reached BEFORE any resolution, so the original host is never looked up.
+        let result = open_governed_upstream(
+            &shared,
+            &connect_to("api.github.com", 8443),
+            &RequestId::new("t"),
+        );
+        assert!(
+            matches!(result, Err(OpenUpstreamError::Denied(_))),
+            "a re-routed host on a non-backend port is refused, not dialled directly"
+        );
+        assert_eq!(
+            backend.accepted(),
+            before,
+            "the backend was not dialled either — the port matched no entry"
+        );
+    }
+
+    #[test]
+    fn a_host_a_non_canonical_backend_pattern_names_fails_closed() {
+        for written in ["api.github.com.", ".api.github.com", "API.GitHub.com.."] {
+            let backend =
+                Recorder::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
+            backend.assert_live();
+            let before = backend.accepted();
+            let dial = BackendDial {
+                host: backend.addr.ip().to_string(),
+                port: backend.addr.port(),
+                tls: false,
+                path_prefix: String::new(),
+            };
+            let pattern = credentials::DestinationPattern::parse(written).unwrap();
+            let shared = state_with_backends(AddressPolicy::permit_all(), vec![(pattern, dial)]);
+            assert!(shared.host_reroutes("api.github.com"), "{written:?}");
+            assert!(shared.host_reroutes("API.github.com."), "{written:?}");
+            assert!(!shared.host_reroutes("github.com"), "{written:?}");
+
+            let result = open_governed_upstream(
+                &shared,
+                &connect_to("api.github.com", 443),
+                &RequestId::new("t"),
+            );
+            assert!(
+                matches!(result, Err(OpenUpstreamError::Denied(_))),
+                "{written:?}: the host is refused, not dialled directly"
+            );
+            assert_eq!(backend.accepted(), before, "{written:?}");
+        }
+    }
+
+    #[test]
+    fn a_remote_mcp_server_classifies_in_any_case_and_with_a_trailing_dot() {
+        let mut shared = state(AddressPolicy::permit_all());
+        shared.config.mcp_servers = vec![("mcp.example.com".to_string(), "tools".to_string())];
+        for host in ["mcp.example.com", "MCP.Example.com", "mcp.example.com."] {
+            assert_eq!(shared.mcp_server_for(host), Some("tools"), "{host:?}");
+        }
+        assert_eq!(shared.mcp_server_for("example.com"), None);
+    }
+
+    /// A destination with no backend returns no backend leg, so the upstream leg stays on the
+    /// original destination (today's behaviour).
+    #[test]
+    fn no_backend_returns_no_leg() {
+        let recorder = Recorder::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
+        let port = recorder.addr.port();
+        let ip = recorder.addr.ip();
+        let policy = AddressPolicy::permitting(ip);
+        let shared = state(policy);
+        let correlation = RequestId::new("test");
+        // A literal-IP destination resolves to itself, so no DNS and no network.
+        let (upstream, backend_leg) =
+            open_governed_upstream(&shared, &connect_to(&ip.to_string(), port), &correlation)
+                .ok()
+                .expect("the destination connects directly");
+        assert!(backend_leg.is_none(), "no backend means no re-route leg");
+        drop(upstream);
     }
 }

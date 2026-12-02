@@ -36,11 +36,11 @@ use credentials::{
     Backend, DestinationPattern, InjectMode, Locator, PhantomCheck, RouteSpec, Vault, VaultConfig,
 };
 use egress_gateway::{
-    AuditDecision, CapabilitySet, CredentialCapability, EffectAttempt, EffectInterceptor,
-    EffectOutcome, EffectPermit, MitmConfig, MitmInterceptor, StubEmitter,
+    AuditDecision, BackendDial, CapabilitySet, CredentialCapability, EffectAttempt,
+    EffectInterceptor, EffectOutcome, EffectPermit, MitmConfig, MitmInterceptor, StubEmitter,
 };
 
-use harness::{TlsUpstream, WorkloadClient};
+use harness::{SeenRequest, TlsUpstream, WorkloadClient};
 
 // ============================================================================================
 // The PDP stand-in: authorization arrives ONLY through the EffectInterceptor seam
@@ -154,10 +154,91 @@ fn advisory_store(host: &str, port: u16, secret: &'static str) -> Arc<Vault> {
     Arc::new(opened.into_vault())
 }
 
+/// A backend store for `host:port`: ONE vault holding both a strip-phantom route (the destination
+/// secret) and a box-owned route (the backend token), exactly as the box opens a backend entry.
+fn backend_store(host: &str, port: u16, backend_secret: &'static str) -> Arc<Vault> {
+    let header = || InjectMode::header("Bearer {}".to_string(), None).expect("a valid placement");
+    let opened = Vault::open(
+        VaultConfig::new(Backend::local(), "tenant")
+            .route(RouteSpec::strip_phantom(pat(host, port), header()))
+            .route(RouteSpec::box_owned(
+                pat(host, port),
+                env_locator(backend_secret),
+                header(),
+            )),
+    )
+    .expect("the backend vault opens");
+    Arc::new(opened.into_vault())
+}
+
 /// A `host:port` destination pattern (the test upstream is on an ephemeral port, so patterns must
 /// carry the exact port — the matcher's default web-port inference only covers 443/80).
 fn pat(host: &str, port: u16) -> DestinationPattern {
     DestinationPattern::parse(&format!("{host}:{port}")).unwrap()
+}
+
+/// Independently recompute the SigV4 signature over the request `seen` received — a separate
+/// implementation from the box's signer (`ring` HMAC/SHA-256) — so a test can assert the box signed
+/// exactly those bytes (the backend `Host`, the forwarded path, and the body). `credential` and
+/// `signed_headers` are the values parsed from the box's `Authorization`.
+fn recompute_sigv4(
+    seen: &SeenRequest,
+    secret: &str,
+    credential: &str,
+    signed_headers: &str,
+    body: &[u8],
+) -> String {
+    use ring::{digest, hmac};
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+    fn sha256_hex(data: &[u8]) -> String {
+        hex(digest::digest(&digest::SHA256, data).as_ref())
+    }
+    fn sign(key: &[u8], data: &[u8]) -> Vec<u8> {
+        hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, key), data)
+            .as_ref()
+            .to_vec()
+    }
+
+    // The request line the upstream received: "METHOD TARGET HTTP/1.1".
+    let mut line = seen.raw.lines().next().expect("a request line").split(' ');
+    let method = line.next().expect("a method");
+    let target = line.next().expect("a target");
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+
+    // scope = date/region/service/aws4_request (everything after the access-key id).
+    let scope = credential.split_once('/').expect("a credential scope").1;
+    let mut scope_parts = scope.split('/');
+    let date = scope_parts.next().expect("a date");
+    let region = scope_parts.next().expect("a region");
+    let service = scope_parts.next().expect("a service");
+    let amz_date = seen.header("x-amz-date").expect("an x-amz-date");
+
+    // Canonical headers over the signed header names, sorted, as `name:trimmed-value\n`.
+    let mut names: Vec<&str> = signed_headers.split(';').collect();
+    names.sort_unstable();
+    let canonical_headers: String = names
+        .iter()
+        .map(|name| format!("{name}:{}\n", seen.header(name).unwrap_or_default()))
+        .collect();
+    let signed = names.join(";");
+
+    let canonical_request = format!(
+        "{method}\n{path}\n{query}\n{canonical_headers}\n{signed}\n{}",
+        sha256_hex(body)
+    );
+    let string_to_sign = format!(
+        "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
+        sha256_hex(canonical_request.as_bytes())
+    );
+
+    let k_date = sign(format!("AWS4{secret}").as_bytes(), date.as_bytes());
+    let k_region = sign(&k_date, region.as_bytes());
+    let k_service = sign(&k_region, service.as_bytes());
+    let k_signing = sign(&k_service, b"aws4_request");
+    hex(&sign(&k_signing, string_to_sign.as_bytes()))
 }
 
 /// The proxy's TCP port. Every scenario in this file drives the default TCP transport, so
@@ -242,6 +323,440 @@ fn opaque_swap_reaches_upstream_with_real_secret() {
 }
 
 // ============================================================================================
+// POSITIVE: a backend re-route presents the backend on the wire, policy judges the original
+// ============================================================================================
+
+#[test]
+fn a_backend_reroute_presents_the_backend_and_judges_the_original() {
+    // The backend is the recording upstream, addressed by its own host so its certificate matches
+    // the SNI the gateway sends. The original destination is a different host the workload names.
+    let backend_host = "gw.example.test";
+    let upstream = TlsUpstream::start(backend_host);
+    let port = upstream.port();
+    let original = "api.github.test";
+
+    // One control on the original destination: a single vault holds both the strip-phantom route
+    // (the destination secret, whose placeholder is removed) and the box-owned route (the backend
+    // token, attached by the box). On the same `Authorization` header the backend token wins.
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(
+        pat(original, port),
+        backend_store(original, port, "gw-token-SECRET"),
+    )]);
+
+    let config = MitmConfig {
+        upstream_ca_pems: vec![upstream.ca_pem()],
+        // The BACKEND host resolves to the upstream; the original is never resolved.
+        dns_overrides: vec![(backend_host.to_string(), "127.0.0.1".parse().unwrap())],
+        backends: vec![(
+            pat(original, port),
+            BackendDial {
+                host: backend_host.to_string(),
+                port,
+                tls: true,
+                path_prefix: "/github".to_string(),
+            },
+        )],
+        ..MitmConfig::default()
+    };
+    // Policy authorizes the ORIGINAL host only.
+    // See docs/design/decisions.md#a-re-route-is-authorized-on-the-original-destination.
+    let emitter = Box::new(RECORDS.with(Clone::clone));
+    let handle = MitmInterceptor::start_with(
+        config,
+        controls,
+        FixedPolicy::allowing(&[original]),
+        emitter,
+        None,
+    )
+    .unwrap();
+
+    // The workload CONNECTs to the original host and sends GET /zen presenting its destination
+    // placeholder on Authorization (the strip-phantom route provisions it).
+    let mut client = WorkloadClient::connect(proxy_port(&handle), original, port);
+    client.send_request(
+        "GET",
+        "/zen",
+        &[("Authorization", "Bearer strands_box_workloadphantom")],
+        b"",
+    );
+    let status = client.read_status();
+    let seen = upstream.last_request();
+
+    assert_eq!(status, 200, "the re-routed request succeeded end-to-end");
+    // On the wire the backend sees its own host (with the non-default port) and the joined path.
+    assert_eq!(
+        seen.header("host"),
+        Some(format!("{backend_host}:{port}")),
+        "the backend receives its own Host, not the original destination"
+    );
+    assert!(
+        seen.raw.starts_with("GET /github/zen "),
+        "the backend path prefix joins in front of the agent path: {:?}",
+        seen.raw.lines().next()
+    );
+    // The backend token won on Authorization; the workload's destination placeholder was stripped.
+    assert_eq!(
+        seen.header("authorization").as_deref(),
+        Some("Bearer gw-token-SECRET"),
+        "the backend credential reaches the backend"
+    );
+    assert!(
+        !seen.raw.contains("strands_box_workloadphantom"),
+        "the destination placeholder is stripped and never rides to the backend"
+    );
+    // Policy judged the ORIGINAL destination, never the backend host.
+    assert!(
+        records().iter().any(|r| r.host == original),
+        "policy and audit judge the original destination"
+    );
+    assert!(
+        !records().iter().any(|r| r.host == backend_host),
+        "the backend host is never what policy judges"
+    );
+}
+
+/// A PLAIN-HTTP workload leg re-routed to an `https` backend is refused by the plaintext-credential
+/// floor, because the floor reads the WORKLOAD transport — not the backend leg. A credential-matched
+/// request on a plaintext workload connection is refused whatever scheme the backend leg uses.
+#[test]
+fn a_plain_workload_to_an_https_backend_is_refused_by_the_floor() {
+    let backend_host = "gw.example.test";
+    let upstream = TlsUpstream::start(backend_host);
+    let port = upstream.port();
+    let original = "api.github.test";
+
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(
+        pat(original, port),
+        backend_store(original, port, "gw-token-SECRET"),
+    )]);
+    let config = MitmConfig {
+        upstream_ca_pems: vec![upstream.ca_pem()],
+        dns_overrides: vec![(backend_host.to_string(), "127.0.0.1".parse().unwrap())],
+        backends: vec![(
+            pat(original, port),
+            BackendDial {
+                host: backend_host.to_string(),
+                port,
+                tls: true,
+                path_prefix: "/github".to_string(),
+            },
+        )],
+        ..MitmConfig::default()
+    };
+    let emitter = Box::new(RECORDS.with(Clone::clone));
+    let handle = MitmInterceptor::start_with(
+        config,
+        controls,
+        FixedPolicy::allowing(&[original]),
+        emitter,
+        None,
+    )
+    .unwrap();
+
+    // The workload connects in PLAIN HTTP (absolute-form request line), not CONNECT.
+    let reply = plain_exchange(
+        proxy_port(&handle),
+        &format!(
+            "GET http://{original}:{port}/zen HTTP/1.1\r\nHost: {original}:{port}\r\n\
+             Authorization: Bearer strands_box_workloadphantom\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    assert!(
+        reply.starts_with("HTTP/1.1 403"),
+        "a credential-matched plaintext workload leg is refused whatever the backend scheme: {reply:?}"
+    );
+    let reasons = format!("{:?}", records());
+    assert!(
+        reasons.contains("a secret must ride TLS"),
+        "the plaintext-credential floor fired on the workload transport: {reasons}"
+    );
+}
+
+// ============================================================================================
+// POSITIVE: a backend `auth` of aws:// is SigV4-signed over the BACKEND host, after the rewrite
+// ============================================================================================
+
+/// A re-route whose backend `auth` is `aws://` signs the request the backend receives: the signature
+/// scope and `Host` are the backend's, derived from the backend host, computed after the rewrite.
+#[test]
+fn a_backend_aws_auth_signs_over_the_backend_host() {
+    let _env = harness::AwsEnvGuard::set(
+        "AKIDEXAMPLE",
+        "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+        None,
+    );
+    // The backend is a Bedrock AgentCore Gateway host, which signs as `bedrock-agentcore`.
+    let backend_host = "gw.gateway.bedrock-agentcore.us-east-1.amazonaws.com";
+    let upstream = TlsUpstream::start(backend_host);
+    let port = upstream.port();
+    let original = "api.github.test";
+
+    // The signed route is keyed on the BACKEND host: the gateway's post-rewrite signing presents a
+    // backend `Outbound`, so it matches here and signs over the backend host. The capability is
+    // registered under the ORIGINAL destination, exactly as the box registers a backend vault.
+    let aws_auth = Locator::structured(
+        [("source".to_string(), "aws".to_string())]
+            .into_iter()
+            .collect(),
+    )
+    .unwrap();
+    let store = Arc::new(
+        Vault::open(
+            VaultConfig::new(Backend::local(), "t").route(
+                RouteSpec::signed_aws(pat(backend_host, port), aws_auth)
+                    .aws_scope("bedrock-agentcore", "us-east-1"),
+            ),
+        )
+        .unwrap()
+        .into_vault(),
+    );
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(original, port), store)]);
+
+    let config = MitmConfig {
+        upstream_ca_pems: vec![upstream.ca_pem()],
+        dns_overrides: vec![(backend_host.to_string(), "127.0.0.1".parse().unwrap())],
+        backends: vec![(
+            pat(original, port),
+            BackendDial {
+                host: backend_host.to_string(),
+                port,
+                tls: true,
+                path_prefix: "/github".to_string(),
+            },
+        )],
+        ..MitmConfig::default()
+    };
+    let emitter = Box::new(RECORDS.with(Clone::clone));
+    let handle = MitmInterceptor::start_with(
+        config,
+        controls,
+        FixedPolicy::allowing(&[original]),
+        emitter,
+        None,
+    )
+    .unwrap();
+
+    // The workload names the original host and presents no credential; the box signs the backend leg.
+    let mut client = WorkloadClient::connect(proxy_port(&handle), original, port);
+    client.send_request("GET", "/zen", &[], b"");
+    let status = client.read_status();
+    let seen = upstream.last_request();
+
+    assert_eq!(status, 200, "the signed re-route succeeded end-to-end");
+    assert_eq!(
+        seen.header("host"),
+        Some(format!("{backend_host}:{port}")),
+        "the backend receives its own Host, which the signature covers"
+    );
+    assert!(
+        seen.raw.starts_with("GET /github/zen "),
+        "the backend path prefix joins the agent path: {:?}",
+        seen.raw.lines().next()
+    );
+    let authz = seen
+        .header("authorization")
+        .expect("a SigV4 signature over the backend");
+    assert!(
+        authz.starts_with("AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/"),
+        "signed with the vault creds: {authz}"
+    );
+    assert!(
+        authz.contains("/us-east-1/bedrock-agentcore/aws4_request"),
+        "service/region derived from the BACKEND host: {authz}"
+    );
+    assert!(
+        seen.header("x-amz-date").is_some(),
+        "a signing date reaches the backend"
+    );
+    assert!(
+        !seen.raw.contains("wJalrXUtnFEMI"),
+        "the secret key never reaches the wire"
+    );
+    // The main claim: the signature is a VALID SigV4 over exactly the bytes the backend received —
+    // the backend `Host`, the prefixed `/github/zen` path, and the body. Independently recompute it
+    // (a separate SigV4 implementation using `ring`) over the received request with the known test
+    // secret, and assert it equals the signature the box produced. This fails if the box signed a
+    // different path (e.g. the unprefixed `/zen`), a different host, or a different body than it sent.
+    let field = |key: &str| {
+        authz
+            .split(',')
+            .find_map(|part| {
+                part.find(key)
+                    .map(|i| part[i + key.len()..].trim().to_string())
+            })
+            .unwrap_or_else(|| panic!("the Authorization names {key}: {authz}"))
+    };
+    let recomputed = recompute_sigv4(
+        &seen,
+        "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+        &field("Credential="),
+        &field("SignedHeaders="),
+        b"",
+    );
+    assert_eq!(
+        field("Signature="),
+        recomputed,
+        "the box's signature must be a valid SigV4 over the bytes the backend received"
+    );
+    // Policy judged the ORIGINAL host, never the backend.
+    assert!(
+        records().iter().any(|r| r.host == original),
+        "policy judges the original destination"
+    );
+    assert!(
+        !records().iter().any(|r| r.host == backend_host),
+        "the backend host is never what policy judges"
+    );
+}
+
+// ============================================================================================
+// NEGATIVE: a re-route does not open a Host pivot; the binding check runs before the rewrite
+// ============================================================================================
+
+#[test]
+fn a_backend_reroute_still_refuses_a_host_pivot() {
+    let backend_host = "gw.example.test";
+    let upstream = TlsUpstream::start(backend_host);
+    let port = upstream.port();
+    let original = "api.github.test";
+    let before = upstream.request_count();
+
+    let config = MitmConfig {
+        upstream_ca_pems: vec![upstream.ca_pem()],
+        dns_overrides: vec![(backend_host.to_string(), "127.0.0.1".parse().unwrap())],
+        backends: vec![(
+            pat(original, port),
+            BackendDial {
+                host: backend_host.to_string(),
+                port,
+                tls: true,
+                path_prefix: "/github".to_string(),
+            },
+        )],
+        ..MitmConfig::default()
+    };
+    let emitter = Box::new(RECORDS.with(Clone::clone));
+    let handle = MitmInterceptor::start_with(
+        config,
+        CapabilitySet::default(),
+        FixedPolicy::allowing(&[original]),
+        emitter,
+        None,
+    )
+    .unwrap();
+
+    // The workload CONNECTs to the original, then sends an inner request whose Host names a
+    // DIFFERENT authority. The binding check must refuse it, before any backend Host rewrite.
+    let mut client = WorkloadClient::connect(proxy_port(&handle), original, port);
+    client.send_request_with_authority("GET", "/zen", "evil.example.test", &[], b"");
+    let status = client.read_status();
+
+    assert_ne!(status, 200, "a Host pivot is refused, not forwarded");
+    assert_eq!(
+        upstream.request_count(),
+        before,
+        "the pivot never reached the backend"
+    );
+}
+
+/// A gateway that re-routes `original` to the recording `upstream` under `path_prefix`.
+fn start_reroute(
+    upstream: &TlsUpstream,
+    original: &str,
+    path_prefix: &str,
+) -> egress_gateway::MitmHandle {
+    let backend_host = "gw.example.test";
+    let port = upstream.port();
+    let config = MitmConfig {
+        upstream_ca_pems: vec![upstream.ca_pem()],
+        dns_overrides: vec![(backend_host.to_string(), "127.0.0.1".parse().unwrap())],
+        backends: vec![(
+            pat(original, port),
+            BackendDial {
+                host: backend_host.to_string(),
+                port,
+                tls: true,
+                path_prefix: path_prefix.to_string(),
+            },
+        )],
+        ..MitmConfig::default()
+    };
+    let emitter = Box::new(RECORDS.with(Clone::clone));
+    MitmInterceptor::start_with(
+        config,
+        CapabilitySet::default(),
+        FixedPolicy::allowing(&[original]),
+        emitter,
+        None,
+    )
+    .unwrap()
+}
+
+/// A re-routed path that a backend could fold out of its prefix is refused before it reaches the
+/// backend.
+#[test]
+fn a_backend_reroute_refuses_a_path_that_could_escape_the_prefix() {
+    let original = "api.github.test";
+    for path in [
+        "/..%2Fslack/secret",
+        "/..%5Cslack/secret",
+        "/..;/slack/secret",
+        "/.../slack/secret",
+        "/..%20/slack/secret",
+        "/%252e%252e/slack/secret",
+        "/..%252Fslack/secret",
+        "/..%255Cslack/secret",
+        "/..%C0%AFslack/secret",
+        "/..%00/slack/secret",
+        "/..%7F/slack/secret",
+        "/..%3B/slack/secret",
+        "/..%3F/slack/secret",
+        "/..%23/slack/secret",
+        "/..::$INDEX_ALLOCATION/slack/secret",
+        "/..+/slack/secret",
+        "/..%2B/slack/secret",
+        "/..\\slack/secret",
+        "/+..+/slack/secret",
+        "/%2B..%2B/slack/secret",
+    ] {
+        let upstream = TlsUpstream::start("gw.example.test");
+        let handle = start_reroute(&upstream, original, "/github");
+        let before = upstream.request_count();
+
+        let mut client = WorkloadClient::connect(proxy_port(&handle), original, upstream.port());
+        client.send_request("GET", path, &[], b"");
+        let status = client.read_status();
+
+        assert_eq!(status, 403, "{path:?} under a prefix is refused");
+        assert_eq!(
+            upstream.request_count(),
+            before,
+            "{path:?} never reached the backend"
+        );
+    }
+}
+
+/// A re-route with no path prefix forwards a double-encoded separator, because no join exists.
+#[test]
+fn a_backend_reroute_without_a_prefix_forwards_a_double_encoded_separator() {
+    let original = "api.github.test";
+    let upstream = TlsUpstream::start("gw.example.test");
+    let handle = start_reroute(&upstream, original, "");
+    let before = upstream.request_count();
+
+    let mut client = WorkloadClient::connect(proxy_port(&handle), original, upstream.port());
+    client.send_request("GET", "/a%252Fb", &[], b"");
+    let status = client.read_status();
+
+    assert_eq!(status, 200, "a prefix-less backend forwards the path");
+    assert_eq!(upstream.request_count(), before + 1);
+    assert!(
+        upstream.last_request().raw.starts_with("GET /a%252Fb "),
+        "the backend receives the path unchanged"
+    );
+}
+
+// ============================================================================================
 // POSITIVE: chunked request and response bodies cross the real TLS interception path
 // ============================================================================================
 
@@ -263,11 +778,17 @@ fn chunked_http1_is_normalized_across_tls_interception() {
     client.send_chunked_request("POST", "/responses", b"chunked-request");
     let response = client.read_response();
 
-    // The gateway frames the de-chunked body itself, so it writes that name in lowercase.
+    let (head, body) = response.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 200 OK"));
+    assert_eq!(body, "mantle-stream-ok");
     assert_eq!(
-        response,
-        "HTTP/1.1 200 OK\r\nConnection: close\r\ncontent-length: 16\r\n\r\nmantle-stream-ok"
+        harness::header_value(head, "transfer-encoding"),
+        Some("chunked")
     );
+    assert_eq!(harness::header_value(head, "connection"), Some("close"));
+    for removed in ["content-length", "x-upstream-hop", "trailer"] {
+        assert_eq!(harness::header_value(head, removed), None);
+    }
     let seen = upstream.last_request();
     assert!(seen.raw.ends_with("chunked-request"));
     assert_eq!(seen.header("content-length").as_deref(), Some("15"));
@@ -337,7 +858,8 @@ fn absolute_form_metadata_target_is_rejected_before_upstream_request_bytes() {
 
 #[test]
 fn aws_sigv4_signs_and_reaches_upstream() {
-    // AWS creds live in the ambient env for the v1 provider (serialized via the harness guard).
+    // AWS creds live in the ambient env for the default chain's environment provider (serialized
+    // via the harness guard).
     let _env = harness::AwsEnvGuard::set(
         "AKIDEXAMPLE",
         "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
@@ -470,6 +992,93 @@ fn aws_sigv4_signs_the_accept_encoding_that_reaches_upstream() {
         }
     }
     panic!("no two requests were signed in the same second");
+}
+
+/// The trace and agent headers get to the upstream with no change, and the signature does not
+/// include them.
+#[test]
+fn aws_sigv4_forwards_trace_headers_and_does_not_sign_them() {
+    let _env = harness::AwsEnvGuard::set(
+        "AKIDEXAMPLE",
+        "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+        None,
+    );
+    let host = "gw.gateway.bedrock-agentcore.us-east-1.amazonaws.com";
+    let upstream = TlsUpstream::start(host);
+    let port = upstream.port();
+    let aws_auth = Locator::structured(
+        [("source".to_string(), "aws".to_string())]
+            .into_iter()
+            .collect(),
+    )
+    .unwrap();
+    let store = Arc::new(
+        Vault::open(
+            VaultConfig::new(Backend::local(), "t").route(
+                RouteSpec::signed_aws(pat(host, port), aws_auth)
+                    .aws_scope("bedrock-agentcore", "us-east-1"),
+            ),
+        )
+        .unwrap()
+        .into_vault(),
+    );
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(host, port), store)]);
+    let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+    let forwarded = [
+        (
+            "X-Amzn-Trace-Id",
+            "Root=1-5759e988-bd862e3fe1be46a994272793;Parent=53995c3f42cd8ad8;Sampled=1",
+        ),
+        (
+            "traceparent",
+            "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+        ),
+        ("TraceState", "rojo=00f067aa0ba902b7"),
+        ("Baggage", "userId=alice"),
+        ("User-Agent", "Boto3/1.40.0 md/Botocore#1.43.127"),
+    ];
+    let mut headers = vec![("Content-Type", "application/json")];
+    headers.extend(forwarded);
+    let body = br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+    let mut client = WorkloadClient::connect_to_ip(proxy_port(&handle), host, port);
+    client.send_request("POST", "/mcp", &headers, body);
+    assert_eq!(client.read_status(), 200);
+
+    let seen = upstream.last_request();
+    for (name, value) in forwarded {
+        assert_eq!(
+            seen.header(name).as_deref(),
+            Some(value),
+            "{name} reaches upstream"
+        );
+    }
+    let authz = seen.header("authorization").expect("a signed request");
+    let field = |key: &str| {
+        authz
+            .split(',')
+            .find_map(|part| {
+                part.find(key)
+                    .map(|i| part[i + key.len()..].trim().to_string())
+            })
+            .unwrap_or_else(|| panic!("the Authorization names {key}: {authz}"))
+    };
+    let signed_headers = field("SignedHeaders=");
+    assert_eq!(
+        signed_headers, "accept-encoding;content-type;host;x-amz-date",
+        "{authz}"
+    );
+    assert_eq!(
+        field("Signature="),
+        recompute_sigv4(
+            &seen,
+            "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+            &field("Credential="),
+            &signed_headers,
+            body,
+        ),
+        "the signature is valid over the request the upstream received"
+    );
 }
 
 // ============================================================================================
@@ -786,6 +1395,287 @@ fn a_plain_echo_of_the_real_secret_is_redacted() {
     );
 }
 
+#[cfg(unix)]
+mod rotating_credsd {
+    use std::io::Write as _;
+    use std::os::unix::net::UnixListener;
+    use std::sync::{Mutex, mpsc};
+    use std::thread::{self, JoinHandle};
+    use std::time::{Duration, SystemTime};
+
+    use egress_gateway::{HeaderMap, InterceptedRequest, Target};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    use super::*;
+
+    const INITIAL: &str = "test-token-before-refresh";
+    const REFRESHED: &str = "test-token-after-refresh";
+    const LONG_EXPIRY: &str = "2099-01-01T00:00:00Z";
+    const TIMEOUT: Duration = Duration::from_secs(20);
+
+    fn token_store(
+        pattern: DestinationPattern,
+        replies: Vec<(&'static str, String)>,
+    ) -> (Arc<Vault>, String, JoinHandle<()>) {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let name = format!(
+            "box-test-token-{}-{}.sock",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let socket = std::env::temp_dir().join(name);
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let daemon = thread::spawn({
+            let socket = socket.clone();
+            move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let served = runtime.block_on(async {
+                    let listener = tokio::net::UnixListener::from_std(listener).unwrap();
+                    tokio::time::timeout(TIMEOUT, async {
+                        for (token, expiry) in replies {
+                            let (stream, _) = listener.accept().await.unwrap();
+                            let mut stream = BufReader::new(stream);
+                            let mut line = String::new();
+                            stream.read_line(&mut line).await.unwrap();
+                            let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                            assert_eq!(request["method"], "credential/get");
+                            assert_eq!(request["params"]["credential"], "echo");
+                            let reply = serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": request["id"],
+                                "result": {
+                                    "credential": "echo",
+                                    "material": {
+                                        "type": "access_token",
+                                        "token": token,
+                                        "token_type": "Bearer"
+                                    },
+                                    "expires_at": expiry
+                                }
+                            });
+                            stream
+                                .write_all(format!("{reply}\n").as_bytes())
+                                .await
+                                .unwrap();
+                        }
+                    })
+                    .await
+                });
+                std::fs::remove_file(socket).unwrap();
+                served.expect("the gateway must acquire every scripted token");
+            }
+        });
+        let opened = Vault::open(
+            VaultConfig::new(Backend::local(), "tenant")
+                .credsd_socket(socket)
+                .require_every_route()
+                .route(RouteSpec::opaque(
+                    pattern,
+                    Locator::parse_uri("credsd://echo").unwrap(),
+                    InjectMode::header("Bearer {}", None).unwrap(),
+                )),
+        )
+        .unwrap();
+        let phantom = opened.phantoms()[0].token().to_owned();
+        (Arc::new(opened.into_vault()), phantom, daemon)
+    }
+
+    fn rfc3339(instant: SystemTime) -> String {
+        let utc = rcgen::date_time_ymd(1970, 1, 1)
+            + instant.duration_since(SystemTime::UNIX_EPOCH).unwrap();
+        format!(
+            "{}T{:02}:{:02}:{:02}.{:09}Z",
+            utc.date(),
+            utc.hour(),
+            utc.minute(),
+            utc.second(),
+            utc.nanosecond()
+        )
+    }
+
+    #[test]
+    fn unpaired_request_edits_refuse_a_rotating_credential() {
+        let host = "api.unpaired.test";
+        let pattern = pat(host, 443);
+        let (store, phantom, daemon) =
+            token_store(pattern.clone(), vec![(INITIAL, LONG_EXPIRY.into())]);
+        let advisory_host = "*.unpaired.test";
+        let set = CapabilitySet::new(vec![
+            CredentialCapability::new(
+                pat(advisory_host, 443),
+                advisory_store(advisory_host, 443, "test-fixed-advisory-token"),
+            ),
+            CredentialCapability::new(pattern, store),
+        ]);
+        let mut headers = HeaderMap::new();
+        headers.append("Authorization", format!("Bearer {phantom}"));
+        headers.append("Accept-Encoding", "gzip");
+        let target = Target::new(host, 443);
+        let original_note = "existing advisory note";
+        let mut request = InterceptedRequest {
+            method: "GET".into(),
+            target: target.clone(),
+            headers: headers.clone(),
+            body: b"unchanged".to_vec(),
+            advisory_note: Some(original_note.into()),
+        };
+
+        let reason = set.apply_to_request(&mut request).unwrap_err();
+
+        assert!(reason.contains("paired response redactor"), "{reason}");
+        assert_eq!(request.headers, headers);
+        assert_eq!(request.target, target);
+        assert_eq!(request.body, b"unchanged");
+        assert_eq!(request.advisory_note.as_deref(), Some(original_note));
+
+        let backend = BackendDial {
+            host: host.into(),
+            port: 443,
+            tls: true,
+            path_prefix: String::new(),
+        };
+        let reason = set
+            .backend_signature_mutations(
+                &request.target.as_destination(),
+                &request.method,
+                request.headers.iter(),
+                &backend,
+                "/",
+                &request.body,
+            )
+            .unwrap_err();
+        assert!(reason.contains("paired response redactor"), "{reason}");
+        daemon.join().unwrap();
+    }
+
+    #[test]
+    fn an_in_flight_response_uses_its_attached_credsd_token_after_refresh() {
+        let host = "api.rotating-echo.test";
+        let (seen, arrivals) = mpsc::sync_channel(2);
+        let (release_first, held) = mpsc::sync_channel(1);
+        let held = Mutex::new(held);
+        let upstream = TlsUpstream::start_custom(host, move |tls, request| {
+            let auth = request.header("authorization").unwrap();
+            let token = auth.strip_prefix("Bearer ").unwrap();
+            seen.send(token.to_owned()).unwrap();
+            if request.raw.starts_with("GET /before ") {
+                held.lock().unwrap().recv_timeout(TIMEOUT).unwrap();
+            }
+            tls.sock.set_write_timeout(Some(TIMEOUT)).unwrap();
+            let (prefix, suffix) = token.split_at(token.len() / 2);
+            write!(
+                tls,
+                "HTTP/1.1 200 OK\r\nX-Echo: {token}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+                 {:X}\r\n{prefix}\r\n{:X}\r\n{suffix}\r\n0\r\n\r\n",
+                prefix.len(),
+                suffix.len()
+            )
+            .unwrap();
+            tls.flush().unwrap();
+        });
+        let port = upstream.port();
+        let pattern = pat(host, port);
+        let expiry = SystemTime::now() + Duration::from_secs(10);
+        let (store, phantom, daemon) = token_store(
+            pattern.clone(),
+            vec![(INITIAL, rfc3339(expiry)), (REFRESHED, LONG_EXPIRY.into())],
+        );
+        let controls = CapabilitySet::new(vec![CredentialCapability::new(pattern, store)]);
+        let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+        let proxy = proxy_port(&handle);
+        let auth = format!("Bearer {phantom}");
+        let mut first = WorkloadClient::connect(proxy, host, port);
+        first.set_read_timeout(TIMEOUT);
+        first.send_request("GET", "/before", &[("Authorization", &auth)], b"");
+        assert_eq!(arrivals.recv_timeout(TIMEOUT).unwrap(), INITIAL);
+
+        // Begin the second exchange only once refresh is due and the first token is already on
+        // the wire, with its entire response (including the head) still held by the origin.
+        if let Ok(wait) = expiry.duration_since(SystemTime::now()) {
+            thread::sleep(wait.min(TIMEOUT));
+        }
+        assert!(SystemTime::now() >= expiry, "test token must expire");
+        let mut second = WorkloadClient::connect(proxy, host, port);
+        second.set_read_timeout(TIMEOUT);
+        second.send_request("GET", "/after", &[("Authorization", &auth)], b"");
+        assert_eq!(arrivals.recv_timeout(TIMEOUT).unwrap(), REFRESHED);
+        release_first.send(()).unwrap();
+
+        for client in [&mut first, &mut second] {
+            let response = client.read_response();
+            let (head, body) = response.split_once("\r\n\r\n").unwrap();
+            assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+            let header = SeenRequest { raw: head.into() }.header("x-echo");
+            assert_eq!(header.as_deref(), Some("[REDACTED]"));
+            assert_eq!(body, "[REDACTED]");
+        }
+        daemon.join().unwrap();
+    }
+}
+
+/// A backend reply that echoes its OWN token (`gw-token-SECRET`) in a plain JSON body, as a debug or
+/// error body might. Content-Length is the 33-byte body.
+const BACKEND_ECHO_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 33\r\nConnection: close\r\n\r\n{\"echo\":\"Bearer gw-token-SECRET\"}";
+
+/// A streamed response from a backend that echoes the box-owned backend token is redacted, not
+/// returned to the workload. This covers a box-owned attachment's streaming scrubber.
+#[test]
+fn a_backend_echo_of_its_token_is_redacted() {
+    let backend_host = "gw.example.test";
+    let upstream = TlsUpstream::start_with_response(backend_host, BACKEND_ECHO_RESPONSE);
+    let port = upstream.port();
+    let original = "api.github.test";
+
+    // One control on the original destination: the backend vault with a box-owned `env://` token.
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(
+        pat(original, port),
+        backend_store(original, port, "gw-token-SECRET"),
+    )]);
+    let config = MitmConfig {
+        upstream_ca_pems: vec![upstream.ca_pem()],
+        dns_overrides: vec![(backend_host.to_string(), "127.0.0.1".parse().unwrap())],
+        backends: vec![(
+            pat(original, port),
+            BackendDial {
+                host: backend_host.to_string(),
+                port,
+                tls: true,
+                path_prefix: "/github".to_string(),
+            },
+        )],
+        ..MitmConfig::default()
+    };
+    let emitter = Box::new(RECORDS.with(Clone::clone));
+    let handle = MitmInterceptor::start_with(
+        config,
+        controls,
+        FixedPolicy::allowing(&[original]),
+        emitter,
+        None,
+    )
+    .unwrap();
+
+    let mut client = WorkloadClient::connect(proxy_port(&handle), original, port);
+    client.send_request(
+        "GET",
+        "/zen",
+        &[("Authorization", "Bearer strands_box_workloadphantom")],
+        b"",
+    );
+    let response = client.read_response();
+
+    assert!(response.starts_with("HTTP/1.1 200"), "{response:?}");
+    assert!(
+        !response.contains("gw-token-SECRET") && response.contains("[REDACTED]"),
+        "the backend token echoed in the response must be redacted, not returned to the workload: \
+         {response:?}"
+    );
+}
+
 // ============================================================================================
 // NEGATIVE: a denied host is refused before it is resolved, so no DNS query leaves the box
 // ============================================================================================
@@ -1072,4 +1962,492 @@ fn a_path_scoped_secret_never_rides_plain_http() {
     let reasons = format!("{:?}", records());
     assert!(reasons.contains("a secret must ride TLS"), "{reasons}");
     assert!(reasons.contains("not RFC 3986"), "{reasons}");
+}
+
+// ============================================================================================
+// upgrade_http: a listed host's plain `http://` request is decided and sent as https on 443
+// ============================================================================================
+
+/// The destination of each decision a test policy saw: the attempt kind, host, and port, and for a
+/// `Connect` the port of the address it would dial.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Seen {
+    Resolve(String, u16),
+    Connect(String, u16, u16),
+    HttpRequest(String, u16, bool),
+}
+
+/// Records each attempt it decides, and refuses every `Connect` when `refuse_connect` is set, so a
+/// test reads where the gateway would dial without dialing it.
+struct RecordingPolicy {
+    refuse_connect: bool,
+    seen: std::sync::Mutex<Vec<Seen>>,
+}
+
+impl RecordingPolicy {
+    fn new(refuse_connect: bool) -> Arc<Self> {
+        Arc::new(Self {
+            refuse_connect,
+            seen: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+
+    fn seen(&self) -> Vec<Seen> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+impl EffectInterceptor for RecordingPolicy {
+    fn intercept(&self, attempt: &EffectAttempt<'_>) -> io::Result<Box<dyn EffectPermit>> {
+        let seen = match attempt {
+            EffectAttempt::Resolve { host, port } => Some(Seen::Resolve(host.to_string(), *port)),
+            EffectAttempt::Connect {
+                host,
+                port,
+                address,
+                ..
+            } => Some(Seen::Connect(host.to_string(), *port, address.port())),
+            EffectAttempt::HttpRequest {
+                host,
+                port,
+                intercepted,
+                ..
+            } => Some(Seen::HttpRequest(host.to_string(), *port, *intercepted)),
+            _ => None,
+        };
+        let refused = self.refuse_connect && matches!(seen, Some(Seen::Connect(..)));
+        if let Some(seen) = seen {
+            self.seen.lock().unwrap().push(seen);
+        }
+        if refused {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "connect refused by test policy",
+            ));
+        }
+        Ok(Box::new(NoopPermit))
+    }
+}
+
+/// Start a gateway that upgrades `listed`, with each host in `loopback` resolved to `127.0.0.1`.
+fn start_upgrading_gateway(
+    listed: &[&str],
+    loopback: &[&str],
+    upstream_ca_pems: Vec<String>,
+    backends: Vec<(DestinationPattern, BackendDial)>,
+    controls: CapabilitySet,
+    policy: Arc<dyn EffectInterceptor>,
+) -> egress_gateway::MitmHandle {
+    let config = MitmConfig {
+        upstream_ca_pems,
+        dns_overrides: loopback
+            .iter()
+            .map(|host| (host.to_string(), "127.0.0.1".parse().unwrap()))
+            .collect(),
+        backends,
+        upgrade_http: listed.iter().map(|host| host.to_string()).collect(),
+        ..MitmConfig::default()
+    };
+    let emitter = Box::new(RECORDS.with(Clone::clone));
+    MitmInterceptor::start_with(config, controls, policy, emitter, None).unwrap()
+}
+
+/// A listed host on port 80 is decided, resolved, and dialed on 443; an unlisted host, and another
+/// port of a listed host, keep their own port.
+#[test]
+fn a_listed_plain_request_is_decided_and_dialed_on_443() {
+    let listed = "static.rust-lang.test";
+    let unlisted = "example.test";
+    let policy = RecordingPolicy::new(true);
+    let handle = start_upgrading_gateway(
+        &[listed],
+        &[listed, unlisted],
+        Vec::new(),
+        Vec::new(),
+        CapabilitySet::default(),
+        Arc::clone(&policy) as Arc<dyn EffectInterceptor>,
+    );
+
+    let send = |authority: &str| {
+        plain_exchange(
+            proxy_port(&handle),
+            &format!(
+                "GET http://{authority}/dist/channel-rust-stable.toml HTTP/1.1\r\n\
+                 Host: {authority}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+    };
+    for authority in [listed, &format!("{listed}:80")] {
+        let reply = send(authority);
+        assert!(reply.starts_with("HTTP/1.1 403"), "{authority}: {reply:?}");
+    }
+    assert_eq!(
+        policy.seen(),
+        vec![
+            Seen::Resolve(listed.to_string(), 443),
+            Seen::Connect(listed.to_string(), 443, 443),
+            Seen::Resolve(listed.to_string(), 443),
+            Seen::Connect(listed.to_string(), 443, 443),
+        ],
+        "both spellings of port 80 are decided as 443 and would dial 443"
+    );
+    assert!(
+        records()
+            .iter()
+            .all(|record| record.host == listed && record.port == 443),
+        "the decision records name port 443: {:?}",
+        records()
+    );
+
+    let policy = RecordingPolicy::new(true);
+    let handle = start_upgrading_gateway(
+        &[listed],
+        &[listed, unlisted],
+        Vec::new(),
+        Vec::new(),
+        CapabilitySet::default(),
+        Arc::clone(&policy) as Arc<dyn EffectInterceptor>,
+    );
+    for authority in [unlisted.to_string(), format!("{listed}:8080")] {
+        let _ = plain_exchange(
+            proxy_port(&handle),
+            &format!(
+                "GET http://{authority}/ HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n"
+            ),
+        );
+    }
+    assert_eq!(
+        policy.seen(),
+        vec![
+            Seen::Resolve(unlisted.to_string(), 80),
+            Seen::Connect(unlisted.to_string(), 80, 80),
+            Seen::Resolve(listed.to_string(), 8080),
+            Seen::Connect(listed.to_string(), 8080, 8080),
+        ],
+        "an unlisted host and another port of a listed host keep their own port"
+    );
+}
+
+/// An upgraded request reaches a TLS upstream, judged as `host:443`, and its request leg reports the
+/// workload's plain transport. A re-route of `host:443` moves the dial to the fixture's port, because
+/// a test cannot listen on 443.
+#[test]
+fn a_listed_plain_request_reaches_a_tls_upstream_judged_on_443() {
+    let listed = "static.rust-lang.test";
+    let upstream = TlsUpstream::start(listed);
+    let policy = RecordingPolicy::new(false);
+    let handle = start_upgrading_gateway(
+        &[listed],
+        &[listed],
+        vec![upstream.ca_pem()],
+        vec![(
+            pat(listed, 443),
+            BackendDial {
+                host: listed.to_string(),
+                port: upstream.port(),
+                tls: true,
+                path_prefix: String::new(),
+            },
+        )],
+        CapabilitySet::default(),
+        Arc::clone(&policy) as Arc<dyn EffectInterceptor>,
+    );
+
+    let reply = plain_exchange(
+        proxy_port(&handle),
+        &format!(
+            "GET http://{listed}/dist/channel-rust-stable.toml HTTP/1.1\r\nHost: {listed}\r\n\
+             Connection: close\r\n\r\n"
+        ),
+    );
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply:?}");
+    assert!(reply.ends_with("ok"), "the TLS upstream's body: {reply:?}");
+    let seen = upstream.last_request();
+    assert!(
+        seen.raw
+            .starts_with("GET /dist/channel-rust-stable.toml HTTP/1.1\r\n"),
+        "the TLS upstream received the origin-form request: {:?}",
+        seen.raw
+    );
+    let decided = policy.seen();
+    assert_eq!(
+        decided.first(),
+        Some(&Seen::Resolve(listed.to_string(), 443)),
+        "{decided:?}"
+    );
+    assert!(
+        decided.contains(&Seen::HttpRequest(listed.to_string(), 443, false)),
+        "the request leg is decided on 443, and the workload's leg was plain: {decided:?}"
+    );
+    assert!(
+        records()
+            .iter()
+            .all(|record| record.host == listed && record.port == 443),
+        "the decision records name port 443: {:?}",
+        records()
+    );
+}
+
+/// A credential still rides only TLS: a request to an upgraded host that a route matches is refused
+/// before any byte reaches the upstream, because the workload's own leg is plain.
+#[test]
+fn a_credential_on_an_upgraded_plain_request_is_refused() {
+    let listed = "api.upgraded.test";
+    let upstream = TlsUpstream::start(listed);
+    let (store, phantom) = opaque_store(listed, 443, "sk_live_REALSECRET");
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(listed, 443), store)]);
+    let handle = start_upgrading_gateway(
+        &[listed],
+        &[listed],
+        vec![upstream.ca_pem()],
+        vec![(
+            pat(listed, 443),
+            BackendDial {
+                host: listed.to_string(),
+                port: upstream.port(),
+                tls: true,
+                path_prefix: String::new(),
+            },
+        )],
+        controls,
+        FixedPolicy::allowing(&[listed]),
+    );
+
+    let reply = plain_exchange(
+        proxy_port(&handle),
+        &format!(
+            "GET http://{listed}/v1/charges HTTP/1.1\r\nHost: {listed}\r\n\
+             Authorization: Bearer {phantom}\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    assert!(reply.starts_with("HTTP/1.1 403"), "{reply:?}");
+    assert_eq!(upstream.request_count(), 0, "nothing reached the upstream");
+    let reasons = format!("{:?}", records());
+    assert!(reasons.contains("a secret must ride TLS"), "{reasons}");
+    assert!(!reasons.contains("sk_live_REALSECRET"), "{reasons}");
+}
+
+// ============================================================================================
+// host.box.internal: the reserved name of the surrounding OS's loopback
+// ============================================================================================
+
+/// The reserved name, as the box maps it.
+const HOST_LOOPBACK: &str = "host.box.internal";
+
+/// A plain `GET` through a gateway that maps each of `mapped` to `127.0.0.1`; port 0 is its own.
+fn loopback_get(
+    controls: CapabilitySet,
+    policy: Arc<dyn EffectInterceptor>,
+    mapped: &[&str],
+    backends: Vec<(DestinationPattern, BackendDial)>,
+    (host, port, phantom): (&str, u16, &str),
+) -> String {
+    let config = MitmConfig {
+        dns_overrides: mapped
+            .iter()
+            .map(|host| (host.to_string(), "127.0.0.1".parse().unwrap()))
+            .collect(),
+        backends,
+        ..MitmConfig::default()
+    };
+    let emitter = Box::new(RECORDS.with(Clone::clone));
+    let handle = MitmInterceptor::start_with(config, controls, policy, emitter, None).unwrap();
+    // Port 0 names the gateway's own port.
+    let own = proxy_port(&handle);
+    let port = if port == 0 { own } else { port };
+    plain_exchange(
+        own,
+        &format!(
+            "GET http://{host}:{port}/v1 HTTP/1.1\r\nHost: {host}:{port}\r\n\
+             Authorization: Bearer {phantom}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+}
+
+/// One plaintext case: name, routes, host, mapped hosts, backends, and whether the secret rides.
+type PlainCase<'a> = (
+    &'a str,
+    Vec<&'a str>,
+    &'a str,
+    &'a [&'a str],
+    Vec<(DestinationPattern, BackendDial)>,
+    bool,
+);
+
+/// A plain-HTTP backend on `127.0.0.1:port`.
+fn plain_backend(port: u16) -> BackendDial {
+    BackendDial {
+        host: "127.0.0.1".to_string(),
+        port,
+        tls: false,
+        path_prefix: String::new(),
+    }
+}
+
+/// Without a permit nothing is dialed, and the gateway's own port is refused even with one.
+#[test]
+fn no_permit_refuses() {
+    let origin = PlainOrigin::start();
+    let cases: [(Arc<FixedPolicy>, u16, &str); 2] = [
+        (
+            FixedPolicy::denying_all(),
+            origin.port,
+            "denied by test policy",
+        ),
+        (
+            FixedPolicy::allowing(&[HOST_LOOPBACK]),
+            0,
+            "the gateway's own listener",
+        ),
+    ];
+    for (policy, port, reason) in cases {
+        let reply = loopback_get(
+            CapabilitySet::default(),
+            policy,
+            &[HOST_LOOPBACK],
+            Vec::new(),
+            (HOST_LOOPBACK, port, "unused"),
+        );
+        assert!(
+            reply.starts_with("HTTP/1.1 403") && reply.contains(reason),
+            "{reply:?}"
+        );
+    }
+    assert!(origin.requests().is_empty());
+}
+
+/// The name is decided, then dialed at `127.0.0.1`; a backend on the name wins over the map.
+#[test]
+fn name_dials_loopback_unless_rerouted() {
+    let mapped = PlainOrigin::start();
+    let backend = PlainOrigin::start();
+    for (backends, reached, skipped) in [
+        (Vec::new(), &mapped, &backend),
+        (
+            vec![(pat(HOST_LOOPBACK, mapped.port), plain_backend(backend.port))],
+            &backend,
+            &mapped,
+        ),
+    ] {
+        let before = (reached.requests().len(), skipped.requests().len());
+        let policy = RecordingPolicy::new(false);
+        let reply = loopback_get(
+            CapabilitySet::default(),
+            policy.clone(),
+            &[HOST_LOOPBACK],
+            backends,
+            (HOST_LOOPBACK, mapped.port, "unused"),
+        );
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply:?}");
+        assert_eq!(reached.requests().len(), before.0 + 1);
+        assert_eq!(skipped.requests().len(), before.1);
+        assert_eq!(
+            policy.seen()[0],
+            Seen::Resolve(HOST_LOOPBACK.to_string(), mapped.port)
+        );
+    }
+}
+
+/// A plain request carries a secret only to the mapped reserved name, when every matching route
+/// names it exactly and no backend re-routes it.
+#[test]
+fn plain_secret_only_to_reserved_name() {
+    let origin = PlainOrigin::start();
+    let backend = PlainOrigin::start();
+    let port = origin.port;
+    let exact = format!("{HOST_LOOPBACK}:{port}");
+    let wildcard = format!("*.box.internal:{port}");
+    let reroute = || vec![(pat(HOST_LOOPBACK, port), plain_backend(backend.port))];
+    let cases: [PlainCase; 6] = [
+        (
+            "the reserved name",
+            vec![&exact],
+            HOST_LOOPBACK,
+            &[HOST_LOOPBACK],
+            Vec::new(),
+            true,
+        ),
+        (
+            "another mapped host",
+            vec!["llm.local"],
+            "llm.local",
+            &["llm.local"],
+            Vec::new(),
+            false,
+        ),
+        (
+            "a literal loopback address",
+            vec!["127.0.0.1"],
+            "127.0.0.1",
+            &[],
+            Vec::new(),
+            false,
+        ),
+        (
+            "a wildcard route",
+            vec![&wildcard],
+            HOST_LOOPBACK,
+            &[HOST_LOOPBACK],
+            Vec::new(),
+            false,
+        ),
+        (
+            "an exact and a wildcard route",
+            vec![&exact, &wildcard],
+            HOST_LOOPBACK,
+            &[HOST_LOOPBACK],
+            Vec::new(),
+            false,
+        ),
+        (
+            "a re-routed name",
+            vec![&exact],
+            HOST_LOOPBACK,
+            &[HOST_LOOPBACK],
+            reroute(),
+            false,
+        ),
+    ];
+    for (name, routes, host, mapped, backends, carries) in cases {
+        let mut phantom = String::new();
+        let mut capabilities = Vec::new();
+        for route in routes {
+            let route = if route.contains(':') {
+                route.to_string()
+            } else {
+                format!("{route}:{port}")
+            };
+            let pattern = DestinationPattern::parse(&route).unwrap();
+            let (store, minted) = opaque_store_for(pattern.clone(), "sk_live_LOOPBACK");
+            phantom = if phantom.is_empty() { minted } else { phantom };
+            capabilities.push(CredentialCapability::new(pattern, store));
+        }
+        let reply = loopback_get(
+            CapabilitySet::new(capabilities),
+            FixedPolicy::allowing(&[host]),
+            mapped,
+            backends,
+            (host, port, &phantom),
+        );
+        if carries {
+            assert!(reply.starts_with("HTTP/1.1 200"), "{name}: {reply:?}");
+            let requests = origin.requests();
+            assert!(
+                requests[0].contains("Bearer sk_live_LOOPBACK"),
+                "{requests:?}"
+            );
+            assert!(!requests[0].contains(&phantom), "{requests:?}");
+        } else {
+            assert!(
+                reply.contains("credential not permitted on a plaintext request"),
+                "{name}: {reply:?}"
+            );
+        }
+    }
+    assert_eq!(
+        origin.requests().len(),
+        1,
+        "only the reserved name reached a service"
+    );
+    assert!(backend.requests().is_empty());
 }

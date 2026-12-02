@@ -1,14 +1,14 @@
-//! The tool grammar file as its author writes it.
+//! The tool grammar table as its author writes it.
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Deserializer};
 
-/// One `*.grammar.toml` document.
+/// One `[tool.<name>.grammar]` table.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct GrammarFile {
-    /// Read by `Grammar::parse` before the document deserializes.
+    /// Read by `Grammar::from_table` before the table deserializes.
     #[serde(rename = "format")]
     pub(crate) _format: serde::de::IgnoredAny,
     #[serde(default)]
@@ -58,6 +58,10 @@ pub(crate) struct OptionSpec {
     pub(crate) repeated: bool,
     #[serde(default, deserialize_with = "one_or_many")]
     pub(crate) like: Vec<String>,
+    #[serde(default, deserialize_with = "one_or_many")]
+    pub(crate) not_like: Vec<String>,
+    #[serde(default)]
+    pub(crate) case: Option<CaseSpec>,
     #[serde(default)]
     pub(crate) adds: Vec<String>,
     #[serde(default)]
@@ -66,6 +70,8 @@ pub(crate) struct OptionSpec {
     pub(crate) when: Vec<WhenSpec>,
     #[serde(default)]
     pub(crate) anywhere: bool,
+    #[serde(default)]
+    pub(crate) overrides: bool,
 }
 
 /// One `operands.<name>` entry.
@@ -74,6 +80,10 @@ pub(crate) struct OptionSpec {
 pub(crate) struct OperandSpec {
     #[serde(default, deserialize_with = "one_or_many")]
     pub(crate) like: Vec<String>,
+    #[serde(default, deserialize_with = "one_or_many")]
+    pub(crate) not_like: Vec<String>,
+    #[serde(default)]
+    pub(crate) case: Option<CaseSpec>,
     #[serde(default)]
     pub(crate) adds: Vec<String>,
     #[serde(default)]
@@ -88,8 +98,10 @@ pub(crate) struct OperandSpec {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct WhenSpec {
-    #[serde(deserialize_with = "one_or_many")]
+    #[serde(default, deserialize_with = "one_or_many")]
     pub(crate) like: Vec<String>,
+    #[serde(default, deserialize_with = "one_or_many")]
+    pub(crate) not_like: Vec<String>,
     #[serde(default)]
     pub(crate) adds: Vec<String>,
     #[serde(default)]
@@ -119,4 +131,12 @@ pub(crate) enum ValueSpec {
     Required,
     Optional,
     Many,
+}
+
+/// Whether the patterns of an option or an operand match a value in any letter case.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum CaseSpec {
+    Sensitive,
+    Insensitive,
 }

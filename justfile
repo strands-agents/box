@@ -10,40 +10,33 @@ default:
 test-all:
     ./scripts/test-all.sh
 
-# Build every binary the box needs: the CLI, the alias image, and the containment
-# trampoline. Two packages, because the trampoline is containment's own contract and
-# `cargo build -p strands-box` builds containment's library but not its binaries.
+# Build Box Core's binaries: `strands-box`, the alias image, and the containment
+# trampoline. `build-cli` builds the box CLI. Two packages, because the trampoline is
+# containment's own contract and `cargo build -p strands-box` builds containment's
+# library but not its binaries.
 build:
     cargo build -p strands-box -p strands-box-containment --all-features
+
+# Build the box CLI (`box`) and the Box Core binaries it runs, into target/debug.
+build-cli:
+    cargo build --locked -p strands-box-cli -p strands-box -p strands-box-containment --bin box --bin strands-box --bin strands-box-sock-alias --bin strands-box-contain-trampoline
 
 # Build the release binaries into target/release, where they run in place.
 release:
     cargo build --release -p strands-box -p strands-box-containment
 
-# The full pre-push gate for the Rust crates: format check, clippy, and tests.
-check: fmt-check clippy test
+# The full pre-push gate: format check, clippy, the CLI prose check, and tests.
+check: fmt-check clippy prose test
 
 # ── Rust ───────────────────────────────────────────────────────────────────────
 
-# Test the whole Rust workspace.
-test:
+# Test the whole Rust workspace. The CLI's tests run the built `box` and Box Core binaries.
+test: build-cli
     cargo test --workspace --all-features
 
-# Lint every crate/target; warnings are errors. The allowed lints are the ones the
-# vendored `strands-shell` carries: `cargo clippy -p` cannot skip a workspace crate that
-# an owned crate builds against, so they are allowed at the driver level. A `#[warn(...)]`
-# at an owned crate root overrides `-A`, so owned code stays fatal. Keep this list equal to
-# the one in .github/workflows/rust-test-lint.yml.
+# Lint every crate/target; warnings are errors.
 clippy:
-    cargo clippy --workspace --all-targets --all-features -- \
-        -D warnings \
-        -A clippy::too_many_arguments \
-        -A clippy::only_used_in_recursion \
-        -A clippy::await_holding_refcell_ref \
-        -A clippy::explicit_auto_deref \
-        -A clippy::chunks_exact_to_as_chunks \
-        -A dead_code \
-        -A non_snake_case
+    cargo clippy --workspace --all-targets --all-features -- -D warnings
 
 # Format all Rust code in place.
 fmt:
@@ -52,6 +45,16 @@ fmt:
 # Check formatting without modifying files (CI gate).
 fmt-check:
     cargo fmt --all --check
+
+# ── box CLI ────────────────────────────────────────────────────────────────────
+
+# Check the prose in the CLI's user docs, design docs, and pack, plugin, and policy READMEs for dashes, emoji, and filler words.
+prose:
+    git ls-files -z --cached --others --exclude-standard 'docs/cli/*.md' 'docs/design/cli/*.md' 'resources/packs/*/README.md' 'resources/plugins/*/README.md' 'resources/policies/*/README.md' | xargs -0 scripts/check-prose.sh
+
+# Build the CLI, then run its suite that drives a real engine.
+test-engine: build-cli
+    cargo test -p strands-box-cli --all-features --test engine -- --nocapture
 
 # ── Test-harness crates (excluded from the workspace) ──────────────────────────
 
