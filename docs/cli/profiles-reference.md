@@ -599,7 +599,7 @@ pack.
 
 ## Experimental native filesystem policy
 
-With native filesystem policy, your policy also decides the file operations that the agent, its
+With native filesystem policy, your policy also decides supported file operations that the agent, its
 tools, and its local MCP servers make directly, on top of their filesystem grants. It needs a
 `box` built with the `native-filesystem-policy` Cargo feature, and:
 
@@ -624,7 +624,7 @@ native-filesystem-policy = true
 
 | Key | What it does |
 | --- | --- |
-| `[experimental-features] native-filesystem-policy` | `true` turns it on for every process. It is `false` unless you set it. Write `true` or `false` without quotes, or `{ value = true, when = "macos" }`. The condition tests the operating system, not its version or build. |
+| `[experimental-features] native-filesystem-policy` | `true` enables checks for the agent, tools, and local servers unless their own settings opt out. It is `false` unless you set it. Write `true` or `false` without quotes, or `{ value = true, when = "macos" }`. The condition tests the operating system, not its version or build. |
 | `native-filesystem-policy` in `[agent]`, `[tool.<name>]`, or a local `[mcp.<name>]` | `false` opts that process out. `true` is refused while the global value is `false`. Without it, the process takes the global value. |
 
 An `[agent]` opt-out does not change the default for tools or servers. Remote MCP servers take no

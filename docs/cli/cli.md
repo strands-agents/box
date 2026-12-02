@@ -105,7 +105,7 @@ Click **Config File** or **Policy File** in the banner to copy that file's path.
 folder or a program the agent can use takes effect on the next run.
 
 The full view's table shortens long reasons and shows only the latest rows. Its bottom edge shows
-the [`box runs history`](#box-runs-history) command for this run, which lists every decision in
+the [`box runs history`](#box-runs-history) command for this run, which lists the recorded decisions in
 full, even while the run goes on. Click the command to copy it, and run it in another terminal.
 When `BOX_HOME` moves the box home, the command starts with `BOX_HOME=<path>`, so it works in a
 terminal that doesn't set it.

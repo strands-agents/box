@@ -106,9 +106,10 @@ Three refusals look like a denial, and no `permit` lifts them:
   removed, or run by the agent under a name that only a stdio `[mcp.<name>]` declares, is refused
   whatever the policy says.** The tail is `[tool-grammar]`, then the
   reason, then `No policy can permit it.` [`shell:spawn`](shell.md#shellspawn) states the cases.
-- **A file tool of the harness itself fails with "operation not permitted" on macOS, or "no such
-  file or directory" on Linux, and the decision log holds no record.** The path is outside every
-  `[agent.filesystem]` list. Add it to a list in `box.toml` if the agent is meant to reach it.
+- **A direct file operation can fail at the sandbox boundary.** On macOS a refused operation can
+  report "operation not permitted". On Linux a path outside the sandbox view can appear absent.
+  Check the agent’s filesystem grants and whether [native filesystem policy](native-filesystem-policy.md)
+  applies before attributing the failure. A policy permit cannot expand the sandbox grants.
 
 ## The actions
 
@@ -460,8 +461,8 @@ A permit on the name doesn't admit `127.0.0.1:4259`, and a wildcard host permit 
 ## Log-only mode
 
 Log-only mode trials a policy without enforcing it. Box decides every action as usual, but a denial
-from a `forbid`, or from no `permit` matching, doesn't block: the action goes ahead and Box records
-what the policy would have denied. Use it to see what a new or generated policy would block on real
+from a `forbid` or a missing `permit` can allow a recorded request to proceed. Box records
+what policy would have denied. An absent policy or an evaluation error still refuses the request. Use it to see what a new or generated policy would block on real
 work before you enforce it.
 
 Turn it on with the table form of the `policy` key in `box.toml`:
