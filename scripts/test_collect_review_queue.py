@@ -11,11 +11,13 @@ import collect_review_queue as queue
 class ReviewQueueTests(unittest.TestCase):
     def test_collect_reports_only_current_mergeable_pull_requests_with_passing_checks(self):
         prs = {n: dict(number=n, headRefOid="head", baseRefName="main", isDraft=False,
-                       mergeable="MERGEABLE", reviewDecision="REVIEW_REQUIRED") for n in range(1, 11)}
+                       mergeable="MERGEABLE", reviewDecision="REVIEW_REQUIRED") for n in range(1, 12)}
         prs[6]["isDraft"] = True
         prs[7]["mergeable"] = "CONFLICTING"
         prs[8]["reviewDecision"] = "CHANGES_REQUESTED"
         prs[9]["mergeable"] = "UNKNOWN"
+        for number in (2, 6, 7, 10, 11):
+            prs[number]["reviewDecision"] = None
         histories = []
 
         def respond(*args, **kwargs):
@@ -41,10 +43,12 @@ class ReviewQueueTests(unittest.TestCase):
         with patch.object(queue, "gh", side_effect=respond), patch.object(queue.time, "sleep") as retry:
             snapshot = queue.collect()
         retry.assert_called_once()
-        self.assertEqual(snapshot["rows"], [{"history": prs[1], "checks": [["build", "time"], ["lint", "time"]]}])
+        self.assertEqual(snapshot["rows"], [
+            {"history": prs[n], "checks": [["build", "time"], ["lint", "time"]]} for n in (1, 11)
+        ])
         self.assertEqual(snapshot["open_numbers"], list(prs))
         self.assertEqual(snapshot["blocked_numbers"], [2, 3, 6, 7, 8])
-        self.assertCountEqual(histories, [1, 4, 9])
+        self.assertCountEqual(histories, [1, 4, 9, 11])
 
     def test_preview_matches_the_desktop_format_and_rejects_missing_or_changed_results(self):
         numbers = {"open_numbers": [1, 2], "blocked_numbers": [2]}

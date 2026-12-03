@@ -45,7 +45,8 @@ def blocked(pr):
 
 
 def candidate(pr):
-    return not blocked(pr) and pr["reviewDecision"] == "REVIEW_REQUIRED"
+    # GitHub can return null while a PR is still waiting for its first approval.
+    return not blocked(pr) and pr["reviewDecision"] in ("REVIEW_REQUIRED", None)
 
 
 def check_candidate(pr):
