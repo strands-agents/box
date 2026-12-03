@@ -19,15 +19,15 @@ name any primitive whose implementation or runtime behavior changes. -->
 
 ## Detailed overview
 
-- **Primitives** — <!-- Name the core operations or interfaces that change, such as a policy rule
-  or a stored record. Say what changes for each one, or write "None." -->
-- **Test coverage** — <!-- Say which behavior existing tests cover and what any new or updated
-  tests cover, including end-to-end tests. Mention manual verification or gaps where relevant. -->
+- **Primitives** — <!-- Name each changed core operation or interface, such as a policy action
+  or a stored record. Describe its behavior before and after. Write "None" if none change.
+  If a [frozen interface](../AGENTS.md#strands-box-is-interface-frozen) changes, say what breaks. -->
+- **Test coverage** — <!-- Summarize what existing tests cover and what any new or updated tests
+  add, including end-to-end tests. If verification was manual, say so. Give results and gaps in How we tested it. -->
 
 <!-- Start each bullet with a short bold topic. Explain one change and its reason per bullet.
 Describe the behavior in place of listing files. Link directly to each decision entry you
 relied on, added, or revised.
-If a [frozen interface](../AGENTS.md#strands-box-is-interface-frozen) changes, name it and say what breaks.
 If Cargo.lock changes, say which versions moved and why. Name any deferred work and its reason. -->
 
 ## How we tested it
