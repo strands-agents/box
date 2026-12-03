@@ -158,6 +158,7 @@ fn a_kiro_run_puts_the_box_guidance_beside_the_hosts_steering() {
     assert!(guidance.contains(OUTSIDE_FILES_NOTE), "{guidance}");
     assert!(guidance.contains(RESTART_NOTE), "{guidance}");
     assert!(guidance.contains(DNS_NOTE), "{guidance}");
+    assert!(guidance.contains(MCP_REFRESH_NOTE), "{guidance}");
     for line in [
         "`echo \"$BOX_PROFILE\"`",
         "## Programs you install",

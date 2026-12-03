@@ -176,8 +176,13 @@ impl EgressPolicyInterceptor {
                         &arguments,
                     ),
                     Err(refusal) => {
+                        let hint = if refusal == CatalogRefusal::NotAccepted {
+                            ". Refresh the tool list with tools/list at the same address, using the current session ID if present. Fetch every page. Retry once only if the tool still accepts these inputs."
+                        } else {
+                            ""
+                        };
                         return Err(format!(
-                            "mcp-catalog (server {:?} tool {:?}): {refusal}",
+                            "mcp-catalog (server {:?} tool {:?}): {refusal}{hint}",
                             diagnostic_context(server),
                             diagnostic_context(tool),
                         ));
@@ -2923,6 +2928,61 @@ mod tests {
                 body,
             },
         )
+    }
+
+    #[test]
+    fn remote_list_hint_applies_only_when_the_current_session_needs_discovery() {
+        let policy = format!(
+            r#"{DEMO_PERMITS}
+            forbid(principal, action == demo::Action::"echo", resource)
+            when {{ context.input has value && context.input.value == "blocked" }};"#
+        );
+        let fixture = tracked_interceptor(&policy);
+        let session = |id| McpSource {
+            endpoint: [1; 32],
+            session: Some(id),
+        };
+        let refusal = |call: &EgressEffectAttempt<'_>| {
+            let error = fixture.intercept(call).err().expect("Box refused the call");
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            error.to_string()
+        };
+        let catalog = source_catalog("string");
+        stage_source(&fixture, session("first"), &catalog).unwrap();
+        let call = source_call(session("second"), r#"{"value":"hello"}"#);
+        let missing = refusal(&call);
+        let hint = "Refresh the tool list";
+        for required in [
+            hint,
+            "tools/list",
+            "same address",
+            "current session ID if present",
+            "every page",
+            "Retry once only if the tool still accepts these inputs",
+        ] {
+            assert!(missing.contains(required), "{missing}");
+        }
+
+        stage_source(&fixture, session("second"), &catalog).unwrap();
+        fixture
+            .intercept(&call)
+            .expect("the same call succeeds after listing")
+            .mark_indeterminate();
+        let forbidden = refusal(&source_call(session("second"), r#"{"value":"blocked"}"#));
+        assert!(
+            forbidden.contains("per-tool gate") && !forbidden.contains(hint),
+            "{forbidden}"
+        );
+
+        let mut unlisted_call = mcp_call_attempt("demo", "add", r#"{"a":1,"b":2}"#);
+        if let EgressEffectAttempt::HttpRequest { mcp_source, .. } = &mut unlisted_call {
+            *mcp_source = Some(session("second"));
+        }
+        let unlisted = refusal(&unlisted_call);
+        assert!(
+            unlisted.contains("not in the accepted MCP catalog") && !unlisted.contains(hint),
+            "{unlisted}"
+        );
     }
 
     #[test]
