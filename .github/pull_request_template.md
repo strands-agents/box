@@ -14,10 +14,10 @@ describe what they expect, what happens today, and what the fix changes. For a n
 feature, explain what they want to do and what becomes possible. For other changes,
 explain the effect on the people involved. Keep the summary text only. -->
 
-**Author's assessed risk level**: Low | Medium | High · **Likelihood level**: Low | Mid | High
-<!-- Choose one value for each. Name one problem this change could cause. Rate how serious
-its effect would be and how likely users are to encounter it in normal use. Briefly explain
-what supports your estimate and where the evidence is limited. -->
+**Author's assessed risk level (impact)**: Low | Medium | High · **Likelihood level**: Low | Mid | High
+<!-- Choose one value for each. Name the most serious problem this change could plausibly
+cause. Rate its impact and the chance that users will encounter that same problem in normal
+use. Briefly explain what supports your estimate and where the evidence is limited. -->
 
 ## Design and System changes
 
