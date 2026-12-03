@@ -18,6 +18,12 @@ use crate::record::layout::{
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod aliases;
 
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) mod snapshot;
+
+#[cfg(target_os = "linux")]
+mod storage_scan;
+
 #[derive(Debug, Default)]
 pub(crate) struct ConfiguredCommands {
     tools: BTreeMap<String, Arc<ConfiguredCommand>>,
@@ -105,12 +111,20 @@ pub(crate) struct ConfiguredCommand {
     opened: File,
     identity: (u64, u64),
     loaded: FileState,
+    /// Compiler replicas verify original-identity authority through their owner.
+    #[cfg(any(test, target_os = "linux"))]
+    verification: Option<snapshot::ReplicaVerifier>,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     needs_alias_scan: bool,
 }
 
 /// The link count, owner, group, and mode of a command file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    any(test, target_os = "linux"),
+    derive(serde::Serialize, serde::Deserialize)
+)]
+#[cfg_attr(any(test, target_os = "linux"), serde(deny_unknown_fields))]
 struct FileState {
     links: u64,
     owner: u32,
@@ -317,6 +331,34 @@ impl ConfiguredCommands {
         None
     }
 
+    /// Validate storage generations without recursively enumerating a provider filesystem.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn validate_storage_reach(
+        &self,
+        table: &str,
+        reach: &DirectReach,
+        roots: &[PathBuf],
+        admitted: &[PathBuf],
+    ) -> Result<(), BoxError> {
+        if roots.is_empty() {
+            return self.validate_reach(table, reach);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            storage_scan::validate(self, table, reach, roots, admitted)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = admitted;
+            Err(ConfigError::Filesystem {
+                table: table.to_string(),
+                entry: "filesystem.mounts".to_string(),
+                reason: "storage command protection requires Linux mount inspection".to_string(),
+            }
+            .into())
+        }
+    }
+
     pub(crate) fn validate_reach(&self, table: &str, reach: &DirectReach) -> Result<(), BoxError> {
         for grant in &reach.grants {
             if grant.operation != Operation::Write {
@@ -432,6 +474,8 @@ impl ConfiguredCommand {
             opened,
             identity: (metadata.dev(), metadata.ino()),
             loaded,
+            #[cfg(any(test, target_os = "linux"))]
+            verification: None,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             needs_alias_scan: writable_links,
         };
@@ -461,8 +505,8 @@ impl ConfiguredCommand {
         &self.opened
     }
 
-    pub(crate) fn verify(&self) -> Result<(), BoxError> {
-        let unchanged_names = self.opened.metadata().is_ok_and(|metadata| {
+    fn unchanged_owner_state(&self) -> bool {
+        self.opened.metadata().is_ok_and(|metadata| {
             let now = FileState::of(&metadata);
             if self.loaded.links == 1 {
                 now.links == 1
@@ -474,7 +518,18 @@ impl ConfiguredCommand {
                 now == self.loaded
                     && (protected_by_reach || !writable_by_this_user(&self.opened, &self.path, now))
             }
-        });
+        })
+    }
+
+    pub(crate) fn verify(&self) -> Result<(), BoxError> {
+        let unchanged_names = self.unchanged_owner_state();
+        #[cfg(any(test, target_os = "linux"))]
+        let unchanged_names = if let Some(verification) = &self.verification {
+            verification.verify(&self.opened)?;
+            true
+        } else {
+            unchanged_names
+        };
         if unchanged_names
             && disk_identity(&self.path) == Some(self.identity)
             && self
@@ -1483,6 +1538,8 @@ mod tests {
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
                 needs_alias_scan: false,
                 opened,
+                #[cfg(test)]
+                verification: None,
             }
         };
         loaded_as(&system, None)
