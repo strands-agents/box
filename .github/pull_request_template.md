@@ -3,8 +3,11 @@
 
 ## Human readable summary
 
-<!-- In two or three short sentences, say who encounters the problem, what happens today,
-and what this change does for them. Use plain English. Keep this section text only. -->
+<!-- Write for a reviewer who knows Box but may be new to this component. Say who is trying
+to do what, what happens today, and what changes for them. Use plain English and define
+unfamiliar terms where you first need them. Aim for two or three short sentences. Use one
+if it suffices and four at most. Keep the summary text only. Put implementation details and
+extended examples in Detailed overview. -->
 
 **Author's assessed risk level**: Low | Medium | High <!-- Keep one level. -->
 
