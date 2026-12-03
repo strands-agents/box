@@ -10,14 +10,18 @@ and what this change lets them do. Use plain English. Keep this section text onl
 
 ## Design and System changes
 
-<!-- Keep one bold status on each line. For each design or system choice, name the decision,
-explain why it matters, and link to the lines of code that implement it. For a proposal
-without code, link to the relevant design section and say what reviewers need to decide.
+<!-- Keep one bold status on each line. Follow it with one short sentence about the effect.
 On the Design line, name any primitive whose contract changes. On the System changes line,
 name any primitive whose implementation or runtime behavior changes. -->
-- **Design**: **Changed | Remains the same**. <!-- Explain why the design changes or stays the same. -->
+- **Design**: **Changed | Remains the same**. <!-- State what changes or stays the same. -->
 - **System changes**: **Minimal | Major | None.** <!-- Explain the effect on the running system.
   For documentation alone, use None and say what readers can do or understand. -->
+
+<!-- Below the two status lines, use one bullet per design or system choice. Name the
+decision, explain why it matters, and link to the lines that implement it. Use a commit
+permalink (press `y` in GitHub's file view). Refresh it if later commits change or move
+those lines. For a proposal without code, link to the design section and say what
+reviewers need to decide. Link any decision entry you relied on, added, or revised. -->
 
 ## Detailed overview
 
@@ -27,9 +31,8 @@ name any primitive whose implementation or runtime behavior changes. -->
 - **Test coverage** — <!-- Summarize what existing tests cover and what any new or updated tests
   add, including end-to-end tests. If verification was manual, say so. Give results and gaps in How we tested it. -->
 
-<!-- Start each bullet with a short bold topic. Explain one change and its reason per bullet.
-Describe the behavior in place of listing files. Link directly to each decision entry you
-relied on, added, or revised.
+<!-- Start each bullet with a short bold topic. Describe any remaining behavior or
+implementation details the reviewer needs. Keep the rationale with the choice above.
 If Cargo.lock changes, say which versions moved and why. Name any deferred work and its reason. -->
 
 ## How we tested it
