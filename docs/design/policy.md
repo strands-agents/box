@@ -429,7 +429,7 @@ The inert-rule check sorts each rule into one of three classes:
   that is provably inert, such as one ending in `/`, is still refused. A rule does not warn when it
   also compares the attribute with `like "~*"`; with `like "~/*"` and `== "~"` together; or with
   every home-relative counterpart of the pattern, `~` followed by the rest of the pattern after the
-  home, such as `~/.ssh/*` for `/*/.ssh/*` and `~/*.pem` for `/*.pem`; a rule that carries only some of
+  home, such as `~/.ssh/*` and `~/*/.ssh/*` for `/*/.ssh/*`, and `~/*.pem` for `/*.pem`; a rule that carries only some of
   the counterparts still warns. An `unless` clause with `like "~/*"` or `like "~*"` does not
   warn either, because it leaves the home out on purpose. A comparison with only part of the home,
   such as `like "~/project/*"` or `== "~"` alone, covers no more than it names and the warning stays.

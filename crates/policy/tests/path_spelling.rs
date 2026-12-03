@@ -1244,7 +1244,8 @@ fn a_pattern_rooted_above_the_home_beside_a_home_comparison_loads_without_a_warn
         forbid(principal, action == Box::Action::"fs:read", resource)
         when {{ context.input.path like "/*/project/*"
             || context.input.path == "~"
-            || context.input.path like "~/project/*" }};"#
+            || context.input.path like "~/project/*"
+            || context.input.path like "~/*/project/*" }};"#
     );
     let engine = home
         .open("ancestor-covered", &text)
