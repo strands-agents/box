@@ -62,8 +62,9 @@ matching sides and a summary that says so.
 For each boundary, write `before` and `after`:
 
 - `summary`: one or two sentences on what happens, seen from outside.
-- `outcome`: `ok` (it works), `refused` (it is stopped and the user is told), `error` (it fails and
-  the user is told), or `silent` (it goes wrong and nobody is told).
+- `outcome`: `ok` (it works), `warning` (it works and the user is warned), `refused` (it is stopped
+  and the user is told), `error` (it fails and the user is told), or `silent` (it goes wrong and
+  nobody is told).
 - `output`: the exact text a user sees, from a test, a run, or a format string. Do not paraphrase
   error text. If you cannot get the exact text, leave `output` out.
 - `sequence`: for `interaction`, and for `user` when the order of steps is the point. Name actors
@@ -95,6 +96,19 @@ and cites the code. Do not restate what the views already show.
 Give each changed file a `group`: `user` for docs pages and resources users read, `boundary` for
 code that runs at a boundary from step 2, `logic` for other code, `tests`, and `docs` for other
 documentation.
+
+## Keep it short
+
+The view is read before the diff, so every line costs the reviewer time. Scale it to the change:
+
+- A change of a few lines in one place gets one boundary, no `sequence`, at most two checklist
+  items, and one or two citations per item. Leave `unchanged` out unless a reader would expect
+  that surface to move.
+- Add a `sequence` only when the order of calls is what changed. An `output` block often says more
+  than a diagram.
+- Write each summary in one sentence. Do not repeat in the summary what the before and after
+  sides show.
+- A checklist item that only restates the change is noise. Drop it; one real item beats three.
 
 ## 6. Check and render
 

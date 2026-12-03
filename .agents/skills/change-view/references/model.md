@@ -72,7 +72,7 @@ Every link is built from `repo`, the commit of the citation's side, and its path
 | `before`, `after` | A side, below |
 | `evidence` | 1 to 8 citations |
 
-A side has `summary` (required), `outcome` (`ok`, `refused`, `error` or `silent`), `output`
+A side has `summary` (required), `outcome` (`ok`, `warning`, `refused`, `error` or `silent`), `output`
 (exact text a user sees, up to 1200 characters), and `sequence`.
 
 A `sequence` has `actors` and `steps`:

@@ -298,6 +298,7 @@ def hostile_model():
     m["files"][0]["path"] = bad_path
     b["evidence"][0].update(path=bad_path, symbol="`])<b>")
     m["checklist"][0]["text"] = HOSTILE + " [x](https://evil.example)"
+    three_files(m)
     return cv.validate(m)
 
 
@@ -769,6 +770,65 @@ class RoundThreeTest(RepoTest):
         with contextlib.redirect_stderr(err):
             code = cv.main([str(bad), "--check", str(self.repo), "--html", str(Path(self.dir.name) / "p.html")])
         self.assertEqual(code, 1)
+
+
+def three_files(m):
+    m["files"].append({"path": "tests/a.rs", "added": 2, "removed": 1, "group": "tests"})
+    return m
+
+
+class SmallChangeTest(unittest.TestCase):
+    """A small change gets a small view: nothing on the page that the change does not use."""
+
+    def test_a_warning_is_its_own_outcome(self):
+        m = model()
+        m["boundaries"][0]["after"]["outcome"] = "warning"
+        page = cv.render_html(cv.validate(m))
+        self.assertIn('<span class="outcome o-warning">warning</span>', page)
+        self.assertIn(".o-warning", page)
+        self.assertIn("**After (warning):**", cv.render_markdown(cv.validate(m)))
+
+    def test_the_legend_shows_only_with_a_diagram(self):
+        m = model()
+        self.assertIn('class="legend"', cv.render_html(cv.validate(m)))
+        for side in ("before", "after"):
+            del m["boundaries"][0][side]["sequence"]
+        self.assertNotIn('class="legend"', cv.render_html(cv.validate(m)))
+
+    def test_one_or_two_files_are_a_sentence_not_a_chart(self):
+        m = cv.validate(model())
+        page, text = cv.render_html(m), cv.render_markdown(m)
+        self.assertNotIn("Lines changed per file", page)
+        self.assertNotIn("<h2>Files</h2>", page)
+        self.assertIn('<p class="files">Files: <code>src/lib.rs</code> +12 \u22120, <code>docs/a.md</code> +1 \u22120</p>', page)
+        self.assertNotIn("<details>", text)
+        self.assertIn("Files: `src/lib.rs` +12 \u22120, `docs/a.md` +1 \u22120", text)
+
+    def test_three_files_get_the_chart_and_the_table(self):
+        m = cv.validate(three_files(model()))
+        page, text = cv.render_html(m), cv.render_markdown(m)
+        self.assertIn("Lines changed per file", page)
+        self.assertIn("tests: 1 file (+2 \u22121)", page)
+        self.assertIn("<details><summary>3 files, +15 \u22121</summary>", text)
+        self.assertNotIn("Files: `", text)
+
+    def test_counts_are_singular_for_one(self):
+        m = model()
+        m["files"] = m["files"][:1]
+        page, text = cv.render_html(cv.validate(m)), cv.render_markdown(cv.validate(m))
+        self.assertIn("<span>1 file, +12 \u22120</span>", page)
+        self.assertNotIn("1 files", page + text)
+        self.assertEqual(cv.count(2, "file"), "2 files")
+
+    def test_count_labels_never_reach_the_paths(self):
+        chart = cv.render_file_chart([{"path": "a.rs", "added": 1, "removed": 9, "group": "logic"},
+                                      {"path": "b.rs", "added": 9, "removed": 1, "group": "logic"},
+                                      {"path": "c.rs", "added": 1, "removed": 1, "group": "logic"}])
+        label_end = 470 - 12
+        for x in re.findall(r'<text x="(\d+)" y="\d+" text-anchor="end" font-size="12" fill="var\(--bad\)">', chart):
+            self.assertGreater(int(x) - 30, label_end, "the removed count sits clear of the path")
+        for x in re.findall(r'<text x="(\d+)" y="\d+" font-size="12" fill="var\(--ok\)">', chart):
+            self.assertLessEqual(int(x) + 30, 470 + 600 + 40)
 
 
 if __name__ == "__main__":

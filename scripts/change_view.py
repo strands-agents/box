@@ -38,7 +38,7 @@ KIND_LABELS = {
 }
 CHANGES = ("same", "added", "removed", "changed")
 GROUPS = ("user", "boundary", "logic", "tests", "docs")
-OUTCOMES = ("ok", "refused", "silent", "error")
+OUTCOMES = ("ok", "warning", "refused", "silent", "error")
 SIDES = ("base", "head")
 
 REPO = re.compile(r"(?!\.{1,2}/)[A-Za-z0-9_.-]+/(?!\.{1,2}\Z)[A-Za-z0-9_.-]+")
@@ -396,6 +396,15 @@ def totals(model: Dict) -> Tuple[int, int]:
     return sum(f["added"] for f in model["files"]), sum(f["removed"] for f in model["files"])
 
 
+def count(n: int, noun: str) -> str:
+    return f"{n} {noun}{'' if n == 1 else 's'}"
+
+
+def files_line(model: Dict) -> str:
+    added, removed = totals(model)
+    return f"{count(len(model['files']), 'file')}, +{added} \u2212{removed}"
+
+
 def sorted_files(files: List[Dict]) -> List[Dict]:
     return sorted(files, key=lambda f: (-(f["added"] + f["removed"]), f["path"]))
 
@@ -431,7 +440,8 @@ h1{font-size:26px;margin:4px 0 8px}h2{font-size:19px;margin:34px 0 12px}h3{font-
 .before .side{color:var(--muted)}.after .side{color:var(--accent)}
 .outcome{display:inline-block;font-size:12px;font-weight:600;border-radius:6px;padding:1px 8px;margin-left:8px}
 .o-ok{color:var(--ok);background:var(--ok-bg)}.o-refused{color:var(--bad);background:var(--bad-bg)}
-.o-error{color:var(--bad);background:var(--bad-bg)}.o-silent{color:var(--warn);background:var(--warn-bg)}
+.o-error{color:var(--bad);background:var(--bad-bg)}.o-silent,.o-warning{color:var(--warn);background:var(--warn-bg)}
+.files{color:var(--muted);font-size:14px;margin:6px 0 0}.files code{color:var(--fg)}
 pre{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:10px 12px;white-space:pre-wrap;word-break:break-word;margin:10px 0 0}
 svg{display:block;max-width:100%;height:auto;margin-top:10px}
 .evidence{padding:8px 16px 12px;border-top:1px dashed var(--line);font-size:13px;color:var(--muted)}
@@ -443,7 +453,10 @@ ol.check{padding-left:22px}ol.check li{margin:8px 0}ol.check .ev{display:block;f
 @media (max-width:1000px){.cols{grid-template-columns:1fr}.col+.col{border-left:0;border-top:1px solid var(--line)}}
 """
 
-OUTCOME_TEXT = {"ok": "works", "refused": "refused", "silent": "fails silently", "error": "error"}
+OUTCOME_TEXT = {"ok": "works", "warning": "warning", "refused": "refused", "silent": "fails silently",
+                "error": "error"}
+# Up to this many files, a sentence lists them; a chart and a table earn their space only above it.
+CHART_MIN_FILES = 3
 STROKE = {"same": "var(--muted)", "added": "var(--ok)", "removed": "var(--bad)", "changed": "var(--warn)"}
 MARK = {"same": "", "added": "+ ", "removed": "\u2212 ", "changed": "~ "}
 MAX_LINES = 3
@@ -516,6 +529,7 @@ def render_sequence(seq: Dict, title: str, uid: str = "s") -> str:
             cx, w = x[step["over"]], col - 16
             h = 16 * len(lines) + 16
             fill = {"refused": "var(--bad-bg)", "error": "var(--bad-bg)", "silent": "var(--warn-bg)",
+                    "warning": "var(--warn-bg)",
                     "ok": "var(--ok-bg)"}.get(step.get("outcome", ""), "var(--panel)")
             out.append(f'<rect x="{cx - w // 2}" y="{y0}" width="{w}" height="{h}" rx="6" fill="{fill}" '
                        f'stroke="{color}"{dash}/>')
@@ -577,7 +591,8 @@ def render_file_chart(files: List[Dict]) -> str:
         path = f["path"] if len(f["path"]) <= 60 else "\u2026" + f["path"][-59:]
         out.append(f'<g><title>{_e(f["path"])}</title><text x="{label_w - 12}" y="{y + 15}" text-anchor="end" '
                    f'font-size="12.5" font-family="ui-monospace,Menlo,monospace" fill="var(--fg)">{_e(path)}</text></g>')
-        rw, aw = half * f["removed"] // biggest, half * f["added"] // biggest
+        # Leave room on each side for the count label, so a long bar never runs it into the path.
+        rw, aw = (half - 44) * f["removed"] // biggest, (half - 44) * f["added"] // biggest
         if f["removed"]:
             out.append(f'<rect x="{mid - rw}" y="{y + 3}" width="{max(rw, 2)}" height="16" rx="3" fill="var(--bad)"/>')
         if f["added"]:
@@ -591,7 +606,6 @@ def render_file_chart(files: List[Dict]) -> str:
 
 def render_html(model: Dict) -> str:
     pr = model["pr"]
-    added, removed = totals(model)
     by_group: Dict[str, List[Dict]] = {}
     for f in model["files"]:
         by_group.setdefault(f["group"], []).append(f)
@@ -600,7 +614,7 @@ def render_html(model: Dict) -> str:
     if pr.get("author"):
         meta.append(f"<span>by {_e(pr['author'])}</span>")
     meta.append(f'<span class="mono">{pr["base"][:8]} \u2192 {pr["head"][:8]}</span>')
-    meta.append(f"<span>{len(model['files'])} files, +{added} \u2212{removed}</span>")
+    meta.append(f"<span>{files_line(model)}</span>")
     body = [
         '<!doctype html><html lang="en"><head><meta charset="utf-8">',
         f'<meta http-equiv="Content-Security-Policy" content="{CSP}">',
@@ -616,10 +630,12 @@ def render_html(model: Dict) -> str:
                     "".join(f'<span class="chip">{_e(u)}</span>' for u in model["unchanged"]) + "</div>")
     body.append("</header>")
     body.append(f"<h2>Boundaries this change crosses ({len(model['boundaries'])})</h2>")
-    body.append('<div class="legend"><span><i style="border-color:var(--ok)"></i>added</span>'
-                '<span><i style="border-color:var(--bad);border-top-style:dashed"></i>removed</span>'
-                '<span><i style="border-color:var(--warn)"></i>changed</span>'
-                '<span><i style="border-color:var(--muted)"></i>unchanged</span></div>')
+    # The legend explains the diagrams' line styles, so it shows only when there is a diagram.
+    if any("sequence" in b[side] for b in model["boundaries"] for side in ("before", "after")):
+        body.append('<div class="legend"><span><i style="border-color:var(--ok)"></i>added</span>'
+                    '<span><i style="border-color:var(--bad);border-top-style:dashed"></i>removed</span>'
+                    '<span><i style="border-color:var(--warn)"></i>changed</span>'
+                    '<span><i style="border-color:var(--muted)"></i>unchanged</span></div>')
     for n, b in enumerate(model["boundaries"]):
         body.append(f'<section class="boundary"><div class="head"><span class="kind">{KIND_LABELS[b["kind"]]}</span>'
                     f'<h3>{_e(b["title"])}</h3></div><div class="cols">')
@@ -630,11 +646,17 @@ def render_html(model: Dict) -> str:
     for c in model["checklist"]:
         body.append(f'<li>{_e(c["text"])}<span class="ev">{_evidence_links(model, c["evidence"])}</span></li>')
     body.append("</ol>")
-    body.append(f'<h2>Files</h2>{render_file_chart(model["files"])}<p class="groups">')
-    body.append(" \u00b7 ".join(f"{g}: {len(by_group[g])} file{'s' if len(by_group[g]) != 1 else ''}"
-                                f" (+{sum(f['added'] for f in by_group[g])} \u2212{sum(f['removed'] for f in by_group[g])})"
-                                for g in GROUPS if g in by_group))
-    body.append("</p></main></body></html>\n")
+    if len(model["files"]) < CHART_MIN_FILES:
+        listed = ", ".join(f"<code>{_e(f['path'])}</code> +{f['added']} \u2212{f['removed']}"
+                           for f in sorted_files(model["files"]))
+        body.append(f'<p class="files">Files: {listed}</p>')
+    else:
+        body.append(f'<h2>Files</h2>{render_file_chart(model["files"])}<p class="groups">')
+        body.append(" \u00b7 ".join(f"{g}: {count(len(by_group[g]), 'file')}"
+                                    f" (+{sum(f['added'] for f in by_group[g])} \u2212{sum(f['removed'] for f in by_group[g])})"
+                                    for g in GROUPS if g in by_group))
+        body.append("</p>")
+    body.append("</main></body></html>\n")
     return "".join(body)
 
 
@@ -716,11 +738,16 @@ def render_markdown(model: Dict, html_link: Optional[str] = None) -> str:
     out += ["### Reviewer checklist", ""]
     for i, c in enumerate(model["checklist"], 1):
         out.append(f"{i}. {_md(c['text'])} ({_md_evidence(model, c['evidence'])})")
-    out += ["", f"<details><summary>{len(model['files'])} files, +{added} \u2212{removed}</summary>", "",
-            "| File | Group | + | \u2212 |", "|---|---|---:|---:|"]
-    for f in sorted_files(model["files"]):
-        out.append(f"| {_code(f['path'], in_table=True)} | {f['group']} | {f['added']} | {f['removed']} |")
-    out += ["", "</details>", "",
+    if len(model["files"]) < CHART_MIN_FILES:
+        out += ["", "Files: " + ", ".join(f"{_code(f['path'])} +{f['added']} \u2212{f['removed']}"
+                                          for f in sorted_files(model["files"]))]
+    else:
+        out += ["", f"<details><summary>{files_line(model)}</summary>", "",
+                "| File | Group | + | \u2212 |", "|---|---|---:|---:|"]
+        for f in sorted_files(model["files"]):
+            out.append(f"| {_code(f['path'], in_table=True)} | {f['group']} | {f['added']} | {f['removed']} |")
+        out += ["", "</details>"]
+    out += ["",
             f"<sub>Drawn by an agent from the diff at {pr['head'][:8]}. Check the linked code before you approve.</sub>", ""]
     return "\n".join(out)
 
