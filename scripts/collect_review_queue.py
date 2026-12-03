@@ -11,9 +11,16 @@ import time
 
 REPO = "strands-agents/box"
 OPEN = """query($endCursor: String) { repository(owner:"strands-agents", name:"box") {
-  pullRequests(states:OPEN,first:100,after:$endCursor) {
+  pullRequests(states:OPEN,first:25,after:$endCursor) {
     pageInfo { hasNextPage endCursor }
-    nodes { number isDraft reviewDecision mergeable headRefOid baseRefName }
+    nodes { number isDraft reviewDecision mergeable headRefOid baseRefName
+      latestOpinionatedReviews(first:10,writersOnly:true) { nodes { state } pageInfo { hasNextPage endCursor } }
+    }
+  }
+}}"""
+WRITER_REVIEWS = """query($number:Int!,$cursor:String!) { repository(owner:"strands-agents", name:"box") {
+  pullRequest(number:$number) {
+    latestOpinionatedReviews(first:100,after:$cursor,writersOnly:true) { nodes { state } pageInfo { hasNextPage endCursor } }
   }
 }}"""
 HISTORY = """query($number: Int!) { repository(owner:"strands-agents", name:"box") {
@@ -37,11 +44,30 @@ def gh(*args, check=True):
 
 def open_requests():
     pages = json.loads(gh("api", "graphql", "--paginate", "--slurp", "-f", f"query={OPEN}").stdout)
-    return {pr["number"]: pr for page in pages for pr in page["data"]["repository"]["pullRequests"]["nodes"]}
+    requests = {}
+    for page in pages:
+        for pr in page["data"]["repository"]["pullRequests"]["nodes"]:
+            pr["hasWriterDecision"] = pr["reviewDecision"] is None and has_writer_decision(pr)
+            requests[pr["number"]] = pr
+    return requests
+
+
+def has_writer_decision(pr):
+    reviews = pr["latestOpinionatedReviews"]
+    while True:
+        if any(review["state"] in ("APPROVED", "CHANGES_REQUESTED") for review in reviews["nodes"]):
+            return True
+        if not reviews["pageInfo"]["hasNextPage"]:
+            return False
+        response = gh("api", "graphql", "-f", f"query={WRITER_REVIEWS}", "-F", f"number={pr['number']}",
+                      "-f", f"cursor={reviews['pageInfo']['endCursor']}")
+        reviews = json.loads(response.stdout)["data"]["repository"]["pullRequest"]["latestOpinionatedReviews"]
 
 
 def blocked(pr):
-    return pr["isDraft"] or pr["mergeable"] == "CONFLICTING" or pr["reviewDecision"] in ("APPROVED", "CHANGES_REQUESTED")
+    return (pr["isDraft"] or pr["mergeable"] == "CONFLICTING"
+            or pr["reviewDecision"] in ("APPROVED", "CHANGES_REQUESTED")
+            or (pr["reviewDecision"] is None and pr["hasWriterDecision"]))
 
 
 def candidate(pr):
