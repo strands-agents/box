@@ -21,11 +21,8 @@ If Cargo.lock changes, say which versions moved and why. -->
 
 ## How we tested it
 
-<!-- Name the checks you ran, what you observed, and any relevant gaps. For Box Core changes,
+<!-- Describe what you checked for this change, what you observed, and any relevant gaps. For Box Core changes,
 distinguish unit tests from integration tests and name the operating systems you tested. -->
-
-- [ ] I ran the relevant suites (`just check`, or `cargo test --workspace --all-features`)
-- [ ] If I touched Rust, I ran `cargo fmt --all` and `cargo clippy --workspace --all-targets --all-features -- -D warnings`
 
 ## Related Issues
 
