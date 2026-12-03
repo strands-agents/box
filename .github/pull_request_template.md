@@ -12,13 +12,15 @@ and what this change does for them. Use plain English. Keep this section text on
 
 <!-- Keep one bold status on each line. Follow it with one short sentence in plain text. -->
 - **Design**: **Changed | Remains the same**. <!-- Explain why the design changes or stays the same. -->
-- **System changes**: **Minimal | Major | None.** <!-- Explain the effect on the running system. -->
+- **System changes**: **Minimal | Major | None.** <!-- Explain the effect on the running system.
+  For documentation alone, use None and say what readers can do or understand. -->
 
 ## Detailed overview
 
 <!-- Start each bullet with a short bold topic. Explain one change and its reason per bullet.
 Describe the behavior in place of listing files. Link directly to each decision entry you
 relied on, added, or revised.
+If a [frozen interface](../AGENTS.md#strands-box-is-interface-frozen) changes, name it and say what breaks.
 If Cargo.lock changes, say which versions moved and why. Name any deferred work and its reason. -->
 
 ## How we tested it
