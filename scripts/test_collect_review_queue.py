@@ -1,0 +1,89 @@
+"""Check that a snapshot only reports revisions that still need review."""
+
+import json
+import subprocess
+import unittest
+from unittest.mock import patch
+
+import collect_review_queue as queue
+
+
+class ReviewQueueTests(unittest.TestCase):
+    def test_collect_reports_only_current_mergeable_pull_requests_with_passing_checks(self):
+        prs = {n: dict(number=n, headRefOid="head", baseRefName="main", isDraft=False,
+                       mergeable="MERGEABLE", reviewDecision="REVIEW_REQUIRED") for n in range(1, 11)}
+        prs[6]["isDraft"] = True
+        prs[7]["mergeable"] = "CONFLICTING"
+        prs[8]["reviewDecision"] = "CHANGES_REQUESTED"
+        prs[9]["mergeable"] = "UNKNOWN"
+        histories = []
+
+        def respond(*args, **kwargs):
+            if "--paginate" in args:
+                nodes = list(prs.values())
+                value = [{"data": {"repository": {"pullRequests": {"nodes": page}}}}
+                         for page in (nodes[:5], nodes[5:])]
+            elif args[:2] == ("pr", "checks"):
+                self.assertIn("--required", args)
+                n = int(args[2])
+                bucket = {2: "fail", 3: "pending"}.get(n, "pass")
+                value = [{"name": name, "completedAt": None if n == 5 else "time", "bucket": bucket}
+                         for name in ("lint", "build")]
+                if n == 10:
+                    value = []
+            else:
+                n = int(args[-1].split("=")[1])
+                histories.append(n)
+                history = dict(prs[n], headRefOid="stale" if n == 4 else "head")
+                value = {"data": {"repository": {"pullRequest": history}}}
+            return subprocess.CompletedProcess("gh", 0, json.dumps(value), "")
+
+        with patch.object(queue, "gh", side_effect=respond), patch.object(queue.time, "sleep") as retry:
+            snapshot = queue.collect()
+        retry.assert_called_once()
+        self.assertEqual(snapshot["rows"], [{"history": prs[1], "checks": [["build", "time"], ["lint", "time"]]}])
+        self.assertEqual(snapshot["open_numbers"], list(prs))
+        self.assertEqual(snapshot["blocked_numbers"], [2, 3, 6, 7, 8])
+        self.assertCountEqual(histories, [1, 4, 9])
+
+    def test_preview_matches_the_desktop_format_and_rejects_missing_or_changed_results(self):
+        numbers = {"open_numbers": [1, 2], "blocked_numbers": [2]}
+        checks = [["build", "today"]]
+        snapshot = dict(numbers, rows=[{"history": {"number": 1}, "checks": checks}])
+        preview = dict(numbers, rows=[{"number": 1, "checks": checks}])
+        queue.verify_preview(snapshot, preview)
+        for invalid in ({"status": "posted"}, dict(preview, rows=None), dict(preview, rows=[]),
+                        dict(preview, rows=[{"number": 1, "checks": [["build", "yesterday"]]}]),
+                        dict(preview, open_numbers=[]), dict(preview, blocked_numbers=[])):
+            with self.subTest(invalid=invalid), self.assertRaises((KeyError, ValueError)):
+                queue.verify_preview(snapshot, invalid)
+
+    def test_changed_or_blocked_heads_are_not_ready(self):
+        pr = dict(headRefOid="head", baseRefName="main", isDraft=False,
+                  mergeable="MERGEABLE", reviewDecision="REVIEW_REQUIRED")
+        before = {n: dict(pr, number=n) for n in range(1, 7)}
+        after = {n: dict(pr) for n, pr in before.items() if n != 6}
+        after[2]["headRefOid"] = "new"
+        after[3]["baseRefName"] = "release"
+        after[4]["reviewDecision"] = "APPROVED"
+
+        def checks(candidate):
+            return {"blocked": True} if candidate["number"] == 5 else {"history": candidate}
+
+        with patch.object(queue, "open_requests", side_effect=[before, after]), patch.object(queue, "check_candidate", side_effect=checks):
+            snapshot = queue.collect()
+        self.assertEqual([r["history"]["number"] for r in snapshot["rows"]], [1])
+        self.assertEqual(snapshot["blocked_numbers"], [4, 5])
+        self.assertEqual(snapshot["open_numbers"], [1, 2, 3, 4, 5])
+
+    def test_github_failure_aborts_collection(self):
+        failure = subprocess.CompletedProcess("gh", 1, "", "HTTP 403: unavailable")
+        pr = dict(number=1, isDraft=False, mergeable="MERGEABLE", reviewDecision="REVIEW_REQUIRED")
+        with patch.object(queue, "open_requests", return_value={1: pr}), patch.object(queue, "gh", return_value=failure):
+            with self.assertRaises(subprocess.CalledProcessError):
+                queue.collect()
+
+    def test_missing_required_checks_cannot_mark_ready(self):
+        empty = subprocess.CompletedProcess("gh", 1, "", "no required checks reported")
+        with patch.object(queue, "gh", return_value=empty):
+            self.assertIsNone(queue.check_candidate({"number": 1}))
