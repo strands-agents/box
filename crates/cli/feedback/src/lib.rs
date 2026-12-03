@@ -83,12 +83,28 @@ fn scrub(text: &str) -> String {
     out
 }
 
-/// Drop control characters, so a report cannot carry terminal escape sequences.
+/// Whether a report may not hold `character`: a control character other than a line break, or one
+/// that a terminal does not show or that changes the order it shows text in.
+pub fn is_hidden(character: char) -> bool {
+    (character.is_control() && character != '\n')
+        || matches!(
+            character,
+            '\u{ad}'
+                | '\u{61c}'
+                | '\u{180e}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{fe00}'..='\u{fe0f}'
+                | '\u{feff}'
+                | '\u{fff9}'..='\u{fffb}'
+                | '\u{e0000}'..='\u{e0fff}'
+        )
+}
+
+/// Drop the characters a report may not hold, so the operator sees all of what they approve.
 fn clean(text: &str) -> String {
-    let kept: String = text
-        .chars()
-        .filter(|c| *c == '\n' || !c.is_control())
-        .collect();
+    let kept: String = text.chars().filter(|c| !is_hidden(*c)).collect();
     scrub(kept.trim())
 }
 
@@ -844,6 +860,31 @@ mod tests {
             "nothing was removed"
         );
         assert!(drafts(&queue).unwrap().is_empty(), "nothing was copied");
+    }
+
+    #[test]
+    fn a_queued_report_holds_no_character_that_a_terminal_hides() {
+        let (_root, inbox, queue) = state("hidden");
+        // A zero-width space, an override of the reading order, and a letter from the Tags block.
+        let hidden = "\u{200b}\u{202e}\u{e0073}";
+        let mut input = report();
+        input["title"] = format!("npm{hidden} fails").into();
+        std::fs::write(inbox.join("valid.json"), input.to_string()).unwrap();
+        input["box_output"] = format!("not{hidden} found").into();
+        input["token"] = "hunter2".into();
+        std::fs::write(inbox.join("broken.json"), input.to_string()).unwrap();
+        assert_eq!(
+            ingest(&inbox, &queue, None, &[], SystemTime::now())
+                .unwrap()
+                .queued,
+            2
+        );
+        for draft in drafts(&queue).unwrap() {
+            assert_eq!(draft.value["report"]["title"], "npm fails");
+            if draft.value.get("problem").is_some() {
+                assert_eq!(draft.value["report"]["box_output"], "not found");
+            }
+        }
     }
 
     #[test]

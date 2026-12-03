@@ -6,8 +6,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
 use strands_box_cli_feedback::{
-    Draft, TEXT_FIELDS, create, drafts, expire, fingerprint, home_as_tilde, ingest, replace,
-    validate,
+    Draft, TEXT_FIELDS, create, drafts, expire, fingerprint, home_as_tilde, ingest, is_hidden,
+    replace, validate,
 };
 
 use super::{Launcher, answer_yes, create_real_directory};
@@ -39,20 +39,20 @@ struct Body {
     text: String,
 }
 
-/// Why a draft cannot be sent as it is, without control characters.
+/// Why a draft cannot be sent as it is, without the characters a report may not hold.
 fn problem(draft: &Value) -> Option<String> {
     draft.get("problem")?.as_str()?;
     Some(plain(draft, "problem", 200))
 }
 
-/// Drop control characters from every text value of `table`, keeping line breaks. A draft and a
-/// run's records are files, and JSON printing leaves some control characters as they are.
+/// Drop the characters a report may not hold from every text value of `table`. A draft and a
+/// run's records are files, and JSON printing leaves some of those characters as they are.
 fn without_controls(table: &mut Map<String, Value>) {
     for value in table.values_mut() {
         if let Some(text) = value.as_str() {
             let kept: String = text
                 .chars()
-                .filter(|character| *character == '\n' || !character.is_control())
+                .filter(|character| !is_hidden(*character))
                 .collect();
             *value = kept.into();
         }
@@ -90,12 +90,12 @@ fn text<'a>(table: &'a Value, name: &str) -> &'a str {
     table.get(name).and_then(Value::as_str).unwrap_or_default()
 }
 
-/// At most `limit` characters of a draft's field for the terminal, without control characters: a
-/// draft is a file, and what it holds must not move the cursor or retitle the window.
+/// At most `limit` characters of a draft's field for the terminal, without the characters a report
+/// may not hold: a draft is a file, and what it holds must not move the cursor or hide text.
 fn plain(table: &Value, name: &str, limit: usize) -> String {
     text(table, name)
         .chars()
-        .filter(|character| *character == '\n' || !character.is_control())
+        .filter(|character| !is_hidden(*character))
         .take(limit)
         .collect()
 }
@@ -458,15 +458,21 @@ impl Launcher {
         }
         let id = plain(&answer, "id", 80);
         let sent = self.host.box_home.join("feedback/sent");
-        create_real_directory(
-            &sent,
-            super::box_home_base(&self.host.home, &self.host.box_home),
-        )?;
         let copy = sent.join(draft.path.file_name().unwrap_or_default());
         let record = json!({"id": id, "sent_at_ms": millis(SystemTime::now()),
             "fingerprint": body.value["attributes"]["strands.feedback.fingerprint"], "body": body.value});
-        create(&copy, &record).map_err(io("write", &copy))?;
-        std::fs::remove_file(&draft.path).map_err(io("remove", &draft.path))?;
+        // The service has the report by now, so a failure here must not read as a report not sent.
+        create_real_directory(
+            &sent,
+            super::box_home_base(&self.host.home, &self.host.box_home),
+        )
+        .and_then(|()| create(&copy, &record).map_err(io("write", &copy)))
+        .and_then(|()| std::fs::remove_file(&draft.path).map_err(io("remove", &draft.path)))
+        .map_err(|error| {
+            failed(format!(
+                "the report was sent (id {id}), but its draft is still waiting: {error}; discard the draft so that it is not sent twice"
+            ))
+        })?;
         say(
             output,
             &format!("Sent (id {id}). A copy is in {}.\n", copy.display()),
@@ -562,16 +568,22 @@ impl Launcher {
         let taken = self
             .feedback_inbox(config)
             .filter(|inbox| inbox.symlink_metadata().is_ok_and(|inbox| inbox.is_dir()))
-            .filter(|_| create_real_directory(&queue, base).is_ok())
-            .and_then(|inbox| {
-                ingest(
-                    &inbox,
-                    &queue,
-                    Some(box_id),
-                    &self.feedback_homes(),
-                    started,
-                )
-                .ok()
+            .map(|inbox| {
+                create_real_directory(&queue, base).and_then(|()| {
+                    ingest(
+                        &inbox,
+                        &queue,
+                        Some(box_id),
+                        &self.feedback_homes(),
+                        started,
+                    )
+                    .map_err(io("write", &queue))
+                })
+            })
+            .transpose()
+            .unwrap_or_else(|error| {
+                eprintln!("box: could not queue the agent's feedback reports: {error}");
+                None
             })
             .unwrap_or_default();
         if taken.repeats > 0 {

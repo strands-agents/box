@@ -48,6 +48,8 @@ report in full before it leaves your machine.
 name.
 `box` adds nothing else: no prompts, agent output, file contents, profile or policy text, or
 environment. `box` replaces text that looks like a known kind of credential with `[redacted]`.
+`box` also removes characters that a terminal does not show, such as zero-width characters and
+marks that change the order of text, so what you read is all of what is sent.
 The agent writes the rest freely, so read a draft before you send it, and edit or discard it when
 it says more than you want to share.
 

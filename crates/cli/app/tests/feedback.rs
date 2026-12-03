@@ -583,6 +583,59 @@ fn a_report_that_can_be_sent_holds_no_control_character_in_its_body() {
 }
 
 #[test]
+fn a_report_that_is_shown_and_sent_holds_no_character_that_a_terminal_hides() {
+    let home = Home::with(&["fine"]);
+    // A zero-width space, an override of the reading order, and a letter from the Tags block.
+    let hidden = ['\u{200b}', '\u{202e}', '\u{e0073}'];
+    let mut draft = home.read(1);
+    draft["report"]["title"] = "a\u{200b}b\u{202e}c\u{e0073}".into();
+    std::fs::write(home.draft(1), draft.to_string()).unwrap();
+    for args in [&["list"][..], &["show", "1"]] {
+        let (ok, said, error) = home.run(args);
+        assert!(ok, "{error}");
+        assert!(!said.contains(hidden), "{args:?}: {said:?}");
+    }
+    let (endpoint, bodies) = receiver(202, r#"{"id":"7c1e"}"#);
+    let (ok, said, error) = home.send("1", Some(&endpoint), "y\n");
+    assert!(ok, "{error}");
+    let received = bodies
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .unwrap();
+    assert!(!said.contains(hidden), "{said:?}");
+    assert!(!received.contains(hidden), "{received:?}");
+    let body: Value = serde_json::from_str(&received).unwrap();
+    assert_eq!(body["attributes"]["strands.feedback.title"], "abc");
+}
+
+#[test]
+fn an_edit_keeps_no_character_that_a_terminal_hides() {
+    let home = Home::with(&["npm fails"]);
+    // The editor writes the same three characters into the title, as UTF-8 bytes.
+    let editor = r"perl -pi -e 's/npm/p\xe2\x80\x8bn\xe2\x80\xaep\xf3\xa0\x81\xb3m/'";
+    let (ok, said, error) = output(
+        home.command(&["edit", "1"])
+            .env("EDITOR", editor)
+            .output()
+            .unwrap(),
+    );
+    assert!(ok, "{error}");
+    assert_eq!(said, "Saved draft 1.\n");
+    assert_eq!(home.read(1)["report"]["title"], "pnpm fails");
+}
+
+#[test]
+fn a_report_that_was_sent_says_so_when_its_draft_cannot_be_moved() {
+    let home = Home::with(&["first"]);
+    // A file is where the folder of sent reports goes.
+    std::fs::write(home.drafts().with_file_name("sent"), "").unwrap();
+    let (endpoint, _bodies) = receiver(202, r#"{"id":"7c1e"}"#);
+    let (ok, _, error) = home.send("1", Some(&endpoint), "y\n");
+    assert!(!ok, "{error}");
+    assert!(error.contains("the report was sent (id 7c1e)"), "{error}");
+    assert!(home.draft(1).exists());
+}
+
+#[test]
 fn a_repeated_report_shows_its_count_and_sends_it() {
     let home = Home::with(&["once", "often"]);
     for (number, seen) in [(1, 1), (2, 3)] {

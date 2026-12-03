@@ -576,7 +576,9 @@ the copy of a sent report.
 `send` posts the report to the address in `BOX_FEEDBACK_ENDPOINT`, and stops when that is not
 set. When the service takes the report, the draft moves from `feedback/drafts/` to `feedback/sent/` in your Box folder, with
 the ID the service gave it. When it refuses the report or can't be reached, `box` says why, keeps the
-draft, and exits with `1`. `send` with no number stops there, and keeps the drafts it had not yet
+draft, and exits with `1`. If the service took the report and the draft can't be moved, `box`
+says that the report was sent and gives its ID; discard that draft, so that you don't send it
+twice. `send` with no number stops there, and keeps the drafts it had not yet
 shown. A report over 8192 bytes is not sent: shorten it with `edit`.
 
 ## box telemetry

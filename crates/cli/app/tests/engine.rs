@@ -1305,6 +1305,37 @@ fn a_run_that_fails_still_queues_the_report_its_agent_left() {
 }
 
 #[test]
+fn a_report_that_cannot_be_queued_is_named_and_does_not_fail_the_run() {
+    let scene = Scene::new();
+    let inbox = feedback_probe(&scene);
+    let script = format!(r#"printf '%s' '{FEEDBACK_REPORT}' > "$TMPDIR/box-feedback/curl.json""#);
+    let run = || {
+        let output = scene
+            .command(&scene.workspace(), "reporter", &["-c", &script])
+            .output()
+            .expect("box runs");
+        succeeded(&output);
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    run();
+    // The second report repeats the first, and a folder is where the count is written.
+    let queue = scene.home().join(".strands/box/feedback/drafts");
+    let draft = std::fs::read_dir(&queue)
+        .expect("the queue")
+        .flatten()
+        .next()
+        .expect("a draft")
+        .path();
+    std::fs::create_dir(draft.with_extension("tmp")).expect("a folder");
+    let said = run();
+    assert!(
+        said.contains("box: could not queue the agent's feedback reports: "),
+        "{said}"
+    );
+    assert!(inbox.join("curl.json").is_file(), "the report stays");
+}
+
+#[test]
 fn a_report_sent_more_than_a_week_ago_can_be_drafted_again() {
     let scene = Scene::new();
     feedback_probe(&scene);

@@ -58,17 +58,23 @@ in one run, and takes those oldest first:
 | A report that breaks a rule, such as a title over 80 characters or an unknown field | Queued with the rule in `problem`, and only its known text fields, cleaned and uncut. `box feedback` sends it only after an edit that passes. One that keeps no known text is removed, and one whose kind and Box output match a waiting draft that broke a rule is removed as a repeat. |
 | Any other report | Checked, cleaned, and queued with the run's box ID. |
 
-Cleaning strips control characters and replaces a token that starts with a known credential
-prefix with `[redacted]`. It also writes the operator's home folder as `~`, in both the form
+Cleaning strips control characters, and the characters that a terminal does not show or that
+change the order it shows text in: zero-width characters and joiners, direction marks and
+overrides, variation selectors, and the Tags block. The operator approves the text they read, so
+a report holds no text they cannot see. The cost is that an emoji made of joined parts shows as
+its parts, and a script that needs a zero-width joiner loses it. Cleaning also replaces a token
+that starts with a known credential prefix with `[redacted]`. It also writes the operator's home folder as `~`, in both the form
 `box` resolves and the form `HOME` holds, before the fingerprint is taken. A path under it then
 holds no user name, and errors from different users that differ only in the home folder share a
-fingerprint. `box feedback` also drops control characters from each field that it
-prints, because a draft is a file and the operator reads it on a terminal. The queue is in the Box
+fingerprint. `box feedback` also drops the same characters from each field that it
+prints and from the body that it sends, because a draft is a file and the operator reads it on a
+terminal. The queue is in the Box
 home, which [no profile can grant](decisions.md#a-run-cannot-write-what-a-later-run-trusts), so the
 agent cannot change a queued report. A profile can still grant a read there, and no shipped pack
 does. The draft is written before the agent's file is
 removed, so a failed write loses no report. `box run` prints how many files it removed, how many
-repeats it found, and how many drafts wait. A failure here never fails the run.
+repeats it found, and how many drafts wait. A failure here never fails the run:
+`box run` says that it could not queue the reports, and they stay in the agent's folder.
 
 A run that `box` cannot finish, such as one that is killed, leaves its files in the folder. The
 next run of the same profile queues them under its own box ID.
