@@ -11,18 +11,21 @@ and what this change does for them. Use plain English. Keep this section text on
 - **Design** <!-- Give one line. Examples: “Unchanged (implementation gap)” or
   “Design gap addressed” followed by the new rule. Name any guiding principle that changes. -->
 - **System changes** <!-- In one line, name the behavior or interface that changes.
-  For documentation alone, write “Documentation only.” -->
+  For documentation, say what readers can now do or understand. -->
 
 ## Detailed overview
 
-<!-- Explain why you chose this approach. Describe the old and new behavior of any affected
-commands, settings, or interfaces. Link each design decision you add or revise by its anchor.
-If Cargo.lock changes, say which versions moved and why. -->
+<!-- Start each bullet with a short bold topic. Explain one change and its reason per bullet.
+Describe the behavior in place of listing files. Link directly to each decision entry you
+relied on, added, or revised.
+If Cargo.lock changes, say which versions moved and why. Name any deferred work and its reason. -->
 
 ## How we tested it
 
-<!-- Describe what you checked for this change, what you observed, and any relevant gaps. For Box Core changes,
-distinguish unit tests from integration tests and name the operating systems you tested. -->
+<!-- Use one short bullet per check. Start with a bold label such as **Unit tests - added and updated**
+or **Integration tests - added and ran manually**. Use labels that fit the change. Give the
+result, including any checks the automated build cannot run and any gaps. For Box Core, name
+the operating systems tested. -->
 
 ## Related Issues
 

@@ -42,12 +42,7 @@ Please read before contributing: [Strands AI usage policy](https://github.com/st
 
 ## Before you open a pull request
 
-Use the [pull request template](.github/pull_request_template.md). Start with two or three short
-sentences that explain the problem and the outcome in plain English. Give reviewers one line for
-the design decision and one for the system change. For example, a fix that restores documented
-behavior can say “Unchanged (implementation gap)” on the design line. Use the detailed overview
-for the reason behind the fix. For Box Core, identify the operating systems and suites you tested
-so reviewers can see which platforms the results cover.
+Use the [pull request template](.github/pull_request_template.md).
 
 Prepare the dependency cache with `cargo fetch --locked` before running tests through
 `just` or Cargo. Repeat this step after `Cargo.lock` changes or cached dependencies
