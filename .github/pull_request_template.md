@@ -1,11 +1,31 @@
 <!-- Title: a conventional commit with a lowercase subject, such as
 `fix(cli): refuse a profile with no agent`. crates/cli/AGENTS.md#pull-request-title lists the types and scopes. -->
 
-## Description
-<!-- Write plain prose, as a teammate would. Lead with the problem this change solves and why the
-change is right, then say how it works in a few sentences. Do not use stacked bold labels or a file
-list. Name each decision entry the change adds or rewrites, by anchor.
-When Cargo.lock changes, say which versions moved and why. -->
+## Human Readable
+
+<!-- In two or three short sentences, say who encounters the problem, what happens today,
+and what this change does for them. Use plain English. Keep this section text only. -->
+
+## Design and System changes
+
+- **Design** <!-- Give one line. Examples: “Unchanged (implementation gap)” or
+  “Design gap addressed” followed by the new rule. Name any guiding principle that changes. -->
+- **System changes** <!-- In one line, name the behavior or interface that changes.
+  For documentation alone, write “Documentation only.” -->
+
+## Detailed overview
+
+<!-- Explain why you chose this approach. Describe the old and new behavior of any affected
+commands, settings, or interfaces. Link each design decision you add or revise by its anchor.
+If Cargo.lock changes, say which versions moved and why. -->
+
+## How we tested it
+
+<!-- Name the checks you ran, what you observed, and any relevant gaps. For Box Core changes,
+distinguish unit tests from integration tests and name the operating systems you tested. -->
+
+- [ ] I ran the relevant suites (`just check`, or `cargo test --workspace --all-features`)
+- [ ] If I touched Rust, I ran `cargo fmt --all` and `cargo clippy --workspace --all-targets --all-features -- -D warnings`
 
 ## Related Issues
 
@@ -20,13 +40,6 @@ New feature
 Breaking change
 Documentation update
 Other (please describe):
-
-## Testing
-
-How have you tested the change? Verify that the changes do not break functionality or introduce new warnings.
-
-- [ ] I ran the relevant suites (`just check`, or `cargo test --workspace --all-features`)
-- [ ] If I touched Rust, I ran `cargo fmt --all` and `cargo clippy --workspace --all-targets --all-features -- -D warnings`
 
 ## Checklist
 - [ ] I have read the [CONTRIBUTING](../CONTRIBUTING.md) document
