@@ -954,6 +954,12 @@ impl HostedBox {
                 Arc::new(move || coordinator.report_finished(DiscoveryDoor::Egress))
             },
         );
+        // The gateway holds descriptors in this process for every connection in flight, so every
+        // box raises its limit before the gateway accepts. The agent, each tool, and each stdio MCP
+        // server start with the limit the box started with. The raise stays after the secret reads,
+        // because the secret-source programs and `op` have no restore hook. A `credential_process`
+        // helper that the AWS SDK starts later has none either, and starts with the raised limit.
+        crate::run::descriptor_limit::raise();
         let proxy = MitmInterceptor::start_with(
             MitmConfig {
                 intercept_ca_dir: Some(trust.clone()),
@@ -2574,6 +2580,44 @@ when temporal {
         assert!(
             message.contains("original failure") && message.contains("final history failure"),
             "{message}"
+        );
+    }
+
+    /// Run in a child process, so the lowered and the raised limit stay out of the test binary.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "run by a_box_without_ingress_raises_its_descriptor_limit"]
+    async fn raised_limit_without_ingress_child() {
+        use crate::run::descriptor_limit::testing::{lower_soft_limit, soft_limit};
+
+        lower_soft_limit(256);
+        let inherited = soft_limit();
+        let operator = tempfile::tempdir().expect("operator home");
+        let root = crate::record::layout::testing::box_root(operator.path(), "codex");
+        let record = record_with_mcp(&root, Vec::new());
+        let agent = record.agent.as_ref().expect("the record has an agent");
+        assert!(agent.ingress.is_empty(), "the box declares no ingress");
+
+        let _hosted = open_hosted(&operator, &root, &record);
+        let held = soft_limit();
+        // What `raise` reaches on this host: a second call changes nothing once the box raised it.
+        let reachable = crate::run::descriptor_limit::raise().expect("the limit is read");
+        if reachable == inherited {
+            println!("skipping: the hard limit is {inherited}, so nothing can be raised");
+            return;
+        }
+        assert_eq!(
+            held, reachable,
+            "the box holds the raised limit once its gateway is up, not the {inherited} it \
+             started with"
+        );
+    }
+
+    /// **A box with no `[[agent.ingress]]` entry raises its open-file limit**, because the gateway
+    /// holds descriptors for every connection in flight.
+    #[test]
+    fn a_box_without_ingress_raises_its_descriptor_limit() {
+        crate::run::descriptor_limit::testing::run_child(
+            "run::hosted::tests::raised_limit_without_ingress_child",
         );
     }
 
