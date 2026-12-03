@@ -99,24 +99,17 @@ each difference is one change to that sandbox's Seatbelt profile:
 | Loads what it builds | An `(allow file-map-executable ...)` over that sandbox's own writable grants, after the write cell's deny. |
 | Sees what exists across the home | `(allow file-test-existence ...)` and `(allow file-read-metadata ...)` over the operator home, then denies of both over the box directory and the credential stores. |
 | Reads startup network settings | `(allow sysctl-read (sysctl-name-prefix "net."))` and `(allow system-socket (socket-domain AF_ROUTE))`. |
-| Starts Chromium | `(allow sysctl-read (sysctl-name "kern.osproductversion") (sysctl-name "hw.memsize"))`, and `mach-register` and `mach-lookup` on `(global-name-prefix "org.chromium.Chromium.MachPortRendezvousServer.")`. |
+| Reads Chromium's startup host facts | `(allow sysctl-read (sysctl-name "kern.osproductversion") (sysctl-name "hw.memsize"))`. |
 
 Chromium's browser process stops at startup without the last row. It reads the macOS version and
-the physical memory size, and stops when either read fails. Both are public facts about the host. It
-then publishes a Mach service named for its own process ID, and its renderer, GPU, and network
-processes look that service up to receive their ports. Seatbelt can't limit a name to the caller's
-process ID, so the rules cover the whole prefix in the operator's bootstrap namespace. A box can
-therefore publish a name that a Chromium outside the box will want later. That Chromium's own
-publish then fails and it stops. Nothing limits the box to one name: one process published 32,765
-names under the prefix before launchd refused more, and a few processes cover every process ID. So
-while a box runs, it can stop every Chromium with this prefix that the same user starts, in another
-box or on the host, and the names go away when the box's processes exit. A program the agent starts
-through a `shell:spawn` permit runs in a tool's sandbox and gets the same rules. This is a denial of
-service and not a takeover: the browser publishes before it starts any child, and its service
-answers only the children it started. Google Chrome and Electron apps use other prefixes. Playwright's headless shell was measured on macOS
-27.0.1. `only_a_leaf_with_runtime_services_renders_the_chromium_startup_rules`,
+the physical memory size, and stops when either read fails. Both are public facts about the host.
+Chromium also publishes a Mach rendezvous service that its child processes look up. No profile
+grants that by default: the tool or MCP server that runs Chromium names its prefix in its
+[`mach` table](containment.md#mach-services-on-macos), and the docs there state what a register
+grant reaches. Playwright's headless shell was measured on macOS 27.0.1.
+`only_a_leaf_with_runtime_services_reads_chromiums_startup_sysctls`,
 `a_leaf_reads_chromiums_startup_sysctls_and_the_agent_does_not`, and
-`a_leaf_publishes_only_chromiums_rendezvous_names_and_the_agent_publishes_none` hold the rules.
+`a_leaf_without_a_mach_table_publishes_no_chromium_name` hold the rules.
 
 Both profiles carry
 `(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo"))`, the account lookup a workload can need at startup.

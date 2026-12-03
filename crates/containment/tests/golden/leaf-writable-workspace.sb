@@ -133,8 +133,6 @@
 (allow sysctl-read (sysctl-name-prefix "net."))
 (allow system-socket (socket-domain AF_ROUTE))
 (allow sysctl-read (sysctl-name "kern.osproductversion") (sysctl-name "hw.memsize"))
-(allow mach-register (global-name-prefix "org.chromium.Chromium.MachPortRendezvousServer."))
-(allow mach-lookup (global-name-prefix "org.chromium.Chromium.MachPortRendezvousServer."))
 (allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo"))
 ; TCP egress uses the composition-owned ports; Unix sockets use write roots or exact connect grants.
 (deny network*)

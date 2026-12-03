@@ -1532,13 +1532,12 @@ fn agent_account_lookup_does_not_grant_leaf_network_runtime_services() {
     }
 }
 
-/// Chromium's three startup rules render once in a leaf with runtime services, and nowhere else.
+/// Chromium's startup sysctl rule renders once in a leaf with runtime services, and nowhere else.
+/// No profile publishes a Mach name without a `mach` grant.
 #[test]
-fn only_a_leaf_with_runtime_services_renders_the_chromium_startup_rules() {
-    const CHROMIUM_RULES: [&str; 3] = [
+fn only_a_leaf_with_runtime_services_reads_chromiums_startup_sysctls() {
+    const CHROMIUM_RULES: [&str; 1] = [
         "(allow sysctl-read (sysctl-name \"kern.osproductversion\") (sysctl-name \"hw.memsize\"))",
-        "(allow mach-register (global-name-prefix \"org.chromium.Chromium.MachPortRendezvousServer.\"))",
-        "(allow mach-lookup (global-name-prefix \"org.chromium.Chromium.MachPortRendezvousServer.\"))",
     ];
 
     let (_leaf_dir, leaf) = fixed_config_with_write(false);
@@ -1552,11 +1551,12 @@ fn only_a_leaf_with_runtime_services_renders_the_chromium_startup_rules() {
             "a leaf with runtime services renders {rule} once: {leaf_profile}"
         );
     }
-    assert_eq!(
-        leaf_rules.matches("(allow mach-register").count(),
-        1,
-        "the rendezvous prefix is the only name a leaf may publish: {leaf_profile}"
-    );
+    for needle in ["mach-register", "org.chromium.Chromium"] {
+        assert!(
+            !leaf_rules.contains(needle),
+            "a leaf with no mach grant names {needle}: {leaf_profile}"
+        );
+    }
 
     let (_agent_dir, agent) = fixed_config_with_write(false);
     let (_unopted_dir, unopted) = fixed_config_with_write(false);

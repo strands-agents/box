@@ -1378,54 +1378,26 @@ fn a_leaf_reads_chromiums_startup_sysctls_and_the_agent_does_not() {
     );
 }
 
-/// A leaf publishes and finds a name under Chromium's rendezvous prefix, and no other name.
+/// A leaf with runtime services but no `mach` grant publishes no name under Chromium's prefix.
 #[test]
-fn a_leaf_publishes_only_chromiums_rendezvous_names_and_the_agent_publishes_none() {
-    let pid = std::process::id();
-    let inside = format!("org.chromium.Chromium.MachPortRendezvousServer.box-test-{pid}");
-    let outside = format!("org.chromium.Chromium.BoxTest.box-test-{pid}");
-    // The control publishes names of its own, so a slow release of its names after it exits
-    // cannot answer for the box.
-    let (inside_control, outside_control) =
-        (format!("{inside}-control"), format!("{outside}-control"));
-
-    let (_leaf_fixtures, leaf) = probe_box_as(true);
-    let control = run_uncontained(&[
-        format!("expect-ok:mach-register:{inside_control}"),
-        format!("expect-ok:mach-lookup:{inside_control}"),
-        format!("expect-ok:mach-register:{outside_control}"),
-    ]);
+fn a_leaf_without_a_mach_table_publishes_no_chromium_name() {
+    let name = format!(
+        "org.chromium.Chromium.MachPortRendezvousServer.box-test-{}",
+        std::process::id()
+    );
+    let control = run_uncontained(&[format!("expect-ok:mach-register:{name}-control")]);
     assert_eq!(
         control.status.code(),
         Some(0),
-        "both names must publish and the first must answer outside a box: {}",
+        "the name must publish outside a box: {}",
         String::from_utf8_lossy(&control.stderr)
     );
-    let output = run_probe(
-        &leaf,
-        &[
-            format!("expect-ok:mach-register:{inside}"),
-            format!("expect-ok:mach-lookup:{inside}"),
-            format!("expect-deny:mach-register:{outside}"),
-        ],
-    );
+    let (_leaf_fixtures, leaf) = probe_box_as(true);
+    let output = run_probe(&leaf, &[format!("expect-deny:mach-register:{name}")]);
     assert_eq!(
         output.status.code(),
         Some(0),
-        "a leaf publishes and finds the rendezvous name and nothing outside the prefix: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    let (_agent_fixtures, agent) = probe_box_as(false);
-    // A name of its own, so the leaf's name being released late cannot answer for the agent.
-    let output = run_probe(
-        &agent,
-        &[format!("expect-deny:mach-register:{inside}-agent")],
-    );
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "the agent publishes no rendezvous name: {}",
+        "a leaf published a Chromium name with no mach grant: {}",
         String::from_utf8_lossy(&output.stderr)
     );
 }
