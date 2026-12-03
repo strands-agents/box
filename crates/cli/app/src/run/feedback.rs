@@ -12,6 +12,7 @@ use strands_box_cli_feedback::{
 
 use super::{Launcher, answer_yes, create_real_directory};
 use crate::Error;
+use crate::files::io_error;
 
 const ENDPOINT: &str = "BOX_FEEDBACK_ENDPOINT";
 /// The largest body the service takes, in bytes.
@@ -71,14 +72,6 @@ fn say(output: &mut impl Write, text: &str) -> Result<(), Error> {
             path: PathBuf::from("standard output"),
             source,
         })
-}
-
-fn io(action: &'static str, path: &Path) -> impl FnOnce(std::io::Error) -> Error {
-    move |source| Error::Io {
-        action,
-        path: path.to_path_buf(),
-        source,
-    }
 }
 
 fn millis(time: SystemTime) -> u64 {
@@ -149,7 +142,7 @@ impl Launcher {
         let random = Path::new("/dev/urandom");
         std::fs::File::open(random)
             .and_then(|mut source| source.read_exact(&mut bytes))
-            .map_err(io("read", random))?;
+            .map_err(|source| io_error("read", random, source))?;
         // The version and variant bits of a random UUID.
         bytes[6] = (bytes[6] & 0x0f) | 0x40;
         bytes[8] = (bytes[8] & 0x3f) | 0x80;
@@ -173,7 +166,7 @@ impl Launcher {
             .mode(0o600)
             .open(&path)
             .and_then(|mut file| file.write_all(format!("{id}\n").as_bytes()))
-            .map_err(io("write", &path))?;
+            .map_err(|source| io_error("write", &path, source))?;
         Ok(id)
     }
 
@@ -183,7 +176,7 @@ impl Launcher {
         if expired > 0 {
             eprintln!("box: removed {expired} feedback draft(s) older than 7 days");
         }
-        drafts(&queue).map_err(io("read", &queue))
+        drafts(&queue).map_err(|source| io_error("read", &queue, source))
     }
 
     /// The draft numbered `number` in the list, and how many drafts are waiting.
@@ -265,7 +258,8 @@ impl Launcher {
             FeedbackAction::Edit(number) => self.feedback_edit(number, output),
             FeedbackAction::Discard(number) => {
                 let (draft, _) = self.feedback_draft(number)?;
-                std::fs::remove_file(&draft.path).map_err(io("remove", &draft.path))?;
+                std::fs::remove_file(&draft.path)
+                    .map_err(|source| io_error("remove", &draft.path, source))?;
                 say(
                     output,
                     &format!(
@@ -360,9 +354,9 @@ impl Launcher {
             .prefix("box-feedback-")
             .suffix(".toml")
             .tempfile()
-            .map_err(io("create", &std::env::temp_dir()))?;
+            .map_err(|source| io_error("create", &std::env::temp_dir(), source))?;
         std::fs::write(file.path(), format!("{EDIT_HELP}{page}"))
-            .map_err(io("write", file.path()))?;
+            .map_err(|source| io_error("write", file.path(), source))?;
         let status = std::process::Command::new("sh")
             .args(["-c", &format!("{editor} \"$1\""), "sh"])
             .arg(file.path())
@@ -373,7 +367,8 @@ impl Launcher {
                 "{editor} stopped with {status}; the draft is unchanged"
             )));
         }
-        let edited = std::fs::read_to_string(file.path()).map_err(io("read", file.path()))?;
+        let edited = std::fs::read_to_string(file.path())
+            .map_err(|source| io_error("read", file.path(), source))?;
         let edited: Map<String, Value> = toml::from_str(&edited).map_err(|error| {
             failed(format!(
                 "the edit is not valid TOML, so the draft is unchanged: {error}"
@@ -390,7 +385,7 @@ impl Launcher {
         if value == draft.value {
             return say(output, "No change.\n");
         }
-        replace(&draft.path, &value).map_err(io("write", &draft.path))?;
+        replace(&draft.path, &value).map_err(|source| io_error("write", &draft.path, source))?;
         say(output, &format!("Saved draft {number}.\n"))
     }
 
@@ -466,8 +461,8 @@ impl Launcher {
             &sent,
             super::box_home_base(&self.host.home, &self.host.box_home),
         )
-        .and_then(|()| create(&copy, &record).map_err(io("write", &copy)))
-        .and_then(|()| std::fs::remove_file(&draft.path).map_err(io("remove", &draft.path)))
+        .and_then(|()| create(&copy, &record).map_err(|source| io_error("write", &copy, source)))
+        .and_then(|()| std::fs::remove_file(&draft.path).map_err(|source| io_error("remove", &draft.path, source)))
         .map_err(|error| {
             failed(format!(
                 "the report was sent (id {id}), but its draft is still waiting: {error}; discard the draft so that it is not sent twice"
@@ -532,14 +527,15 @@ impl Launcher {
             let mut answer = String::new();
             let read = input
                 .read_line(&mut answer)
-                .map_err(io("read", Path::new("stdin")))?;
+                .map_err(|source| io_error("read", Path::new("stdin"), source))?;
             match answer.trim().to_ascii_lowercase().as_str() {
                 "y" | "yes" => {
                     self.feedback_post(&endpoint, draft, &body, output)?;
                     sent += 1;
                 }
                 "d" | "discard" => {
-                    std::fs::remove_file(&draft.path).map_err(io("remove", &draft.path))?;
+                    std::fs::remove_file(&draft.path)
+                        .map_err(|source| io_error("remove", &draft.path, source))?;
                     discarded += 1;
                     say(output, "Discarded.\n")?;
                 }
@@ -577,7 +573,7 @@ impl Launcher {
                         &self.feedback_homes(),
                         started,
                     )
-                    .map_err(io("write", &queue))
+                    .map_err(|source| io_error("write", &queue, source))
                 })
             })
             .transpose()
