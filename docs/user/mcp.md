@@ -110,6 +110,10 @@ The executable's filename and the server name hold only letters, digits, `.`, `_
 Neither can be empty. The filename cannot be `.`, `..`, `zsh`, `bash`, `sh`, `python3`, or `python`.
 Each server has its own name. Duplicate exact alias invocations are refused.
 
+Every `stdio` and `http` server name must map to its own policy
+[namespace](../design/decisions.md#one-namespace-per-mcp-server-carries-its-generated-actions). Box
+refuses a `box.toml` where two names share one, and the error names both servers.
+
 ### Select an executable by path
 
 An absolute path selects that executable even when it is outside `PATH` or another executable
@@ -268,6 +272,10 @@ Linux does not provide that same discovery access.
 For a local server that needs macOS FSEvents, set `file-watching = true` in its
 `[mcp.<name>]` table. The agent's setting does not carry over, and remote HTTP servers refuse it.
 Read the [FSEvents limitations](config.md#file-watching) before enabling it.
+
+For a local server on macOS that registers or looks up its own Mach services, such as a
+Chromium-based browser, name them in its `[mcp.<name>.mach]` table. See
+[Mach services](config.md#mach-services) for the form and what Box refuses.
 
 On Linux and macOS, a server can execute helpers and load native code from its readable and
 writable grants. For a Python extension outside the runtime minimum, grant `read` to its directory

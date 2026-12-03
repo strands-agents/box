@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::ContainmentError;
+use crate::mach::MachService;
 use crate::model::{
     BackendOverride, CommandIdentity, IpcMode, Network, Operation, PathGrant,
     PreparedFilesystemPath, ProcessInfoMode, Scope, SignalMode, WriteProtection,
@@ -76,6 +77,12 @@ pub struct ContainmentConfig {
     /// Whether macOS FSEvents is permitted. [`Self::allow_file_watching`] states its reach.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     file_watching: bool,
+    /// Mach services the process may register on macOS. [`Self::allow_mach_register`] states the rules.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    mach_register: Vec<MachService>,
+    /// Mach services the process may look up on macOS. [`Self::allow_mach_lookup`] states the rules.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    mach_lookup: Vec<MachService>,
 }
 
 /// One credential-store floor exception, tied to its matching path grant.
@@ -119,6 +126,8 @@ impl ContainmentConfig {
             file_attributes: false,
             runtime_services: false,
             file_watching: false,
+            mach_register: Vec::new(),
+            mach_lookup: Vec::new(),
         }
     }
 
@@ -203,6 +212,29 @@ impl ContainmentConfig {
 
     pub(crate) fn file_watching(&self) -> bool {
         self.file_watching
+    }
+
+    /// Let the process register the macOS Mach service `name`, or every name under a prefix written
+    /// with a trailing `*`. Refuses a bare `*`, a prefix of fewer than two segments, and any
+    /// `com.apple.` name or prefix. Linux ignores this setting.
+    pub fn allow_mach_register(mut self, name: &str) -> Result<Self> {
+        self.mach_register.push(MachService::new(name)?);
+        Ok(self)
+    }
+
+    /// Let the process look up the macOS Mach service `name`, under the rules of
+    /// [`Self::allow_mach_register`]. Linux ignores this setting.
+    pub fn allow_mach_lookup(mut self, name: &str) -> Result<Self> {
+        self.mach_lookup.push(MachService::new(name)?);
+        Ok(self)
+    }
+
+    pub(crate) fn mach_register(&self) -> &[MachService] {
+        &self.mach_register
+    }
+
+    pub(crate) fn mach_lookup(&self) -> &[MachService] {
+        &self.mach_lookup
     }
 
     /// Resolve one existing filesystem path before an authorization decision.

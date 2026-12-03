@@ -130,6 +130,12 @@ event metadata, the host-wide event count, and each volume's history identifier.
 also delete any volume's event history. Box prints these limitations at startup. See
 [file watching](../../docs/user/config.md#file-watching).
 
+Each `[tool.<label>]` and each stdio `[mcp.<name>]` also takes a `mach` table, empty by default,
+whose `register` and `lookup` lists name the macOS Mach services that process may register and look
+up. A trailing `*` makes an entry a prefix. Box refuses a bare `*`, a prefix of fewer than two
+segments, and any `com.apple.` name, and prints the granted names at startup. `[agent]` refuses
+it, and Linux ignores it. See [Mach services](../../docs/user/config.md#mach-services).
+
 `filesystem` holds nine permission lists: `read`, `write`, `read_file`, `write_file`, `list`,
 `metadata`, `exec`, `deny`, and `deny_write`. The `deny_write` list keeps an existing directory
 inside a `write` directory read-only. A tool and a local MCP server take `deny_write` too.

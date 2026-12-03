@@ -71,6 +71,13 @@ fn run_contained(
 ///
 /// The `TempDir` is returned because dropping it removes the fixture.
 fn probe_box() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+    probe_box_with(|config| config)
+}
+
+/// [`probe_box`], with `extend` adding grants to its config before it is written.
+fn probe_box_with(
+    extend: impl FnOnce(ContainmentConfig) -> ContainmentConfig,
+) -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
     let fixtures = tempfile::tempdir().expect("fixtures");
     let root = fixtures.path().canonicalize().expect("canonical fixtures");
     let home = root.join("home");
@@ -94,6 +101,7 @@ fn probe_box() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
         .expect("exact home directory")
         .set_network(Network::localhost().connect(43123))
         .expect("exact proxy port");
+    let config = extend(config);
     let config_path = root.join("containment.json");
     std::fs::write(&config_path, config.to_json().expect("config JSON")).expect("write config");
 
@@ -1212,6 +1220,78 @@ fn privileged_mach_services_remain_denied() {
     assert!(
         measured > 0,
         "no service answered its uncontained control, so this test measured nothing"
+    );
+}
+
+/// **A Mach grant opens exactly the names it states.** A prefix grant registers and looks up a name
+/// beneath it; a name outside the prefix stays refused, and so does a lookup without its own grant.
+#[test]
+fn a_mach_grant_registers_and_looks_up_only_the_names_it_states() {
+    let pid = std::process::id();
+    let granted = format!("org.strands-box.test.granted.{pid}");
+    let other = format!("org.strands-box.other.{pid}");
+    let control = run_uncontained(&[
+        format!("expect-ok:mach-register:{granted}"),
+        format!("expect-ok:mach-lookup:{granted}"),
+    ]);
+    assert_eq!(
+        control.status.code(),
+        Some(0),
+        "registering and looking up must work outside containment: {}",
+        String::from_utf8_lossy(&control.stderr)
+    );
+
+    let (_fixtures, _home, ungranted) = probe_box();
+    let output = run_probe(
+        &ungranted,
+        &[format!("expect-deny:mach-register:{granted}")],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "a box with no Mach grant registered {granted}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let (_fixtures, _home, register_only) = probe_box_with(|config| {
+        config
+            .allow_mach_register("org.strands-box.test.*")
+            .expect("a two-segment prefix")
+    });
+    let output = run_probe(
+        &register_only,
+        &[
+            format!("expect-ok:mach-register:{granted}"),
+            format!("expect-deny:mach-lookup:{granted}"),
+            format!("expect-deny:mach-register:{other}"),
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "a register grant reached past its prefix or into lookup: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let (_fixtures, _home, both) = probe_box_with(|config| {
+        config
+            .allow_mach_register("org.strands-box.test.*")
+            .expect("a two-segment prefix")
+            .allow_mach_lookup(&granted)
+            .expect("an exact name")
+    });
+    let output = run_probe(
+        &both,
+        &[
+            format!("expect-ok:mach-register:{granted}"),
+            format!("expect-ok:mach-lookup:{granted}"),
+        ],
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "a granted name did not register and answer its lookup: {}",
+        String::from_utf8_lossy(&output.stderr)
     );
 }
 

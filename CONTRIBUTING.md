@@ -42,6 +42,8 @@ Please read before contributing: [Strands AI usage policy](https://github.com/st
 
 ## Before you open a pull request
 
+Use the [pull request template](.github/pull_request_template.md).
+
 Prepare the dependency cache with `cargo fetch --locked` before running tests through
 `just` or Cargo. Repeat this step after `Cargo.lock` changes or cached dependencies
 are removed. The `shell_dependency_guard` tests inspect dependency sources without

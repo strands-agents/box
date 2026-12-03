@@ -307,9 +307,8 @@ async fn authorize_mcp_start(
 ) -> io::Result<()> {
     let home = spec.reach.reported_home();
     let reported = |path: &std::path::Path| -> String {
-        match home.and_then(|home| path.strip_prefix(home).ok()) {
-            Some(relative) if relative.as_os_str().is_empty() => "~".to_string(),
-            Some(relative) => format!("~/{}", relative.display()),
+        match home {
+            Some(home) => policy::reported_under(path, std::path::Path::new(home)),
             None => path.display().to_string(),
         }
     };

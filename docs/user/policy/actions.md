@@ -248,6 +248,9 @@ tool grammar, and `events.dwschema`, with what a `when temporal` clause observes
 than a letter, a digit, or `_` changed to `_`. A leading digit gets a `_` prefix. Server `demo-mcp`
 and tool `lookup` give `demo_mcp::Action::"lookup"`.
 
+See [generated argument types](../mcp-policy.md#step-3-find-the-tool-and-argument-names) for object
+fields, free-form arguments, and schema refusals.
+
 A `tools/call` is two decisions: `mcp:call` first, then the tool's generated action when one exists.
 A per-tool `forbid` refuses the call. When no per-tool rule matches, the `mcp:call` verdict stands.
 
@@ -338,6 +341,8 @@ What each caller records as a response:
 
 In the Shell, a content write (a redirect, `tee`, or `cp`) records `descriptor_issued` when it
 opens the file, and nothing when it finishes. A time change from `touch` records `completed`.
+In Python, `open()` in a mode that writes or appends records `descriptor_issued` too, and `"w"`
+empties the file at that point. Each write on the handle then records `completed`.
 
 An MCP outcome is always a response, so Box never records `mcp:call::error` or a per-tool
 `::error`. The load refuses a `when temporal` clause that names one, because it could never match.

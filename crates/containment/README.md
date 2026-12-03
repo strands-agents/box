@@ -150,6 +150,12 @@ A root process can also delete any volume's event history. The caller must discl
 when selecting it. Apart from that deletion, filesystem and other service rules do not change.
 Linux ignores this setting.
 
+`ContainmentConfig::allow_mach_register` and `ContainmentConfig::allow_mach_lookup` permit one
+macOS Mach service name, or every name under a prefix written with a trailing `*`. Each refuses a
+bare `*`, an interior `*`, a prefix of fewer than two segments, any character outside
+`[A-Za-z0-9._-]`, and any name or prefix that could match a `com.apple.` service. Loading a config
+from JSON applies the same refusals. Linux ignores both settings.
+
 The macOS backend always applies
 [`src/backend/macos/seatbelt-agent.sb`](src/backend/macos/seatbelt-agent.sb). The file is
 the complete readable policy; Rust replaces one placeholder per cell, plus the
