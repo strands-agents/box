@@ -10,12 +10,19 @@ and what this change does for them. Use plain English. Keep this section text on
 
 ## Design and System changes
 
-<!-- Keep one bold status on each line. Follow it with one short sentence in plain text. -->
+<!-- Keep one bold status on each line. Follow it with one short sentence in plain text.
+On the Design line, name any primitive whose contract changes. On the System changes line,
+name any primitive whose implementation or runtime behavior changes. -->
 - **Design**: **Changed | Remains the same**. <!-- Explain why the design changes or stays the same. -->
 - **System changes**: **Minimal | Major | None.** <!-- Explain the effect on the running system.
   For documentation alone, use None and say what readers can do or understand. -->
 
 ## Detailed overview
+
+- **Primitives** — <!-- Name the core operations or interfaces that change, such as a policy rule
+  or a stored record. Say what changes for each one, or write "None." -->
+- **Test coverage** — <!-- Say which behavior existing tests cover and what any new or updated
+  tests cover, including end-to-end tests. Mention manual verification or gaps where relevant. -->
 
 <!-- Start each bullet with a short bold topic. Explain one change and its reason per bullet.
 Describe the behavior in place of listing files. Link directly to each decision entry you
