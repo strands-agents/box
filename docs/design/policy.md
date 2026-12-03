@@ -426,13 +426,9 @@ The inert-rule check sorts each rule into one of three classes:
   under it, such as `/*` or `/home/*`, also warns, for a `permit` as for a `forbid`. It holds only in
   the absolute spelling and a decision reports the home as `~/…`, but it still matches paths
   outside the home, so it is not provably inert. The warning runs after every refusal, so a pattern
-  that is provably inert, such as one ending in `/`, is still refused. A rule does not warn when it
-  also compares the attribute with `like "~*"`; with `like "~/*"` and `== "~"` together; or with
-  every home-relative counterpart of the pattern, `~` followed by the rest of the pattern after the
-  home, such as `~/.ssh/*` and `~/*/.ssh/*` for `/*/.ssh/*`, and `~/*.pem` for `/*.pem`; a rule that carries only some of
-  the counterparts still warns. An `unless` clause with `like "~/*"` or `like "~*"` does not
-  warn either, because it leaves the home out on purpose. A comparison with only part of the home,
-  such as `like "~/project/*"` or `== "~"` alone, covers no more than it names and the warning stays.
+  that is provably inert, such as one ending in `/`, is still refused. A rule that covers every home-relative form the pattern reaches, or leaves the home out in an
+  `unless` clause, does not warn. The exact forms are listed once, in
+  [the user page](../user/policy.md#a-literal-that-nothing-can-match).
 - The validator accepts two forms it cannot prove inert: a comparison between different enum types
   and a `has`-guarded read of `context.output` outside a `when temporal` clause.
 

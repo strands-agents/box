@@ -3386,6 +3386,29 @@ mod tests {
         assert_eq!(loads(ssh_both), vec![], "{ssh_both}");
     }
 
+    /// `/*/*` reaches the home itself (`/Users/me`) as well as everything under it, so `~/*` alone
+    /// leaves `~` out and keeps the warning; `~` beside it covers the pattern.
+    #[test]
+    fn a_pattern_that_can_end_at_the_home_needs_the_home_itself() {
+        let loads = |condition: &str| {
+            let policies = parsed(&format!(
+                r#"forbid(principal, action == Box::Action::"fs:read", resource)
+                when {{ {condition} }};"#
+            ));
+            judge(&policies, &anchored()).unwrap()
+        };
+        let only_children = r#"context.input.path like "/*/*" || context.input.path like "~/*""#;
+        assert!(
+            matches!(
+                loads(only_children).as_slice(),
+                [PolicyWarning::PatternAboveHome { .. }]
+            ),
+            "{only_children}"
+        );
+        let with_home = r#"context.input.path like "/*/*" || context.input.path == "~" || context.input.path like "~/*""#;
+        assert_eq!(loads(with_home), vec![], "{with_home}");
+    }
+
     /// A wildcard runs across `/`, so `/*/.ssh/*` and `/Users/*/project/*` reach a directory of
     /// that name one level down as well, and each form is needed to guard it.
     #[test]
