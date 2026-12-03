@@ -3,9 +3,11 @@
 
 ## Human readable summary
 
-**Type of change** — Bug fix | New feature | Breaking change | Documentation update | Other
-<!-- Keep one. For a bug fix, name the kind of defect (for example, correctness,
-reliability, or performance). For a new feature, name the capability. If you select Other, name the type. -->
+**Type of change** — <!-- Use the title's type in plain English and add the detail a reviewer
+needs. For `fix`, name the defect (for example, "Bug fix — correctness"). For `feat`, name
+the capability (for example, "New feature — scheduled review reports"). For other types,
+name the affected work (for example, "Performance improvement — policy lookups").
+If the change breaks compatibility, also say what existing users must do differently. -->
 
 <!-- In one to four short sentences, say who is trying to do what. For a bug fix,
 describe what they expect, what happens today, and what the fix changes. For a new
