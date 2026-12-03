@@ -58,7 +58,8 @@ in one run, and takes those oldest first:
 | A report that breaks a rule, such as a title over 80 characters or an unknown field | Queued with the rule in `problem`, and only its known text fields, cleaned and uncut. `box feedback` sends it only after an edit that passes. One that keeps no known text is removed, and one whose kind and Box output match a waiting draft that broke a rule is removed as a repeat. |
 | Any other report | Checked, cleaned, and queued with the run's box ID. |
 
-Cleaning strips control characters, and each character with Unicode's
+Cleaning turns a tab into a space, strips the other control characters, and strips each character
+with Unicode's
 `Default_Ignorable_Code_Point` property, which a terminal does not show or which changes the
 order it shows text in: zero-width characters and joiners, direction marks and overrides,
 variation selectors, fillers, and the Tags block. The operator approves the text they read, so

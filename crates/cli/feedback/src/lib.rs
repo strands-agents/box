@@ -110,9 +110,14 @@ pub fn is_hidden(character: char) -> bool {
         )
 }
 
-/// Drop the characters a report may not hold, so the operator sees all of what they approve.
+/// Turn each tab into a space and drop the characters a report may not hold, so the operator sees
+/// all of what they approve.
 fn clean(text: &str) -> String {
-    let kept: String = text.chars().filter(|c| !is_hidden(*c)).collect();
+    let kept: String = text
+        .chars()
+        .map(|c| if c == '\t' { ' ' } else { c })
+        .filter(|c| !is_hidden(*c))
+        .collect();
     scrub(kept.trim())
 }
 
@@ -868,6 +873,18 @@ mod tests {
             "nothing was removed"
         );
         assert!(drafts(&queue).unwrap().is_empty(), "nothing was copied");
+    }
+
+    #[test]
+    fn a_tab_in_a_report_becomes_one_space() {
+        let mut input = report();
+        input["box_output"] = "command\tnot found".into();
+        let tabbed = validate(&input).unwrap();
+        assert_eq!(tabbed["box_output"], "command not found");
+        assert_eq!(
+            fingerprint(&tabbed),
+            fingerprint(&validate(&report()).unwrap())
+        );
     }
 
     #[test]

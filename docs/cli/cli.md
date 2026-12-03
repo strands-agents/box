@@ -547,7 +547,7 @@ box feedback list
 ```
 
 ```text
-box feedback (list | show <number> | edit <number> | discard <number> | send [<number>])
+box feedback (list | show <number> | edit <number> | discard <number> [--no-ask] | send [<number>])
 ```
 
 | Command | What it does |
@@ -555,7 +555,7 @@ box feedback (list | show <number> | edit <number> | discard <number> | send [<n
 | `list` | List the drafts that are waiting, oldest first. |
 | `show <number>` | Print one draft, then exactly what `send` would send. |
 | `edit <number>` | Open the draft in `$VISUAL`, or else `$EDITOR`. A change is kept only when it passes the report's limits; otherwise `box` names the field and leaves the draft as it was. |
-| `discard <number>` | Delete the draft. |
+| `discard <number>` | Name the draft's title, ask, and delete the draft on a yes. `--no-ask` deletes it without the question; without a terminal, `discard` needs it. |
 | `send <number>` | Print exactly what will be sent, ask, and send it on a yes. Its input and its output must both be a terminal. |
 | `send` | Go through every draft in turn. For each, print exactly what will be sent, then send it (`y`), keep it (`n`), discard it (`d`), or stop (`q`). It ends with a count of each. |
 
@@ -567,7 +567,8 @@ A draft marked `(needs an edit)` broke one of the report's limits, such as a tit
 characters. `show` names the limit, and `send` refuses the draft until `edit` fixes it.
 
 `<number>` is the draft's number in the list. The numbers change when a draft is sent or
-discarded, so `send` shows the whole report before it asks.
+discarded, or when a run ends and queues another, so `send` shows the whole report before it asks
+and `discard` names the draft's title.
 
 `box` deletes a draft that waits too long, and says so.
 [Where Box keeps its files](files.md#profile-storage-and-runs) says how long it keeps a draft and

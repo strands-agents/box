@@ -106,7 +106,7 @@ Examples:
   box feedback list        List the drafts that are waiting
   box feedback show 1      Read draft 1, and see exactly what would be sent
   box feedback edit 1      Change draft 1 in your editor
-  box feedback discard 1   Delete draft 1
+  box feedback discard 1   Delete draft 1, after asking you
   box feedback send 1      Send draft 1, after asking you
   box feedback send        Go through every draft: send, keep, or discard each"
     )]
@@ -142,10 +142,13 @@ enum FeedbackCommand {
         /// The draft's number in `box feedback list`.
         number: usize,
     },
-    /// Delete one draft.
+    /// Ask, and delete one draft.
     Discard {
         /// The draft's number in `box feedback list`.
         number: usize,
+        /// Delete without asking first.
+        #[arg(long)]
+        no_ask: bool,
     },
     /// Show a draft, ask, and send it to the address in `BOX_FEEDBACK_ENDPOINT`.
     Send {
@@ -576,7 +579,9 @@ fn main() -> ExitCode {
                     FeedbackCommand::List => FeedbackAction::List,
                     FeedbackCommand::Show { number } => FeedbackAction::Show(number),
                     FeedbackCommand::Edit { number } => FeedbackAction::Edit(number),
-                    FeedbackCommand::Discard { number } => FeedbackAction::Discard(number),
+                    FeedbackCommand::Discard { number, no_ask } => {
+                        FeedbackAction::Discard(number, no_ask)
+                    }
                     FeedbackCommand::Send { number } => FeedbackAction::Send(number),
                 },
                 std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),

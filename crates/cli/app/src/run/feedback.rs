@@ -10,7 +10,7 @@ use strands_box_cli_feedback::{
     replace, validate,
 };
 
-use super::{Launcher, answer_yes, create_real_directory};
+use super::{Launcher, answer_yes, confirm, create_real_directory};
 use crate::Error;
 use crate::files::io_error;
 
@@ -28,8 +28,8 @@ pub enum FeedbackAction {
     Show(usize),
     /// Open one draft in the operator's editor.
     Edit(usize),
-    /// Delete one draft.
-    Discard(usize),
+    /// Delete one draft, without asking first when the flag is set.
+    Discard(usize, bool),
     /// Ask, then send one draft; or, with no number, go through every draft in turn.
     Send(Option<usize>),
 }
@@ -91,6 +91,11 @@ fn plain(table: &Value, name: &str, limit: usize) -> String {
         .filter(|character| !is_hidden(*character))
         .take(limit)
         .collect()
+}
+
+/// A draft's title for one line of the terminal: [`plain`], with a line break shown as a space.
+fn title(report: &Value) -> String {
+    plain(report, "title", 80).replace('\n', " ")
 }
 
 /// The address `endpoint` spells, when reports may go to it: `https` anywhere, `http` only on this
@@ -256,17 +261,17 @@ impl Launcher {
             FeedbackAction::List => self.feedback_list(output),
             FeedbackAction::Show(number) => self.feedback_show(number, output),
             FeedbackAction::Edit(number) => self.feedback_edit(number, output),
-            FeedbackAction::Discard(number) => {
+            FeedbackAction::Discard(number, no_ask) => {
                 let (draft, _) = self.feedback_draft(number)?;
+                let title = title(&draft.value["report"]);
+                // The numbers shift when another run queues a draft, so the question names this one.
+                if !no_ask {
+                    let question = format!("Discard draft {number}: {title}?");
+                    confirm(&question, interactive, input, output)?;
+                }
                 std::fs::remove_file(&draft.path)
                     .map_err(|source| io_error("remove", &draft.path, source))?;
-                say(
-                    output,
-                    &format!(
-                        "Discarded: {}\n",
-                        plain(&draft.value["report"], "title", 80)
-                    ),
-                )
+                say(output, &format!("Discarded: {title}\n"))
             }
             FeedbackAction::Send(Some(number)) => {
                 self.feedback_send(number, interactive, input, output)
@@ -283,7 +288,7 @@ impl Launcher {
         let mut lines = format!("{:<3}{:<18}{:<12}TITLE\n", "#", "KIND", "UNBLOCKED");
         for (index, draft) in waiting.iter().enumerate() {
             let report = &draft.value["report"];
-            let title = plain(report, "title", 80);
+            let title = title(report);
             let note = match (draft.value.get("problem"), draft.value["seen"].as_u64()) {
                 (Some(_), _) => "  (needs an edit)".to_owned(),
                 (None, Some(seen)) if seen > 1 => format!("  (seen {seen} times)"),

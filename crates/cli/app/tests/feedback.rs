@@ -310,12 +310,42 @@ fn an_edit_is_kept_only_when_it_passes_the_limits() {
 }
 
 #[test]
-fn discard_deletes_only_the_named_draft() {
-    let home = Home::with(&["first", "second"]);
-    let (ok, said, _) = home.run(&["discard", "1"]);
-    assert!(ok && said == "Discarded: first\n", "{said}");
+fn discard_asks_first_and_deletes_only_the_named_draft() {
+    let home = Home::with(&["first", "second", "third"]);
+    // Nothing can answer, so nothing goes.
+    let (ok, _, error) = home.run(&["discard", "1"]);
+    assert!(!ok && error.contains("pass --no-ask"), "{error}");
+    let (ok, said, _) = on_terminal(home.command(&["discard", "1"]), "n\n");
+    assert!(!ok, "{said}");
+    assert!(said.contains("Discard draft 1: first? [y/N]"), "{said}");
+    assert!(home.draft(1).exists(), "a no keeps the draft");
+
+    let (ok, said, error) = on_terminal(home.command(&["discard", "1"]), "y\n");
+    assert!(ok, "{error}");
+    assert!(said.ends_with("Discarded: first\n"), "{said}");
     assert!(!home.draft(1).exists());
-    assert!(home.draft(2).exists());
+    // The second draft is now the first in the list.
+    let (ok, said, error) = home.run(&["discard", "1", "--no-ask"]);
+    assert!(ok, "{error}");
+    assert_eq!(said, "Discarded: second\n");
+    assert!(!home.draft(2).exists());
+    assert!(home.draft(3).exists());
+}
+
+#[test]
+fn a_title_with_a_line_break_stays_on_one_row() {
+    let home = Home::with(&["fine"]);
+    let mut draft = home.read(1);
+    draft["report"]["title"] = "one\n2  refusal           no          two".into();
+    std::fs::write(home.draft(1), draft.to_string()).unwrap();
+    let (ok, said, error) = home.run(&["list"]);
+    assert!(ok, "{error}");
+    let rows: Vec<&str> = said.lines().filter(|line| line.contains("two")).collect();
+    assert_eq!(rows.len(), 1, "{said}");
+    assert!(rows[0].starts_with("1  "), "{said}");
+    let (ok, said, error) = home.run(&["discard", "1", "--no-ask"]);
+    assert!(ok, "{error}");
+    assert_eq!(said.lines().count(), 1, "{said}");
 }
 
 #[test]
@@ -555,7 +585,7 @@ fn a_draft_cannot_write_control_characters_to_the_operators_terminal() {
     draft["report"]["goal"] = "line one\nline two\u{1b}[H".into();
     draft["problem"] = "unknown field `\u{1b}[2Jtoken`".into();
     std::fs::write(home.draft(1), draft.to_string()).unwrap();
-    for args in [&["list"][..], &["show", "1"], &["discard", "1"]] {
+    for args in [&["list"][..], &["show", "1"], &["discard", "1", "--no-ask"]] {
         let (ok, said, error) = home.run(args);
         assert!(ok, "{error}");
         assert!(
