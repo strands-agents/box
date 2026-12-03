@@ -520,11 +520,10 @@ credentials you care about.
 
 ## History persistence and process crashes
 
-Box batches policy-history writes by default. Accepted events affect decisions during
-the run before those events necessarily reach disk. The engine checks persistence
-thresholds of 1,000 events or one second when an event arrives. A separate one-second
-timer also persists pending history while Box is idle. This interval is a polling
-target, not a maximum persistence delay.
+Box batches policy-history writes in every build. Accepted events affect decisions during
+the run before those events necessarily reach disk. On each submission, Dogwood flushes if 1,000 events are pending or the oldest
+pending event has waited at least one second. A separate timer attempts a flush every
+second, including while Box is idle. A delayed or failed flush can leave older events pending.
 
 If the box's trusted process crashes or is killed before a completed flush, recent
 requests and outcomes can be lost. After restart, a count-based limit can admit
@@ -533,20 +532,12 @@ and joins event producers before the final history flush. A recorded timer failu
 stops the workload, and a final-flush failure makes the run fail. Shutdown has no
 fixed completion deadline; an [active upstream exchange](egress.md#errors-and-exit-codes) can delay it.
 
-To use per-event persistence, build Box and its helpers from the repository root with
-the default `experimental-idle-flush` Cargo feature disabled:
-
-```sh
-cargo build --release --locked -p strands-box -p strands-box-containment --no-default-features
-```
-
-The resulting build waits for persistence when submitting each event. An operation can
-still finish before its outcome is recorded. To retain the native filesystem policy build
-feature, also pass `--features native-filesystem-policy`;
-[its runtime selection](native-filesystem-policy.md) remains separate.
-`--all-features` or `--features experimental-idle-flush` enables batching again.
-This selection happens when Box is built; there is no `box.toml` setting for it.
-See [getting started](getting-started.md#step-1-download-box) for the source checkout and helper installation.
+Earlier builds with `--no-default-features` waited for each event to reach disk. The same
+build command now batches writes. After a crash, recovered history can omit a request that
+Box already permitted or an outcome it already used in a decision. Box has no per-event
+persistence setting.
+If a build command or Cargo dependency lists `experimental-idle-flush`, remove that feature name.
+Cargo rejects builds that request the retired feature.
 
 ## Start with fresh history after a Dogwood upgrade
 
@@ -1131,10 +1122,9 @@ after the record is saved. If the run ends while the clock
 is still more than five minutes behind, or the process is killed, that action doesn't count toward
 any limit after a restart. A time-zone change does not move this clock.
 
-In the default build, the background history timer also retries the kept record after
-the clock recovers. With batching disabled, retry occurs on a later request, another completed
-outcome, or shutdown. The timer does not stop the run for this clock delay. Each timer call still
-persists events the engine already accepted while it waits to record the completed action.
+The background history timer also retries the kept record after the clock recovers.
+Box continues to run while it waits for the clock. Each timer call still persists events
+the engine already accepted while it waits to record the completed action.
 Storage failures still stop the run. Shutdown reports an error if a completed action remains
 unrecorded after its final attempt.
 

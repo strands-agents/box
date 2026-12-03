@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
-#[cfg(feature = "experimental-idle-flush")]
 use std::time::Duration;
 
 use dogwood_language::{
@@ -822,7 +821,6 @@ impl DogwoodEngine {
         }
     }
 
-    #[cfg(feature = "experimental-idle-flush")]
     pub(crate) fn set_periodic_history(
         &self,
         max_events: u32,
@@ -840,17 +838,14 @@ impl DogwoodEngine {
             .map_err(|error| PolicyError::Evaluation(error.to_string()))
     }
 
-    #[cfg(feature = "experimental-idle-flush")]
     pub(crate) fn flush_history(&self) -> Result<(), PolicyError> {
         self.flush_history_mode(false)
     }
 
-    #[cfg(feature = "experimental-idle-flush")]
     pub(crate) fn flush_history_for_timer(&self) -> Result<(), PolicyError> {
         self.flush_history_mode(true)
     }
 
-    #[cfg(feature = "experimental-idle-flush")]
     fn flush_history_mode(&self, retry_clock: bool) -> Result<(), PolicyError> {
         let mut pending = self
             .pending_outcomes
@@ -3602,7 +3597,6 @@ when temporal { formerly within 1h ( desk::Action::"reset"::response{ input.user
         }
     }
 
-    #[cfg(feature = "experimental-idle-flush")]
     fn history_with_a_kept_outcome() -> (tempfile::TempDir, Arc<DogwoodEngine>) {
         let history = tempfile::tempdir().expect("history directory");
         let engine = Arc::new(
@@ -3632,7 +3626,6 @@ when temporal { formerly within 1h ( desk::Action::"reset"::response{ input.user
         (history, engine)
     }
 
-    #[cfg(feature = "experimental-idle-flush")]
     #[test]
     fn explicit_flush_persists_accepted_events_while_an_outcome_waits_for_clock() {
         let history = tempfile::tempdir().expect("history directory");
@@ -3684,7 +3677,6 @@ when temporal { formerly within 1h ( desk::Action::"reset"::response{ input.user
         engine.advance_clock(410);
     }
 
-    #[cfg(feature = "experimental-idle-flush")]
     #[test]
     fn explicit_history_flush_reports_an_outcome_that_is_still_refused() {
         let (_history, engine) = history_with_a_kept_outcome();
@@ -3704,7 +3696,6 @@ when temporal { formerly within 1h ( desk::Action::"reset"::response{ input.user
         engine.advance_clock(410);
     }
 
-    #[cfg(feature = "experimental-idle-flush")]
     #[test]
     fn explicit_history_flush_persists_a_kept_outcome_before_engine_drop() {
         let (history, engine) = history_with_a_kept_outcome();

@@ -529,7 +529,6 @@ impl Authority {
         }
     }
 
-    #[cfg(feature = "experimental-idle-flush")]
     pub(super) fn set_periodic_history(
         &self,
         max_events: u32,
@@ -542,7 +541,6 @@ impl Authority {
             .set_periodic_history(max_events, max_interval)
     }
 
-    #[cfg(feature = "experimental-idle-flush")]
     pub(super) fn flush_history(&self) -> Result<(), PolicyError> {
         self.live
             .lock()
@@ -551,7 +549,6 @@ impl Authority {
             .flush_history()
     }
 
-    #[cfg(feature = "experimental-idle-flush")]
     pub(super) fn flush_history_for_timer(&self) -> Result<(), PolicyError> {
         self.live
             .lock()
@@ -699,7 +696,7 @@ impl Authority {
         })
     }
 
-    #[cfg(all(test, feature = "experimental-idle-flush"))]
+    #[cfg(test)]
     pub(super) fn advance_clock(&self, seconds: i64) {
         self.live
             .lock()

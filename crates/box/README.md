@@ -324,35 +324,17 @@ destination allowlist exists beside it.
 <a id="experimental-history-timer"></a>
 ### History persistence
 
-Box batches policy-history writes by default. The `experimental-idle-flush` Cargo
-feature in `crates/box/Cargo.toml` is enabled by default and selects this behavior.
-Both persistence modes use the public Dogwood 1.1.2 packages.
+Box batches policy-history writes in every build, including `--no-default-features` builds.
 
-Box selects thresholds of 1,000 events or one second, checked when an event arrives,
-and owns a separate one-second timer that also flushes while Box is idle. One second
-is a polling target, not a maximum persistence delay. A process crash before a
-completed flush can lose recent requests and outcomes. After restart, a count-based
-limit can admit requests that the missing events would have denied. These values
-are fixed by the build, not runtime configuration keys.
-
-To persist each event before returning from its submission, build Box and its helpers
-from the repository root with batching disabled:
-
-```sh
-cargo build --release --locked -p strands-box -p strands-box-containment --no-default-features
-```
-
-To retain the native filesystem policy build feature, also pass
-`--features native-filesystem-policy`. Its runtime selection remains separate.
-Passing `--all-features` or `--features experimental-idle-flush` enables batching again.
-There is no `box.toml` key for this build selection.
+The [operator guide](../../docs/user/policy.md#history-persistence-and-process-crashes)
+gives the flush thresholds, explains which events a crash can lose, and describes the
+impact on builds that previously persisted each event.
 
 After successful startup, explicit shutdown first stops the workload, closes policy reload and discovery admission,
 and joins the broker, discovery, native monitoring, and gateway connection workers.
 Box then stops and joins the timer and performs the final history flush. Gateway shutdown
 interrupts client sockets while allowing the existing upstream outcome handling to finish.
 Cleanup after a startup error is best effort; it does not certify that every producer stopped.
-Gateway workers are joined in both persistence modes.
 Shutdown can wait for an upstream request or callback to finish; it has no fixed completion deadline.
 
 A recorded timer failure stops the supervised workload and makes the run fail, even if
