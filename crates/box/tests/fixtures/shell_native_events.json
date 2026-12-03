@@ -6,7 +6,6 @@
       ["fs:move", "request", "rename", "~/workspace/source", null, 1],
       ["fs:read", "request", "read_content", "~/workspace/source", null, 2],
       ["fs:move", "request", "rename", "~/workspace/destination", null, 3],
-      ["fs:move", "response", "rename", "~/workspace/source", "completed", 1],
       ["fs:read", "response", "read_content", "~/workspace/source", "completed", 2],
       ["fs:move", "response", "rename", "~/workspace/destination", "completed", 3]
     ],
@@ -14,7 +13,6 @@
       ["fs:move", "request", "rename", "~/workspace/source", null, 0],
       ["fs:read", "request", "read_content", "~/workspace/source", null, 1],
       ["fs:move", "request", "rename", "~/workspace/destination", null, 2],
-      ["fs:move", "response", "rename", "~/workspace/source", "completed", 0],
       ["fs:read", "response", "read_content", "~/workspace/source", "completed", 1],
       ["fs:move", "response", "rename", "~/workspace/destination", "completed", 2]
     ],
@@ -55,7 +53,6 @@
       ["fs:read", "request", "read_content", "~/workspace/source", null, 2],
       ["fs:delete", "request", "remove_file", "~/workspace/destination", null, 3],
       ["fs:move", "request", "rename", "~/workspace/destination", null, 4],
-      ["fs:move", "response", "rename", "~/workspace/source", "completed", 1],
       ["fs:read", "response", "read_content", "~/workspace/source", "completed", 2],
       ["fs:delete", "response", "remove_file", "~/workspace/destination", "completed", 3],
       ["fs:move", "response", "rename", "~/workspace/destination", "completed", 4]
@@ -66,7 +63,6 @@
       ["fs:delete", "request", "remove_file", "~/workspace/destination", null, 2],
       ["fs:move", "request", "rename", "~/workspace/destination", null, 3],
       ["fs:write", "request", "write_content", "~/workspace/destination", null, 4],
-      ["fs:move", "response", "rename", "~/workspace/source", "completed", 0],
       ["fs:read", "response", "read_content", "~/workspace/source", "completed", 1],
       ["fs:delete", "response", "remove_file", "~/workspace/destination", "completed", 2],
       ["fs:move", "response", "rename", "~/workspace/destination", "completed", 3],
@@ -151,7 +147,6 @@
       ["fs:move", "request", "rename", "~/workspace/source", null, 1],
       ["fs:read", "request", "read_content", "~/workspace/source", null, 2],
       ["fs:move", "request", "rename", "~/workspace/destination", null, 3],
-      ["fs:move", "response", "rename", "~/workspace/source", "completed", 1],
       ["fs:read", "response", "read_content", "~/workspace/source", "completed", 2],
       ["fs:move", "response", "rename", "~/workspace/destination", "completed", 3],
       ["fs:read", "request", "read_content", "~/workspace/probe", null, 4]
@@ -160,7 +155,6 @@
       ["fs:move", "request", "rename", "~/workspace/source", null, 0],
       ["fs:read", "request", "read_content", "~/workspace/source", null, 1],
       ["fs:move", "request", "rename", "~/workspace/destination", null, 2],
-      ["fs:move", "response", "rename", "~/workspace/source", "completed", 0],
       ["fs:read", "response", "read_content", "~/workspace/source", "completed", 1],
       ["fs:move", "response", "rename", "~/workspace/destination", "completed", 2],
       ["fs:read", "request", "read_content", "~/workspace/probe", null, 3]
@@ -177,7 +171,6 @@
       ["fs:move", "request", "rename", "~/workspace/source", null, 0],
       ["fs:read", "request", "read_content", "~/workspace/source", null, 1],
       ["fs:move", "request", "rename", "~/workspace/destination", null, 2],
-      ["fs:move", "response", "rename", "~/workspace/source", "completed", 0],
       ["fs:read", "response", "read_content", "~/workspace/source", "completed", 1],
       ["fs:move", "response", "rename", "~/workspace/destination", "completed", 2],
       ["fs:read", "request", "read_content", "~/workspace/probe", null, 3]
@@ -188,7 +181,6 @@
       ["fs:move", "request", "rename", "~/workspace/source", null, 1],
       ["fs:read", "request", "read_content", "~/workspace/source", null, 2],
       ["fs:move", "request", "rename", "~/workspace/destination", null, 3],
-      ["fs:move", "response", "rename", "~/workspace/source", "completed", 1],
       ["fs:read", "response", "read_content", "~/workspace/source", "completed", 2],
       ["fs:move", "response", "rename", "~/workspace/destination", "completed", 3],
       ["fs:read", "request", "read_content", "~/workspace/probe", null, 4],
@@ -198,7 +190,6 @@
       ["fs:move", "request", "rename", "~/workspace/source", null, 0],
       ["fs:read", "request", "read_content", "~/workspace/source", null, 1],
       ["fs:move", "request", "rename", "~/workspace/destination", null, 2],
-      ["fs:move", "response", "rename", "~/workspace/source", "completed", 0],
       ["fs:read", "response", "read_content", "~/workspace/source", "completed", 1],
       ["fs:move", "response", "rename", "~/workspace/destination", "completed", 2],
       ["fs:read", "request", "read_content", "~/workspace/probe", null, 3],

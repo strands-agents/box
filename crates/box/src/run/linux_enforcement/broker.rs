@@ -1086,9 +1086,13 @@ pub(super) fn entry_request(
     } else {
         (FsResult::Completed, "completed")
     };
-    // Every permitted check records its outcome, so a rename records a move on its source and on
-    // its destination, as the Shell and Python adapters do. A rule keyed on the source then fires.
-    for (path, operation, request_id) in permitted {
+    for (index, (path, operation, request_id)) in permitted.into_iter().enumerate() {
+        // The first rename check authorizes the source mutation. Keep that check, but
+        // report one completed move on the destination, as the Shell adapter does.
+        // Select the check by role/order: source and destination can name the same path.
+        if rename && index == 0 && matches!(result, FsResult::Completed) {
+            continue;
+        }
         if matches!(result, FsResult::DescriptorIssued | FsResult::Completed) {
             super::fault::at("outcome")?;
         }

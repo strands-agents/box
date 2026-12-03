@@ -245,44 +245,22 @@ when temporal {{
     )
 }
 
-/// A rename records a completed move on its source and on its destination, as the Shell does.
 #[test]
-fn one_rename_records_a_completed_move_on_each_path() {
+fn one_rename_counts_as_one_completed_move() {
     exercise("R0", false, &move_limit(1), true);
-    exercise("R1", false, &move_limit(3), true);
-    exercise("R1", false, &move_limit(2), false);
+    exercise("R1", false, &move_limit(2), true);
+    exercise("R1", false, &move_limit(1), false);
 }
 
 #[test]
 fn two_renames_reach_the_completed_move_limit() {
-    exercise("R2", false, &move_limit(4), false);
+    exercise("R2", false, &move_limit(2), false);
 }
 
 #[test]
-fn same_path_rename_records_a_completed_move_for_each_leg() {
-    exercise("S1", false, &move_limit(3), true);
-    exercise("S1", false, &move_limit(2), false);
-}
-
-/// A tripwire keyed on the source's completed move fires: the destination is a name the
-/// workload picks, so a rule that guards a file has to be able to name it by its source.
-#[test]
-fn a_completed_rename_trips_a_rule_keyed_on_its_source() {
-    exercise(
-        "R1",
-        false,
-        r#"permit(principal, action, resource);
-forbid(principal, action == Box::Action::"fs:read", resource)
-when { context.input.path == "~/workspace/destination"
-    && context.input.operation == Box::FsReadOperation::"read_content" }
-when temporal { formerly within 1h (
-    Box::Action::"fs:move"::response{
-        input.path: "~/workspace/source",
-        input.operation: Box::FsMoveOperation::"rename"
-    }
-) };"#,
-        false,
-    );
+fn same_path_rename_retains_one_completed_move() {
+    exercise("S1", false, &move_limit(2), true);
+    exercise("S1", false, &move_limit(1), false);
 }
 
 fn deny_after_source_read(path: &str) -> String {
