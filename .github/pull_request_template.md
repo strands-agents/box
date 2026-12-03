@@ -3,14 +3,16 @@
 
 ## Human readable summary
 
-<!-- In two or three short sentences, say who encounters the problem, what happens today,
-and what this change does for them. Use plain English. Keep this section text only. -->
+<!-- In two or three short sentences, say who is trying to do what, what happens today,
+and what this change lets them do. Use plain English. Keep this section text only. -->
 
 **Author's assessed risk level**: Low | Medium | High <!-- Keep one level. -->
 
 ## Design and System changes
 
-<!-- Keep one bold status on each line. Follow it with one short sentence in plain text.
+<!-- Keep one bold status on each line. For each design or system choice, name the decision,
+explain why it matters, and link to the lines of code that implement it. For a proposal
+without code, link to the relevant design section and say what reviewers need to decide.
 On the Design line, name any primitive whose contract changes. On the System changes line,
 name any primitive whose implementation or runtime behavior changes. -->
 - **Design**: **Changed | Remains the same**. <!-- Explain why the design changes or stays the same. -->
