@@ -25,6 +25,10 @@ on:
         required: false
         type: string
         default: ''
+      head:
+        description: 'The head commit the model must describe: the commit that was reviewed'
+        required: true
+        type: string
 
 permissions: {}
 
@@ -33,10 +37,12 @@ jobs:
     name: Render change view
     permissions:
       contents: read
+      pull-requests: read
     runs-on: ${{ github.repository_owner == 'strands-agents' && 'strands-agents_ubuntu-latest_4-core' || 'ubuntu-latest' }}
     timeout-minutes: 10
     outputs:
       comment-artifact: ${{ steps.comment.outputs.artifact-id }}
+      head: ${{ steps.pr.outputs.head }}
     steps:
       # The renderer comes from the commit this workflow runs from, never from the pull request.
       - name: Check out the renderer
@@ -48,43 +54,77 @@ jobs:
           sparse-checkout: scripts/change_view.py
           sparse-checkout-cone-mode: false
 
+      # A run for an older push renders nothing, so it cannot overwrite a newer run's comment.
+      - name: Read the pull request
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr }}
+          REVIEWED: ${{ inputs.head }}
+        run: |
+          gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR}" --jq '.base.ref, .head.sha' > pr.txt
+          base_ref=$(sed -n 1p pr.txt); current=$(sed -n 2p pr.txt)
+          [[ "$REVIEWED" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::head is not a commit sha"; exit 1; }
+          echo "base-ref=$base_ref" >> "$GITHUB_OUTPUT"
+          echo "head=$REVIEWED" >> "$GITHUB_OUTPUT"
+          if [ "$current" = "$REVIEWED" ]; then
+            echo "current=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::the pull request moved on to ${current}; the run for that push posts its own view"
+            echo "current=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Check out the repository with the pull request's commits
+        if: steps.pr.outputs.current == 'true'
         env:
           PR: ${{ inputs.pr }}
+          BASE_REF: ${{ steps.pr.outputs.base-ref }}
         run: |
-          git clone --quiet --no-checkout --filter=blob:none "https://github.com/${GITHUB_REPOSITORY}.git" repo
-          git -C repo fetch --quiet --no-tags origin "+refs/pull/${PR}/head:refs/remotes/pull/head"
+          git init --quiet repo
+          git -C repo remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git -C repo fetch --quiet --no-tags --filter=blob:none origin \
+            "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}" "+refs/pull/${PR}/head:refs/remotes/pull/head"
 
       - name: Download the model
-        if: inputs.model-artifact != ''
+        if: steps.pr.outputs.current == 'true' && inputs.model-artifact != ''
         uses: actions/download-artifact@v8
         with:
           name: ${{ inputs.model-artifact }}
           path: model
 
       - name: Write the model
-        if: inputs.model-artifact == ''
+        if: steps.pr.outputs.current == 'true' && inputs.model-artifact == ''
         env:
           MODEL: ${{ inputs.model }}
         run: |
           mkdir -p model
           printf '%s' "$MODEL" > model/model.json
 
-      # A model may only describe the pull request this run was started for.
-      - name: Check the model names this pull request
+      # A model may only describe the pull request this run was started for: its number, the head
+      # that was reviewed, and the merge base of that head with the pull request's base branch.
+      - name: Check the model describes this pull request's commits
+        if: steps.pr.outputs.current == 'true'
         env:
           PR: ${{ inputs.pr }}
+          HEAD_SHA: ${{ steps.pr.outputs.head }}
+          BASE_REF: ${{ steps.pr.outputs.base-ref }}
         run: |
-          jq -e --argjson pr "$PR" --arg repo "$GITHUB_REPOSITORY" \
-            '.pr.number == $pr and .pr.repo == $repo' model/model.json > /dev/null \
-            || { echo "::error::the model does not describe ${GITHUB_REPOSITORY}#${PR}"; exit 1; }
+          [ "$(git -C repo rev-parse refs/remotes/pull/head)" = "$HEAD_SHA" ] \
+            || { echo "::error::refs/pull/${PR}/head is not the reviewed commit"; exit 1; }
+          base=$(git -C repo merge-base "refs/remotes/origin/${BASE_REF}" "$HEAD_SHA")
+          jq -e --argjson pr "$PR" --arg repo "$GITHUB_REPOSITORY" --arg head "$HEAD_SHA" --arg base "$base" \
+            '.pr.number == $pr and .pr.repo == $repo and .pr.head == $head and .pr.base == $base' \
+            model/model.json > /dev/null \
+            || { echo "::error::the model does not describe ${GITHUB_REPOSITORY}#${PR} from ${base} to ${HEAD_SHA}"; exit 1; }
 
       - name: Check and render the page
+        if: steps.pr.outputs.current == 'true'
         run: |
           mkdir -p out
           python3 trusted/scripts/change_view.py model/model.json --check repo --html out/change-view.html
 
       - name: Upload the page
+        if: steps.pr.outputs.current == 'true'
         id: page
         uses: actions/upload-artifact@v7
         with:
@@ -93,11 +133,13 @@ jobs:
           retention-days: 30
 
       - name: Render the comment
+        if: steps.pr.outputs.current == 'true'
         env:
           PAGE: ${{ steps.page.outputs.artifact-url }}
         run: python3 trusted/scripts/change_view.py model/model.json --check repo --markdown out/comment.md --html-link "$PAGE"
 
       - name: Upload the comment
+        if: steps.pr.outputs.current == 'true'
         id: comment
         uses: actions/upload-artifact@v7
         with:
@@ -125,6 +167,7 @@ jobs:
         uses: actions/github-script@v9
         env:
           PR: ${{ inputs.pr }}
+          HEAD_SHA: ${{ needs.render.outputs.head }}
         with:
           script: |
             const fs = require('fs');
@@ -141,6 +184,12 @@ jobs:
                      `The page is attached to [this run](${run}).\n`;
             }
             const issue_number = Number(process.env.PR);
+            // The pull request may have moved on while the page rendered; the newer run posts instead.
+            const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: issue_number });
+            if (pr.head.sha !== process.env.HEAD_SHA) {
+              core.notice(`the pull request moved on to ${pr.head.sha}; not posting the view of ${process.env.HEAD_SHA}`);
+              return;
+            }
             const comments = await github.paginate(github.rest.issues.listComments, {
               ...context.repo, issue_number, per_page: 100,
             });

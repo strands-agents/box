@@ -14,7 +14,11 @@ After you finish the review, make a change view of the pull request's head commi
 - Your checkout may be shallow and its `origin` may be the author's fork. If no remote points at the
   target repository, add one: `git remote add upstream https://github.com/<pr.repo>.git`. Then fetch
   as step 1 says.
-- Run step 6 with `--check .` and `--markdown "$RUNNER_TEMP/change-view/comment.md"` until it exits
+- `pr.head` is the commit checked out for you (`git rev-parse HEAD`). `pr.base` is
+  `git merge-base <remote>/<target branch> HEAD`. A later job refuses a model with any other pair.
+- In step 6, run the trusted copy of the renderer, never the pull request's `scripts/change_view.py`:
+  `python3 "$RUNNER_TEMP/change-view-renderer/change_view.py" "$RUNNER_TEMP/change-view/model.json" --check . --markdown "$RUNNER_TEMP/change-view/comment.md"`.
+  Run it until it exits
   0, then delete `comment.md` and keep `model.json`. If it still refuses after three attempts,
   delete `model.json` and say in your summary review that no change view was made, and why.
 - Do not post the change view, and do not mention it in a review comment. A later job checks the

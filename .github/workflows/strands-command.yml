@@ -106,21 +106,28 @@ jobs:
 
       - name: Read the reviewer prompt
         id: prompt
+        env:
+          # The keyword after /strands, or the dispatched command. Only a review gets the change view.
+          COMMAND: ${{ inputs.command || github.event.comment.body }}
         run: |
           delimiter="PROMPT_$(openssl rand -hex 16)"
           {
             echo "suffix<<$delimiter"
             cat trusted-prompt/.github/strands/reviewer-system-prompt.md
-            echo
-            cat trusted-prompt/.github/strands/change-view-prompt.md
-            echo
-            echo '## The change-view skill (.agents/skills/change-view/SKILL.md)'
-            echo
-            cat trusted-prompt/.agents/skills/change-view/SKILL.md
-            echo
-            echo '## The change-view model (.agents/skills/change-view/references/model.md)'
-            echo
-            cat trusted-prompt/.agents/skills/change-view/references/model.md
+            case "$COMMAND" in
+              review*|"/strands review"*)
+                echo
+                cat trusted-prompt/.github/strands/change-view-prompt.md
+                echo
+                echo '## The change-view skill (.agents/skills/change-view/SKILL.md)'
+                echo
+                cat trusted-prompt/.agents/skills/change-view/SKILL.md
+                echo
+                echo '## The change-view model (.agents/skills/change-view/references/model.md)'
+                echo
+                cat trusted-prompt/.agents/skills/change-view/references/model.md
+                ;;
+            esac
             echo "$delimiter"
           } >> "$GITHUB_OUTPUT"
 
@@ -163,6 +170,25 @@ jobs:
       - name: Clear the change view directory
         run: rm -rf "$RUNNER_TEMP/change-view" && mkdir -p "$RUNNER_TEMP/change-view"
 
+      # The agent checks its model with this copy, so a pull request's own scripts/change_view.py
+      # never runs in a job that holds credentials. The agent runner replaces the workspace with
+      # the pull request, so the copy lives in $RUNNER_TEMP.
+      - name: Check out the change view renderer
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          path: trusted-renderer
+          persist-credentials: false
+          sparse-checkout: scripts/change_view.py
+          sparse-checkout-cone-mode: false
+
+      - name: Keep the renderer outside the checkout
+        run: |
+          rm -rf "$RUNNER_TEMP/change-view-renderer" && mkdir -p "$RUNNER_TEMP/change-view-renderer"
+          cp trusted-renderer/scripts/change_view.py "$RUNNER_TEMP/change-view-renderer/change_view.py"
+          chmod a-w "$RUNNER_TEMP/change-view-renderer/change_view.py"
+          rm -rf trusted-renderer
+
       - name: Run Strands Agent
         id: agent-runner
         uses: strands-agents/devtools/strands-command/actions/strands-agent-runner@main
@@ -186,7 +212,7 @@ jobs:
 
   change-view:
     name: Change view
-    needs: [execute-readonly-agent]
+    needs: [authorization-check, execute-readonly-agent]
     if: needs.execute-readonly-agent.outputs.change-view-model != ''
     permissions:
       contents: read
@@ -195,6 +221,8 @@ jobs:
     with:
       pr: ${{ fromJSON(inputs.issue_id || github.event.issue.number) }}
       model-artifact: change-view-model
+      # The commit the reviewer reviewed; the model must describe exactly this head.
+      head: ${{ inputs.head_sha || needs.authorization-check.outputs.head-sha }}
 
   finalize:
     if: always() && (startsWith(github.event.comment.body, '/strands') || github.event_name == 'workflow_dispatch')

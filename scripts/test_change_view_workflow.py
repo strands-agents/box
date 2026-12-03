@@ -44,18 +44,46 @@ class ReviewerTests(unittest.TestCase):
     def test_the_model_directory_starts_empty_and_only_the_model_leaves_the_agent_job(self):
         agent = job(COMMAND, "execute-readonly-agent")
         names = list(steps(agent))
-        self.assertEqual(names, ["Clear the change view directory", "Run Strands Agent",
+        self.assertEqual(names, ["Clear the change view directory", "Check out the change view renderer",
+                                 "Keep the renderer outside the checkout", "Run Strands Agent",
                                  "Upload the change view model"])
         self.assertIn('rm -rf "$RUNNER_TEMP/change-view"', steps(agent)["Clear the change view directory"])
         upload = steps(agent)["Upload the change view model"]
         self.assertIn("path: ${{ runner.temp }}/change-view/model.json\n", upload)
         self.assertIn("if-no-files-found: ignore", upload)
 
+    def test_the_agent_checks_its_model_with_the_renderer_of_the_trusted_commit(self):
+        agent = steps(job(COMMAND, "execute-readonly-agent"))
+        checkout = agent["Check out the change view renderer"]
+        self.assertIn("ref: ${{ github.sha }}", checkout)
+        self.assertIn("sparse-checkout: scripts/change_view.py", checkout)
+        self.assertIn("persist-credentials: false", checkout)
+        keep = agent["Keep the renderer outside the checkout"]
+        self.assertIn('cp trusted-renderer/scripts/change_view.py "$RUNNER_TEMP/change-view-renderer/change_view.py"', keep)
+        text = PROMPT.read_text()
+        self.assertIn('python3 "$RUNNER_TEMP/change-view-renderer/change_view.py"', text)
+        self.assertIn("never the pull request's `scripts/change_view.py`", text)
+        self.assertNotRegex(text, r"python3 scripts/change_view\.py")
+
+    def test_only_a_review_gets_the_change_view_prompt(self):
+        read = steps(job(COMMAND, "setup-and-process"))["Read the reviewer prompt"]
+        self.assertIn("COMMAND: ${{ inputs.command || github.event.comment.body }}", read)
+        branch = read.split('case "$COMMAND" in', 1)[1].split("esac", 1)[0]
+        self.assertIn('review*|"/strands review"*)', branch)
+        for path in (".github/strands/change-view-prompt.md", ".agents/skills/change-view/SKILL.md",
+                     ".agents/skills/change-view/references/model.md"):
+            self.assertIn(f"cat trusted-prompt/{path}", branch)
+            self.assertEqual(read.count(f"cat trusted-prompt/{path}"), 1)
+        self.assertLess(read.index("cat trusted-prompt/.github/strands/reviewer-system-prompt.md"),
+                        read.index('case "$COMMAND" in'))
+
     def test_the_change_view_runs_only_when_the_agent_wrote_a_model(self):
         call = job(COMMAND, "change-view")
         self.assertIn("if: needs.execute-readonly-agent.outputs.change-view-model != ''", call)
         self.assertIn("uses: ./.github/workflows/change-view.yml", call)
         self.assertEqual(permissions(call), {"contents": "read", "pull-requests": "write"})
+        self.assertIn("needs: [authorization-check, execute-readonly-agent]", call)
+        self.assertIn("head: ${{ inputs.head_sha || needs.authorization-check.outputs.head-sha }}", call)
         self.assertIn("change-view-model: ${{ steps.change-view-model.outputs.artifact-id }}",
                       job(COMMAND, "execute-readonly-agent"))
 
@@ -75,7 +103,7 @@ class ChangeViewWorkflowTests(unittest.TestCase):
 
     def test_the_render_job_reads_only_and_runs_the_renderer_of_its_own_commit(self):
         render = job(CHANGE_VIEW, "render")
-        self.assertEqual(permissions(render), {"contents": "read"})
+        self.assertEqual(permissions(render), {"contents": "read", "pull-requests": "read"})
         self.assertNotIn("secrets.", render)
         self.assertNotIn("id-token", render)
         checkout = steps(render)["Check out the renderer"]
@@ -87,10 +115,29 @@ class ChangeViewWorkflowTests(unittest.TestCase):
             self.assertIn("python3 trusted/scripts/change_view.py model/model.json --check repo", command)
         self.assertNotRegex(render, r"python3 (?!trusted/)\S*change_view")
 
-    def test_the_model_must_name_this_pull_request(self):
-        check = steps(job(CHANGE_VIEW, "render"))["Check the model names this pull request"]
-        self.assertIn(".pr.number == $pr and .pr.repo == $repo", check)
-        self.assertIn("PR: ${{ inputs.pr }}", check)
+    def test_the_model_must_describe_this_pull_requests_reviewed_commits(self):
+        render = steps(job(CHANGE_VIEW, "render"))
+        check = render["Check the model describes this pull request's commits"]
+        self.assertIn(".pr.number == $pr and .pr.repo == $repo and .pr.head == $head and .pr.base == $base", check)
+        self.assertIn('[ "$(git -C repo rev-parse refs/remotes/pull/head)" = "$HEAD_SHA" ]', check)
+        self.assertIn('base=$(git -C repo merge-base "refs/remotes/origin/${BASE_REF}" "$HEAD_SHA")', check)
+        self.assertIn("HEAD_SHA: ${{ steps.pr.outputs.head }}", check)
+        read = render["Read the pull request"]
+        self.assertIn("REVIEWED: ${{ inputs.head }}", read)
+        self.assertIn("[[ \"$REVIEWED\" =~ ^[0-9a-f]{40}$ ]]", read)
+        self.assertIn("head: ${{ steps.pr.outputs.head }}", job(CHANGE_VIEW, "render"))
+
+    def test_a_run_for_an_older_push_renders_and_posts_nothing(self):
+        render = steps(job(CHANGE_VIEW, "render"))
+        self.assertIn('if [ "$current" = "$REVIEWED" ]; then', render["Read the pull request"])
+        for name, text in render.items():
+            if name not in ("Check out the renderer", "Read the pull request"):
+                with self.subTest(step=name):
+                    self.assertIn("if: steps.pr.outputs.current == 'true'", text)
+        script = steps(job(CHANGE_VIEW, "post"))["Post or update the comment"]
+        self.assertIn("HEAD_SHA: ${{ needs.render.outputs.head }}", script)
+        self.assertIn("if (pr.head.sha !== process.env.HEAD_SHA)", script)
+        self.assertLess(script.index("pr.head.sha !== process.env.HEAD_SHA"), script.index("createComment"))
 
     def test_untrusted_inputs_reach_shell_only_through_the_environment(self):
         for name, text in steps(job(CHANGE_VIEW, "render")).items():
