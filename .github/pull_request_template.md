@@ -3,10 +3,16 @@
 
 ## Human readable summary
 
-<!-- In two or three short sentences, say who is trying to do what, what happens today,
-and what this change lets them do. Use plain English. Keep this section text only. -->
+**Type of change** — Bug fix | New feature | Breaking change | Documentation update | Other
+<!-- Keep one. For a bug fix, name the kind of defect (for example, correctness,
+reliability, or performance). For a new feature, name the capability. If you select Other, name the type. -->
 
-**Author's assessed risk level**: Low | Medium | High <!-- Keep one level. -->
+<!-- In one to four short sentences, say who is trying to do what. For a bug fix,
+describe what they expect, what happens today, and what the fix changes. For a new
+feature, explain what they want to do and what becomes possible. For other changes,
+explain the effect on the people involved. Keep the summary text only. -->
+
+**Author's assessed risk level**: Low | Medium | High <!-- Rate what could go wrong if this change ships. -->
 
 ## Design and System changes
 
@@ -17,13 +23,17 @@ name any primitive whose implementation or runtime behavior changes. -->
 - **System changes**: **Minimal | Major | None.** <!-- Explain the effect on the running system.
   For documentation alone, use None and say what readers can do or understand. -->
 
-<!-- Below the two status lines, use one bullet per design or system choice. Name the
-decision, explain why it matters, and link to the lines that implement it. Use a commit
+<!-- Below the two status lines, use one bullet per design or system choice. Explain
+why you chose it. If it has a material trade-off, say who benefits, who pays the cost,
+and when. Link to the lines that implement the choice. Use a commit
 permalink (press `y` in GitHub's file view). Refresh it if later commits change or move
 those lines. For a proposal without code, link to the design section and say what
 reviewers need to decide. Link any decision entry you relied on, added, or revised. -->
 
 ## Detailed overview
+
+<!-- If the change needs background, start with one request or example that shows
+who interacts with whom and how it works today. Define unfamiliar terms as you use them. -->
 
 - **Primitives** — <!-- Name each changed core operation or interface, such as a policy action
   or a stored record. Describe its behavior before and after. Write "None" if none change.
@@ -45,16 +55,6 @@ the operating systems tested. -->
 ## Related Issues
 
 <!-- Link to related issues using #issue-number format -->
-
-## Type of Change
-
-<!-- Choose one of the following types of changes, delete the rest -->
-
-Bug fix
-New feature
-Breaking change
-Documentation update
-Other (please describe):
 
 ## Checklist
 - [ ] I have read the [CONTRIBUTING](../CONTRIBUTING.md) document
