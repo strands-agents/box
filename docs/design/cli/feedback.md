@@ -58,10 +58,12 @@ in one run, and takes those oldest first:
 | A report that breaks a rule, such as a title over 80 characters or an unknown field | Queued with the rule in `problem`, and only its known text fields, cleaned and uncut. `box feedback` sends it only after an edit that passes. One that keeps no known text is removed, and one whose kind and Box output match a waiting draft that broke a rule is removed as a repeat. |
 | Any other report | Checked, cleaned, and queued with the run's box ID. |
 
-Cleaning strips control characters, and the characters that a terminal does not show or that
-change the order it shows text in: zero-width characters and joiners, direction marks and
-overrides, variation selectors, and the Tags block. The operator approves the text they read, so
-a report holds no text they cannot see. The cost is that an emoji made of joined parts shows as
+Cleaning strips control characters, and each character with Unicode's
+`Default_Ignorable_Code_Point` property, which a terminal does not show or which changes the
+order it shows text in: zero-width characters and joiners, direction marks and overrides,
+variation selectors, fillers, and the Tags block. The operator approves the text they read, so
+cleaning removes what a terminal hides. A space at the end of a line and a space character that
+looks like another one stay. The cost is that an emoji made of joined parts shows as
 its parts, and a script that needs a zero-width joiner loses it. Cleaning also replaces a token
 that starts with a known credential prefix with `[redacted]`. It also writes the operator's home folder as `~`, in both the form
 `box` resolves and the form `HOME` holds, before the fingerprint is taken. A path under it then

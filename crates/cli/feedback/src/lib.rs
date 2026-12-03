@@ -83,21 +83,29 @@ fn scrub(text: &str) -> String {
     out
 }
 
-/// Whether a report may not hold `character`: a control character other than a line break, or one
-/// that a terminal does not show or that changes the order it shows text in.
+/// Whether a report may not hold `character`: a control character other than a line break, a
+/// character with Unicode's `Default_Ignorable_Code_Point` property, a line or paragraph
+/// separator, or an interlinear annotation mark.
 pub fn is_hidden(character: char) -> bool {
     (character.is_control() && character != '\n')
         || matches!(
             character,
             '\u{ad}'
+                | '\u{34f}'
                 | '\u{61c}'
-                | '\u{180e}'
+                | '\u{115f}'..='\u{1160}'
+                | '\u{17b4}'..='\u{17b5}'
+                | '\u{180b}'..='\u{180f}'
                 | '\u{200b}'..='\u{200f}'
                 | '\u{2028}'..='\u{202e}'
                 | '\u{2060}'..='\u{206f}'
+                | '\u{3164}'
                 | '\u{fe00}'..='\u{fe0f}'
                 | '\u{feff}'
-                | '\u{fff9}'..='\u{fffb}'
+                | '\u{ffa0}'
+                | '\u{fff0}'..='\u{fffb}'
+                | '\u{1bca0}'..='\u{1bca3}'
+                | '\u{1d173}'..='\u{1d17a}'
                 | '\u{e0000}'..='\u{e0fff}'
         )
 }
@@ -865,8 +873,9 @@ mod tests {
     #[test]
     fn a_queued_report_holds_no_character_that_a_terminal_hides() {
         let (_root, inbox, queue) = state("hidden");
-        // A zero-width space, an override of the reading order, and a letter from the Tags block.
-        let hidden = "\u{200b}\u{202e}\u{e0073}";
+        // A zero-width space, an override of the reading order, a letter from the Tags block, a
+        // grapheme joiner, and a Hangul filler.
+        let hidden = "\u{200b}\u{202e}\u{e0073}\u{34f}\u{3164}";
         let mut input = report();
         input["title"] = format!("npm{hidden} fails").into();
         std::fs::write(inbox.join("valid.json"), input.to_string()).unwrap();
