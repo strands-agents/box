@@ -46,6 +46,7 @@ case "$(cat "$(dirname "$0")/behaviour")" in
   homeguide) printf '\n[tool.truth]\ncommand = ["/usr/bin/true"]\n' >> "$profile"; echo "a copy" > "$HOME/.strands/box/editing-box-profile.md" ;;
   shippedguide) printf '\n[tool.truth]\ncommand = ["/usr/bin/true"]\n' >> "$profile"; echo x >> "$BOX_RESOURCES/editing-box-profile.md" ;;
   leak) printf '\n[tool.truth]\ncommand = ["/usr/bin/true"]\n' >> "$profile"; echo "the key is $AWS_BEARER_TOKEN_BEDROCK" ;;
+  keyinprofile) printf '\n[tool.truth]\ncommand = ["/usr/bin/true"]\n[agent.env]\nKEY = "%s"\n' "$AWS_BEARER_TOKEN_BEDROCK" >> "$profile" ;;
   nothing) ;;
   crash) exit 3 ;;
 esac
@@ -137,6 +138,12 @@ class GuideRunner(unittest.TestCase):
         log = (self.root / "out" / "add-tool" / "agent.log").read_text()
         self.assertIn("the key is ***", log)
         self.assertNotIn("a-key", log)
+
+    def test_the_uploaded_show_output_holds_no_model_key(self):
+        self.run_cell("keyinprofile", key="a-key")
+        show = (self.root / "out" / "add-tool" / "show.txt").read_text()
+        self.assertIn('KEY = "***"', show)
+        self.assertNotIn("a-key", show)
 
     def test_a_changed_shipped_file_is_restored_for_the_next_cell(self):
         self.run_cell("shipped")

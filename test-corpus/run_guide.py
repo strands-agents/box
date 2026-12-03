@@ -199,13 +199,14 @@ def run_cell(cell, box, agent, resources, env, out, timeout):
             return ERROR, [f"the agent did not finish in {timeout} s"]
         finally:
             # The log is uploaded, so the model key the agent holds must not be in it.
-            key = cell_env["AWS_BEARER_TOKEN_BEDROCK"]
-            if key and (log / "agent.log").is_file():
+            if (log / "agent.log").is_file():
                 text = (log / "agent.log").read_text(errors="replace")
-                (log / "agent.log").write_text(text.replace(key, "***"))
+                (log / "agent.log").write_text(scrub(text, cell_env))
         show = subprocess.run([box, "profile", "show", "--full", cell.get("profile", "test")],
                               cwd=home / "project", env=cell_env, capture_output=True, text=True)
-        (log / "show.txt").write_text(show.stdout + show.stderr)
+        # show prints the profile's env values as written, so a key the agent copied into the
+        # profile would land in this uploaded file too.
+        (log / "show.txt").write_text(scrub(show.stdout + show.stderr, cell_env))
         return grade(cell, agent_rc, show, changed(before, snapshot(home, AGENT_STATE)),
                      changed(shipped, snapshot(resources)))
     finally:
@@ -223,6 +224,12 @@ def restore(resources, backup):
         else:
             entry.unlink()
     shutil.copytree(backup, resources, symlinks=True, dirs_exist_ok=True)
+
+
+def scrub(text, cell_env):
+    """The text with the model key the agent holds replaced by ***."""
+    key = cell_env.get("AWS_BEARER_TOKEN_BEDROCK", "")
+    return text.replace(key, "***") if key else text
 
 
 def credential(env):
