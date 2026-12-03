@@ -16,7 +16,7 @@ use crate::record::layout::BoxRoot;
 use crate::run::commands::ConfiguredCommands;
 use crate::run::contain::boundary::{
     Boundary, EgressMode, Launch, RuntimeReach, ShebangInterpreters, Site,
-    file_watching_disclosure, incoming_mounts_disclosure,
+    file_watching_disclosure, incoming_mounts_disclosure, mach_disclosure,
 };
 use crate::run::contain::supervise::Contained;
 use crate::run::hosted::HostedBox;
@@ -633,6 +633,11 @@ async fn hosted(
         if cfg!(target_os = "macos") && contained.spec.file_watching {
             ::diagnostics::diag!(B0206, "{}", file_watching_disclosure(&table));
         }
+        if cfg!(target_os = "macos")
+            && let Some(text) = mach_disclosure(&table, &contained.spec.mach)
+        {
+            ::diagnostics::diag!(B0215, "{text}");
+        }
     }
     let boundary = Boundary::translate(
         &agent,
@@ -874,6 +879,7 @@ mod tests {
     fn spec(command: &str, read: &[&str], write: &[&str]) -> ProcessSpec {
         ProcessSpec {
             file_watching: false,
+            mach: Default::default(),
             native_filesystem_policy: None,
             command: vec![command.to_string()],
             workspace: None,

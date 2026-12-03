@@ -1553,6 +1553,40 @@ fn file_watching_adds_only_the_exact_fsevents_lookup() {
 }
 
 #[test]
+fn mach_grants_add_only_the_named_register_and_lookup_rules() {
+    for leaf in [false, true] {
+        let (_directory, mut config) = fixed_config();
+        if leaf {
+            config = config.allow_broad_exec().allow_runtime_services();
+        }
+        let baseline = generate_seatbelt_profile(&config).unwrap();
+        assert!(!baseline.contains("mach-register"));
+        let selected = config
+            .allow_mach_register("org.chromium.Chromium.MachPortRendezvousServer.*")
+            .unwrap()
+            .allow_mach_lookup("org.chromium.Chromium.MachPortRendezvousServer.*")
+            .unwrap()
+            .allow_mach_lookup("org.example.Exact")
+            .unwrap();
+        let selected = generate_seatbelt_profile(&selected).unwrap();
+        let grants = [
+            "(allow mach-register (global-name-prefix \"org.chromium.Chromium.MachPortRendezvousServer.\"))\n",
+            "(allow mach-lookup (global-name-prefix \"org.chromium.Chromium.MachPortRendezvousServer.\"))\n",
+            "(allow mach-lookup (global-name \"org.example.Exact\"))\n",
+        ];
+        let mut stripped = selected.clone();
+        for grant in grants {
+            assert_eq!(selected.matches(grant).count(), 1, "{grant}\n{selected}");
+            stripped = stripped.replace(grant, "");
+        }
+        assert_eq!(
+            stripped, baseline,
+            "a Mach grant changes no filesystem, network, or other service rule"
+        );
+    }
+}
+
+#[test]
 fn strict_inputs_survive_the_exec_boundary() {
     let (_directory, config) = fixed_config();
     let json = config.to_json().expect("serialize");
