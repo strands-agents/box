@@ -1,7 +1,7 @@
 <!-- Title: a conventional commit with a lowercase subject, such as
 `fix(cli): refuse a profile with no agent`. crates/cli/AGENTS.md#pull-request-title lists the types and scopes. -->
 
-## Human Readable
+## Human readable summary
 
 <!-- In two or three short sentences, say who encounters the problem, what happens today,
 and what this change does for them. Use plain English. Keep this section text only. -->
