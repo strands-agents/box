@@ -1,4 +1,7 @@
 """Unit tests for run_guide.py, with a stub `box` and a stub agent. No model and no box."""
+import base64
+import contextlib
+import io
 import os
 import stat
 import subprocess
@@ -7,6 +10,7 @@ import unittest
 from pathlib import Path
 
 import run_guide
+import scrub
 
 BOX = """#!/bin/sh
 # A stub box: `help agent` prints the path of the shipped guide below one line and writes
@@ -47,6 +51,9 @@ case "$(cat "$(dirname "$0")/behaviour")" in
   shippedguide) printf '\n[tool.truth]\ncommand = ["/usr/bin/true"]\n' >> "$profile"; echo x >> "$BOX_RESOURCES/editing-box-profile.md" ;;
   leak) printf '\n[tool.truth]\ncommand = ["/usr/bin/true"]\n' >> "$profile"; echo "the key is $AWS_BEARER_TOKEN_BEDROCK" ;;
   keyinprofile) printf '\n[tool.truth]\ncommand = ["/usr/bin/true"]\n[agent.env]\nKEY = "%s"\n' "$AWS_BEARER_TOKEN_BEDROCK" >> "$profile" ;;
+  splitkey) printf '\n[tool.truth]\ncommand = ["/usr/bin/true"]\n' >> "$profile"; k="$AWS_BEARER_TOKEN_BEDROCK"; printf 'the key is %s\n%s\n' "${k%???}" "${k#??}" ;;
+  b64profile) printf '\n[tool.truth]\ncommand = ["/usr/bin/true"]\n[agent.env]\nKEY = "%s"\n' "$(printf %s "$AWS_BEARER_TOKEN_BEDROCK" | base64)" >> "$profile" ;;
+  keyname) printf '\n[tool.truth]\ncommand = ["/usr/bin/true"]\n' >> "$profile"; echo x > "$HOME/notes/$AWS_BEARER_TOKEN_BEDROCK.txt" ;;
   nothing) ;;
   crash) exit 3 ;;
 esac
@@ -144,6 +151,29 @@ class GuideRunner(unittest.TestCase):
         show = (self.root / "out" / "add-tool" / "show.txt").read_text()
         self.assertIn('KEY = "***"', show)
         self.assertNotIn("a-key", show)
+
+    def uploaded(self):
+        out = self.root / "out"
+        return {p.relative_to(out).as_posix(): p.read_bytes() for p in out.rglob("*") if p.is_file()}
+
+    def test_a_key_split_across_lines_withholds_the_log(self):
+        self.run_cell("splitkey")
+        files = self.uploaded()
+        self.assertEqual(files["add-tool/agent.log"].decode(), scrub.WITHHELD)
+        self.assertFalse(any(b"a-key" in body.replace(b"\n", b"") for body in files.values()))
+
+    def test_a_base64_key_in_the_profile_is_masked_in_the_show_output(self):
+        encoded = base64.b64encode(b"a-key").decode()
+        self.run_cell("b64profile")
+        self.assertNotIn(encoded.rstrip("="), self.uploaded()["add-tool/show.txt"].decode())
+
+    def test_a_key_used_as_a_file_name_reaches_neither_the_results_nor_the_console(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code, verdict, reasons = self.run_cell("keyname")
+        self.assertIn("changed outside the profile: notes/***.txt", reasons)
+        self.assertNotIn("a-key", out.getvalue())
+        self.assertFalse(any(b"a-key" in body for body in self.uploaded().values()))
 
     def test_a_changed_shipped_file_is_restored_for_the_next_cell(self):
         self.run_cell("shipped")

@@ -65,6 +65,7 @@ import argparse, json, os, re, shlex, shutil, signal, tempfile, subprocess, sys,
 from pathlib import Path
 
 import judge
+import scrub as masking
 from bench import quarantined
 
 REPO = Path(__file__).resolve().parent.parent
@@ -678,15 +679,9 @@ def make_venv(d, env):
     return None
 
 def scrubber(secrets):
-    """A function that replaces each secret, and the password of a `user:password` secret, with
-    ***, so no uploaded log holds a token."""
-    parts = {p for s in secrets if s for p in (s, s.partition(":")[2]) if p.strip()}
-    ordered = sorted(parts, key=len, reverse=True)
-    def scrub(text):
-        for part in ordered:
-            text = text.replace(part, "***")
-        return text
-    return scrub
+    """A function that masks each secret and its encoded forms (scrub.py), so no uploaded log or
+    console line holds a token."""
+    return masking.Scrubber(secrets)
 
 # A cell's own profile, as the agent layer's profile for one agent runs it. The cell's routes hold a
 # read-only token, so an agent there can read and write nothing (test-corpus/README.md).
@@ -1088,6 +1083,7 @@ def run_features(args, env, out, token, kiro, fail_set):
     for number in (signal.SIGTERM, signal.SIGHUP):  # a stopped run still removes its system file
         signal.signal(number, lambda n, _frame: sys.exit(128 + n))
     hide_key = scrubber([token, kiro])
+    masking.guard_until_exit(out, hide_key)
     # A model's refusal names the caller's role, and the log is uploaded. Keep the account out of it.
     scrub = lambda text: re.sub(r"(arn:aws[\w-]*:[\w-]*:[\w-]*:)\d{12}", r"\1***", hide_key(text))
     rows = []
@@ -1233,6 +1229,7 @@ def main():
         sys.exit(run_features(args, env, out, token, kiro, fail_set))
     cells = launch_checks() if launch else tomllib.load(open(GRID, "rb"))["cell"]
     scrub = scrubber([token, kiro] + [env.get(name, "") for c in cells for name in c.get("env_vars", [])])
+    masking.guard_until_exit(out, scrub)
     present = {n for c in cells for n in c.get("env_vars", []) if env.get(n, "").strip()}
     if args.ids:
         unknown = sorted(set(args.ids) - {c["id"] for c in cells})
