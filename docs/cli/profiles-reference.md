@@ -487,7 +487,7 @@ destinations = ["cdn.example.com"]
   it was imported, keys included, and the `no automatic MCP declaration` line for the server says
   so. One case differs: an entry whose `env` sets a variable that a [secret source](plugins.md)
   passes to its program as a credential, or holds your value of one, loses its `env` too. It keeps
-  its command, and the line for the server has no such note. An entry whose arguments hold your value of one loses its arguments, whether or not your table matches it, so the agent can't pass that value to a server. The same name alone is not enough. So keep the entry's program name and arguments the same
+  its command, and the line for the server has no such note. An entry whose arguments hold your value of one loses its arguments, whether or not your table matches it, so the agent can't pass that value to a server. A remote entry loses each setting that holds your value of one, such as `headers`, and a remote entry whose `url` holds it isn't imported. The same name alone is not enough. So keep the entry's program name and arguments the same
   as your table's, and after you change them, update the entry and follow the
   [refresh steps](troubleshooting.md#box-lists-an-mcp-server-but-my-agent-doesnt-show-it).
 - `destinations` adds hosts that the agent can reach for that server, and the server keeps its own

@@ -402,7 +402,7 @@ scheme. Put it on the route in the profile, and name the agent's variable in `se
 plugin's `[run] command` is `${{ inputs.<name> }}` for its `program` input, which `[options]` can set to
 another path, and one argument holds `{ref}`. A profile file that runs by its path holds no `[secret-source.<scheme>]`, and in `[options]` it sets no plugin's `program` input, and a plugin's other input only when it is a `bool` or the plugin lists its `values`: use a plugin in `~/.strands/box/plugins/<name>/`, the program on `PATH`, or a profile in `~/.strands/box/profiles/<name>/`. Such a file lists no plugin whose `[inputs]` or `[run] command` reads `${{ profile }}` or `${{ profile.file }}`, which there name that file and its folder: write a fixed path in the plugin. A plugin's `[run] command` and its own `[inputs]` read only the plugin's inputs, and no
 pack and no second plugin declares one of them. A `[secret-source.<scheme>]` in the profile reads no input: write its
-program's full path and each other value of `command`. No source reads `${{ root }}` or `${{ tool.<name>.root }}`. Keep a source's program, its `#!` interpreter, and each full path in its `command`, a folder and a file that is not there yet included, outside the project, `~/.strands/box`, and every write grant, and pass no folder that holds a write grant. A source takes no `when`. No input or `env` entry of a pack or the profile reads a variable that a plugin lists in `[protect] env`, or that a profile's source lists in `pass-secret-env`. An imported MCP server that reads one, or holds your value of one in its `env` or an argument, is
+program's full path and each other value of `command`. No source reads `${{ root }}` or `${{ tool.<name>.root }}`. Keep a source's program, its `#!` interpreter, and each full path in its `command`, a folder and a file that is not there yet included, outside the project, `~/.strands/box`, and every write grant, and pass no folder that holds a write grant. A source takes no `when`. No input or `env` entry of a pack or the profile reads a variable that a plugin lists in `[protect] env`, or that a profile's source lists in `pass-secret-env`. An imported MCP server that reads one, or holds your value of one in its `env`, an argument, or a setting of a remote server, such as a header or its `url`, is
 left out. A `[[storage.files]]` row whose `source` is, holds, or lies in a path that a plugin's
 `[protect] paths` names, or that a profile's source lists in `reads` or `deny`, fails.
 Neither file sets run-owned `name`, `box_dir`, `workspace`, `policy`, or `[telemetry.records]`.
@@ -1142,12 +1142,12 @@ configuration. Arguments retain variable references. When a final stdio declarat
 local entry's executable filename and arguments, the entry gets the bare filename and omits `env`
 and variable-name forwarding fields, whatever directory its command named. It also omits them when its `env`, as written, holds the
 operator's value of a variable that a secret source's `pass-secret-env` entry covers, a prefix entry
-such as `OP_SESSION_*` included, or when its `env` sets such a variable. An entry whose argument, as written, holds such a value loses its `args`, even when a final stdio declaration matches it, and its server is left out. A matching server name
+such as `OP_SESSION_*` included, or when its `env` sets such a variable. An entry whose argument, as written, holds such a value loses its `args`, even when a final stdio declaration matches it, and its server is left out. A remote entry loses each field that, as written, holds such a value, and one whose `url` holds it is not imported; its server is left out, and so is a remote server whose key variable holds such a value. A matching server name
 or partial wildcard overlap is insufficient. Other entries retain their environment fields
 without host variable expansion, so literal keys in those fields remain visible to the agent, and
 the skip line says so when a profile table with `type` replaces the entry. A saved import keeps the
 fields it was written with until the operator refreshes it.
-Remote entries retain plain headers and variable references. Import copies no other host settings
+Other remote entries retain plain headers and variable references. Import copies no other host settings
 and grants no permissions.
 
 Local command collisions compare the executable's filename and arguments. Different installation
