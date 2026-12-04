@@ -146,6 +146,12 @@ The box CLI under `crates/cli/` is not frozen.
 [crates/cli/AGENTS.md](crates/cli/AGENTS.md#the-cli-is-not-interface-frozen) states what it
 must not break.
 
+## Preview the review queue
+
+The `Review queue` workflow checks open pull requests for a pending human review, a mergeable revision, and passing required checks. Changes to the collector or its workflows run a read-only preview. The preview logs ready pull request numbers. It does not send the report to an external service.
+
+To run the same preview locally, sign in to the GitHub CLI with read access to this repository and run `python3 scripts/collect_review_queue.py /tmp/box-review-queue.json`.
+
 ## Reporting a problem
 
 Open an issue on this repository. For a suspected security problem, read
