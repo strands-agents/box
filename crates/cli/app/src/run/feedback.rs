@@ -128,16 +128,15 @@ fn heading(draft: &Value, now: SystemTime) -> String {
         .join(" · ")
 }
 
-/// The address `endpoint` spells, when reports may go to it: `https` anywhere, `http` only on this
-/// machine, and no user name or password.
+/// The address `endpoint` spells, when reports may go to it: `https` anywhere, or plain `http` to a
+/// loopback IP address, and no user name or password.
 fn allowed_endpoint(endpoint: &str) -> Option<reqwest::Url> {
     let url = reqwest::Url::parse(endpoint).ok()?;
-    let allowed = match url.scheme() {
-        "https" => url.host_str().is_some(),
-        "http" => matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost")),
-        _ => false,
-    };
-    (allowed && url.username().is_empty() && url.password().is_none()).then_some(url)
+    let https = url.scheme() == "https"
+        && url.host_str().is_some()
+        && url.username().is_empty()
+        && url.password().is_none();
+    (https || strands_box_cli_telemetry::is_loopback_http(&url)).then_some(url)
 }
 
 impl Launcher {
@@ -450,7 +449,7 @@ impl Launcher {
         })?;
         allowed_endpoint(&endpoint).ok_or_else(|| {
             failed(format!(
-                "{ENDPOINT} must be an https address, or an http address on this machine, with no user name or password"
+                "{ENDPOINT} must be an https address, or http to a loopback IP such as 127.0.0.1, with no user name or password"
             ))
         })
     }
@@ -472,6 +471,9 @@ impl Launcher {
         let response = client
             .user_agent(format!("box/{}", crate::telemetry::VERSION))
             .timeout(Duration::from_secs(10))
+            .connect_timeout(Duration::from_secs(10))
+            // A report is posted once: a second attempt could store it twice.
+            .retry(reqwest::retry::never())
             // The operator approved one address, so a redirect is an answer, never a second request.
             .redirect(reqwest::redirect::Policy::none())
             .build()

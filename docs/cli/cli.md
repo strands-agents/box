@@ -654,7 +654,7 @@ file there asks for them: allow it `~/.strands/box`, and the guide's folder if t
 | Variable | What it does |
 | --- | --- |
 | `BOX_HOME` | Use another folder in place of `~/.strands/box`, such as to try `box` with no profiles. It takes a full path, and an empty value counts as not set. Without it, `box` refuses a link at `~/.strands` or `~/.strands/box`. Only `installation.toml` and `packages/` stay in `~/.strands/box` ([Where Box keeps its files](files.md)). |
-| `BOX_FEEDBACK_ENDPOINT` | The address [`box feedback send`](#box-feedback) posts a report to: an `https` URL, or an `http` URL on this machine, with no user name or password in it. Without it, `send` stops. |
+| `BOX_FEEDBACK_ENDPOINT` | The address [`box feedback send`](#box-feedback) posts a report to: an `https` URL, or an `http` URL to a loopback IP address such as `127.0.0.1`, with no user name or password in it. Without it, `send` stops. |
 | `BOX_TELEMETRY`, `DO_NOT_TRACK` | Turn usage telemetry off for one shell, with `BOX_TELEMETRY=0` or `DO_NOT_TRACK=1`. |
 | `BOX_TEST_TELEMETRY_ENDPOINT` | Developer capture: send usage telemetry to an HTTP URL with a literal loopback address and no credentials. Invalid values, including empty or non-UTF-8 values, disable delivery. Consent still applies. See [local capture](../dev/manual-testing.md#check-telemetry-delivery). |
 | `NO_COLOR` | Turn off color in the output of `box`. |

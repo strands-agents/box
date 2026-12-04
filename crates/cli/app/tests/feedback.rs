@@ -444,6 +444,21 @@ fn send_refuses_without_a_terminal_an_address_or_a_safe_address() {
 }
 
 #[test]
+fn a_plain_address_is_a_loopback_address_and_never_a_name() {
+    let home = Home::with(&["first"]);
+    // The answer is no, so a check that stops refusing an address still sends nothing to it.
+    let (ok, _, error) = home.send("1", Some("http://localhost/box/feedback"), "n\n");
+    assert!(!ok && error.contains("must be an https address"), "{error}");
+    let (ok, said, error) = home.send("1", Some("http://127.0.0.2:9/box/feedback"), "n\n");
+    assert!(ok, "{error}");
+    assert!(
+        said.contains("Send this report to http://127.0.0.2:9/box/feedback? [y/N]"),
+        "{said}"
+    );
+    assert!(home.draft(1).exists());
+}
+
+#[test]
 fn send_refuses_when_its_output_is_not_a_terminal() {
     let home = Home::with(&["first"]);
     let (endpoint, _bodies) = receiver(202, r#"{"id":"7c1e"}"#);
@@ -845,7 +860,7 @@ fn an_edit_writes_the_home_folder_as_a_tilde() {
 #[test]
 fn a_report_to_this_machine_does_not_go_through_a_proxy() {
     // A URL's scheme is the same in either case.
-    for spelling in ["http://localhost", "HTTP://localhost"] {
+    for spelling in ["http://127.0.0.1", "HTTP://127.0.0.1"] {
         let home = Home::with(&["first"]);
         let proxy = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         proxy.set_nonblocking(true).unwrap();
