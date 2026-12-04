@@ -438,6 +438,7 @@ Other facts in those events remain available until normal history pruning remove
 | Variant | Records |
 |---|---|
 | `Connect` | `host`, `port`, `address`, `connected` |
+| `Unresolved` | `host`, `port`, always as a `net:connect` error |
 | `Http` | `host`, `port`, `method`, `path`, `delivery`, `status`, `intercepted`, `websocket` |
 | `ShellRun` | `command`, `program`, `args`, `cwd`, `status` |
 | `ShellSpawn` | the same, plus `program_path` |

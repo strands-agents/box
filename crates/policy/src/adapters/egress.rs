@@ -812,12 +812,7 @@ impl LocalPolicyEffectPermit {
                     &self.governed,
                     &self.principal,
                     request_id,
-                    &Outcome::Connect {
-                        host,
-                        port: *port,
-                        address: None,
-                        connected: false,
-                    },
+                    &Outcome::Unresolved { host, port: *port },
                 )
             }
             (
@@ -834,7 +829,7 @@ impl LocalPolicyEffectPermit {
                 &Outcome::Connect {
                     host,
                     port: *port,
-                    address: Some(*address),
+                    address: *address,
                     // False only for a connect that definitely failed. An
                     // indeterminate outcome may have opened the socket, so it stays
                     // a `response` and a rule capping connects still counts it.

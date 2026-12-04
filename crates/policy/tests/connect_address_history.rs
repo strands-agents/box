@@ -113,7 +113,7 @@ fn record(policy: &PolicyEngine, request_id: &RequestId, address: IpAddr, connec
             &Outcome::Connect {
                 host: HOST,
                 port: 443,
-                address: Some(SocketAddr::new(address, 443)),
+                address: SocketAddr::new(address, 443),
                 connected,
             },
         )

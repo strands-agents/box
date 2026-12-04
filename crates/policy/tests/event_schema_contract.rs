@@ -126,7 +126,7 @@ fn every_public_producer_populates_the_reserved_fields_declared_by_its_schema() 
             Outcome::Connect {
                 host: "api.example.com",
                 port: 443,
-                address: Some(SocketAddr::new(ip, 443)),
+                address: SocketAddr::new(ip, 443),
                 connected,
             },
             &mut identifiers,
