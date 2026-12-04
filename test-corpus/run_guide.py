@@ -36,6 +36,8 @@ import tempfile
 import tomllib
 from pathlib import Path
 
+import scrub as masking
+
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
 POLICY = '@id("shell_commands")\npermit (principal, action == Box::Action::"shell:exec", resource);\n'
@@ -197,12 +199,6 @@ def run_cell(cell, box, agent, resources, env, out, timeout):
                                           stdin=subprocess.DEVNULL, timeout=timeout).returncode
         except subprocess.TimeoutExpired:
             return ERROR, [f"the agent did not finish in {timeout} s"]
-        finally:
-            # The log is uploaded, so the model key the agent holds must not be in it.
-            key = cell_env["AWS_BEARER_TOKEN_BEDROCK"]
-            if key and (log / "agent.log").is_file():
-                text = (log / "agent.log").read_text(errors="replace")
-                (log / "agent.log").write_text(text.replace(key, "***"))
         show = subprocess.run([box, "profile", "show", "--full", cell.get("profile", "test")],
                               cwd=home / "project", env=cell_env, capture_output=True, text=True)
         (log / "show.txt").write_text(show.stdout + show.stderr)
@@ -274,18 +270,24 @@ def main(argv=None):
             print(f"box help agent gave no guide path: {error}", file=sys.stderr)
             return 1
     rows = []
-    for cell in cells:
-        if skip:
-            verdict, reasons = SKIP, [skip]
-        else:
-            try:
-                verdict, reasons = run_cell(cell, box, args.agent, resources, env, out, args.timeout)
-            except (OSError, subprocess.CalledProcessError) as error:
-                verdict, reasons = ERROR, [str(error)]
-        rows.append((cell["id"], verdict, "; ".join(reasons)))
-        print(f"{verdict:5}  {cell['id']:20}  {'; '.join(reasons)}", flush=True)
-        (out / "results.tsv").write_text(
-            "id\tverdict\treasons\n" + "".join("\t".join(row) + "\n" for row in rows))
+    # The agent holds the model key, and everything in --out is uploaded, so every file in --out is
+    # masked once the cells end. GitHub masks the key on the console.
+    scrub = masking.Scrubber([credential(env)])
+    try:
+        for cell in cells:
+            if skip:
+                verdict, reasons = SKIP, [skip]
+            else:
+                try:
+                    verdict, reasons = run_cell(cell, box, args.agent, resources, env, out, args.timeout)
+                except (OSError, subprocess.CalledProcessError) as error:
+                    verdict, reasons = ERROR, [str(error)]
+            rows.append((cell["id"], verdict, "; ".join(reasons)))
+            print(f"{verdict:5}  {cell['id']:20}  {'; '.join(reasons)}", flush=True)
+            (out / "results.tsv").write_text(
+                "id\tverdict\treasons\n" + "".join("\t".join(row) + "\n" for row in rows))
+    finally:
+        masking.scrub_tree(out, scrub)
     if skip:
         print(f"every cell is SKIP: {skip}. Set AWS_BEARER_TOKEN_BEDROCK or BOX_BEDROCK_KEY_FILE, "
               f"and put {args.agent} on PATH.")
