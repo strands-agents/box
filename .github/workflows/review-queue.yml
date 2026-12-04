@@ -1,0 +1,52 @@
+name: Review queue
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/review-queue*.yml
+      - scripts/collect_review_queue.py
+      - scripts/test_collect_review_queue.py
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  preview:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+      statuses: read
+      actions: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Test review queue collection
+        run: python3 -m unittest discover -s scripts -p test_collect_review_queue.py
+      - name: Preview ready pull requests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/collect_review_queue.py "$RUNNER_TEMP/review-queue.json"
+
+  deliver:
+    if: >-
+      github.repository == 'strands-agents/box' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
+      (vars.BOX_REVIEW_MODE == 'preview' || vars.BOX_REVIEW_MODE == 'publish')
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+      statuses: read
+      actions: read
+      id-token: write
+    uses: ./.github/workflows/review-queue-delivery.yml
+    secrets:
+      role: ${{ secrets.BOX_REVIEW_ROLE_ARN }}
+      publisher: ${{ secrets.BOX_REVIEW_PUBLISHER_ARN }}

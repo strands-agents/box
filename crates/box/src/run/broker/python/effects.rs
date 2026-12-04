@@ -420,38 +420,39 @@ fn perform(call: &OsFunctionCall, path: &Path) -> (FsResult, ExtFunctionResult) 
             },
             Err(error) => (FsResult::Failed, io_exception(&error).into()),
         },
-        OsFunctionCall::WriteText(args) => match write(&held, args.data.as_bytes()) {
-            Ok(()) => (
-                FsResult::Completed,
-                ExtFunctionResult::Return(MontyObject::int(
-                    args.data.as_str().len().try_into().unwrap_or(i64::MAX),
-                )),
-            ),
-            Err(error) => (FsResult::Indeterminate, io_exception(&error).into()),
-        },
+        OsFunctionCall::WriteText(args) => put(&held, WRITE_FLAGS, args.data.as_bytes()),
         // `open()` returns a handle, which is a *value*: path, mode, position. The
         // interpreter's file methods suspend again for each read or write, so handing one
         OsFunctionCall::Open(args) => {
-            // Existence checked here rather than trusted, so a read of a missing file raises
-            // where CPython raises instead of at the first method call.
-            if args.mode.create() || held.stat().is_ok() {
-                (
+            // The open-time effect is the host's: `"w"` empties the file, `"w"` and `"a"` create a
+            // missing one, and a read of a missing file raises here, as in CPython.
+            let opened = if args.mode.truncate() {
+                held.open(libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC)
+                    .map(drop)
+            } else if args.mode.create() {
+                held.open(libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT)
+                    .map(drop)
+            } else {
+                held.stat().map(drop)
+            };
+            match opened {
+                Ok(()) => (
                     FsResult::DescriptorIssued,
                     ExtFunctionResult::Return(MontyObject::file_handle(MontyFileHandle {
                         path: args.path.as_str().to_string(),
                         mode: args.mode,
                         position: 0,
                     })),
-                )
-            } else {
-                (
+                ),
+                Err(error) if args.mode.create() => (FsResult::Failed, io_exception(&error).into()),
+                Err(_) => (
                     FsResult::Failed,
                     io_exception(&io::Error::new(
                         io::ErrorKind::NotFound,
                         format!("{}: no such file or directory", args.path.as_str()),
                     ))
                     .into(),
-                )
+                ),
             }
         }
         OsFunctionCall::Exists(_) => (
@@ -496,19 +497,9 @@ fn perform(call: &OsFunctionCall, path: &Path) -> (FsResult, ExtFunctionResult) 
             ),
             Err(error) => (FsResult::Failed, io_exception(&error).into()),
         },
-        OsFunctionCall::WriteBytes(args) => match write(&held, &args.data) {
-            Ok(()) => (
-                FsResult::Completed,
-                ExtFunctionResult::Return(MontyObject::int(
-                    args.data.len().try_into().unwrap_or(i64::MAX),
-                )),
-            ),
-            Err(error) => (FsResult::Indeterminate, io_exception(&error).into()),
-        },
-        // Append opens with `O_APPEND`, never truncating — `O_CREAT` matches CPython's
-        // `"a"`/`"ab"`, which make a missing file.
-        OsFunctionCall::AppendText(args) => append(&held, args.data.as_bytes()),
-        OsFunctionCall::AppendBytes(args) => append(&held, &args.data),
+        OsFunctionCall::WriteBytes(args) => put(&held, WRITE_FLAGS, &args.data),
+        OsFunctionCall::AppendText(args) => put(&held, APPEND_FLAGS, args.data.as_bytes()),
+        OsFunctionCall::AppendBytes(args) => put(&held, APPEND_FLAGS, &args.data),
         // Enumeration returns entry NAMES only — never a resolved host path.
         OsFunctionCall::Iterdir(_) => match held.entry_names() {
             Ok(names) => (
@@ -603,15 +594,17 @@ fn normalized_stat(metadata: &libc::stat) -> MontyObject {
     )
 }
 
+/// How a write opens the leaf: create it if absent and truncate it, as CPython `"w"`/`"wb"` do.
+const WRITE_FLAGS: libc::c_int = libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC;
+
+/// How an append opens the leaf: `O_APPEND` and never truncating, with `O_CREAT` to make a
+/// missing file, as CPython `"a"` and `"ab"` do.
+const APPEND_FLAGS: libc::c_int = libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT;
+
 fn read(held: &HeldPath) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     held.open(libc::O_RDONLY)?.read_to_end(&mut bytes)?;
     Ok(bytes)
-}
-
-fn write(held: &HeldPath, data: &[u8]) -> io::Result<()> {
-    held.open(libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC)?
-        .write_all(data)
 }
 
 pub(super) fn io_exception(error: &io::Error) -> MontyException {
@@ -625,17 +618,25 @@ fn record(permit: ScriptPermit<'_>, result: FsResult) {
     }
 }
 
-/// Append `data` to the leaf, creating it if absent and never truncating (CPython `"a"`/`"ab"`).
-fn append(held: &HeldPath, data: &[u8]) -> (FsResult, ExtFunctionResult) {
-    let outcome = held
-        .open(libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT)
-        .and_then(|mut file| file.write_all(data).map(|()| data.len()));
-    match outcome {
-        Ok(written) => (
+/// Open the leaf with `flags` and write all of `data`, and say how the write ended.
+///
+/// **A failure to open is `Failed`, and a failure after the open is `Indeterminate`.** EISDIR,
+/// ENOENT and EACCES fail at the open, so nothing happened, and the Shell records the same
+/// failure as an `::error`. A rule keyed on the event kind must read both doors alike, because
+/// the workload picks the door. Once the descriptor is issued, `O_TRUNC` has emptied the file or
+/// `O_APPEND` may have taken part of `data`, so a failed `write_all` left it in an unknown state.
+/// Every write and append goes through here, so this is the one place the rule is written. The
+/// success value is the byte length of `data`, which is what each of the four calls returns.
+fn put(held: &HeldPath, flags: libc::c_int, data: &[u8]) -> (FsResult, ExtFunctionResult) {
+    let mut file = match held.open(flags) {
+        Ok(file) => file,
+        Err(error) => return (FsResult::Failed, io_exception(&error).into()),
+    };
+    match file.write_all(data) {
+        Ok(()) => (
             FsResult::Completed,
-            ExtFunctionResult::Return(MontyObject::int(written.try_into().unwrap_or(i64::MAX))),
+            ExtFunctionResult::Return(MontyObject::int(data.len().try_into().unwrap_or(i64::MAX))),
         ),
-        // A partial append leaves the file in an unknown state, so the write is `Indeterminate`.
         Err(error) => (FsResult::Indeterminate, io_exception(&error).into()),
     }
 }
@@ -1412,6 +1413,67 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(home(&root).join("log.txt")).expect("read back"),
             "one\ntwo\n"
+        );
+    }
+
+    fn open_in(mode: monty_types::FileMode, name: &str, reach: &Reach) {
+        let policy = permissive();
+        admit_and_perform(
+            &interceptor(&policy),
+            OsFunctionCall::Open(monty_types::OpenCallArgs {
+                path: MontyPath::new(name.to_string()),
+                mode,
+            }),
+            reach,
+        )
+        .expect("a permitted open is performed");
+    }
+
+    /// `open(p, "w")` and `open(p, "wb")` empty an existing file before any write.
+    #[test]
+    fn an_open_for_writing_truncates_an_existing_file() {
+        for binary in [false, true] {
+            let (root, reach) = fixture();
+            std::fs::write(home(&root).join("notes.txt"), "old\n").expect("seed the file");
+
+            open_in(monty_types::FileMode::Write(binary), "notes.txt", &reach);
+
+            assert_eq!(
+                std::fs::read(home(&root).join("notes.txt")).expect("read back"),
+                b""
+            );
+        }
+    }
+
+    /// `open(p, "w")` and `open(p, "a")` create a missing file with no write.
+    #[test]
+    fn an_open_for_writing_or_appending_creates_a_missing_file() {
+        for mode in [
+            monty_types::FileMode::Write(false),
+            monty_types::FileMode::Append(false),
+        ] {
+            let (root, reach) = fixture();
+
+            open_in(mode, "fresh.txt", &reach);
+
+            assert_eq!(
+                std::fs::read(home(&root).join("fresh.txt")).expect("the file was created"),
+                b""
+            );
+        }
+    }
+
+    /// `open(p, "a")` keeps the contents of an existing file.
+    #[test]
+    fn an_open_for_appending_keeps_an_existing_file() {
+        let (root, reach) = fixture();
+        std::fs::write(home(&root).join("log.txt"), "one\n").expect("seed the file");
+
+        open_in(monty_types::FileMode::Append(false), "log.txt", &reach);
+
+        assert_eq!(
+            std::fs::read_to_string(home(&root).join("log.txt")).expect("read back"),
+            "one\n"
         );
     }
 
@@ -2886,8 +2948,9 @@ forbid(principal, action == Box::Action::"fs:delete", resource);
     }
 
     // The recorded `FsResult` is what a temporal rule later reads (`output.result`), so pin the
-    // outcome `perform` reports per arm directly — reads and a rename fail as `Failed`, a partial
-    // write as `Indeterminate` (matching the `WriteText` arm), and success as `Completed`.
+    // outcome `perform` reports per arm directly: reads, a rename, and a write or append that
+    // fails to open are `Failed`; a write that fails after the descriptor was issued is
+    // `Indeterminate`; success is `Completed`.
 
     /// A read that cannot complete records `Failed`.
     #[test]
@@ -2905,30 +2968,38 @@ forbid(principal, action == Box::Action::"fs:delete", resource);
         assert_eq!(result, FsResult::Failed);
     }
 
-    /// A write whose I/O fails records `Indeterminate` — a partial write leaves an unknown state.
+    /// A write that cannot open its target records `Failed`, whichever arm made it.
+    ///
+    /// A directory target fails at the open (EISDIR), so nothing was written and the Shell door
+    /// records the same failure as an `::error`.
     #[test]
-    fn a_failed_write_records_indeterminate() {
+    fn a_write_that_fails_to_open_records_failed() {
         let dir = tempfile::tempdir().expect("a scratch dir");
-        // Writing to a directory path fails, deterministically.
         let target = dir
             .path()
             .canonicalize()
             .expect("the scratch dir resolves")
             .join("a_directory");
         std::fs::create_dir(&target).expect("the directory");
-        let (result, _) = perform(
-            &OsFunctionCall::WriteBytes(PathBytesDataArgs {
-                path: MontyPath::new(target.to_string_lossy().into_owned()),
+        let path = MontyPath::new(target.to_string_lossy().into_owned());
+        for call in [
+            OsFunctionCall::WriteBytes(PathBytesDataArgs {
+                path: path.clone(),
                 data: vec![1, 2, 3],
             }),
-            &target,
-        );
-        assert_eq!(result, FsResult::Indeterminate);
+            OsFunctionCall::WriteText(PathStringDataArgs {
+                path,
+                data: "abc".to_string(),
+            }),
+        ] {
+            let (result, _) = perform(&call, &target);
+            assert_eq!(result, FsResult::Failed, "{}", call.name());
+        }
     }
 
-    /// A failed append records `Indeterminate` for the same reason a failed write does.
+    /// An append that cannot open its target records `Failed`, for the same reason.
     #[test]
-    fn a_failed_append_records_indeterminate() {
+    fn an_append_that_fails_to_open_records_failed() {
         let dir = tempfile::tempdir().expect("a scratch dir");
         let target = dir
             .path()
@@ -2943,7 +3014,139 @@ forbid(principal, action == Box::Action::"fs:delete", resource);
             }),
             &target,
         );
-        assert_eq!(result, FsResult::Indeterminate);
+        assert_eq!(result, FsResult::Failed);
+    }
+
+    /// A write or append that fails after the descriptor was issued records `Indeterminate`.
+    ///
+    /// `/dev/full` opens, then refuses every byte with ENOSPC. `O_TRUNC` has already run by then,
+    /// so a write can leave a truncated file, and "nothing happened" would be false.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_write_that_fails_after_the_open_records_indeterminate() {
+        let target = std::path::Path::new("/dev/full");
+        let path = MontyPath::new(target.to_string_lossy().into_owned());
+        for call in [
+            OsFunctionCall::WriteBytes(PathBytesDataArgs {
+                path: path.clone(),
+                data: vec![1, 2, 3],
+            }),
+            OsFunctionCall::WriteText(PathStringDataArgs {
+                path: path.clone(),
+                data: "abc".to_string(),
+            }),
+            OsFunctionCall::AppendBytes(PathBytesDataArgs {
+                path,
+                data: vec![1],
+            }),
+        ] {
+            let (result, _) = perform(&call, target);
+            assert_eq!(result, FsResult::Indeterminate, "{}", call.name());
+        }
+    }
+
+    /// **One failed write is one event kind through either door.** A rule keyed on `::error`
+    /// guards a path against a probe whichever interpreter the workload picks; before this, the
+    /// Shell recorded `error` and Monty recorded `response`, so the rule held on one door only.
+    #[test]
+    fn a_failed_write_trips_an_error_keyed_rule_through_either_door() {
+        const TRIPWIRE: &str = r#"permit(principal, action, resource);
+forbid(principal, action == Box::Action::"fs:write", resource)
+when temporal { formerly within 3600s ( Box::Action::"fs:write"::error{ input.path: _ } ) };"#;
+
+        for door in ["python", "shell"] {
+            let (root, reach) = fixture();
+            let home = home(&root);
+            let policy = Arc::new(open_policy(vec![Policy {
+                origin: PathBuf::from("door-parity.dw"),
+                text: TRIPWIRE.to_string(),
+            }]));
+            std::fs::create_dir(home.join("a_directory")).expect("the directory");
+            let python = interceptor(&policy);
+            let write_to = |name: &str| {
+                admit_and_perform(
+                    &python,
+                    OsFunctionCall::WriteText(PathStringDataArgs {
+                        path: MontyPath::new(home.join(name).to_string_lossy().into_owned()),
+                        data: "x".to_string(),
+                    }),
+                    &reach,
+                )
+            };
+            write_to("control.txt").expect("no failure is in history, so a write is permitted");
+
+            match door {
+                "python" => {
+                    let failed = write_to("a_directory").expect("the write is admitted");
+                    assert!(
+                        !matches!(failed, ExtFunctionResult::Return(_)),
+                        "a write onto a directory fails"
+                    );
+                }
+                _ => {
+                    let source = home.to_string_lossy().into_owned();
+                    let filesystem = Arc::new(
+                        box_shell::Filesystem::serving(
+                            crate::run::broker::shell::shell_filesystem().expect("a filesystem"),
+                            &[(source.as_str(), "/work")],
+                        )
+                        .expect("a filesystem"),
+                    );
+                    let adapter = policy::ShellPolicyInterceptor::into_handle(
+                        Arc::clone(&policy),
+                        Principal::agent(),
+                        GovernedBox::assigned("codex"),
+                    );
+                    let mut shell = box_shell::ShellKernel::over(filesystem, adapter).shell();
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("a runtime");
+                    let output = tokio::task::LocalSet::new().block_on(&runtime, async {
+                        shell.run("echo x > /work/a_directory").await
+                    });
+                    assert_ne!(output.status, 0, "{}", output.stderr);
+                }
+            }
+
+            let refusal = write_to("after.txt").expect_err(&format!(
+                "a failed {door} write must trip the error-keyed rule"
+            ));
+            assert_eq!(refusal.exc_type(), ExcType::PermissionError, "{door}");
+        }
+    }
+
+    /// An open for writing that cannot open its path records `Failed` and raises at the open.
+    #[test]
+    fn a_failed_open_for_writing_records_failed() {
+        let dir = tempfile::tempdir().expect("a scratch dir");
+        let target = dir
+            .path()
+            .canonicalize()
+            .expect("the scratch dir resolves")
+            .join("a_directory");
+        std::fs::create_dir(&target).expect("the directory");
+        for mode in [
+            monty_types::FileMode::Write(false),
+            monty_types::FileMode::Append(false),
+        ] {
+            let (result, returned) = perform(
+                &OsFunctionCall::Open(monty_types::OpenCallArgs {
+                    path: MontyPath::new(target.to_string_lossy().into_owned()),
+                    mode,
+                }),
+                &target,
+            );
+            assert_eq!(result, FsResult::Failed);
+            let ExtFunctionResult::Error(exception) = returned else {
+                panic!("a failed open raises");
+            };
+            assert_eq!(
+                exception,
+                io_exception(&io::Error::from_raw_os_error(libc::EISDIR)),
+                "{mode:?}"
+            );
+        }
     }
 
     /// A successful read and a successful write both record `Completed`.

@@ -29,7 +29,7 @@ pub use boundary::{
 pub use capability::{CapabilitySet, CredentialCapability, is_bindable_host, normalize_host};
 pub use effect::{
     EffectAttempt, EffectInterceptor, EffectOutcome, EffectPermit, McpFrame, McpListReply,
-    ReplyObserver,
+    McpSource, ReplyObserver,
 };
 pub(crate) use error::PROXY_FAILURE_VALUE;
 pub use error::{PROXY_ORIGIN_HEADER, PROXY_ORIGIN_VALUE, ProxyError, Result};

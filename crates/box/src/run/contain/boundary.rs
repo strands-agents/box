@@ -18,7 +18,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::error::{BoxError, ConfigError, TrampolineError};
 use crate::record::config::filesystem::{self, DirectGrant, DirectReach, FilesystemContext};
-use crate::record::config::process::ProcessSpec;
+use crate::record::config::process::{MachTable, ProcessSpec};
 use crate::record::config::{AuthoritySource, ProcessTables, Record};
 use crate::record::layout::{BoxRoot, disk_identity, lies_within, respelled_under};
 use crate::run::contain::executable;
@@ -767,6 +767,7 @@ impl Boundary {
         if spec.file_watching {
             containment = containment.allow_file_watching();
         }
+        containment = spec.mach.grant(containment)?;
 
         // **Every refusal the grants need, applied before the grants themselves.** macOS renders
         // these after every allow and Linux overmounts them empty, so each subtracts from the grant
@@ -893,6 +894,7 @@ impl Boundary {
             broad_exec,
             file_attributes: cfg!(target_os = "macos") && stored.file_attributes,
             file_watching: cfg!(target_os = "macos") && spec.file_watching,
+            mach: cfg!(target_os = "macos").then_some(&spec.mach),
             native_egress: launch.egress == EgressMode::Native,
             native_filesystem_policy: spec
                 .native_filesystem_policy
@@ -1070,6 +1072,8 @@ struct DisclosureInputs<'a> {
     broad_exec: bool,
     file_attributes: bool,
     file_watching: bool,
+    /// The Mach table to state, on macOS only, because Linux ignores it.
+    mach: Option<&'a MachTable>,
     native_egress: bool,
     native_filesystem_policy: bool,
 }
@@ -1084,6 +1088,25 @@ pub(crate) fn file_watching_disclosure(table: &str) -> String {
          write restrictions still apply, except that a root process can delete any volume's \
          event history"
     )
+}
+
+/// The Mach services a `table` may register and look up, or `None` when it names none; `B0215`.
+pub(crate) fn mach_disclosure(table: &str, mach: &MachTable) -> Option<String> {
+    if mach.is_empty() {
+        return None;
+    }
+    let mut lines = vec![format!("{table} Mach services:")];
+    lines.extend(
+        mach.register
+            .iter()
+            .map(|name| format!("  register    {name}")),
+    );
+    lines.extend(
+        mach.lookup
+            .iter()
+            .map(|name| format!("  lookup      {name}")),
+    );
+    Some(lines.join("\n"))
 }
 
 /// The selected sources and the whole-directory contract, including on-demand servers.
@@ -1190,6 +1213,9 @@ fn disclosure(inputs: &DisclosureInputs<'_>) -> Vec<DisclosureMessage> {
     }
     if inputs.file_watching {
         messages.push((Kind::Coded(Code::B0206), file_watching_disclosure(table)));
+    }
+    if let Some(text) = inputs.mach.and_then(|mach| mach_disclosure(table, mach)) {
+        messages.push((Kind::Coded(Code::B0215), text));
     }
     if inputs.native_egress {
         let arguments = if table.starts_with("[tool.") {
@@ -2284,6 +2310,7 @@ mod tests {
         fn spec(&self) -> ProcessSpec {
             ProcessSpec {
                 file_watching: false,
+                mach: Default::default(),
                 native_filesystem_policy: None,
                 command: vec!["/bin/sh".to_string(), "-c".to_string()],
                 workspace: Some(self.path("project")),
@@ -3605,6 +3632,47 @@ mod tests {
                     enabled && cfg!(target_os = "macos"),
                     "{table}: {}",
                     boundary.disclosure()
+                );
+            }
+        }
+    }
+
+    /// **A leaf's Mach names reach its own containment config, and are disclosed only where they
+    /// render.** A leaf without a `mach` table carries no Mach grant on the wire.
+    #[test]
+    fn mach_names_reach_the_leaf_config_and_are_disclosed_on_macos() {
+        let fixture = Fixture::new();
+        for table in ["[tool.browser]", "[mcp.browser]"] {
+            for selected in [false, true] {
+                let mut spec = fixture.spec();
+                if selected {
+                    spec.mach.register = vec!["org.chromium.*".into()];
+                    spec.mach.lookup = vec!["org.example.Exact".into()];
+                }
+                let boundary =
+                    fixture.translate_full(&spec, table, RuntimeReach::Leaf, EgressMode::Gateway);
+                let config: serde_json::Value =
+                    serde_json::from_str(&boundary.containment_config_text()).expect("config JSON");
+                if selected {
+                    assert_eq!(
+                        config["mach_register"],
+                        serde_json::json!(["org.chromium.*"])
+                    );
+                    assert_eq!(
+                        config["mach_lookup"],
+                        serde_json::json!(["org.example.Exact"])
+                    );
+                } else {
+                    assert!(config.get("mach_register").is_none(), "{table}");
+                    assert!(config.get("mach_lookup").is_none(), "{table}");
+                }
+                let disclosed = boundary.disclosure();
+                assert_eq!(
+                    disclosed.contains(&format!("{table} Mach services:"))
+                        && disclosed.contains("  register    org.chromium.*")
+                        && disclosed.contains("  lookup      org.example.Exact"),
+                    selected && cfg!(target_os = "macos"),
+                    "{table}: {disclosed}"
                 );
             }
         }

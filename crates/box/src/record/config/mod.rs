@@ -417,6 +417,13 @@ pub(crate) struct RunContract {
 }
 
 impl RunContract {
+    /// Inspect feature selection without creating Box state or accepting a run contract.
+    #[cfg(all(target_os = "linux", feature = "native-filesystem-policy"))]
+    pub(crate) fn native_selection(path: &Path) -> Result<bool, BoxError> {
+        let (source, text) = AuthoritySource::read(path, "configuration")?;
+        Ok(ConfigFile::parse(&text, source.path())?.uses_native_filesystem())
+    }
+
     /// Read the selected configuration and settle the agent's workspace against `invocation`.
     pub(crate) fn read(path: &Path, invocation: &Path) -> Result<Self, BoxError> {
         let (source, text) = AuthoritySource::read(path, "configuration")?;
@@ -857,9 +864,12 @@ const MOUNTS_RECORD_VERSION: u32 = 42;
 /// The record version of a record whose egress or remote MCP secret names a `secret.type`, so an
 /// older build refuses the box rather than signing a token route's reference as AWS.
 const SECRET_TYPE_RECORD_VERSION: u32 = 43;
+/// The record version of a record whose process declares a `mach` table, so an older build refuses
+/// the box rather than resuming it with those Mach services refused.
+const MACH_RECORD_VERSION: u32 = 44;
 /// The record version of a record that sets `limits.processes` or `limits.memory`, so an older build
 /// refuses the box rather than resuming it with its workload uncapped.
-const RESOURCE_LIMITS_RECORD_VERSION: u32 = 44;
+const RESOURCE_LIMITS_RECORD_VERSION: u32 = 45;
 
 /// Experimental mechanisms require explicit operator selection.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -931,6 +941,8 @@ fn record_version<'a>(
     let ingress = agent.is_some_and(|agent| !agent.ingress.is_empty());
     if limits.has_resource_limits() {
         RESOURCE_LIMITS_RECORD_VERSION
+    } else if specs.clone().any(|spec| !spec.mach.is_empty()) {
+        MACH_RECORD_VERSION
     } else if secret_type {
         SECRET_TYPE_RECORD_VERSION
     } else if specs
@@ -1283,6 +1295,7 @@ impl Record {
             LOG_ONLY_RECORD_VERSION,
             MOUNTS_RECORD_VERSION,
             SECRET_TYPE_RECORD_VERSION,
+            MACH_RECORD_VERSION,
             RESOURCE_LIMITS_RECORD_VERSION,
         ]
         .contains(&stamped.version)
@@ -2291,6 +2304,7 @@ mod tests {
     fn agent(command: &[&str]) -> ProcessSpec {
         ProcessSpec {
             file_watching: false,
+            mach: Default::default(),
             native_filesystem_policy: None,
             command: command.iter().map(|word| (*word).to_string()).collect(),
             workspace: None,
@@ -2438,6 +2452,58 @@ native-filesystem-policy = false
         let remote = "name = \"watcher\"\nbox_dir = \"/var/lib/boxes/watcher\"\n\
                       [mcp.remote]\ntype = \"http\"\ndestinations = [\"example.com\"]\n\
                       file-watching = false\n";
+        assert!(
+            toml::from_str::<ConfigFile>(remote).is_err(),
+            "a remote MCP server refuses the key"
+        );
+    }
+
+    /// **A `mach` table is stored per leaf and needs its record version.** A tool or stdio MCP
+    /// server stores only its own names, a record holding one refuses an older version, the agent
+    /// refuses the table, and a remote MCP server refuses the key.
+    #[test]
+    fn a_mach_table_is_versioned_and_stored_per_leaf() {
+        let mach = "register = [\"org.chromium.Chromium.MachPortRendezvousServer.*\"]\n\
+                    lookup = [\"org.chromium.Chromium.MachPortRendezvousServer.*\"]\n";
+        for table in ["tool.browser", "mcp.browser"] {
+            let transport = if table.starts_with("mcp.") {
+                "type = \"stdio\"\n"
+            } else {
+                ""
+            };
+            let body = format!(
+                "[{table}]\n{transport}command = [\"browser\"]\n[{table}.mach]\n{mach}\
+                 [tool.other]\ncommand = [\"other\"]\n"
+            );
+            let mut stored = pinned_record(&body);
+            let selected = match table {
+                "tool.browser" => &stored.tool["browser"],
+                _ => &stored.contained_mcp["browser"].spec,
+            };
+            assert_eq!(
+                selected.mach.register,
+                ["org.chromium.Chromium.MachPortRendezvousServer.*"]
+            );
+            assert_eq!(selected.mach.lookup, selected.mach.register);
+            assert!(stored.tool["other"].mach.is_empty());
+            assert_eq!(stored.version, MACH_RECORD_VERSION, "{body}");
+            let text = stored.to_toml().unwrap();
+            assert_eq!(
+                Record::parse(&text, Path::new("record.toml")).unwrap(),
+                stored
+            );
+            stored.version = SECRET_TYPE_RECORD_VERSION;
+            assert!(matches!(
+                Record::parse(&stored.to_toml().unwrap(), Path::new("record.toml")),
+                Err(ConfigError::RecordVersion {
+                    expected: MACH_RECORD_VERSION,
+                    ..
+                })
+            ));
+        }
+        let remote = "name = \"browser\"\nbox_dir = \"/var/lib/boxes/browser\"\n\
+                      [mcp.remote]\ntype = \"http\"\ndestinations = [\"example.com\"]\n\
+                      [mcp.remote.mach]\nlookup = [\"org.example.Service\"]\n";
         assert!(
             toml::from_str::<ConfigFile>(remote).is_err(),
             "a remote MCP server refuses the key"
@@ -5581,7 +5647,7 @@ command = ["mcp-server-fetch"]
         ));
     }
 
-    /// **A resource cap needs record version 44**, so an older build refuses the box rather than
+    /// **A resource cap needs record version 45**, so an older build refuses the box rather than
     /// resuming it with its workload uncapped.
     #[cfg(target_os = "linux")]
     #[test]
@@ -5593,7 +5659,7 @@ command = ["mcp-server-fetch"]
         ] {
             let stored = pinned_record(limits);
             assert_eq!(stored.version, RESOURCE_LIMITS_RECORD_VERSION, "{limits}");
-            assert_eq!(RESOURCE_LIMITS_RECORD_VERSION, 44);
+            assert_eq!(RESOURCE_LIMITS_RECORD_VERSION, 45);
             let text = stored.to_toml().unwrap();
             assert_eq!(
                 Record::parse(&text, Path::new("record.toml"))

@@ -78,6 +78,7 @@ codes! {
     P0101 => policy warning, "home patterns after a wildcard", "A `like` pattern names the operator's home after a wildcard, so the load cannot judge what it reaches.";
     P0102 => policy warning, "programs spelled as a path", "A `program` literal holds a path separator, so it matches only that spelling of the program.";
     P0103 => policy warning, "temporal permits that may be inert", "A permit's temporal clause sits beside another permit for the same principal and action, so its budget may never apply.";
+    P0104 => policy warning, "patterns rooted above the home", "A `like` pattern starts with `/` and can match the operator's home only in its absolute spelling, so the rule may leave the home out.";
     // Policy: decisions.
     P0201 => policy warning, "policy evaluation failures", "A rule errored while it decided a request, so the request was denied.";
     P0202 => policy warning, "requests policy could not check", "Policy could not check a request, so it was denied as an internal fault.";
@@ -103,7 +104,7 @@ codes! {
     B0109 => strands_box error, "MCP servers that could not be prepared", "A declared MCP server could not be prepared, so the box did not start.";
     B0110 => strands_box error, "egress gateway failures", "The egress gateway or its relay failed, so the box did not start or stopped.";
     B0111 => strands_box error, "broker socket failures", "The socket the box's interpreters reach could not be served.";
-    B0112 => strands_box error, "refused library callbacks", "The library caller's `on_ready` callback returned an error, so the box did not start its workload.";
+    B0112 => strands_box error, "refused library callbacks", "The library caller's `on_ready` callback returned an error or changed native filesystem policy from off to on after startup preparation, so the box did not start its workload.";
     B0113 => strands_box error, "secret source failures", "A secret source program failed to read a secret, so the box did not start.";
     B0114 => strands_box error, "agents that are not installed", "The program that `[agent] command` names is not installed, so the box did not start.";
     B0115 => strands_box error, "granted paths that do not exist", "A path the box grants does not exist, or is a file where a directory was expected or the reverse, so the box did not start.";
@@ -130,7 +131,8 @@ codes! {
     B0212 => strands_box warning, "replaceable programs", "A process's write grant reaches the program it runs, so the process can replace that program.";
     B0213 => strands_box note, "log-only mode disclosures", "The policy runs in log-only mode, so each denial is recorded and the action goes ahead.";
     B0214 => strands_box warning, "untyped credsd routes", "A credsd route names no secret.type, so it signs with AWS credentials.";
-    B0215 => strands_box note, "resource limit disclosures", "The box's workload runs under the process and memory caps that `[limits]` sets.";
+    B0215 => strands_box note, "Mach service disclosures", "A process may register or look up these macOS Mach services, with no policy decision over their messages, and a name it registers is unavailable to host programs.";
+    B0216 => strands_box note, "resource limit disclosures", "The box's workload runs under the process and memory caps that `[limits]` sets.";
     // Box: lifecycle.
     B0301 => strands_box note, "box state changes", "The box was created, opened, or refreshed.";
     B0302 => strands_box note, "workload starts", "The box starts its workload.";

@@ -233,7 +233,7 @@ fn a_fork_bomb_stops_at_the_process_limit_and_the_trusted_process_keeps_working(
         "the trusted process keeps working and returns the workload's own status: {text}"
     );
     assert!(
-        text.contains("note[B0215]") && text.contains("processes 32, memory 1G"),
+        text.contains("note[B0216]") && text.contains("processes 32, memory 1G"),
         "startup discloses the process limit: {text}"
     );
     assert!(
@@ -552,7 +552,7 @@ fn without_a_limit_the_box_creates_no_cgroup() {
         format!("cgroup={}", own_cgroup("self")),
         "the workload shares its caller's cgroup"
     );
-    assert!(!text.contains("B0215"), "nothing to disclose: {text}");
+    assert!(!text.contains("B0216"), "nothing to disclose: {text}");
 }
 
 /// macOS has no per-tree cap, so either key refuses the box there.
