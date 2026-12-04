@@ -97,7 +97,7 @@ To see how it all fits together, read [How Box works](docs/cli/how-box-works.md)
   agent `Run box help agent and follow it to create a profile.`
 - [Troubleshooting](docs/cli/troubleshooting.md): what an error means, and how to fix it.
 - [Command reference](docs/cli/cli.md): every command and flag.
-- [Versioning and compatibility](docs/dev/releases.md#choose-a-version) explains which changes require you to update your code, commands, or configuration.
+- [Versioning and compatibility](VERSIONING.md) explains what major, minor, and patch releases mean for Box upgrades.
 - [Limitations](docs/cli/limitations.md): what a box doesn't protect you from. Read this before you
   trust a run with work that matters.
 - [Design guide](docs/design/README.md): how Box works inside, and why.

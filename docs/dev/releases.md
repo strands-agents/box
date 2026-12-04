@@ -13,33 +13,12 @@ The [CLI macOS release guide](macos-release-cli.md) describes the CLI's package,
 
 ## Choose a version
 
-Box Core and the `box` CLI share a release number. Compare both products with the previous stable release.
-Use the highest version increment that any change requires.
+Use the [Box versioning policy](../../VERSIONING.md) to choose the next `major.minor.patch` version for both products.
+Compare the changes since the latest stable tag. For a breaking change, put `!` before the colon in the pull request title, as in `feat(cli)!: remove a flag`.
+The squash merge preserves the title on `main`.
 
-| What changes for users? | Before 1.0 | From 1.0 onward |
-|---|---|---|
-| A fix preserves documented usage, or only the implementation changes. | Patch (`0.4.0` → `0.4.1`) | Patch (`1.2.0` → `1.2.1`) |
-| Box adds a compatible feature or deprecates a supported interface that still works. | Patch (`0.4.0` → `0.4.1`) | Minor (`1.2.0` → `1.3.0`) |
-| An upgrade breaks a supported interface. | Minor (`0.4.0` → `0.5.0`) | Major (`1.2.0` → `2.0.0`) |
-
-Maintainers decide when Box is ready for `1.0.0`.
-
-### What counts as a breaking change?
-
-A change breaks compatibility if a documented use stops working or changes a result users could rely on.
-Examples include renaming a CLI flag, removing a `box.toml` key, changing the meaning of a policy rule,
-or requiring an existing client to take a new step before Box accepts a request.
-A bug fix that restores documented behavior can ship in a patch.
-
-For Rust applications, the supported library interface consists of the public items exposed by
-[`strands-box`](../../crates/box/README.md#use-box-as-a-rust-library), including types it re-exports.
-For example, adding a required argument to `strands_box::run` would break callers.
-Other workspace crates, including `strands-box-egress-gateway`, are implementation details for release versioning.
-Changing a type that only the gateway exports can ship in a patch if documented Box behavior stays the same.
-Contributors still follow the [review rules for changes to component interfaces](../../CONTRIBUTING.md#strands-box-is-interface-frozen).
-
-Mark a breaking change with `!` in the pull request title or a `BREAKING CHANGE:` footer in the commit.
-In the release notes, name the affected users, explain what they will observe, and show how to upgrade.
+Before publication, review the merged changes and prepare an upgrade note for each breaking change.
+Name the affected users, what changes for them, and the steps they need to take.
 
 ### Release tags and platforms
 
@@ -108,6 +87,7 @@ Real releases require macOS signing and signed-package verification, including r
 Box Core's signing job and the CLI's signing job both run in the protected `macos-signing` environment, which only `main` can use.
 Approve the signing environment when requested, then approve `release-gate` after the checks pass.
 The workflow creates the tag and publishes the verified bundle from that run.
+For a breaking release, edit the published release on GitHub and add the prepared upgrade notes above the generated installation instructions.
 A new run rebuilds the package. Keep the hashes from the publication run.
 
 By default, every release publishes these files, with the selected tag in place of `<tag>`:
