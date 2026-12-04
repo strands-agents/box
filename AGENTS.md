@@ -44,7 +44,9 @@ retirements, read [its contract](docs/dev/site-manifest.md).
 ## Foundational premises
 
 - Policy is the only authorizer; absent policy denies. Credential bindings grant no authority,
-  and capabilities return edits or refusals, never allows. Deny-only floors stay beneath policy.
+  and capabilities return edits or refusals, never allows. Deny-only floors stay beneath policy,
+  except that a `permit` naming a path inside a credential store, with no wildcard above the store,
+  lifts the Shell and Monty credential floor for that path; Box discloses each such rule.
 - Compose the workload environment; never inherit it. Harden the trusted process, which holds
   only its own box's plaintext secrets.
 - One `run` owns one box directory and one policy engine. Shell, Python, and egress share its

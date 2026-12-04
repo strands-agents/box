@@ -76,6 +76,8 @@ pub(crate) struct DogwoodEngine {
     request_scope: Arc<()>,
     rule_ids: HashMap<PolicyToken, RuleId>,
     request_schema: RequestSchema,
+    /// The paths the installed permits name.
+    path_permits: Vec<crate::spelling::PathPermit>,
     /// Outcome events the history refused, recorded before the next decision.
     pending_outcomes: Mutex<Vec<EventBuilder>>,
     #[cfg(test)]
@@ -369,6 +371,7 @@ impl DogwoodEngine {
                 rule_ids: rule_ids(&engine),
                 engine: Mutex::new(engine),
                 request_scope: Arc::new(()),
+                path_permits: effective_schema.path_permits.clone(),
                 request_schema: effective_schema.into(),
                 pending_outcomes: Mutex::new(Vec::new()),
                 #[cfg(test)]
@@ -426,6 +429,7 @@ impl DogwoodEngine {
             engine: Mutex::new(engine),
             request_scope: Arc::new(()),
             request_schema,
+            path_permits: Vec::new(),
             pending_outcomes: Mutex::new(Vec::new()),
             #[cfg(test)]
             fixed_clock: None,
@@ -537,8 +541,14 @@ impl DogwoodEngine {
         reconcile_staged_policy_set(&mut engine, canonical_policies, installed_schema)?;
         self.rule_ids = rule_ids(&engine);
         drop(engine);
+        self.path_permits = request_schema.path_permits.clone();
         self.request_schema = request_schema.into();
         Ok(())
+    }
+
+    /// The paths the installed permits name.
+    pub(crate) fn path_permits(&self) -> &[crate::spelling::PathPermit] {
+        &self.path_permits
     }
 
     /// The canonical statement of each stored rule.
@@ -587,6 +597,7 @@ impl DogwoodEngine {
             rule_ids: rule_ids(&engine),
             engine: Mutex::new(engine),
             request_scope: Arc::new(()),
+            path_permits: effective_schema.path_permits.clone(),
             request_schema: effective_schema.into(),
             pending_outcomes: Mutex::new(Vec::new()),
             fixed_clock: None,
@@ -629,6 +640,7 @@ impl DogwoodEngine {
             rule_ids: rule_ids(&engine),
             engine: Mutex::new(engine),
             request_scope: Arc::new(()),
+            path_permits: effective_schema.path_permits.clone(),
             request_schema: effective_schema.into(),
             pending_outcomes: Mutex::new(Vec::new()),
             fixed_clock: Some(now),
@@ -1462,6 +1474,8 @@ pub(crate) fn check_against(
         return Err(Refused::new(error, findings));
     }
 
+    let mut effective_schema = effective_schema;
+    effective_schema.path_permits = crate::spelling::path_permits(lowered.as_cedar());
     let warnings =
         crate::spelling::judge_naming(lowered.as_cedar(), operator, &|cedar_policy_id| {
             rule_ref(&lowered, cedar_policy_id, positions)
