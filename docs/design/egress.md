@@ -7,7 +7,7 @@ this route unless the operator enables the network exception described below.
 
 | The gateway | What it does |
 |---|---|
-| Requests policy decisions | `net:connect` for each destination before DNS and again for each address it connects to; `http:request` for each request; `mcp:call` for MCP requests whose host matches a configured HTTP MCP server, except the protocol methods that pass without an MCP decision. |
+| Requests policy decisions | `net:connect` for each destination before DNS and again for each address it connects to; `http:request` for each request, or `websocket:connect` for a WebSocket handshake; `mcp:call` for MCP requests whose host matches a configured HTTP MCP server, except the protocol methods that pass without an MCP decision. |
 | Adds | The secret an `[egress.<name>]` route binds to the destination. |
 | Removes | A copy of that secret from the response, before the process sees it. |
 
@@ -143,7 +143,8 @@ Once a pinned address answers, the gateway acknowledges the `CONNECT` and comple
 handshake with a certificate for that host, signed by the box's certificate authority. Every
 `CONNECT` is intercepted, and the request inside must name the same host as the `CONNECT`.
 
-Policy decides `http:request` for every request. It sees the host, the port, the method, the path,
+Policy decides `http:request` for every request except a WebSocket handshake, which
+[WebSocket](#websocket) describes. It sees the host, the port, the method, the path,
 the body size, and whether the request came inside a `CONNECT`. The gateway puts the path in one
 canonical form first. It decodes percent-escapes only for unreserved characters, leaving `%2F`
 encoded. It removes `.` and `..` segments and omits the query from the policy path.
@@ -155,12 +156,48 @@ own query. Credential edits can add or remove query parameters. Removing the las
 an originally nonempty query still removes the delimiter.
 
 After `http:request` permits the request, the gateway opens TLS to the server. It verifies the
-server's certificate against a compiled-in set of public root certificates, then forwards the
-request. Each connection carries one request.
+server's certificate against a compiled-in set of public root certificates and the roots the host
+trusts, then forwards the request. Each connection carries one request.
+
+The host's roots are read once, when the gateway starts, by `rustls-native-certs`. On macOS that is
+the keychain's trusted roots, including an administrator's TLS-inspection root. On Linux it is the
+system bundle that `openssl-probe` finds. When `box run` has `SSL_CERT_FILE` or `SSL_CERT_DIR` set,
+only the paths they name are read, on either platform. A certificate that does not parse as a root
+is skipped. Startup prints how many roots were added. The roots are not the per-run CA the workload
+trusts, and they grant no reach: policy still decides every destination. A writable grant in any
+table that reaches a path `SSL_CERT_FILE` or `SSL_CERT_DIR` names, or an entry of a named directory
+or a link's target, stops the box at startup
+([why](./decisions.md#the-gateway-trusts-the-hosts-roots-and-no-grant-writes-them)). The Shell and
+Python refuse, whatever policy permits, a change to those paths, to a hard link to one of their
+files, and to a directory that holds them. A `box.toml` grant over a hard link elsewhere to a root
+file is not judged.
 
 A request the gateway refuses gets a 403 with the header `x-strands-box-egress: refused`, and a body
 that says why. A `net:connect` refusal of a `CONNECT` arrives before the `200`, so the client never
-starts TLS. A policy refusal of a request to an HTTP MCP server gets a JSON-RPC error body.
+starts TLS. A policy refusal of a request to an HTTP MCP server gets a JSON-RPC error body. A
+request inside a `CONNECT` that the gateway can't read gets a 400 with the same header.
+
+A request the gateway doesn't refuse but can't complete gets a 502 with the header
+`x-strands-box-egress: failed`, and a body that says why. The header says that the gateway wrote
+the response. It doesn't say whether the request reached the server.
+
+### WebSocket
+
+A WebSocket handshake inside a `CONNECT` is one `websocket:connect`, in place of `http:request`. The
+gateway answers 400 to a handshake that isn't an HTTP/1.1 `GET` with `Connection: upgrade`,
+`Sec-WebSocket-Version: 13`, one `Sec-WebSocket-Key`, and no body. It answers 403 to a plain HTTP handshake, before any
+decision, and to a handshake to an HTTP MCP server. It adds the credential to
+the handshake and redacts the credential in the `101`, as for any request. It answers 502 to a
+`101` that doesn't name `websocket` as its `Upgrade` or doesn't carry the `Sec-WebSocket-Accept`
+for the handshake's key. It also answers 502 to a reply to a handshake that has no body framing,
+because the upstream connection stays open after a handshake.
+
+After the `101`, the gateway copies bytes both ways, unchanged, on every host, and asks policy
+nothing more. It doesn't read WebSocket frames, so it doesn't redact a credential in a message. A
+server refuses a key in its handshake reply. The gateway assumes that a server that has accepted the
+key doesn't send it back, and a server that copies request headers into a message breaks that. When
+one side closes, the gateway closes its write to the other side. After 300 seconds with no byte on
+either leg, it ends both connections.
 
 ### Cloud instance metadata
 
@@ -170,6 +207,25 @@ before the request leaves, but a name that resolves to one reaches policy. A pol
 needs two `forbid` rules on `net:connect`: one for the metadata hostnames `metadata.google.internal`
 and `metadata.azure.internal`, and one for the metadata addresses `169.254.*`, `fd00:ec2::254`,
 Azure WireServer `168.63.129.16`, Alibaba Cloud `100.100.100.200`, and the IPv6 link-local range.
+
+### A service on the operator's machine
+
+Inside a box, `localhost` is the box's own loopback, and `NO_PROXY` keeps it local. The reserved
+name `host.box.internal` is the surrounding OS's loopback; it isn't in `NO_PROXY`, so it reaches the
+gateway. The gateway decides `net:connect` on the name, maps it to `127.0.0.1` with no DNS lookup,
+decides the address (`ip4 = "127.0.0.1"`), and dials it from its own process. So a loopback `ip4`
+forbid also refuses the name, and a backend on the name still wins over the map. Shell `curl` and
+Monty `fetch()` don't refuse the name, so policy decides their requests too. See
+[`host.box.internal` names the surrounding OS's
+loopback](decisions.md#host-box-internal-names-the-surrounding-oss-loopback).
+
+Only `http://` works in practice: on `https://` the gateway checks the local service's
+certificate for `host.box.internal` against its trusted roots, which a local service seldom passes.
+Under a containerized Box, the name is the container's loopback.
+
+The gateway also refuses, before policy, a dial to its own listening address in any local spelling,
+because it would connect to itself. See [the gateway never dials its own
+listener](decisions.md#the-gateway-never-dials-its-own-listener).
 
 ## How responses reach the workload
 
@@ -181,6 +237,9 @@ Matches across chunk boundaries are redacted before delivery.
 
 HTTP MCP `tools/list` keeps bounded capture for each page and the existing schema-staging order
 ([runtime tool discovery](decisions.md#remote-tool-schemas-are-discovered-at-runtime-in-memory)).
+The gateway attaches the actual request's source identity and identifier to each captured page.
+The policy hook matches the response and keeps its catalog separate from other addresses and MCP
+sessions. See [separate HTTP catalog sources](mcp-discovery.md#separate-http-catalog-sources).
 The default 16 MiB cap still applies to requests and these catalog responses.
 
 For an HTTP MCP `tools/call`, the gateway asks the server for an uncompressed reply, and copies the
@@ -256,7 +315,7 @@ forward each request. The route specifies which credential to add and grants no 
 |---|---|---|
 | An environment variable | `env://NAME` | Reads `NAME` from the environment of `box run` once, at startup, and swaps it in for a placeholder |
 | An AWS profile | `aws://PROFILE` | Signs each request with SigV4, resolving the named profile through the AWS SDK |
-| The AWS default chain | `aws://` (no profile) | Signs each request with SigV4, from the AWS SDK default credential provider chain (the host's ambient identity), and warns on every signed request |
+| The AWS default chain | `aws://` (no profile) | Signs each request with SigV4, from the AWS SDK default credential provider chain (the host's ambient identity), with a [warning](../user/egress.md#credential-sources) |
 
 ### The placeholder swap
 
@@ -286,13 +345,16 @@ flowchart LR
    the process sent it, and the request goes out only if `http:request` permits it.
 5. On the response, the gateway replaces each copy of the real secret in the headers and the body
    with `[REDACTED]`. On a credentialed request, it asks the server for an uncompressed response and
-   refuses a compressed one, so that every copy of the secret can be found.
+   refuses a compressed one, so that every copy of the secret can be found. A WebSocket's messages
+   after its `101` pass unchanged, as [WebSocket](#websocket) describes.
 
 A placeholder sent anywhere else authenticates nothing. The gateway forwards it unchanged to a
 destination with no route. The random value reveals no real credential to the receiving server.
 
 The gateway adds a secret only over TLS. It refuses a plain HTTP request to a bound destination
-before it adds any credential. See [credentials require TLS](decisions.md#a-secret-rides-only-tls).
+before it adds any credential, except to `host.box.internal` when every matching route names it
+exactly, with a port that no `[[agent.ingress]]` entry uses, and no backend. See [credentials
+require TLS](decisions.md#a-secret-rides-only-tls).
 
 `secret.placement` selects a header, HTTP basic auth, or a query parameter for the secret. See
 [placement keys](../user/egress.md#placement), [the operator selects the credential
@@ -310,7 +372,7 @@ request, and the gateway replaces the signature.
 
 Both forms resolve through the AWS SDK: `aws://PROFILE` resolves only the named profile (never the
 ambient env keys or instance metadata, and a missing profile is refused), and a bare `aws://`
-resolves the default chain, the host's ambient identity, which the box warns about on every request.
+resolves the default chain, the host's ambient identity, with a [warning](../user/egress.md#credential-sources).
 The decision
 [Both aws:// forms resolve through the AWS SDK and share one risk](decisions.md#a-bare-aws-resolves-the-default-credential-chain)
 states both forms and the writable-`~/.aws` cost.

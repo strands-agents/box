@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use dogwood_language::{
     Decision as DogwoodDecision, Event, EventBuilder, LoweredPolicySet, PolicySchema,
@@ -16,7 +17,7 @@ use dogwood_language::{
 use dogwood_local_engine::Clock as DurableClock;
 use dogwood_local_engine::{
     DurableConfig, DurableError, DurableLog, DurableTemporalEngine, Outcome as DurableOutcome,
-    PolicyToken, Verb,
+    PolicyToken, Verb, Write,
 };
 
 use crate::check::{Finding, Refused, RuleRef, annotated_id};
@@ -74,15 +75,52 @@ pub(crate) struct DogwoodEngine {
     engine: Mutex<DurableTemporalEngine>,
     request_scope: Arc<()>,
     rule_ids: HashMap<PolicyToken, RuleId>,
-    request_schema: cedar_policy::Schema,
-    tool_actions: std::collections::HashSet<cedar_policy::EntityUid>,
-    tool_inputs: crate::mcp_input::ToolInputs,
+    request_schema: RequestSchema,
     /// The paths the installed permits name.
     path_permits: Vec<crate::spelling::PathPermit>,
     /// Outcome events the history refused, recorded before the next decision.
     pending_outcomes: Mutex<Vec<EventBuilder>>,
     #[cfg(test)]
     fixed_clock: Option<Arc<AtomicI64>>,
+}
+
+/// The validated request gate and tool input/output types for one schema selection.
+#[derive(Debug)]
+pub(crate) struct RequestSchema {
+    cedar: cedar_policy::Schema,
+    tool_actions: std::collections::HashSet<cedar_policy::EntityUid>,
+    tool_inputs: Arc<crate::mcp_input::ToolInputs>,
+}
+
+impl From<ActionSchema> for RequestSchema {
+    fn from(schema: ActionSchema) -> Self {
+        Self {
+            cedar: schema.cedar,
+            tool_actions: schema.tool_actions,
+            tool_inputs: Arc::new(schema.tool_inputs),
+        }
+    }
+}
+
+impl RequestSchema {
+    pub(crate) fn declares_tool_action(&self, action: &cedar_policy::EntityUid) -> bool {
+        self.tool_actions.contains(action)
+    }
+
+    /// Retains the selected output schema and conformed input until the reply arrives.
+    pub(crate) fn pending_tool_response(
+        &self,
+        request_id: RequestId,
+        identity: ActionIdentity,
+        input: Value,
+    ) -> crate::PendingToolResponse {
+        crate::PendingToolResponse {
+            request_id,
+            identity,
+            input,
+            output_schema: Arc::clone(&self.tool_inputs),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -101,19 +139,82 @@ impl DurableClock for FixedClock {
     }
 }
 
+/// Preserve the engine's clock-refusal category until periodic flush decides whether to retry.
+#[derive(Debug)]
+enum SubmissionError {
+    ClockSkew(String),
+    Other(String),
+}
+
+impl SubmissionError {
+    fn from_durable(error: DurableError) -> Self {
+        match error {
+            DurableError::Rejected(message) if is_clock_skew_refusal(&message) => {
+                Self::ClockSkew(message)
+            }
+            error => Self::Other(error.to_string()),
+        }
+    }
+}
+
+impl std::fmt::Display for SubmissionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ClockSkew(message) | Self::Other(message) => f.write_str(message),
+        }
+    }
+}
+
+/// Dogwood 1.1.2 has no separate clock-error variant: both clock skew and exhausted timestamps
+/// are `Rejected`. Recognize only its complete clock-skew diagnostic, including numeric bounds.
+/// Other rejections and storage errors must remain observable failures.
+fn is_clock_skew_refusal(message: &str) -> bool {
+    let Some(rest) = message.strip_prefix("durable timestamp ") else {
+        return false;
+    };
+    let Some((last, rest)) = rest.split_once(" is ") else {
+        return false;
+    };
+    let Some((skew, rest)) = rest.split_once(" ns ahead of the current clock ") else {
+        return false;
+    };
+    let Some((now, rest)) = rest.split_once(", exceeding the maximum allowed future skew of ")
+    else {
+        return false;
+    };
+    let Some(allowed) = rest
+        .strip_suffix(" ns; refusing the operation rather than issuing future-dated timestamps")
+    else {
+        return false;
+    };
+    let (Ok(last), Ok(skew), Ok(now), Ok(allowed)) = (
+        last.parse::<i64>(),
+        skew.parse::<i128>(),
+        now.parse::<i64>(),
+        allowed.parse::<i128>(),
+    ) else {
+        return false;
+    };
+    allowed >= 0 && skew == i128::from(last) - i128::from(now) && skew > allowed
+}
+
 /// Records every kept outcome event before the history closes.
 impl Drop for DogwoodEngine {
     fn drop(&mut self) {
         let mut pending = match self.pending_outcomes.get_mut() {
             Ok(pending) => std::mem::take(pending),
             Err(_) => {
-                eprintln!("policy: warn: pending outcome lock poisoned; kept outcomes are lost");
+                diagnostics::diag!(
+                    P0301,
+                    "pending outcome lock poisoned; kept outcomes are lost"
+                );
                 return;
             }
         };
         if let Err(error) = self.submit_pending(&mut pending) {
-            eprintln!(
-                "policy: warn: {} kept outcome(s) not recorded at shutdown: {error}",
+            diagnostics::diag!(
+                P0301,
+                "{} kept outcome(s) not recorded at shutdown: {error}",
                 pending.len()
             );
         }
@@ -147,6 +248,7 @@ fn recover_history(
     config: DurableConfig,
     interval: u64,
 ) -> Result<DurableTemporalEngine, DurableError> {
+    check_history_generation(&log)?;
     let summarized = log
         .get_snapshot()
         .map_err(|error| DurableError::Log(error.to_string()))?
@@ -157,6 +259,41 @@ fn recover_history(
         let _ = engine.checkpoint();
     }
     Ok(engine)
+}
+
+/// Box-owned compatibility generation for saved policy and event history.
+/// Bump only when recovery or policy/state identity changes make existing history
+/// incompatible. A compatible Dogwood package upgrade does not change this value.
+const HISTORY_GENERATION_KEY: &str = "box.dogwood.history-generation";
+const HISTORY_GENERATION: &[u8] = b"1";
+const SERVICE_SCHEMA_KEY: &str = "dogwood_server_service_schema";
+
+/// Accept current history or mark a store that has no saved policy or activity.
+fn check_history_generation(log: &DurableLog) -> Result<(), DurableError> {
+    let log_error = |error: dogwood_local_engine::LogError| DurableError::Log(error.to_string());
+    match log.get_meta(HISTORY_GENERATION_KEY).map_err(log_error)? {
+        Some(generation) if generation == HISTORY_GENERATION => Ok(()),
+        Some(_) => Err(DurableError::Log(
+            "unsupported Box history format; stop Box and start with a new Box directory; earlier activity will not carry over".to_owned(),
+        )),
+        None => {
+            if log.next_offset() != 0
+                || log.base_offset() != 0
+                || log.get_snapshot().map_err(log_error)?.is_some()
+                || log.get_meta(SERVICE_SCHEMA_KEY).map_err(log_error)?.is_some()
+            {
+                return Err(DurableError::Log(
+                    "existing history has no supported Box history format; stop Box and start with a new Box directory; earlier activity will not carry over".to_owned(),
+                ));
+            }
+            log.commit(&[Write::Meta {
+                key: HISTORY_GENERATION_KEY,
+                value: HISTORY_GENERATION,
+            }])
+            .map_err(log_error)?;
+            Ok(())
+        }
+    }
 }
 
 /// A path that names the open file itself, so no directory entry is resolved again.
@@ -234,10 +371,8 @@ impl DogwoodEngine {
                 rule_ids: rule_ids(&engine),
                 engine: Mutex::new(engine),
                 request_scope: Arc::new(()),
-                request_schema: effective_schema.cedar,
-                tool_actions: effective_schema.tool_actions,
-                tool_inputs: effective_schema.tool_inputs,
-                path_permits: effective_schema.path_permits,
+                path_permits: effective_schema.path_permits.clone(),
+                request_schema: effective_schema.into(),
                 pending_outcomes: Mutex::new(Vec::new()),
                 #[cfg(test)]
                 fixed_clock: None,
@@ -251,12 +386,7 @@ impl DogwoodEngine {
         let effective_schema = action_schema(&[])?;
         let engine = open_history(history, durable_config())
             .map_err(|error| PolicyStagingError::Durable(error.to_string()))?;
-        Self::from_staging_engine(
-            engine,
-            effective_schema.cedar,
-            effective_schema.tool_actions,
-            effective_schema.tool_inputs,
-        )
+        Self::from_staging_engine(engine, effective_schema.into())
     }
 
     pub(crate) fn open_for_staging_file(
@@ -269,12 +399,7 @@ impl DogwoodEngine {
         drop(history);
         let engine = recover_history(log, label, durable_config(), SNAPSHOT_INTERVAL)
             .map_err(|error| PolicyStagingError::Durable(error.to_string()))?;
-        Self::from_staging_engine(
-            engine,
-            effective_schema.cedar,
-            effective_schema.tool_actions,
-            effective_schema.tool_inputs,
-        )
+        Self::from_staging_engine(engine, effective_schema.into())
     }
 
     #[cfg(test)]
@@ -286,19 +411,12 @@ impl DogwoodEngine {
         let config = durable_config().with_fault_injector(faults);
         let engine = open_history(history, config)
             .map_err(|error| PolicyStagingError::Durable(error.to_string()))?;
-        Self::from_staging_engine(
-            engine,
-            effective_schema.cedar,
-            effective_schema.tool_actions,
-            effective_schema.tool_inputs,
-        )
+        Self::from_staging_engine(engine, effective_schema.into())
     }
 
     fn from_staging_engine(
         engine: DurableTemporalEngine,
-        request_schema: cedar_policy::Schema,
-        tool_actions: std::collections::HashSet<cedar_policy::EntityUid>,
-        tool_inputs: crate::mcp_input::ToolInputs,
+        request_schema: RequestSchema,
     ) -> Result<Self, PolicyStagingError> {
         if engine.has_policy() && engine.event_schema().as_deref() != Some(EVENTS_DWSCHEMA) {
             return Err(PolicyStagingError::Durable(
@@ -311,8 +429,6 @@ impl DogwoodEngine {
             engine: Mutex::new(engine),
             request_scope: Arc::new(()),
             request_schema,
-            tool_actions,
-            tool_inputs,
             path_permits: Vec::new(),
             pending_outcomes: Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -321,7 +437,23 @@ impl DogwoodEngine {
     }
 
     pub(crate) fn declares_tool_action(&self, action: &cedar_policy::EntityUid) -> bool {
-        self.tool_actions.contains(action)
+        self.request_schema.declares_tool_action(action)
+    }
+
+    pub(crate) fn request_schema(&self) -> &RequestSchema {
+        &self.request_schema
+    }
+
+    /// Retain the request's schema until its reply arrives, even if another source is selected.
+    #[cfg(test)]
+    pub(crate) fn pending_tool_response(
+        &self,
+        request_id: RequestId,
+        identity: ActionIdentity,
+        input: Value,
+    ) -> crate::PendingToolResponse {
+        self.request_schema
+            .pending_tool_response(request_id, identity, input)
     }
 
     /// Record the `::response` of one per-tool `tools/call`, with its request's `input` and `output.reply`.
@@ -335,6 +467,7 @@ impl DogwoodEngine {
             request_id,
             identity,
             input,
+            output_schema,
         } = response;
         self.verify_request_id(&request_id)?;
         let mut output = vec![(attr::REPLY, Value::String(reply.eid().to_string()))];
@@ -344,7 +477,7 @@ impl DogwoodEngine {
             && let Some(projected) = identity
                 .cedar_uid()
                 .ok()
-                .and_then(|action| self.tool_inputs.project_output(&action, structured))
+                .and_then(|action| output_schema.project_output(&action, structured))
         {
             output.push((attr::STRUCTURED, json_value(&projected)));
         }
@@ -359,7 +492,7 @@ impl DogwoodEngine {
 
     /// A tool call's arguments with each union member placed in its declared `typeChoice` record.
     fn conformed_arguments(
-        &self,
+        request_schema: &RequestSchema,
         request: ActionRequest<'_>,
         identity: &ActionIdentity,
     ) -> Result<Option<serde_json::Value>, PolicyError> {
@@ -370,7 +503,9 @@ impl DogwoodEngine {
         else {
             return Ok(None);
         };
-        self.tool_inputs.conform(&identity.cedar_uid()?, arguments)
+        request_schema
+            .tool_inputs
+            .conform(&identity.cedar_uid()?, arguments)
     }
 
     /// Parse, lower, and strict-validate sources against canonical plus MCP schemas.
@@ -406,10 +541,8 @@ impl DogwoodEngine {
         reconcile_staged_policy_set(&mut engine, canonical_policies, installed_schema)?;
         self.rule_ids = rule_ids(&engine);
         drop(engine);
-        self.request_schema = request_schema.cedar;
-        self.tool_actions = request_schema.tool_actions;
-        self.tool_inputs = request_schema.tool_inputs;
-        self.path_permits = request_schema.path_permits;
+        self.path_permits = request_schema.path_permits.clone();
+        self.request_schema = request_schema.into();
         Ok(())
     }
 
@@ -464,10 +597,8 @@ impl DogwoodEngine {
             rule_ids: rule_ids(&engine),
             engine: Mutex::new(engine),
             request_scope: Arc::new(()),
-            request_schema: effective_schema.cedar,
-            tool_actions: effective_schema.tool_actions,
-            tool_inputs: effective_schema.tool_inputs,
-            path_permits: effective_schema.path_permits,
+            path_permits: effective_schema.path_permits.clone(),
+            request_schema: effective_schema.into(),
             pending_outcomes: Mutex::new(Vec::new()),
             fixed_clock: None,
         })
@@ -509,10 +640,8 @@ impl DogwoodEngine {
             rule_ids: rule_ids(&engine),
             engine: Mutex::new(engine),
             request_scope: Arc::new(()),
-            request_schema: effective_schema.cedar,
-            tool_actions: effective_schema.tool_actions,
-            tool_inputs: effective_schema.tool_inputs,
-            path_permits: effective_schema.path_permits,
+            path_permits: effective_schema.path_permits.clone(),
+            request_schema: effective_schema.into(),
             pending_outcomes: Mutex::new(Vec::new()),
             fixed_clock: Some(now),
         })
@@ -553,22 +682,37 @@ impl DogwoodEngine {
         principal: &Principal,
         request: ActionRequest<'_>,
     ) -> (Decision, Option<RequestId>, Option<Value>) {
+        self.decide_recording_with_schema(governed, principal, request, &self.request_schema)
+    }
+
+    /// Records and decides through a selected request gate without changing the installed policy.
+    pub(crate) fn decide_recording_with_schema(
+        &self,
+        governed: &GovernedBox,
+        principal: &Principal,
+        request: ActionRequest<'_>,
+        request_schema: &RequestSchema,
+    ) -> (Decision, Option<RequestId>, Option<Value>) {
         let recorded = match self.pending_outcomes.lock() {
             Ok(mut pending) => self.submit_pending(&mut pending),
             Err(_) => Err("pending outcome lock poisoned".to_string()),
         };
         if let Err(error) = recorded {
-            eprintln!("policy: warn: an earlier outcome is not recorded yet: {error}; denying");
+            diagnostics::diag!(
+                P0202,
+                "an earlier outcome is not recorded yet: {error}; denying"
+            );
             return (Decision::internal_fault(), None, None);
         }
         let identity = request.identity();
-        let conformed_arguments = match self.conformed_arguments(request, &identity) {
-            Ok(arguments) => arguments,
-            Err(error) => {
-                eprintln!("policy: warn: {error}; denying");
-                return (Decision::internal_fault(), None, None);
-            }
-        };
+        let conformed_arguments =
+            match Self::conformed_arguments(request_schema, request, &identity) {
+                Ok(arguments) => arguments,
+                Err(error) => {
+                    diagnostics::diag!(P0202, "{error}; denying");
+                    return (Decision::internal_fault(), None, None);
+                }
+            };
         let conformed = conformed_arguments
             .as_ref()
             .and_then(|arguments| with_arguments(request, arguments));
@@ -589,20 +733,23 @@ impl DogwoodEngine {
         // builds each request through a schema-bound gate rather than restating the
         // principal/action pairings.
         let gate = match request {
-            ActionRequest::Request(request) => {
-                crate::schema::to_cedar_request(principal, request, &identity, &self.request_schema)
-                    .map(|_| ())
-            }
+            ActionRequest::Request(request) => crate::schema::to_cedar_request(
+                principal,
+                request,
+                &identity,
+                &request_schema.cedar,
+            )
+            .map(|_| ()),
             ActionRequest::Grammar(request) => crate::schema::to_cedar_input_request(
                 principal,
                 &identity,
                 request.input(),
-                &self.request_schema,
+                &request_schema.cedar,
             )
             .map(|_| ()),
         };
         if let Err(error) = gate {
-            eprintln!("policy: warn: {error}; denying");
+            diagnostics::diag!(P0202, "{error}; denying");
             return (Decision::internal_fault(), None, None);
         }
         // A tool call's `input` is built once, so its `::request` and `::response` carry one value.
@@ -644,7 +791,7 @@ impl DogwoodEngine {
                 tool_input,
             ),
             Err(error) => {
-                eprintln!("policy: warn: {error}; denying");
+                diagnostics::diag!(P0202, "{error}; denying");
                 (Decision::internal_fault(), None, None)
             }
         }
@@ -704,9 +851,17 @@ impl DogwoodEngine {
 
     /// Submit the refused outcome events in order, and stop at the first the history still refuses.
     fn submit_pending(&self, pending: &mut Vec<EventBuilder>) -> Result<(), String> {
+        self.submit_pending_classified(pending)
+            .map_err(|error| error.to_string())
+    }
+
+    fn submit_pending_classified(
+        &self,
+        pending: &mut Vec<EventBuilder>,
+    ) -> Result<(), SubmissionError> {
         while let Some(event) = pending.first() {
             let event = event.clone();
-            self.submit(|_| event)?;
+            self.submit_classified(|_| event)?;
             pending.remove(0);
         }
         Ok(())
@@ -722,22 +877,91 @@ impl DogwoodEngine {
         }
     }
 
+    pub(crate) fn set_periodic_history(
+        &self,
+        max_events: u32,
+        max_interval: Duration,
+    ) -> Result<(), PolicyError> {
+        self.engine
+            .lock()
+            .map_err(|_| {
+                PolicyError::Evaluation("dogwood durable engine lock poisoned".to_string())
+            })?
+            .set_durability(dogwood_local_engine::Durability::Periodic {
+                max_events,
+                max_interval,
+            })
+            .map_err(|error| PolicyError::Evaluation(error.to_string()))
+    }
+
+    pub(crate) fn flush_history(&self) -> Result<(), PolicyError> {
+        self.flush_history_mode(false)
+    }
+
+    pub(crate) fn flush_history_for_timer(&self) -> Result<(), PolicyError> {
+        self.flush_history_mode(true)
+    }
+
+    fn flush_history_mode(&self, retry_clock: bool) -> Result<(), PolicyError> {
+        let mut pending = self
+            .pending_outcomes
+            .lock()
+            .map_err(|_| PolicyError::Evaluation("pending outcome lock poisoned".to_string()))?;
+        let submitted = self.submit_pending_classified(&mut pending);
+        // A refused outcome must not prevent earlier accepted events from becoming durable.
+        // Resubmit before flushing so a successful final call also persists newly accepted outcomes.
+        self.engine
+            .lock()
+            .map_err(|_| {
+                PolicyError::Evaluation("dogwood durable engine lock poisoned".to_string())
+            })?
+            .flush()
+            .map_err(|error| PolicyError::Evaluation(error.to_string()))?;
+        match submitted {
+            Ok(()) => Ok(()),
+            Err(SubmissionError::ClockSkew(_)) if retry_clock => Ok(()),
+            Err(error) => Err(PolicyError::OutcomeKept(error.to_string())),
+        }
+    }
+
     /// Feed one event through the durable engine under the scope lock.
     fn submit(
         &self,
         build: impl FnOnce(u64) -> EventBuilder,
     ) -> Result<(Option<Decision>, u64), String> {
-        let mut engine = self
-            .engine
-            .lock()
-            .map_err(|_| "dogwood durable engine lock poisoned".to_string())?;
+        self.submit_classified(build)
+            .map_err(|error| error.to_string())
+    }
+
+    fn submit_classified(
+        &self,
+        build: impl FnOnce(u64) -> EventBuilder,
+    ) -> Result<(Option<Decision>, u64), SubmissionError> {
+        let mut engine = self.engine.lock().map_err(|_| {
+            SubmissionError::Other("dogwood durable engine lock poisoned".to_string())
+        })?;
+        #[cfg(all(target_os = "linux", box_native_test_faults))]
+        if std::thread::current().name() == Some("linux-native-policy")
+            && std::env::var("BOX_NATIVE_TEST_FAULT").as_deref() == Ok("policy-lock")
+        {
+            #[allow(
+                clippy::print_stderr,
+                reason = "a test-harness protocol line, not a message"
+            )]
+            {
+                eprintln!("NATIVE_TEST_FAULT=policy-lock");
+            }
+            loop {
+                std::thread::park();
+            }
+        }
         let offset = engine.log_offset();
-        offset
-            .checked_add(1)
-            .ok_or_else(|| "dogwood history offset exhausted".to_string())?;
+        offset.checked_add(1).ok_or_else(|| {
+            SubmissionError::Other("dogwood history offset exhausted".to_string())
+        })?;
         let submitted = engine
             .submit(build(offset))
-            .map_err(|error| error.to_string())?;
+            .map_err(SubmissionError::from_durable)?;
 
         let DurableOutcome::Decision(response) = submitted.outcome else {
             return Ok((None, offset));
@@ -763,7 +987,7 @@ impl DogwoodEngine {
         let attribution = match attribution {
             Ok(attribution) => attribution,
             Err(error) => {
-                eprintln!("policy: warn: {error}; denying");
+                diagnostics::diag!(P0202, "{error}; denying");
                 return Ok((Some(Decision::internal_fault()), offset));
             }
         };
@@ -771,7 +995,7 @@ impl DogwoodEngine {
         let mut errors = response.diagnostics().errors().peekable();
         if errors.peek().is_some() {
             let joined = errors.collect::<Vec<_>>().join("; ");
-            eprintln!("policy: warn: dogwood evaluation failed: {joined}; denying");
+            diagnostics::diag!(P0201, "dogwood evaluation failed: {joined}; denying");
             return Ok((
                 Some(Decision::Deny {
                     reason: DenyReason::InternalFault,
@@ -794,6 +1018,7 @@ impl DogwoodEngine {
                     rule,
                     attribution,
                     resource: String::new(),
+                    would_deny: None,
                 },
                 DogwoodDecision::Deny => {
                     let reason = if attribution.is_empty() {
@@ -925,25 +1150,105 @@ pub(crate) fn rule_conditions(expanded: &str) -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// Refuse a macro-expanded rule that names the removed `ip` attribute, or reads `context.input`
-/// without one action family, before an MCP action schema stages.
+/// Refuse a macro-expanded rule that names the removed `ip` attribute, reads `context.input`
+/// without one action family, or lists actions of more than one action type, before an MCP action
+/// schema stages.
+///
+/// Each rule is judged on its own. A rule that does not parse or lower yet, such as one that waits
+/// for a tool schema, must not hide another rule's refusal. A rule whose own condition does not
+/// lower still has its action list judged, because the list needs only the head, and a rule whose
+/// head cannot be read is refused.
 pub(crate) fn refuse_input_reads_before_discovery(expanded: &[String]) -> Result<(), Refused> {
-    let source = expanded
-        .iter()
-        .map(|policy| without_temporal(policy))
-        .collect::<Vec<_>>()
-        .join("\n");
     let policy_schema = PolicySchema::from_cedarschema_str(&action_schema(&[])?.source)
         .map_err(|error| PolicyError::Schema(format!("dogwood action schema: {error}")))?;
-    let Ok(parsed) = dogwood_language::ParsedPolicySet::parse(&source, &service_schema()?) else {
-        return Ok(());
+    let service = service_schema()?;
+    let lower = |text: &str| {
+        dogwood_language::ParsedPolicySet::parse(text, &service)
+            .ok()?
+            .lower(&policy_schema)
+            .ok()
     };
-    let Ok(lowered) = parsed.lower(&policy_schema) else {
-        return Ok(());
-    };
-    let rule_of = |cedar_policy_id: &str| rule_ref(&lowered, cedar_policy_id, &[]);
-    crate::spelling::refuse_removed_address_attribute(lowered.as_cedar(), &rule_of)?;
-    crate::spelling::refuse_input_across_families(lowered.as_cedar(), &rule_of)
+    for (ordinal, rule) in expanded.iter().enumerate() {
+        let positions = [ordinal];
+        let Some(lowered) = lower(&without_temporal(rule)) else {
+            // A rule whose head cannot be read is refused, not skipped: its action list could
+            // hide a mixed list that would otherwise load and be dropped.
+            let head = rule_head(rule)
+                .and_then(|head| lower(&head))
+                .ok_or_else(|| {
+                    PolicyError::Schema(format!(
+                        "rule {} cannot be inspected at load: its action list could not be read",
+                        ordinal + 1
+                    ))
+                })?;
+            let rule_of = |id: &str| rule_ref(&head, id, &positions);
+            crate::spelling::refuse_mixed_action_namespaces(head.as_cedar(), &rule_of)?;
+            continue;
+        };
+        let rule_of = |cedar_policy_id: &str| rule_ref(&lowered, cedar_policy_id, &positions);
+        crate::spelling::refuse_removed_address_attribute(lowered.as_cedar(), &rule_of)?;
+        crate::spelling::refuse_input_across_families(lowered.as_cedar(), &rule_of)?;
+        crate::spelling::refuse_mixed_action_namespaces(lowered.as_cedar(), &rule_of)?;
+    }
+    Ok(())
+}
+
+/// A rule cut after its head, `forbid(principal, action, resource)`, with its annotations kept and
+/// every `when`, `unless` and `temporal` body dropped. `None` when the text holds no head.
+fn rule_head(rendered: &str) -> Option<String> {
+    let bytes = rendered.as_bytes();
+    let mut index = 0;
+    let mut open = None;
+    while index < bytes.len() {
+        if bytes[index] == b'"' {
+            index = string_end(bytes, index);
+            continue;
+        }
+        let word_start = index == 0
+            || !(bytes[index - 1].is_ascii_alphanumeric()
+                || bytes[index - 1] == b'_'
+                || bytes[index - 1] == b'@');
+        if word_start {
+            for effect in ["forbid", "permit"] {
+                if rendered[index..].starts_with(effect) {
+                    let after = index + effect.len();
+                    let paren = after
+                        + rendered[after..]
+                            .bytes()
+                            .take_while(u8::is_ascii_whitespace)
+                            .count();
+                    if bytes.get(paren) == Some(&b'(') {
+                        open = Some(paren);
+                    }
+                }
+            }
+            if open.is_some() {
+                break;
+            }
+        }
+        index += 1;
+    }
+    let open = open?;
+    let mut depth = 0usize;
+    let mut index = open;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'"' => {
+                index = string_end(bytes, index);
+                continue;
+            }
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(format!("{};", &rendered[..=index]));
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    None
 }
 
 /// A rendered rule with each `temporal { … }` expression replaced by `true`.
@@ -1132,6 +1437,7 @@ pub(crate) fn check_against(
     let rule_of = |cedar_policy_id: &str| rule_ref(&lowered, cedar_policy_id, positions);
     crate::spelling::refuse_removed_address_attribute(lowered.as_cedar(), &rule_of)?;
     crate::spelling::refuse_input_across_families(lowered.as_cedar(), &rule_of)?;
+    crate::spelling::refuse_mixed_action_namespaces(lowered.as_cedar(), &rule_of)?;
     let cap_warnings = crate::cap::judge(&parsed, &lowered, positions)?;
 
     // Strict schema validation, and it is load-bearing: `lower` alone accepts a
@@ -2067,7 +2373,7 @@ fn with_fields(
 fn outcome_action_id(outcome: &Outcome<'_>) -> &'static str {
     match outcome {
         Outcome::Connect { .. } => action::NET_CONNECT,
-        Outcome::Http { .. } => action::HTTP_REQUEST,
+        Outcome::Http { websocket, .. } => crate::schema::http_action_id(*websocket),
         Outcome::ShellRun { .. } => action::SHELL_EXEC,
         Outcome::ShellSpawn { .. } => action::SHELL_SPAWN,
         // The response names the SAME coarse action as the request, so a rule joining
@@ -2118,14 +2424,15 @@ fn request_fields(request: &Request<'_>) -> Vec<(&'static str, Value)> {
             path,
             body_bytes,
             intercepted,
-        } => vec![
-            (attr::HOST, Value::String((*host).to_string())),
-            (attr::PORT, Value::Int(i64::from(*port))),
-            (attr::METHOD, Value::String((*method).to_string())),
-            (attr::PATH, Value::String((*path).to_string())),
-            (attr::BODY_BYTES, Value::Int(clamp(*body_bytes))),
-            (attr::INTERCEPTED, Value::Bool(*intercepted)),
-        ],
+            websocket,
+        } => http_fields(
+            host,
+            *port,
+            method,
+            path,
+            (!websocket).then(|| clamp(*body_bytes)),
+            *intercepted,
+        ),
         Request::McpCall {
             server,
             method,
@@ -2248,20 +2555,18 @@ fn outcome_fields(outcome: &Outcome<'_>) -> Vec<(&'static str, Value)> {
             path,
             delivery,
             intercepted,
+            websocket,
             ..
-        } => vec![
-            (attr::HOST, Value::String((*host).to_string())),
-            (attr::PORT, Value::Int(i64::from(*port))),
-            (attr::METHOD, Value::String((*method).to_string())),
-            (attr::PATH, Value::String((*path).to_string())),
+        } => http_fields(
+            host,
+            *port,
+            method,
+            path,
             // The DELIVERED count, carried on the schema's `body_bytes`. A budget rule
             // sums this, so it must be what left the box, not what was offered.
-            (
-                attr::BODY_BYTES,
-                Value::Int(clamp(delivery.accepted_bytes())),
-            ),
-            (attr::INTERCEPTED, Value::Bool(*intercepted)),
-        ],
+            (!websocket).then(|| clamp(delivery.accepted_bytes())),
+            *intercepted,
+        ),
         Outcome::ShellRun {
             command,
             program,
@@ -2356,6 +2661,25 @@ fn output_fields(outcome: &Outcome<'_>) -> Vec<(&'static str, Value)> {
         }
         _ => Vec::new(),
     }
+}
+
+fn http_fields(
+    host: &str,
+    port: u16,
+    method: &str,
+    path: &str,
+    body_bytes: Option<i64>,
+    intercepted: bool,
+) -> Vec<(&'static str, Value)> {
+    let mut fields = vec![
+        (attr::HOST, Value::String(host.to_string())),
+        (attr::PORT, Value::Int(i64::from(port))),
+        (attr::METHOD, Value::String(method.to_string())),
+        (attr::PATH, Value::String(path.to_string())),
+    ];
+    fields.extend(body_bytes.map(|bytes| (attr::BODY_BYTES, Value::Int(bytes))));
+    fields.push((attr::INTERCEPTED, Value::Bool(intercepted)));
+    fields
 }
 
 /// Narrow a byte count to Cedar's `Long`, saturating rather than wrapping.
@@ -2475,10 +2799,265 @@ when temporal {
         );
     }
 
+    /// `fragment` with each inline action input moved to an `<action>Input` common type.
+    fn with_input_types(fragment: &str) -> String {
+        let mut legacy = String::new();
+        for line in fragment.lines() {
+            let parts = line
+                .strip_prefix("  action \"")
+                .and_then(|rest| rest.split_once('"'))
+                .zip(line.split_once("input: { "))
+                .and_then(|((action, _), (head, rest))| {
+                    rest.split_once(" }, output?")
+                        .map(|(record, tail)| (action, head, record, tail))
+                });
+            match parts {
+                Some((action, head, record, tail)) => {
+                    legacy.push_str(&format!("  type {action}Input = {{ {record} }};\n"));
+                    legacy.push_str(&format!("{head}input: {action}Input, output?{tail}\n"));
+                }
+                None => legacy.push_str(&format!("{line}\n")),
+            }
+        }
+        legacy
+    }
+
+    #[test]
+    fn grammar_history_survives_the_move_of_action_inputs_inline() {
+        let grammar = crate::grammar::Grammar::load(std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/grammars/valid/git.grammar.toml"
+        )))
+        .expect("the git grammar loads");
+        let inline = grammar.schema();
+        let legacy = with_input_types(&inline);
+        assert!(legacy.contains("type pushInput = {"), "{legacy}");
+        assert!(legacy.contains("input: pushInput, output?"), "{legacy}");
+        let source = r#"permit (principal, action, resource);
+            forbid (principal, action == Tool::git::Action::"push", resource)
+            when temporal {
+                formerly within 1h Tool::git::Action::"status"::request{ input.cwd: "/work" }
+            };"#;
+        let decide = |engine: &DogwoodEngine, args: &[&str]| {
+            let args: Vec<String> = args.iter().map(ToString::to_string).collect();
+            let invocation = crate::grammar::GrammarInvocation::new(
+                &grammar,
+                "git",
+                &crate::grammar::ProgramFile::fixed("/usr/bin/git", 1),
+                None,
+                "/work",
+                &args,
+                &[],
+            );
+            engine
+                .decide(
+                    &governed(),
+                    &Principal::agent(),
+                    ActionRequest::Grammar(&invocation.request()),
+                )
+                .0
+                .is_allow()
+        };
+        let open = |fragment: &str, path: &Path| {
+            DogwoodEngine::open_with_schemas(
+                source,
+                &[fragment.to_string()],
+                &[],
+                path,
+                &Operator::unanchored(),
+            )
+            .expect("policy loads")
+            .0
+        };
+        let history = tempfile::tempdir().expect("history directory");
+        let path = history.path().join("dogwood.redb");
+        let fresh = tempfile::tempdir().expect("history directory");
+
+        let before = {
+            let engine = open(&legacy, &path);
+            decide(&engine, &["status"])
+        };
+        let carried = !decide(&open(&inline, &path), &["push", "origin"]);
+        let control = decide(
+            &open(&inline, &fresh.path().join("dogwood.redb")),
+            &["push", "origin"],
+        );
+
+        assert!(before, "status is allowed under the legacy schema");
+        assert!(
+            carried,
+            "the status request recorded before the move still forbids push"
+        );
+        assert!(
+            control,
+            "push is allowed in a history with no status request"
+        );
+    }
+
+    #[test]
+    fn fresh_history_keeps_its_generation_and_activity_after_restart() {
+        let history = tempfile::tempdir().expect("history directory");
+        let path = history.path().join("dogwood.redb");
+        let engine = DogwoodEngine::open(BUDGET, &path).expect("fresh history opens");
+        let request_id = permitted_http_request(&engine);
+        engine
+            .observe_outcome(
+                &governed(),
+                &Principal::agent(),
+                &request_id,
+                &delivered(150),
+            )
+            .expect("activity records");
+        drop(engine);
+        for _ in 0..2 {
+            let log = DurableLog::open(&path).expect("history log opens");
+            assert_eq!(
+                log.get_meta(HISTORY_GENERATION_KEY).unwrap(),
+                Some(HISTORY_GENERATION.to_vec())
+            );
+            drop(log);
+            let engine = DogwoodEngine::open(BUDGET, &path).expect("current history reopens");
+            assert!(
+                !engine
+                    .decide(
+                        &governed(),
+                        &Principal::agent(),
+                        ActionRequest::Request(&http())
+                    )
+                    .0
+                    .is_allow()
+            );
+        }
+    }
+
+    #[test]
+    fn old_history_is_refused_without_changing_records_through_path_or_file() {
+        let history = tempfile::tempdir().expect("history directory");
+        let path = history.path().join("dogwood.redb");
+        std::fs::write(
+            &path,
+            include_bytes!("../tests/fixtures/history_1_0_0.redb"),
+        )
+        .unwrap();
+        let saved = || {
+            let log = DurableLog::open(&path).unwrap();
+            let mut records = Vec::new();
+            log.scan_from(0, |offset, bytes| records.push((offset, bytes.to_vec())))
+                .unwrap();
+            (
+                records,
+                log.get_snapshot().unwrap(),
+                log.base_offset(),
+                log.next_offset(),
+            )
+        };
+        let before = saved();
+        assert!(!before.0.is_empty(), "fixture contains actual old records");
+        for through_file in [false, true] {
+            let result = if through_file {
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&path)
+                    .unwrap();
+                DogwoodEngine::open_for_staging_file(file, path.clone())
+            } else {
+                DogwoodEngine::open_for_staging(&path)
+            };
+            let error = match result {
+                Ok(_) => panic!("old history returned an authority"),
+                Err(error) => error,
+            };
+            assert!(
+                error
+                    .to_string()
+                    .contains("existing history has no supported Box history format"),
+                "{error}"
+            );
+            assert_eq!(saved(), before, "refusal changed old history");
+            let log = DurableLog::open(&path).unwrap();
+            assert_eq!(log.get_meta(HISTORY_GENERATION_KEY).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn unmarked_state_is_never_treated_as_a_fresh_history() {
+        for case in ["record", "pruned", "snapshot", "schema"] {
+            let history = tempfile::tempdir().expect("history directory");
+            let path = history.path().join("dogwood.redb");
+            let log = DurableLog::open(&path).unwrap();
+            match case {
+                "record" => {
+                    log.append(b"old record").unwrap();
+                }
+                "pruned" => {
+                    log.append(b"old record").unwrap();
+                    log.prune_below(1, 10).unwrap();
+                }
+                "snapshot" => {
+                    log.commit(&[Write::Snapshot(&dogwood_local_engine::Snapshot {
+                        up_to_offset: 0,
+                        payload: b"old snapshot".to_vec(),
+                    })])
+                    .unwrap();
+                }
+                "schema" => {
+                    log.commit(&[Write::Meta {
+                        key: SERVICE_SCHEMA_KEY,
+                        value: b"old schema",
+                    }])
+                    .unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let error = check_history_generation(&log).expect_err("existing state is refused");
+            assert!(
+                error.to_string().contains("start with a new Box directory"),
+                "{case}: {error}"
+            );
+            assert_eq!(
+                log.get_meta(HISTORY_GENERATION_KEY).unwrap(),
+                None,
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn unsupported_history_generations_are_refused_without_overwriting_them() {
+        for generation in [b"".as_slice(), b"0", b"2", b"1.1.2", b"1\0", b"\xff"] {
+            let history = tempfile::tempdir().expect("history directory");
+            let path = history.path().join("dogwood.redb");
+            let log = DurableLog::open(&path).unwrap();
+            log.commit(&[Write::Meta {
+                key: HISTORY_GENERATION_KEY,
+                value: generation,
+            }])
+            .unwrap();
+            drop(log);
+            let error = match DogwoodEngine::open_for_staging(&path) {
+                Ok(_) => panic!("unsupported history returned an authority"),
+                Err(error) => error,
+            };
+            assert!(
+                error.to_string().contains("unsupported Box history format"),
+                "{error}"
+            );
+            let log = DurableLog::open(&path).unwrap();
+            assert_eq!(
+                log.get_meta(HISTORY_GENERATION_KEY).unwrap().as_deref(),
+                Some(generation)
+            );
+        }
+    }
+
     #[test]
     fn staged_open_reports_an_incompatible_history_schema_as_durable() {
         let history = tempfile::tempdir().expect("history directory");
         let path = history.path().join("dogwood.redb");
+        let log = DurableLog::open(&path).expect("empty history opens");
+        check_history_generation(&log).expect("current history generation recorded");
+        drop(log);
         {
             let mut durable =
                 DurableTemporalEngine::open(&path, SNAPSHOT_INTERVAL).expect("history opens");
@@ -2744,6 +3323,7 @@ when temporal {
                     rule,
                     attribution,
                     resource: String::new(),
+                    would_deny: None,
                 }
             } else {
                 Decision::Deny {
@@ -3011,11 +3591,11 @@ when temporal { formerly within 1h ( desk::Action::"reset"::response{ input.user
         assert!(decision.is_allow());
         let (decision, request_id, input) = refine(&engine);
         assert!(decision.is_allow(), "the first reset is in budget");
-        let pending = crate::PendingToolResponse {
-            request_id: request_id.expect("a tool request id"),
-            identity: crate::schema::ActionIdentity::mcp_tool("desk", "reset"),
-            input: input.expect("the recorded input"),
-        };
+        let pending = engine.pending_tool_response(
+            request_id.expect("a tool request id"),
+            crate::schema::ActionIdentity::mcp_tool("desk", "reset"),
+            input.expect("the recorded input"),
+        );
 
         engine.advance_clock(-400);
         let coarse = engine.observe_outcome(
@@ -3045,6 +3625,176 @@ when temporal { formerly within 1h ( desk::Action::"reset"::response{ input.user
         assert!(
             !decision.is_allow(),
             "once the clock recovers, the kept tool leg counts toward the budget"
+        );
+    }
+
+    #[test]
+    fn only_the_complete_clock_skew_rejection_is_retryable() {
+        let clock = "durable timestamp 1000000000000002 is 400000000002 ns ahead of the current clock 999600000000000, exceeding the maximum allowed future skew of 300000000000 ns; refusing the operation rather than issuing future-dated timestamps";
+        assert!(matches!(
+            SubmissionError::from_durable(DurableError::Rejected(clock.into())),
+            SubmissionError::ClockSkew(_)
+        ));
+        for error in [
+            DurableError::Log(clock.into()),
+            DurableError::Log("injected storage write failed".into()),
+            DurableError::Rejected("durable timestamp space is exhausted at i64::MAX; refusing the operation rather than reusing a timestamp".into()),
+            DurableError::Rejected("policy rejected".into()),
+            DurableError::Rejected(format!("prefix {clock}")),
+            DurableError::Rejected(format!("{clock} suffix")),
+            DurableError::Rejected(clock.replace("400000000002", "400000000001")),
+            DurableError::Rejected(clock.replace("300000000000", "-1")),
+            DurableError::Rejected(clock.replace("999600000000000", "not-a-number")),
+            DurableError::BadEvent(clock.into()),
+            DurableError::NoPolicy,
+        ] {
+            let original_message = error.to_string();
+            let classified = SubmissionError::from_durable(error);
+            assert_eq!(classified.to_string(), original_message);
+            assert!(matches!(classified, SubmissionError::Other(_)));
+        }
+    }
+
+    fn history_with_a_kept_outcome() -> (tempfile::TempDir, Arc<DogwoodEngine>) {
+        let history = tempfile::tempdir().expect("history directory");
+        let engine = Arc::new(
+            DogwoodEngine::open_with_test_clock(
+                BUDGET,
+                &history.path().join("dogwood.redb"),
+                1_000_000,
+            )
+            .expect("policy loads"),
+        );
+        engine
+            .set_periodic_history(u32::MAX, Duration::from_secs(3600))
+            .expect("automatic flush thresholds remain out of reach");
+        let request_id = permitted_http_request(&engine);
+        engine.flush_history().expect("the request is persisted");
+        engine.advance_clock(-400);
+        let outcome = engine.observe_outcome(
+            &governed(),
+            &Principal::agent(),
+            &request_id,
+            &delivered(101),
+        );
+        assert!(
+            matches!(outcome, Err(PolicyError::OutcomeKept(_))),
+            "{outcome:?}"
+        );
+        (history, engine)
+    }
+
+    #[test]
+    fn explicit_flush_persists_accepted_events_while_an_outcome_waits_for_clock() {
+        let history = tempfile::tempdir().expect("history directory");
+        let engine = DogwoodEngine::open_with_test_clock(
+            BUDGET,
+            &history.path().join("dogwood.redb"),
+            1_000_000,
+        )
+        .expect("policy opens");
+        engine
+            .set_periodic_history(u32::MAX, Duration::from_secs(3600))
+            .expect("disable automatic flush thresholds");
+        let request_id = permitted_http_request(&engine);
+        let accepted = engine.engine.lock().expect("engine lock").log_offset();
+        engine.advance_clock(-400);
+        assert!(matches!(
+            engine.observe_outcome(&governed(), &Principal::agent(), &request_id, &delivered(1)),
+            Err(PolicyError::OutcomeKept(_))
+        ));
+        let copied_offset = |name: &str| {
+            let _lock = engine
+                .engine
+                .lock()
+                .expect("copy excludes concurrent writes");
+            let copy = history.path().join(name);
+            std::fs::copy(history.path().join("dogwood.redb"), &copy).expect("copy live history");
+            DurableLog::open(copy)
+                .expect("copied log opens")
+                .next_offset()
+        };
+        assert!(
+            copied_offset("before.redb") < accepted,
+            "control: new events are unsynced"
+        );
+        let result = engine.flush_history();
+        assert!(
+            matches!(result, Err(PolicyError::OutcomeKept(_))),
+            "{result:?}"
+        );
+        assert_eq!(
+            copied_offset("after.redb"),
+            accepted,
+            "accepted events must persist even while the clock refuses the outcome"
+        );
+        assert_eq!(
+            engine.pending_outcomes.lock().expect("pending lock").len(),
+            1
+        );
+        engine.advance_clock(410);
+    }
+
+    #[test]
+    fn explicit_history_flush_reports_an_outcome_that_is_still_refused() {
+        let (_history, engine) = history_with_a_kept_outcome();
+        let flush = engine.flush_history();
+        assert!(
+            matches!(flush, Err(PolicyError::OutcomeKept(_))),
+            "a successful flush must not leave a refused outcome unreported: {flush:?}"
+        );
+        assert_eq!(
+            engine
+                .pending_outcomes
+                .lock()
+                .expect("pending outcomes")
+                .len(),
+            1
+        );
+        engine.advance_clock(410);
+    }
+
+    #[test]
+    fn explicit_history_flush_persists_a_kept_outcome_before_engine_drop() {
+        let (history, engine) = history_with_a_kept_outcome();
+        let recovered_allows = |name: &str| {
+            let copied = history.path().join(name);
+            std::fs::copy(history.path().join("dogwood.redb"), &copied)
+                .expect("copy the persisted history");
+            let recovered = DogwoodEngine::open_with_test_clock(BUDGET, &copied, 1_000_020)
+                .expect("copied history recovers");
+            recovered
+                .decide(
+                    &governed(),
+                    &Principal::agent(),
+                    ActionRequest::Request(&http()),
+                )
+                .0
+                .is_allow()
+        };
+        assert!(
+            recovered_allows("before.redb"),
+            "the control excludes the kept outcome"
+        );
+        engine.advance_clock(410);
+        engine
+            .flush_history()
+            .expect("the recovered clock permits the kept outcome");
+        assert!(
+            !recovered_allows("after.redb"),
+            "explicit flush must persist the completed outcome before engine Drop"
+        );
+        assert!(
+            engine
+                .pending_outcomes
+                .lock()
+                .expect("pending outcomes")
+                .is_empty()
+        );
+        assert_eq!(
+            Arc::strong_count(&engine),
+            1,
+            "the original engine remains alive"
         );
     }
 
@@ -3150,7 +3900,7 @@ when temporal {
     }
 
     #[test]
-    #[ignore = "Dogwood 1.0.0 temporal gensyms are not stable: #59"]
+    #[ignore = "Dogwood 1.1.2 temporal gensyms are not stable: #59"]
     fn expansion_is_stable_under_whitespace_and_keeps_each_call_distinct() {
         let expanded = |source: &str| {
             parse_policy_source(source)
@@ -3183,7 +3933,6 @@ when temporal {
     }
 
     #[test]
-    #[ignore = "Dogwood 1.0.0 temporal gensyms are not stable: #59"]
     fn a_generated_binder_never_takes_an_authored_name() {
         for ordinal in 0..TWO_MACRO_CALLS.len() + 64 {
             let authored = format!("t_{ordinal}");
@@ -3248,6 +3997,7 @@ when temporal {
             delivery: crate::Delivery::Completed { bytes },
             status: Some(200),
             intercepted: true,
+            websocket: false,
         }
     }
 
@@ -3259,6 +4009,7 @@ when temporal {
             path: "/v1",
             body_bytes: 10,
             intercepted: true,
+            websocket: false,
         }
     }
 
@@ -3333,6 +4084,7 @@ when temporal {
                         delivery: crate::Delivery::Completed { bytes: 10 },
                         status: Some(200),
                         intercepted: true,
+                        websocket: false,
                     }
                 )
                 .is_err(),
@@ -3434,6 +4186,7 @@ when temporal {
             delivery: crate::Delivery::Completed { bytes: 150 },
             status: Some(200),
             intercepted: true,
+            websocket: false,
         };
         let request_id = permitted_http_request(&engine);
         engine
@@ -3557,6 +4310,11 @@ when temporal {{
         let minute = grow_history(&counting_window(60), EVENTS);
         let day = grow_history(&counting_window(24 * 3600), EVENTS);
         for (name, growth) in [("60 s window", &minute), ("24 h window", &day)] {
+            // Past the harness capture, so a hand run shows the measurement.
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "a test measurement, not a box message"
+            )]
             let _ = writeln!(
                 std::io::stderr().lock(),
                 "NFR-06 {name}: {} bytes after {} events, {} bytes after {EVENTS}; reopen {:?} then \
@@ -3790,7 +4548,7 @@ when temporal {
 "#;
 
     #[test]
-    #[ignore = "Dogwood 1.0.0 temporal gensyms are not stable: #59"]
+    #[ignore = "Dogwood 1.1.2 temporal gensyms are not stable: #59"]
     fn a_whitespace_only_edit_keeps_an_exhausted_macro_budget_closed() {
         let history = tempfile::tempdir().expect("history directory");
         let path = history.path().join("dogwood.redb");
@@ -3885,5 +4643,32 @@ mod authored_positions {
             .map(RuleRef::position)
             .collect();
         assert_eq!(positions, [4, 8]);
+    }
+}
+
+#[cfg(test)]
+mod rule_heads {
+    use super::*;
+
+    #[test]
+    fn a_rule_whose_head_cannot_be_read_is_refused_not_skipped() {
+        let error = refuse_input_reads_before_discovery(&["not a rule".to_string()])
+            .expect_err("a rule with no readable head must be refused");
+        let message = error.into_error().to_string();
+        assert!(
+            message.contains("rule 1 cannot be inspected at load"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_rule_whose_condition_alone_does_not_lower_keeps_its_head() {
+        let rule = r#"@id("r") forbid(principal, action in [Box::Action::"fs:read", svc::Action::"x"], resource) when { context.input.x.unsupported() };"#;
+        let error = refuse_input_reads_before_discovery(&[rule.to_string()])
+            .expect_err("the mixed list is refused from the head");
+        assert!(matches!(
+            error.into_error(),
+            PolicyError::MixedActionNamespaces(_)
+        ));
     }
 }

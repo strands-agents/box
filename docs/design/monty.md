@@ -17,8 +17,10 @@ The box's trusted process runs outside the agent's sandbox. It holds the policy 
 which accepts the agent's requests to Box's interpreters, and the egress gateway, which checks and
 forwards every outbound request. The reachable paths check is deny-only and runs after policy. It
 refuses the box directory, the `box.toml` and policy this run loaded, every credential store the
-sandbox refuses unless a `permit` names the path inside it, and any path outside the operator's
-home, the agent's `HOME`, and the workspace.
+sandbox refuses unless a `permit` names the path inside it, and any path outside the
+[hosted filesystem roots](../user/config.md#hosted-filesystem-roots). See the
+[operation sequence](architecture.md#one-command-from-the-agent-to-the-file) for how the resolver,
+policy, and protected-path checks work together.
 
 For the Python that Monty supports, the file operations, `fetch()`, and the rules to write, read
 [Python scripts in a box](../user/monty.md).
@@ -56,10 +58,12 @@ decisions:
   on it.
 - Each file operation the script makes takes an `fs:*` decision.
 
-Strands Shell implements `python` and `python3` as commands that run Monty. They select Monty even
-when the operator's `PATH` contains the host OS's Python. `python3 --version` prints `Monty
-(Strands-Box Python subset)`. See [a bare `python` name always means
-Monty](decisions.md#a-bare-python-name-always-means-monty).
+Strands Shell implements `python` and `python3` as commands that run Monty. While Monty is on, the
+default, they select Monty even when the operator's `PATH` contains the host OS's Python, and over a
+declared `[tool.python3]`. `python3 --version` prints `Monty (Strands-Box Python subset)`. With
+`monty = false` in `box.toml`, Box installs no Monty runner, and both names resolve like any other
+program: a declared tool, else `PATH`. See [a bare `python` name means Monty unless the operator turns
+Monty off](decisions.md#a-bare-python-name-always-means-monty).
 
 The broker provides no standard input and forwards no signals to a Python program. `input()` raises
 `NameError`. In Strands Shell a `python` with no `-c` and no script file is refused rather than
@@ -106,8 +110,9 @@ sequenceDiagram
    `PermissionError`, which it can catch like any Python error.
 3. Approve the canonical path. After policy permits, the reachable paths check inspects the path's
    canonical form, with every link resolved. It refuses the box directory, the `box.toml` and policy
-   this run loaded, anything outside the operator's home and the workspace, and any spelling that
-   isn't its own canonical path. A permit can't widen it. See [the policy is the only decision
+   this run loaded, and any spelling that isn't its own canonical path. The path must fall under
+   a [hosted filesystem root](../user/config.md#hosted-filesystem-roots). A permit can't widen this
+   set. See [the policy is the only decision
    authority](decisions.md#the-authored-policy-is-the-only-decision-authority), and its refusal is
    also a `PermissionError`.
 4. Act on the approved path. Box walks the approved path from `/`, one directory at a time,

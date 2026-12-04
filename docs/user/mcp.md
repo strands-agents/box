@@ -79,7 +79,7 @@ budgets and can satisfy response-based rules; they do not establish tool success
 | `type` | string | required | `"stdio"`. |
 | `command` | string array | required | Element 0 is a bare program name or an absolute executable path, and the rest are its arguments. The box places an alias named for the executable's filename in its `bin/`, on the agent's `PATH`. Arguments match exactly unless you enable [argument wildcards](#argument-wildcards). |
 | `workspace` | path | the agent's workspace | The server's initial working directory. |
-| `env` | table | empty | Variables the server receives. The server also receives `PATH` and `HOME` from the host OS's shell that runs `box run`, unless `env` sets them, and a placeholder for each `env://` credential. |
+| `env` | table | empty | Variables the server receives. The server also receives `PATH` and `HOME` from the host OS's shell that runs `box run`, unless `env` sets them, and a placeholder for each credential that has one: in `NAME` for an `env://NAME` route, and in the `secret.env` variable for a route in a declared scheme. |
 | `filesystem` | table | empty | The paths the server's own system calls reach. See [Filesystem](#filesystem). |
 | `network.contain_egress` | bool | `true` | How the server reaches the network. See [Network](#network). |
 
@@ -109,6 +109,10 @@ program alone. For a server whose `command` has arguments, set the same argument
 The executable's filename and the server name hold only letters, digits, `.`, `_`, and `-`.
 Neither can be empty. The filename cannot be `.`, `..`, `zsh`, `bash`, `sh`, `python3`, or `python`.
 Each server has its own name. Duplicate exact alias invocations are refused.
+
+Every `stdio` and `http` server name must map to its own policy
+[namespace](../design/decisions.md#one-namespace-per-mcp-server-carries-its-generated-actions). Box
+refuses a `box.toml` where two names share one, and the error names both servers.
 
 ### Select an executable by path
 
@@ -267,7 +271,11 @@ Linux does not provide that same discovery access.
 
 For a local server that needs macOS FSEvents, set `file-watching = true` in its
 `[mcp.<name>]` table. The agent's setting does not carry over, and remote HTTP servers refuse it.
-Read the [metadata limitation](config.md#file-watching) before enabling it.
+Read the [FSEvents limitations](config.md#file-watching) before enabling it.
+
+For a local server on macOS that registers or looks up its own Mach services, such as a
+Chromium-based browser, name them in its `[mcp.<name>.mach]` table. See
+[Mach services](config.md#mach-services) for the form and what Box refuses.
 
 On Linux and macOS, a server can execute helpers and load native code from its readable and
 writable grants. For a Python extension outside the runtime minimum, grant `read` to its directory
@@ -285,6 +293,16 @@ A credential store, such as `~/.aws` or `~/.ssh`, is reachable only from an entr
 exactly. `box run` prints each credential store a server's lists name.
 
 A grant in this table is direct access, outside every `fs:*` decision.
+
+The separate `receive_mounts` array in `[mcp.<name>.filesystem]` selects paths where this local
+server's sandbox would receive externally attached filesystems. Omitting it selects no paths.
+It does not inherit the agent's entries and grants no filesystem access. Linux requires no
+additional experimental setting, but this build still rejects nonempty arrays because forwarding
+is unavailable. Leave the array empty or omit it on Linux.
+
+On macOS, omit `receive_mounts`: even an explicit empty array rejects configuration loading.
+Both platform refusals happen before Box creates state or starts a workload.
+See [incoming mount declarations](config.md#incoming-mount-declarations) for the path checks.
 
 ### Network
 
@@ -328,18 +346,30 @@ to the server in both modes.
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `type` | string | required | `"http"`. |
-| `destinations` | string array | required | Destinations for MCP identification and optional credential routing. Entries accept a host, `host:port`, or a host with a path prefix. A `*.` wildcard entry supports credential routing only. MCP identification uses the explicit host; see [remote destination matching](#remote-destination-matching). |
-| `secret.ref` | string | none | The credential the gateway attaches to each request to the server: `env://NAME`, `aws://PROFILE`, or a bare `aws://` for the AWS default credential chain. |
+| `destinations` | string array | required | Destinations for MCP identification and optional credential routing. Entries accept a host, `host:port`, or a host with a path prefix. A `*.` wildcard entry is refused, because MCP identification uses the explicit host; see [remote destination matching](#remote-destination-matching). |
+| `secret.ref` | string | none | The credential the gateway attaches to each request to the server: `env://NAME`, `aws://PROFILE`, a bare `aws://` for the AWS default credential chain, `credsd://NAME` for a credential in the credentials daemon ([credential sources](egress.md#credential-sources)), or a reference in a scheme that a [`[secret-source.<scheme>]`](config.md#secret-sourcescheme) table declares. |
+| `secret.type` | string | `aws`, with a warning | For a `credsd://` reference only: `aws` signs each request with SigV4, and `token` attaches the credential's access token. See [Credential sources](egress.md#credential-sources). |
+| `secret.env` | string | `NAME` for `env://NAME` | The variable that holds the placeholder in the workload. Required for a reference in a declared scheme. |
 | `secret.header` | string | `Authorization` | The header the credential goes in. |
 | `secret.prefix` | string | `Bearer ` on `Authorization` | The text before the credential. |
 | `secret.placement` | string | `header` | `header`, `basic_auth`, or `query_param`. |
 | `secret.param` | string | none | The query parameter's name, for `placement = "query_param"`. |
-| `secret.inject` | string | `phantom` | For `env://`: `phantom` attaches the credential to a request that carries the placeholder, and `always` attaches it to every request to the destinations. |
-| `secret.phantom_prefix` | string | `strands_box_` | For `env://`: the start of the placeholder value. |
+| `secret.inject` | string | `phantom` | For `env://`, a declared scheme, and a credsd token: `phantom` attaches the credential to a request that carries the placeholder, and `always` attaches it to every request to the destinations. |
+| `secret.phantom_prefix` | string | `strands_box_` | For `env://`, a declared scheme, and a credsd token: the start of the placeholder value. |
 | `backends` | table array | none | A backend to re-route the server's requests to. At most one. See [Backends](#backends). |
 
 With `secret.ref = "env://NAME"`, `box run` reads `NAME` from its own environment. The agent gets
 a placeholder in `NAME`, and the gateway swaps in the real value on each request to the server.
+
+### Catalog discovery
+
+Box keeps separate tool descriptions for each HTTP address and MCP session. The harness must
+list tools at the same address and session it uses to call them. A list from `/status` cannot
+change how Box checks calls to `/mcp`, even when both paths share a configured host. Existing
+`destinations` entries need no changes.
+
+The address includes the HTTP method, scheme, host, port, path, and query. If the harness changes
+that address or its `Mcp-Session-Id`, it must list tools there before calling them.
 
 ### Remote destination matching
 
@@ -348,23 +378,21 @@ entry. Hostname comparison ignores letter case and trailing dots. IP literals ma
 parsed address. Box does not use DNS results to treat different hostnames, or a hostname and an
 IP address, as the same MCP server.
 
-Keep equivalent hostname spellings in the same `[mcp.<name>]` table. The configuration loader
-currently fails to reject different server entries for names such as `mcp.example.com` and
-`mcp.example.com.`. Runtime matching treats those spellings as one host. Requests to either spelling can therefore
-use one entry's server name and tool rules, leaving the other entry's rules unapplied. Use one
-server table for the host; its declared hostname already matches with and without trailing dots.
+Write each host as a connection names it: ASCII letters, digits, `.`, `-`, and `_`, with no empty
+label. Write an internationalized name in its punycode form, such as `xn--bcher-kva.example`. A
+remote MCP server's destination may not be a `*.` wildcard, because MCP identification uses the
+exact host. The loader refuses each of these, because no request could enter MCP checks for it.
+The loader removes a trailing dot, so `mcp.example.com.` loads as `mcp.example.com`. Two server
+tables that name `mcp.example.com` and `mcp.example.com.` name one host, and the loader refuses
+the pair. The loader also refuses an egress backend whose `url` host is a remote MCP
+server's host, because the gateway dials a backend directly and would skip the server's
+`mcp:call` decisions.
 
 MCP matching ignores an entry's port and path. A request to the matching host enters MCP checks
 on any port and path that network and HTTP policy permit.
 
-A `*.` wildcard entry does not select the parent domain or any concrete subdomain for MCP checks.
-For example, `*.example.com` selects neither `example.com` nor `api.example.com`. If a server lists
-only wildcard destinations, requests to those hosts receive no `mcp:call` or per-tool checks for
-that server. Its configured credential can still attach when the credential pattern matches and
-network and HTTP policy permit the request. List each intended hostname or IP address explicitly.
-
-Credential routing uses the [destination patterns](egress.md#destinations), including their port,
-path, and wildcard rules. Attaching a credential does not establish an MCP server identity.
+Credential routing uses the [destination patterns](egress.md#destinations), including their port
+and path rules. Attaching a credential does not establish an MCP server identity.
 Requests to destinations without an MCP match remain subject to network and HTTP policy.
 Follow [the remote-server policy guidance](mcp-policy.md#scope-of-remote-server-rules) to restrict
 alternative routes to the same application.
@@ -391,7 +419,7 @@ auth.aws.region  = "us-east-1"
 
 A remote MCP backend is the egress backend applied to a remote MCP server: the same `url` and `auth`
 keys, the same validation, and the same re-route on the wire. See [Backends in the egress
-guide](./egress.md#backends) for the full rules — the backend `url` shape, the backend `auth`, the
+guide](./egress.md#backends) for the full rules: the backend `url` shape, the backend `auth`, the
 backend address check, and how a phantom-only `env://` `secret` rides beside a backend. The one
 difference is scope: a backend here re-routes a remote MCP server, and a `backends` key is refused on
 a `type = "stdio"` server, which is a local child with no remote endpoint.
@@ -401,6 +429,21 @@ apply only at `box run` time, in the egress gateway, and the offline command has
 refuses a `[mcp.<name>]` with a backend by name, which stops the whole run. Generate a schema from a
 `box.toml` without that server to get the rest, then write its `mcp:call` rules by hand.
 
+`policy generate-schema` cannot read a `credsd://` secret either: only `box run` reads credsd. It
+refuses a server whose `secret.ref` is `credsd://` by name, which stops the whole run. Generate the
+schema from a `box.toml` without that server. For a token, you can instead give the server an
+`env://` secret and remove its `secret.type` while you generate the schema; a route that signs with
+AWS has no such stand-in.
+
+`policy generate-schema` also runs the load checks of `box run` on each remote MCP server. A server
+whose `secret`, destinations, or name the loader rejects stops the whole run.
+
+When a server's `secret.ref` names a scheme that a
+[`[secret-source.<scheme>]`](config.md#secret-sourcescheme) table declares, `policy generate-schema`
+runs that table's program to read the secret, as `box run` does, and prints the same line on stderr
+first. It reads that secret before it starts a stdio server. A program that returns no secret
+stops the whole run, and the error names the server.
+
 ## Errors and exit codes
 
 `box run` exits with an error before the agent starts when the configuration loader rejects a table.
@@ -409,8 +452,15 @@ refuses a `[mcp.<name>]` with a backend by name, which stops the whole run. Gene
 |---|---|
 | A configuration error that names `[mcp.<name>]` | A key is unknown, a required key is missing, or the name or the program breaks a rule on this page. A `backends` key on a `type = "stdio"` table is an unknown field. |
 | `` `[mcp.<a>]` and `[mcp.<b>]` declare the same command "<command>" `` | Two tables declare the same exact command or wildcard pattern on one alias. Remove one, or change its arguments. |
+| A `secret` error (a scheme that no table declares, a declared scheme with no `secret.env`, two entries with one placeholder variable and different secrets, or a reference to a `pass-secret-env` variable) | A remote MCP server's `secret` follows the egress secret rules. See [Errors in the egress guide](./egress.md#errors-and-exit-codes). |
+| `` `[mcp.<name>] secret.ref` names a secret that the secret source `<scheme>` (<program>) did not return `` | The program of a declared secret source returned no secret when the box started. See [how a run reads the secrets](config.md#how-a-run-reads-the-secrets). |
+| `` `[mcp.<name>]` filesystem entry "<entry>" is refused: this grant reaches <path>, which the secret source `<scheme>` keeps from each workload `` | A stdio server's `filesystem` entry reaches a `reads` or `deny` path of a declared secret source. Remove the entry. See [what Box protects](config.md#what-box-protects). |
+| `` destination host "<host>" is not the spelling the gateway matches a connection against `` | A `type = "http"` destination has an empty label, a character other than an ASCII letter, a digit, `.`, `-`, or `_`, a label over 63 bytes, or a name over 253 bytes, or it ends in a number, such as `10.5`. Write an internationalized name in its punycode (`xn--`) form, and an IPv4 address as four decimal numbers, such as `10.0.0.5`. See [remote destination matching](#remote-destination-matching). |
+| `a remote MCP server destination may not be a wildcard` | A `type = "http"` destination is a `*.` pattern. Name each host of the server. |
+| `` `<entry>` re-routes to backend host "<host>", which `<name>` declares as a remote MCP server `` | An egress or MCP backend `url` names this server's host. Point the backend at another host. |
 | A backend error (more than one backend, a bad backend `url`, a signed `secret` beside a backend, or a refused backend `auth`) | A remote MCP backend follows the egress backend rules. See [Errors in the egress guide](./egress.md#errors-and-exit-codes). |
 | `MCP server "<name>" failed during <step>` | The server failed while the box read its tool list. stderr names the step. |
+| `warning[B0403]: MCP server "<name>" tool "<tool>" is left out, and its calls are refused: <reason>` | The box keeps running. Box can't read that tool's input schema, so it refuses calls to the tool and keeps the rest of the server. See [find the tool and argument names](./mcp-policy.md#step-3-find-the-tool-and-argument-names). |
 | `modern MCP requests require ...` | The client omitted required protocol metadata. Update the client to one that sends the fields on every request. |
 | `Unsupported MCP protocol version` | The request names a modern version Box does not support. The error lists the supported version. |
 | `modern MCP requests cannot use a legacy handshake connection` | The client mixed the modern request protocol with a legacy handshake. Start a new connection using one protocol era. |
@@ -439,6 +489,21 @@ try an implicit shell for an unrecognized executable.
 Failures before the broker selects a route report status 125. After readiness, an incompatible
 protocol version or program identifier also reports 125. After readiness, a closed stream or read
 error ends the alias with status 0. Unrelated recognized frames are ignored.
+
+### HTTP request and catalog errors
+
+The gateway refuses an HTTP MCP request with a top-level `result` or `error`, even when it
+also names a `method`. It returns status 403 with `MCP frame refused` and does not forward the
+request. Remove these response fields from request messages, including fields set to `null`.
+A `tools/list` request must also have `jsonrpc = "2.0"`, a string or integer identifier, and a
+string cursor when present. A repeated or invalid `Mcp-Session-Id` header also causes refusal.
+
+If the tool catalog is not accepted, list tools again at the call's address and session. Box
+accepts a list only when its response identifier matches the request. A malformed refresh removes
+the accepted list for that source; other addresses and sessions keep their lists. Box caches up
+to 64 address/session combinations per configured server at a time. A new list can replace an
+older cached source. If your source was evicted, list its tools again before calling them.
+Eviction preserves shared policy history and any reply already pending for that source.
 
 For a request the policy refuses, see [troubleshooting](./mcp-policy.md#troubleshooting).
 

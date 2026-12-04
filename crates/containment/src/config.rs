@@ -5,10 +5,12 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::ContainmentError;
+use crate::mach::MachService;
 use crate::model::{
     BackendOverride, CommandIdentity, IpcMode, Network, Operation, PathGrant,
     PreparedFilesystemPath, ProcessInfoMode, Scope, SignalMode, WriteProtection,
 };
+use crate::receiving::ReceivingMount;
 
 type Result<T> = std::result::Result<T, ContainmentError>;
 
@@ -23,8 +25,18 @@ type Result<T> = std::result::Result<T, ContainmentError>;
 #[serde(deny_unknown_fields)]
 pub struct ContainmentConfig {
     paths: Vec<PathGrant>,
+    /// Approved sources for incoming Linux mounts. Selecting a source grants no access.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::receiving::deserialize_sources"
+    )]
+    receiving_mounts: Vec<ReceivingMount>,
     identity_requirements: Vec<WriteProtection>,
     write_protections: Vec<WriteProtection>,
+    /// Directories inside a write grant whose whole tree the workload may read but not write.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    write_protected_trees: Vec<WriteProtectedTree>,
     /// Program files that keep the link count they had when opened.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     command_identities: Vec<CommandIdentity>,
@@ -60,9 +72,15 @@ pub struct ContainmentConfig {
     /// `(deny network*)` still stands and AF_INET/AF_UNIX are unaffected).
     #[serde(default)]
     runtime_services: bool,
-    /// Whether macOS FSEvents may disclose names and event metadata beyond the filesystem grants.
+    /// Whether macOS FSEvents is permitted. [`Self::allow_file_watching`] states its reach.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     file_watching: bool,
+    /// Mach services the process may register on macOS. [`Self::allow_mach_register`] states the rules.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    mach_register: Vec<MachService>,
+    /// Mach services the process may look up on macOS. [`Self::allow_mach_lookup`] states the rules.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    mach_lookup: Vec<MachService>,
 }
 
 /// One credential-store floor exception, tied to its matching path grant.
@@ -90,8 +108,10 @@ impl ContainmentConfig {
     pub fn new() -> Self {
         Self {
             paths: Vec::new(),
+            receiving_mounts: Vec::new(),
             identity_requirements: Vec::new(),
             write_protections: Vec::new(),
+            write_protected_trees: Vec::new(),
             command_identities: Vec::new(),
             network: Network::Blocked,
             process: Process::default(),
@@ -104,6 +124,8 @@ impl ContainmentConfig {
             file_attributes: false,
             runtime_services: false,
             file_watching: false,
+            mach_register: Vec::new(),
+            mach_lookup: Vec::new(),
         }
     }
 
@@ -174,8 +196,9 @@ impl ContainmentConfig {
         self.runtime_services
     }
 
-    /// Permit macOS FSEvents, which can disclose denied names and event metadata. Linux ignores
-    /// this setting.
+    /// Permit macOS FSEvents, which can disclose denied names, event metadata, the host-wide event
+    /// count, and each volume's history identifier. A root process can also delete any volume's
+    /// event history. Linux ignores this setting.
     #[must_use]
     pub fn allow_file_watching(mut self) -> Self {
         self.file_watching = true;
@@ -186,9 +209,54 @@ impl ContainmentConfig {
         self.file_watching
     }
 
+    /// Let the process register the macOS Mach service `name`, or every name under a prefix written
+    /// with a trailing `*`. Refuses a bare `*`, a prefix of fewer than two segments, and any
+    /// `com.apple.` name or prefix. Linux ignores this setting.
+    pub fn allow_mach_register(mut self, name: &str) -> Result<Self> {
+        self.mach_register.push(MachService::new(name)?);
+        Ok(self)
+    }
+
+    /// Let the process look up the macOS Mach service `name`, under the rules of
+    /// [`Self::allow_mach_register`]. Linux ignores this setting.
+    pub fn allow_mach_lookup(mut self, name: &str) -> Result<Self> {
+        self.mach_lookup.push(MachService::new(name)?);
+        Ok(self)
+    }
+
+    pub(crate) fn mach_register(&self) -> &[MachService] {
+        &self.mach_register
+    }
+
+    pub(crate) fn mach_lookup(&self) -> &[MachService] {
+        &self.mach_lookup
+    }
+
     /// Resolve one existing filesystem path before an authorization decision.
     pub fn prepare_filesystem_path(path: impl AsRef<Path>) -> Result<PreparedFilesystemPath> {
         PreparedFilesystemPath::new(path)
+    }
+
+    /// Receive incoming Linux mounts at an already-approved directory.
+    ///
+    /// `path` must be the directory's canonical absolute path. The opened `directory` fixes the
+    /// approved object identity; this call retains a duplicate and refuses a replaced path. It adds
+    /// no access grants. The Linux backend separately requires whole-directory permissions and a
+    /// dedicated source mount with an upstream connection. Other platforms refuse this setting.
+    pub fn receive_mounts_from(
+        mut self,
+        path: impl AsRef<Path>,
+        directory: &std::fs::File,
+    ) -> Result<Self> {
+        let source = ReceivingMount::from_opened(path.as_ref(), directory)?;
+        source.require_disjoint(&self.receiving_mounts)?;
+        self.receiving_mounts.push(source);
+        Ok(self)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn receiving_mounts(&self) -> &[ReceivingMount] {
+        &self.receiving_mounts
     }
 
     /// Authorize one operation at one scope on one path.
@@ -290,6 +358,50 @@ impl ContainmentConfig {
         }
         self.write_protections.push(protection);
         Ok(self)
+    }
+
+    /// Deny writes to one existing directory and everything under it, inside a write grant. Read
+    /// and exec grants over it still apply.
+    pub fn protect_write_tree(mut self, path: impl AsRef<Path>) -> Result<Self> {
+        let tree = WriteProtectedTree::new(path.as_ref())?;
+        if self
+            .write_protected_trees
+            .iter()
+            .any(|existing| existing.path == tree.path)
+        {
+            return Err(ContainmentError::ConflictingGrants {
+                reason: format!("{} is write-protected twice", tree.path.display()),
+            });
+        }
+        self.require_protectable(&tree.path)?;
+        self.write_protected_trees.push(tree);
+        Ok(self)
+    }
+
+    /// Refuse a write-protected tree that no write grant reaches, or that a refusal already removes.
+    fn require_protectable(&self, tree: &Path) -> Result<()> {
+        if !self
+            .grants_in(Operation::Write, Scope::Root)
+            .iter()
+            .any(|root| tree.starts_with(&root.resolved))
+        {
+            return Err(ContainmentError::ConfigValidation(format!(
+                "{} is write-protected, but no write grant reaches it, so the protection enforces \
+                 nothing",
+                tree.display()
+            )));
+        }
+        if self
+            .refusals()
+            .iter()
+            .any(|refused| tree.starts_with(&refused.resolved))
+        {
+            return Err(ContainmentError::ConfigValidation(format!(
+                "{} is write-protected inside a refusal, which already removes every access",
+                tree.display()
+            )));
+        }
+        Ok(())
     }
 
     /// Require one opened regular file to keep its path and identity; a backend can allow metadata and existence checks.
@@ -404,6 +516,9 @@ impl ContainmentConfig {
         })?;
         config.validate_credential_store_grants()?;
         config.validate_discovery()?;
+        for tree in &config.write_protected_trees {
+            config.require_protectable(&tree.path)?;
+        }
         Ok(config)
     }
 
@@ -481,6 +596,23 @@ impl ContainmentConfig {
         &self.write_protections
     }
 
+    /// Every write-protected directory, as its resolved path.
+    pub(crate) fn write_protected_trees(&self) -> impl Iterator<Item = &Path> {
+        self.write_protected_trees
+            .iter()
+            .map(|tree| tree.path.as_path())
+    }
+
+    /// Every write-protected directory with the device and inode recorded when it was protected.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn write_protected_tree_identities(
+        &self,
+    ) -> impl Iterator<Item = (&Path, u64, u64)> {
+        self.write_protected_trees
+            .iter()
+            .map(|tree| (tree.path.as_path(), tree.device, tree.inode))
+    }
+
     pub(crate) fn identity_requirements(&self) -> &[WriteProtection] {
         &self.identity_requirements
     }
@@ -554,6 +686,9 @@ impl ContainmentConfig {
     /// `pub(crate)` because each backend re-runs it at its own last safe point, which is this crate's
     /// stated pattern: validate at the façade, then again where the rule is built.
     pub(crate) fn require_live_path_identities(&self) -> Result<()> {
+        for source in &self.receiving_mounts {
+            source.validate_live_identity()?;
+        }
         for granted in &self.paths {
             granted.validate_live_identity()?;
         }
@@ -569,6 +704,9 @@ impl ContainmentConfig {
         }
         for protected in &self.write_protections {
             protected.validate_live_identity()?;
+        }
+        for tree in &self.write_protected_trees {
+            tree.validate_live_identity()?;
         }
         Ok(())
     }
@@ -750,6 +888,57 @@ where
             Ok(path.canonicalize().unwrap_or(path))
         })
         .collect()
+}
+
+/// One directory whose tree is write-protected, with the identity it had when it was named.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WriteProtectedTree {
+    path: PathBuf,
+    device: u64,
+    inode: u64,
+}
+
+impl WriteProtectedTree {
+    fn new(path: &Path) -> Result<Self> {
+        use std::os::unix::fs::MetadataExt as _;
+        let unusable = |reason: String| {
+            ContainmentError::ConfigValidation(format!(
+                "cannot write-protect {}: {reason}",
+                path.display()
+            ))
+        };
+        let link = std::fs::symlink_metadata(path).map_err(|error| unusable(error.to_string()))?;
+        if link.file_type().is_symlink() {
+            return Err(unusable("it is a symbolic link".to_string()));
+        }
+        if !link.is_dir() {
+            return Err(unusable("it is not a directory".to_string()));
+        }
+        let resolved = std::fs::canonicalize(path).map_err(|error| unusable(error.to_string()))?;
+        Ok(Self {
+            path: resolved,
+            device: link.dev(),
+            inode: link.ino(),
+        })
+    }
+
+    fn validate_live_identity(&self) -> Result<()> {
+        use std::os::unix::fs::MetadataExt as _;
+        let live = std::fs::symlink_metadata(&self.path).map_err(|error| {
+            ContainmentError::ConfigValidation(format!(
+                "write-protected {} is gone: {error}",
+                self.path.display()
+            ))
+        })?;
+        if !live.is_dir() || live.dev() != self.device || live.ino() != self.inode {
+            return Err(ContainmentError::ConfigValidation(format!(
+                "write-protected {} was replaced after it was named",
+                self.path.display()
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Refuse `Operation::Deny` from an authorizing verb, so a denial has one constructor.
