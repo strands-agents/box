@@ -167,17 +167,10 @@ impl ProtectedPath {
             .map_err(|error| refuse(format!("cannot be inspected: {error}")))?;
         let mut covered = true;
         if present_only {
-            // A mount covers only a folder or a regular file that is there.
+            // A mount covers only a path that is there: a folder with an empty folder, and a
+            // file, a socket, or a FIFO with an empty file.
             match std::fs::metadata(&resolved) {
-                Ok(metadata) if metadata.is_dir() || metadata.is_file() => {}
-                Ok(_) => {
-                    return Err(refuse(format!(
-                        "names {}, which is not a folder or a regular file. On Linux, Box \
-                         protects only a folder or a regular file: name the folder that holds \
-                         it, or remove the entry",
-                        resolved.display()
-                    )));
-                }
+                Ok(_) => {}
                 Err(error)
                     if matches!(
                         error.kind(),
@@ -609,11 +602,10 @@ pub(crate) mod tests {
         assert_eq!(protected_paths(&BTreeMap::new()), []);
     }
 
-    /// **Where a sandbox denies only a present folder or file, an entry whose path is absent
-    /// keeps its spellings with no cover, and an entry that names a socket is refused**, and a
-    /// present folder or file is covered.
+    /// **Where a sandbox denies only a present path, an entry whose path is absent keeps its
+    /// spellings with no cover**, and a present folder, file, or socket is covered.
     #[test]
-    fn an_absent_path_is_skipped_and_a_socket_is_refused_where_only_a_present_path_is_protected() {
+    fn an_absent_path_is_skipped_and_a_present_one_is_covered_under_the_present_only_rule() {
         let directory = tempfile::tempdir().expect("a home");
         let home = directory.path().canonicalize().expect("the home resolves");
         std::fs::create_dir_all(home.join("vault/store")).expect("a folder of the vault");
@@ -659,26 +651,21 @@ pub(crate) mod tests {
                 "{entry}"
             );
         }
-        // A socket, and a link to it: a mount covers a folder or a regular file alone.
+        // A socket, and a link to it: an empty file covers a path that is not a folder.
         let _socket =
             std::os::unix::net::UnixListener::bind(home.join("agent.sock")).expect("a socket");
         std::os::unix::fs::symlink(home.join("agent.sock"), home.join("linked.sock"))
             .expect("a link to the socket");
         for entry in ["~/agent.sock", "~/linked.sock"] {
             let path = protected(entry);
+            let spelled = path.spellings_on(&home, true).expect("the socket is there");
+            assert!(spelled.covered, "{entry}");
             assert_eq!(
-                path.spellings_on(&home, true)
-                    .expect_err("the path is a socket")
-                    .to_string(),
-                format!(
-                    "invalid `[secret-source.op]` table: `deny` entry {entry:?} names {}, which \
-                     is not a folder or a regular file. On Linux, Box protects only a folder or \
-                     a regular file: name the folder that holds it, or remove the entry",
-                    home.join("agent.sock").display()
-                )
+                spelled,
+                path.spellings_on(&home, false)
+                    .expect("the other rule protects a socket by its name"),
+                "{entry}"
             );
-            path.spellings_on(&home, false)
-                .expect("the other rule protects a socket by its name");
         }
     }
 
