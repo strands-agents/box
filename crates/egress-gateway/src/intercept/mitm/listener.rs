@@ -194,8 +194,9 @@ pub(crate) fn open_governed_upstream(
         host: &connect.host,
         port: connect.port,
     };
-    match state.effect_interceptor.intercept(&resolve) {
-        Ok(_decided) => {}
+    // The host permit is kept so a failed lookup is recorded as a connect that did not open.
+    let host_permit = match state.effect_interceptor.intercept(&resolve) {
+        Ok(permit) => permit,
         Err(error) => {
             emit_connect_decision(
                 state,
@@ -211,7 +212,7 @@ pub(crate) fn open_governed_upstream(
             };
             return Err(refusal);
         }
-    }
+    };
 
     // A backend re-routes the dial to a different host and port. Box resolves and dials only the
     // backend; it never resolves or dials the original destination. The host decision above already
@@ -248,6 +249,8 @@ pub(crate) fn open_governed_upstream(
 
     // Resolve-once + pin, honoring any supervisor DNS override. A resolution failure
     // is a hard 502, never a retry — and never a fallback to the original destination.
+    // Policy permitted the host, so the failure is that permit's outcome, a connect that did not
+    // open, as for an address that refuses the dial below; it is not a deny.
     let override_ip = state.dns_override(resolve_host);
     let pinned =
         match PinnedDestination::resolve_with_override(resolve_host, resolve_port, override_ip) {
@@ -256,10 +259,15 @@ pub(crate) fn open_governed_upstream(
                 emit_connect_decision(
                     state,
                     connect,
-                    AuditDecision::Deny,
+                    AuditDecision::Allow,
                     &error.to_string(),
                     correlation.clone(),
                 );
+                // `NotFound` names a host that did not resolve; `PinnedDestination` keeps only the
+                // resolver's message, not its kind.
+                host_permit
+                    .record_outcome(EffectOutcome::ConnectFailed(io::ErrorKind::NotFound))
+                    .map_err(|_| OpenUpstreamError::Failed)?;
                 return Err(OpenUpstreamError::Failed);
             }
         };
@@ -1090,6 +1098,71 @@ mod tests {
         assert!(
             matches!(result, Err(OpenUpstreamError::Failed)),
             "a backend that resolves to nothing fails closed"
+        );
+    }
+
+    /// An authority that permits everything and keeps each outcome recorded on a host decision.
+    #[derive(Default)]
+    struct HostOutcomes {
+        recorded: Arc<Mutex<Vec<EffectOutcome>>>,
+    }
+
+    struct HostPermit(Arc<Mutex<Vec<EffectOutcome>>>);
+    impl EffectPermit for HostPermit {
+        fn record_outcome(self: Box<Self>, outcome: EffectOutcome) -> io::Result<()> {
+            self.0.lock().unwrap().push(outcome);
+            Ok(())
+        }
+        fn mark_indeterminate(self: Box<Self>) {}
+    }
+
+    impl EffectInterceptor for HostOutcomes {
+        fn intercept(&self, attempt: &EffectAttempt<'_>) -> io::Result<Box<dyn EffectPermit>> {
+            Ok(match attempt {
+                EffectAttempt::Resolve { .. } => Box::new(HostPermit(Arc::clone(&self.recorded))),
+                _ => Box::new(NoopPermit),
+            })
+        }
+    }
+
+    /// A permitted host that fails to resolve is a connect that did not open: its host decision
+    /// records the failure, and its decision is the permit policy gave, not a deny.
+    #[test]
+    fn a_permitted_host_that_fails_to_resolve_records_a_failed_connect_not_a_deny() {
+        let policy = Arc::new(HostOutcomes::default());
+        let recorded = Arc::clone(&policy.recorded);
+        let mut shared = state(policy);
+        let emitter = StubEmitter::new();
+        shared.emitter = Box::new(emitter.clone());
+
+        // `.invalid` is reserved to never resolve (RFC 2606), so this is deterministic and offline.
+        let result = open_governed_upstream(
+            &shared,
+            &connect_to("no-such-host.invalid", 443),
+            &RequestId::new("t"),
+        );
+
+        assert!(
+            matches!(result, Err(OpenUpstreamError::Failed)),
+            "the workload still gets the failure's 502"
+        );
+        assert!(
+            matches!(
+                recorded.lock().unwrap().as_slice(),
+                [EffectOutcome::ConnectFailed(_)]
+            ),
+            "the host decision records the failed lookup: {:?}",
+            recorded.lock().unwrap()
+        );
+        let decisions: Vec<_> = emitter
+            .records()
+            .into_iter()
+            .map(|record| record.decision)
+            .collect();
+        assert_eq!(
+            decisions,
+            vec![AuditDecision::Allow],
+            "the connection decision is the permit policy gave"
         );
     }
 
