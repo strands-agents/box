@@ -494,7 +494,8 @@ Rules written against history:
   carries it as delivered. Pin the event kind (`::request` or `::response`) in
   a predicate so a sum reads one quantity.
 - A window measures elapsed seconds. A rule over `net:connect` counts one event
-  per pinned address; a rule over `http:request` counts one per exchange.
+  per pinned address, and one error for a host that fails to resolve; a rule over
+  `http:request` counts one per exchange.
 - A `Connect` outcome records `host` and `port`. `connected`, the `status` on a `ShellRun`
   or `ShellSpawn` outcome, and the failure category of a `Delivery` reach no event, so a
   failure-rate rule over them matches nothing. An `Fs` outcome is the exception: it records

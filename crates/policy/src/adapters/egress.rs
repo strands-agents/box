@@ -176,7 +176,8 @@ impl EgressEffectInterceptor for EgressPolicyInterceptor {
         effect: &EgressEffectAttempt<'_>,
     ) -> io::Result<Box<dyn EgressEffectPermit>> {
         let decision = match effect {
-            // Name resolution records a request only; each address has its own connect attempt.
+            // Name resolution records a request, and an error only when the lookup fails; each
+            // address has its own connect attempt.
             EgressEffectAttempt::Resolve { host, port } => match self.policy.admit(
                 &self.governed,
                 &self.principal,
@@ -360,6 +361,9 @@ struct McpCallIdentity {
 }
 
 enum AttemptIdentity {
+    /// The host decision before DNS. It records only a failed lookup; each address's own connect
+    /// records the socket.
+    Resolve { host: String, port: u16 },
     Connect {
         host: String,
         port: u16,
@@ -385,6 +389,10 @@ enum AttemptIdentity {
 impl AttemptIdentity {
     fn capture(effect: &EgressEffectAttempt<'_>) -> Self {
         match effect {
+            EgressEffectAttempt::Resolve { host, port } => Self::Resolve {
+                host: (*host).to_string(),
+                port: *port,
+            },
             EgressEffectAttempt::Connect {
                 host,
                 port,
@@ -724,6 +732,22 @@ impl LocalPolicyEffectPermit {
         };
         let delivery = delivery_of(outcome);
         let recorded = match (&self.attempt, delivery) {
+            // A permitted host that failed to resolve is a connect that did not open.
+            (AttemptIdentity::Resolve { host, port }, _)
+                if matches!(outcome, EgressEffectOutcome::ConnectFailed(_)) =>
+            {
+                self.policy.record(
+                    &self.governed,
+                    &self.principal,
+                    request_id,
+                    &Outcome::Connect {
+                        host,
+                        port: *port,
+                        address: None,
+                        connected: false,
+                    },
+                )
+            }
             (
                 AttemptIdentity::Connect {
                     host,
@@ -738,7 +762,7 @@ impl LocalPolicyEffectPermit {
                 &Outcome::Connect {
                     host,
                     port: *port,
-                    address: *address,
+                    address: Some(*address),
                     // False only for a connect that definitely failed. An
                     // indeterminate outcome may have opened the socket, so it stays
                     // a `response` and a rule capping connects still counts it.
@@ -2315,6 +2339,95 @@ mod tests {
                 .intercept(&connect_attempt("10.1.2.3:443".parse().unwrap()))
                 .is_err()
         );
+    }
+
+    /// A permitted name that fails to resolve records its connect as an `error` against the host
+    /// decision's request, with the host and port and no address, so a rule reads it as a connect
+    /// that did not open.
+    #[test]
+    fn a_failed_resolution_records_a_connect_error_with_no_address() {
+        use crate::adapters::correlation_tests::{assert_pair, events};
+        let fixture =
+            interceptor(r#"permit(principal, action == Box::Action::"net:connect", resource);"#);
+        let path = fixture._history.path().join("dogwood.redb");
+        fixture
+            .intercept(&resolve_attempt("api.github.com"))
+            .expect("the host is permitted")
+            .record_outcome(EgressEffectOutcome::ConnectFailed(io::ErrorKind::NotFound))
+            .expect("the failed lookup records");
+        drop(fixture.interceptor);
+        let events = events(&path);
+        assert_eq!(
+            events.len(),
+            2,
+            "the host request and its error: {events:?}"
+        );
+        assert_pair(&events[0], &events[1]);
+        assert_eq!(events[1].action(), "net:connect");
+        assert_eq!(events[1].kind(), "error");
+        let field = |name: &str| events[1].field_path(&["input".to_string(), name.to_string()]);
+        assert_eq!(
+            field("host"),
+            Some(&dogwood_language::Value::String(
+                "api.github.com".to_string()
+            ))
+        );
+        assert_eq!(field("port"), Some(&dogwood_language::Value::Int(443)));
+        assert_eq!(field("ip4"), None, "no address was resolved");
+        assert_eq!(field("ip6"), None, "no address was resolved");
+    }
+
+    /// A history rule on a connect that did not open sees a failed lookup.
+    #[test]
+    fn a_rule_on_a_failed_connect_sees_a_failed_lookup() {
+        let fixture = interceptor(
+            r#"permit(principal, action == Box::Action::"net:connect", resource);
+               forbid(principal, action == Box::Action::"net:connect", resource)
+               when { context.input.port == 9443 }
+               when temporal {
+                   formerly within 3600s (
+                       Box::Action::"net:connect"::error{ input.host: "api.github.com" }
+                   )
+               };"#,
+        );
+        let probe = EgressEffectAttempt::Resolve {
+            host: "api.github.com",
+            port: 9443,
+        };
+        assert!(
+            fixture.intercept(&probe).is_ok(),
+            "no connect has failed yet"
+        );
+        fixture
+            .intercept(&resolve_attempt("api.github.com"))
+            .expect("the host is permitted")
+            .record_outcome(EgressEffectOutcome::ConnectFailed(io::ErrorKind::NotFound))
+            .expect("the failed lookup records");
+        assert!(
+            fixture.intercept(&probe).is_err(),
+            "the failed lookup is a connect error the rule reads"
+        );
+    }
+
+    /// A host decision records only a failed lookup: the address's own connect records the open
+    /// socket, so any other outcome on the host decision adds no event.
+    #[test]
+    fn a_resolution_records_no_outcome_but_a_failed_lookup() {
+        use crate::adapters::correlation_tests::events;
+        let fixture =
+            interceptor(r#"permit(principal, action == Box::Action::"net:connect", resource);"#);
+        let path = fixture._history.path().join("dogwood.redb");
+        fixture
+            .intercept(&resolve_attempt("api.github.com"))
+            .expect("the host is permitted")
+            .record_outcome(EgressEffectOutcome::Connected(
+                "203.0.113.7:443".parse().unwrap(),
+            ))
+            .expect("the outcome is accepted");
+        drop(fixture.interceptor);
+        let events = events(&path);
+        assert_eq!(events.len(), 1, "only the host request: {events:?}");
+        assert_eq!(events[0].kind(), "request");
     }
 
     fn connect_attempt(address: SocketAddr) -> EgressEffectAttempt<'static> {

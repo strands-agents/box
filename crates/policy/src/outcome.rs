@@ -85,8 +85,8 @@ pub enum Outcome<'a> {
         host: &'a str,
         /// The logical destination port.
         port: u16,
-        /// The pinned address the attempt used.
-        address: SocketAddr,
+        /// The pinned address the attempt used, or `None` when the host failed to resolve.
+        address: Option<SocketAddr>,
         /// Whether the socket opened or may have opened. False only for a connect
         /// that definitely failed, because only a definite failure records an
         /// `error` event.

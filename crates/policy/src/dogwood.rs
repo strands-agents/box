@@ -2492,7 +2492,10 @@ fn outcome_fields(outcome: &Outcome<'_>) -> Vec<(&'static str, Value)> {
                 (attr::HOST, Value::String((*host).to_string())),
                 (attr::PORT, Value::Int(i64::from(*port))),
             ];
-            fields.extend(address_fields(address.ip()));
+            // A host that failed to resolve has no address, as its request leg has none.
+            if let Some(address) = address {
+                fields.extend(address_fields(address.ip()));
+            }
             fields
         }
         Outcome::Http {
