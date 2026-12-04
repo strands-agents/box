@@ -1,11 +1,44 @@
 <!-- Title: a conventional commit with a lowercase subject, such as
 `fix(cli): refuse a profile with no agent`. crates/cli/AGENTS.md#pull-request-title lists the types and scopes. -->
 
-## Description
-<!-- Write plain prose, as a teammate would. Lead with the problem this change solves and why the
-change is right, then say how it works in a few sentences. Do not use stacked bold labels or a file
-list. Name each decision entry the change adds or rewrites, by anchor.
-When Cargo.lock changes, say which versions moved and why. -->
+## Human readable summary
+
+<!-- Write for a reviewer who knows Box but may be new to this component. Say who is trying
+to do what, what happens today, and what changes for them. Use plain English and define
+unfamiliar terms where you first need them. Aim for two or three short sentences. Use one
+if it suffices and four at most. Keep the summary text only. Put implementation details and
+extended examples in Detailed overview. -->
+
+**Author's assessed risk level**: Low | Medium | High <!-- Keep one level. -->
+
+## Design and System changes
+
+<!-- Keep one bold status on each line. Follow it with one short sentence in plain text.
+On the Design line, name any primitive whose contract changes. On the System changes line,
+name any primitive whose implementation or runtime behavior changes. -->
+- **Design**: **Changed | Remains the same**. <!-- Explain why the design changes or stays the same. -->
+- **System changes**: **Minimal | Major | None.** <!-- Explain the effect on the running system.
+  For documentation alone, use None and say what readers can do or understand. -->
+
+## Detailed overview
+
+- **Primitives** — <!-- Name each changed core operation or interface, such as a policy action
+  or a stored record. Describe its behavior before and after. Write "None" if none change.
+  If a [frozen interface](../AGENTS.md#strands-box-is-interface-frozen) changes, say what breaks. -->
+- **Test coverage** — <!-- Summarize what existing tests cover and what any new or updated tests
+  add, including end-to-end tests. If verification was manual, say so. Give results and gaps in How we tested it. -->
+
+<!-- Start each bullet with a short bold topic. Explain one change and its reason per bullet.
+Describe the behavior in place of listing files. Link directly to each decision entry you
+relied on, added, or revised.
+If Cargo.lock changes, say which versions moved and why. Name any deferred work and its reason. -->
+
+## How we tested it
+
+<!-- Use one short bullet per check. Start with a bold label such as **Unit tests - added and updated**
+or **Integration tests - added and ran manually**. Use labels that fit the change. Give the
+result, including any checks the automated build cannot run and any gaps. For Box Core, name
+the operating systems tested. -->
 
 ## Related Issues
 
@@ -20,13 +53,6 @@ New feature
 Breaking change
 Documentation update
 Other (please describe):
-
-## Testing
-
-How have you tested the change? Verify that the changes do not break functionality or introduce new warnings.
-
-- [ ] I ran the relevant suites (`just check`, or `cargo test --workspace --all-features`)
-- [ ] If I touched Rust, I ran `cargo fmt --all` and `cargo clippy --workspace --all-targets --all-features -- -D warnings`
 
 ## Checklist
 - [ ] I have read the [CONTRIBUTING](../CONTRIBUTING.md) document

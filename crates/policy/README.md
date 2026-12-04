@@ -18,10 +18,9 @@ enforcement point.
 
 ## Public Interface
 
-A standalone build of this package exports **63 names with `--all-features`, and 54 by default.**
-The adapter features add seven names. The `experimental-idle-flush` feature adds two timer types.
-The Box package enables these features in its own composition; it does not change this
-package's default feature set.
+A standalone build of this package exports **65 names with `--all-features`, and 58 by default.**
+Every build exports the two history timer types. Box enables the three adapter features,
+which add seven names.
 
 `PrincipalKind` left on 2026-08-18. The three enforcement-point principals collapsed into one
 `Agent`, so a kind enum named a distinction that no longer exists.
@@ -49,7 +48,7 @@ package's default feature set.
 | `ToolGrammar`, `ToolGrammars`, `ToolGrammarError` | One checked tool grammar from its `box.toml` table, the set a box installs with no two that share a name or a program, the action schema with their actions, and why one is refused. |
 | `GrammarBindings`, `BindingRefusal` | The engine's tool grammars bound to each tool's opened program file and called name, which `PolicyEngine::bound_by` installs for the engine's life, and why declaring a tool or installing bindings from another engine is refused. |
 | `EgressPolicyInterceptor` and `ReplyReader` (`egress-adapter`), `ShellPolicyInterceptor` (`shell-adapter`), `ScriptPolicyInterceptor`, `ScriptPermit`, `ScriptRefusal`, and `RenameDestination` (`script-adapter`) | One adapter per enforcement point, each behind its own feature. `ReplyReader` reads one remote `tools/call` reply body, plain JSON or Server-Sent Events, as it grows, and finds the JSON-RPC reply to its request. |
-| `HistoryFlusher`, `HistoryFlushSnapshot` (`experimental-idle-flush`) | Own one timer and observe its completed flush calls. |
+| `HistoryFlusher`, `HistoryFlushSnapshot` | Own one timer and observe its completed flush calls. |
 
 The lifecycle is:
 
@@ -523,15 +522,10 @@ history-based prerequisites. The adapter does not erase or convert existing hist
 <a id="experimental-idle-history-flushing"></a>
 ## Periodic history persistence
 
-The `experimental-idle-flush` feature in `crates/policy/Cargo.toml` adds an owned timer
-for periodic persistence. The pinned public `dogwood-local-engine = "=1.1.2"` package
-provides the required durability and flush interfaces. This feature is not enabled
-by default in the standalone policy package.
-
-`PolicyEngine::open` uses per-event persistence, even when the feature is compiled in.
-The caller must select periodic persistence explicitly. The Box package enables the
-feature by default and makes that selection; see its
-[history persistence settings](../box/README.md#experimental-history-timer).
+`PolicyEngine::open` persists each event before returning unless its caller selects periodic
+persistence. The policy crate exposes the timer and flush methods in every build. Remove
+`experimental-idle-flush` from Cargo dependency feature lists when upgrading.
+Box selects periodic persistence for each [hosted run](../box/README.md#history-persistence).
 For another composition, select periodic persistence and start one timer on the same
 `Arc<PolicyEngine>`:
 

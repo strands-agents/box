@@ -253,6 +253,7 @@ fn request_attempt(port: u16, body_bytes: usize) -> EffectAttempt<'static> {
         path: "/v1/messages",
         body_bytes,
         intercepted: true,
+        mcp_source: None,
         websocket: false,
         mcp: None,
     }
@@ -282,6 +283,7 @@ fn mcp_request_attempt(
         path: "/mcp",
         body_bytes: 64,
         intercepted: false,
+        mcp_source: None,
         websocket: false,
         mcp: Some(McpFrame::ToolCall {
             server,
@@ -540,6 +542,7 @@ fn request_to_host(host: &'static str) -> EffectAttempt<'static> {
         path: "/",
         body_bytes: 0,
         intercepted: true,
+        mcp_source: None,
         websocket: false,
         mcp: None,
     }
