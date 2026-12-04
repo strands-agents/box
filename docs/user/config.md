@@ -367,6 +367,10 @@ Both tables hold one process, in one shape:
 The box adds the runtime minimum to every process; see
 [the runtime minimum](../design/containment.md#the-runtime-minimum).
 
+Every box raises its own open-file limit as far as the system allows, because its egress gateway
+holds file descriptors for each connection in flight. The agent, every tool, and every stdio MCP
+server start with the open-file limit the box started with.
+
 The program is a full path or a bare name. A bare name uses `env.PATH` when set.
 Otherwise, Box uses the operator's `PATH`, or `/usr/bin:/bin` if it is absent. In the Shell, the last
 part of a `[tool]`'s program is the name that runs it, before the operator's `PATH`, and `run` prints
@@ -663,10 +667,10 @@ On Linux, the box starts no listener's relay until the agent's sandbox reports t
 a caller that arrives earlier waits in the listen queue. A sandbox that does not report ready within
 60 seconds refuses the run.
 
-The box raises its own open-file limit as far as the system allows, and holds at most an eighth of
-it in callers at once, split evenly across the listeners; a further caller waits until one closes. The agent and every tool start with
-the open-file limit the box started with. When nothing accepts on `workload_port`, the box closes each caller and prints
-one line until a caller is served again.
+The box holds at most an eighth of [its own raised open-file limit](#agent-and-toolname) in callers
+at once, split evenly across the listeners. A further caller waits until one closes. When nothing
+accepts on `workload_port`, the box closes each caller and prints one line until a caller is served
+again.
 
 ## `[agent.filesystem]` and `[tool.<name>.filesystem]`
 
