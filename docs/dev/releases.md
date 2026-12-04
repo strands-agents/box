@@ -13,6 +13,15 @@ The [CLI macOS release guide](macos-release-cli.md) describes the CLI's package,
 
 ## Choose a version
 
+Use the [Box versioning policy](../../VERSIONING.md) to choose the next `major.minor.patch` version for both products.
+Compare the changes since the latest stable tag. For a breaking change, put `!` before the colon in the pull request title, as in `feat(cli)!: remove a flag`.
+The squash merge preserves the title on `main`.
+
+Before publication, review the merged changes and prepare an upgrade note for each breaking change.
+Name the affected users, what changes for them, and the steps they need to take.
+
+### Release tags and platforms
+
 Every release, stable or prerelease, publishes macOS Apple silicon and the Amazon Linux 2023 ARM64 archives of both products.
 The workflow also publishes the Linux x86-64 archives of both products by default. Set `publish_linux_x86=false` to omit them.
 
@@ -78,6 +87,7 @@ Real releases require macOS signing and signed-package verification, including r
 Box Core's signing job and the CLI's signing job both run in the protected `macos-signing` environment, which only `main` can use.
 Approve the signing environment when requested, then approve `release-gate` after the checks pass.
 The workflow creates the tag and publishes the verified bundle from that run.
+For a breaking release, edit the published release on GitHub and add the prepared upgrade notes above the generated installation instructions.
 A new run rebuilds the package. Keep the hashes from the publication run.
 
 By default, every release publishes these files, with the selected tag in place of `<tag>`:
