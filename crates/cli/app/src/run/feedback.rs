@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::{Map, Value, json};
 use strands_box_cli_feedback::{
     Draft, TEXT_FIELDS, create, drafts, expire, fingerprint, home_as_tilde, ingest, is_hidden,
-    replace, validate,
+    last_call, replace, validate,
 };
 
 use super::{Launcher, answer_yes, confirm, create_real_directory};
@@ -18,6 +18,8 @@ const ENDPOINT: &str = "BOX_FEEDBACK_ENDPOINT";
 /// The largest body the service takes, in bytes.
 const BODY_CAP: usize = 8192;
 const EDIT_HELP: &str = "# Edit the report, save, and quit.\n";
+/// `box run` says how many drafts wait each time their number reaches a multiple of this.
+const NOTICE_EVERY: usize = 5;
 
 /// What `box feedback` was asked to do, with the draft's number in the list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,6 +98,34 @@ fn plain(table: &Value, name: &str, limit: usize) -> String {
 /// A draft's title for one line of the terminal: [`plain`], with a line break shown as a space.
 fn title(report: &Value) -> String {
     plain(report, "title", 80).replace('\n', " ")
+}
+
+/// The box ID of the run that queued `draft`, or nothing when the draft records none.
+fn run_of(draft: &Draft) -> &str {
+    text(&draft.value["run"], "box_id")
+}
+
+/// The line above one run's drafts in the list: the run's profile, project, and box ID, and how
+/// long before `now` the agent wrote the first of them.
+fn heading(draft: &Value, now: SystemTime) -> String {
+    let written = draft["created_at_ms"].as_u64().unwrap_or_default();
+    let ago = |count: u64, unit: &str| match count {
+        1 => format!("1 {unit} ago"),
+        _ => format!("{count} {unit}s ago"),
+    };
+    let age = match millis(now).saturating_sub(written) / 1000 {
+        seconds @ ..60 => ago(seconds, "second"),
+        seconds @ ..3600 => ago(seconds / 60, "minute"),
+        seconds @ ..86400 => ago(seconds / 3600, "hour"),
+        seconds => ago(seconds / 86400, "day"),
+    };
+    ["profile", "project", "box_id"]
+        .iter()
+        .map(|name| plain(&draft["run"], name, 80).replace('\n', " "))
+        .filter(|part| !part.is_empty())
+        .chain([age])
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 /// The address `endpoint` spells, when reports may go to it: `https` anywhere, `http` only on this
@@ -181,7 +211,14 @@ impl Launcher {
         if expired > 0 {
             eprintln!("box: removed {expired} feedback draft(s) older than 7 days");
         }
-        drafts(&queue).map_err(|source| io_error("read", &queue, source))
+        let mut waiting = drafts(&queue).map_err(|source| io_error("read", &queue, source))?;
+        // One run's drafts stay together, and the runs keep the order of their first drafts.
+        let runs: Vec<String> = waiting
+            .iter()
+            .map(|draft| run_of(draft).to_owned())
+            .collect();
+        waiting.sort_by_key(|draft| runs.iter().position(|run| run == run_of(draft)));
+        Ok(waiting)
     }
 
     /// The draft numbered `number` in the list, and how many drafts are waiting.
@@ -285,8 +322,13 @@ impl Launcher {
         if waiting.is_empty() {
             return say(output, "No feedback drafts are waiting.\n");
         }
-        let mut lines = format!("{:<3}{:<18}{:<12}TITLE\n", "#", "KIND", "UNBLOCKED");
+        let now = SystemTime::now();
+        let mut lines = String::new();
         for (index, draft) in waiting.iter().enumerate() {
+            if index == 0 || run_of(draft) != run_of(&waiting[index - 1]) {
+                let gap = if index == 0 { "" } else { "\n" };
+                lines.push_str(&format!("{gap}{}\n", heading(&draft.value, now)));
+            }
             let report = &draft.value["report"];
             let title = title(report);
             let note = match (draft.value.get("problem"), draft.value["seen"].as_u64()) {
@@ -295,7 +337,7 @@ impl Launcher {
                 _ => String::new(),
             };
             lines.push_str(&format!(
-                "{:<3}{:<18}{:<12}{title}{note}\n",
+                "  {:<3}{:<18}{:<12}{title}{note}\n",
                 index + 1,
                 plain(report, "kind", 16),
                 plain(report, "unblocked", 10),
@@ -556,29 +598,42 @@ impl Launcher {
         )
     }
 
-    /// Queue the reports the agent left during the run that began at `started` and whose `box.toml`
-    /// is `config`, and say when drafts are waiting.
-    pub fn feedback_notice(&self, box_id: &str, config: &Path, started: SystemTime) {
+    /// Queue the reports the agent left during the run of `profile` in `project` that began at
+    /// `started` and whose `box.toml` is `config`, and say at most one thing about the drafts.
+    pub fn feedback_notice(
+        &self,
+        box_id: &str,
+        profile: &str,
+        project: &Path,
+        config: &Path,
+        started: SystemTime,
+    ) {
         let queue = self.feedback_queue();
+        let homes = self.feedback_homes();
+        let mut run = Map::new();
+        run.insert("box_id".into(), box_id.into());
+        run.insert("profile".into(), profile.into());
+        run.insert("project".into(), project.display().to_string().into());
+        home_as_tilde(&mut run, &homes);
+        let run = Value::Object(run);
         let base = super::box_home_base(&self.host.home, &self.host.box_home);
         // Before the inbox is read, so a report sent more than 7 days ago can be drafted again.
         let expired = expire(&queue, SystemTime::now());
         if expired > 0 {
             eprintln!("box: removed {expired} feedback draft(s) older than 7 days");
         }
+        let before: Vec<PathBuf> = drafts(&queue)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|draft| draft.path)
+            .collect();
         let taken = self
             .feedback_inbox(config)
             .filter(|inbox| inbox.symlink_metadata().is_ok_and(|inbox| inbox.is_dir()))
             .map(|inbox| {
                 create_real_directory(&queue, base).and_then(|()| {
-                    ingest(
-                        &inbox,
-                        &queue,
-                        Some(box_id),
-                        &self.feedback_homes(),
-                        started,
-                    )
-                    .map_err(|source| io_error("write", &queue, source))
+                    ingest(&inbox, &queue, Some(&run), &homes, started)
+                        .map_err(|source| io_error("write", &queue, source))
                 })
             })
             .transpose()
@@ -587,24 +642,35 @@ impl Launcher {
                 None
             })
             .unwrap_or_default();
-        if taken.repeats > 0 {
-            eprintln!(
-                "box: {} feedback report(s) repeat one that is already waiting or sent, and were not queued again",
-                taken.repeats
-            );
-        }
         if taken.discarded > 0 {
             eprintln!(
                 "box: discarded {} feedback file(s) from the agent: not a report, or past the limit of 3 for one run",
                 taken.discarded
             );
         }
-        match drafts(&queue).map_or(0, |waiting| waiting.len()) {
-            0 => {}
-            1 => eprintln!("box: 1 feedback draft is waiting; review it with: box feedback list"),
-            count => eprintln!(
-                "box: {count} feedback drafts are waiting; review them with: box feedback list"
-            ),
+        let waiting = drafts(&queue).unwrap_or_default();
+        let blocked = waiting.iter().any(|draft| {
+            !before.contains(&draft.path) && text(&draft.value["report"], "unblocked") == "no"
+        });
+        if blocked {
+            eprintln!(
+                "box: Box blocked your agent, and it drafted a report; review it with: box feedback"
+            );
+        } else if waiting.len() / NOTICE_EVERY > before.len() / NOTICE_EVERY {
+            eprintln!(
+                "box: {} feedback drafts are waiting; review them with: box feedback",
+                waiting.len()
+            );
+        } else {
+            match last_call(&queue, SystemTime::now()) {
+                0 => {}
+                1 => eprintln!(
+                    "box: 1 feedback draft is deleted within a day; review it with: box feedback"
+                ),
+                count => eprintln!(
+                    "box: {count} feedback drafts are deleted within a day; review them with: box feedback"
+                ),
+            }
         }
     }
 

@@ -206,11 +206,11 @@ fn the_list_numbers_drafts_oldest_first_and_show_prints_what_would_be_sent() {
     assert!(ok, "{list}");
     let rows: Vec<&str> = list.lines().collect();
     assert!(
-        rows[1].starts_with("1  tool_differs") && rows[1].ends_with("first"),
+        rows[1].starts_with("  1  tool_differs") && rows[1].ends_with("first"),
         "{list}"
     );
     assert!(
-        rows[2].starts_with("2  tool_differs") && rows[2].ends_with("second"),
+        rows[2].starts_with("  2  tool_differs") && rows[2].ends_with("second"),
         "{list}"
     );
 
@@ -262,6 +262,74 @@ fn the_list_numbers_drafts_oldest_first_and_show_prints_what_would_be_sent() {
 
     let (ok, _, error) = home.run(&["show", "3"]);
     assert!(!ok && error.contains("no draft 3"), "{error}");
+}
+
+#[test]
+fn the_list_groups_drafts_by_run_and_every_command_uses_its_numbers() {
+    let home = Home::with(&["first", "second", "third"]);
+    // The first and third drafts are from one run, and the second is from a later one.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let (hours, minute) = (now - 2 * 60 * 60 * 1000 - 60_000, now - 90_000);
+    for (number, id, project, written) in [
+        (1, "b-aaaa", "~/shop", hours),
+        (2, "b-bbbb", "~/api", minute),
+        (3, "b-aaaa", "~/shop", now),
+    ] {
+        let mut draft = home.read(number);
+        draft["created_at_ms"] = written.into();
+        draft["run"] = json!({"box_id": id, "profile": "claude", "project": project});
+        std::fs::write(home.draft(number), draft.to_string()).unwrap();
+    }
+    let (ok, list, error) = home.run(&[]);
+    assert!(ok, "box feedback alone lists the drafts: {error}");
+    assert_eq!(home.run(&["list"]).1, list);
+    let rows: Vec<&str> = list.lines().collect();
+    assert_eq!(rows[0], "claude · ~/shop · b-aaaa · 2 hours ago", "{list}");
+    assert!(
+        rows[1].starts_with("  1  ") && rows[1].ends_with("first"),
+        "{list}"
+    );
+    assert!(
+        rows[2].starts_with("  2  ") && rows[2].ends_with("third"),
+        "{list}"
+    );
+    assert_eq!(rows[3], "", "{list}");
+    assert_eq!(rows[4], "claude · ~/api · b-bbbb · 1 minute ago", "{list}");
+    assert!(
+        rows[5].starts_with("  3  ") && rows[5].ends_with("second"),
+        "{list}"
+    );
+
+    let (_, shown, _) = home.run(&["show", "2"]);
+    assert!(
+        shown.contains("\n  third\n"),
+        "show 2 is row 2 of the list: {shown}"
+    );
+    let (_, asked, _) = home.send("2", Some("https://feedback.example/box"), "n\n");
+    assert!(
+        asked.contains(r#""strands.feedback.title": "third""#),
+        "{asked}"
+    );
+    let mut each = home.command(&["send"]);
+    each.env("BOX_FEEDBACK_ENDPOINT", "https://feedback.example/box");
+    let (_, asked, _) = on_terminal(each, "n\nq\n");
+    assert!(
+        asked.contains(r#""third""#) && !asked.contains(r#""second""#),
+        "send goes through the drafts in the list's order: {asked}"
+    );
+    let edited = home
+        .command(&["edit", "2"])
+        .env("EDITOR", r#"perl -pi -e 's/^title = .*/title = "edited"/'"#)
+        .output()
+        .unwrap();
+    assert!(edited.status.success());
+    assert_eq!(home.read(3)["report"]["title"], "edited");
+    let (ok, said, _) = home.run(&["discard", "3", "--no-ask"]);
+    assert!(ok && said.contains("Discarded: second"), "{said}");
+    assert!(!home.draft(2).exists() && home.draft(3).exists());
 }
 
 #[test]
@@ -342,7 +410,7 @@ fn a_title_with_a_line_break_stays_on_one_row() {
     assert!(ok, "{error}");
     let rows: Vec<&str> = said.lines().filter(|line| line.contains("two")).collect();
     assert_eq!(rows.len(), 1, "{said}");
-    assert!(rows[0].starts_with("1  "), "{said}");
+    assert!(rows[0].starts_with("  1  "), "{said}");
     let (ok, said, error) = home.run(&["discard", "1", "--no-ask"]);
     assert!(ok, "{error}");
     assert_eq!(said.lines().count(), 1, "{said}");

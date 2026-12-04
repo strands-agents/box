@@ -24,7 +24,9 @@ report in full before it leaves your machine.
   report that breaks a limit is kept for you to fix or discard, never cut.
 - The queue is in your Box folder. `box` refuses a profile that would let an agent write there, so
   the agent cannot change a queued report. No pack that comes with `box` lets it read there.
-- `box run` tells you at the end when drafts are waiting.
+- `box run` tells you at the end when a report says the agent was blocked, each time the number
+  of drafts waiting reaches a multiple of 5, and once when a draft is a day from deletion.
+  Otherwise it says nothing about feedback.
 - `box feedback send <number>` prints exactly what will be sent, asks, and sends it on a yes.
   The agent cannot approve a report: from inside the box it can neither change
   `~/.strands/box/feedback` nor run `box`. `send` also works only on a terminal, which keeps a
@@ -47,7 +49,8 @@ report in full before it leaves your machine.
 `box` writes your home folder as `~` in every field, so a path under it does not hold your user
 name.
 `box` adds nothing else: no prompts, agent output, file contents, profile or policy text, or
-environment. `box` replaces text that looks like a known kind of credential with `[redacted]`.
+environment. A draft on your machine also records the profile, the project folder, and the box ID
+of the run it came from, so that `box feedback` can list drafts by run. None of the three is sent. `box` replaces text that looks like a known kind of credential with `[redacted]`.
 `box` also removes characters that a terminal does not show, such as zero-width characters and
 marks that change the order of text.
 The agent writes the rest freely, so read a draft before you send it, and edit or discard it when

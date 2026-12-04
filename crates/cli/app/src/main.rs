@@ -103,7 +103,7 @@ Examples:
         after_help = "Nothing leaves this machine until you run box feedback send and answer yes.
 
 Examples:
-  box feedback list        List the drafts that are waiting
+  box feedback             List the drafts that are waiting, by the run they came from
   box feedback show 1      Read draft 1, and see exactly what would be sent
   box feedback edit 1      Change draft 1 in your editor
   box feedback discard 1   Delete draft 1, after asking you
@@ -112,7 +112,7 @@ Examples:
     )]
     Feedback {
         #[command(subcommand)]
-        command: FeedbackCommand,
+        command: Option<FeedbackCommand>,
     },
     /// Show what a Box message code means and what to do about it.
     #[command(after_help = "Examples:
@@ -130,7 +130,7 @@ Examples:
 
 #[derive(Debug, Subcommand)]
 enum FeedbackCommand {
-    /// List the drafts that are waiting, oldest first.
+    /// List the drafts that are waiting, by the run they came from, as `box feedback` alone does.
     List,
     /// Print one draft and exactly what sending it would send.
     Show {
@@ -576,13 +576,13 @@ fn main() -> ExitCode {
         Command::Feedback { command } => Launcher::from_host()
             .feedback(
                 match command {
-                    FeedbackCommand::List => FeedbackAction::List,
-                    FeedbackCommand::Show { number } => FeedbackAction::Show(number),
-                    FeedbackCommand::Edit { number } => FeedbackAction::Edit(number),
-                    FeedbackCommand::Discard { number, no_ask } => {
+                    None | Some(FeedbackCommand::List) => FeedbackAction::List,
+                    Some(FeedbackCommand::Show { number }) => FeedbackAction::Show(number),
+                    Some(FeedbackCommand::Edit { number }) => FeedbackAction::Edit(number),
+                    Some(FeedbackCommand::Discard { number, no_ask }) => {
                         FeedbackAction::Discard(number, no_ask)
                     }
-                    FeedbackCommand::Send { number } => FeedbackAction::Send(number),
+                    Some(FeedbackCommand::Send { number }) => FeedbackAction::Send(number),
                 },
                 std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
                 &mut std::io::stdin().lock(),
@@ -979,6 +979,7 @@ fn run(
 ) -> Result<ExitCode, Error> {
     let started = Instant::now();
     let began = std::time::SystemTime::now();
+    let project = std::env::current_dir().unwrap_or_default();
     let launcher = run_launcher(banner);
     let (launch, session) = prepare_run(
         name,
@@ -992,7 +993,7 @@ fn run(
     let id = launch.name().to_owned();
     let config = launch.config().to_path_buf();
     let result = launch.run_with_telemetry(args, session);
-    launcher.feedback_notice(&id, &config, began);
+    launcher.feedback_notice(&id, name, &project, &config, began);
     result
 }
 

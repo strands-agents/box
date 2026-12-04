@@ -532,27 +532,46 @@ code.
 
 Review the reports your agent drafted about trouble with Box, and send the ones you approve. The
 packs that come with `box` do not ask their agent to draft reports yet, so a draft appears only
-when you ask your agent to write one. The drafts wait on your machine, and `box run` tells you
-when it ends:
+when you ask your agent to write one. The drafts wait on your machine. When a run ends,
+`box run` prints at most one line about them, and most runs print none:
 
 ```text
-box: 2 feedback drafts are waiting; review them with: box feedback list
+box: Box blocked your agent, and it drafted a report; review it with: box feedback
+box: 5 feedback drafts are waiting; review them with: box feedback
+box: 1 feedback draft is deleted within a day; review it with: box feedback
 ```
+
+The first line comes when a report from this run says the agent could not get past the problem.
+The second comes each time the number of drafts waiting reaches 5, 10, and so on. The third comes
+once for a draft, in the last day before `box` deletes it.
 
 Nothing is sent until you run `box feedback send` and answer yes.
 [Feedback reports](../../FEEDBACK.md) says what a report holds and what `box` adds to it.
 
 ```sh
-box feedback list
+box feedback
 ```
 
 ```text
-box feedback (list | show <number> | edit <number> | discard <number> [--no-ask] | send [<number>])
+claude · ~/code/shop · b-5b8e3d70c92f14ab · 2 hours ago
+  1  refusal           no          wget refused by default-deny policy
+  2  tool_differs      workaround  Box curl rejects --retry  (seen 3 times)
+
+claude · ~/code/api · b-287e61a2d05c93b7 · 5 minutes ago
+  3  missing_guidance  workaround  rg is unavailable in this box
+```
+
+The list puts the drafts of one run together, under a line with the run's profile, project folder,
+and box ID, and how long ago the agent wrote the first of them. Each row has the draft's number,
+its kind, whether the agent got past the problem, and its title.
+
+```text
+box feedback [list | show <number> | edit <number> | discard <number> [--no-ask] | send [<number>]]
 ```
 
 | Command | What it does |
 | --- | --- |
-| `list` | List the drafts that are waiting, oldest first. |
+| `list` | List the drafts that are waiting, by the run they came from. `box feedback` alone does the same. |
 | `show <number>` | Print one draft, then exactly what `send` would send. |
 | `edit <number>` | Open the draft in `$VISUAL`, or else `$EDITOR`. A change is kept only when it passes the report's limits; otherwise `box` names the field and leaves the draft as it was. |
 | `discard <number>` | Name the draft's title, ask, and delete the draft on a yes. `--no-ask` deletes it without the question; without a terminal, `discard` needs it. |
@@ -566,7 +585,7 @@ repeat of a report you already sent. The count is sent with the report.
 A draft marked `(needs an edit)` broke one of the report's limits, such as a title over 80
 characters. `show` names the limit, and `send` refuses the draft until `edit` fixes it.
 
-`<number>` is the draft's number in the list. The numbers change when a draft is sent or
+`<number>` is the draft's number in the list, and the numbers run through every run. The numbers change when a draft is sent or
 discarded, or when a run ends and queues another, so `send` shows the whole report before it asks
 and `discard` names the draft's title.
 

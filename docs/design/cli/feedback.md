@@ -15,8 +15,8 @@ and [feedback is not telemetry](decisions.md#feedback-is-its-own-route-and-never
 | Step | Where | What happens |
 | --- | --- | --- |
 | Draft | The agent's temporary folder, `box-feedback/` in `${{ storage.tmp }}` | The agent writes one JSON file for each report, with its own file tool. |
-| Queue | `box run`, as it ends | `box` moves each report to `feedback/drafts/` in the Box home and says how many drafts wait. |
-| Review | `box feedback` | The operator lists, reads, edits, discards, or sends each draft. |
+| Queue | `box run`, as it ends | `box` moves each report to `feedback/drafts/` in the Box home, and prints at most one line about the drafts. |
+| Review | `box feedback` | The operator lists the drafts by run, and reads, edits, discards, or sends each one. |
 | Send | `box feedback send` | `box` prints the exact body, asks, and posts it to the address in `BOX_FEEDBACK_ENDPOINT`. A copy goes to `feedback/sent/`. |
 
 Box Core takes no part. The agent needs no grant, policy rule, tool, or server: every agent pack
@@ -56,7 +56,7 @@ in one run, and takes those oldest first:
 | A report whose fingerprint matches a sent report | Removed. |
 | A fourth new report in one run | Removed. |
 | A report that breaks a rule, such as a title over 80 characters or an unknown field | Queued with the rule in `problem`, and only its known text fields, cleaned and uncut. `box feedback` sends it only after an edit that passes. One that keeps no known text is removed, and one whose kind and Box output match a waiting draft that broke a rule is removed as a repeat. |
-| Any other report | Checked, cleaned, and queued with the run's box ID. |
+| Any other report | Checked, cleaned, and queued with the run's box ID, profile, and project folder in `run`. The project folder has the home folder as `~`. `box feedback` never sends `run`. |
 
 Cleaning turns a tab into a space, strips the other control characters, and strips each character
 with Unicode's
@@ -75,8 +75,8 @@ terminal. The queue is in the Box
 home, which [no profile can grant](decisions.md#a-run-cannot-write-what-a-later-run-trusts), so the
 agent cannot change a queued report. A profile can still grant a read there, and no shipped pack
 does. The draft is written before the agent's file is
-removed, so a failed write loses no report. `box run` prints how many files it removed, how many
-repeats it found, and how many drafts wait. A failure here never fails the run:
+removed, so a failed write loses no report. `box run` prints how many files it removed. A failure
+here never fails the run:
 `box run` says that it could not queue the reports, and they stay in the agent's folder.
 
 A run that `box` cannot finish, such as one that is killed, leaves its files in the folder. The
@@ -87,6 +87,31 @@ and the copy of a sent report, that `box` last wrote more than 7 days ago. A dra
 about a problem that is fixed, and once the copy of a sent report is gone the same problem can be
 drafted again. The age is the file's own time, which `box` sets when it queues a report, counts a
 repeat on it, or saves an edit. It is never the time the agent wrote.
+
+## When `box run` speaks
+
+`feedback_notice` prints at most one line about the drafts, and the first that applies wins:
+
+| When | Line |
+| --- | --- |
+| This run queued a report whose `unblocked` is `no` | `box: Box blocked your agent, and it drafted a report; review it with: box feedback` |
+| This run took the number of drafts waiting to or past a multiple of 5 | `box: 5 feedback drafts are waiting; review them with: box feedback` |
+| A draft expires within one day and has not had this line | `box: 1 feedback draft is deleted within a day; review it with: box feedback` |
+
+The first two depend only on what this run queued, so each is said once and a run that queues
+nothing new says neither. For the third, `last_call` writes the file's time into the draft as
+`last_call` and puts that time back, so the line is said once and the draft expires when it would
+have. A repeat or an edit gives the draft a new time, and with it another last call. A run
+that prints one of the first two lines makes no last call. `unblocked` is the agent's own word:
+an agent that marks every report blocked brings the first line back on each run that queues a new
+report.
+
+## The list
+
+`box feedback`, with or without `list`, puts the drafts of one run together and keeps the runs in
+the order of their first drafts. A line above each run has its profile, project folder, and box
+ID, and how long ago the agent wrote its first draft. The numbers run through the whole list, and `show`, `edit`,
+`discard`, and `send` use the same order. A draft with no `run` has only that time above it.
 
 ## What is sent
 
@@ -127,3 +152,4 @@ editor needs the terminal.
 | Report rules, cleaning, fingerprint, and `ingest` | `crates/cli/feedback/src/lib.rs` |
 | `box feedback` against a temporary home and a local receiver, with the questions asked on a pseudo-terminal | `crates/cli/app/tests/feedback.rs` |
 | A real run queues the report that its agent wrote, and counts a repeat | `a_report_the_agent_leaves_in_its_temporary_folder_is_queued_when_the_run_ends` in `crates/cli/app/tests/engine.rs` |
+| `box run` speaks once for a blocked report, a fifth draft, or a last call | `a_run_speaks_about_feedback_once_for_a_blocked_report_a_fifth_draft_or_a_last_call` in `crates/cli/app/tests/engine.rs` |

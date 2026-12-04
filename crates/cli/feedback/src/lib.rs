@@ -320,6 +320,40 @@ pub fn expire(drafts: &Path, now: std::time::SystemTime) -> usize {
     removed
 }
 
+/// How long before a draft's [`KEEP`] ends `box run` says that the draft is about to go.
+pub const LAST_CALL: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// Mark each waiting draft that expires within [`LAST_CALL`] of `now` and has no mark for the
+/// time it now expires, and return how many it marked; the mark does not change when a draft expires.
+pub fn last_call(drafts: &Path, now: std::time::SystemTime) -> usize {
+    let mut marked = 0;
+    for mut draft in self::drafts(drafts).unwrap_or_default() {
+        let Ok(written) = std::fs::metadata(&draft.path).and_then(|file| file.modified()) else {
+            continue;
+        };
+        let due = now
+            .duration_since(written)
+            .is_ok_and(|age| age + LAST_CALL > KEEP);
+        // The mark holds the file's time, so a draft that a repeat or an edit renewed is due again.
+        let time = written
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_millis() as u64);
+        if !due || draft.value["last_call"].as_u64() == Some(time) {
+            continue;
+        }
+        draft.value["last_call"] = time.into();
+        // Writing the mark makes the file new, so the draft gets back the time it had.
+        let kept = replace(&draft.path, &draft.value).and_then(|()| {
+            OpenOptions::new()
+                .write(true)
+                .open(&draft.path)?
+                .set_modified(written)
+        });
+        marked += usize::from(kept.is_ok());
+    }
+    marked
+}
+
 /// What one [`ingest`] did with the files in the inbox.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Ingested {
@@ -396,11 +430,12 @@ fn known_text(raw: &Value) -> Map<String, Value> {
 }
 
 /// Move the reports an agent wrote into `inbox` to the existing queue folder `drafts`, which the
-/// agent cannot reach, and leave a file that does not parse and is newer than `started`.
+/// agent cannot reach, with `run` as each draft's record of the run it came from, and leave a file
+/// that does not parse and is newer than `started`.
 pub fn ingest(
     inbox: &Path,
     drafts: &Path,
-    box_id: Option<&str>,
+    run: Option<&Value>,
     homes: &[String],
     started: std::time::SystemTime,
 ) -> io::Result<Ingested> {
@@ -531,8 +566,8 @@ pub fn ingest(
                 draft.insert("report".into(), kept.into());
             }
         }
-        if let Some(id) = box_id {
-            draft.insert("run".into(), serde_json::json!({"box_id": id}));
+        if let Some(run) = run {
+            draft.insert("run".into(), run.clone());
         }
         // The draft is written before the agent's file goes, so a failure here loses no report.
         create(&drafts.join(file), &Value::Object(draft))?;
@@ -711,8 +746,9 @@ mod tests {
         let mut input = report();
         input["tried"] = "export KEY=AKIAABCDEFGHIJKLMNOP".into();
         std::fs::write(inbox.join("one.json"), input.to_string()).unwrap();
+        let run = json!({"box_id": "b-1", "profile": "claude", "project": "~/code/shop"});
         assert_eq!(
-            ingest(&inbox, &queue, Some("b-1"), &[], SystemTime::now()).unwrap(),
+            ingest(&inbox, &queue, Some(&run), &[], SystemTime::now()).unwrap(),
             Ingested {
                 queued: 1,
                 repeats: 0,
@@ -724,7 +760,7 @@ mod tests {
         assert_eq!(queued.len(), 1);
         let draft = &queued[0].value;
         assert_eq!(draft["report"]["tried"], "export KEY=[redacted]");
-        assert_eq!(draft["run"]["box_id"], "b-1");
+        assert_eq!(draft["run"], run, "the draft says which run it came from");
         assert_eq!(draft["source"], "agent");
         assert!(draft["created_at_ms"].as_u64().unwrap() > 0);
         assert!(draft.get("problem").is_none());
@@ -812,15 +848,28 @@ mod tests {
         };
         write("first", "curl: invalid option");
         assert_eq!(
-            ingest(&inbox, &queue, Some("b-1"), &[], SystemTime::now())
-                .unwrap()
-                .queued,
+            ingest(
+                &inbox,
+                &queue,
+                Some(&json!({"box_id": "b-1"})),
+                &[],
+                SystemTime::now()
+            )
+            .unwrap()
+            .queued,
             1
         );
         write("again", "CURL:  invalid option");
         write("thrice", "curl: invalid option");
         assert_eq!(
-            ingest(&inbox, &queue, Some("b-2"), &[], SystemTime::now()).unwrap(),
+            ingest(
+                &inbox,
+                &queue,
+                Some(&json!({"box_id": "b-2"})),
+                &[],
+                SystemTime::now()
+            )
+            .unwrap(),
             Ingested {
                 queued: 0,
                 repeats: 2,
@@ -1079,6 +1128,41 @@ mod tests {
             1
         );
         assert!(queue.join("new.json").exists() && !queue.join("old.json").exists());
+    }
+
+    #[test]
+    fn a_draft_gets_one_last_call_in_its_last_day_and_still_expires_on_time() {
+        let (_root, _inbox, queue) = state("last-call");
+        let now = std::time::SystemTime::now();
+        let day = std::time::Duration::from_secs(24 * 60 * 60);
+        for (name, age) in [("due.json", KEEP - day / 2), ("young.json", day)] {
+            create(&queue.join(name), &json!({"report": {"title": name}})).unwrap();
+            let file = std::fs::File::options()
+                .write(true)
+                .open(queue.join(name))
+                .unwrap();
+            file.set_modified(now - age).unwrap();
+        }
+        assert_eq!(last_call(&queue, now), 1, "only the draft in its last day");
+        assert_eq!(last_call(&queue, now), 0, "a draft gets the call once");
+        // A repeat or an edit writes the draft again, and its last day comes a second time.
+        let due = queue.join("due.json");
+        let draft: Value = serde_json::from_slice(&std::fs::read(&due).unwrap()).unwrap();
+        replace(&due, &draft).unwrap();
+        assert_eq!(last_call(&queue, now), 0, "a renewed draft is not due");
+        let file = std::fs::File::options().write(true).open(&due).unwrap();
+        file.set_modified(now - (KEEP - day / 4)).unwrap();
+        assert_eq!(
+            last_call(&queue, now),
+            1,
+            "a renewed draft gets a call again"
+        );
+        assert_eq!(
+            expire(&queue, now + day),
+            1,
+            "the mark gave it no more time"
+        );
+        assert!(queue.join("young.json").exists() && !queue.join("due.json").exists());
     }
 
     #[test]

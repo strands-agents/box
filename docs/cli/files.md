@@ -164,7 +164,8 @@ can delete.
 
 `feedback/` holds the reports your agent drafted about trouble with Box. `drafts/` has the ones
 you have not yet sent or discarded, `sent/` has a copy of each report you sent, and `id` holds the
-random ID that your reports carry, which is not the telemetry ID. `box` deletes a draft 7 days
+random ID that your reports carry, which is not the telemetry ID. Each draft records the profile,
+the project folder, and the box ID of the run it came from, and `box` never sends them. `box` deletes a draft 7 days
 after it queued it, last counted a repeat on it, or last saved your edit to it. It deletes the copy
 of a sent report 7 days after you sent it, and the same problem can then be drafted again. The
 agent writes a report in its own temporary folder, and `box run` moves it here when the run ends,

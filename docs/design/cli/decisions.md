@@ -1998,8 +1998,9 @@ report carries. `send --yes` for scripts: an agent that reaches a shell outside 
 approve its own report. One question for every waiting draft: the operator approves text that
 they did not read.
 
-**Cost.** A draft that nobody reviews is never sent, so `box run` says how many wait each time it
-ends. `send` with no number still asks once for each draft.
+**Cost.** A draft that nobody reviews is never sent, so `box run` speaks up when a report says the
+agent was blocked, at every fifth draft, and a day before a draft is deleted. `send` with no
+number still asks once for each draft.
 
 <a id="the-agent-drafts-a-feedback-report-as-a-file"></a>
 ### The agent drafts a feedback report as a file in its own temporary folder, and gets no tool for it

@@ -1231,8 +1231,8 @@ fn a_report_the_agent_leaves_in_its_temporary_folder_is_queued_when_the_run_ends
     let before = scene.runs();
     let said = run(&script);
     assert!(
-        said.contains("box: 1 feedback draft is waiting; review it with: box feedback list"),
-        "{said}"
+        !said.contains("feedback"),
+        "one report with a workaround waits without a word: {said}"
     );
     assert_eq!(
         std::fs::read_dir(&inbox).expect("the inbox").count(),
@@ -1250,21 +1250,86 @@ fn a_report_the_agent_leaves_in_its_temporary_folder_is_queued_when_the_run_ends
         .collect();
     assert_eq!(runs.len(), 1, "{runs:?}");
     assert_eq!(
-        drafts[0]["run"]["box_id"],
-        runs[0].file_name().unwrap().to_str().unwrap()
+        drafts[0]["run"],
+        serde_json::json!({"box_id": runs[0].file_name().unwrap().to_str().unwrap(),
+            "profile": "reporter", "project": "~/project"}),
+        "the draft says which run it came from"
     );
 
-    // The same problem in a later run is counted on the first draft, and a run that drafts nothing
-    // still says what is waiting.
+    // The same problem in a later run is counted on the first draft, without a word.
     let said = run(&script);
-    assert!(
-        said.contains("1 feedback report(s) repeat one that is already waiting or sent"),
-        "{said}"
-    );
+    assert!(!said.contains("feedback"), "{said}");
     let drafts = feedback_drafts(&scene);
     assert_eq!(drafts.len(), 1);
     assert_eq!(drafts[0]["seen"], 2);
-    assert!(run("true").contains("box: 1 feedback draft is waiting"));
+}
+
+#[test]
+fn a_run_speaks_about_feedback_once_for_a_blocked_report_a_fifth_draft_or_a_last_call() {
+    let scene = Scene::new();
+    feedback_probe(&scene);
+    let run = |script: &str| {
+        let output = scene
+            .command(&scene.workspace(), "reporter", &["-c", script])
+            .output()
+            .expect("box runs");
+        succeeded(&output);
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    let report = |unblocked: &str, output: &str| {
+        let report = FEEDBACK_REPORT
+            .replace("workaround", unblocked)
+            .replace("invalid option", output);
+        format!(r#"printf '%s' '{report}' > "$TMPDIR/box-feedback/one.json""#)
+    };
+
+    let said = run(&report("no", "refused"));
+    assert!(
+        said.contains(
+            "box: Box blocked your agent, and it drafted a report; review it with: box feedback\n"
+        ),
+        "{said}"
+    );
+    assert!(!run("true").contains("feedback"), "it is said once");
+
+    for output in ["second", "third", "fourth"] {
+        let said = run(&report("workaround", output));
+        assert!(!said.contains("feedback"), "{output}: {said}");
+    }
+
+    // A draft is in its last day when a run takes the number waiting past 5: the run prints one
+    // line, and the last call waits for the next run.
+    let queue = scene.home().join(".strands/box/feedback/drafts");
+    let draft = std::fs::read_dir(&queue)
+        .expect("the queue")
+        .flatten()
+        .next()
+        .expect("a draft")
+        .path();
+    let age = std::time::Duration::from_secs(6 * 24 * 60 * 60 + 12 * 60 * 60);
+    std::fs::File::options()
+        .write(true)
+        .open(&draft)
+        .expect("the draft")
+        .set_modified(std::time::SystemTime::now() - age)
+        .expect("an older time");
+    let two = report("workaround", "fifth").replace("one.json", "two.json");
+    let said = run(&format!("{}; {two}", report("workaround", "sixth")));
+    assert!(
+        said.contains("box: 6 feedback drafts are waiting; review them with: box feedback\n"),
+        "{said}"
+    );
+    assert_eq!(said.matches("feedback").count(), 2, "one line: {said}");
+    let said = run("true");
+    assert!(
+        said.contains(
+            "box: 1 feedback draft is deleted within a day; review it with: box feedback\n"
+        ),
+        "{said}"
+    );
+    assert_eq!(said.matches("feedback").count(), 2, "one line: {said}");
+    assert!(!run("true").contains("feedback"), "it is said once");
+    assert_eq!(feedback_drafts(&scene).len(), 6);
 }
 
 #[test]
