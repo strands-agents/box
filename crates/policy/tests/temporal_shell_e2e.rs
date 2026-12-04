@@ -551,6 +551,31 @@ when temporal {
     )
 };
 "#;
+    // Each decision writes the history to disk, so a slow moment on a shared runner's disk can
+    // inflate the later rounds alone. Measure again once, with a fresh history, before failing: an
+    // engine whose cost grows with the trace exceeds the bound both times.
+    let mut medians = decision_latency_medians(source);
+    if !latency_stays_bounded(&medians) {
+        eprintln!("decision latency medians {medians:?} exceed the bound; measuring once more");
+        medians = decision_latency_medians(source);
+    }
+    let first = medians[0].as_micros().max(1);
+    let last = medians[medians.len() - 1].as_micros();
+    assert!(
+        latency_stays_bounded(&medians),
+        "decision latency must stay bounded as a denied workload grows the trace, in two \
+         measurements; first={first}us last={last}us medians={medians:?}"
+    );
+}
+
+/// Whether the last round's median write stays under four times the first's.
+fn latency_stays_bounded(medians: &[std::time::Duration]) -> bool {
+    let first = medians[0].as_micros().max(1);
+    medians[medians.len() - 1].as_micros() < first * 4
+}
+
+/// Each round's median write latency, as a denied workload grows the trace of a fresh policy.
+fn decision_latency_medians(source: &str) -> Vec<std::time::Duration> {
     let (mut shell, _policy) = shell_governed_by(source);
     run(async {
         // Each round takes several write samples and reports the median, so a shared-runner
@@ -575,15 +600,8 @@ when temporal {
             samples.sort();
             medians.push(samples[SAMPLES_PER_ROUND / 2]);
         }
-
-        let first = medians[0].as_micros().max(1);
-        let last = medians[medians.len() - 1].as_micros();
-        assert!(
-            last < first * 4,
-            "decision latency must stay bounded as a denied workload grows the trace; \
-             first={first}us last={last}us medians={medians:?}"
-        );
-    });
+        medians
+    })
 }
 
 /// One `Output`, rendered for an assertion message.
