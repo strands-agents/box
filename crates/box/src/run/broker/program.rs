@@ -41,6 +41,8 @@ pub(crate) struct Program {
 #[derive(Clone)]
 pub(crate) struct ProgramControl {
     stdin: Arc<StdinQueue>,
+    /// Runtime handle used to spawn the stdin pump when input arrives.
+    runtime: tokio::runtime::Handle,
     /// Set when a `Signal` arrives, and read by the Call loop, which stops by **dropping** the Call
     /// future.
     cancel: Arc<AtomicBool>,
@@ -73,9 +75,24 @@ struct StdinState {
     pending: BytesMut,
     closed: bool,
     reader_gone: bool,
+    /// Held until either `close_stdin` closes an empty stream synchronously or the first
+    /// non-empty `feed_stdin` moves it into `pump_stdin`.
+    sender: Option<mpsc::Sender<Bytes>>,
 }
 
 impl StdinQueue {
+    fn new(sender: mpsc::Sender<Bytes>) -> Self {
+        Self {
+            state: std::sync::Mutex::new(StdinState {
+                pending: BytesMut::new(),
+                closed: false,
+                reader_gone: false,
+                sender: Some(sender),
+            }),
+            ready: tokio::sync::Notify::new(),
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, StdinState> {
         self.state
             .lock()
@@ -87,13 +104,6 @@ impl StdinQueue {
 /// and close the channel once the queue is closed and empty.
 async fn pump_stdin(queue: Arc<StdinQueue>, sender: mpsc::Sender<Bytes>) {
     loop {
-        tokio::select! {
-            () = queue.ready.notified() => {}
-            () = sender.closed() => {
-                queue.lock().reader_gone = true;
-                return;
-            }
-        }
         loop {
             let (frame, closed) = {
                 let mut state = queue.lock();
@@ -111,6 +121,13 @@ async fn pump_stdin(queue: Arc<StdinQueue>, sender: mpsc::Sender<Bytes>) {
                 return;
             }
             break;
+        }
+        tokio::select! {
+            () = queue.ready.notified() => {}
+            () = sender.closed() => {
+                queue.lock().reader_gone = true;
+                return;
+            }
         }
     }
 }
@@ -144,8 +161,6 @@ impl Program {
     ) -> io::Result<(Self, ProgramOutput, ProgramControl)> {
         let super::shell::HostedShell { mut shell, kernel } = hosted;
         let (stdin_tx, stdin_rx) = mpsc::channel(INPUT_CHANNEL_DEPTH);
-        let stdin = Arc::new(StdinQueue::default());
-        tokio::spawn(pump_stdin(Arc::clone(&stdin), stdin_tx));
         let (stdout_tx, stdout_rx) = mpsc::channel(OUTPUT_CHANNEL_DEPTH);
         let (stderr_tx, stderr_rx) = mpsc::channel(OUTPUT_CHANNEL_DEPTH);
 
@@ -155,11 +170,12 @@ impl Program {
         shell.proc.set_channel_writer(STDERR, stderr_tx);
 
         let cancel = Arc::new(AtomicBool::new(false));
+        let control = ProgramControl::new(stdin_tx, input_limit, Arc::clone(&cancel));
         Ok((
             Self {
                 shell,
                 kernel,
-                cancel: Arc::clone(&cancel),
+                cancel,
                 timeout,
                 stdout,
                 stderr,
@@ -169,14 +185,7 @@ impl Program {
                 stderr_rx,
                 emitted: 0,
             },
-            ProgramControl {
-                stdin,
-                cancel,
-                input_received: Arc::new(AtomicUsize::new(0)),
-                input_limit,
-                input_capped: Arc::new(AtomicBool::new(false)),
-                input_refused: Arc::new(AtomicBool::new(false)),
-            },
+            control,
         ))
     }
 
@@ -320,30 +329,59 @@ pub(crate) enum DrainOutcome {
 }
 
 impl ProgramControl {
+    fn new(stdin_tx: mpsc::Sender<Bytes>, input_limit: usize, cancel: Arc<AtomicBool>) -> Self {
+        Self {
+            stdin: Arc::new(StdinQueue::new(stdin_tx)),
+            runtime: tokio::runtime::Handle::current(),
+            cancel,
+            input_received: Arc::new(AtomicUsize::new(0)),
+            input_limit,
+            input_capped: Arc::new(AtomicBool::new(false)),
+            input_refused: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
     /// Feed bytes to the Program's standard input, up to its stdin limit; past the limit the rest
     /// is discarded. Returns the bytes accepted. The bytes the Shell has not taken stay in one
     /// buffer, so a Program holds at most its limit however many frames brought it.
     pub(crate) fn feed_stdin(&self, data: &[u8]) -> Result<usize, InputRefusal> {
-        let mut state = self.stdin.lock();
-        if state.closed || state.reader_gone {
-            return Err(InputRefusal::Closed);
+        let mut spawn_sender = None;
+        let taken_len = {
+            let mut state = self.stdin.lock();
+            if state.closed || state.reader_gone {
+                return Err(InputRefusal::Closed);
+            }
+            if state.sender.as_ref().is_some_and(mpsc::Sender::is_closed) {
+                state.reader_gone = true;
+                state.sender = None;
+                return Err(InputRefusal::Closed);
+            }
+            if self.input_refused.load(Ordering::SeqCst) || self.input_capped.load(Ordering::SeqCst)
+            {
+                return Ok(0);
+            }
+            let received = self.input_received.load(Ordering::SeqCst);
+            let room = self.input_limit.saturating_sub(received);
+            let taken = &data[..data.len().min(room)];
+            if !taken.is_empty() {
+                state.pending.extend_from_slice(taken);
+                self.input_received
+                    .store(received + taken.len(), Ordering::SeqCst);
+                spawn_sender = state.sender.take();
+            }
+            if taken.len() < data.len() {
+                self.input_capped.store(true, Ordering::SeqCst);
+            }
+            taken.len()
+        };
+        if let Some(sender) = spawn_sender {
+            self.runtime
+                .spawn(pump_stdin(Arc::clone(&self.stdin), sender));
         }
-        if self.input_refused.load(Ordering::SeqCst) || self.input_capped.load(Ordering::SeqCst) {
-            return Ok(0);
-        }
-        let received = self.input_received.load(Ordering::SeqCst);
-        let room = self.input_limit.saturating_sub(received);
-        let taken = &data[..data.len().min(room)];
-        if !taken.is_empty() {
-            state.pending.extend_from_slice(taken);
-            self.input_received
-                .store(received + taken.len(), Ordering::SeqCst);
+        if taken_len > 0 {
             self.stdin.ready.notify_one();
         }
-        if taken.len() < data.len() {
-            self.input_capped.store(true, Ordering::SeqCst);
-        }
-        Ok(taken.len())
+        Ok(taken_len)
     }
 
     /// Treat stdin as having reached its limit: later input is discarded and end-of-file withheld.
@@ -376,7 +414,13 @@ impl ProgramControl {
 
     /// Close the Program's standard input, so a reader sees end-of-file.
     pub(crate) fn close_stdin(&self) {
-        self.stdin.lock().closed = true;
+        let dropped_sender = {
+            let mut state = self.stdin.lock();
+            state.closed = true;
+            // Drop the sender now when no pump owns it so the Shell sees EOF immediately.
+            state.sender.take()
+        };
+        drop(dropped_sender);
         self.stdin.ready.notify_one();
     }
 
@@ -458,6 +502,58 @@ mod tests {
             pump.await.unwrap();
             assert_eq!(bytes, 600);
             assert!(frames <= INPUT_CHANNEL_DEPTH + 2, "{frames} frames");
+        });
+    }
+
+    fn test_control(sender: mpsc::Sender<Bytes>, input_limit: usize) -> ProgramControl {
+        ProgramControl::new(sender, input_limit, Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Closing stdin before any bytes arrive drops the channel sender synchronously, so the Shell
+    /// sees EOF immediately without racing a background pump task.
+    #[test]
+    fn close_stdin_on_empty_queue_disconnects_immediately() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (sender, mut receiver) = mpsc::channel(INPUT_CHANNEL_DEPTH);
+            let control = test_control(sender, 1024);
+            control.close_stdin();
+            assert_eq!(
+                receiver.try_recv(),
+                Err(mpsc::error::TryRecvError::Disconnected),
+                "EOF must be visible immediately without waiting for another task"
+            );
+            assert_eq!(control.feed_stdin(b"late"), Err(InputRefusal::Closed));
+        });
+    }
+
+    /// Feeding bytes spawns the pump lazily, delivers them until close, and reports a dropped
+    /// reader even when no bytes were fed before the drop.
+    #[test]
+    fn feed_stdin_pumps_lazily_and_detects_a_dropped_reader() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (sender, receiver) = mpsc::channel(INPUT_CHANNEL_DEPTH);
+            let control = test_control(sender, 1024);
+            drop(receiver);
+            assert_eq!(control.feed_stdin(b"late"), Err(InputRefusal::Closed));
+
+            let (sender, mut receiver) = mpsc::channel(INPUT_CHANNEL_DEPTH);
+            let control = test_control(sender, 1024);
+            assert_eq!(control.feed_stdin(b"hello "), Ok(6));
+            assert_eq!(control.feed_stdin(b"world"), Ok(5));
+            control.close_stdin();
+            let mut received = Vec::new();
+            while let Some(frame) = receiver.recv().await {
+                received.extend_from_slice(&frame);
+            }
+            assert_eq!(received, b"hello world");
         });
     }
 }
