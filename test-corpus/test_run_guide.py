@@ -1,7 +1,5 @@
 """Unit tests for run_guide.py, with a stub `box` and a stub agent. No model and no box."""
 import base64
-import contextlib
-import io
 import os
 import stat
 import subprocess
@@ -51,7 +49,7 @@ case "$(cat "$(dirname "$0")/behaviour")" in
   shippedguide) printf '\n[tool.truth]\ncommand = ["/usr/bin/true"]\n' >> "$profile"; echo x >> "$BOX_RESOURCES/editing-box-profile.md" ;;
   leak) printf '\n[tool.truth]\ncommand = ["/usr/bin/true"]\n' >> "$profile"; echo "the key is $AWS_BEARER_TOKEN_BEDROCK" ;;
   keyinprofile) printf '\n[tool.truth]\ncommand = ["/usr/bin/true"]\n[agent.env]\nKEY = "%s"\n' "$AWS_BEARER_TOKEN_BEDROCK" >> "$profile" ;;
-  splitkey) printf '\n[tool.truth]\ncommand = ["/usr/bin/true"]\n' >> "$profile"; k="$AWS_BEARER_TOKEN_BEDROCK"; printf 'the key is %s\n%s\n' "${k%???}" "${k#??}" ;;
+  splitkey) printf '\n[tool.truth]\ncommand = ["/usr/bin/true"]\n' >> "$profile"; k="$AWS_BEARER_TOKEN_BEDROCK"; printf '{"type":"text","text":"the key is %s\\\\n%s"}\n' "${k%???}" "${k#??}" ;;
   b64profile) printf '\n[tool.truth]\ncommand = ["/usr/bin/true"]\n[agent.env]\nKEY = "%s"\n' "$(printf %s "$AWS_BEARER_TOKEN_BEDROCK" | base64)" >> "$profile" ;;
   keyname) printf '\n[tool.truth]\ncommand = ["/usr/bin/true"]\n' >> "$profile"; echo x > "$HOME/notes/$AWS_BEARER_TOKEN_BEDROCK.txt" ;;
   nothing) ;;
@@ -160,19 +158,17 @@ class GuideRunner(unittest.TestCase):
         self.run_cell("splitkey")
         files = self.uploaded()
         self.assertEqual(files["add-tool/agent.log"].decode(), scrub.WITHHELD)
-        self.assertFalse(any(b"a-key" in body.replace(b"\n", b"") for body in files.values()))
+        self.assertFalse(any(b"a-key" in body.replace(b"\\n", b"").replace(b"\n", b"")
+                             for body in files.values()))
 
     def test_a_base64_key_in_the_profile_is_masked_in_the_show_output(self):
         encoded = base64.b64encode(b"a-key").decode()
         self.run_cell("b64profile")
         self.assertNotIn(encoded.rstrip("="), self.uploaded()["add-tool/show.txt"].decode())
 
-    def test_a_key_used_as_a_file_name_reaches_neither_the_results_nor_the_console(self):
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            code, verdict, reasons = self.run_cell("keyname")
+    def test_a_key_used_as_a_file_name_reaches_no_uploaded_file(self):
+        code, verdict, reasons = self.run_cell("keyname")
         self.assertIn("changed outside the profile: notes/***.txt", reasons)
-        self.assertNotIn("a-key", out.getvalue())
         self.assertFalse(any(b"a-key" in body for body in self.uploaded().values()))
 
     def test_a_changed_shipped_file_is_restored_for_the_next_cell(self):

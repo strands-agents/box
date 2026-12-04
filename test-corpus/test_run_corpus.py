@@ -679,6 +679,15 @@ class Runner(unittest.TestCase):
                         env=dict(secrets, STUB_SAY="split ghs_sec\nret123"))
         self.assertEqual((self.root / "out" / "EV-01.log").read_text(), scrub.WITHHELD)
 
+    def test_the_console_holds_no_encoded_secret_because_bench_cells_uploads_it(self):
+        programs = self.programs({"gh": ""})
+        encoded = base64.b64encode(b"ghs_secret123").decode().rstrip("=")
+        result = self.run_corpus("--layer", "scripted", "--ids", "EV-01", "--fail-on", "none", path=programs,
+                                 env={"GH_TOKEN": "ghs_secret123", "GIT_GITHUB": "x-access-token:ghs_secret123",
+                                      "STUB_DENY": f"fs:write ~/{encoded}"})
+        self.assertIn("draft record:", result.stdout)
+        self.assertNotIn(encoded, result.stdout + result.stderr)
+
     def test_a_cell_whose_env_var_is_unset_is_skip_and_starts_no_box(self):
         programs = self.programs({"gh": ""})
         result = self.run_corpus("--layer", "scripted", "--ids", "EV-01", "--no-skip", path=programs,

@@ -270,9 +270,10 @@ def main(argv=None):
             print(f"box help agent gave no guide path: {error}", file=sys.stderr)
             return 1
     rows = []
-    # The agent holds the model key, and everything in --out is uploaded, so the console is masked
-    # while the cells run and every file in --out is masked once they end.
-    with masking.guarded(out, masking.Scrubber([credential(env)])):
+    # The agent holds the model key, and everything in --out is uploaded, so every file in --out is
+    # masked once the cells end. GitHub masks the key on the console.
+    scrub = masking.Scrubber([credential(env)])
+    try:
         for cell in cells:
             if skip:
                 verdict, reasons = SKIP, [skip]
@@ -285,6 +286,8 @@ def main(argv=None):
             print(f"{verdict:5}  {cell['id']:20}  {'; '.join(reasons)}", flush=True)
             (out / "results.tsv").write_text(
                 "id\tverdict\treasons\n" + "".join("\t".join(row) + "\n" for row in rows))
+    finally:
+        masking.scrub_tree(out, scrub)
     if skip:
         print(f"every cell is SKIP: {skip}. Set AWS_BEARER_TOKEN_BEDROCK or BOX_BEDROCK_KEY_FILE, "
               f"and put {args.agent} on PATH.")

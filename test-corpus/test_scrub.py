@@ -39,6 +39,11 @@ class Text(unittest.TestCase):
         self.assertTrue(self.scrub.leaks(self.scrub(split)))
         self.assertFalse(self.scrub.leaks(self.scrub(f"the key is {KEY}")))
 
+    def test_a_secret_split_by_an_escaped_line_break_in_json_is_a_leak(self):
+        for escape in ("\\n", "\\r\\n", "\\t", "\\\\n"):
+            self.assertTrue(self.scrub.leaks(self.scrub(KEY[:10] + escape + KEY[10:])), escape)
+        self.assertFalse(self.scrub.leaks(self.scrub(f"the key is {KEY}\\n")))
+
     def test_an_empty_or_blank_secret_masks_nothing(self):
         self.assertEqual(scrub.Scrubber(["", "  ", None])("any text"), "any text")
 

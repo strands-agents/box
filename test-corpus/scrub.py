@@ -2,20 +2,21 @@
 
 A Scrubber masks each secret, the password half of a `user:password` secret, their base64 and
 URL-safe base64 forms wherever they sit in an encoded string, and their percent-encoded forms. A
-secret that still shows up once whitespace is removed, such as one split across lines, is a leak
-the text can't be masked for, and scrub_tree withholds that file.
+secret that still shows up once whitespace and escaped line breaks (JSON's `\\n`) are removed, as
+when it is split across lines, is a leak the text can't be masked for, and scrub_tree withholds that
+file.
 
 Each runner scrubs what it hands on, such as the record it sends the judge, and calls scrub_tree on
-its output folder before it exits, so a file that no writer scrubbed is covered too.
+its output folder before it exits, so a file that no writer scrubbed is covered too. GitHub's runner
+masks each registered secret, its base64 and its percent-encoded forms in the job log, so a console
+that only the job log keeps needs no Stream. run_corpus.py's console is also uploaded, as
+bench-cells.sh's run.log, so it masks the console with Stream.
 
 Masking is a best effort for secrets a run prints by accident. It can't stop a program that holds a
 secret and chooses to disguise it, for example by reversing it.
 """
-import atexit
 import base64
-import contextlib
 import re
-import sys
 import urllib.parse
 from pathlib import Path
 
@@ -25,7 +26,8 @@ WITHHELD = "withheld: this file held a secret in a form the runner could not mas
 MIN_CORE = 6
 # The shortest secret that marks a file as leaking once its whitespace is removed.
 MIN_LEAK = 4
-_WHITESPACE = re.compile(r"\s+")
+# Whitespace, and the escaped line breaks and tabs of a JSON or Python string, such as `\\n`.
+_WHITESPACE = re.compile(r"(?:\s|\\+[nrt])+")
 
 
 def _cores(data, alphabet):
@@ -80,13 +82,13 @@ class Scrubber:
         return text
 
     def leaks(self, text):
-        """Whether `text` still holds a secret once its whitespace is removed."""
+        """Whether `text` still holds a secret once whitespace and escaped breaks are removed."""
         squeezed = _WHITESPACE.sub("", text)
         return any(part in squeezed for part in self.leak_parts)
 
 
 class Stream:
-    """A text stream that masks what is written to it, so a console line holds no secret."""
+    """A text stream that masks what is written to it, for a console that is also saved to a file."""
 
     def __init__(self, stream, scrub):
         self.stream, self.scrub = stream, scrub
@@ -96,24 +98,6 @@ class Stream:
 
     def __getattr__(self, name):
         return getattr(self.stream, name)
-
-
-@contextlib.contextmanager
-def guarded(out, scrub):
-    """Mask the console while the block runs, then pass over `out`."""
-    saved = sys.stdout, sys.stderr
-    sys.stdout, sys.stderr = Stream(sys.stdout, scrub), Stream(sys.stderr, scrub)
-    try:
-        yield
-    finally:
-        sys.stdout, sys.stderr = saved
-        scrub_tree(out, scrub)
-
-
-def guard_until_exit(out, scrub):
-    """Mask the console from now on, and pass over `out` when the process exits, however it exits."""
-    sys.stdout, sys.stderr = Stream(sys.stdout, scrub), Stream(sys.stderr, scrub)
-    atexit.register(scrub_tree, out, scrub)
 
 
 def scrub_tree(root, scrub):
