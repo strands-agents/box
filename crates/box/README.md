@@ -663,7 +663,7 @@ credential phantom can never displace proxy routing or CA trust:
 | `PWD` | The process's own `workspace`. It is the working directory, and it grants nothing |
 | `USER` | `strands-box` — the operator's real username never reaches the workload |
 | `PATH` | The box's alias directory, prepended to this process's own declared `PATH` |
-| `HTTP_PROXY`, `HTTPS_PROXY`, `http_proxy`, `https_proxy` | The box's proxy on localhost |
+| `HTTP_PROXY`, `HTTPS_PROXY`, `http_proxy`, `https_proxy`, `YARN_HTTP_PROXY`, `YARN_HTTPS_PROXY` | The box's proxy on localhost |
 | `NO_PROXY`, `no_proxy` | `127.0.0.1,localhost`, so only loopback bypasses the proxy |
 | `NODE_USE_ENV_PROXY` | `1`, so a Node harness reads the proxy names |
 | `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `CODEX_CA_CERTIFICATE`, `AWS_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`, `GIT_SSL_CAINFO` | The proxy's ephemeral CA |

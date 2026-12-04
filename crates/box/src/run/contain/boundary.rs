@@ -1627,8 +1627,15 @@ pub(crate) mod environment {
     /// process. The hosted Shell reads this same constant.
     pub(crate) const WORKLOAD_USER: &str = "strands-box";
 
-    /// The proxy routing Core sets.
-    const PROXY_NAMES: [&str; 4] = ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"];
+    /// The proxy routing Core sets. Yarn 2 and later read only the `YARN_` names.
+    const PROXY_NAMES: [&str; 6] = [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "YARN_HTTP_PROXY",
+        "YARN_HTTPS_PROXY",
+    ];
 
     /// Arms Node's own proxy honouring, which its runner refuses to start without.
     const NODE_PROXY_OPT_IN: &str = "NODE_USE_ENV_PROXY";
@@ -1658,11 +1665,13 @@ pub(crate) mod environment {
     /// The names Core sets whatever a spec says. Every one but `PATH` is refused to a spec by
     /// `reserved_workload_environment`; `PATH` is the operator's, with the alias directory prepended.
     #[cfg(test)]
-    pub(crate) const CORE_OWNED: [&str; 13] = [
+    pub(crate) const CORE_OWNED: [&str; 15] = [
         "HTTP_PROXY",
         "HTTPS_PROXY",
         "http_proxy",
         "https_proxy",
+        "YARN_HTTP_PROXY",
+        "YARN_HTTPS_PROXY",
         "NODE_USE_ENV_PROXY",
         "NO_PROXY",
         "no_proxy",
@@ -1677,11 +1686,13 @@ pub(crate) mod environment {
     /// The names in [`CORE_OWNED`] that route through the gateway, which a native-egress process
     /// does not receive.
     #[cfg(test)]
-    pub(crate) const GATEWAY_ROUTING: [&str; 7] = [
+    pub(crate) const GATEWAY_ROUTING: [&str; 9] = [
         "HTTP_PROXY",
         "HTTPS_PROXY",
         "http_proxy",
         "https_proxy",
+        "YARN_HTTP_PROXY",
+        "YARN_HTTPS_PROXY",
         "NODE_USE_ENV_PROXY",
         "NO_PROXY",
         "no_proxy",
@@ -3124,7 +3135,14 @@ mod tests {
         );
         let environment = environment_of(&leaf);
         let proxy = format!("http://127.0.0.1:{}", fixture.attachment.proxy_port);
-        for name in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+        for name in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "YARN_HTTP_PROXY",
+            "YARN_HTTPS_PROXY",
+        ] {
             assert_eq!(environment.get(name), Some(&proxy), "{name}");
         }
         assert_eq!(environment["NODE_USE_ENV_PROXY"], "1");

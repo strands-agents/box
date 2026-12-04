@@ -2415,6 +2415,13 @@ fn open_uses_declared_command_and_trusted_launch_context() {
         proxy.starts_with("http://127.0.0.1:"),
         "the gateway proxy is on loopback: {proxy}"
     );
+    for name in ["YARN_HTTPS_PROXY", "YARN_HTTP_PROXY"] {
+        assert_eq!(
+            environment.get(name).and_then(Value::as_str),
+            Some(proxy),
+            "Yarn 2 and later reach the gateway through {name}"
+        );
+    }
     let ca = environment
         .get("SSL_CERT_FILE")
         .and_then(Value::as_str)
