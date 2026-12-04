@@ -32,7 +32,8 @@ pub(super) fn mount_id(file: &File) -> io::Result<u64> {
     let mut metadata = std::mem::MaybeUninit::<libc::statx>::zeroed();
     // SAFETY: the descriptor is live, and statx receives a valid output buffer.
     let result = unsafe {
-        libc::statx(
+        libc::syscall(
+            libc::SYS_statx,
             file.as_raw_fd(),
             c"".as_ptr(),
             libc::AT_EMPTY_PATH,

@@ -77,7 +77,8 @@ fn object(path: &Path) -> Object {
     assert_eq!(
         // SAFETY: statx receives a live path and writable output storage.
         unsafe {
-            libc::statx(
+            libc::syscall(
+                libc::SYS_statx,
                 libc::AT_FDCWD,
                 path.as_ptr(),
                 0,

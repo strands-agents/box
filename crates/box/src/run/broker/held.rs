@@ -131,27 +131,33 @@ impl HeldPath {
     pub(super) fn rename_to_new(&self, destination: &Self) -> io::Result<()> {
         // SAFETY: both parent and leaf pairs are owned, valid handles.
         #[cfg(target_os = "linux")]
-        let result = unsafe {
-            libc::renameat2(
-                self.parent.as_raw_fd(),
-                self.leaf.as_ptr(),
-                destination.parent.as_raw_fd(),
-                destination.leaf.as_ptr(),
-                libc::RENAME_NOREPLACE,
-            )
-        };
+        {
+            let result = unsafe {
+                libc::syscall(
+                    libc::SYS_renameat2,
+                    self.parent.as_raw_fd(),
+                    self.leaf.as_ptr(),
+                    destination.parent.as_raw_fd(),
+                    destination.leaf.as_ptr(),
+                    libc::RENAME_NOREPLACE,
+                )
+            };
+            checked_syscall(result)
+        }
         // SAFETY: both parent and leaf pairs are owned, valid handles.
         #[cfg(target_os = "macos")]
-        let result = unsafe {
-            libc::renameatx_np(
-                self.parent.as_raw_fd(),
-                self.leaf.as_ptr(),
-                destination.parent.as_raw_fd(),
-                destination.leaf.as_ptr(),
-                libc::RENAME_EXCL,
-            )
-        };
-        checked(result)
+        {
+            let result = unsafe {
+                libc::renameatx_np(
+                    self.parent.as_raw_fd(),
+                    self.leaf.as_ptr(),
+                    destination.parent.as_raw_fd(),
+                    destination.leaf.as_ptr(),
+                    libc::RENAME_EXCL,
+                )
+            };
+            checked(result)
+        }
     }
 
     /// The entry names of the leaf directory, without `.` and `..`.
@@ -232,6 +238,15 @@ fn unreached(parent: &File, name: &CStr, error: io::Error) -> Unreached {
 }
 
 fn checked(result: libc::c_int) -> io::Result<()> {
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn checked_syscall(result: libc::c_long) -> io::Result<()> {
     if result == 0 {
         Ok(())
     } else {
@@ -355,5 +370,41 @@ mod tests {
         std::fs::write(base.join("notes.txt"), "x").expect("a regular file");
         assert!(HeldPath::of(&base.join("absent/f.txt")).is_err());
         assert!(HeldPath::of(&base.join("notes.txt/child")).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rename_to_new_moves_to_an_unbound_destination() {
+        let (_dir, base) = scratch();
+        let source = base.join("source");
+        let destination = base.join("destination");
+        std::fs::write(&source, "source").expect("the source file");
+
+        HeldPath::of(&source)
+            .unwrap()
+            .rename_to_new(&HeldPath::of(&destination).unwrap())
+            .unwrap();
+
+        assert!(!source.exists());
+        assert_eq!(std::fs::read_to_string(destination).unwrap(), "source");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rename_to_new_preserves_both_files_when_the_destination_is_bound() {
+        let (_dir, base) = scratch();
+        let source = base.join("source");
+        let destination = base.join("destination");
+        std::fs::write(&source, "source").expect("the source file");
+        std::fs::write(&destination, "destination").expect("the destination file");
+
+        let error = HeldPath::of(&source)
+            .unwrap()
+            .rename_to_new(&HeldPath::of(&destination).unwrap())
+            .unwrap_err();
+
+        assert_eq!(error.raw_os_error(), Some(libc::EEXIST));
+        assert_eq!(std::fs::read_to_string(source).unwrap(), "source");
+        assert_eq!(std::fs::read_to_string(destination).unwrap(), "destination");
     }
 }

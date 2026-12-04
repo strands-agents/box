@@ -250,6 +250,12 @@ pub(crate) const WORKLOAD_PERMITTED: &[PermittedSyscall] = &[
         name: "getdents64",
         number: libc::SYS_getdents64,
     },
+    // Amazon Linux 2 glibc 2.26 implements directory enumeration with the legacy syscall.
+    #[cfg(target_arch = "x86_64")]
+    PermittedSyscall {
+        name: "getdents",
+        number: libc::SYS_getdents,
+    },
     PermittedSyscall {
         name: "lseek",
         number: libc::SYS_lseek,
@@ -380,6 +386,10 @@ pub(crate) const WORKLOAD_PERMITTED: &[PermittedSyscall] = &[
     PermittedSyscall {
         name: "clock_gettime",
         number: libc::SYS_clock_gettime,
+    },
+    PermittedSyscall {
+        name: "nanosleep",
+        number: libc::SYS_nanosleep,
     },
     PermittedSyscall {
         name: "clock_nanosleep",
@@ -1484,10 +1494,10 @@ mod tests {
     #[test]
     fn permit_filter_has_the_expected_workload_and_installer_entries() {
         let x86_entries = usize::from(cfg!(target_arch = "x86_64"));
-        assert_eq!(WORKLOAD_PERMITTED.len(), 123 + 19 * x86_entries);
+        assert_eq!(WORKLOAD_PERMITTED.len(), 124 + 20 * x86_entries);
         let rules =
             build_permit_rules(WORKLOAD_PERMITTED, true).expect("the permit table must be unique");
-        assert_eq!(rules.len(), 127 + 20 * x86_entries);
+        assert_eq!(rules.len(), 128 + 21 * x86_entries);
         assert!(rules.contains_key(&libc::SYS_seccomp));
         // `0` or `-1` in each of three positions.
         assert_eq!(rules[&libc::SYS_setresuid].len(), 8);
@@ -1721,7 +1731,7 @@ mod tests {
 
     #[test]
     fn accepted_time_calls_are_permitted() {
-        for required in ["clock_gettime", "clock_nanosleep"] {
+        for required in ["clock_gettime", "nanosleep", "clock_nanosleep"] {
             assert!(
                 WORKLOAD_PERMITTED
                     .iter()
@@ -1729,6 +1739,18 @@ mod tests {
             );
             assert!(!MEDIATED.iter().any(|entry| entry.name == required));
         }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn legacy_directory_enumeration_is_permitted_for_old_glibc() {
+        assert!(
+            WORKLOAD_PERMITTED
+                .iter()
+                .any(|entry| { entry.name == "getdents" && entry.number == libc::SYS_getdents }),
+            "glibc 2.26 uses the legacy getdents syscall for directory enumeration",
+        );
+        assert!(!MEDIATED.iter().any(|entry| entry.name == "getdents"));
     }
 
     #[test]
