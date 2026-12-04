@@ -416,7 +416,13 @@ The inert-rule check sorts each rule into one of three classes:
   ip` is statically false; the validator then never typechecks the comparison behind that guard, and
   the rule would load and enforce nothing. The refusal names both replacements.
 - Box warns when a rule may be inert, such as a `program` literal written as a path, or a cap beside
-  a conditional `permit`.
+  a conditional `permit`. A `like` pattern that starts with `/` and can match the home or a path
+  under it, such as `/*` or `/home/*`, also warns, for a `permit` as for a `forbid`. It holds only in
+  the absolute spelling and a decision reports the home as `~/…`, but it still matches paths
+  outside the home, so it is not provably inert. The warning runs after every refusal, so a pattern
+  that is provably inert, such as one ending in `/`, is still refused. A rule that covers every home-relative form the pattern reaches, or leaves the home out in an
+  `unless` clause, does not warn. The exact forms are listed once, in
+  [the user page](../user/policy.md#a-literal-that-nothing-can-match).
 - The validator accepts two forms it cannot prove inert: a comparison between different enum types
   and a `has`-guarded read of `context.output` outside a `when temporal` clause.
 
