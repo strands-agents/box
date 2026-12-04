@@ -3,73 +3,61 @@
 
 ## Human readable summary
 
-**Type of change** — <!-- Use the title's type in plain English and add the detail a reviewer
-needs. For `fix`, name the defect (for example, "Bug fix — correctness"). For `feat`, name
-the capability (for example, "New feature — scheduled review reports"). For other types,
-name the affected work (for example, "Performance improvement — policy lookups").
-If the change breaks compatibility, also say what existing users must do differently. -->
+**Type of change** — <!-- Use the title's type in plain English. For a fix, name the defect
+(e.g., “Bug fix — correctness”). For a feature, name the capability. For other changes,
+name the affected work (e.g., “Performance improvement — policy lookups”). -->
 
-<!-- Write for a reviewer who knows Box but may be new to this component. Say who is trying
-to do what. For a bug fix, explain what they expect, what happens today, and what changes.
-For a new feature, explain what they want to do and what becomes possible. For other changes,
-explain the effect on the people involved. Use plain English and define unfamiliar terms
-on first use. Aim for two or three short sentences. Use one if it suffices and four at most.
-Keep the summary text only. Put implementation details and extended examples in Detailed overview. -->
+<!-- In one to four short sentences, tell a Box reviewer who uses this and what changes for them.
+For a fix, say what users expect, what happens today, and what happens after the fix. For a
+feature, say what users can now do. Define unfamiliar terms. If existing users need to change
+something, say exactly what. For an internal change, name the people it affects. -->
+
+<!-- If reviewers need to weigh a material trade-off or risk, add a visible line here:
+**Trade-off** or **Risk** — Who benefits, who could be worse off, under what conditions,
+and what they can do about it, if anything. Omit the line when it adds nothing. -->
+
+<!-- Optional: directly below the summary, show a few lines of real code or configuration
+(e.g., a changed profile or pack setting), or a small diagram if it explains the change
+more clearly than words. Skip the example when the summary is enough. -->
+
+<details>
+<summary>Design decisions, implementation, and related issues</summary>
+
+### Design and system changes
+
+- **Design**: **Changed | Remains the same**. <!-- Name the core operation or interface whose contract changes. -->
+- **System changes**: **Minimal | Major | None**. <!-- Describe the effect on the running system. -->
+
+<!-- Explain why you chose each approach. Link to the implementing lines with a commit permalink
+(press `y` in GitHub's file view). Refresh the link if those lines move. For a proposal, link
+to the design section and say what reviewers need to decide. Link any decision entry you relied
+on, added, or revised. Give supporting evidence for a trade-off mentioned in the summary. -->
 
 **Author's assessed risk level (impact)**: Low | Medium | High · **Likelihood level**: Low | Mid | High
-<!-- Choose one value for each. Name the most serious problem this change could plausibly
-cause. Rate its impact and the chance that users will encounter that same problem in normal
-use. Briefly explain what supports your estimate and where the evidence is limited. -->
+<!-- Choose one value for each. For the most serious problem the change could plausibly cause,
+rate its impact and the chance that users encounter that same problem in normal use. Give the
+basis for the estimate and any limits of the evidence. -->
 
-## Design and System changes
+### Implementation and history
 
-<!-- Keep one bold status on each line. Follow it with one short sentence about the effect.
-On the Design line, name any primitive whose contract changes. On the System changes line,
-name any primitive whose implementation or runtime behavior changes. -->
-- **Design**: **Changed | Remains the same**. <!-- State what changes or stays the same. -->
-- **System changes**: **Minimal | Major | None.** <!-- Explain the effect on the running system.
-  For documentation alone, use None and say what readers can do or understand. -->
+<!-- Include the context someone investigating this change later would need. When useful, trace
+one request through the affected components. For each changed core operation or interface,
+describe its behavior before and after. Say what breaks if a frozen interface changes. If
+Cargo.lock changes, say which versions moved and why. Link related issues (e.g., #123) and
+record any deferred work and why it can wait. Omit prompts that do not apply. -->
 
-<!-- Below the two status lines, use one bullet per design or system choice. Explain
-why you chose it. If it has a material trade-off, say who benefits, who pays the cost,
-and when. Link to the lines that implement the choice. Use a commit
-permalink (press `y` in GitHub's file view). Refresh it if later commits change or move
-those lines. For a proposal without code, link to the design section and say what
-reviewers need to decide. Link any decision entry you relied on, added, or revised. -->
+</details>
 
-## Detailed overview
+<details>
+<summary>Test evidence and contributor confirmation</summary>
 
-<!-- If the change needs background, start with one request or example that shows
-who interacts with whom and how it works today. Define unfamiliar terms as you use them. -->
+<!-- Summarize what existing, new, or updated tests cover, including end-to-end tests where
+relevant. Give one short bullet per check with the result. Say what you verified manually,
+what CI cannot check, and what remains untested. For Box Core, name the operating systems tested. -->
 
-- **Primitives** — <!-- Name each changed core operation or interface, such as a policy action
-  or a stored record. Describe its behavior before and after. Write "None" if none change.
-  If a [frozen interface](../AGENTS.md#strands-box-is-interface-frozen) changes, say what breaks. -->
-- **Test coverage** — <!-- Summarize what existing tests cover and what any new or updated tests
-  add, including end-to-end tests. If verification was manual, say so. Give results and gaps in How we tested it. -->
-
-<!-- Start each bullet with a short bold topic. Describe any remaining behavior or
-implementation details the reviewer needs. Keep the rationale with the choice above.
-If Cargo.lock changes, say which versions moved and why. Name any deferred work and its reason. -->
-
-## How we tested it
-
-<!-- Use one short bullet per check. Start with a bold label such as **Unit tests - added and updated**
-or **Integration tests - added and ran manually**. Use labels that fit the change. Give the
-result, including any checks the automated build cannot run and any gaps. For Box Core, name
-the operating systems tested. -->
-
-## Related Issues
-
-<!-- Link to related issues using #issue-number format -->
-
-## Checklist
-- [ ] I have read the [CONTRIBUTING](../CONTRIBUTING.md) document
 - [ ] I have reviewed and understand every line of code in this PR, including any generated by AI tools, and I can explain why it works
-- [ ] My change is focused and reasonably small; I have split unrelated work into separate PRs
-- [ ] I have added any necessary tests that prove my fix is effective or my feature works
-- [ ] I have updated the documentation accordingly
-- [ ] My changes generate no new warnings
+
+</details>
 
 ----
 
