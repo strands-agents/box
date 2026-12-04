@@ -521,6 +521,20 @@ impl MountView {
         // another one. **A refused file that does not exist yet has no lowering**: an overmount
         // needs an existing target, and creating one through a writable bind would create it on
         // the host, so it is refused by name rather than planned.
+        //
+        // **A refusal also covers each other name that a bind gives the refused path.** A grant
+        // written through a link is bound at the link as well. A bind holds the bytes of its
+        // source whatever the refusal overmounts elsewhere. So a cover lands at the same place
+        // below each bind whose source holds the refused path. A cover also lands on each bind
+        // whose source lies inside a refused tree.
+        //
+        // **A bind at a link that the view shows inside another bind takes no cover**, because
+        // a mount cannot land on a link. That bind follows the link and lands where the link's
+        // text leads in the view, which can be a third name with no cover. So when a refusal
+        // touches its source, the bind leaves the plan. The link then leads to a name that has
+        // the cover, or to nothing.
+        let mut covers: Vec<(PathBuf, MountKind)> = Vec::new();
+        let mut refused_binds: Vec<PathBuf> = Vec::new();
         for refused in config.refusals() {
             // A refusal under a refused tree is already honoured by that tree's empty filesystem,
             // and a mountpoint cannot be created inside one.
@@ -548,26 +562,72 @@ impl MountView {
             } else {
                 MountKind::Fresh { fstype: "tmpfs" }
             };
-            for target in refused.reachable_paths().iter().map(|path| in_view(path)) {
-                let entry = MountEntry {
-                    source: None,
-                    target: target.clone(),
-                    kind,
-                    writable: false,
-                    executable: false,
-                    origin: MountOrigin::Refusal,
-                };
-                if dedup.insert(target.clone()) {
-                    entries.push(entry);
-                } else if let Some(index) = entries.iter().position(|entry| entry.target == target)
-                {
-                    // **Removed and re-appended, never mutated in place.** A refusal outranks
-                    // whatever named this path first, and order is the mechanism here: an entry left
-                    // at its original index is established BEFORE any deeper grant, which would then
-                    // re-establish the real bytes underneath the refused tree.
-                    entries.remove(index);
-                    entries.push(entry);
+            let mut cover = |target: PathBuf, kind: MountKind| {
+                if !covers.iter().any(|(covered, _)| covered == &target) {
+                    covers.push((target, kind));
                 }
+            };
+            for path in refused.reachable_paths() {
+                cover(in_view(&path), kind);
+            }
+            for bound in &entries {
+                let (MountKind::Bind, Some(source)) = (bound.kind, bound.source.as_deref()) else {
+                    continue;
+                };
+                let (name, kind) = match refused.resolved.strip_prefix(source) {
+                    Ok(below) if below.as_os_str().is_empty() => (bound.target.clone(), kind),
+                    Ok(below) => (bound.target.join(below), kind),
+                    // A bind inside a refused tree is refused whole, as what its source is.
+                    Err(_) if source.starts_with(&refused.resolved) && source.is_file() => {
+                        (bound.target.clone(), MountKind::EmptyFile)
+                    }
+                    Err(_) if source.starts_with(&refused.resolved) => (bound.target.clone(), kind),
+                    Err(_) => continue,
+                };
+                if !shown_as_a_host_link(bound, &entries) {
+                    cover(name, kind);
+                } else {
+                    refused_binds.push(bound.target.clone());
+                }
+            }
+        }
+        entries.retain(|entry| {
+            entry.kind != MountKind::Bind || !refused_binds.contains(&entry.target)
+        });
+        for target in &refused_binds {
+            dedup.remove(target);
+        }
+        // A cover below a tree cover is hidden by that tree's empty filesystem, where no
+        // mountpoint can be made. Decided from the covers themselves, so a name is left out only
+        // where a cover is planned above it.
+        let trees: Vec<PathBuf> = covers
+            .iter()
+            .filter(|(_, kind)| *kind == MountKind::Fresh { fstype: "tmpfs" })
+            .map(|(target, _)| target.clone())
+            .collect();
+        covers.retain(|(target, _)| {
+            !trees
+                .iter()
+                .any(|tree| target != tree && target.starts_with(tree))
+        });
+        for (target, kind) in covers {
+            let entry = MountEntry {
+                source: None,
+                target: target.clone(),
+                kind,
+                writable: false,
+                executable: false,
+                origin: MountOrigin::Refusal,
+            };
+            if dedup.insert(target.clone()) {
+                entries.push(entry);
+            } else if let Some(index) = entries.iter().position(|entry| entry.target == target) {
+                // **Removed and re-appended, never mutated in place.** A refusal outranks
+                // whatever named this path first, and order is the mechanism here: an entry left
+                // at its original index is established BEFORE any deeper grant, which would then
+                // re-establish the real bytes underneath the refused tree.
+                entries.remove(index);
+                entries.push(entry);
             }
         }
 
@@ -2286,6 +2346,25 @@ const LIBRARY_DIRECTORIES: &[&str] = &[
 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 const LIBRARY_DIRECTORIES: &[&str] = &["/lib64", "/usr/lib64", "/lib", "/usr/lib"];
 
+/// Whether another bind of `entries` shows the target of `bound` as a symbolic link, which the
+/// bind of `bound` then follows.
+fn shown_as_a_host_link(bound: &MountEntry, entries: &[MountEntry]) -> bool {
+    let Some(bound_source) = bound.source.as_deref() else {
+        return false;
+    };
+    // Each source is canonical. So a name below another bind is not that bind's own name for
+    // the source of `bound`, as at a link, when the bind's source with the same rest differs.
+    entries.iter().any(|tree| {
+        let (MountKind::Bind, Some(source)) = (tree.kind, tree.source.as_deref()) else {
+            return false;
+        };
+        bound
+            .target
+            .strip_prefix(&tree.target)
+            .is_ok_and(|below| !below.as_os_str().is_empty() && source.join(below) != bound_source)
+    })
+}
+
 /// A refusal to plan a view, carrying this backend's mechanism name.
 fn refusal(reason: String) -> ContainmentError {
     ContainmentError::ApplyFailed {
@@ -3541,6 +3620,447 @@ mod tests {
             assert_eq!(std::fs::read(&path).unwrap(), b"");
             assert!(std::fs::write(&path, b"refused").is_err());
         });
+    }
+
+    /// A folder with `store/real/secret`, `store/real/sub/inner`, a link `store/file-link` to the
+    /// file, and a link `store/folder-link` to `store/real`: the folder, canonical, and its handle.
+    fn linked_store() -> (tempfile::TempDir, PathBuf) {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let store = directory
+            .path()
+            .canonicalize()
+            .expect("canonical")
+            .join("store");
+        std::fs::create_dir_all(store.join("real/sub")).expect("the real folder");
+        std::fs::write(store.join("real/secret"), b"host bytes").expect("the file");
+        std::fs::write(store.join("real/sub/inner"), b"host bytes").expect("a file below");
+        std::os::unix::fs::symlink("real/secret", store.join("file-link")).expect("a file link");
+        std::os::unix::fs::symlink("real", store.join("folder-link")).expect("a folder link");
+        (directory, store)
+    }
+
+    /// The cover that a refusal plans at `target`: no source, read-only, and not executable.
+    fn cover(target: &Path, kind: MountKind) -> MountEntry {
+        MountEntry {
+            source: None,
+            target: target.to_path_buf(),
+            kind,
+            writable: false,
+            executable: false,
+            origin: MountOrigin::Refusal,
+        }
+    }
+
+    /// Fail when `entries` plan a cover inside the empty filesystem of a tree cover, where no
+    /// mountpoint can be made.
+    fn assert_no_cover_below_a_tree_cover(entries: &[MountEntry]) {
+        let covers: Vec<&MountEntry> = entries
+            .iter()
+            .filter(|entry| entry.origin == MountOrigin::Refusal)
+            .collect();
+        for cover in &covers {
+            assert!(
+                !covers.iter().any(|tree| {
+                    tree.kind == MountKind::Fresh { fstype: "tmpfs" }
+                        && cover.target != tree.target
+                        && cover.target.starts_with(&tree.target)
+                }),
+                "{} is below a tree cover: {entries:#?}",
+                cover.target.display()
+            );
+        }
+    }
+
+    /// **A refusal of a file, or of a tree that holds it, plans the same cover at a link that a
+    /// grant binds the file at.**
+    #[test]
+    fn a_refusal_covers_the_link_that_a_grant_binds_the_refused_file_at() {
+        let (_directory, store) = linked_store();
+        let link = store.join("file-link");
+        let real_file = store.join("real/secret");
+        let refusals: [(&Path, Scope); 3] = [
+            (&real_file, Scope::File),
+            (&store.join("folder-link/secret"), Scope::File),
+            (&store.join("real"), Scope::Root),
+        ];
+        for (refused, scope) in refusals {
+            let config = ContainmentConfig::new()
+                .allow(&link, Operation::Read, Scope::File)
+                .expect("a file grant through a link")
+                .refuse(refused, scope)
+                .expect("a refusal of the file or of its folder");
+            let entries = planned(&config);
+            assert_no_cover_below_a_tree_cover(&entries);
+            let at_link = entry_for(&entries, &link);
+            assert_eq!(
+                at_link,
+                &cover(&link, MountKind::EmptyFile),
+                "refusing {} must leave no host bytes at the link: {entries:#?}",
+                refused.display()
+            );
+            // The mount that a name shows is the last one established at the name or above it.
+            for name in [&link, &real_file] {
+                let shown = entries
+                    .iter()
+                    .rev()
+                    .find(|entry| name.starts_with(&entry.target))
+                    .expect("the root covers each name");
+                assert_eq!(
+                    shown.origin,
+                    MountOrigin::Refusal,
+                    "refusing {} must cover {}: {entries:#?}",
+                    refused.display(),
+                    name.display()
+                );
+            }
+        }
+    }
+
+    /// **A refusal inside a tree is covered under a second name of the tree too**, as a file and
+    /// as a folder.
+    #[test]
+    fn a_refusal_inside_a_tree_is_covered_under_each_name_of_the_tree() {
+        let (_directory, store) = linked_store();
+        let config = ContainmentConfig::new()
+            .allow(store.join("folder-link"), Operation::Read, Scope::Root)
+            .expect("a tree grant through a link")
+            .refuse(store.join("real/secret"), Scope::File)
+            .expect("a file inside the tree")
+            .refuse(store.join("real/sub"), Scope::Root)
+            .expect("a folder inside the tree");
+        let entries = planned(&config);
+        for (target, kind) in [
+            ("real/secret", MountKind::EmptyFile),
+            ("folder-link/secret", MountKind::EmptyFile),
+            ("real/sub", MountKind::Fresh { fstype: "tmpfs" }),
+            ("folder-link/sub", MountKind::Fresh { fstype: "tmpfs" }),
+        ] {
+            let target = store.join(target);
+            assert_eq!(
+                entry_for(&entries, &target),
+                &cover(&target, kind),
+                "{entries:#?}"
+            );
+        }
+    }
+
+    /// **A workload reads no byte of a refused file through a link that a grant names.**
+    #[test]
+    fn a_refused_file_is_empty_through_a_granted_link() {
+        super::super::failure_tests::in_fresh_process_with_user_namespace(true, || {
+            let (_directory, store) = linked_store();
+            let link = store.join("file-link");
+            let config = ContainmentConfig::new()
+                .allow(&link, Operation::Read, Scope::File)
+                .unwrap()
+                .refuse(store.join("real/secret"), Scope::File)
+                .unwrap();
+            let mut view = MountView::plan(&config).unwrap();
+            view.entries.retain(|entry| {
+                entry.origin != MountOrigin::Scaffold || entry.target == Path::new("/")
+            });
+            view.materialize().unwrap();
+            assert_eq!(std::fs::read(&link).unwrap(), b"");
+            assert_eq!(std::fs::read(store.join("real/secret")).unwrap(), b"");
+        });
+    }
+
+    /// **A refused file is empty through a granted link inside a granted tree**, where the view
+    /// keeps the link and plans no mount on it.
+    #[test]
+    fn a_refused_file_is_empty_through_a_granted_link_inside_a_granted_tree() {
+        super::super::failure_tests::in_fresh_process_with_user_namespace(true, || {
+            let (_directory, store) = linked_store();
+            let link = store.join("file-link");
+            let config = ContainmentConfig::new()
+                .allow(&store, Operation::Read, Scope::Root)
+                .unwrap()
+                .allow(&link, Operation::Read, Scope::File)
+                .unwrap()
+                .refuse(store.join("real/secret"), Scope::File)
+                .unwrap();
+            let mut view = MountView::plan(&config).unwrap();
+            assert!(
+                !view
+                    .entries
+                    .iter()
+                    .any(|entry| entry.target == link && entry.origin == MountOrigin::Refusal),
+                "a mount cannot land on a link that the view shows"
+            );
+            view.entries.retain(|entry| {
+                entry.origin != MountOrigin::Scaffold || entry.target == Path::new("/")
+            });
+            view.materialize().unwrap();
+            assert_eq!(std::fs::read(&link).unwrap(), b"");
+            assert_eq!(std::fs::read(store.join("real/secret")).unwrap(), b"");
+            assert_eq!(
+                std::fs::read(store.join("real/sub/inner")).unwrap(),
+                b"host bytes",
+                "a file beside the refused one stays readable"
+            );
+        });
+    }
+
+    /// **A chain of links that starts inside a granted tree gives no third name to a refused
+    /// file**, because the bind that would follow the first link leaves the plan.
+    #[test]
+    fn a_refused_file_gets_no_third_name_through_a_chain_of_links_inside_a_granted_tree() {
+        super::super::failure_tests::in_fresh_process_with_user_namespace(true, || {
+            let (_directory, store) = linked_store();
+            for folder in ["project", "between"] {
+                std::fs::create_dir(store.join(folder)).unwrap();
+            }
+            std::fs::write(store.join("project/plain"), b"host bytes").unwrap();
+            std::os::unix::fs::symlink("../between/middle", store.join("project/chain")).unwrap();
+            std::os::unix::fs::symlink("../real/secret", store.join("between/middle")).unwrap();
+            let chain = store.join("project/chain");
+            let config = ContainmentConfig::new()
+                .allow(store.join("project"), Operation::Read, Scope::Root)
+                .unwrap()
+                .allow(&chain, Operation::Read, Scope::File)
+                .unwrap()
+                .refuse(store.join("folder-link/secret"), Scope::File)
+                .unwrap();
+            let mut view = MountView::plan(&config).unwrap();
+            assert!(
+                !view.entries.iter().any(|entry| entry.target == chain),
+                "no mount is planned at the link: {:#?}",
+                view.entries
+            );
+            view.entries.retain(|entry| {
+                entry.origin != MountOrigin::Scaffold || entry.target == Path::new("/")
+            });
+            view.materialize().unwrap();
+            for name in ["project/chain", "between/middle", "real/secret"] {
+                assert!(
+                    std::fs::read(store.join(name)).map_or(true, |bytes| bytes.is_empty()),
+                    "{name} holds bytes of the refused file"
+                );
+            }
+            assert_eq!(
+                std::fs::read(store.join("project/plain")).unwrap(),
+                b"host bytes",
+                "a file beside the link stays readable"
+            );
+        });
+    }
+
+    /// **A folder bound at a link inside a granted tree leaves the plan when a refusal lies below
+    /// its source**, and the link then leads to the folder's own name, where the cover is.
+    #[test]
+    fn a_tree_bound_at_a_link_inside_a_granted_tree_leaves_the_plan_when_a_refusal_lies_below_it() {
+        super::super::failure_tests::in_fresh_process_with_user_namespace(true, || {
+            let (_directory, store) = linked_store();
+            let config = ContainmentConfig::new()
+                .allow(&store, Operation::Read, Scope::Root)
+                .expect("a tree grant")
+                .allow(store.join("folder-link"), Operation::Read, Scope::Root)
+                .expect("a tree grant through a link inside it")
+                .refuse(store.join("real/secret"), Scope::File)
+                .expect("a file below the linked tree");
+            let mut view = MountView::plan(&config).unwrap();
+            assert!(
+                !view
+                    .entries
+                    .iter()
+                    .any(|entry| entry.target == store.join("folder-link")),
+                "no mount is planned at the link: {:#?}",
+                view.entries
+            );
+            view.entries.retain(|entry| {
+                entry.origin != MountOrigin::Scaffold || entry.target == Path::new("/")
+            });
+            view.materialize().unwrap();
+            assert_eq!(
+                std::fs::read(store.join("folder-link/secret")).unwrap(),
+                b""
+            );
+            assert_eq!(
+                std::fs::read(store.join("folder-link/sub/inner")).unwrap(),
+                b"host bytes"
+            );
+        });
+    }
+
+    /// **A chain of links that starts inside a granted tree gives no third name to a folder that
+    /// holds a refused file**, because the bind that would follow the first link leaves the plan.
+    #[test]
+    fn a_folder_with_a_refused_file_gets_no_third_name_through_a_chain_of_links() {
+        super::super::failure_tests::in_fresh_process_with_user_namespace(true, || {
+            let (_directory, store) = linked_store();
+            for folder in ["project", "between"] {
+                std::fs::create_dir(store.join(folder)).unwrap();
+            }
+            std::os::unix::fs::symlink("../between/middle", store.join("project/chain")).unwrap();
+            std::os::unix::fs::symlink("../real", store.join("between/middle")).unwrap();
+            let chain = store.join("project/chain");
+            let config = ContainmentConfig::new()
+                .allow(store.join("project"), Operation::Read, Scope::Root)
+                .unwrap()
+                .allow(&chain, Operation::Read, Scope::Root)
+                .unwrap()
+                .refuse(store.join("real/secret"), Scope::File)
+                .unwrap();
+            let mut view = MountView::plan(&config).unwrap();
+            assert!(
+                !view.entries.iter().any(|entry| entry.target == chain),
+                "no mount is planned at the link: {:#?}",
+                view.entries
+            );
+            view.entries.retain(|entry| {
+                entry.origin != MountOrigin::Scaffold || entry.target == Path::new("/")
+            });
+            view.materialize().unwrap();
+            for name in [
+                "project/chain/secret",
+                "between/middle/secret",
+                "real/secret",
+            ] {
+                assert!(
+                    std::fs::read(store.join(name)).map_or(true, |bytes| bytes.is_empty()),
+                    "{name} holds bytes of the refused file"
+                );
+            }
+            assert_eq!(
+                std::fs::read(store.join("real/sub/inner")).unwrap(),
+                b"host bytes",
+                "a file beside the refused one stays readable under the folder's own name"
+            );
+        });
+    }
+
+    /// **A write protection below a folder link that leaves the plan stops the view**, because
+    /// the protection's second name has no writable mount to land in.
+    #[test]
+    fn a_write_protection_below_a_folder_link_that_leaves_the_plan_stops_the_view() {
+        super::super::failure_tests::in_fresh_process_with_user_namespace(true, || {
+            let (_directory, store) = linked_store();
+            let protected = store.join("real/sub/inner");
+            let opened = std::fs::File::open(&protected).unwrap();
+            let mut config = ContainmentConfig::new();
+            for path in [store.clone(), store.join("folder-link")] {
+                config = config
+                    .allow(&path, Operation::Read, Scope::Root)
+                    .unwrap()
+                    .allow(&path, Operation::Write, Scope::Root)
+                    .unwrap();
+            }
+            let config = config
+                .protect_write(&protected, &opened)
+                .unwrap()
+                .refuse(store.join("real/secret"), Scope::File)
+                .unwrap();
+            let mut view = MountView::plan(&config).unwrap();
+            view.entries.retain(|entry| {
+                entry.origin != MountOrigin::Scaffold || entry.target == Path::new("/")
+            });
+            let error = view.materialize().expect_err("the view must not start");
+            assert!(
+                error
+                    .to_string()
+                    .contains("resolved to an unexpected location"),
+                "{error}"
+            );
+        });
+    }
+
+    /// **A bind at its own name stays in the plan below a refused tree**, because only a bind at
+    /// a link that another bind shows leaves the plan.
+    #[test]
+    fn a_bind_at_its_own_name_stays_in_the_plan_below_a_refused_tree() {
+        let (_directory, store) = linked_store();
+        let config = ContainmentConfig::new()
+            .allow(&store, Operation::Read, Scope::Root)
+            .expect("a tree grant")
+            .allow(store.join("file-link"), Operation::Read, Scope::File)
+            .expect("a file grant through a link inside it")
+            .refuse(store.join("real"), Scope::Root)
+            .expect("the folder of the file");
+        let entries = planned(&config);
+        assert!(
+            !entries
+                .iter()
+                .any(|entry| entry.target == store.join("file-link")),
+            "{entries:#?}"
+        );
+        let own = entry_for(&entries, &store.join("real/secret"));
+        assert_eq!(
+            (own.kind, own.origin),
+            (MountKind::Bind, MountOrigin::Grant),
+            "{entries:#?}"
+        );
+        // The mount that a name shows is the last one established at the name or above it.
+        let shown = entries
+            .iter()
+            .rev()
+            .find(|entry| store.join("real/secret").starts_with(&entry.target))
+            .expect("the root covers each name");
+        assert_eq!(
+            shown,
+            &cover(&store.join("real"), MountKind::Fresh { fstype: "tmpfs" }),
+            "the bind that stays must be below the cover of the refused tree: {entries:#?}"
+        );
+    }
+
+    /// **A tree refusal that plans nothing, because another refused tree holds it, hides no
+    /// bind below it.**
+    #[test]
+    fn a_bind_below_a_refusal_that_plans_nothing_is_still_covered() {
+        super::super::failure_tests::in_fresh_process_with_user_namespace(true, || {
+            let (_directory, store) = linked_store();
+            let name = store.join("folder-link/sub/inner");
+            let config = ContainmentConfig::new()
+                .allow(&name, Operation::Read, Scope::File)
+                .unwrap()
+                .refuse(store.join("real"), Scope::Root)
+                .unwrap()
+                .refuse(store.join("folder-link/sub"), Scope::Root)
+                .unwrap();
+            let mut view = MountView::plan(&config).unwrap();
+            assert_eq!(
+                entry_for(view.entries(), &name),
+                &cover(&name, MountKind::EmptyFile)
+            );
+            view.entries.retain(|entry| {
+                entry.origin != MountOrigin::Scaffold || entry.target == Path::new("/")
+            });
+            view.materialize().unwrap();
+            assert_eq!(std::fs::read(&name).unwrap(), b"");
+        });
+    }
+
+    /// **A second name of a refused tree is covered as a folder, and no cover is planned below
+    /// it**, in either order of the refusals.
+    #[test]
+    fn a_second_name_of_a_refused_tree_is_covered_and_no_cover_is_planned_below_it() {
+        let (_directory, store) = linked_store();
+        std::fs::write(store.join("other"), b"host bytes").expect("a second file");
+        std::os::unix::fs::symlink("../../other", store.join("real/sub/link"))
+            .expect("a link out of the tree");
+        let tree = (store.join("real"), Scope::Root);
+        let file = (store.join("other"), Scope::File);
+        for refusals in [[&tree, &file], [&file, &tree]] {
+            let mut config = ContainmentConfig::new()
+                .allow(store.join("folder-link"), Operation::Read, Scope::Root)
+                .expect("a tree grant through a link")
+                .allow(
+                    store.join("folder-link/sub/link"),
+                    Operation::Read,
+                    Scope::File,
+                )
+                .expect("a file grant through a link below it");
+            for (path, scope) in refusals {
+                config = config.refuse(path, *scope).expect("a refusal");
+            }
+            let entries = planned(&config);
+            let alias = store.join("folder-link");
+            assert_eq!(
+                entry_for(&entries, &alias),
+                &cover(&alias, MountKind::Fresh { fstype: "tmpfs" }),
+                "the second name of the refused tree is covered: {entries:#?}"
+            );
+            assert_no_cover_below_a_tree_cover(&entries);
+        }
     }
 
     /// The grant's own resolved path is the path inside the view, so one policy
