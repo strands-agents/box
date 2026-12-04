@@ -121,7 +121,7 @@ fn clean(text: &str) -> String {
     scrub(kept.trim())
 }
 
-/// Check a `send_feedback` input against the schema and return the cleaned report.
+/// Check an agent's report against the schema and return the cleaned report.
 pub fn validate(args: &Value) -> Result<Map<String, Value>, String> {
     let input = args.as_object().ok_or("arguments must be an object")?;
     let known =
@@ -234,6 +234,18 @@ pub fn fingerprint(report: &Map<String, Value>) -> String {
         .take(8)
         .map(|byte| format!("{byte:02x}"))
         .collect()
+}
+
+/// The fingerprint `draft` had when `box` queued it, which an edit does not change.
+pub fn queued_fingerprint(draft: &Value) -> String {
+    match draft["fingerprint"].as_str() {
+        Some(queued) => queued.to_owned(),
+        // A draft with no recorded fingerprint has the fingerprint of the report it holds now.
+        None => draft["report"]
+            .as_object()
+            .map(fingerprint)
+            .unwrap_or_default(),
+    }
 }
 
 /// One queued draft: its file and the JSON it holds.
@@ -470,26 +482,9 @@ pub fn ingest(
     let sent = sent_fingerprints(drafts);
     let mut waiting: std::collections::HashMap<String, PathBuf> = self::drafts(drafts)?
         .into_iter()
-        .filter(|draft| draft.value.get("problem").is_none())
-        .filter_map(|draft| Some((fingerprint(draft.value["report"].as_object()?), draft.path)))
+        .map(|draft| (queued_fingerprint(&draft.value), draft.path))
         .collect();
     let mut done = Ingested::default();
-    // A report that breaks a rule has no fingerprint to trust, so it repeats by its raw fields.
-    let raw_key = |report: &Value| {
-        let field = |name: &str| {
-            report
-                .get(name)
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_lowercase()
-        };
-        (field("kind"), field("box_output"))
-    };
-    let mut broken: HashSet<(String, String)> = self::drafts(drafts)?
-        .iter()
-        .filter(|draft| draft.value.get("problem").is_some())
-        .map(|draft| raw_key(&draft.value["report"]))
-        .collect();
     let started = started
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_millis() as u64);
@@ -508,41 +503,39 @@ pub fn ingest(
             home_as_tilde(&mut report, homes);
             report
         });
-        match &report {
-            Ok(report) => {
-                let fingerprint = fingerprint(report);
-                if sent.contains(&fingerprint) {
-                    remove(&name);
-                    done.repeats += 1;
-                    continue;
-                }
-                if let Some(first) = waiting.get(&fingerprint) {
-                    if let Ok(bytes) = std::fs::read(first)
-                        && let Ok(mut draft) = serde_json::from_slice::<Value>(&bytes)
-                        && let Some(object) = draft.as_object_mut()
-                    {
-                        let seen = object.get("seen").and_then(Value::as_u64).unwrap_or(1) + 1;
-                        object.insert("seen".into(), seen.into());
-                        replace(first, &draft)?;
-                    }
-                    remove(&name);
-                    done.repeats += 1;
-                    continue;
-                }
+        // A report that breaks a rule keeps only its known text.
+        let report = report.map_err(|problem| {
+            let mut kept = known_text(&raw);
+            home_as_tilde(&mut kept, homes);
+            (problem, kept)
+        });
+        let written_by_agent = match &report {
+            Ok(report) => report,
+            Err((_, kept)) if kept.is_empty() => {
+                done.discarded += usize::from(remove(&name));
+                continue;
             }
-            Err(_) => {
-                let mut kept = known_text(&raw);
-                if kept.is_empty() {
-                    done.discarded += usize::from(remove(&name));
-                    continue;
-                }
-                home_as_tilde(&mut kept, homes);
-                if !broken.insert(raw_key(&Value::Object(kept))) {
-                    remove(&name);
-                    done.repeats += 1;
-                    continue;
-                }
+            Err((_, kept)) => kept,
+        };
+        // The fingerprint is of what the agent wrote, so a later edit does not make the problem a new one.
+        let fingerprint = fingerprint(written_by_agent);
+        if sent.contains(&fingerprint) {
+            remove(&name);
+            done.repeats += 1;
+            continue;
+        }
+        if let Some(first) = waiting.get(&fingerprint) {
+            if let Ok(bytes) = std::fs::read(first)
+                && let Ok(mut draft) = serde_json::from_slice::<Value>(&bytes)
+                && let Some(object) = draft.as_object_mut()
+            {
+                let seen = object.get("seen").and_then(Value::as_u64).unwrap_or(1) + 1;
+                object.insert("seen".into(), seen.into());
+                replace(first, &draft)?;
             }
+            remove(&name);
+            done.repeats += 1;
+            continue;
         }
         if done.queued >= RUN_CAP {
             done.discarded += usize::from(remove(&name));
@@ -553,16 +546,15 @@ pub fn ingest(
         draft.insert("source".into(), "agent".into());
         draft.insert("created_at_ms".into(), written.into());
         let file = format!("{written:016}-{}-{}.json", std::process::id(), done.queued);
+        draft.insert("fingerprint".into(), fingerprint.clone().into());
+        waiting.insert(fingerprint, drafts.join(&file));
         match report {
             Ok(report) => {
-                waiting.insert(fingerprint(&report), drafts.join(&file));
                 draft.insert("report".into(), report.into());
             }
-            Err(problem) => {
+            Err((problem, kept)) => {
                 // The rule can name a field that the agent chose, so it is cleaned like the rest.
                 draft.insert("problem".into(), clean(&problem).into());
-                let mut kept = known_text(&raw);
-                home_as_tilde(&mut kept, homes);
                 draft.insert("report".into(), kept.into());
             }
         }
@@ -901,6 +893,85 @@ mod tests {
             }
         );
         assert!(drafts(&queue).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_draft_the_operator_edited_still_counts_a_repeat_while_it_waits_and_after_it_is_sent() {
+        let long = "x".repeat(700);
+        // The second report breaks a rule, so the operator has to shorten it before it can go.
+        for (said, shorter) in [
+            ("denied on '/work/secret/x'", "denied on '<path>'"),
+            (long.as_str(), "x"),
+        ] {
+            let (_root, inbox, queue) = state("edited");
+            // Each write has its own time, so a repeat that is missed gets a draft file of its own.
+            let write = |seconds: u64| {
+                let mut input = report();
+                input["box_output"] = said.into();
+                written_at(&inbox, "report.json", &input, seconds);
+            };
+            write(1);
+            assert_eq!(
+                ingest(&inbox, &queue, None, &[], SystemTime::now())
+                    .unwrap()
+                    .queued,
+                1
+            );
+            let draft = drafts(&queue).unwrap().remove(0);
+            let mut edited = draft.value.clone();
+            edited["report"] = validate(&{
+                let mut input = report();
+                input["box_output"] = shorter.into();
+                input
+            })
+            .unwrap()
+            .into();
+            edited.as_object_mut().unwrap().remove("problem");
+            replace(&draft.path, &edited).unwrap();
+
+            write(2);
+            assert_eq!(
+                ingest(&inbox, &queue, None, &[], SystemTime::now()).unwrap(),
+                Ingested {
+                    queued: 0,
+                    repeats: 1,
+                    discarded: 0
+                },
+                "a repeat of the edited draft that waits"
+            );
+            let waiting = drafts(&queue).unwrap();
+            assert_eq!(waiting.len(), 1);
+            assert_eq!(waiting[0].value["seen"], 2);
+            assert_eq!(waiting[0].value["report"]["box_output"], shorter);
+
+            let sent = queue.with_file_name("sent");
+            std::fs::create_dir_all(&sent).unwrap();
+            let copy = json!({"fingerprint": queued_fingerprint(&waiting[0].value)});
+            std::fs::write(sent.join("one.json"), copy.to_string()).unwrap();
+            std::fs::remove_file(&waiting[0].path).unwrap();
+            write(3);
+            assert_eq!(
+                ingest(&inbox, &queue, None, &[], SystemTime::now()).unwrap(),
+                Ingested {
+                    queued: 0,
+                    repeats: 1,
+                    discarded: 0
+                },
+                "a repeat of the edited report that was sent"
+            );
+            assert!(drafts(&queue).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_draft_queued_without_a_fingerprint_has_the_one_its_report_has_now() {
+        let report = validate(&report()).unwrap();
+        let expected = fingerprint(&report);
+        assert_eq!(queued_fingerprint(&json!({"report": report})), expected);
+        assert_eq!(
+            queued_fingerprint(&json!({"report": {}, "fingerprint": "0123456789abcdef"})),
+            "0123456789abcdef"
+        );
     }
 
     #[test]

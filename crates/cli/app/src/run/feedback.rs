@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::{Map, Value, json};
 use strands_box_cli_feedback::{
     Draft, TEXT_FIELDS, create, drafts, expire, fingerprint, home_as_tilde, ingest, is_hidden,
-    last_call, replace, validate,
+    last_call, queued_fingerprint, replace, validate,
 };
 
 use super::{Launcher, answer_yes, confirm, create_real_directory};
@@ -501,8 +501,10 @@ impl Launcher {
         let id = plain(&answer, "id", 80);
         let sent = self.host.box_home.join("feedback/sent");
         let copy = sent.join(draft.path.file_name().unwrap_or_default());
+        // The copy keeps the fingerprint from when the draft was queued, so an edit before sending
+        // does not let the same problem be drafted again.
         let record = json!({"id": id, "sent_at_ms": millis(SystemTime::now()),
-            "fingerprint": body.value["attributes"]["strands.feedback.fingerprint"], "body": body.value});
+            "fingerprint": queued_fingerprint(&draft.value), "body": body.value});
         // The service has the report by now, so a failure here must not read as a report not sent.
         create_real_directory(
             &sent,

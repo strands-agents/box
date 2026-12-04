@@ -52,10 +52,10 @@ in one run, and takes those oldest first:
 | --- | --- |
 | A file that does not parse as JSON and was written after this run began | Left for the next run of the profile. Two runs of one profile share the folder, and the other run may still be writing the file. |
 | A link, an empty folder, a file over 16 KiB, or anything else that is not a JSON object | Removed. A folder that holds something stays. |
-| A report whose fingerprint matches a waiting draft | Removed, and that draft's `seen` goes up by one. |
-| A report whose fingerprint matches a sent report | Removed. |
+| A report whose fingerprint matches a waiting draft | Removed, and that draft's `seen` goes up by one. The draft's fingerprint is the one it had when `box` queued it, kept in the draft's `fingerprint`, so an edit does not make the same problem a new one. |
+| A report whose fingerprint matches a sent report | Removed. The copy in `sent/` keeps the fingerprint that the draft was queued with. |
 | A fourth new report in one run | Removed. |
-| A report that breaks a rule, such as a title over 80 characters or an unknown field | Queued with the rule in `problem`, and only its known text fields, cleaned and uncut. `box feedback` sends it only after an edit that passes. One that keeps no known text is removed, and one whose kind and Box output match a waiting draft that broke a rule is removed as a repeat. |
+| A report that breaks a rule, such as a title over 80 characters or an unknown field | Queued with the rule in `problem`, and only its known text fields, cleaned and uncut. `box feedback` sends it only after an edit that passes. One that keeps no known text is removed, and one whose fingerprint matches a waiting draft or a sent report is a repeat, as above. |
 | Any other report | Checked, cleaned, and queued with the run's box ID, profile, and project folder in `run`. The project folder has the home folder as `~`. `box feedback` never sends `run`. |
 
 Cleaning turns a tab into a space, strips the other control characters, and strips each character
@@ -122,7 +122,7 @@ ID, and how long ago the agent wrote its first draft. The numbers run through th
 | `event_name`, `schema_version` | `strands.feedback.report` and `2`. |
 | `time_unix_ms` | When the agent wrote the file. |
 | `resource` | `service.name` (`strands-box`), `service.version` (the three numbers of the `box` version, without a prerelease label, as telemetry sends it), `os.type`, `host.arch`, and `service.instance.id`: a random ID in `feedback/id` in the Box home, made on first use. It is not the installation ID that telemetry sends, so the service can tell which reports came from one installation and cannot join a report to that installation's telemetry. |
-| `attributes` | The agent's fields, after the checks above and any edit by the operator, each named `strands.feedback.<field>`. `box` adds `strands.feedback.author` (`agent`), `strands.feedback.role` (`workload`), `strands.feedback.fingerprint` (the first 16 hex characters of SHA-256 over the kind and what Box said, lowercased with runs of spaces joined and without a leading `Exit code N` line, which an agent's shell tool adds), and `strands.feedback.seen` when the agent drafted this problem more than once. |
+| `attributes` | The agent's fields, after the checks above and any edit by the operator, each named `strands.feedback.<field>`. `box` adds `strands.feedback.author` (`agent`), `strands.feedback.role` (`workload`), `strands.feedback.fingerprint` (the first 16 hex characters of SHA-256 over the kind and what Box said in the report as sent, lowercased with runs of spaces joined and without a leading `Exit code N` line, which an agent's shell tool adds), and `strands.feedback.seen` when the agent drafted this problem more than once. |
 
 The body follows the OpenTelemetry data model for an event: a resource, an event name, and
 attributes, with OpenTelemetry's names where it has one. A report from another Strands product

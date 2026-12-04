@@ -580,7 +580,8 @@ box feedback [list | show <number> | edit <number> | discard <number> [--no-ask]
 
 A draft marked `(seen 3 times)` stands for three reports of one problem: when the agent drafts a
 report whose kind and message match one that is waiting, `box` adds to its count, and it drops a
-repeat of a report you already sent. The count is sent with the report.
+repeat of a report you already sent. An edit does not change which problem a draft stands for. The
+count is sent with the report.
 
 A draft marked `(needs an edit)` broke one of the report's limits, such as a title over 80
 characters. `show` names the limit, and `send` refuses the draft until `edit` fixes it.

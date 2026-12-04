@@ -507,6 +507,50 @@ fn an_accepted_report_is_what_was_shown_and_moves_to_sent() {
 }
 
 #[test]
+fn a_report_edited_before_it_is_sent_keeps_the_fingerprint_it_was_queued_with() {
+    let home = Home::with(&["first"]);
+    let mut draft = home.read(1);
+    draft["fingerprint"] = "0123456789abcdef".into();
+    std::fs::write(home.draft(1), draft.to_string()).unwrap();
+    let edited = output(
+        home.command(&["edit", "1"])
+            .env("EDITOR", "perl -pi -e s/invalid/unknown/")
+            .output()
+            .unwrap(),
+    );
+    assert!(edited.0, "{}", edited.2);
+    assert_eq!(
+        home.read(1)["report"]["box_output"],
+        "unknown option '--retry'"
+    );
+
+    let (endpoint, bodies) = receiver(202, r#"{"id":"7c1e"}"#);
+    let (ok, _, error) = home.send("1", Some(&endpoint), "y\n");
+    assert!(ok, "{error}");
+    let received: Value = serde_json::from_str(
+        &bodies
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .unwrap(),
+    )
+    .unwrap();
+    let copy = home
+        .drafts()
+        .with_file_name("sent")
+        .join(home.draft(1).file_name().unwrap());
+    let copy: Value = serde_json::from_slice(&std::fs::read(copy).unwrap()).unwrap();
+    assert_eq!(
+        copy["fingerprint"], "0123456789abcdef",
+        "the next run finds the problem the agent reported"
+    );
+    // The service gets the fingerprint of the text the operator approved, never of the text they removed.
+    let wire = received["attributes"]["strands.feedback.fingerprint"]
+        .as_str()
+        .unwrap();
+    assert_eq!(wire.len(), 16);
+    assert_ne!(wire, "0123456789abcdef");
+}
+
+#[test]
 fn a_refused_report_stays_in_the_queue_and_names_the_reason() {
     let home = Home::with(&["first"]);
     let (endpoint, _bodies) = receiver(400, r#"{"error":"`report.title` exceeds 80 characters"}"#);
