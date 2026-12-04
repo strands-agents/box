@@ -9,10 +9,12 @@ the capability (for example, "New feature — scheduled review reports"). For ot
 name the affected work (for example, "Performance improvement — policy lookups").
 If the change breaks compatibility, also say what existing users must do differently. -->
 
-<!-- In one to four short sentences, say who is trying to do what. For a bug fix,
-describe what they expect, what happens today, and what the fix changes. For a new
-feature, explain what they want to do and what becomes possible. For other changes,
-explain the effect on the people involved. Keep the summary text only. -->
+<!-- Write for a reviewer who knows Box but may be new to this component. Say who is trying
+to do what. For a bug fix, explain what they expect, what happens today, and what changes.
+For a new feature, explain what they want to do and what becomes possible. For other changes,
+explain the effect on the people involved. Use plain English and define unfamiliar terms
+on first use. Aim for two or three short sentences. Use one if it suffices and four at most.
+Keep the summary text only. Put implementation details and extended examples in Detailed overview. -->
 
 **Author's assessed risk level (impact)**: Low | Medium | High · **Likelihood level**: Low | Mid | High
 <!-- Choose one value for each. Name the most serious problem this change could plausibly
