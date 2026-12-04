@@ -1158,3 +1158,197 @@ fn off_macos_a_data_volume_spelling_of_the_home_loads() {
             .unwrap_or_else(|error| panic!("{comparison} must load: {error}"));
     }
 }
+
+#[test]
+fn a_pattern_rooted_above_the_home_loads_with_a_warning_and_leaves_the_home_out() {
+    let home = Home::new();
+    let parent = home
+        .canonical
+        .parent()
+        .expect("a home has a parent")
+        .display()
+        .to_string();
+    let parent_pattern = format!("{}/*", parent.trim_end_matches('/'));
+    for (index, pattern) in ["/*", parent_pattern.as_str(), "/*/project/*"]
+        .iter()
+        .enumerate()
+    {
+        for effect in ["forbid", "permit"] {
+            let text = format!(
+                r#"{READ_ALL}
+                @id("deny_homes")
+                {effect}(principal, action == Box::Action::"fs:read", resource)
+                when {{ context.input.path like "{pattern}" }};"#
+            );
+            let engine = home
+                .open(&format!("ancestor-{effect}-{index}"), &text)
+                .unwrap_or_else(|error| panic!("{effect} {pattern} must load: {error}"));
+            assert!(
+                matches!(engine.warnings(), [PolicyWarning::PatternAboveHome { rule, pattern: written, .. }]
+                    if rule == "rule @id(\"deny_homes\")" && written == pattern),
+                "{effect} {pattern}: {:?}",
+                engine.warnings()
+            );
+            assert_eq!(engine.warnings()[0].code().as_str(), "P0104");
+            // The warning says the rule may leave the home out, and it does.
+            if effect == "forbid" {
+                assert!(
+                    reads(&engine, &home.approved("project/secrets.env")),
+                    "{pattern} does not reach the home"
+                );
+            }
+        }
+    }
+
+    for (index, pattern) in ["~/*", "*/project/*", "*"].iter().enumerate() {
+        let text = format!(
+            r#"{READ_ALL}
+            forbid(principal, action == Box::Action::"fs:read", resource)
+            when {{ context.input.path like "{pattern}" }};"#
+        );
+        let engine = home
+            .open(&format!("ancestor-ok-{index}"), &text)
+            .unwrap_or_else(|error| panic!("{pattern} must load: {error}"));
+        assert!(
+            !engine
+                .warnings()
+                .iter()
+                .any(|warning| matches!(warning, PolicyWarning::PatternAboveHome { .. })),
+            "{pattern}: {:?}",
+            engine.warnings()
+        );
+        assert!(
+            !reads(&engine, &home.approved("project/secrets.env")),
+            "{pattern} should forbid a read under the home"
+        );
+    }
+
+    let beside = format!(
+        r#"{READ_ALL}
+        forbid(principal, action == Box::Action::"fs:read", resource)
+        when {{ context.input.path like "{}-other/*" }};"#,
+        home.canonical.display()
+    );
+    let engine = home
+        .open("ancestor-beside", &beside)
+        .expect("a sibling of the home loads");
+    assert!(engine.warnings().is_empty(), "{:?}", engine.warnings());
+}
+
+/// Naming the home in the same rule is how a rule covers it, and then nothing is left to warn about.
+#[test]
+fn a_pattern_rooted_above_the_home_beside_a_home_comparison_loads_without_a_warning() {
+    let home = Home::new();
+    let text = format!(
+        r#"{READ_ALL}
+        forbid(principal, action == Box::Action::"fs:read", resource)
+        when {{ context.input.path like "/*/project/*"
+            || context.input.path == "~"
+            || context.input.path like "~/project/*"
+            || context.input.path like "~/*/project/*" }};"#
+    );
+    let engine = home
+        .open("ancestor-covered", &text)
+        .expect("a rule that names the home loads");
+    assert!(engine.warnings().is_empty(), "{:?}", engine.warnings());
+    assert!(!reads(&engine, &home.approved("project/secrets.env")));
+}
+
+/// A pattern no reported path can match is refused whatever else the rule compares, so the warning
+/// for a pattern above the home never hides it.
+#[test]
+fn a_trailing_slash_pattern_above_the_home_is_refused_beside_a_home_comparison() {
+    let home = Home::new();
+    let parent = home
+        .canonical
+        .parent()
+        .expect("a home has a parent")
+        .display()
+        .to_string();
+    let parent_directories = format!("{}/*/", parent.trim_end_matches('/'));
+    for (index, pattern) in ["/*/.ssh/", parent_directories.as_str()].iter().enumerate() {
+        for (variant, alongside) in [
+            "",
+            r#" || context.input.path like "~/*""#,
+            r#" || context.input.path == "~" || context.input.path like "~/*""#,
+        ]
+        .iter()
+        .enumerate()
+        {
+            let reason = refusal(home.open(
+                &format!("ancestor-slash-{index}-{variant}"),
+                &format!(
+                    r#"{READ_ALL}
+                    forbid(principal, action == Box::Action::"fs:read", resource)
+                    when {{ context.input.path like "{pattern}"{alongside} }};"#
+                ),
+            ));
+            assert!(
+                reason.contains("without a trailing slash"),
+                "{pattern}{alongside}: {reason}"
+            );
+        }
+    }
+}
+
+/// A comparison with only part of the home leaves the gap open, so the warning stays.
+#[test]
+fn a_pattern_rooted_above_the_home_beside_a_partial_home_comparison_still_warns() {
+    let home = Home::new();
+    for (index, alongside) in [
+        r#"context.input.path like "~/project/*""#,
+        r#"context.input.path == "~""#,
+    ]
+    .iter()
+    .enumerate()
+    {
+        let engine = home
+            .open(
+                &format!("ancestor-partial-{index}"),
+                &format!(
+                    r#"{READ_ALL}
+                    forbid(principal, action == Box::Action::"fs:read", resource)
+                    when {{ context.input.path like "/*/.ssh/*" || {alongside} }};"#
+                ),
+            )
+            .expect("the rule loads");
+        assert!(
+            matches!(engine.warnings(), [PolicyWarning::PatternAboveHome { .. }]),
+            "{alongside}: {:?}",
+            engine.warnings()
+        );
+    }
+}
+
+/// A permit that leaves the home out on purpose says so with an `unless` clause, which loads and
+/// clears the warning; the same permit without it warns.
+#[test]
+fn a_permit_over_the_root_is_silenced_by_leaving_the_home_out_on_purpose() {
+    let home = Home::new();
+    let deliberate = home
+        .open(
+            "ancestor-deliberate",
+            r#"permit(principal, action == Box::Action::"fs:read", resource)
+            when { context.input.path like "/*" }
+            unless { context.input.path == "~" || context.input.path like "~/*" };"#,
+        )
+        .expect("the permit with its exclusion loads");
+    assert!(
+        deliberate.warnings().is_empty(),
+        "{:?}",
+        deliberate.warnings()
+    );
+    assert!(!reads(&deliberate, &home.approved("project/notes.md")));
+
+    let plain = home
+        .open(
+            "ancestor-plain",
+            r#"permit(principal, action == Box::Action::"fs:read", resource)
+            when { context.input.path like "/*" };"#,
+        )
+        .expect("the plain permit loads");
+    assert!(matches!(
+        plain.warnings(),
+        [PolicyWarning::PatternAboveHome { .. }]
+    ));
+}

@@ -776,6 +776,60 @@ attribute, does not load:
 policy uses an unsupported clause: rule @id("project_read") reads context.input.path in a condition whose spelling cannot be judged, so a literal no decision can equal would load unnoticed; compare it with a string literal using ==, !=, or like, or a set of literals using .contains, .containsAny, or .containsAll
 ```
 
+A pattern that starts with `/` and can match the home or a path under it, such as `"/*"` or
+`"/Users/*"`, holds only for the absolute spelling of that path, which a decision never reports for
+the operator's home. The rule still matches paths outside the home, so it loads, whether it permits
+or forbids, and Box warns that it may leave the home out. A `forbid` over `"/Users/*"` still blocks
+other users' homes, and a `permit` over `"/*"` still leaves the operator's home denied. To cover the
+home as well, compare with the home-relative form of the pattern, which also clears the warning:
+`~` followed by the rest of the pattern after the home, so `like "~/project/*"` for
+`like "/Users/*/project/*"` and `like "~/.ssh/*"` for `like "/*/.ssh/*"`. A `*` also matches across
+`/`, so each of those patterns reaches a directory one level further down too, and the warning
+lists `like "~/*/project/*"` and `like "~/*/.ssh/*"` beside the first form. The warning names
+every form, so following it keeps the scope you chose. When the pattern reaches the whole home, as `"/*"`
+and `"/Users/*"` do, compare with `"~"` and `like "~/*"` instead. Don't start the pattern with a
+wildcard to silence it: that widens a `permit` to the home.
+
+The warning clears only when the rule reaches what the pattern reaches under the home:
+
+- `like "~*"`, or `like "~/*"` together with `== "~"`.
+- Every home-relative form the warning lists: `~` followed by the rest of the pattern after the
+  home, such as `like "~/.ssh/*"` and `like "~/*/.ssh/*"` beside `like "/*/.ssh/*"`, or `like "~/*.pem"`
+  beside `like "/*.pem"`, where the wildcard reaches past the end of the home. A rule that carries only some
+  of the forms keeps the warning.
+- An `unless` clause that leaves the home out, `unless { context.input.path like "~/*" }`.
+
+A comparison with only part of what the pattern reaches, such as `like "~/project/*"` beside
+`like "/*/.ssh/*"`, `like "~/.ssh/*"` without `like "~/*/.ssh/*"`, or `== "~"` on its own, leaves the gap open and the warning stays.
+
+A `permit` over `"/*"` warns because it leaves the home denied. If that is what you mean, say so and
+silence the warning:
+
+```text
+permit (principal, action == Box::Action::"fs:read", resource)
+when { context.input.path like "/*" }
+unless { context.input.path == "~" || context.input.path like "~/*" };
+```
+
+The warning stays for both effects: a `forbid` that leaves the home out is the more dangerous case,
+and the `unless` form is the one way to say the omission is deliberate.
+
+```text
+policy: warning[P0104]: rule @id("deny_homes") compares context.input.path with the pattern "/Users/*", which can match the operator home only in its absolute spelling; a path under the operator home is spelled ~/…, so the pattern may leave the home out. To cover the home, also compare with "~" and like "~/*" in the same rule
+```
+
+```text
+policy: warning[P0104]: rule @id("project_read") compares context.input.path with the pattern "/Users/*/project/*", which can match the operator home only in its absolute spelling; a path under the operator home is spelled ~/…, so the pattern may leave the home out. To cover what the pattern reaches under the home, also compare with like "~/*/project/*" and like "~/project/*" in the same rule
+```
+
+A pattern that can end at the home in more than one place lists one form for each, and the rule
+needs all of them. A wildcard that runs past the end of the home gives `~/*` and what follows it, so
+`like "/*.pem"` lists `like "~/*.pem"` and not the whole home. Patterns are judged against the home
+as stated and as canonical. On macOS the `/System/Volumes/Data` firmlink is not one of them, so a
+rule about `/System/*` does not warn; a literal that spells the firmlink form is refused on its own.
+
+A pattern that cannot match the home, such as `"/etc/*"`, loads.
+
 A host reaches policy in lowercase and without a trailing dot:
 
 ```text
