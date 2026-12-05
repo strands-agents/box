@@ -27,7 +27,9 @@ Read [configuration](../../docs/user/config.md) for the surface, and the relevan
   a path or message. Send it only at the exit points in `lib.rs` and `command::execute`
   (`box_library.rs::event_tests`).
 - Keep credential-path floors in containment. The Shell and Monty are outside OS containment;
-  their `Reach` checks and policy are separate controls, not sandbox grants.
+  their `Reach` checks and policy are separate controls, not sandbox grants. `Reach` refuses the
+  same credential stores through `containment::credential_store_anchors`, and lifts that refusal
+  only for a path a `permit` names inside a store (`PolicyEngine::path_permits`).
 
 ## Startup and identity traps
 
@@ -106,6 +108,10 @@ its own operations; root ownership alone does not establish that a Box control f
 
 ## Open findings — divergences no decision covers
 
+- A path a `permit` lifts out of the credential floor is then decided by any matching permit, so a
+  broader permit skips the naming rule's other conditions. An `fs:write` lift covers every change,
+  because `approve_mutation` does not carry the verb. The case-fold table covers the 11 code points
+  case-insensitive APFS compares equal to ASCII; Linux case-folding directories were not measured.
 - `Reach` protects this box and reserved state roots, not arbitrary sibling `box_dir` paths.
   A policy can reach a sibling's stored state under an otherwise reachable parent. The maintainers
   accepted this residual with caller-selected box directories.
