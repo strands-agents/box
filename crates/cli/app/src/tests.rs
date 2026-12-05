@@ -2377,6 +2377,57 @@ fn a_profile_file_outside_the_project_resolves_under_its_declared_name() {
     );
 }
 
+/// **A server's Mach grant reaches `box.toml`, and Box Core's refusal of a name stops the preview.**
+#[test]
+fn a_servers_mach_grant_reaches_box_toml_and_box_core_refuses_an_apple_name() {
+    let host = FakeHost::new();
+    let file = profile_file(&host, "repo/box", Some("weather"));
+    let declared = |lookup: &str| {
+        let base = std::fs::read_to_string(&file).expect("a profile file");
+        let base = base.split("\n[mcp.notes]").next().expect("a profile");
+        std::fs::write(
+            &file,
+            format!(
+                "{base}\n[mcp.notes]\ntype = \"stdio\"\ncommand = [\"/usr/bin/true\"]\n\
+                 [mcp.notes.mach]\nregister = [\"org.example.notes.*\"]\nlookup = [{lookup:?}]\n"
+            ),
+        )
+        .expect("a profile file");
+    };
+    declared("org.example.helper");
+    let preview = host
+        .launcher()
+        .preview(&argument(&file), &host.project())
+        .expect("a preview");
+    let config: toml::Value = toml::from_str(&preview.box_toml).expect("a box.toml");
+    assert_eq!(
+        config["mcp"]["notes"]["mach"],
+        toml::Value::Table(toml::Table::from_iter([
+            (
+                "register".to_string(),
+                toml::Value::from(vec!["org.example.notes.*"])
+            ),
+            (
+                "lookup".to_string(),
+                toml::Value::from(vec!["org.example.helper"])
+            ),
+        ])),
+        "{}",
+        preview.box_toml
+    );
+    declared("com.apple.pasteboard.1");
+    let error = host
+        .launcher()
+        .preview(&argument(&file), &host.project())
+        .expect_err("Box Core refuses an Apple service");
+    let text = error.to_string();
+    assert!(
+        text.contains("`[mcp.notes]`")
+            && text.contains("Mach service \"com.apple.pasteboard.1\" is refused"),
+        "{text}"
+    );
+}
+
 #[test]
 fn a_profile_file_without_a_name_is_refused() {
     let host = FakeHost::new();

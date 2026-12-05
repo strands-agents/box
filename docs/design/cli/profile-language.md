@@ -534,7 +534,7 @@ extend = ["@box/base"]
 | Tables | Merge key by key. |
 | Tool replacement | A profile's `[tool.<name>]` with `command` and no `program` replaces the whole inherited table when that table has `program`. The inherited grammar and tool-pack source are removed with it. |
 | Operator commands | A command without `program` in an operator pack (a name without `@box/`) replaces a shipped program-form tool in either order. Each shipped table and grammar for that tool is omitted, including separate additions to it. Other tool tables and other pack settings keep the normal merge rules. |
-| Lists | Filesystem lists, `dependency`, `[storage] directories`, `[[storage.files]]`, and `[[agent.ingress]]` join. A filesystem list, `dependency`, and `[storage] directories` drop a repeat. Every other list is replaced, so `command` keeps its order and its repeated flags. An `[agent] command` element `{ slot = "agent-args" }` marks where the profile's `agent-args` go, and each file's slot is checked when that file loads. A slot in a `[tool]` or `[mcp]` command stops the load. Only the profile holds `agent-args`, so no merge order decides it, and each element is a string with no `when`. |
+| Lists | Filesystem lists, an MCP server's `mach` lists, `dependency`, `[storage] directories`, `[[storage.files]]`, and `[[agent.ingress]]` join. A filesystem list, `dependency`, and `[storage] directories` drop a repeat. A `mach` list drops a repeat only as the layers merge, before `when` resolves. Every other list is replaced, so `command` keeps its order and its repeated flags. An `[agent] command` element `{ slot = "agent-args" }` marks where the profile's `agent-args` go, and each file's slot is checked when that file loads. A slot in a `[tool]` or `[mcp]` command stops the load. Only the profile holds `agent-args`, so no merge order decides it, and each element is a string with no `when`. |
 | Strings, numbers, booleans | The later file wins. |
 | Inputs | See [One input in two packs](#one-input-in-two-packs). |
 | Copies | Two `[[storage.files]]` rows without a `when`, with one `target` or with one target inside the other, stop the load, and the error names both files. Two rows that both apply, where one has a `when`, stop the run, and the error names both targets and the input that turns the row off. So a profile cannot replace or remove a pack's copy while it applies. A pack that lets an operator turn a copy off gives it a `when` on a `bool` input, and a profile that turns it off can copy to that target itself. |
@@ -1399,7 +1399,7 @@ When `when` holds, the run does this:
 A pack names the host files that hold its agent's MCP servers
 ([decisions.md](decisions.md#a-pack-names-where-its-agents-mcp-servers-are)), and declares no
 server itself ([decisions.md](decisions.md#a-pack-makes-an-agent-run-and-never-extends-it)). A
-pack's `[mcp.<name>]` table holds only `filesystem` and `network`, and a `when` goes only on one filesystem entry, because a table's `when` is read after the merge and would drop the profile's keys too. It adds grants to a
+pack's `[mcp.<name>]` table holds only `filesystem`, `network`, and `mach`, and a `when` goes only on one entry of a list, because a table's `when` is read after the merge and would drop the profile's keys too. It adds grants to a
 server that the run finds, as a profile table with no `type` does, and `check_kind` refuses any
 other key:
 

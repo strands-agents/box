@@ -378,7 +378,7 @@ has no top-level keys: every key is in a table, and the file starts with `[pack]
 | --- | --- |
 | Profile | `packs`, `plugins`, `policies`, `agent-args`, `file-attributes`; `[profile]`, `[requires]`, `[options]`, `[limits]`, `[project]`, `[filesystem]` with only `deny` and `deny_write`, `[banner]`, `[experimental-features]`, `[agent]`, `[[agent.ingress]]`, `[tool.<name>]`, `[egress.<name>]`, `[mcp.<name>]`, `[storage]`, `[telemetry]`, `[secret-source.<scheme>]` |
 | Agent pack | `[pack]`, `[requires]`, `[inputs.<name>]`, `[run]` with `command`, `dependency`, `file-watching`, and `when`, then `[env]` and `[filesystem]` for the agent, which `box` reads as `[agent]`, plus `[tool.<name>]`, `[egress.<name>]`, `[storage]`, `[telemetry]`, and `[[mcp-servers]]`. It writes no `[agent]` table. |
-| Support pack | `[pack]`, `[requires]`, `[inputs.<name>]`, `[agent]`, `[[agent.ingress]]`, `[tool.<name>]`, `[egress.<name>]`, `[storage]`, `[telemetry]`, `[[mcp-servers]]`; `[mcp.<name>]` may add only `filesystem` and `network` grants. No `[run]`, `[env]`, or `[filesystem]`. |
+| Support pack | `[pack]`, `[requires]`, `[inputs.<name>]`, `[agent]`, `[[agent.ingress]]`, `[tool.<name>]`, `[egress.<name>]`, `[storage]`, `[telemetry]`, `[[mcp-servers]]`; `[mcp.<name>]` may add only `filesystem`, `network`, and `mach` grants. No `[run]`, `[env]`, or `[filesystem]`. |
 | Tool pack | `[pack]`, `[requires]`, `[inputs.<name>]` with the program input, `[run]` with `command` and the tool's other keys, then the tool's tables, such as `[env]` and `[filesystem]`. See [Tools](#tools-and-program-trust). |
 | Plugin | `[plugin]` with `name`, `version`, `kind = "secret-source"`, and `scheme`; optional `[requires]`; `[inputs.<name>]`; `[run]` with `command` and optional `output`; `[env]`, where each entry is `NAME = { from = "env:NAME" }` and nothing else; `[protect]` with only `env`, a list of names of `[env]`, and `paths`, a list of path strings. Nothing else: no `[filesystem]` and no `[secret-source.<scheme>]` table. |
 
@@ -1067,7 +1067,11 @@ imported agent configuration:
 read = ["${{ home }}/notes"]
 ```
 
-A pack can add only `filesystem` and `network`; a profile can add other server settings. If the
+A pack can add only `filesystem`, `network`, and `mach`; a profile can add other server settings.
+`mach` holds `register` and `lookup`, the macOS Mach services a local server may use, and these
+lists join across packs and the profile like the filesystem lists. Box Core checks each name, by
+the rules under Mach services in its configuration reference, and a name it refuses stops the run
+with the reason, before the agent starts. If the
 server is absent, an extension is omitted and reported. A profile table with `type` replaces the
 discovered declaration. The host entry remains in the agent configuration import; the profile
 table supplies its permissions and Box configuration. If the host has no entry, supply the

@@ -245,11 +245,13 @@ or when the operator's host configuration holds the value.
 `box` then becomes a runner with its own features, not an invisible one. So `box` refuses an
 `[mcp.<name>]` table with a `type` in a `pack.toml`: a pack names where its harness keeps the
 operator's servers, and only the profile declares a server. A pack's `[mcp.<name>]` table adds no
-server: it holds only `filesystem` and `network`, and a `when` goes only on one filesystem entry. It merges over a server that the
-operator configured, and a run that finds no server of that name drops it. So a pack can grant
-what a known server needs to start in a box, as a pack grants what a host tool needs, and it
-cannot change the program, the arguments, the environment, the destinations, or the key of the
-server.
+server: it holds only `filesystem`, `network`, and `mach`, and a `when` goes only on one entry of
+a list. It merges over a server that the operator configured, and a run that finds no server of
+that name drops it. So a pack can grant what a known server needs to start in a box, as a pack
+grants what a host tool needs, and it cannot change the program, the arguments, the environment,
+the destinations, or the key of the server. A `mach` grant is one such need: it reaches only that
+server's sandbox, and a server has none unless a table names it, so a pack can let a browser
+that the server starts hand Mach ports between its own processes.
 
 A copy of the operator's own instructions and skills into storage
 ([copies](#a-copy-belongs-to-the-box)) is not an added capability: it is the configuration the

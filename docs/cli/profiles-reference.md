@@ -368,7 +368,7 @@ names the version to update to. A requirement that this `box` does not know is r
 
 `box` merges each name in `packs` after its own `extend`, left to right, each pack once, then each
 [plugin](plugins.md) in `plugins`, and your profile last, so the profile wins. Tables merge key by key, and a later file can change a key but
-cannot remove one. These lists join: the filesystem lists, `dependency`, `[storage] directories`,
+cannot remove one. These lists join: the filesystem lists, the `mach` lists of `[mcp.<name>]`, `dependency`, `[storage] directories`,
 the `[[storage.files]]` and `[[storage.hooks]]` rows, the `[[mcp-servers]]` rows, and a tool's own
 `directories` and `files` in `[tool.<name>.storage]`. Every other list is replaced, `command`
 included, so add arguments to the agent with `agent-args`.
@@ -470,7 +470,7 @@ letters, digits, `.`, `_`, and `-`, or `box` declares no server for it.
 | Table | Who holds it | What it does |
 | --- | --- | --- |
 | With a `type` (`"stdio"` or `"http"`) | Only a profile. | Declares the server yourself, with Box's [`[mcp.<name>]`](../user/config.md#mcpname) keys. It takes the place of the server `box` would declare. |
-| Without a `type` | A profile, or a pack (only `filesystem` and `network`). | Adds to a server that `box` declares: grants in `filesystem`, and `destinations` for a server at a URL. The packs' tables apply first, then your profile's. If `box` declares no server of that name, it leaves the table out and says so. It gives the server no key: a `secret` that adds to or changes the server's own key leaves the server out. To give a server a key, declare it with a `type` and its own `destinations`. |
+| Without a `type` | A profile, or a pack (only `filesystem`, `network`, and `mach`). | Adds to a server that `box` declares: grants in `filesystem` and `mach`, and `destinations` for a server at a URL. The packs' tables apply first, then your profile's. If `box` declares no server of that name, it leaves the table out and says so. It gives the server no key: a `secret` that adds to or changes the server's own key leaves the server out. To give a server a key, declare it with a `type` and its own `destinations`. |
 
 ```toml
 [mcp.fetch.filesystem]
@@ -498,7 +498,18 @@ destinations = ["cdn.example.com"]
   that a program in the box can write, such as `--db-path=data.sqlite` in your project, the run
   stops. The arguments the agent supplies are not checked, so give the server only the grants
   those calls need.
-- In a pack, a `when` goes on one filesystem entry, not on the table.
+- `mach` takes `register` and `lookup`, the lists of macOS Mach services that one local server may
+  use, as Box Core's [Mach services](../user/config.md#mach-services) says. `box` writes them into
+  `box.toml` as you wrote them, and Box Core refuses a name that could reach Apple's services
+  before the run starts. Linux ignores the table.
+
+  ```toml
+  [mcp.playwright.mach]
+  register = ["org.chromium.Chromium.MachPortRendezvousServer.*"]
+  lookup = ["org.chromium.Chromium.MachPortRendezvousServer.*"]
+  ```
+
+- In a pack, a `when` goes on one entry of a list, not on the table.
 
 ### Install an MCP server from a private npm registry
 
