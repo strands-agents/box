@@ -33,7 +33,8 @@ runner reads that file, so the grid has no other copy.
   profile could hold a credential that writes.
 - `env_vars`: the variables the cell's profile routes as credentials, such as `GH_TOKEN`. When one
   is unset or blank, the cell is SKIP `no-env:<NAME>`, because the box refuses to start without
-  it. The runner replaces each one's value in the cell's log with `***`.
+  it. The runner masks each value, and its base64 and percent-encoded forms, with `***` in every
+  file it uploads and on the console (`scrub.py`).
 
 Add a cell by adding a `[[cell]]`. Nothing else changes.
 
