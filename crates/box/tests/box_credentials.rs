@@ -1596,11 +1596,11 @@ permit(principal, action == Box::Action::"shell:spawn", resource);
     assert!(!printed("skipped=there"), "{output:?}");
 }
 
-/// **On Linux, a `reads` or `deny` entry that names a socket stops the box before a program
-/// starts and before Box stores a record**, and the refusal says to name the folder.
+/// **On Linux, a box starts with a `reads` or `deny` entry that names a socket, and the agent
+/// finds an empty file at that name.**
 #[cfg(target_os = "linux")]
 #[test]
-fn an_entry_that_names_a_socket_stops_the_box_before_a_program_starts() {
+fn an_entry_that_names_a_socket_starts_the_box_and_the_agent_finds_an_empty_file() {
     if !fixture::namespace_launcher_is_usable() {
         return;
     }
@@ -1626,23 +1626,25 @@ fn an_entry_that_names_a_socket_stops_the_box_before_a_program_starts() {
     let socket = folder.join("agent.sock");
     let _listener = std::os::unix::net::UnixListener::bind(&socket).expect("a socket of the vault");
     let (box_, output) = request.attempt();
-    assert_refused(
-        &box_,
-        &output,
-        &[&format!(
-            "invalid `[secret-source.op]` table: `deny` entry \"~/.op/agent.sock\" names \
-             {}, which is not a folder or a regular file. On Linux, Box protects only a folder \
-             or a regular file: name the folder that holds it, or remove the entry",
-            socket.display()
-        )],
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "the box must start: {stderr}");
+    assert!(
+        !stderr.contains("so no sandbox denies it in this run"),
+        "a socket that is there must not be skipped: {stderr}"
     );
-    assert_eq!(program.runs(), Vec::<String>::new());
-    assert_eq!(
-        std::fs::read_dir(box_.root())
-            .expect("the box directory lists")
-            .count(),
-        0,
-        "the refused run stores nothing"
+    assert_eq!(program.runs(), ["read op://Personal/GitHub/token"]);
+
+    let output = box_.bash(&format!(
+        "if [ -S '{socket}' ]; then echo socket=socket; \
+         elif [ -f '{socket}' ] && [ ! -s '{socket}' ]; then echo socket=empty-file; \
+         else echo socket=other; fi\n",
+        socket = socket.display()
+    ));
+    assert!(
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .any(|printed| printed == "socket=empty-file"),
+        "the agent must find an empty file in place of the socket: {output:?}"
     );
 }
 

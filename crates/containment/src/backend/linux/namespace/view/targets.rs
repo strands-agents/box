@@ -5,6 +5,17 @@ use std::fs::File;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::OpenOptionsExt;
 
+/// What `walk` accepts at a mountpoint that is not a directory.
+#[derive(Clone, Copy, PartialEq)]
+enum Leaf {
+    /// Whatever is there.
+    Any,
+    /// A regular file, a socket, a FIFO, or a device, which the empty file of a refusal covers.
+    Covered,
+    /// A regular file.
+    Regular,
+}
+
 pub(super) struct MountTarget {
     root: File,
     relative: PathBuf,
@@ -66,7 +77,11 @@ impl MountTarget {
             &root,
             &relative,
             directory,
-            !bind || protected,
+            match (protected, bind) {
+                (true, _) => Leaf::Regular,
+                (false, false) => Leaf::Covered,
+                (false, true) => Leaf::Any,
+            },
             aliases,
             create,
         )?;
@@ -137,7 +152,8 @@ impl MountTarget {
                 &self.root,
                 &self.relative,
                 self.directory,
-                !self.bind,
+                // What a cover mounted there is a regular file.
+                if self.bind { Leaf::Any } else { Leaf::Regular },
                 self.aliases,
                 None,
             )?
@@ -186,7 +202,7 @@ fn walk(
     root: &File,
     relative: &Path,
     directory: bool,
-    regular_file: bool,
+    leaf: Leaf,
     aliases: bool,
     create: Option<(&MountView, Option<&Path>)>,
 ) -> Result<(File, PathBuf), ContainmentError> {
@@ -342,7 +358,12 @@ fn walk(
                 prefix.display()
             )));
         }
-        if !is_directory && regular_file && !metadata.is_file() {
+        let unfit = match leaf {
+            Leaf::Any => false,
+            Leaf::Covered => metadata.is_dir() || metadata.is_symlink(),
+            Leaf::Regular => !metadata.is_file(),
+        };
+        if !is_directory && unfit {
             return Err(refusal(format!(
                 "refused file mountpoint '{}' is not a regular file",
                 prefix.display()
