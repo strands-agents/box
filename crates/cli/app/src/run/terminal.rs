@@ -180,7 +180,7 @@ pub(super) fn run(
                 .map_err(|_| terminal_error(io::Error::other("terminal relay panicked")))?
                 .map_err(terminal_error)?;
             let report = diagnostics
-                .report(launch, !launch.unused(code))
+                .report(launch, !launch.unused(code), code)
                 .replace('\n', "\r\n");
             let deadline = Instant::now() + OUTPUT_DRAIN_TIMEOUT;
             if write_until(&mut reporting, report.as_bytes(), deadline).is_err() {

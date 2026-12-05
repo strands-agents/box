@@ -527,6 +527,7 @@ pub struct Launch {
     mcp_names: Vec<String>,
     display: Display,
     policy: policy::ProfilePolicy,
+    verbose: bool,
     _claim: Arc<RunClaim>,
 }
 
@@ -1312,6 +1313,7 @@ impl Launcher {
                 mcp_names: resolved.mcp.keys().cloned().collect(),
                 display: launcher.display,
                 policy: refresh,
+                verbose: false,
                 _claim: Arc::new(RunClaim(claim)),
             })
         })();
@@ -2381,6 +2383,12 @@ fn lock_new(directory: &Path) -> Result<Option<std::fs::File>, Error> {
 }
 
 impl Launch {
+    /// Show every Box line of a terminal run on exit, including the startup disclosure.
+    pub fn verbose(mut self, verbose: bool) -> Self {
+        self.verbose = verbose;
+        self
+    }
+
     /// The run's box ID, which is also its box name.
     pub fn name(&self) -> &str {
         &self.name

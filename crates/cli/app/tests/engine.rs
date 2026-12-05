@@ -3832,20 +3832,12 @@ fn a_redirected_run_prints_the_startup_disclosure_on_stderr() {
     }
 }
 
-/// **A terminal run ends with the short exit block**, while the full startup disclosure goes to the
-/// run's log and not to the screen.
-#[test]
+/// The bytes a terminal run of the probe printed, and its exit status.
 #[cfg(target_os = "macos")]
-fn a_terminal_run_ends_with_the_exit_block_and_logs_the_disclosure() {
+fn at_terminal(scene: &Scene, flags: &[&str], script: &str) -> (Vec<u8>, Option<i32>) {
     use std::io::Read as _;
 
-    let scene = Scene::new();
-    let command = scene.command_with(
-        &scene.workspace(),
-        "probe",
-        &["--no-banner"],
-        &["-c", "true"],
-    );
+    let command = scene.command_with(&scene.workspace(), "probe", flags, &["-c", script]);
     let (child, mut output) = spawn_at_terminal(command);
     let (sent, received) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -3856,8 +3848,24 @@ fn a_terminal_run_ends_with_the_exit_block_and_logs_the_disclosure() {
     });
     let result = wait_for_output(child);
     let text = received.recv_timeout(Duration::from_secs(5)).unwrap();
-    let text = String::from_utf8_lossy(&text).replace('\r', "");
-    assert_eq!(result.status.code(), Some(0), "{text}");
+    (text, result.status.code())
+}
+
+/// The text of `bytes`, without carriage returns.
+#[cfg(target_os = "macos")]
+fn plain(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).replace('\r', "")
+}
+
+/// **A terminal run ends with the short exit block**, while the full startup disclosure goes to the
+/// run's log and not to the screen.
+#[test]
+#[cfg(target_os = "macos")]
+fn a_terminal_run_ends_with_the_exit_block_and_logs_the_disclosure() {
+    let scene = Scene::new();
+    let (bytes, status) = at_terminal(&scene, &["--no-banner"], "true");
+    let text = plain(&bytes);
+    assert_eq!(status, Some(0), "{text}");
     let run = new_run(&[], &scene.runs());
     let id = box_id(&run);
     let block = text
@@ -3873,11 +3881,104 @@ fn a_terminal_run_ends_with_the_exit_block_and_logs_the_disclosure() {
         assert!(block.contains(&line), "{line:?}\n{text}");
     }
     assert!(!text.contains("runtime minimum, added by Core"), "{text}");
+    assert!(!text.contains("  verbose  "), "{text}");
     let log = std::fs::read_to_string(run.join("box.log")).expect("the run log");
     assert!(
         log.contains("strands-box: note[B0201]: [agent] runtime minimum, added by Core:"),
         "{log}"
     );
+}
+
+/// **An agent that fails before it draws keeps its own error on screen**, with and without the
+/// banner: the exit block names the agent and its status, and the disclosure stays in the log.
+#[test]
+#[cfg(target_os = "macos")]
+fn an_agent_that_fails_at_startup_keeps_its_error_above_a_short_exit_block() {
+    const ERROR: &str =
+        "launcher: Unable to run launcher-exec: open state: operation not permitted";
+    for flags in [&[][..], &["--no-banner"][..]] {
+        let scene = Scene::new();
+        let (bytes, status) = at_terminal(&scene, flags, &format!("echo '{ERROR}' >&2; exit 3"));
+        // The banner redraws the agent's screen, so read what the terminal shows.
+        let mut screen = vt100::Parser::new(40, 200, 0);
+        screen.process(&bytes);
+        let text = screen.screen().contents();
+        assert_eq!(status, Some(3), "{flags:?}\n{text}");
+        let id = box_id(&new_run(&[], &scene.runs()));
+        let error = text
+            .find(ERROR)
+            .unwrap_or_else(|| panic!("{flags:?}\n{text}"));
+        let block = text
+            .find(&format!(
+                "box: run {id} ended\n  agent    exited with status 3; its output is above\n"
+            ))
+            .unwrap_or_else(|| panic!("{flags:?}\n{text}"));
+        assert!(error < block, "{flags:?}\n{text}");
+        assert!(
+            text[block..].contains("\n  verbose  repeat your command with --verbose before any --"),
+            "{flags:?}\n{text}"
+        );
+        assert!(
+            !text.contains("runtime minimum, added by Core"),
+            "{flags:?}\n{text}"
+        );
+    }
+}
+
+/// **`--verbose` shows the full startup disclosure on exit**, and `-- --verbose` still reaches
+/// the agent instead.
+#[test]
+#[cfg(target_os = "macos")]
+fn verbose_shows_the_startup_disclosure_at_a_terminal() {
+    let scene = Scene::new();
+    let (bytes, status) = at_terminal(&scene, &["--no-banner", "--verbose"], "exit 1");
+    let text = plain(&bytes);
+    assert_eq!(status, Some(1), "{text}");
+    let id = box_id(&new_run(&[], &scene.runs()));
+    let listing = text.find("box: log output\n").expect("the full log");
+    let block = text
+        .find(&format!("box: run {id} ended\n"))
+        .expect("the exit block");
+    for line in [
+        "\n  strands-box: note[B0201]: [agent] runs ",
+        "\n  strands-box: note[B0201]: [agent] runtime minimum, added by Core:",
+        "\n  strands-box: note[B0201]: [agent] HOME=",
+    ] {
+        let at = text
+            .find(line)
+            .unwrap_or_else(|| panic!("{line:?}\n{text}"));
+        assert!(listing < at && at < block, "{line:?}\n{text}");
+    }
+    assert!(
+        text[block..].contains("\n  startup disclosure \u{b7} shown above\n"),
+        "{text}"
+    );
+    assert!(!text[block..].contains("  verbose  "), "{text}");
+}
+
+/// **A Box flag before `--` and the same word after it stay apart**: `-- --verbose` reaches the
+/// agent, and a redirected run still prints the disclosure on stderr with Box's `--verbose`.
+#[test]
+fn verbose_after_the_separator_belongs_to_the_agent() {
+    let scene = Scene::new();
+    for flags in [&[][..], &["--verbose"][..]] {
+        let output = scene
+            .command_with(
+                &scene.workspace(),
+                "probe",
+                flags,
+                &["-c", "echo \"ARGS:$*\"", "probe", "--verbose"],
+            )
+            .output()
+            .expect("box runs");
+        succeeded(&output);
+        assert_eq!(stdout(&output), "ARGS:--verbose\n", "{flags:?}");
+        assert!(
+            stderr(&output).contains("strands-box: note[B0201]: [agent] runtime minimum"),
+            "{flags:?}\n{}",
+            stderr(&output)
+        );
+    }
 }
 
 #[test]
