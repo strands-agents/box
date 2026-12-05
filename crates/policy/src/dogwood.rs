@@ -2303,6 +2303,8 @@ fn outcome_kind(outcome: &Outcome<'_>) -> &'static str {
                 KIND_ERROR
             }
         }
+        // A host that did not resolve opened no socket.
+        Outcome::Unresolved { .. } => KIND_ERROR,
         Outcome::Http { delivery, .. } => {
             if matches!(delivery, Delivery::Failed) {
                 KIND_ERROR
@@ -2358,7 +2360,7 @@ fn with_fields(
 /// the request it completes, so a rule correlates the two by action.
 fn outcome_action_id(outcome: &Outcome<'_>) -> &'static str {
     match outcome {
-        Outcome::Connect { .. } => action::NET_CONNECT,
+        Outcome::Connect { .. } | Outcome::Unresolved { .. } => action::NET_CONNECT,
         Outcome::Http { websocket, .. } => crate::schema::http_action_id(*websocket),
         Outcome::ShellRun { .. } => action::SHELL_EXEC,
         Outcome::ShellSpawn { .. } => action::SHELL_SPAWN,
@@ -2534,6 +2536,11 @@ fn outcome_fields(outcome: &Outcome<'_>) -> Vec<(&'static str, Value)> {
             fields.extend(address_fields(address.ip()));
             fields
         }
+        // No address resolved, as the host request carries none.
+        Outcome::Unresolved { host, port } => vec![
+            (attr::HOST, Value::String((*host).to_string())),
+            (attr::PORT, Value::Int(i64::from(*port))),
+        ],
         Outcome::Http {
             host,
             port,
