@@ -58,13 +58,17 @@ if cargo build -p strands-box -p strands-box-containment --all-features >"$log_d
     fi
     name=$(basename "$(dirname "$script")")
     # Retain each example's output and continue through failures.
-    ( cd "$(dirname "$script")" && ./run.sh ) >"$log_dir/example-$name.log" 2>&1
+    example_log="$log_dir/example-$name.log"
+    ( cd "$(dirname "$script")" && ./run.sh ) >"$example_log" 2>&1
     status=$?
-    if [ "$status" -eq 0 ]; then
-      ok "example $name"
-    else
-      err "example $name FAILED (exit $status) — $log_dir/example-$name.log"
+    if [ "$status" -ne 0 ]; then
+      err "example $name FAILED (exit $status) — $example_log"
       failures=$((failures + 1))
+    elif grep -q '^skipping:' "$example_log"; then
+      warn "example $name reported a skip"
+      grep '^skipping:' "$example_log"
+    else
+      ok "example $name"
     fi
   done
 
