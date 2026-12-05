@@ -16,9 +16,9 @@ something, say exactly what. For an internal change, name the people it affects.
 **Trade-off** or **Risk** — Who benefits, who could be worse off, under what conditions,
 and what they can do about it, if anything. Omit the line when it adds nothing. -->
 
-<!-- Optional: directly below the summary, show a few lines of real code or configuration
-(e.g., a changed profile or pack setting), or a small diagram if it explains the change
-more clearly than words. Skip the example when the summary is enough. -->
+<!-- If a change is easier to see in code or configuration, show the few lines that changed
+directly below the summary (for example, a profile or pack setting).
+Skip the example when the summary is enough. -->
 
 <details>
 <summary>Design decisions, implementation, and related issues</summary>
