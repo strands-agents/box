@@ -1979,6 +1979,67 @@ starts with one line that a person does not need. The guide repeats rules that `
 states. Tests keep the parts a parser or the command line can check aligned, and review keeps
 the rest.
 
+## Feedback
+
+<a id="a-feedback-report-leaves-only-on-the-operators-yes"></a>
+### A feedback report leaves the machine only when the operator says yes at a terminal
+
+An agent drafts a feedback report, and only `box feedback send` sends one. It prints the exact
+body, asks, and needs a terminal on standard input, so the agent in the box, which has none, and piped
+input cannot answer. `send`
+has no flag that skips the question. A report can hold a path, a host, or command text, which
+[telemetry](telemetry.md) never sends, and the operator's reading of it is what permits that. No
+other command and no background work sends a report. [Feedback reports](feedback.md) has the
+steps.
+
+**Rejected.** The agent posts the report itself, with `curl` from the box: no person reads it
+first, each policy needs a permit for the feedback host, and the agent cannot read the ID that a
+report carries. `send --yes` for scripts: an agent that reaches a shell outside the box could
+approve its own report. One question for every waiting draft: the operator approves text that
+they did not read.
+
+**Cost.** A draft that nobody reviews is never sent, so `box run` speaks up when a report says the
+agent was blocked, at every fifth draft, and a day before a draft is deleted. `send` with no
+number still asks once for each draft.
+
+<a id="the-agent-drafts-a-feedback-report-as-a-file"></a>
+### The agent drafts a feedback report as a file in its own temporary folder, and gets no tool for it
+
+The agent writes a report as a JSON file in `box-feedback/` in its temporary folder, and `box run`
+moves it to the operator's queue when the run ends. `box` gives the agent no tool, server, grant,
+or policy rule for feedback, so a profile that does not want reports loses nothing, and the same
+few lines of guidance work for every agent. The queue is in the Box home, which
+[no profile can grant](#a-run-cannot-write-what-a-later-run-trusts), so the agent cannot change
+a report once it is queued.
+
+**Rejected.** A stdio MCP server with one tool, in its own sandbox: built first. It adds a process
+and an entry in the agent's MCP settings, the wiring differs for each agent, and the agent used
+the tool only when its guidance named it, so the guidance was needed anyway. A tool in Box Core's
+trusted process: it changes the frozen broker protocol and stored records. A folder of its own
+under the operator's home: it needs a grant and a policy rule in every profile.
+
+**Cost.** A report that breaks a limit is not returned to the agent to shorten. It waits with the
+reason, and the operator edits or discards it. The box's shell lacks the agent's `TMPDIR`, so a
+pack's guidance has to name the folder for the run. A run that is killed leaves its reports for the next run of the
+profile. A repeat is judged by the report's kind and Box's message, so for the 7 days that
+`box` keeps the copy of a sent report, a later problem with the same message is dropped even when
+it concerns another file.
+
+<a id="feedback-is-its-own-route-and-never-a-telemetry-field"></a>
+### Feedback is its own route, and never a telemetry field
+
+A feedback report goes to its own address, and no telemetry event holds any part of one.
+[Usage telemetry](../../../CLI_TELEMETRY.md) promises no paths and no command text, and a report can
+hold both. `BOX_TELEMETRY` and `DO_NOT_TRACK` do not change feedback, because each report is sent
+by hand. A report carries a random ID of its own, kept in `feedback/id`, so the service can limit
+reports from one installation and cannot join a report to that installation's telemetry.
+
+**Rejected.** A feedback field on `/box/ping`: it breaks the promise that `CLI_TELEMETRY.md`
+makes, and it sends without a question.
+
+**Cost.** A second service route, bucket, and retention rule to run. The service cannot read a
+report beside that installation's usage.
+
 ## Corpus
 
 <a id="the-scripted-layer-gates-pack-coverage"></a>

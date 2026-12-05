@@ -1,0 +1,17 @@
+[package]
+name = "strands-box-cli-feedback"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Agent struggle reports for the Strands Box product CLI: their rules, inbox, and queue."
+
+[dependencies]
+nix = { version = "0.28", features = ["dir", "fs"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unused_must_use = "deny"

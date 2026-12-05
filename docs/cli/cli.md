@@ -23,6 +23,7 @@ box run claude
 | [`box runs list`](#box-runs-list) | Find an earlier run and its box ID. |
 | [`box runs history`](#box-runs-history) | See what the box allowed and denied in a run. |
 | [`box explain`](#box-explain) | Look up the code in a Box message, and what to do about it. |
+| [`box feedback`](#box-feedback) | Review the reports your agent drafted about trouble with Box, and send the ones you approve. |
 | [`box telemetry`](#box-telemetry) | Turn usage telemetry on or off. |
 | [`box help agent`](#box-help-agent) | Give a coding agent on your host the guide to make or change a profile. |
 
@@ -527,6 +528,80 @@ box explain <code> [--format json]
 A code your `box` doesn't know exits with `1`, since a newer `box` may know it. Box's [message codes](../user/message-codes.md) list every
 code.
 
+## box feedback
+
+Review the reports your agent drafted about trouble with Box, and send the ones you approve. The
+packs that come with `box` do not ask their agent to draft reports yet, so a draft appears only
+when you ask your agent to write one. The drafts wait on your machine. When a run ends,
+`box run` prints at most one line about them, and most runs print none:
+
+```text
+box: Box blocked your agent, and it drafted a report; review it with: box feedback
+box: 5 feedback drafts are waiting; review them with: box feedback
+box: 1 feedback draft is deleted within a day; review it with: box feedback
+```
+
+The first line comes when a report from this run says the agent could not get past the problem.
+The second comes each time the number of drafts waiting reaches 5, 10, and so on. The third comes
+once for a draft, in the last day before `box` deletes it.
+
+Nothing is sent until you run `box feedback send` and answer yes.
+[Feedback reports](../../FEEDBACK.md) says what a report holds and what `box` adds to it.
+
+```sh
+box feedback
+```
+
+```text
+claude · ~/code/shop · b-5b8e3d70c92f14ab · 2 hours ago
+  1  refusal           no          wget refused by default-deny policy
+  2  tool_differs      workaround  Box curl rejects --retry  (seen 3 times)
+
+claude · ~/code/api · b-287e61a2d05c93b7 · 5 minutes ago
+  3  missing_guidance  workaround  rg is unavailable in this box
+```
+
+The list puts the drafts of one run together, under a line with the run's profile, project folder,
+and box ID, and how long ago the agent wrote the first of them. Each row has the draft's number,
+its kind, whether the agent got past the problem, and its title.
+
+```text
+box feedback [list | show <number> | edit <number> | discard <number> [--no-ask] | send [<number>]]
+```
+
+| Command | What it does |
+| --- | --- |
+| `list` | List the drafts that are waiting, by the run they came from. `box feedback` alone does the same. |
+| `show <number>` | Print one draft, then exactly what `send` would send. |
+| `edit <number>` | Open the draft in `$VISUAL`, or else `$EDITOR`. A change is kept only when it passes the report's limits; otherwise `box` names the field and leaves the draft as it was. |
+| `discard <number>` | Name the draft's title, ask, and delete the draft on a yes. `--no-ask` deletes it without the question; without a terminal, `discard` needs it. |
+| `send <number>` | Print exactly what will be sent, ask, and send it on a yes. Its input and its output must both be a terminal. |
+| `send` | Go through every draft in turn. For each, print exactly what will be sent, then send it (`y`), keep it (`n`), discard it (`d`), or stop (`q`). It ends with a count of each. |
+
+A draft marked `(seen 3 times)` stands for three reports of one problem: when the agent drafts a
+report whose kind and message match one that is waiting, `box` adds to its count, and it drops a
+repeat of a report you already sent. An edit does not change which problem a draft stands for. The
+count is sent with the report.
+
+A draft marked `(needs an edit)` broke one of the report's limits, such as a title over 80
+characters. `show` names the limit, and `send` refuses the draft until `edit` fixes it.
+
+`<number>` is the draft's number in the list, and the numbers run through every run. The numbers change when a draft is sent or
+discarded, or when a run ends and queues another, so `send` shows the whole report before it asks
+and `discard` names the draft's title.
+
+`box` deletes a draft that waits too long, and says so.
+[Where Box keeps its files](files.md#profile-storage-and-runs) says how long it keeps a draft and
+the copy of a sent report.
+
+`send` posts the report to the address in `BOX_FEEDBACK_ENDPOINT`, and stops when that is not
+set. When the service takes the report, the draft moves from `feedback/drafts/` to `feedback/sent/` in your Box folder, with
+the ID the service gave it. When it refuses the report or can't be reached, `box` says why, keeps the
+draft, and exits with `1`. If the service took the report and the draft can't be moved, `box`
+says that the report was sent and gives its ID; discard that draft, so that you don't send it
+twice. `send` with no number stops there, and keeps the drafts it had not yet
+shown. A report over 8192 bytes is not sent: shorten it with `edit`.
+
 ## box telemetry
 
 Turn usage telemetry on or off. [Usage telemetry](../../CLI_TELEMETRY.md) says what `box` sends.
@@ -579,6 +654,7 @@ file there asks for them: allow it `~/.strands/box`, and the guide's folder if t
 | Variable | What it does |
 | --- | --- |
 | `BOX_HOME` | Use another folder in place of `~/.strands/box`, such as to try `box` with no profiles. It takes a full path, and an empty value counts as not set. Without it, `box` refuses a link at `~/.strands` or `~/.strands/box`. Only `installation.toml` and `packages/` stay in `~/.strands/box` ([Where Box keeps its files](files.md)). |
+| `BOX_FEEDBACK_ENDPOINT` | The address [`box feedback send`](#box-feedback) posts a report to: an `https` URL, or an `http` URL to a loopback IP address such as `127.0.0.1`, with no user name or password in it. Without it, `send` stops. |
 | `BOX_TELEMETRY`, `DO_NOT_TRACK` | Turn usage telemetry off for one shell, with `BOX_TELEMETRY=0` or `DO_NOT_TRACK=1`. |
 | `BOX_TEST_TELEMETRY_ENDPOINT` | Developer capture: send usage telemetry to an HTTP URL with a literal loopback address and no credentials. Invalid values, including empty or non-UTF-8 values, disable delivery. Consent still applies. See [local capture](../dev/manual-testing.md#check-telemetry-delivery). |
 | `NO_COLOR` | Turn off color in the output of `box`. |
