@@ -151,6 +151,8 @@ The `Review queue` workflow checks open pull requests for a pending human review
 
 To run the same preview locally, sign in to the GitHub CLI with read access to this repository and run `python3 scripts/collect_review_queue.py /tmp/box-review-queue.json`.
 
+The preview also tests the job that applies maintainer requests to label issues or comment on pull requests. Run `python3 -m unittest test_apply_maintainer_request` from `scripts/` to test it locally. These tests use simulated GitHub responses.
+
 ## Reporting a problem
 
 Open an issue on this repository. For a suspected security problem, read
