@@ -1,69 +1,46 @@
-<!-- Title: a conventional commit with a lowercase subject, such as
-`fix(cli): refuse a profile with no agent`. crates/cli/AGENTS.md#pull-request-title lists the types and scopes. -->
+<!-- Use a conventional commit title, e.g., `fix(cli): refuse a profile with no agent`.
+See crates/cli/AGENTS.md#pull-request-title for types and scopes. -->
 
 ## Human readable summary
 
-**Type of change** — <!-- Use the title's type in plain English. For a fix, name the defect
-(e.g., “Bug fix — correctness”). For a feature, name the capability. For other changes,
-name the affected work (e.g., “Performance improvement — policy lookups”). -->
-
-<!-- In one to four short sentences, tell a Box reviewer who uses this and what changes for them.
-For a fix, say what users expect, what happens today, and what happens after the fix. For a
-feature, say what users can now do. Define unfamiliar terms. If existing users need to change
-something, say exactly what. For an internal change, name the people it affects. -->
-
-<!-- If reviewers need to weigh a material trade-off or risk, add a visible line here:
-**Trade-off** or **Risk** — Who benefits, who could be worse off, under what conditions,
-and what they can do about it, if anything. Omit the line when it adds nothing. -->
-
-<!-- If a change is easier to see in code or configuration, show the few lines that changed
-directly below the summary (for example, a profile or pack setting).
-Skip the example when the summary is enough. -->
+<!-- Start each point with a short, bold label. Use one or two short lines per point.
+Keep this opening to one to four sentences. Delete optional or unused bullets throughout. -->
+- **Type of change**: <!-- Documentation, Bug fix (correctness), New feature, etc. -->
+- **User impact**: <!-- Who is affected? What happens today, and what changes for them? -->
+<!-- Add a visible bullet when the change has a material cost or risk:
+- **Trade-off**: State the benefit, who pays the cost, and any workaround.
+A short code or configuration example can follow the point it illustrates. -->
 
 ## Design and system changes
 
-- **Design**: **Changed | Remains the same**. <!-- Name the core operation or interface whose contract changes. -->
-- **System changes**: **Minimal | Major | None**. <!-- Describe the effect on the running system. -->
+- **Design**: <!-- Changed or remains the same. Name the affected behavior or interface. -->
+- **System changes**: <!-- None, minimal, or major. Say what changes in the running system. -->
 
 <details>
-<summary>Decision rationale, implementation, and related issues</summary>
+<summary>Design and implementation details</summary>
 
-<!-- Explain why you chose each approach. Link to the implementing lines with a commit permalink
-(press `y` in GitHub's file view). Refresh the link if those lines move. For a proposal, link
-to the design section and say what reviewers need to decide. Link any decision entry you relied
-on, added, or revised. Give supporting evidence for a trade-off mentioned in the summary. -->
-
-**Author's assessed risk level (impact)**: Low | Medium | High · **Likelihood level**: Low | Mid | High
-<!-- Choose one value for each. For the most serious problem the change could plausibly cause,
-rate its impact and the chance that users encounter that same problem in normal use. Give the
-basis for the estimate and any limits of the evidence. -->
-
-### Implementation and history
-
-<!-- Include the context someone investigating this change later would need. When useful, trace
-one request through the affected components. For each changed core operation or interface,
-describe its behavior before and after. Say what breaks if a frozen interface changes. If
-Cargo.lock changes, say which versions moved and why. Link related issues (e.g., #123) and
-record any deferred work and why it can wait. Omit prompts that do not apply. -->
+- **Rationale**: <!-- Explain the choice and link to the relevant code or design decision. -->
+- **Risk**: <!-- Give the impact (low, medium, high) and likelihood for the same outcome. Explain the estimate. -->
+- **Implementation**: <!-- Describe the operation before and after. Add a labeled point for any compatibility or dependency change. -->
+- **Related work**: <!-- Link relevant issues, earlier decisions, or deferred work. -->
 
 </details>
 
 ## Testing
 
-<!-- In one to three short statements or bullets, say what behavior you checked and what
-happened. Keep any failure or important gap visible here. If you ran no tests, say why. -->
+<!-- Keep one to three takeaways visible. Use the labels that fit the actual checks.
+State what passed, failed, or remains untested. If no tests ran, say why. -->
+- **Unit**: <!-- Name the behavior checked and the result. -->
+- **Integration**: <!-- Name the components tested together and the result. -->
 
 <details>
 <summary>Detailed testing notes</summary>
 
-<!-- Give the commands, manual steps, environments, or links a reviewer needs to verify the
-results above. Identify new or updated coverage and any checks CI cannot run. For Box Core,
-name the operating systems tested. Omit this block if there are no further details. -->
+- **Evidence**: <!-- Give a command, workflow link, or manual step that supports a result above. -->
+- **Environment**: <!-- Identify the tested revision or platform when it limits the result. For Box Core, name the operating systems tested. -->
 
 </details>
 
 ----
 
-- [ ] I have reviewed and understand every line of code in this PR, including any generated by AI tools, and I can explain why it works
-
-By submitting this pull request, I confirm that you can use, modify, copy, and redistribute this contribution, under the terms of your choice.
+**Contribution terms**: By submitting this pull request, I confirm that you can use, modify, copy, and redistribute this contribution, under the terms of your choice.

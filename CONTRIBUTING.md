@@ -33,8 +33,7 @@ We accept code written by AI. So, we created an AI usage policy that explains ho
 Please read before contributing: [Strands AI usage policy](https://github.com/strands-agents/harness-sdk/blob/main/team/AI_USAGE_POLICY.md): 
 
 - **You own every line.** Review and understand the whole change before you open the pull
-  request, and be ready to explain why it works. The pull request template asks you to
-  confirm this.
+  request, and be ready to explain why it works.
 - **Speak for yourself.** Write the description in your own words. 
 - **Start small.** If you are a new contributor, start small. Open an issue that explains
   the problem in your own words, then send one focused pull request. Please don't blast us
