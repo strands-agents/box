@@ -862,7 +862,8 @@ entry's filename and arguments, import writes the entry with the bare filename a
 environment fields, so the agent starts the declared server. Import also omits the environment
 fields of a stdio entry whose `env` holds the value of a variable that a secret source's
 `pass-secret-env` entry covers, or sets such a variable, and the `args` of one whose argument,
-as written, holds that value. Otherwise the entry keeps its
+as written, holds that value. It omits each field of a remote entry that, as written, holds that
+value, and the whole entry when its `url` holds it. Otherwise the entry keeps its
 environment fields and its arguments, and keys in them are readable by the agent. When a profile table with a `type`
 replaces such an entry, the skip line says so. A saved import keeps the fields that it was written
 with until the operator refreshes it.
@@ -887,9 +888,11 @@ configuration must then send the placeholder.
 
 **Cost.** A typed-in remote header key is in the agent's reach, and the agent can send it to any
 host the box permits: its model, each route, each declared server's host, and each tool's registry
-hosts. Local command arguments are also visible to the agent, including keys written there, except
-the operator's value of a variable that a secret source passes as a credential: `box` leaves that
-server out and removes the arguments from the agent's copy.
+hosts. Local command arguments are also visible to the agent, including keys written there. One
+value is the exception to both: the operator's value of a variable that a secret source passes as
+a credential. `box` leaves out a server whose arguments or whose remote settings, such as a header
+or its `url`, hold that value, and a remote server whose key variable holds it. It removes those
+arguments and settings from the agent's copy, and the whole entry when its `url` holds the value.
 Argument variable references remain for the harness to handle. A local server declared from host
 settings keeps its environment values in its private configuration.
 
