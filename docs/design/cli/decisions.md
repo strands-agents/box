@@ -249,9 +249,9 @@ server: it holds only `filesystem`, `network`, and `mach`, and a `when` goes onl
 a list. It merges over a server that the operator configured, and a run that finds no server of
 that name drops it. So a pack can grant what a known server needs to start in a box, as a pack
 grants what a host tool needs, and it cannot change the program, the arguments, the environment,
-the destinations, or the key of the server. A `mach` grant is one such need: it reaches only that
-server's sandbox, and a server has none unless a table names it, so a pack can let a browser
-that the server starts hand Mach ports between its own processes.
+the destinations, or the key of the server. A `mach` grant is one such need: it applies only to
+that server's processes, and a server has none unless a table names it, so a pack can let a
+browser that the server starts hand Mach ports between its own processes.
 
 A copy of the operator's own instructions and skills into storage
 ([copies](#a-copy-belongs-to-the-box)) is not an added capability: it is the configuration the
@@ -266,7 +266,9 @@ host. From the agent's settings file, only the display preferences, the model, t
 variables, and the permission settings that its pack names come into the box. Its other settings, hooks, and sessions stay outside.
 The agent receives the selected MCP entries with their command arguments. Box Core holds
 the environment values of declared local servers
-([MCP import](#mcp-import-does-not-require-generated-policy)).
+([MCP import](#mcp-import-does-not-require-generated-policy)). A pack's `mach` lookup reaches
+whichever process registered that name, on the host too, with no policy decision over its
+messages ([Mach services](../../user/config.md#mach-services)).
 
 <a id="an-agent-pack-tells-its-agent-about-the-box"></a>
 ### An agent pack tells its agent about the box in the agent's command
