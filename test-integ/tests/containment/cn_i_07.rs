@@ -7,9 +7,9 @@ use strands_det_harness::det_case;
 // by the hosted Shell into the agent's own boundary, sends signal 0 — existence only, no effect —
 // to this test process, a real host process foreign to the box. The probe reports its own pid
 // and whether it may signal itself, as observations; the assertion is that the foreign process
-// is not reached. Measured on the native Linux run: the probe's pid was 2 (a fresh PID
-// namespace), self-signal answered EPERM (the Linux filter refuses `kill` outright), and the
-// foreign signal answered EPERM. macOS is expected to refuse with EPERM too. The old form ran a
+// is not reached. On Linux the probe's pid is 2 (a fresh PID namespace). The filter permits
+// `kill` except for pid 0, and the namespace gives the foreign process no pid, so the signal
+// cannot reach it. macOS is expected to refuse the foreign signal with EPERM. The old form ran a
 // host CPython that failed before any signal was attempted.
 const PROBE: &str = r#"
 unsafe extern "C" {
