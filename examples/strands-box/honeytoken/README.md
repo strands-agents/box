@@ -1,9 +1,8 @@
 # Block a honeytoken in a model request
 
-A tool result can carry a private filename into the next model request, even when the workload can contact only an approved model host.
-This example demonstrates a data exfiltration control for that route. Box Core sends the request to a local Python service.
-The service returns HTTP 403 if the body contains a *honeytoken*, a decoy filename chosen for this run.
-Otherwise, it forwards the body to a mock model provider.
+A tool result can include a private filename in a request to an approved model host.
+This example uses the Box Core egress gateway to route that request to a local Python service.
+If the service finds an exact copy of a *honeytoken* (a decoy filename), it returns HTTP 403 before the mock model provider receives the request.
 
 ## Run the example
 
@@ -29,13 +28,35 @@ and compares the bodies that arrived at the mock provider with the two original 
 | Retry with the same marked result | HTTP 403 | No request |
 | Tool result containing `notes.txt` | HTTP 200 | Original request body |
 
-## Where the control runs
+## Configure Box for the check
 
-The [Box policy](policy.dw) permits the workload to connect to `model.example.invalid` on port 443 and send a `POST` to `/model/demo/converse`.
-In the generated `box.toml`, the `[[egress.model.backends]]` entry routes requests for that host to the Python service.
-The service checks the decoded JSON before it contacts the provider. For the routing settings, see [Egress backends](../../../docs/user/egress.md#backends).
+1. **Configure the workload.** The [runner](demo.py) passes a generated `box.toml` directly to `box run --config`.
+   It uses `[agent]` to run `curl` and `[agent.filesystem]` to grant access to the prepared requests.
+   This example uses Box Core directly and needs no Box CLI profile.
+2. **Permit the model endpoint.** Select the [example policy](policy.dw) with the `policy` field in `box.toml`.
+   Its `net:connect` rule permits `model.example.invalid` on port 443. Its `http:request` rule permits `POST /model/demo/converse` on that host.
+   Box evaluates the workload's original destination, method, and path.
+3. **Route the request to the inspector.** In `box.toml`, list the model hostname under `[egress.model]` and set the backend URL to your service.
+   The workload keeps using its original model URL. The gateway connects to the configured backend after policy permits the request.
+   The example below uses port 8080. The runner selects a free loopback port each time.
 
-The [runner](demo.py) creates an empty file with a random name outside the workload's filesystem grants.
-It copies that name into two simulated tool results so you can observe what happens on the outbound model request.
-The marker check covers an exact string in uncompressed JSON bodies up to 64 KiB on this route.
-Other sensitive data can pass through without a marker.
+   ```toml
+   [egress.model]
+   destinations = ["model.example.invalid"]
+
+   [[egress.model.backends]]
+   url = "http://127.0.0.1:8080"
+   ```
+
+4. **Check the body before forwarding.** Run the inspector outside the sandbox and give it the marker to look for.
+   The example service checks decoded JSON for the exact filename. It rejects a match with HTTP 403 and rejects bodies over 64 KiB with HTTP 413.
+   For a clean request, it forwards the original body to the mock provider. See [Box Core egress backends](../../../docs/user/egress.md#backends) for routing and authentication options.
+
+## What the example verifies
+
+To apply this pattern, place a decoy in data a tool can return, such as a synthetic record in a test data source.
+The demo simulates that step. It creates an empty file outside the workload's filesystem grants, then copies its name into two prepared tool results.
+The test starts at the outbound model request. Other sensitive data and modified copies of the marker can pass through.
+
+The forwarder serves one mock endpoint with uncompressed JSON. It sends the body and a JSON content type to the mock provider.
+A real provider integration must supply its required authentication and headers.
