@@ -78,6 +78,7 @@ codes! {
     P0101 => policy warning, "home patterns after a wildcard", "A `like` pattern names the operator's home after a wildcard, so the load cannot judge what it reaches.";
     P0102 => policy warning, "programs spelled as a path", "A `program` literal holds a path separator, so it matches only that spelling of the program.";
     P0103 => policy warning, "temporal permits that may be inert", "A permit's temporal clause sits beside another permit for the same principal and action, so its budget may never apply.";
+    P0104 => policy warning, "patterns rooted above the home", "A `like` pattern starts with `/` and can match the operator's home only in its absolute spelling, so the rule may leave the home out.";
     // Policy: decisions.
     P0201 => policy warning, "policy evaluation failures", "A rule errored while it decided a request, so the request was denied.";
     P0202 => policy warning, "requests policy could not check", "Policy could not check a request, so it was denied as an internal fault.";
@@ -129,6 +130,7 @@ codes! {
     B0212 => strands_box warning, "replaceable programs", "A process's write grant reaches the program it runs, so the process can replace that program.";
     B0213 => strands_box note, "log-only mode disclosures", "The policy runs in log-only mode, so each denial is recorded and the action goes ahead.";
     B0214 => strands_box warning, "untyped credsd routes", "A credsd route names no secret.type, so it signs with AWS credentials.";
+    B0215 => strands_box note, "Mach service disclosures", "A process may register or look up these macOS Mach services, with no policy decision over their messages, and a name it registers is unavailable to host programs.";
     // Box: lifecycle.
     B0301 => strands_box note, "box state changes", "The box was created, opened, or refreshed.";
     B0302 => strands_box note, "workload starts", "The box starts its workload.";

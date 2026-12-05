@@ -232,7 +232,7 @@ Policies that select directory opens by operation must use `enumerate` on both L
 When `[limits]` has no explicit settings, `monty` is `true`, `file-attributes` is `false`, MCP argument wildcards
 are disabled, MCP executable names are bare, the agent declares no `[[agent.ingress]]`,
 no egress destination has a backend, `[gateway] upgrade_http` is empty, the box ID is `box-` and 16 hexadecimal digits,
-every process leaves `file-watching` disabled, and each telemetry target uses only the settings
+every process leaves `file-watching` disabled and declares no `mach` table, and each telemetry target uses only the settings
 an earlier build reads,
 configurations without process overrides retain version 21 when disabled and version 22 when enabled.
 These versions also require every process's `receive_mounts` array to be empty or omitted.
@@ -265,13 +265,14 @@ when any such array is nonempty; empty or omitted arrays do not require it. Reco
 does not enable mount forwarding. This build rejects nonempty arrays in Linux run configurations
 and any `receive_mounts` key in macOS run configurations before creating Box state.
 A `secret.type` key on a route or a remote MCP server requires record version 43.
+A [`mach`](config.md#mach-services) table on any tool or local MCP server requires record version 44.
 When a configuration selects more than one of these features, it uses the highest required version
 and retains every selection. Older binaries refuse unsupported versions.
 
 To disable the experiment, change the global setting to `false`.
 Set `monty` to `true` before returning to a binary that supports only version 21.
 Remove all process overrides and `[limits]` settings, give each stdio MCP server its own
-program, set `file-attributes` to `false`, remove `file-watching` from every process, remove
+program, set `file-attributes` to `false`, remove `file-watching` and `mach` from every process, remove
 `[gateway] upgrade_http`, and give each telemetry target only `env://` or `secret://` bearer
 settings before returning to a binary that supports only version 21.
 If MCP argument wildcards are enabled, replace the stars with concrete arguments and disable

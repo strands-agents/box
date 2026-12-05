@@ -49,7 +49,9 @@ machine without the app, export a service account's token in `OP_SERVICE_ACCOUNT
 `OP_CONNECT_TOKEN`. The plugin doesn't pass a session from `eval "$(op signin)"`
 ([Limitations](#limitations)).
 
-If you have more than one 1Password account, set `OP_ACCOUNT` to the one to use.
+If you have more than one 1Password account, set `OP_ACCOUNT` to the one to use. If your shell
+turns the app's sign-in on or off with `OP_BIOMETRIC_UNLOCK_ENABLED`, `op` in the box gets that
+choice too.
 
 ## What op gets from your shell
 
@@ -59,13 +61,15 @@ shell sets them:
 | Variable | What it is for |
 | --- | --- |
 | `OP_ACCOUNT` | The account `op` uses. |
+| `OP_BIOMETRIC_UNLOCK_ENABLED` | `true` or `false` turns `op`'s use of the 1Password app on or off. |
 | `OP_CONNECT_HOST` | The address of a 1Password Connect server. |
 | `TMPDIR` | Your temporary folder. `op` keeps the session file of a manual `op signin` under it. |
 | `OP_SERVICE_ACCOUNT_TOKEN` | The token of a service account. |
 | `OP_CONNECT_TOKEN` | The token of a Connect server. |
 
 The last two are credentials. The plugin also lists `op`'s settings folders, `~/.config/op` and
-`~/.op`, and the 1Password app's folder, `~/Library/Group Containers/2BUA8C4S2C.com.1password`.
+`~/.op`, and the 1Password app's folders, `~/Library/Group Containers/2BUA8C4S2C.com.1password`
+on macOS and `~/.1password` on Linux.
 The box keeps these credentials and folders from the agent, as
 the [plugin reference](../../../docs/cli/plugins-reference.md#protect) describes, except in the cases that
 [MCP servers in the box](../../../docs/cli/limitations.md#mcp-servers-in-the-box) names.
@@ -91,7 +95,8 @@ make your change. Then list `my-1password` in `plugins` in place of `@box/1passw
   [protect]
   env   = ["OP_SERVICE_ACCOUNT_TOKEN", "OP_CONNECT_TOKEN"]
   paths = ["/Users/you/op-settings",
-           "${{ home }}/Library/Group Containers/2BUA8C4S2C.com.1password"]
+           "${{ home }}/Library/Group Containers/2BUA8C4S2C.com.1password",
+           "${{ home }}/.1password"]
   ```
 - The plugin doesn't pass a manual sign-in, the session that `eval "$(op signin)"` makes. `op`
   names that variable after your account, `OP_SESSION_<account>`, and a plugin names each variable
@@ -143,17 +148,17 @@ make your change. Then list `my-1password` in `plugins` in place of `@box/1passw
   [secret-source.op]
   protocol        = "box.secret-source.v1"
   command         = ["/usr/local/bin/op", "read", "op://{ref}"]
-  pass-env        = ["OP_ACCOUNT", "TMPDIR"]
+  pass-env        = ["OP_ACCOUNT", "OP_BIOMETRIC_UNLOCK_ENABLED", "TMPDIR"]
   pass-secret-env = ["OP_SESSION_*"]
   deny            = ["~/.config/op", "~/.op",
-                     "~/Library/Group Containers/2BUA8C4S2C.com.1password"]
+                     "~/Library/Group Containers/2BUA8C4S2C.com.1password", "~/.1password"]
   ```
 
   Add the session folder's full path to `deny` there too. A profile file that you run by its path
   can't hold this table. The
   [profile reference](../../../docs/cli/profiles-reference.md#what-a-profile-holds) says what
   the table can hold.
-- With the plugin in your profile, no grant can reach the 1Password app's folder, `~/Library/Group Containers/2BUA8C4S2C.com.1password`. The 1Password SSH agent keeps its socket there, at `t/agent.sock`. So a profile that gives that socket to a tool, such as `git`, stops when the box starts. Use another SSH agent for that tool.
+- With the plugin in your profile, no grant can reach the 1Password app's folders, `~/Library/Group Containers/2BUA8C4S2C.com.1password` on macOS and `~/.1password` on Linux. The 1Password SSH agent keeps its socket there, at `t/agent.sock` on macOS and at `agent.sock` on Linux. So a profile that gives that socket to a tool, such as `git`, stops when the box starts. Use another SSH agent for that tool.
 - A field whose value is a JSON object needs `#` and a key at the end of the reference, such as
   `op://Private/Service/config#token`. Without it, the box stops, so one host never gets every key
   in it.
@@ -164,7 +169,7 @@ make your change. Then list `my-1password` in `plugins` in place of `@box/1passw
   strands-box: note[B0203]: [secret-source.op]: `deny` entry "~/.op" names /home/you/.op, which does not exist when the box starts, so no sandbox denies it in this run
   ```
 
-  The box doesn't close that folder in that run, unless `op` makes it while the box reads your secrets. Expect the line for `~/.op`, which only an older install of `op` makes, and for `~/Library/Group Containers/2BUA8C4S2C.com.1password`, which is the folder of the Mac app. Expect it for `~/.config/op` too, until `op` has made that folder. The plugin lists no folder of the 1Password app for Linux, so a grant on one doesn't stop the run. See the [plugin reference](../../../docs/cli/plugins-reference.md#protect).
+  The box doesn't close that folder in that run, unless `op` makes it while the box reads your secrets. Expect the line for `~/.op`, which only an older install of `op` makes, and for `~/Library/Group Containers/2BUA8C4S2C.com.1password`, which is the folder of the Mac app. Expect it for `~/.config/op` too, until `op` has made that folder, and for `~/.1password`, until the 1Password app has made that folder. Of the Linux app's folders, the plugin lists only `~/.1password`, so a grant on another one, such as `~/.config/1Password`, doesn't stop the run. See the [plugin reference](../../../docs/cli/plugins-reference.md#protect).
 
 ## Troubleshooting
 

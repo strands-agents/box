@@ -138,21 +138,8 @@ Report in chat:
 
 Commit only when the user asks. The pull request title is a conventional commit with a lowercase
 subject, such as `feat(cli): let operators write their own policy starters`
-([`crates/cli/AGENTS.md`](../../../crates/cli/AGENTS.md#pull-request-title)). The pull request body follows
-[the template](../../../.github/pull_request_template.md):
-
-```markdown
-## Description
-## Related Issues
-## Type of Change
-## Testing
-## Checklist
-```
-
-Write the body as plain prose a teammate would write. Lead with the problem and why the change is
-right, then say how it works in a few sentences. Do not use stacked bold labels or a file list.
-Name each decision entry the change adds or rewrites by anchor, in a sentence. When `Cargo.lock`
-changes, say which versions moved and why.
+([`crates/cli/AGENTS.md`](../../../crates/cli/AGENTS.md#pull-request-title)). Follow the
+[pull request template](../../../.github/pull_request_template.md) when writing the description.
 
 After you open a pull request, do not amend, rebase, or force-push. To catch up with `main` or fix
 a conflict, merge `origin/main` into the branch and push. The squash merge drops those merge
