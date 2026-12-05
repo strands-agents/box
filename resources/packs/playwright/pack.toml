@@ -1,0 +1,24 @@
+# The grants that the Playwright MCP server (@playwright/mcp) needs to drive Chromium in a box.
+# Tested with @playwright/mcp 0.0.86 and its Chromium revision 1255, started by npx, with Claude
+# Code, on Linux aarch64 (Amazon Linux 2023) and on macOS 27 arm64.
+# A pack can't set a server's command, arguments, or variables, so the operator writes those in
+# the agent's MCP settings and in the profile's [mcp.playwright.env] (README.md). The profile also
+# grants the server's own HOME and TMPDIR folder, because that folder is one per profile and a
+# pack can't name the profile.
+[pack]
+name = "@box/playwright"
+version = 1
+kind = "support"
+
+[mcp.playwright.filesystem]
+read = [
+  # The browsers that `install-browser` downloads on the host. Without them, Linux reports
+  # `Browser "chrome-for-testing" is not installed`, and on macOS the headless shell aborts with
+  # `icudtl.dat not found in bundle`. Read only, so the server can't change what it runs.
+  { path = "${{ home }}/.cache/ms-playwright", when = "linux" },
+  { path = "${{ home }}/Library/Caches/ms-playwright", when = "macos" },
+  # Fontconfig's settings and the system fonts. Without them, Chromium draws text as blank space
+  # on Linux. macOS needs no grant for its fonts.
+  { path = "/etc/fonts", optional = true, when = "linux" },
+  { path = "/usr/share/fonts", optional = true, when = "linux" },
+]
