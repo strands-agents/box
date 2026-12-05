@@ -1241,6 +1241,321 @@ fn a_profiles_own_source_program_and_files_are_refused_under_a_write_grant() {
     );
 }
 
+/// `box` checks each argument of a source once more as Box Core completes it, with the name of
+/// each reference in the source's scheme in place of `{ref}`, so a path that a reference completes
+/// passes the checks of a path that the `command` names in full.
+#[test]
+fn a_path_that_a_reference_completes_in_a_sources_command_is_checked() {
+    let (scene, mut host) = plugins_scene();
+    let secrets = scene.root.join("secrets");
+    let team = secrets.join("team");
+    let inner = team.join("inner");
+    std::fs::create_dir_all(&inner).expect("a folder in a folder");
+    let home_grant = scene.home().join("vaultconf/team");
+    std::fs::create_dir_all(&home_grant).expect("a folder under the home");
+    // Box Core reads the reference of a route as written, so its name ends with the space.
+    let spaced = secrets.join("team ");
+    std::fs::create_dir_all(&spaced).expect("a folder whose name ends with a space");
+    let op = host.bin.join("op").display().to_string();
+    let route = |reference: &str| {
+        format!(
+            "[egress.api]\ndestinations = [\"api.example.com\"]\nsecret.ref = {reference:?}\n\
+             secret.env = \"API_KEY\"\n"
+        )
+    };
+    let server = "[mcp.docs]\ntype = \"http\"\ndestinations = [\"docs.example.com\"]\n\
+                  secret.ref = \"vault://team\"\nsecret.env = \"DOCS_KEY\"\n";
+    let target = "[telemetry.otlp]\nkind = \"otlp\"\ndestination = \"http://localhost:4318\"\n\
+                  secret.ref = \"vault://team\"\nsecret.header = \"x-api-key\"\n";
+    let source = |grant: &Path, argument: &str, names: &str| {
+        format!(
+            "[agent]\ncommand = [\"/usr/bin/true\"]\nfilesystem.write = [{:?}]\n\
+             [secret-source.vault]\ncommand = [{op:?}, {argument:?}]\n\
+             [secret-source.other]\ncommand = [{op:?}, \"{{ref}}\"]\n{names}",
+            grant.display()
+        )
+    };
+    let in_secrets = format!("{}/{{ref}}", secrets.display());
+    let message = |path: &Path, reference: &str, grant: &Path, holds: bool| {
+        format!(
+            "{}, which the reference {reference} completes, {} the write grant {} of `[agent]`, \
+             so the workload can {}; keep the program of each secret source, its `#!` \
+             interpreter, and each path in its `command`, outside every write grant",
+            path.display(),
+            if holds { "holds" } else { "lies under" },
+            grant.display(),
+            if holds {
+                "change what is in it"
+            } else {
+                "replace it"
+            }
+        )
+    };
+    for (argument, grant, names, path, reference, holds) in [
+        (
+            in_secrets.clone(),
+            &team,
+            route("vault://team"),
+            team.clone(),
+            "vault://team",
+            false,
+        ),
+        (
+            format!("-file={in_secrets}"),
+            &team,
+            route("vault://team"),
+            team.clone(),
+            "vault://team",
+            false,
+        ),
+        (
+            in_secrets.clone(),
+            &team,
+            route("vault://team#password"),
+            team.clone(),
+            "vault://team#password",
+            false,
+        ),
+        (
+            in_secrets.clone(),
+            &team,
+            route("vault://team/key"),
+            team.join("key"),
+            "vault://team/key",
+            false,
+        ),
+        (
+            in_secrets.clone(),
+            &inner,
+            route("vault://team"),
+            team.clone(),
+            "vault://team",
+            true,
+        ),
+        (
+            in_secrets.clone(),
+            &team,
+            server.to_string(),
+            team.clone(),
+            "vault://team",
+            false,
+        ),
+        (
+            in_secrets.clone(),
+            &team,
+            target.to_string(),
+            team.clone(),
+            "vault://team",
+            false,
+        ),
+        (
+            in_secrets.clone(),
+            &team,
+            format!(
+                "{}{}",
+                route("vault://shared"),
+                route("vault://team").replace("[egress.api]", "[egress.second]")
+            ),
+            team.clone(),
+            "vault://team",
+            false,
+        ),
+        (
+            in_secrets.clone(),
+            &spaced,
+            route("vault://team "),
+            spaced.clone(),
+            "vault://team ",
+            false,
+        ),
+        (
+            in_secrets.clone(),
+            &team,
+            target.replace("vault://team", " vault://team "),
+            team.clone(),
+            "vault://team",
+            false,
+        ),
+        (
+            "~/../absent/{ref}".to_string(),
+            &team,
+            route("vault://../secrets/team"),
+            team.clone(),
+            "vault://../secrets/team",
+            false,
+        ),
+        (
+            format!("{}/absent/{{ref}}", scene.root.display()),
+            &team,
+            route("vault://../secrets/team"),
+            team.clone(),
+            "vault://../secrets/team",
+            false,
+        ),
+        (
+            "~/vaultconf/{ref}".to_string(),
+            &home_grant,
+            route("vault://team"),
+            home_grant.clone(),
+            "vault://team",
+            false,
+        ),
+        (
+            "{ref}".to_string(),
+            &team,
+            route(&format!("vault://{}", team.join("key").display())),
+            team.join("key"),
+            &format!("vault://{}", team.join("key").display()),
+            false,
+        ),
+    ] {
+        let text = source(grant, &argument, &names);
+        let error = scene
+            .compile_using(&profile(&text), &mut host, "/usr/bin:/bin")
+            .expect_err("a path that a reference completes, which the box can replace");
+        assert_eq!(
+            error.to_string(),
+            message(&path, reference, grant, holds),
+            "{text}"
+        );
+    }
+    for (argument, names) in [
+        (in_secrets.clone(), route("vault://shared")),
+        (in_secrets.clone(), route("vault://team ")),
+        (in_secrets.clone(), route("other://team")),
+        (in_secrets.clone(), route("env://TEAM")),
+        (format!("vault://{in_secrets}"), route("vault://team")),
+        ("{ref}".to_string(), route("vault://team")),
+    ] {
+        let text = source(&team, &argument, &names);
+        scene
+            .compile_using(&profile(&text), &mut host, "/usr/bin:/bin")
+            .unwrap_or_else(|error| {
+                panic!(
+                    "a reference that completes a path outside every write grant, one with a \
+                     space at its end included, a reference of another scheme, and an argument \
+                     that completes to no full path: \
+                     {text}: {error}"
+                )
+            });
+    }
+    // A plugin's source passes the same check as a source of the profile.
+    plugin(
+        &scene,
+        "1password",
+        &ONEPASSWORD.replace(
+            "\"read\", \"op://{ref}\"",
+            &format!("\"--settings\", {in_secrets:?}, \"read\", \"op://{{ref}}\""),
+        ),
+    );
+    let text = format!(
+        "plugins = [\"@box/1password\"]\n[agent]\ncommand = [\"/usr/bin/true\"]\n\
+         filesystem.write = [{:?}]\n{}",
+        team.display(),
+        route("op://team")
+    );
+    let error = scene
+        .compile_using(&profile(&text), &mut host, "/usr/bin:/bin")
+        .expect_err("a path that a reference completes in a plugin's command");
+    assert_eq!(
+        error.to_string(),
+        message(&team, "op://team", &team, false),
+        "{text}"
+    );
+    plugin(&scene, "1password", ONEPASSWORD);
+    let planted = scene.workspace().join("vault.toml");
+    crate::fixtures::write(&planted, "");
+    let folder = scene
+        .workspace()
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("the name of the workspace")
+        .to_string();
+    let reference = format!("vault://{folder}/vault.toml");
+    let text = format!(
+        "[project]\naccess = \"none\"\n[agent]\ncommand = [\"/usr/bin/true\"]\n\
+         [secret-source.vault]\ncommand = [{op:?}, \"--config\", {:?}]\n{}",
+        format!(
+            "{}/{{ref}}",
+            scene.workspace().parent().expect("a parent").display()
+        ),
+        route(&reference)
+    );
+    match scene.compile_using(&profile(&text), &mut host, "/usr/bin:/bin") {
+        Err(Error::Profile {
+            path: at, reason, ..
+        }) => assert_eq!(
+            (at.display().to_string(), reason),
+            (
+                "[secret-source.vault] command".to_string(),
+                format!(
+                    "its file {}, which the reference {reference} completes, lies in the \
+                     workspace, which a box can write; a secret source runs outside every sandbox",
+                    planted.display()
+                )
+            )
+        ),
+        other => panic!("a completed path in the workspace, not {other:?}\n{text}"),
+    }
+    // A completed path under `~` is read under the home, as an element that is written in full.
+    let text = format!(
+        "[agent]\ncommand = [\"/usr/bin/true\"]\n\
+         [secret-source.vault]\ncommand = [{op:?}, \"~/.strands/{{ref}}\"]\n{}",
+        route("vault://box/x")
+    );
+    match scene.compile_using(&profile(&text), &mut host, "/usr/bin:/bin") {
+        Err(Error::Profile {
+            path: at, reason, ..
+        }) => assert_eq!(
+            (at.display().to_string(), reason),
+            (
+                "[secret-source.vault] command".to_string(),
+                format!(
+                    "its file {}, which the reference vault://box/x completes, lies in the box \
+                     home, which a box can write; a secret source runs outside every sandbox",
+                    scene.home().join(".strands/box/x").display()
+                )
+            )
+        ),
+        other => panic!("a completed path in the box home, not {other:?}\n{text}"),
+    }
+    // A completed path that reaches its file through a link in a write grant is refused, as a
+    // path that is written in full, and the message names the reference.
+    let linked = scene.root.join("a/g");
+    std::fs::create_dir_all(&linked).expect("a granted folder");
+    let outside = scene.root.join("etc/vault.toml");
+    crate::fixtures::write(&outside, "");
+    let link = linked.join("vault.toml");
+    std::os::unix::fs::symlink(&outside, &link).expect("a link");
+    let through = |reference: &str| {
+        format!(
+            "[agent]\ncommand = [\"/usr/bin/true\"]\nfilesystem.write = [{:?}]\n\
+             [secret-source.vault]\ncommand = [{op:?}, {:?}]\n{}",
+            linked.display(),
+            format!("{}/a/{{ref}}", scene.root.display()),
+            route(reference)
+        )
+    };
+    let text = through("vault://g/vault.toml");
+    let error = scene
+        .compile_using(&profile(&text), &mut host, "/usr/bin:/bin")
+        .expect_err("a completed path that is a link in a write grant");
+    assert!(
+        is_link_refusal(&error, "[secret-source.vault] command", "its file", &link)
+            && error
+                .to_string()
+                .ends_with("; the reference vault://g/vault.toml completes that path"),
+        "{text}: {error}"
+    );
+    scene
+        .compile_using(
+            &profile(&through("vault://other")),
+            &mut host,
+            "/usr/bin:/bin",
+        )
+        .unwrap_or_else(|error| panic!("a reference that completes no link: {error}"));
+}
+
 /// The text of the plugin `@box/<name>` that `box` ships.
 fn shipped(name: &str) -> String {
     let path = crate::resources::source_tree()

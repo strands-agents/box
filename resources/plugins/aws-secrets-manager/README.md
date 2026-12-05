@@ -136,6 +136,13 @@ each key.
 
 ## Troubleshooting
 
+### The box stops on a secret whose name is a full path
+
+A name that starts with `/`, such as `/prod/db/password`, reaches `aws` as an argument that is a
+full path. `box` stops the run when that path is in your project, in `~/.strands/box`, or in a
+folder the agent can write, or holds such a folder. Use the ARN of the secret as the reference
+in place of its name.
+
 ### The box stops when it starts, with an error from aws
 
 The box couldn't read one of your secrets, so it stopped before the agent started. Run the same
