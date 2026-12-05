@@ -2,9 +2,7 @@ use std::collections::BTreeSet;
 use std::process::Command;
 
 use strands_det_harness::egress::{HostRecorder, RECORDER_BODY};
-#[cfg(target_os = "macos")]
-use strands_det_harness::mcp_fixture::server_dir;
-use strands_det_harness::mcp_fixture::{box_sibling, broker_socket, place_server};
+use strands_det_harness::mcp_fixture::{box_sibling, broker_socket, place_server, server_dir};
 use strands_det_harness::{BoxFixture, Decision, RunResult, det_case};
 
 // Policy PO-LO (log-only parity: design 0005's two success criteria)
@@ -114,13 +112,11 @@ fn configure(config: String, url: &str, mode: Mode) -> String {
     } else {
         config
     };
-    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut tables = format!(
         "\n[mcp.fetch]\ntype = \"stdio\"\ncommand = [{}]\n[mcp.fetch.env]\nFIXTURE_FETCH_PROXY = \"1\"\nFIXTURE_FETCH_TARGET = {}\n",
         quote(FETCH_PROGRAM),
         quote(url),
     );
-    #[cfg(target_os = "macos")]
     {
         let dir = quote(&server_dir().display().to_string());
         tables.push_str(&format!("[mcp.fetch.filesystem]\nread = [{dir}]\n"));
@@ -169,7 +165,6 @@ fn run(b: &BoxFixture, recorder: &HostRecorder, mode: Mode) -> Run {
         }
     };
     let edit = |config| configure(config, &url, mode);
-    #[cfg(target_os = "macos")]
     let result = {
         let path = format!(
             "{}:{}",
@@ -178,8 +173,6 @@ fn run(b: &BoxFixture, recorder: &HostRecorder, mode: Mode) -> Run {
         );
         b.run_sh_with_config_meanwhile_env(edit, &workload(), &[("PATH", path.as_str())], meanwhile)
     };
-    #[cfg(not(target_os = "macos"))]
-    let result = b.run_sh_with_config_meanwhile(edit, &workload(), meanwhile);
     result.assert_entered();
     let lines = result
         .out
