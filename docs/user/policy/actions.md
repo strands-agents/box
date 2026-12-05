@@ -93,6 +93,12 @@ A rename is three or four decisions: `fs:read` and `fs:move` on the source, `fs:
 destination, and `fs:delete` on the destination when it exists (`remove_dir` for a directory,
 `remove_file` otherwise). All of them must permit. A denial names the path it refused.
 
+A rename that fails records `::error` for each of its decisions, the source's `fs:read` and `fs:move`
+as well as the destination's, so a rule can key on a failed probe of the source.
+
+A completed rename records its `fs:move::response` on the destination only. To watch a file by its
+original path, key the rule on that path's `fs:move::request`, which also records denied attempts.
+
 `fs:other` is reserved: the box raises it for no operation. A rule that names `fs:other` must also
 name a raised action, as `action in [Box::Action::"fs:read", Box::Action::"fs:other"]`. A rule that
 names only `fs:other` refuses to load.
