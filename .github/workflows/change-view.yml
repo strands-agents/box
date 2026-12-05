@@ -1,0 +1,204 @@
+name: Change view
+
+# Checks a change view model against the repository and posts it on its pull request as one
+# comment, edited in place on later runs. strands-command.yml calls this after the Strands reviewer
+# writes a model (see .github/strands/change-view-prompt.md and .agents/skills/change-view/).
+#
+# The model is written by an agent from a pull request, so nothing here trusts it: the renderer
+# comes from this workflow's own commit, never from the pull request; the job that runs it has no
+# credentials and reads the repository only; and the job that posts runs no repository code.
+
+on:
+  workflow_call:
+    inputs:
+      pr:
+        description: 'Pull request number the model must describe'
+        required: true
+        type: number
+      model-artifact:
+        description: 'Name of an artifact of this run holding model.json'
+        required: false
+        type: string
+        default: ''
+      model:
+        description: 'The model itself, as JSON text, when there is no artifact'
+        required: false
+        type: string
+        default: ''
+      head:
+        description: 'The head commit the model must describe: the commit that was reviewed'
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  render:
+    name: Render change view
+    permissions:
+      contents: read
+      pull-requests: read
+    runs-on: ${{ github.repository_owner == 'strands-agents' && 'strands-agents_ubuntu-latest_4-core' || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    outputs:
+      comment-artifact: ${{ steps.comment.outputs.artifact-id }}
+      head: ${{ steps.pr.outputs.head }}
+    steps:
+      # The renderer comes from the commit this workflow runs from, never from the pull request.
+      - name: Check out the renderer
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          path: trusted
+          persist-credentials: false
+          sparse-checkout: scripts/change_view.py
+          sparse-checkout-cone-mode: false
+
+      # A run for an older push renders nothing, so it cannot overwrite a newer run's comment.
+      - name: Read the pull request
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr }}
+          REVIEWED: ${{ inputs.head }}
+        run: |
+          gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR}" --jq '.base.ref, .head.sha' > pr.txt
+          base_ref=$(sed -n 1p pr.txt); current=$(sed -n 2p pr.txt)
+          [[ "$REVIEWED" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::head is not a commit sha"; exit 1; }
+          echo "base-ref=$base_ref" >> "$GITHUB_OUTPUT"
+          echo "head=$REVIEWED" >> "$GITHUB_OUTPUT"
+          if [ "$current" = "$REVIEWED" ]; then
+            echo "current=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::the pull request moved on to ${current}; the run for that push posts its own view"
+            echo "current=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check out the repository with the pull request's commits
+        if: steps.pr.outputs.current == 'true'
+        env:
+          PR: ${{ inputs.pr }}
+          BASE_REF: ${{ steps.pr.outputs.base-ref }}
+        run: |
+          git init --quiet repo
+          git -C repo remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git -C repo fetch --quiet --no-tags --filter=blob:none origin \
+            "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}" "+refs/pull/${PR}/head:refs/remotes/pull/head"
+
+      - name: Download the model
+        if: steps.pr.outputs.current == 'true' && inputs.model-artifact != ''
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.model-artifact }}
+          path: model
+
+      - name: Write the model
+        if: steps.pr.outputs.current == 'true' && inputs.model-artifact == ''
+        env:
+          MODEL: ${{ inputs.model }}
+        run: |
+          mkdir -p model
+          printf '%s' "$MODEL" > model/model.json
+
+      # A model may only describe the pull request this run was started for: its number, the head
+      # that was reviewed, and the merge base of that head with the pull request's base branch.
+      - name: Check the model describes this pull request's commits
+        if: steps.pr.outputs.current == 'true'
+        env:
+          PR: ${{ inputs.pr }}
+          HEAD_SHA: ${{ steps.pr.outputs.head }}
+          BASE_REF: ${{ steps.pr.outputs.base-ref }}
+        run: |
+          [ "$(git -C repo rev-parse refs/remotes/pull/head)" = "$HEAD_SHA" ] \
+            || { echo "::error::refs/pull/${PR}/head is not the reviewed commit"; exit 1; }
+          base=$(git -C repo merge-base "refs/remotes/origin/${BASE_REF}" "$HEAD_SHA")
+          jq -e --argjson pr "$PR" --arg repo "$GITHUB_REPOSITORY" --arg head "$HEAD_SHA" --arg base "$base" \
+            '.pr.number == $pr and .pr.repo == $repo and .pr.head == $head and .pr.base == $base' \
+            model/model.json > /dev/null \
+            || { echo "::error::the model does not describe ${GITHUB_REPOSITORY}#${PR} from ${base} to ${HEAD_SHA}"; exit 1; }
+
+      - name: Check and render the page
+        if: steps.pr.outputs.current == 'true'
+        run: |
+          mkdir -p out
+          python3 trusted/scripts/change_view.py model/model.json --check repo --html out/change-view.html
+
+      - name: Upload the page
+        if: steps.pr.outputs.current == 'true'
+        id: page
+        uses: actions/upload-artifact@v7
+        with:
+          name: change-view-page
+          path: out/change-view.html
+          retention-days: 30
+
+      - name: Render the comment
+        if: steps.pr.outputs.current == 'true'
+        env:
+          PAGE: ${{ steps.page.outputs.artifact-url }}
+        run: python3 trusted/scripts/change_view.py model/model.json --check repo --markdown out/comment.md --html-link "$PAGE"
+
+      - name: Upload the comment
+        if: steps.pr.outputs.current == 'true'
+        id: comment
+        uses: actions/upload-artifact@v7
+        with:
+          name: change-view-comment
+          path: out/comment.md
+          retention-days: 7
+
+  post:
+    name: Post change view
+    needs: render
+    if: needs.render.outputs.comment-artifact != ''
+    permissions:
+      pull-requests: write
+    runs-on: ${{ github.repository_owner == 'strands-agents' && 'strands-agents_ubuntu-latest_4-core' || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    steps:
+      - name: Download the comment
+        uses: actions/download-artifact@v8
+        with:
+          name: change-view-comment
+          path: comment
+
+      # One comment per pull request: the bot edits its own earlier change view instead of adding one.
+      - name: Post or update the comment
+        uses: actions/github-script@v9
+        env:
+          PR: ${{ inputs.pr }}
+          HEAD_SHA: ${{ needs.render.outputs.head }}
+        with:
+          script: |
+            const fs = require('fs');
+            const marker = '<!-- change-view -->';
+            const limit = 65000;
+            const run = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            let body = fs.readFileSync('comment/comment.md', 'utf8');
+            if (!body.startsWith(marker + '\n')) {
+              core.setFailed('the rendered comment does not start with the change-view marker');
+              return;
+            }
+            if (body.length > limit) {
+              body = `${marker}\n## Change view\n\nThe change view is too long for a comment. ` +
+                     `The page is attached to [this run](${run}).\n`;
+            }
+            const issue_number = Number(process.env.PR);
+            // The pull request may have moved on while the page rendered; the newer run posts instead.
+            const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: issue_number });
+            if (pr.head.sha !== process.env.HEAD_SHA) {
+              core.notice(`the pull request moved on to ${pr.head.sha}; not posting the view of ${process.env.HEAD_SHA}`);
+              return;
+            }
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              ...context.repo, issue_number, per_page: 100,
+            });
+            const mine = comments.find(c => c.user && c.user.login === 'github-actions[bot]'
+                                         && c.body && c.body.startsWith(marker));
+            if (mine) {
+              await github.rest.issues.updateComment({ ...context.repo, comment_id: mine.id, body });
+              core.info(`updated comment ${mine.html_url}`);
+            } else {
+              const made = await github.rest.issues.createComment({ ...context.repo, issue_number, body });
+              core.info(`created comment ${made.data.html_url}`);
+            }
