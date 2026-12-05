@@ -1,67 +1,46 @@
-<!-- Title: a conventional commit with a lowercase subject, such as
-`fix(cli): refuse a profile with no agent`. crates/cli/AGENTS.md#pull-request-title lists the types and scopes. -->
+<!-- Use a conventional commit title, e.g., `fix(cli): refuse a profile with no agent`.
+See crates/cli/AGENTS.md#pull-request-title for types and scopes. -->
 
 ## Human readable summary
 
-<!-- Write for a reviewer who knows Box but may be new to this component. Say who is trying
-to do what, what happens today, and what changes for them. Use plain English and define
-unfamiliar terms where you first need them. Aim for two or three short sentences. Use one
-if it suffices and four at most. Keep the summary text only. Put implementation details and
-extended examples in Detailed overview. -->
+<!-- Start each point with a short, bold label. Use one or two short lines per point.
+Keep this opening to one to four sentences. Delete optional or unused bullets throughout. -->
+- **Type of change**: <!-- Documentation, Bug fix (correctness), New feature, etc. -->
+- **User impact**: <!-- Who is affected? What happens today, and what changes for them? -->
+<!-- Add a visible bullet when the change has a material cost or risk:
+- **Trade-off**: State the benefit, who pays the cost, and any workaround.
+A short code or configuration example can follow the point it illustrates. -->
 
-**Author's assessed risk level**: Low | Medium | High <!-- Keep one level. -->
+## Design and system changes
 
-## Design and System changes
+- **Design**: <!-- Changed or remains the same. Name the affected behavior or interface. -->
+- **System changes**: <!-- None, minimal, or major. Say what changes in the running system. -->
 
-<!-- Keep one bold status on each line. Follow it with one short sentence in plain text.
-On the Design line, name any primitive whose contract changes. On the System changes line,
-name any primitive whose implementation or runtime behavior changes. -->
-- **Design**: **Changed | Remains the same**. <!-- Explain why the design changes or stays the same. -->
-- **System changes**: **Minimal | Major | None.** <!-- Explain the effect on the running system.
-  For documentation alone, use None and say what readers can do or understand. -->
+<details>
+<summary>Design and implementation details</summary>
 
-## Detailed overview
+- **Rationale**: <!-- Explain the choice and link to the relevant code or design decision. -->
+- **Risk**: <!-- Give the impact (low, medium, high) and likelihood for the same outcome. Explain the estimate. -->
+- **Implementation**: <!-- Describe the operation before and after. Add a labeled point for any compatibility or dependency change. -->
+- **Related work**: <!-- Link relevant issues, earlier decisions, or deferred work. -->
 
-- **Primitives** — <!-- Name each changed core operation or interface, such as a policy action
-  or a stored record. Describe its behavior before and after. Write "None" if none change.
-  If a [frozen interface](../AGENTS.md#strands-box-is-interface-frozen) changes, say what breaks. -->
-- **Test coverage** — <!-- Summarize what existing tests cover and what any new or updated tests
-  add, including end-to-end tests. If verification was manual, say so. Give results and gaps in How we tested it. -->
+</details>
 
-<!-- Start each bullet with a short bold topic. Explain one change and its reason per bullet.
-Describe the behavior in place of listing files. Link directly to each decision entry you
-relied on, added, or revised.
-If Cargo.lock changes, say which versions moved and why. Name any deferred work and its reason. -->
+## Testing
 
-## How we tested it
+<!-- Keep one to three takeaways visible. Use the labels that fit the actual checks.
+State what passed, failed, or remains untested. If no tests ran, say why. -->
+- **Unit**: <!-- Name the behavior checked and the result. -->
+- **Integration**: <!-- Name the components tested together and the result. -->
 
-<!-- Use one short bullet per check. Start with a bold label such as **Unit tests - added and updated**
-or **Integration tests - added and ran manually**. Use labels that fit the change. Give the
-result, including any checks the automated build cannot run and any gaps. For Box Core, name
-the operating systems tested. -->
+<details>
+<summary>Detailed testing notes</summary>
 
-## Related Issues
+- **Evidence**: <!-- Give a command, workflow link, or manual step that supports a result above. -->
+- **Environment**: <!-- Identify the tested revision or platform when it limits the result. For Box Core, name the operating systems tested. -->
 
-<!-- Link to related issues using #issue-number format -->
-
-## Type of Change
-
-<!-- Choose one of the following types of changes, delete the rest -->
-
-Bug fix
-New feature
-Breaking change
-Documentation update
-Other (please describe):
-
-## Checklist
-- [ ] I have read the [CONTRIBUTING](../CONTRIBUTING.md) document
-- [ ] I have reviewed and understand every line of code in this PR, including any generated by AI tools, and I can explain why it works
-- [ ] My change is focused and reasonably small; I have split unrelated work into separate PRs
-- [ ] I have added any necessary tests that prove my fix is effective or my feature works
-- [ ] I have updated the documentation accordingly
-- [ ] My changes generate no new warnings
+</details>
 
 ----
 
-By submitting this pull request, I confirm that you can use, modify, copy, and redistribute this contribution, under the terms of your choice.
+**Contribution terms**: By submitting this pull request, I confirm that you can use, modify, copy, and redistribute this contribution, under the terms of your choice.
