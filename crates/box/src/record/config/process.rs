@@ -483,6 +483,13 @@ pub(super) fn validate_path_spelling(key: &str, entry: &Path) -> Result<(), Stri
              checked-in configuration holds in every clone"
         ));
     }
+    // A second `/` would make the rest an absolute path, which is not under the home.
+    if spelling.starts_with("~//") {
+        return Err(format!(
+            "`filesystem.{key}` path {spelling:?} has a second `/` after `~`, so it names no path \
+             under the home; write one `/` after `~`"
+        ));
+    }
     if entry
         .components()
         .any(|component| component == Component::ParentDir)
@@ -768,6 +775,15 @@ mod tests {
             (
                 "command = [\"x\"]\n[filesystem]\nread = [\"/a/../b\"]",
                 "carries `..`",
+            ),
+            // A second `/` would make the rest an absolute path, outside the home.
+            (
+                "command = [\"x\"]\n[filesystem]\nread = [\"~//etc\"]",
+                "`filesystem.read` path \"~//etc\" has a second `/` after `~`",
+            ),
+            (
+                "command = [\"x\"]\n[filesystem]\ndeny = [\"~//\"]",
+                "`filesystem.deny` path \"~//\" has a second `/` after `~`",
             ),
             (
                 "command = [\"x\"]\n[filesystem]\nread = [\"/a\", \"/a\"]",
