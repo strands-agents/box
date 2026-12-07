@@ -9,7 +9,7 @@ sleep 0.3
 T0=$(date +%s.%N)
 ~/krun-launch --root /srv/vm/policy --cpus ${POLICY_CPUS:-4} --mem ${POLICY_MEM:-2048} --net passt:/tmp/passt.sock --fs handoff:$H ${POLICY_FS:-} \
   --vsock 1024:$P/broker.sock:listen --vsock 1025:$P/egress.sock:listen --vsock 1026:$P/otlp.sock:listen --vsock 1027:$P/sftp.sock:listen \
-  --vsock 1028:$P/vmfs.sock:listen --env VMFS=${VMFS:-} --env VMFS_PLANT=${VMFS_PLANT:-} --env VMFS_LOCAL=${VMFS_LOCAL:-} --env VMFS_STATE=${VMFS_STATE:-} --env VMFS_PERF=${VMFS_PERF:-} --env VMFS_TTL_MS=${VMFS_TTL_MS:-0} --env BOXCFG=${BOXCFG:-} --env WL=${WL:-} --env VMFS_NOFILE=${VMFS_NOFILE:-} --env VMFS_DIR_FDS=${VMFS_DIR_FDS:-} \
+  --vsock 1028:$P/vmfs.sock:listen --vsock 1029:$P/exec.sock --env REMOTE_EXEC=${REMOTE_EXEC:-} --env VMFS=${VMFS:-} --env VMFS_PLANT=${VMFS_PLANT:-} --env VMFS_LOCAL=${VMFS_LOCAL:-} --env VMFS_STATE=${VMFS_STATE:-} --env VMFS_PERF=${VMFS_PERF:-} --env VMFS_TTL_MS=${VMFS_TTL_MS:-0} --env BOXCFG=${BOXCFG:-} --env WL=${WL:-} --env VMFS_NOFILE=${VMFS_NOFILE:-} --env VMFS_DIR_FDS=${VMFS_DIR_FDS:-} \
   -- /poc/policy-init.sh > $P/policy-console.log 2>&1 & POLICY=$!
 for i in $(seq 300); do [ -e $H/ready ] && break; sleep 0.1; done
 [ -e $H/ready ] || { echo "policy VM not ready"; cat $H/box.log; kill $POLICY $PASST; exit 1; }
@@ -23,7 +23,7 @@ cp -a $H/export/bin/. $C/bin/; cp $H/export/trust/cert.pem $C/trust/
 cp $H/workload.env $C/workload.env
 FWD=(); [ -n "${VMFS:-}" ] && FWD=(--fsfwd vmfs:$P/vmfs.sock)
 ~/krun-launch --root /srv/vm/agent --cpus ${AGENT_CPUS:-4} --mem ${AGENT_MEM:-2048} --net none --fs contract:$P/contract:ro ${AGENT_FS:-} "${FWD[@]}" ${OUT:+--fs out:$OUT} --env VMFS=${VMFS:-} --env PROBE=${PROBE:-} --env "TASK=${TASK:-}" \
-  --vsock 1024:$P/broker.sock --vsock 1025:$P/egress.sock --vsock 1026:$P/otlp.sock --vsock 1027:$P/sftp.sock --env SFTP_WORK=${SFTP_WORK:-} --env SSHFS_OPTS=${SSHFS_OPTS:-cache=no} \
+  --vsock 1024:$P/broker.sock --vsock 1025:$P/egress.sock --vsock 1026:$P/otlp.sock --vsock 1027:$P/sftp.sock --vsock 1029:$P/exec.sock:listen --env REMOTE_EXEC=${REMOTE_EXEC:-} --env SFTP_WORK=${SFTP_WORK:-} --env SSHFS_OPTS=${SSHFS_OPTS:-cache=no} \
   -- /poc/agent-init.sh "$@"
 touch $H/agent.done
 wait $POLICY; kill $PASST 2>/dev/null

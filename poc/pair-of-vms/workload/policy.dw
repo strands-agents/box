@@ -23,7 +23,7 @@ when temporal {
 // --- real-workload additions ---
 @id("dev_tools")
 permit (principal, action == Box::Action::"shell:spawn", resource)
-when { ["/usr/bin/git", "/usr/bin/cargo", "/usr/bin/node-22", "/usr/lib/node_modules_22/npm/bin/npm-cli.js", "/usr/lib/node_modules_22/npm/bin/npx-cli.js"].contains(context.input.program_path) };
+when { ["/usr/bin/git", "/usr/bin/cargo", "/usr/bin/node-22", "/usr/lib/node_modules_22/npm/bin/npm-cli.js", "/usr/lib/node_modules_22/npm/bin/npx-cli.js", "/usr/local/bin/whereami"].contains(context.input.program_path) };
 @id("crates_connect")
 permit (principal, action == Box::Action::"net:connect", resource)
 when { ["index.crates.io", "static.crates.io"].contains(context.input.host) && context.input.port == 443 };
@@ -33,3 +33,6 @@ when { ["index.crates.io", "static.crates.io"].contains(context.input.host) };
 @id("agent_scratch")
 permit (principal, action in [Box::Action::"fs:read", Box::Action::"fs:write", Box::Action::"fs:delete", Box::Action::"fs:move", Box::Action::"fs:other"], resource)
 when { context.input.path == "~/.box-claude" || context.input.path like "~/.box-claude/*" };
+@id("no_git_push")
+forbid (principal, action == Box::Action::"shell:spawn", resource)
+when { context.input.program_path == "/usr/bin/git" && context.input has arg1 && context.input.arg1 == "push" };

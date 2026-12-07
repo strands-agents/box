@@ -40,5 +40,8 @@ pub(crate) use macos_enforcement as native_enforcement;
 pub(crate) mod native_enforcement;
 #[cfg(target_os = "linux")]
 pub(crate) mod netns_relay;
+// PROTOTYPE (pair-of-VMs): tools run in the agent VM through its exec helper.
+#[cfg(target_os = "linux")]
+pub(crate) mod remote_exec;
 pub(crate) mod secret_sources;
 pub(crate) mod telemetry;

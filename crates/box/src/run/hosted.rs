@@ -447,6 +447,16 @@ fn tool_spawner(
                     "native-egress",
                 ));
             }
+            // PROTOTYPE (pair-of-VMs): the admitted, translated spawn runs in the agent VM.
+            #[cfg(target_os = "linux")]
+            if let Some(remote) = crate::run::remote_exec::configured()? {
+                let captured = remote.run(&boundary, spawn.stdin).await?;
+                return Ok(box_shell::HostSpawnOutcome {
+                    status: captured.status,
+                    stdout: captured.stdout,
+                    stderr: captured.stderr,
+                });
+            }
             let captured = crate::run::contain::supervise::LeafBox::run(
                 boundary,
                 &layout,

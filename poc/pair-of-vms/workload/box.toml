@@ -87,3 +87,12 @@ npm_config_cache = "/home/box/npm-cache"
 read = ["/usr/lib/node_modules_22", "/home/box/work", "/home/box/npm-cache"]
 read_file = ["/usr/bin/node", "/usr/bin/sh", "/usr/bin/env"]
 write = ["/home/box/work", "/home/box/npm-cache"]
+
+# PROTOTYPE (exec helper): reports which VM it ran in. The same script is in both rootfs;
+# only /etc/box-vm-role differs.
+[tool.whereami]
+command = ["/usr/local/bin/whereami"]
+[tool.whereami.env]
+PATH = "/usr/bin:/bin"
+[tool.whereami.filesystem]
+read_file = ["/usr/bin/bash", "/etc/box-vm-role"]

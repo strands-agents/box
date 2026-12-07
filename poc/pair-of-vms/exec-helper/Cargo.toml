@@ -1,0 +1,11 @@
+# PROTOTYPE: the agent VM's exec helper. Standalone (its own workspace), std only.
+[package]
+name = "exec-helper"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[profile.release]
+opt-level = 3

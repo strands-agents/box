@@ -15,6 +15,9 @@ cd /home/box/pair
 [ -n "${WL:-}" ] && ulimit -n ${VMFS_NOFILE:-1048576}
 # VMFS=1: Box serves the agent's grants and workspace on vsock 1028, and writes the mount manifest.
 VMFSENV=; [ -n "${VMFS:-}" ] && VMFSENV="STRANDS_BOX_VMFS=vsock:1028:/handoff/vmfs-exports VMFS_TRACE=1 VMFS_TTL_MS=${VMFS_TTL_MS:-0} VMFS_DIR_FDS=${VMFS_DIR_FDS:-}"
+# REMOTE_EXEC=1: Box Shell still decides every spawn here; the admitted tool runs in the agent VM.
+# CID 2 port 1029 is the host socket the agent VM's exec helper listens behind.
+[ -n "${REMOTE_EXEC:-}" ] && VMFSENV="$VMFSENV STRANDS_BOX_REMOTE_EXEC=vsock:2:1029 REMOTE_EXEC_TRACE=1"
 setpriv --reuid=1000 --regid=1000 --clear-groups env HOME=/home/box PATH=/usr/bin:/bin $VMFSENV \
   /home/box/run/box-core/box run --config ${BOXCFG:-/poc/pv/box.toml} > /handoff/box.log 2>&1 &
 BOXPID=$!

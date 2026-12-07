@@ -31,5 +31,14 @@ if [ -n "${VMFS:-}" ]; then
 fi
 mount -t virtiofs work /home/box/work 2>/dev/null && echo "agent: workspace is a shared host dir"; chown 1000:1000 /home/box/work; cd /home/box/work
 mkdir -p /out; mount -t virtiofs out /out 2>/dev/null && chown 1000:1000 /out
+# REMOTE_EXEC=1: the exec helper runs the tools Box Shell admits in the policy VM, as root, never as
+# the agent's uid. It accepts only the host's CID; the policy VM reaches it through a host socket.
+if [ -n "${REMOTE_EXEC:-}" ]; then
+  mkdir -p /home/box/cargo-home /home/box/npm-cache; chmod 0700 /home/box/cargo-home /home/box/npm-cache
+  ( umask 077; : > /tmp/exec-helper.log )
+  /usr/local/libexec/box-exec-helper --vsock 1029 --log /tmp/exec-helper.log --sudo-uid 1000 &
+  sleep 0.1; echo "agent: exec helper on vsock 1029 ($(head -1 /tmp/exec-helper.log | cut -d' ' -f2-))"
+fi
 ( [ -f /contract/workload.env ] && . /contract/workload.env; exec setpriv --reuid=1000 --regid=1000 --clear-groups "$@" )
-echo "agent exit=$?"
+rc=$?; echo "agent exit=$rc"
+[ -n "${REMOTE_EXEC:-}" ] && [ -d /out ] && cp /tmp/exec-helper.log /out/exec-helper.log 2>/dev/null

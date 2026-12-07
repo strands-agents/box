@@ -1,0 +1,4 @@
+#!/usr/bin/bash
+# PROTOTYPE (exec helper): the same file in both VM rootfs; /etc/box-vm-role says which VM ran it.
+read -r role < /etc/box-vm-role
+echo "whereami: vm=$role uid=$EUID pwd=$PWD pid=$$"
