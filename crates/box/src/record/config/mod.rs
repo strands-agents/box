@@ -386,6 +386,21 @@ impl AuthoritySource {
         }
     }
 
+    /// PROTOTYPE: whether the entry at `candidate`, unfollowed, is the file this source opened.
+    pub(crate) fn matches_entry(&self, candidate: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            std::fs::symlink_metadata(candidate)
+                .map(|metadata| metadata.dev() == self.device && metadata.ino() == self.inode)
+                .unwrap_or(false)
+        }
+        #[cfg(not(unix))]
+        {
+            self.path == candidate
+        }
+    }
+
     pub(crate) fn verify(&self, kind: &'static str) -> Result<(), ConfigError> {
         #[cfg(unix)]
         let has_one_name = {

@@ -1,0 +1,32 @@
+
+--- chroot_vm.c	2026-12-05 20:34:40.633068394 +0000
++++ vufs_vm.c	2026-12-05 20:36:53.615951486 +0000
+@@ -534,6 +534,16 @@
+         krun_device_manager_add(devices, media);
+         printf("Using vhost-user media backend at %s\n", cmdline.vhost_user_media_socket);
+     }
++
++    // POC: a vhost-user-fs device (virtio ID 26) on the generic frontend.
++    if (getenv("VUFS_SOCKET") != NULL) {
++        uint16_t vufs_sizes[] = {1024, 1024};
++        CHECK(KrunVhostUserDevice vufs = krun_vhost_user_device_new(26,
++            KRUN_STR(getenv("VUFS_SOCKET")), KRUN_STR("vhost-user-fs"),
++            (uint16_t)atoi(getenv("VUFS_QUEUES") ? getenv("VUFS_QUEUES") : "2"), vufs_sizes, 2, &krun_err));
++        krun_device_manager_add(devices, vufs);
++        fprintf(stderr, "Using vhost-user-fs backend at %s\n", getenv("VUFS_SOCKET"));
++    }
+ #endif
+ 
+     // Raise RLIMIT_NOFILE to the maximum allowed to create some room for virtio-fs
+@@ -592,10 +602,6 @@
+     }
+ 
+     // Configure headless GPU acceleration if requested.
+-    if (cmdline.gpu) {
+-        CHECK(KrunGpuDevice gpu = krun_gpu_device_new(KRUN_GPU_CAPSET_VENUS, &krun_err));
+-        krun_device_manager_add(devices, gpu);
+-    }
+ 
+     // Build the VM.
+     KrunVmmBuilder builder = krun_vmm_builder_new();
+

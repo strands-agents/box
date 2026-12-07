@@ -1,0 +1,45 @@
+#!/bin/sh
+# PID 1 side of the policy VM (trusted). Starts Box, then bridges its agent-facing endpoints to vsock.
+mount -t tmpfs tmpfs /tmp; chmod 1777 /tmp
+mkdir -p /handoff && mount -t virtiofs handoff /handoff
+mkdir -p /home/box/work /home/box/pair /home/box/.box-claude/config /home/box/.box-claude/tmp
+chown 1000:1000 /home/box/work /home/box/pair /handoff /home/box/.box-claude /home/box/.box-claude/config /home/box/.box-claude/tmp
+if [ -n "${VMFS_LOCAL:-}" ]; then mount -t tmpfs -o mode=0755,uid=1000,gid=1000 tmpfs /home/box/work; echo local-work >> /handoff/ready.dbg; fi
+# VMFS_STATE=tmpfs: Box's own state (redb history, decision log) on local memory, fresh each run.
+if [ "${VMFS_STATE:-}" = tmpfs ]; then mount -t tmpfs -o mode=0755,uid=1000,gid=1000 tmpfs /home/box/pair; fi
+if [ -n "${WL:-}" ]; then echo wl-work >> /handoff/ready.dbg; elif mount -t virtiofs work /home/box/work 2>/dev/null; then echo shared-work >> /handoff/ready.dbg; else [ -d /poc/workspace-seed ] && cp -a /poc/workspace-seed/. /home/box/work/ && chown -R 1000:1000 /home/box/work; fi
+# VMFS_PLANT=1: a pre-existing second link to .env, as a repository checkout could contain.
+[ -n "${VMFS_PLANT:-}" ] && ln -f /home/box/work/.env /home/box/work/hardalias.txt
+cd /home/box/pair
+# vmfs holds one O_PATH descriptor per inode the agent kernel knows; the init default hard limit is 4096.
+[ -n "${WL:-}" ] && ulimit -n ${VMFS_NOFILE:-1048576}
+# VMFS=1: Box serves the agent's grants and workspace on vsock 1028, and writes the mount manifest.
+VMFSENV=; [ -n "${VMFS:-}" ] && VMFSENV="STRANDS_BOX_VMFS=vsock:1028:/handoff/vmfs-exports VMFS_TRACE=1 VMFS_TTL_MS=${VMFS_TTL_MS:-0} VMFS_DIR_FDS=${VMFS_DIR_FDS:-}"
+setpriv --reuid=1000 --regid=1000 --clear-groups env HOME=/home/box PATH=/usr/bin:/bin $VMFSENV \
+  /home/box/run/box-core/box run --config ${BOXCFG:-/poc/pv/box.toml} > /handoff/box.log 2>&1 &
+BOXPID=$!
+# Sample Box's open descriptors once a second (vmfs holds one per known inode).
+[ -n "${WL:-}" ] && ( while kill -0 $BOXPID 2>/dev/null; do echo "$(date +%s) $(ls /proc/$BOXPID/fd 2>/dev/null | wc -l)" >> /handoff/fdcount; sleep 1; done ) &
+i=0; while [ ! -s /handoff/workload.env ] && [ $i -lt 200 ]; do sleep 0.1; i=$((i+1)); done
+EG=$(sed -n 's/^declare -x HTTPS_PROXY="http:\/\/127.0.0.1:\([0-9]*\)"/\1/p' /handoff/workload.env)
+OT=$(sed -n 's/^declare -x OTEL_EXPORTER_OTLP_ENDPOINT="http:\/\/127.0.0.1:\([0-9]*\)"/\1/p' /handoff/workload.env)
+S=/home/box/pair/state
+B="setpriv --reuid=1000 --regid=1000 --clear-groups"
+$B socat VSOCK-LISTEN:1024,fork,reuseaddr UNIX-CONNECT:$S/run/box.sock 2>>/handoff/bridge.log &
+$B socat VSOCK-LISTEN:1025,fork,reuseaddr TCP4:127.0.0.1:$EG 2>>/handoff/bridge.log &
+$B socat VSOCK-LISTEN:1026,fork,reuseaddr TCP4:127.0.0.1:$OT 2>>/handoff/bridge.log &
+if [ -e /poc/sftp.on ]; then
+  # Mediated-FS experiment: a path-based file protocol (SFTP) served from the policy VM over vsock.
+  $B socat VSOCK-LISTEN:1027,fork,reuseaddr EXEC:"/usr/libexec/openssh/sftp-server -e -l INFO" 2>>/handoff/sftp.log &
+fi
+rm -rf /handoff/export; mkdir -p /handoff/export/bin /handoff/export/trust
+cp -a $S/bin/. /handoff/export/bin/; cp $S/trust/cert.pem /handoff/export/trust/
+if [ -n "${VMFS_PERF:-}" ]; then
+  # Profile Box while the agent runs (root may profile a non-dumpable process).
+  perf record -N -a -F 999 --call-graph dwarf,16384 -o /tmp/perf.data > /handoff/perf.log 2>&1 & PERFPID=$!
+  ( while [ ! -e /handoff/agent.done ]; do sleep 0.2; done; kill -INT $PERFPID; sleep 1
+    perf report -i /tmp/perf.data --stdio --comm vmfs-session --children --sort symbol --percent-limit 4 -g caller,0.5,callee,function,percent --max-stack 40 > /handoff/perf.txt 2>&1 ) &
+fi
+echo "egress=$EG otlp=$OT" > /handoff/ready
+wait $BOXPID; sleep 3; echo "box exit=$?" >> /handoff/box.log
+cp $S/private/telemetry/records.jsonl /handoff/records.jsonl 2>/dev/null

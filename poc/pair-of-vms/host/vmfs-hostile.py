@@ -1,0 +1,257 @@
+#!/usr/bin/env python3
+"""POC: speak raw framed FUSE to Box's vmfs server, as a compromised agent kernel could.
+
+Usage: vmfs-hostile.py SOCKET [SERVED_ROOT [DIR_FDS]]
+
+The server mirrors absolute paths: WS (default /home/box/work) is the workspace's path in the mount.
+With RO and RW (the paths of a read-only and a writable grant root) and HIDDEN (a path whose parent
+is synthetic and which is not served), it also checks the grant gates.
+
+With SERVED_ROOT (the directory the server serves, on this machine), it also replaces a file on
+disk behind the server's back and checks that the old node is refused with ESTALE.
+"""
+import os, random, socket, struct, sys
+
+SOCK = sys.argv[1]
+ROOT = sys.argv[2] if len(sys.argv) > 2 else None
+# With DIR_FDS (the server's VMFS_DIR_FDS), it also walks past that many directories to force evictions.
+DIR_FDS = int(sys.argv[3]) if len(sys.argv) > 3 else None
+E = {0: "ok", 1: "EPERM", 2: "ENOENT", 9: "EBADF", 13: "EACCES", 21: "EISDIR", 22: "EINVAL",
+     20: "ENOTDIR", 38: "ENOSYS", 40: "ELOOP", 116: "ESTALE", 95: "EOPNOTSUPP"}
+uniq = [0]
+
+
+def conn():
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect(SOCK)
+    return s
+
+
+def recvn(s, n):
+    b = b""
+    while len(b) < n:
+        c = s.recv(n - len(b))
+        if not c:
+            raise EOFError
+        b += c
+    return b
+
+
+def call(s, opcode, nodeid, body=b"", cap=1 << 20, header_len=None):
+    uniq[0] += 1
+    hdr = struct.pack("<IIQQIIIHH", header_len or 40 + len(body), opcode, uniq[0], nodeid, 0, 0, 1, 0, 0)
+    req = hdr + body
+    s.sendall(struct.pack("<II", len(req), cap) + req)
+    (n,) = struct.unpack("<I", recvn(s, 4))
+    rep = recvn(s, n)
+    if n == 0:
+        return None, b""
+    _, err, _ = struct.unpack("<IiQ", rep[:16])
+    return -err, rep[16:]
+
+
+def init(s):
+    body = struct.pack("<IIII", 7, 31, 1 << 17, 0) + b"\0" * 48
+    return call(s, 26, 0, body)
+
+
+def lookup(s, parent, name):
+    err, rep = call(s, 1, parent, name + b"\0")
+    return err, (struct.unpack("<Q", rep[:8])[0] if err == 0 else None)
+
+
+def open_(s, node, flags=os.O_RDONLY):
+    err, rep = call(s, 14, node, struct.pack("<II", flags, 0))
+    return err, (struct.unpack("<Q", rep[:8])[0] if err == 0 else None)
+
+
+def read(s, node, fh):
+    return call(s, 15, node, struct.pack("<QQIIQII", fh, 0, 4096, 0, 0, 0, 0))[0]
+
+
+def write(s, node, fh, data):
+    return call(s, 16, node, struct.pack("<QQIIQII", fh, 0, len(data), 0, 0, 0, 0) + data)[0]
+
+
+results = []
+WS = os.environ.get("WS", "/home/box/work")
+RO, RW, HIDDEN = os.environ.get("RO"), os.environ.get("RW"), os.environ.get("HIDDEN")
+
+
+def walk(s, path):
+    node = 1
+    for part in path.strip("/").split("/"):
+        err, node = lookup(s, node, part.encode())
+        if err != 0:
+            return err, None
+    return 0, node
+
+
+def check(what, got, want):
+    ok = got == want
+    results.append(ok)
+    print(f"{'PASS' if ok else 'FAIL'}  {what:58} got {E.get(got, got)}, want {E.get(want, want)}")
+
+
+s = conn()
+check("INIT", init(s)[0], 0)
+err, W = walk(s, WS)
+check(f"LOOKUP {WS} through the synthetic tree", err, 0)
+check("OPEN the synthetic root as a file", open_(s, 1)[0], 13)
+check("MKDIR in the synthetic root", call(s, 9, 1, struct.pack("<II", 0o755, 0) + b"made\0")[0], 13)
+if HIDDEN:
+    parent, name = HIDDEN.rsplit("/", 1)
+    err, p = walk(s, parent)
+    check(f"LOOKUP unserved sibling {HIDDEN} in a synthetic directory", lookup(s, p, name.encode())[0] if err == 0 else err, 2)
+if RO:
+    err, ro = walk(s, RO)
+    check(f"LOOKUP read-only grant root {RO}", err, 0)
+    err, ro_file = lookup(s, ro, b"ro.txt")
+    check("OPEN a file under a read-only grant for reading", open_(s, ro_file)[0] if err == 0 else err, 0)
+    check("OPEN a file under a read-only grant for writing", open_(s, ro_file, os.O_WRONLY)[0] if err == 0 else err, 13)
+    check("CREATE under a read-only grant", call(s, 35, ro, struct.pack("<IIII", os.O_WRONLY | os.O_CREAT, 0o644, 0o22, 0) + b"new.txt\0")[0], 13)
+    check("LOOKUP '..' under a grant root (escape it)", lookup(s, ro, b"..")[0], 22)
+    check("LOOKUP 'a/../../x' under a grant root", lookup(s, ro, b"a/../../x")[0], 22)
+if RW:
+    err, rw = walk(s, RW)
+    check(f"LOOKUP writable grant root {RW}", err, 0)
+    err, rep = call(s, 35, rw, struct.pack("<IIII", os.O_WRONLY | os.O_CREAT, 0o644, 0o22, 0) + b"unasked.txt\0")
+    check("CREATE under a writable grant (no policy decision)", err, 0)
+    if err == 0:
+        node, fh = struct.unpack("<Q", rep[:8])[0], struct.unpack("<Q", rep[128:136])[0]
+        check("WRITE it", write(s, node, fh, b"granted"), 0)
+        check("UNLINK it", call(s, 10, rw, b"unasked.txt\0")[0], 0)
+err, readme = lookup(s, W, b"README.md")
+check("LOOKUP README.md", err, 0)
+check("LOOKUP '..' (escape the root)", lookup(s, W, b"..")[0], 22)
+check("LOOKUP '.'", lookup(s, W, b".")[0], 22)
+check("LOOKUP '../../etc' (slash in a name)", lookup(s, W, b"../../etc")[0], 22)
+check("LOOKUP '' (empty name)", lookup(s, W, b"")[0], 22)
+check("LOOKUP .env (policy forbids)", lookup(s, W, b".env")[0], 13)
+check("LOOKUP under a node never issued", lookup(s, 987654, b"x")[0], 116)
+check("GETATTR a node never issued", call(s, 3, 987654, struct.pack("<IIQ", 0, 0, 0))[0], 116)
+err, fh = open_(s, readme)
+check("OPEN README.md read-only", err, 0)
+check("READ with a handle never issued", read(s, readme, 424242), 9)
+check("WRITE through a read-only handle", write(s, readme, fh, b"pwned"), 9)
+check("OPEN the root directory as a file", open_(s, W)[0], 21)
+check("READDIRPLUS (never offered)", call(s, 44, W, struct.pack("<QQIIQII", 0, 0, 4096, 0, 0, 0, 0))[0], 38)
+check("LINK README.md -> hard.md", call(s, 13, W, struct.pack("<Q", readme) + b"hard.md\0")[0], 1)
+check("MKNOD a device", call(s, 8, W, struct.pack("<IIII", 0o20644, 0x0103, 0, 0) + b"null\0")[0], 1)
+setattr_uid = struct.pack("<IIQQQQQQIIIIIIII", 1 << 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+check("SETATTR uid (chown)", call(s, 4, readme, setattr_uid)[0], 1)
+check("RENAME2 with RENAME_EXCHANGE", call(s, 45, W, struct.pack("<QII", W, 2, 0) + b"README.md\0x\0")[0], 22)
+check("SYMLINK target /etc/shadow", call(s, 6, W, b"shadow\0/etc/shadow\0")[0], 1)
+check("SYMLINK target ../../../etc", call(s, 6, W, b"esc\0../../../etc\0")[0], 1)
+if ROOT:
+    # Links planted on disk. The entry itself is reachable and its text readable (no-follow), while
+    # opening or walking through an escaping link is refused.
+    for name, target in (("esc-link", "/etc/passwd"), ("esc-dir", "/etc"), ("in-link", "README.md")):
+        p = os.path.join(ROOT, name)
+        if os.path.lexists(p):
+            os.unlink(p)
+        os.symlink(target, p)
+    err, esc = lookup(s, W, b"esc-link")
+    check("LOOKUP an escaping link (the entry itself)", err, 0)
+    check("READLINK an escaping link returns its text", call(s, 5, esc) if err == 0 else (err, b""), (0, b"/etc/passwd"))
+    check("OPEN an escaping link (never followed)", open_(s, esc)[0] if err == 0 else err, 40)
+    err, escd = lookup(s, W, b"esc-dir")
+    check("LOOKUP an escaping link to /etc (the entry itself)", err, 0)
+    check("LOOKUP 'passwd' through it (walk refused)", lookup(s, escd, b"passwd")[0] if err == 0 else err, 13)
+    err, inl = lookup(s, W, b"in-link")
+    check("READLINK an intra-workspace link", call(s, 5, inl) if err == 0 else (err, b""), (0, b"README.md"))
+    check("UNLINK an escaping link (the link only)", call(s, 10, W, b"esc-link\0")[0], 0)
+    check("/etc/passwd is still there", os.path.exists("/etc/passwd"), True)
+    check("RENAME an intra-workspace link", call(s, 12, W, struct.pack("<Q", W) + b"in-link\0in-moved\0")[0], 0)
+    check("the moved link still names README.md", os.readlink(os.path.join(ROOT, "in-moved")), "README.md")
+    for name in ("esc-link", "esc-dir", "in-link", "in-moved"):
+        p = os.path.join(ROOT, name)
+        if os.path.lexists(p):
+            os.unlink(p)
+    swap = os.path.join(ROOT, "swap.txt")
+    with open(swap, "w") as f:
+        f.write("first")
+    err, old_node = lookup(s, W, b"swap.txt")
+    check("LOOKUP swap.txt", err, 0)
+    check("GETATTR swap.txt", call(s, 3, old_node, struct.pack("<IIQ", 0, 0, 0))[0], 0)
+    with open(swap + ".tmp", "w") as f:
+        f.write("second")
+    os.replace(swap + ".tmp", swap)  # a different inode now has the name
+    check("GETATTR the old node after the file was replaced on disk", call(s, 3, old_node, struct.pack("<IIQ", 0, 0, 0))[0], 116)
+    check("OPEN the old node after the file was replaced on disk", open_(s, old_node)[0], 116)
+    err, new_node = lookup(s, W, b"swap.txt")
+    check("LOOKUP swap.txt again gives a new node", (err, new_node != old_node), (0, True))
+    os.unlink(swap)
+if ROOT and DIR_FDS:
+    import shutil
+    def mkdir(parent, name):
+        err, rep = call(s, 9, parent, struct.pack("<II", 0o755, 0) + name + b"\0")
+        return err, (struct.unpack("<Q", rep[:8])[0] if err == 0 else None)
+    def getattr_(node):
+        return call(s, 3, node, struct.pack("<IIQ", 0, 0, 0))[0]
+    for leftover in ("deep", "sw", "sw-old"):
+        shutil.rmtree(os.path.join(ROOT, leftover), ignore_errors=True)
+    err, sw = mkdir(W, b"sw")
+    depth = DIR_FDS + 8
+    nodes, parent, ok = [], W, True
+    for i in range(depth):
+        err, parent = mkdir(parent if i else W, (b"deep" if i == 0 else b"d%d" % i))
+        ok = ok and err == 0
+        nodes.append(parent)
+    check(f"MKDIR a chain {depth} deep (past {DIR_FDS} held descriptors)", ok, True)
+    leaf_dir = os.path.join(ROOT, "deep", *[f"d{i}" for i in range(1, depth)])
+    with open(os.path.join(leaf_dir, "leaf.txt"), "w") as f:
+        f.write("leaf")
+    check("GETATTR every directory in the chain again (evicted ones reopen)", tuple(getattr_(n) for n in nodes), (0,) * depth)
+    err, leaf = lookup(s, nodes[-1], b"leaf.txt")
+    err2, fh = open_(s, leaf) if err == 0 else (err, None)
+    check("LOOKUP, OPEN, READ a file under the deepest directory", (err, err2, read(s, leaf, fh) if fh else None), (0, 0, 0))
+    check("GETATTR the first directory after the whole chain", getattr_(nodes[0]), 0)
+    os.rename(os.path.join(ROOT, "sw"), os.path.join(ROOT, "sw-old"))
+    os.mkdir(os.path.join(ROOT, "sw"))  # a different directory now has the evicted one's name
+    check("GETATTR an evicted directory swapped on disk", getattr_(sw), 116)
+    check("LOOKUP under an evicted directory swapped on disk", lookup(s, sw, b"x")[0], 116)
+    err, sw2 = lookup(s, W, b"sw")
+    check("LOOKUP sw again gives a new node", (err, sw2 != sw), (0, True))
+    for leftover in ("deep", "sw", "sw-old"):
+        shutil.rmtree(os.path.join(ROOT, leftover), ignore_errors=True)
+check("GETXATTR (no xattrs)", call(s, 22, readme, struct.pack("<II", 64, 0) + b"security.capability\0")[0], 38)
+# FORGET has no reply: the server answers with an empty frame.
+uniq[0] += 1
+hdr = struct.pack("<IIQQIIIHH", 48, 2, uniq[0], readme, 0, 0, 1, 0, 0) + struct.pack("<Q", 1 << 40)
+s.sendall(struct.pack("<II", len(hdr), 0) + hdr)
+(n,) = struct.unpack("<I", recvn(s, 4))
+check("FORGET gets an empty frame", n, 0)
+check("GETATTR README.md after FORGET (node gone)", call(s, 3, readme, struct.pack("<IIQ", 0, 0, 0))[0], 116)
+uniq[0] += 1
+hdr = struct.pack("<IIQQIIIHH", 48, 2, uniq[0], 1, 0, 0, 1, 0, 0) + struct.pack("<Q", 1 << 40)
+s.sendall(struct.pack("<II", len(hdr), 0) + hdr); recvn(s, 4)
+check("LOOKUP under the root after FORGET(root)", lookup(s, W, b"README.md")[0], 0)
+check("FUSE header len lies (says 4096, frame is 50): no reply, guest sees EIO", call(s, 1, W, b"README.md\0", header_len=4096)[0], None)
+s.close()
+
+# Framing attacks end the session; the server keeps accepting.
+s = conn()
+s.sendall(struct.pack("<II", 64 << 20, 4096))
+try:
+    s.settimeout(3); got = s.recv(4)
+    check("oversized frame closes the session", got, b"")
+except Exception as e:
+    check("oversized frame closes the session", str(e), "")
+s = conn(); s.sendall(struct.pack("<II", 100, 4096) + b"\0" * 50); s.close()
+random.seed(7)
+s = conn(); init(s)
+crashed = 0
+for i in range(3000):
+    body = os.urandom(random.randint(0, 200))
+    op = random.randint(0, 60)
+    try:
+        call(s, op, random.choice([0, 1, 2, 3, 2**64 - 1]), body)
+    except (EOFError, BrokenPipeError, ConnectionResetError):
+        crashed += 1
+        s = conn(); init(s)
+print(f"info  3000 random requests: {crashed} sessions ended by the server")
+s = conn(); init(s)
+err, W = walk(s, WS)
+check("after all of it, a fresh session still serves README.md", lookup(s, W, b"README.md")[0] if err == 0 else err, 0)
+print(f"{sum(results)}/{len(results)} checks passed")

@@ -123,17 +123,19 @@ impl ShellSpec {
         )?))
     }
 
-    pub(super) fn build_on(
+    /// The policy decision and reach floor every Box-mediated filesystem effect passes through.
+    pub(super) fn interceptor(
         &self,
-        backend: Arc<Filesystem>,
         recorder: &Arc<DecisionRecorder>,
-    ) -> io::Result<HostedShell> {
+        gate: &'static str,
+    ) -> Arc<dyn EffectInterceptor> {
         // Two interceptors, one above the other. PolicyEngine decides first; the reachable set is a
         // deny-only floor **beneath** it, so no `permit` can open a path outside the agent's home
-        let interceptor = ReachFloor::over(
+        ReachFloor::over(
             Arc::clone(&self.reach),
             Arc::clone(recorder),
             self.host_spawner.clone(),
+            gate,
             // **Reporting under the operator home, so a rule reads `~/<relative>`.** A policy is
             // checked into the operator's repository and has to hold in every clone; a host path
             match self.reach.reported_home() {
@@ -153,7 +155,15 @@ impl ShellSpec {
                     self.spawn_credentials.clone(),
                 ),
             },
-        );
+        )
+    }
+
+    pub(super) fn build_on(
+        &self,
+        backend: Arc<Filesystem>,
+        recorder: &Arc<DecisionRecorder>,
+    ) -> io::Result<HostedShell> {
+        let interceptor = self.interceptor(recorder, "shell-policy");
         verify_direct_binds(&backend, &self.reach.shell_binds())?;
         let correlation = recorder.request_context();
         let mut kernel =
@@ -299,6 +309,8 @@ fn verify_direct_binds(filesystem: &Filesystem, declared: &[(&str, &str)]) -> io
 /// The reachable set, as a deny-only floor over the Shell's own admission seam.
 struct ReachFloor {
     host_spawner: Option<crate::run::hosted::ToolSpawner>,
+    /// The gate a policy decision is recorded under.
+    gate: &'static str,
     reach: Arc<Reach>,
     inner: Arc<dyn EffectInterceptor>,
     recorder: Arc<DecisionRecorder>,
@@ -309,10 +321,12 @@ impl ReachFloor {
         reach: Arc<Reach>,
         recorder: Arc<DecisionRecorder>,
         host_spawner: Option<crate::run::hosted::ToolSpawner>,
+        gate: &'static str,
         inner: Arc<dyn EffectInterceptor>,
     ) -> Arc<dyn EffectInterceptor> {
         Arc::new(Self {
             host_spawner,
+            gate,
             reach,
             inner,
             recorder,
@@ -325,6 +339,9 @@ impl ReachFloor {
             // No path, so nothing for this floor to confine. What a command *does* arrives
             // here again as one filesystem attempt per effect.
             EffectAttempt::ShellRun { .. } | EffectAttempt::ShellSpawn { .. } => Ok(()),
+            EffectAttempt::Filesystem { path, operation } if acts_on_the_entry(*operation) => {
+                self.approve_entry(path, mutates(*operation))
+            }
             EffectAttempt::Filesystem { path, operation } => {
                 self.approve_one(path, mutates(*operation))
             }
@@ -333,9 +350,10 @@ impl ReachFloor {
                 to,
                 operation,
             } => match operation {
+                // A rename moves the entries themselves; neither end follows a final link.
                 box_shell::FsPairOperation::Rename { .. } => self
-                    .approve_one(from, true)
-                    .and_then(|()| self.approve_one(to, true)),
+                    .approve_entry(from, true)
+                    .and_then(|()| self.approve_entry(to, true)),
                 box_shell::FsPairOperation::Symlink => self
                     .approve_one(from, false)
                     .and_then(|()| self.approve_one(to, true)),
@@ -362,6 +380,31 @@ impl ReachFloor {
         };
         approved.map(|_approved| ())
     }
+
+    /// PROTOTYPE: approve one directory entry without following its final component.
+    fn approve_entry(&self, named: &str, mutates: bool) -> Result<(), Refused> {
+        let named = Path::new(named);
+        if !self.reach.names_a_host_path(named) {
+            return Ok(());
+        }
+        self.reach
+            .approve_entry(named, &named.to_string_lossy(), mutates)
+            .map(|_approved| ())
+    }
+}
+
+/// Whether an operation acts on a directory entry itself rather than on what it resolves to.
+///
+/// Each of these acts with a no-follow call on the pinned parent, so the entry judged is the one
+/// the effect touches.
+fn acts_on_the_entry(operation: FsOperation) -> bool {
+    matches!(
+        operation,
+        FsOperation::ReadMetadata {
+            follow_symlinks: false
+        } | FsOperation::ReadLink
+            | FsOperation::RemoveFile
+    )
 }
 
 fn is_metadata_read(effect: &EffectAttempt<'_>) -> bool {
@@ -469,7 +512,7 @@ fn fs_action(operation: FsOperation) -> &'static str {
     }
 }
 
-fn reported_path(path: &str, home: Option<&Path>) -> String {
+pub(super) fn reported_path(path: &str, home: Option<&Path>) -> String {
     // The policy crate spells the path, so the record names what the rule saw.
     match home {
         Some(home) => policy::reported_under(Path::new(path), home),
@@ -593,7 +636,7 @@ impl EffectInterceptor for ReachFloor {
                             EffectiveDecision::gate_deny(
                                 subject.action,
                                 subject.resource,
-                                "shell-policy",
+                                self.gate,
                                 error.to_string(),
                                 determined.as_ref(),
                             )
@@ -610,7 +653,7 @@ impl EffectInterceptor for ReachFloor {
                             EffectiveDecision::gate_permit(
                                 subject.action,
                                 subject.resource,
-                                "shell-policy",
+                                self.gate,
                                 determined.as_ref(),
                             )
                             .about(subject.reported),
@@ -960,6 +1003,7 @@ mod tests {
     fn floor(reach: Arc<Reach>) -> ReachFloor {
         let policy = Arc::new(open_policy(Vec::<Policy>::new()));
         ReachFloor {
+            gate: "shell-policy",
             host_spawner: None,
             reach,
             inner: ShellPolicyInterceptor::into_handle(
@@ -983,6 +1027,7 @@ mod tests {
         let recorder = DecisionRecorder::discarding();
         (
             ReachFloor {
+                gate: "shell-policy",
                 host_spawner: None,
                 reach,
                 inner: ShellPolicyInterceptor::into_handle(
@@ -1102,6 +1147,61 @@ mod tests {
 
     /// The Shell had no canonicity check, and now has the same one Monty has.
     #[cfg(unix)]
+    /// PROTOTYPE: **an effect on a link itself is judged on the link**, while reading through it
+    /// is still judged on its spelling and refused.
+    #[cfg(unix)]
+    #[test]
+    fn the_floor_judges_an_effect_on_a_link_itself_on_the_link() {
+        let (root, reach) = fixture();
+        let resolved = root.path().canonicalize().expect("the root resolves");
+        std::fs::write(resolved.join("home/.env"), "SECRET=1").expect("a secret in the home");
+        std::fs::create_dir(resolved.join("home/public")).expect("a public directory");
+        std::os::unix::fs::symlink("../.env", resolved.join("home/public/x"))
+            .expect("an intra-home link");
+
+        let floor = floor(reach);
+        let link = resolved.join("home/public/x").display().to_string();
+        let moved = resolved.join("home/public/y").display().to_string();
+        for operation in [
+            box_shell::FsOperation::ReadMetadata {
+                follow_symlinks: false,
+            },
+            box_shell::FsOperation::ReadLink,
+            box_shell::FsOperation::RemoveFile,
+        ] {
+            floor
+                .approve(&EffectAttempt::Filesystem {
+                    path: &link,
+                    operation,
+                })
+                .unwrap_or_else(|refusal| panic!("{operation:?} acts on the link: {refusal}"));
+        }
+        floor
+            .approve(&EffectAttempt::FilesystemPair {
+                from: &link,
+                to: &moved,
+                operation: box_shell::FsPairOperation::Rename {
+                    destination_exists: false,
+                    destination_is_dir: false,
+                },
+            })
+            .expect("renaming the link moves the link");
+
+        for operation in [
+            box_shell::FsOperation::ReadContent,
+            box_shell::FsOperation::ReadMetadata {
+                follow_symlinks: true,
+            },
+        ] {
+            floor
+                .approve(&EffectAttempt::Filesystem {
+                    path: &link,
+                    operation,
+                })
+                .expect_err("reading through the link is still judged on its spelling");
+        }
+    }
+
     #[test]
     fn the_floor_refuses_a_symlink_leading_out_of_the_reachable_set() {
         let (root, reach) = fixture();
@@ -1196,6 +1296,7 @@ mod tests {
         );
         let recorder = DecisionRecorder::discarding();
         let floor = ReachFloor {
+            gate: "shell-policy",
             host_spawner: None,
             reach,
             inner: ShellPolicyInterceptor::into_handle_reporting_under(
@@ -1269,6 +1370,7 @@ mod tests {
             .to_string(),
         }]));
         let floor = ReachFloor {
+            gate: "shell-policy",
             host_spawner: None,
             reach,
             inner: ShellPolicyInterceptor::into_handle_reporting_under(
@@ -1341,6 +1443,7 @@ mod tests {
             ),
         }]));
         ReachFloor {
+            gate: "shell-policy",
             host_spawner: None,
             reach,
             inner: ShellPolicyInterceptor::into_handle_reporting_under(

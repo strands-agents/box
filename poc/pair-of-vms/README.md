@@ -1,0 +1,24 @@
+# PROTOTYPE: Box as a pair of VMs, with a policy-mediated virtio-fs
+
+Throwaway prototype material, not product code. The question it answers: can the agent run in one
+libkrun VM and Box's trusted process in another, with a thin host, while the agent's own file
+syscalls still reach the workspace only through Box's policy?
+
+| Piece | Where |
+|---|---|
+| vmfs, the FUSE server inside Box, plus the reach floor's no-follow mode for symlinks | `crates/box/src/run/broker/vmfs/`, `reach.rs`, `shell.rs` on this branch |
+| libkrun's virtio-fs forward backend (`krun_add_virtiofs_forward`) | `libkrun-forward.patch`, against libkrun 1.19.8 |
+| VM launcher, VM init and run scripts | `krun-launch.c`, `host/`, `agent-vm/`, `policy-vm/`, `macos/` |
+| Test suites | `host/vmfs-hostile.py` (raw FUSE frames), `agent-vm/vmfs.sh`, `agent-vm/coherence.sh`, `workload/` |
+| The libkrun vhost-user-fs check | `vhost-user-fs/` |
+| Findings | `REPORT.md` (the pair of VMs), `REPORT-vmfs.md`, `REPORT-vmfs-workload.md`, `REPORT-vmfs-macos.md`, `REPORT-vhost-user-fs.md` |
+| Step-through diagram | `fs-path.html` |
+
+Notes:
+
+- The reports cite the prototype's original commit hashes. On this branch those commits are
+  squashed into one.
+- Run logs, decision logs and agent transcripts are not included, so references to `results/`
+  directories point at files that were not published.
+- Box reads `STRANDS_BOX_VMFS` (`vsock:<port>:<root>` or `unix:<path>:<root>`) as a prototype
+  switch; there is no `box.toml` surface yet.

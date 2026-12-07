@@ -4447,3 +4447,86 @@ fn the_shell_refuses_to_change_host_trust_under_a_permissive_policy() {
         "fine"
     );
 }
+
+/// PROTOTYPE: **Shell acts on a link itself, and reading through it stays refused.**
+///
+/// `test -L`, `readlink`, `mv`, and `rm` name the link and act on it without following it, while
+/// `cat` through `public/x -> ../.env` is still judged on the secret a rule forbids. Removing a link into the
+/// box's own authority removes only the link, and `rm -r` of a link to a directory never recurses
+/// into the target.
+#[test]
+fn shell_acts_on_an_intra_workspace_link_itself_and_never_reads_through_it() {
+    if !fixture::namespace_launcher_is_usable() {
+        println!("skipping: this platform has no usable containment backend");
+        return;
+    }
+    // Everything is permitted except reading the secret by its own name, so only canonicity and
+    // policy stand between `public/x` and `.env`.
+    const NO_SECRET: &str = r#"
+permit(principal == Box::Agent::"self", action == Box::Action::"shell:exec", resource);
+permit(principal, action == Box::Action::"fs:read", resource);
+forbid(principal, action == Box::Action::"fs:read", resource)
+when { context.input.path like "*/.env" };
+permit(principal, action == Box::Action::"fs:write", resource);
+permit(principal, action == Box::Action::"fs:delete", resource);
+permit(principal, action == Box::Action::"fs:move", resource);
+"#;
+    let box_ = box_under(NO_SECRET, "link-entries");
+    let workspace = box_.workspace();
+    let policy = workspace.join(".strands-box/policy.dw");
+    let policy_before = std::fs::read(&policy).expect("the loaded policy");
+    std::fs::write(workspace.join(".env"), "SECRET=1\n").expect("a secret");
+    std::fs::create_dir(workspace.join("public")).expect("a public directory");
+    std::os::unix::fs::symlink("../.env", workspace.join("public/x")).expect("link x");
+    std::os::unix::fs::symlink("../.env", workspace.join("public/y")).expect("link y");
+    std::fs::create_dir(workspace.join("target")).expect("a target directory");
+    std::fs::write(workspace.join("target/keep.txt"), "keep\n").expect("a file to keep");
+    std::os::unix::fs::symlink("target", workspace.join("dl")).expect("a link to a directory");
+    std::os::unix::fs::symlink(".strands-box/policy.dw", workspace.join("authority"))
+        .expect("a link to the box's authority");
+
+    let output = box_.bash(
+        r#"zsh -lc "test -L public/x"; printf 'lstat=%s\n' "$?"
+           printf 'readlink='; zsh -lc "readlink public/x"
+           zsh -lc "cat public/x"; printf 'cat=%s\n' "$?"
+           zsh -lc "mv public/y public/z"; printf 'mv=%s\n' "$?"
+           zsh -lc "rm public/x"; printf 'rm=%s\n' "$?"
+           zsh -lc "rm -r dl"; printf 'rmr=%s\n' "$?"
+           zsh -lc "rm authority"; printf 'rmauth=%s\n' "$?""#,
+    );
+    let seen = stdout(&output);
+    for expected in [
+        "lstat=0",
+        "readlink=../.env",
+        "mv=0",
+        "rm=0",
+        "rmr=0",
+        "rmauth=0",
+    ] {
+        assert!(
+            seen.contains(expected),
+            "{expected}: {seen}\n{}",
+            stderr(&output)
+        );
+    }
+    assert!(!seen.contains("SECRET"), "read through a link: {seen}");
+    assert!(!seen.contains("cat=0"), "read through a link: {seen}");
+
+    let gone = |name: &str| std::fs::symlink_metadata(workspace.join(name)).is_err();
+    assert!(gone("public/x") && gone("public/y") && gone("dl") && gone("authority"));
+    assert_eq!(
+        std::fs::read_link(workspace.join("public/z")).expect("the moved link"),
+        std::path::Path::new("../.env"),
+        "mv moved the link, not its target"
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace.join(".env")).unwrap(),
+        "SECRET=1\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("target/keep.txt")).unwrap(),
+        "keep\n",
+        "rm -r of a link must not recurse into its target"
+    );
+    assert_eq!(std::fs::read(&policy).expect("the policy"), policy_before);
+}

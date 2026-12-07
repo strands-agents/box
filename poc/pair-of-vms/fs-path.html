@@ -1,0 +1,392 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Box pair of VMs — prototype</title>
+<base target="_blank">
+<style>
+  :root {
+    --paper: oklch(96% 0.012 95); --paper-2: oklch(91% 0.014 95);
+    --ink: oklch(24% 0.025 255); --mute: oklch(55% 0.015 255);
+    --red: oklch(54% 0.19 28); --red-bg: oklch(54% 0.19 28 / 0.10);
+    --serif: "Charter", "Iowan Old Style", Cambria, Georgia, serif;
+    --mono: "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --paper: oklch(20% 0.015 255); --paper-2: oklch(26% 0.017 255); --ink: oklch(92% 0.01 95);
+            --mute: oklch(66% 0.012 95); --red: oklch(70% 0.17 30); --red-bg: oklch(70% 0.17 30 / 0.14); }
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--paper); color: var(--ink); }
+  body { min-height: 100dvh; font: 1rem/1.5 var(--serif); display: flex; flex-direction: column; }
+  main { flex: 1; width: 100%; padding: clamp(0.75rem, 2.5vw, 2rem); display: flex; flex-direction: column; gap: 0.75rem; }
+  h1 { font-size: clamp(1.3rem, 1rem + 1.4vw, 2rem); margin: 0; }
+  .sub { margin: 0; color: var(--mute); }
+  .sub code { font-family: var(--mono); font-size: 0.9em; color: var(--ink); }
+  .bar { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; }
+  [role="tablist"] { display: flex; flex-wrap: wrap; border: 1px solid var(--ink); }
+  [role="tab"], .ctl { font: 600 0.88rem var(--mono); color: var(--ink); background: var(--paper); border: 0; padding: 0.5rem 0.8rem; cursor: pointer; }
+  [role="tab"] + [role="tab"] { border-left: 1px solid var(--ink); }
+  [role="tab"][aria-selected="true"] { background: var(--ink); color: var(--paper); }
+  .ctl { border: 1px solid var(--ink); }
+  button:focus-visible { outline: 2px solid var(--red); outline-offset: 2px; }
+  .stage { flex: 1; min-height: 0; display: flex; }
+  svg { width: 100%; height: auto; max-height: calc(100dvh - 12rem); }
+  .caption { font: 1.05rem/1.4 var(--serif); min-height: 2.8em; margin: 0; }
+  .caption b { font-family: var(--mono); font-size: 0.85em; margin-right: 0.4em; }
+  .verdict { font: 600 0.9rem var(--mono); }
+  .verdict .bad { color: var(--red); }
+
+  /* SVG styling */
+  .vm { fill: var(--paper-2); stroke: var(--ink); stroke-width: 2; }
+  .host { fill: var(--paper-2); stroke: var(--ink); stroke-width: 2; stroke-dasharray: 8 5; }
+  .vmm { fill: none; stroke: var(--ink); stroke-width: 1.2; }
+  .box { fill: var(--paper); stroke: var(--ink); stroke-width: 1.5; }
+  .box.new { stroke: var(--red); stroke-dasharray: 5 4; stroke-width: 2; }
+  .lbl { font: 700 15px var(--serif); fill: var(--ink); }
+  .lbl.s { font-size: 13.5px; }
+  .small { font: 12px var(--mono); fill: var(--mute); }
+  .newtag { font: 700 11px var(--mono); fill: var(--red); text-anchor: end; }
+  .arrow { stroke: var(--ink); stroke-width: 2.2; fill: none; }
+  .arrow.back { stroke-dasharray: 6 4; }
+  .alabel { font: 600 12.5px var(--mono); fill: var(--ink); paint-order: stroke; stroke: var(--paper-2); stroke-width: 5px; stroke-linejoin: round; }
+  .end { text-anchor: end; }
+  .badge rect { stroke-width: 2; } .badge text { font: 800 14px var(--mono); text-anchor: middle; dominant-baseline: central; }
+  .allow rect { fill: var(--paper); stroke: var(--ink); } .allow text { fill: var(--ink); }
+  .bad rect { fill: var(--red-bg); stroke: var(--red); } .bad text { fill: var(--red); }
+  .arrow.red { stroke: var(--red); } .alabel.red { fill: var(--red); }
+  .tiny { font: 11px var(--mono); fill: var(--ink); }
+  .el { transition: opacity 150ms linear; }
+  .off { opacity: 0.18; }
+  .hide { display: none; }
+  @media (prefers-reduced-motion: reduce) { .el { transition: none; } }
+</style>
+</head>
+<body>
+<main>
+  <h1>How requests move through the pair of VMs</h1>
+  <p class="sub">The prototype on one host: Claude Code in one libkrun VM, Box in another. Dashed red = new in this prototype.</p>
+
+  <div class="bar">
+    <div role="tablist" aria-label="Request">
+      <button role="tab" aria-controls="fs" aria-selected="true">file syscall</button>
+      <button role="tab" aria-controls="shell" aria-selected="false" tabindex="-1">shell command</button>
+      <button role="tab" aria-controls="net" aria-selected="false" tabindex="-1">network call</button>
+      <button role="tab" aria-controls="sym" aria-selected="false" tabindex="-1">symlink</button>
+    </div>
+    <button class="ctl" type="button" data-act="prev">◀</button>
+    <button class="ctl" type="button" data-act="next">next ▶</button>
+    <button class="ctl" type="button" data-act="all">all</button>
+  </div>
+
+  <div class="stage">
+  <svg viewBox="0 0 1000 730" role="img" aria-labelledby="cap">
+    <defs>
+      <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--ink)"></path></marker>
+      <marker id="ahr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--red)"></path></marker>
+    </defs>
+
+    <!-- ===== Agent VM ===== -->
+    <rect class="vm" x="30" y="20" width="430" height="420" rx="6"></rect>
+    <text class="lbl" x="48" y="46">Agent VM</text>
+    <rect class="box" x="60" y="64" width="370" height="60" rx="4"></rect>
+    <text class="lbl" x="80" y="90">Claude Code</text><text class="small" x="80" y="110">Read · Edit · Bash · model calls</text>
+    <rect class="box" x="60" y="296" width="370" height="84" rx="4"></rect>
+    <text class="lbl" x="80" y="324">Guest kernel</text>
+    <text class="small" x="80" y="346">~/work = virtio-fs mount</text><text class="small" x="80" y="364">vsock</text>
+
+    <!-- ===== Trusted VM ===== -->
+    <rect class="vm" x="540" y="20" width="430" height="420" rx="6"></rect>
+    <text class="lbl" x="558" y="46">TCB VM</text>
+    <g data-show="fs shell net">
+      <rect class="box" x="570" y="64" width="370" height="60" rx="4"></rect>
+      <text class="lbl" x="590" y="90">Box policy engine</text><text class="small" x="590" y="110">Dogwood · one history · decision log</text>
+    </g>
+    <g data-show="sym">
+      <rect class="box" x="570" y="64" width="190" height="60" rx="4"/>
+      <text class="lbl" x="586" y="90">Reach floor</text><text class="small" x="586" y="110">real path?</text>
+      <rect class="box" x="780" y="64" width="160" height="60" rx="4"/>
+      <text class="lbl" x="796" y="90">Policy</text><text class="small" x="796" y="110">Dogwood</text>
+    </g>
+    <rect class="box" x="570" y="170" width="110" height="64" rx="4"></rect>
+    <text class="lbl s" x="584" y="198">Shell</text><text class="small" x="584" y="218">Box's bash</text>
+    <rect class="box" x="700" y="170" width="110" height="64" rx="4"></rect>
+    <text class="lbl s" x="714" y="198">Gateway</text><text class="small" x="714" y="218">real creds</text>
+    <rect class="box new" x="830" y="170" width="110" height="64" rx="4"></rect>
+    <text class="lbl s" x="844" y="198">vmfs</text><text class="small" x="844" y="218">FUSE → fd</text><text class="newtag" x="934" y="184">new</text>
+    <rect class="box" x="570" y="296" width="175" height="84" rx="4"></rect>
+    <text class="lbl" x="586" y="324">Guest kernel</text><text class="small" x="586" y="346">vsock · virtio-net</text>
+    <rect class="box" x="765" y="296" width="175" height="84" rx="4"></rect>
+    <text class="lbl" x="781" y="324">Workspace</text><text class="small" x="781" y="346" data-show="fs shell net">~/work</text>
+    <g data-show="sym">
+      <text class="tiny" x="779" y="346">node_modules/.bin/jest</text>
+      <text class="tiny" x="779" y="364">  → ../jest/bin/jest.js</text>
+    </g>
+
+    <!-- ===== Host ===== -->
+    <rect class="host" x="30" y="470" width="940" height="200" rx="6"></rect>
+    <text class="lbl" x="410" y="494">Host</text><text class="small" x="458" y="494">thin · copies bytes</text>
+    <rect class="vmm" x="60" y="505" width="330" height="140" rx="4"></rect>
+    <text class="lbl s" x="76" y="530">Agent VMM</text><text class="small" x="182" y="530">libkrun</text>
+    <rect class="box new" x="75" y="560" width="175" height="70" rx="4"></rect>
+    <text class="lbl s" x="89" y="588">virtio-fs</text><text class="lbl s" x="89" y="606">forwarder</text><text class="newtag" x="244" y="574">new</text>
+    <rect class="box" x="265" y="560" width="110" height="70" rx="4"></rect>
+    <text class="lbl s" x="281" y="600">vsock</text>
+    <rect class="box" x="410" y="560" width="180" height="70" rx="4"></rect>
+    <text class="lbl s" x="426" y="588">Unix sockets</text><text class="small" x="426" y="610">/tmp/pair/*.sock</text>
+    <rect class="vmm" x="610" y="505" width="230" height="140" rx="4"></rect>
+    <text class="lbl s" x="626" y="530">TCB VMM</text><text class="small" x="744" y="530">libkrun</text>
+    <rect class="box" x="625" y="560" width="95" height="70" rx="4"></rect>
+    <text class="lbl s" x="641" y="600">vsock</text>
+    <text class="small" x="907" y="718" style="text-anchor:middle;fill:var(--ink)">internet · Bedrock</text>
+
+    <!-- ===== fs: Claude's Read opens README.md ===== -->
+    <g class="el step" data-sc="fs" data-step="1">
+      <path class="arrow" d="M245 124 V292" marker-end="url(#ah)"></path>
+      <text class="alabel" x="252" y="152">open(README.md)</text>
+    </g>
+    <g class="el step" data-sc="fs" data-step="2">
+      <path class="arrow" d="M160 380 V556" marker-end="url(#ah)"></path>
+      <text class="alabel" x="170" y="420">FUSE LOOKUP · OPEN</text>
+    </g>
+    <g class="el step" data-sc="fs" data-step="3">
+      <path class="arrow" d="M162 630 V658 H500 V634" marker-end="url(#ah)"></path>
+      <text class="alabel" x="508" y="650">raw bytes</text>
+    </g>
+    <g class="el step" data-sc="fs" data-step="4">
+      <path class="arrow" d="M590 595 H621" marker-end="url(#ah)"></path>
+      <text class="alabel" x="426" y="552">vsock port 1028</text>
+    </g>
+    <g class="el step" data-sc="fs" data-step="5">
+      <path class="arrow" d="M672 556 V384" marker-end="url(#ah)"></path>
+      <path class="arrow" d="M700 296 V262 H860 V238" marker-end="url(#ah)"></path>
+      <text class="alabel" x="680" y="460">host CID only</text>
+    </g>
+    <g class="el step" data-sc="fs" data-step="6">
+      <path class="arrow" d="M885 170 V128" marker-end="url(#ah)"></path>
+      <text class="alabel end" x="878" y="152">read ~/work/README.md?</text>
+    </g>
+    <g class="el step badge allow" data-sc="fs" data-step="7">
+      <rect x="858" y="79" width="72" height="30" rx="3"></rect><text x="894" y="94">ALLOW</text>
+    </g>
+    <g class="el step" data-sc="fs" data-step="8">
+      <path class="arrow" d="M910 234 V292" marker-end="url(#ah)"></path>
+      <text class="alabel end" x="904" y="284">held fd</text>
+    </g>
+    <g class="el step" data-sc="fs" data-step="9">
+      <path class="arrow back" d="M60 338 H44 V94 H56" marker-end="url(#ah)"></path>
+      <text class="alabel" x="64" y="152">contents</text>
+    </g>
+
+    <!-- ===== shell: Bash runs cat README.md ===== -->
+    <g class="el step" data-sc="shell" data-step="1">
+      <path class="arrow" d="M148 124 V166" marker-end="url(#ah)"></path>
+      <text class="alabel" x="156" y="152">Bash: cat README.md</text>
+    </g>
+    <g class="el step" data-sc="shell" data-step="2">
+      <path class="arrow" d="M148 234 V292" marker-end="url(#ah)"></path>
+      <text class="alabel" x="156" y="268">box.sock</text>
+    </g>
+    <g class="el step" data-sc="shell" data-step="3">
+      <path class="arrow" d="M320 380 V556" marker-end="url(#ah)"></path>
+      <text class="alabel" x="328" y="420">vsock 1024</text>
+    </g>
+    <g class="el step" data-sc="shell" data-step="4">
+      <path class="arrow" d="M375 595 H406" marker-end="url(#ah)"></path>
+      <path class="arrow" d="M590 595 H621" marker-end="url(#ah)"></path>
+      <text class="alabel" x="426" y="552">relayed</text>
+    </g>
+    <g class="el step" data-sc="shell" data-step="5">
+      <path class="arrow" d="M672 556 V384" marker-end="url(#ah)"></path>
+      <path class="arrow" d="M625 296 V238" marker-end="url(#ah)"></path>
+    </g>
+    <g class="el step" data-sc="shell" data-step="6">
+      <path class="arrow" d="M625 170 V128" marker-end="url(#ah)"></path>
+      <text class="alabel" x="633" y="152">exec cat? read README.md?</text>
+    </g>
+    <g class="el step badge allow" data-sc="shell" data-step="7">
+      <rect x="858" y="79" width="72" height="30" rx="3"></rect><text x="894" y="94">ALLOW</text>
+    </g>
+    <g class="el step" data-sc="shell" data-step="8">
+      <path class="arrow" d="M660 234 V264 H800 V292" marker-end="url(#ah)"></path>
+      <text class="alabel" x="690" y="284">reads</text>
+    </g>
+    <g class="el step" data-sc="shell" data-step="9">
+      <path class="arrow back" d="M60 202 H44 V94 H56" marker-end="url(#ah)"></path>
+      <text class="alabel" x="64" y="152">stdout</text>
+    </g>
+
+    <!-- ===== net: a model call to Bedrock ===== -->
+    <g class="el step" data-sc="net" data-step="1">
+      <path class="arrow" d="M342 124 V166" marker-end="url(#ah)"></path>
+      <text class="alabel end" x="334" y="152">HTTPS</text>
+    </g>
+    <g class="el step" data-sc="net" data-step="2">
+      <path class="arrow" d="M342 234 V292" marker-end="url(#ah)"></path>
+    </g>
+    <g class="el step" data-sc="net" data-step="3">
+      <path class="arrow" d="M320 380 V556" marker-end="url(#ah)"></path>
+      <text class="alabel" x="328" y="420">vsock 1025</text>
+    </g>
+    <g class="el step" data-sc="net" data-step="4">
+      <path class="arrow" d="M375 595 H406" marker-end="url(#ah)"></path>
+      <path class="arrow" d="M590 595 H621" marker-end="url(#ah)"></path>
+      <text class="alabel" x="426" y="552">relayed</text>
+    </g>
+    <g class="el step" data-sc="net" data-step="5">
+      <path class="arrow" d="M672 556 V384" marker-end="url(#ah)"></path>
+      <path class="arrow" d="M720 296 V238" marker-end="url(#ah)"></path>
+    </g>
+    <g class="el step" data-sc="net" data-step="6">
+      <path class="arrow" d="M755 170 V128" marker-end="url(#ah)"></path>
+      <text class="alabel" x="763" y="152">POST bedrock-runtime?</text>
+    </g>
+    <g class="el step badge allow" data-sc="net" data-step="7">
+      <rect x="858" y="79" width="72" height="30" rx="3"></rect><text x="894" y="94">ALLOW</text>
+      <text class="alabel" x="818" y="256" style="stroke:var(--paper-2)">phantom → real key</text>
+    </g>
+    <g class="el step" data-sc="net" data-step="8">
+      <path class="arrow" d="M740 234 V292" marker-end="url(#ah)"></path>
+      <path class="arrow" d="M735 380 V556" marker-end="url(#ah)"></path>
+      <path class="arrow" d="M825 595 H856" marker-end="url(#ah)"></path>
+      <path class="arrow" d="M907 645 V700" marker-end="url(#ah)"></path>
+      <text class="alabel" x="745" y="460">TLS · real key</text>
+    </g>
+    <g class="el step" data-sc="net" data-step="9">
+      <path class="arrow back" d="M430 202 H446 V94 H434" marker-end="url(#ah)"></path>
+      <text class="alabel end" x="428" y="152">response</text>
+    </g>
+    <!-- ===== sym: Claude reads a symlink npm created ===== -->
+    <g class="el step" data-sc="sym" data-step="1">
+      <path class="arrow" d="M245 124 V292" marker-end="url(#ah)"/>
+      <text class="alabel" x="252" y="152">open(.bin/jest)</text>
+    </g>
+    <g class="el step" data-sc="sym" data-step="2">
+      <path class="arrow" d="M160 380 V556" marker-end="url(#ah)"/>
+      <path class="arrow" d="M162 630 V658 H500 V634" marker-end="url(#ah)"/>
+      <path class="arrow" d="M590 595 H621" marker-end="url(#ah)"/>
+      <path class="arrow" d="M672 556 V384" marker-end="url(#ah)"/>
+      <path class="arrow" d="M700 296 V262 H860 V238" marker-end="url(#ah)"/>
+      <text class="alabel" x="170" y="420">LOOKUP "jest" in .bin</text>
+    </g>
+    <g class="el step" data-sc="sym" data-step="3">
+      <path class="arrow" d="M885 170 V128" marker-end="url(#ah)"/>
+      <text class="alabel end" x="878" y="152">metadata of .bin/jest?</text>
+    </g>
+    <g class="el step badge allow" data-sc="sym" data-step="4">
+      <rect x="860" y="79" width="72" height="30" rx="3"/><text x="896" y="94">ALLOW</text>
+    </g>
+    <g class="el step" data-sc="sym" data-step="5">
+      <path class="arrow" d="M780 94 H764" marker-end="url(#ah)"/>
+    </g>
+    <g class="el step" data-sc="sym" data-step="6">
+      <path class="arrow" d="M640 124 V136 H956 V338 H944" marker-end="url(#ah)"/>
+      <text class="alabel end" x="948" y="286">canonicalize: follow the link</text>
+    </g>
+    <g class="el step" data-sc="sym" data-step="7">
+      <text class="alabel red end" x="955" y="404">real path: …/jest/bin/jest.js</text>
+      <text class="alabel red end" x="955" y="424">≠ the path policy judged</text>
+    </g>
+    <g class="el step badge bad" data-sc="sym" data-step="8">
+      <rect x="690" y="79" width="62" height="30" rx="3"/><text x="721" y="94">DENY</text>
+    </g>
+    <g class="el step" data-sc="sym" data-step="9">
+      <path class="arrow back red" d="M60 338 H44 V94 H56" marker-end="url(#ahr)"/>
+      <text class="alabel red" x="64" y="152">EACCES</text>
+    </g>
+  </svg>
+  </div>
+
+  <p class="caption" id="cap" aria-live="polite"></p>
+  <p class="verdict" id="verdict"></p>
+</main>
+<script>
+(() => {
+  const S = {
+    fs: { caps: [
+      "Claude's Read tool calls open() on ~/work/README.md. No Box code runs in this VM.",
+      "~/work is a virtio-fs mount, so the agent's kernel turns open() into FUSE LOOKUP and OPEN requests.",
+      "The forwarder in the agent's VMM doesn't decode them. It copies the raw bytes to a Unix socket.",
+      "That socket is the trusted VM's vsock port 1028.",
+      "Box's vmfs server accepts only the host's connection (CID 2) and decodes the FUSE request.",
+      "vmfs asks the same policy engine Shell uses: may the agent read ~/work/README.md?",
+      "Allowed, and recorded in the same history as Shell and egress. For ~/work/.env the answer is no, and Claude gets EACCES.",
+      "vmfs reads through the fd it holds for that file, never by path.",
+      "The reply retraces the path, and Claude gets the contents."
+    ], verdict: '<span>file tools work ✓</span> · <span>every effect is a policy decision ✓</span> · <span class="bad">FUSE decoder now inside Box ✗</span>' },
+    shell: { caps: [
+      "Claude's Bash tool runs cat README.md. In the agent VM, bash is Box's alias.",
+      "The alias sends the command to box.sock.",
+      "box.sock is carried over vsock port 1024.",
+      "The host relays the bytes to the trusted VM.",
+      "Box's broker hands the command to Shell, Box's own bash.",
+      "Shell asks policy about the command and each file it touches.",
+      "Allowed.",
+      "Shell reads the workspace itself. cat never runs in the agent VM.",
+      "stdout comes back the same way to Claude."
+    ], verdict: '<span>commands run in Box, not the agent VM ✓</span> · <span>same history as file reads ✓</span>' },
+    net: { caps: [
+      "Claude Code calls Bedrock. Its endpoint is a local proxy port, because the agent VM has no network card.",
+      "The proxy port bridges 127.0.0.1 into the kernel's vsock.",
+      "It goes out on vsock port 1025.",
+      "The host relays the bytes to the trusted VM.",
+      "Box's egress gateway terminates TLS with Box's own CA.",
+      "It asks policy: may the agent POST to bedrock-runtime? A rule can deny it if a secret was read earlier, through the mount or Shell.",
+      "Allowed. The gateway swaps the agent's phantom key for the real credential.",
+      "It opens the real connection: virtio-net, then passt on the host, then the internet.",
+      "The response comes back to Claude. The real key never entered the agent VM."
+    ], verdict: '<span>the only network card is in the trusted VM ✓</span> · <span>credentials stay in Box ✓</span>' },
+    sym: { caps: [
+      "Claude's Read tool opens node_modules/.bin/jest. npm created it as a link: .bin/jest → ../jest/bin/jest.js. The link and its target are both in the workspace.",
+      "To walk the path, the agent's kernel first looks up the name jest inside .bin. That is a FUSE LOOKUP for the link's own entry, and it travels to vmfs as before.",
+      "vmfs asks about the link itself: may the agent read the metadata of ~/work/node_modules/.bin/jest, without following it?",
+      "Policy allows it, because it's in the workspace.",
+      "Next, the reach floor checks the path. It is the floor beneath policy, and Box Shell goes through it too.",
+      "The floor canonicalizes the path to find its real identity, and canonicalizing follows the link.",
+      "The real path is ~/work/node_modules/jest/bin/jest.js, which is not the path policy judged.",
+      "So the floor refuses: \"resolves to a different path, so it is not the identity policy judged\".",
+      "Claude gets EACCES, although the link and its target are both allowed. ls -la, readlink and rm on the link fail the same way, in Box Shell too."
+    ], verdict: '<span>why the floor does this: a link public/x → ../.env would otherwise read .env under an allowed name ✓</span> · <span class="bad">but every operation on a link itself fails ✗</span> · <span>fix: judge the link\'s real parent plus its own name, without following it</span>' }
+
+  };
+  const tabs = [...document.querySelectorAll('[role="tab"]')];
+  const cap = document.getElementById('cap'), ver = document.getElementById('verdict');
+  let sc = 'fs', cur = 0;
+  const render = () => {
+    const n = S[sc].caps.length;
+    document.querySelectorAll('[data-show]').forEach(g => g.classList.toggle('hide', !g.dataset.show.split(' ').includes(sc)));
+    document.querySelectorAll('.step').forEach(g => {
+      const mine = g.dataset.sc === sc, k = +g.dataset.step;
+      g.classList.toggle('hide', !mine || k > cur);
+      g.classList.toggle('off', mine && k < cur);
+    });
+    cap.innerHTML = cur === 0 ? 'Press <b>next ▶</b> to follow the request.' : `<b>${cur}/${n}</b>${S[sc].caps[cur - 1]}`;
+    ver.innerHTML = cur >= n ? S[sc].verdict : '';
+  };
+  const showAll = () => { cur = S[sc].caps.length; render();
+    document.querySelectorAll('.step').forEach(g => { if (g.dataset.sc === sc) g.classList.remove('off'); });
+    cap.innerHTML = S[sc].caps.map((c, i) => `<b>${i + 1}</b>${c}`).join(' '); };
+  const open = (id) => { sc = id; cur = 0;
+    tabs.forEach(t => { const on = t.getAttribute('aria-controls') === id; t.setAttribute('aria-selected', on); t.tabIndex = on ? 0 : -1; });
+    render(); };
+  const named = (h) => { try { const k = decodeURIComponent(h.slice(1)); return Object.hasOwn(S, k) ? k : null; } catch { return null; } };
+  tabs.forEach((t, i) => {
+    t.addEventListener('click', () => { location.hash = t.getAttribute('aria-controls'); open(t.getAttribute('aria-controls')); });
+    t.addEventListener('keydown', e => { const d = e.key === 'ArrowRight' ? 1 : e.key === 'ArrowLeft' ? -1 : 0;
+      if (d) { const n = tabs[(i + d + tabs.length) % tabs.length]; n.focus(); n.click(); } });
+  });
+  document.querySelector('[data-act="next"]').addEventListener('click', () => { cur = Math.min(S[sc].caps.length, cur + 1); render(); });
+  document.querySelector('[data-act="prev"]').addEventListener('click', () => { cur = Math.max(0, cur - 1); render(); });
+  document.querySelector('[data-act="all"]').addEventListener('click', showAll);
+  document.addEventListener('keydown', e => { if (e.target.closest('[role="tab"]')) return;
+    if (e.key === 'ArrowRight' || e.key === ' ') { e.preventDefault(); document.querySelector('[data-act="next"]').click(); }
+    if (e.key === 'ArrowLeft') document.querySelector('[data-act="prev"]').click(); });
+  addEventListener('hashchange', () => { const k = named(location.hash); if (k) open(k); });
+  open(named(location.hash) || 'fs');
+})();
+</script>
+
+
+<div id="fortidlp-input-element-parent"></div></body>
+</html>

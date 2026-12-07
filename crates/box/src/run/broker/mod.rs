@@ -36,6 +36,8 @@ pub(crate) mod protocol;
 pub(crate) mod python;
 pub(crate) mod reach;
 pub(crate) mod shell;
+#[cfg(target_os = "linux")]
+mod vmfs;
 
 /// A refusal an operator reads, for input a broker module will not serve.
 fn invalid_input(message: impl Into<String>) -> std::io::Error {

@@ -1,0 +1,21 @@
+name = "pair"
+box_dir = "/home/box/pair/state"
+policy = "policy.dw"
+
+[agent]
+command = ["/bin/bash", "/poc/stub.sh"]
+workspace = "/home/box/work"
+
+[agent.env]
+PATH = "/usr/bin:/bin"
+AWS_REGION = "us-west-2"
+
+[agent.filesystem]
+read_file = ["/poc/stub.sh"]
+exec = ["/usr/bin/sleep"]
+read = ["/handoff"]
+write = ["/handoff"]
+
+[egress.model]
+destinations = ["bedrock-runtime.us-west-2.amazonaws.com"]
+secret.ref = "aws://"

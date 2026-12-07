@@ -34,6 +34,47 @@ use crate::record::layout::{disk_identity, has_ancestor_among, lies_within};
 use crate::run::broker::invalid_input;
 use crate::run::commands::CommandMutationRefusal;
 
+/// PROTOTYPE: whether changing `outer` changes `inner`, judging `outer` unfollowed for an entry.
+fn encloses(outer: &Path, inner: &Path, follow: Follow) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    match follow {
+        Follow::Yes => lies_within(inner, outer),
+        Follow::No => {
+            inner.starts_with(outer)
+                || std::fs::symlink_metadata(outer).is_ok_and(|metadata| {
+                    let own = (metadata.dev(), metadata.ino());
+                    inner
+                        .ancestors()
+                        .any(|ancestor| disk_identity(ancestor) == Some(own))
+                })
+        }
+    }
+}
+
+/// PROTOTYPE: whether an entry, judged unfollowed, or an ancestor of it has one of `identities`.
+fn entry_has_ancestor_among(entry: &Path, identities: &[(u64, u64)]) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    if identities.is_empty() {
+        return false;
+    }
+    let own = std::fs::symlink_metadata(entry)
+        .ok()
+        .map(|metadata| (metadata.dev(), metadata.ino()));
+    own.is_some_and(|own| identities.contains(&own))
+        || entry
+            .parent()
+            .is_some_and(|parent| has_ancestor_among(parent, identities))
+}
+
+/// Whether an approval follows the final component of the path it names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Follow {
+    /// Judge what the path resolves to.
+    Yes,
+    /// Judge the directory entry itself.
+    No,
+}
+
 /// The set of paths the interpreters may name, and the resolver that admits one.
 #[derive(Debug)]
 pub(super) struct Reach {
@@ -365,7 +406,7 @@ impl Reach {
 
     /// Approve one interpreter path, returning the host path an effect may act on.
     pub(super) fn approve(&self, named: &Path, reported_as: &str) -> Result<PathBuf, Refused> {
-        self.approve_with_source_access(named, reported_as, false)
+        self.approve_with_source_access(named, reported_as, false, Follow::Yes)
     }
 
     /// Approve a path for an operation that can change its bytes or identity.
@@ -374,7 +415,20 @@ impl Reach {
         named: &Path,
         reported_as: &str,
     ) -> Result<PathBuf, Refused> {
-        self.approve_with_source_access(named, reported_as, true)
+        self.approve_with_source_access(named, reported_as, true, Follow::Yes)
+    }
+
+    /// PROTOTYPE: approve a directory entry itself, such as a symlink, without following it.
+    ///
+    /// The parent is canonicalized and the final name kept, so the identity judged is the entry
+    /// the effect acts on; every floor rule then applies to that identity.
+    pub(super) fn approve_entry(
+        &self,
+        named: &Path,
+        reported_as: &str,
+        mutates: bool,
+    ) -> Result<PathBuf, Refused> {
+        self.approve_with_source_access(named, reported_as, mutates, Follow::No)
     }
 
     fn approve_with_source_access(
@@ -382,6 +436,7 @@ impl Reach {
         named: &Path,
         reported_as: &str,
         mutates: bool,
+        follow: Follow,
     ) -> Result<PathBuf, Refused> {
         if mutates
             && self
@@ -404,19 +459,20 @@ impl Reach {
             .strip_prefix(&self.home)
             .map(|relative| Path::new(&self.home_source).join(relative))
             .unwrap_or_else(|_| named.to_path_buf());
-        let approved = self
-            .resolver
-            .approve_host(&identity)
-            .map(|approved| approved.as_path().to_path_buf())
-            .map_err(|refusal| {
-                let mut refused = Refused::new(reported_as, reason(&refusal));
-                refused.unresolved = matches!(refusal, PathRefusal::Unresolvable { .. })
-                    && self.is_an_unresolved_answer(&identity);
-                refused
-            })?;
+        let approved = match follow {
+            Follow::Yes => self.resolver.approve_host(&identity),
+            Follow::No => self.resolver.approve_host_entry(&identity),
+        }
+        .map(|approved| approved.as_path().to_path_buf())
+        .map_err(|refusal| {
+            let mut refused = Refused::new(reported_as, reason(&refusal));
+            refused.unresolved = matches!(refusal, PathRefusal::Unresolvable { .. })
+                && self.is_an_unresolved_answer(&identity);
+            refused
+        })?;
         // **The deny floor, applied last and on the canonical identity.**
         //
-        self.refuse_forbidden(&approved, reported_as, mutates)?;
+        self.refuse_forbidden_as(&approved, reported_as, mutates, follow)?;
         Ok(approved)
     }
 
@@ -426,6 +482,20 @@ impl Reach {
         approved: &Path,
         reported_as: &str,
         mutates: bool,
+    ) -> Result<(), Refused> {
+        self.refuse_forbidden_as(approved, reported_as, mutates, Follow::Yes)
+    }
+
+    /// PROTOTYPE: the floor rules, judging the final entry itself when `follow` is `No`.
+    ///
+    /// An entry approval reads the leaf's own identity, so a link is judged as a link and never
+    /// as its target; every ancestor is still judged on what it resolves to.
+    fn refuse_forbidden_as(
+        &self,
+        approved: &Path,
+        reported_as: &str,
+        mutates: bool,
+        follow: Follow,
     ) -> Result<(), Refused> {
         if mutates
             && self
@@ -444,25 +514,30 @@ impl Reach {
         // The authority this run loaded is trusted Box state wherever it sits, so no operation
         // reaches it; changing its enclosing directory is refused too. It keeps its own reason, so
         // the operator learns which file the run loaded rather than which root refused it.
-        if self
-            .forbidden_exactly
-            .iter()
-            .any(|forbidden| forbidden.path() == approved || forbidden.matches(approved))
-        {
+        if self.forbidden_exactly.iter().any(|forbidden| {
+            forbidden.path() == approved
+                || match follow {
+                    Follow::Yes => forbidden.matches(approved),
+                    Follow::No => forbidden.matches_entry(approved),
+                }
+        }) {
             return Err(Refused::new(reported_as, AUTHORITY_SOURCE));
         }
         if mutates
             && self
                 .forbidden_exactly
                 .iter()
-                .any(|forbidden| lies_within(forbidden.path(), approved))
+                .any(|forbidden| encloses(approved, forbidden.path(), follow))
         {
             return Err(Refused::new(reported_as, AUTHORITY_SOURCE));
         }
 
         // No exception for a home: `layout::refuse_home_in_box_state` refuses one here first.
         if self.forbidden.iter().any(|root| approved.starts_with(root))
-            || has_ancestor_among(approved, &self.forbidden_identities)
+            || match follow {
+                Follow::Yes => has_ancestor_among(approved, &self.forbidden_identities),
+                Follow::No => entry_has_ancestor_among(approved, &self.forbidden_identities),
+            }
         {
             return Err(Refused::new(reported_as, BENEATH_THE_FLOOR));
         }
@@ -470,7 +545,7 @@ impl Reach {
             && self
                 .forbidden
                 .iter()
-                .any(|root| lies_within(root, approved))
+                .any(|root| encloses(approved, root, follow))
         {
             return Err(Refused::new(reported_as, ENCLOSES_BOX_STATE));
         }
@@ -980,6 +1055,103 @@ mod tests {
             .is_err(),
             "a link into the box directory must be refused on its canonical identity"
         );
+    }
+
+    /// PROTOTYPE: **an entry approval judges the link itself**, so a link is approved as an entry
+    /// while following it is still refused on its spelling.
+    #[cfg(unix)]
+    #[test]
+    fn an_entry_approval_judges_the_link_and_following_it_stays_refused() {
+        let (operator, reach) = operator_home_fixture();
+        let resolved = operator.path().canonicalize().expect("resolves");
+        let service = resolved.join("workspace/service");
+        std::fs::write(service.join(".env"), "SECRET=1").expect("a secret in the workspace");
+        std::fs::create_dir(service.join("public")).expect("a public directory");
+        let link = service.join("public/x");
+        std::os::unix::fs::symlink("../.env", &link).expect("plant the link");
+        let spelled = link.to_str().expect("UTF-8");
+
+        crate::test_support::with_operator_home(&resolved, || {
+            assert_eq!(
+                reach
+                    .approve_entry(&link, spelled, false)
+                    .expect("the entry is reachable"),
+                link,
+                "the identity judged is the link's own path"
+            );
+            reach
+                .approve_entry(&link, spelled, true)
+                .expect("removing or renaming the link is reachable");
+            let refused = reach
+                .approve(&link, spelled)
+                .expect_err("following the link is still refused on its spelling");
+            assert!(
+                refused
+                    .to_string()
+                    .contains("not the identity policy judged")
+            );
+        });
+    }
+
+    /// PROTOTYPE: **a link into the box directory may be removed as an entry**, because the entry
+    /// is not the box directory; following it stays refused.
+    #[cfg(unix)]
+    #[test]
+    fn an_entry_approval_of_a_link_into_the_box_directory_names_only_the_link() {
+        let (operator, reach) = operator_home_fixture();
+        let resolved = operator.path().canonicalize().expect("resolves");
+        for (name, target) in [
+            ("shortcut", "boxes/codex/private/policy.dw"),
+            ("box-alias", "boxes/codex"),
+        ] {
+            let link = resolved.join("workspace/service").join(name);
+            std::os::unix::fs::symlink(resolved.join(target), &link).expect("plant the link");
+            let spelled = link.to_str().expect("UTF-8");
+
+            crate::test_support::with_operator_home(&resolved, || {
+                for mutates in [false, true] {
+                    reach
+                        .approve_entry(&link, spelled, mutates)
+                        .unwrap_or_else(|refusal| panic!("{name} lies outside: {refusal}"));
+                }
+                assert!(
+                    reach.approve(&link, spelled).is_err(),
+                    "following {name} into the box directory stays refused"
+                );
+            });
+        }
+    }
+
+    /// PROTOTYPE: **an entry inside the box directory stays beneath the floor**, so a link planted
+    /// inside a forbidden root can be neither read as an entry nor removed.
+    #[cfg(unix)]
+    #[test]
+    fn an_entry_inside_the_box_directory_is_still_beneath_the_floor() {
+        let (operator, reach) = operator_home_fixture();
+        let resolved = operator.path().canonicalize().expect("resolves");
+        let link = resolved.join("boxes/codex/private/escape");
+        std::os::unix::fs::symlink(resolved.join("workspace/service"), &link)
+            .expect("plant the link");
+        let spelled = link.to_str().expect("UTF-8");
+
+        crate::test_support::with_operator_home(&resolved, || {
+            for mutates in [false, true] {
+                let refused = reach
+                    .approve_entry(&link, spelled, mutates)
+                    .expect_err("an entry inside the box directory is beneath the floor");
+                assert!(
+                    refused.to_string().contains(BENEATH_THE_FLOOR),
+                    "the floor, not the resolver, must refuse it: {refused}"
+                );
+            }
+            let authority = resolved.join("boxes/codex/private/policy.dw");
+            assert!(
+                reach
+                    .approve_entry(&authority, authority.to_str().expect("UTF-8"), true)
+                    .is_err(),
+                "the stored policy stays beneath the floor as an entry"
+            );
+        });
     }
 
     /// **A sibling box's authority under the reachable set passes the floor**, so policy decides:

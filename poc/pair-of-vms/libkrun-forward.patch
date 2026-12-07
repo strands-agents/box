@@ -1,0 +1,342 @@
+From 4af62528b2aeb41a022b5971806451d821afbfae Mon Sep 17 00:00:00 2001
+From: poc <x@x>
+Date: Sat, 5 Dec 2026 18:35:01 +0000
+Subject: [PATCH] virtio-fs: forward FUSE requests to a Unix socket server
+
+---
+ include/libkrun.h                    | 10 +++
+ src/devices/src/virtio/fs/device.rs  |  4 ++
+ src/devices/src/virtio/fs/forward.rs | 94 ++++++++++++++++++++++++++++
+ src/devices/src/virtio/fs/mod.rs     |  1 +
+ src/devices/src/virtio/fs/worker.rs  |  9 ++-
+ src/libkrun/src/lib.rs               | 45 +++++++++++++
+ src/vmm/src/builder.rs               |  1 +
+ src/vmm/src/vmm_config/fs.rs         |  2 +
+ 8 files changed, 165 insertions(+), 1 deletion(-)
+ create mode 100644 src/devices/src/virtio/fs/forward.rs
+
+diff --git a/include/libkrun.h b/include/libkrun.h
+index e6d44baf..b587d0f6 100644
+--- a/include/libkrun.h
++++ b/include/libkrun.h
+@@ -367,6 +367,16 @@ int32_t krun_add_virtiofs3(uint32_t ctx_id,
+                            uint64_t shm_size,
+                            bool read_only);
+ 
++/**
++ * Adds a virtio-fs device whose FUSE requests are forwarded, unparsed, to the server listening on
++ * the Unix socket "c_socket_path". Each request is framed as u32 length, u32 reply capacity, bytes;
++ * each reply as u32 length, bytes. The tag may not be "/dev/root".
++ *
++ * Returns:
++ *  Zero on success or a negative error number on failure.
++ */
++int32_t krun_add_virtiofs_forward(uint32_t ctx_id, const char *c_tag, const char *c_socket_path);
++
+ /**
+  * Adds an independent virtio-fs device pointing to a host's directory with a
+  * tag. This variant allows specifying the permission semantics to be emulated.
+diff --git a/src/devices/src/virtio/fs/device.rs b/src/devices/src/virtio/fs/device.rs
+index ae504cdf..f9d6f5ca 100644
+--- a/src/devices/src/virtio/fs/device.rs
++++ b/src/devices/src/virtio/fs/device.rs
+@@ -53,6 +53,7 @@ pub struct Fs {
+     passthrough_cfg: Option<passthrough::Config>,
+     read_only: bool,
+     virtual_entries: Vec<VirtualDirEntry>,
++    forward_socket: Option<String>,
+     worker_thread: Option<JoinHandle<()>>,
+     worker_stopfd: EventFd,
+     exit_code: Arc<AtomicI32>,
+@@ -68,6 +69,7 @@ impl Fs {
+         exit_code: Arc<AtomicI32>,
+         read_only: bool,
+         virtual_entries: Vec<VirtualDirEntry>,
++        forward_socket: Option<String>,
+     ) -> super::Result<Fs> {
+         let avail_features = (1u64 << VIRTIO_F_VERSION_1) | (1u64 << VIRTIO_RING_F_EVENT_IDX);
+ 
+@@ -103,6 +105,7 @@ impl Fs {
+             passthrough_cfg: fs_cfg,
+             read_only,
+             virtual_entries,
++            forward_socket,
+             worker_thread: None,
+             worker_stopfd: EventFd::new(EFD_NONBLOCK).map_err(FsError::EventFd)?,
+             exit_code,
+@@ -216,6 +219,7 @@ impl VirtioDevice for Fs {
+             self.passthrough_cfg.clone(),
+             self.read_only,
+             virtual_entries,
++            self.forward_socket.clone(),
+             self.worker_stopfd.try_clone().unwrap(),
+             self.exit_code.clone(),
+             #[cfg(target_os = "macos")]
+diff --git a/src/devices/src/virtio/fs/forward.rs b/src/devices/src/virtio/fs/forward.rs
+new file mode 100644
+index 00000000..60dcdff0
+--- /dev/null
++++ b/src/devices/src/virtio/fs/forward.rs
+@@ -0,0 +1,94 @@
++//! A virtio-fs backend that forwards each FUSE request, unparsed, to a server on a Unix socket.
++//!
++//! The VMM never decodes FUSE. It copies the readable part of each descriptor chain to the
++//! server, and copies the server's reply into the writable part. Every request gets exactly one
++//! reply frame, so a request the guest expects no answer to (FORGET) gets an empty one, and the
++//! VMM needs no opcode table.
++//!
++//! Frame, both directions, little-endian:
++//!
++//! | Direction | Header | Body |
++//! |---|---|---|
++//! | VMM → server | `u32` request length, `u32` reply capacity | the request bytes |
++//! | server → VMM | `u32` reply length (≤ capacity) | the reply bytes |
++//!
++//! The lengths come from the descriptor chain, never from the guest's FUSE header, so a guest
++//! that lies in `fuse_in_header.len` cannot desynchronize the stream.
++
++use std::io::{self, Read, Write};
++use std::os::unix::net::UnixStream;
++use std::sync::Mutex;
++
++use super::descriptor_utils::{Reader, Writer};
++
++/// The largest request the VMM forwards: a 1 MiB write plus headers.
++const MAX_REQUEST: usize = (1 << 20) + 4096;
++/// The largest reply the VMM accepts: a 1 MiB read plus headers.
++const MAX_REPLY: usize = (1 << 20) + 4096;
++
++pub struct Forwarder {
++    /// `None` once the stream has failed; the device then answers nothing and the guest sees EIO.
++    stream: Mutex<Option<UnixStream>>,
++}
++
++impl Forwarder {
++    /// Connect to the server at `path`.
++    pub fn connect(path: &str) -> io::Result<Self> {
++        let stream = UnixStream::connect(path)?;
++        Ok(Self {
++            stream: Mutex::new(Some(stream)),
++        })
++    }
++
++    /// Forward one descriptor chain, and return how many bytes the reply wrote.
++    pub fn handle_message(&self, mut r: Reader, mut w: Writer) -> io::Result<usize> {
++        let request_len = r.available_bytes();
++        if request_len > MAX_REQUEST {
++            return Err(io::Error::new(
++                io::ErrorKind::InvalidInput,
++                "request exceeds the forwarded maximum",
++            ));
++        }
++        let capacity = w.available_bytes().min(MAX_REPLY);
++        let mut frame = Vec::with_capacity(8 + request_len);
++        frame.extend_from_slice(&(request_len as u32).to_le_bytes());
++        frame.extend_from_slice(&(capacity as u32).to_le_bytes());
++        frame.resize(8 + request_len, 0);
++        r.read_exact(&mut frame[8..])?;
++
++        let mut guard = self.stream.lock().unwrap();
++        let Some(stream) = guard.as_mut() else {
++            return Err(io::Error::new(
++                io::ErrorKind::NotConnected,
++                "the forwarding stream failed earlier",
++            ));
++        };
++        let reply = match exchange(stream, &frame, capacity) {
++            Ok(reply) => reply,
++            Err(error) => {
++                // A half-read frame leaves the stream unusable; fail closed from here on.
++                *guard = None;
++                return Err(error);
++            }
++        };
++        drop(guard);
++        w.write_all(&reply)?;
++        Ok(reply.len())
++    }
++}
++
++fn exchange(stream: &mut UnixStream, frame: &[u8], capacity: usize) -> io::Result<Vec<u8>> {
++    stream.write_all(frame)?;
++    let mut header = [0u8; 4];
++    stream.read_exact(&mut header)?;
++    let len = u32::from_le_bytes(header) as usize;
++    if len > capacity {
++        return Err(io::Error::new(
++            io::ErrorKind::InvalidData,
++            "the server's reply exceeds the guest's buffer",
++        ));
++    }
++    let mut reply = vec![0u8; len];
++    stream.read_exact(&mut reply)?;
++    Ok(reply)
++}
+diff --git a/src/devices/src/virtio/fs/mod.rs b/src/devices/src/virtio/fs/mod.rs
+index f8ef6329..baeb05df 100644
+--- a/src/devices/src/virtio/fs/mod.rs
++++ b/src/devices/src/virtio/fs/mod.rs
+@@ -2,6 +2,7 @@ mod augment_fs;
+ mod device;
+ #[allow(dead_code)]
+ mod filesystem;
++mod forward;
+ pub mod fuse;
+ mod inode_alloc;
+ #[allow(dead_code)]
+diff --git a/src/devices/src/virtio/fs/worker.rs b/src/devices/src/virtio/fs/worker.rs
+index 9fc288f3..75395cbb 100644
+--- a/src/devices/src/virtio/fs/worker.rs
++++ b/src/devices/src/virtio/fs/worker.rs
+@@ -17,6 +17,7 @@ use super::super::{FsError, Queue};
+ use super::augment_fs::AugmentFs;
+ use super::defs::{HPQ_INDEX, REQ_INDEX};
+ use super::descriptor_utils::{Reader, Writer};
++use super::forward::Forwarder;
+ use super::inode_alloc::InodeAllocator;
+ use super::null_fs::NullFs;
+ use super::passthrough::{self, PassthroughFs};
+@@ -29,6 +30,7 @@ enum FsServer {
+     ReadWrite(Server<AugmentFs<PassthroughFs>>),
+     ReadOnly(Server<AugmentFs<PassthroughFsRo>>),
+     Null(Server<AugmentFs<NullFs>>),
++    Forward(Forwarder),
+ }
+ 
+ impl FsServer {
+@@ -69,6 +71,7 @@ impl FsServer {
+                 #[cfg(target_os = "macos")]
+                 map_sender,
+             ),
++            FsServer::Forward(f) => f.handle_message(r, w).map_err(FsError::EncodeMessage),
+         }
+     }
+ }
+@@ -99,12 +102,15 @@ impl FsWorker {
+         passthrough_cfg: Option<passthrough::Config>,
+         read_only: bool,
+         virtual_entries: Vec<VirtualDirEntry>,
++        forward_socket: Option<String>,
+         stop_fd: EventFd,
+         exit_code: Arc<AtomicI32>,
+         #[cfg(target_os = "macos")] map_sender: Option<Sender<WorkerMessage>>,
+     ) -> Result<Self, io::Error> {
+         let inode_alloc = Arc::new(InodeAllocator::new());
+-        let server = match passthrough_cfg {
++        let server = match (forward_socket, passthrough_cfg) {
++            (Some(path), _) => FsServer::Forward(Forwarder::connect(&path)?),
++            (None, cfg) => match cfg {
+             Some(cfg) if read_only => {
+                 let inner = PassthroughFsRo::new(cfg, inode_alloc.clone())?;
+                 FsServer::ReadOnly(Server::new(AugmentFs::new(
+@@ -126,6 +132,7 @@ impl FsWorker {
+                 &inode_alloc,
+                 virtual_entries,
+             ))),
++            },
+         };
+         Ok(Self {
+             queues,
+diff --git a/src/libkrun/src/lib.rs b/src/libkrun/src/lib.rs
+index cd984678..e4c27da9 100644
+--- a/src/libkrun/src/lib.rs
++++ b/src/libkrun/src/lib.rs
+@@ -632,6 +632,7 @@ pub unsafe extern "C" fn krun_set_root(ctx_id: u32, c_root_path: *const c_char)
+                     }
+                     v
+                 },
++                forward_socket: None,
+             });
+         }
+         Entry::Vacant(_) => return -libc::ENOENT,
+@@ -736,6 +737,7 @@ pub unsafe extern "C" fn krun_add_virtiofs4(
+                 shm_size: shm,
+                 read_only,
+                 virtual_entries,
++                forward_socket: None,
+             });
+         }
+         Entry::Vacant(_) => return -libc::ENOENT,
+@@ -744,6 +746,48 @@ pub unsafe extern "C" fn krun_add_virtiofs4(
+     KRUN_SUCCESS
+ }
+ 
++/// Add a virtio-fs device whose FUSE requests are forwarded, unparsed, to a Unix socket server.
++#[allow(clippy::missing_safety_doc)]
++#[no_mangle]
++#[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
++pub unsafe extern "C" fn krun_add_virtiofs_forward(
++    ctx_id: u32,
++    c_tag: *const c_char,
++    c_socket_path: *const c_char,
++) -> i32 {
++    if c_tag.is_null() || c_socket_path.is_null() {
++        return -libc::EINVAL;
++    }
++    let tag = match CStr::from_ptr(c_tag).to_str() {
++        Ok(tag) => tag,
++        Err(_) => return -libc::EINVAL,
++    };
++    // The root device injects init and serves the guest's own disk; it is never forwarded.
++    if tag == "/dev/root" || tag.len() > 36 {
++        return -libc::EINVAL;
++    }
++    let socket_path = match CStr::from_ptr(c_socket_path).to_str() {
++        Ok(path) => path,
++        Err(_) => return -libc::EINVAL,
++    };
++    match CTX_MAP.lock().unwrap().entry(ctx_id) {
++        Entry::Occupied(mut ctx_cfg) => {
++            ctx_cfg.get_mut().vmr.add_fs_device(FsDeviceConfig {
++                fs_id: tag.to_string(),
++                shared_dir: None,
++                semantics: PermissionSemantics::LinuxComplete,
++                // No DAX window: a mapping would let guest reads bypass the server.
++                shm_size: None,
++                read_only: false,
++                virtual_entries: Vec::new(),
++                forward_socket: Some(socket_path.to_string()),
++            });
++        }
++        Entry::Vacant(_) => return -libc::ENOENT,
++    }
++    KRUN_SUCCESS
++}
++
+ #[allow(clippy::missing_safety_doc)]
+ #[no_mangle]
+ #[cfg(not(feature = "tee"))]
+@@ -2492,6 +2536,7 @@ pub unsafe extern "C" fn krun_set_root_disk_remount(
+                 shm_size: Some(1 << 29),
+                 read_only: false,
+                 virtual_entries,
++                forward_socket: None,
+             });
+ 
+             ctx_cfg.set_block_root(device, fstype, options);
+diff --git a/src/vmm/src/builder.rs b/src/vmm/src/builder.rs
+index 0281dd04..8fe55720 100644
+--- a/src/vmm/src/builder.rs
++++ b/src/vmm/src/builder.rs
+@@ -1982,6 +1982,7 @@ fn attach_fs_devices(
+                 exit_code.clone(),
+                 config.read_only,
+                 config.virtual_entries.clone(),
++                config.forward_socket.clone(),
+             )
+             .unwrap(),
+         ));
+diff --git a/src/vmm/src/vmm_config/fs.rs b/src/vmm/src/vmm_config/fs.rs
+index 9f298958..344a90b2 100644
+--- a/src/vmm/src/vmm_config/fs.rs
++++ b/src/vmm/src/vmm_config/fs.rs
+@@ -14,4 +14,6 @@ pub struct FsDeviceConfig {
+     pub read_only: bool,
+     #[cfg(not(feature = "aws-nitro"))]
+     pub virtual_entries: Vec<VirtualDirEntry>,
++    /// Forward every FUSE request, unparsed, to the server listening on this Unix socket.
++    pub forward_socket: Option<String>,
+ }
+-- 
+2.50.1
+

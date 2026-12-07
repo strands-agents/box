@@ -318,7 +318,8 @@ impl ShellKernel {
             return Err(host::stale_resolution());
         }
         let mounts = &self.backend.mounts;
-        let host_from = mounts.resolve_host(&from.path);
+        // The source is the entry itself, so its host name is not followed either.
+        let host_from = mounts.resolve_host_for(&from.path, Follow::No);
         let host_to = mounts.resolve_host_for(&to.path, Follow::No);
         if let Some((host_path, _)) = &host_to {
             match host_path.symlink_metadata() {

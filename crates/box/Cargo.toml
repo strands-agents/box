@@ -194,6 +194,10 @@ required-features = ["test-support"]
 libc = "0.2"
 ingress = { package = "strands-box-ingress", path = "../ingress" }
 
+# PROTOTYPE (pair-of-VMs): the FUSE protocol layer of the policy file server.
+[target.'cfg(target_os = "linux")'.dependencies]
+fuse-backend-rs = { version = "0.14", default-features = false, features = ["fusedev"] }
+
 [dev-dependencies]
 cedar-policy = "=4.11.0"
 containment = { package = "strands-box-containment", path = "../containment", features = ["test-support"] }

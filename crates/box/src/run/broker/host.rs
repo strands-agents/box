@@ -200,6 +200,13 @@ impl BrokerHost {
         // Resolved here, where the `BoxRoot` is in hand. `BoxRoot::open` created it.
         let mcp_working_directory = layout.mcp_working_directory();
         let mcp_working_directory_handle = Arc::new(layout.open_mcp_working_directory()?);
+        // PROTOTYPE (pair-of-VMs): what an agent VM's mount serves, from the agent's own grants.
+        #[cfg(target_os = "linux")]
+        let vmfs_exports = Arc::new(crate::run::broker::vmfs::Exports::of_agent(
+            record.agent.as_ref().map(|agent| &agent.filesystem),
+            workspace,
+            layout.operator_home().unwrap_or(home),
+        ));
 
         let (ready_sender, ready_receiver) = std::sync::mpsc::channel::<io::Result<()>>();
         let (shutdown_sender, shutdown_receiver) = oneshot::channel::<()>();
@@ -214,6 +221,8 @@ impl BrokerHost {
             .spawn(move || {
                 let outcome = host(
                     listener,
+                    #[cfg(target_os = "linux")]
+                    vmfs_exports,
                     reach,
                     policy,
                     governed,
@@ -502,6 +511,7 @@ struct McpHosting {
 #[allow(clippy::too_many_arguments)]
 fn host(
     listener: std::os::unix::net::UnixListener,
+    #[cfg(target_os = "linux")] vmfs_exports: Arc<crate::run::broker::vmfs::Exports>,
     reach: Arc<Reach>,
     policy: Arc<PolicyEngine>,
     governed: GovernedBox,
@@ -573,7 +583,16 @@ fn host(
         // Bound and policed: the daemon may now publish itself.
         let _ = ready.send(Ok(()));
 
-        serve(listener, Arc::new(spec), async {
+        let spec = Arc::new(spec);
+        // PROTOTYPE (pair-of-VMs): the agent VM's mediated mount, on this box's one policy engine.
+        #[cfg(target_os = "linux")]
+        #[allow(clippy::print_stderr)] // PROTOTYPE: vmfs reports to stderr.
+        if let Err(error) =
+            crate::run::broker::vmfs::start_from_environment(Arc::clone(&spec), vmfs_exports)
+        {
+            eprintln!("strands-box: [vmfs] not serving: {error}");
+        }
+        serve(listener, spec, async {
             let _ = shutdown.await;
         })
         .await

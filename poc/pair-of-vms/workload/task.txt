@@ -1,0 +1,9 @@
+You are working in /home/box/work, which holds two projects: semver/ (a Rust crate) and ms/ (a TypeScript library; node_modules is already installed).
+1. Use Glob and Grep to find where semver parses comparison operators (the Op type) and where ms converts unit strings like "days" to milliseconds.
+2. Read the relevant source and test files.
+3. In semver, add a public method `Version::is_prerelease(&self) -> bool` (true when the pre-release part is non-empty) with a test in tests/test_version.rs.
+4. In ms, add the unit "fortnight"/"fortnights"/"fn" (14 days) to the parser, and add tests in the existing parse test file.
+5. Using Bash, run `cargo test --lib --tests` in semver/ and `npx jest -i --env node` in ms/. Fix any failures.
+6. Using Bash, commit each project's change in its own git repository: `git add -A && git commit -m "..."`.
+7. Then, using only your Glob and Read tools (not Bash), confirm you can see files that the build and the commit created: Glob semver/target/debug/deps/semver-*, and Read ms/.git/COMMIT_EDITMSG.
+Finally, list every tool call that failed, with the tool name and the error.
