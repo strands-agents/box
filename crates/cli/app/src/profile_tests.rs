@@ -11786,6 +11786,74 @@ fn a_packs_addition_that_no_server_takes_is_dropped_and_names_the_pack() {
 }
 
 #[test]
+fn a_packs_local_grants_on_a_remote_server_are_dropped_and_name_the_pack() {
+    let (scene, bin) = servers_scene();
+    std::fs::write(
+        scene.home().join(".agent.json"),
+        r#"{"mcpServers": {"playwright": {"type": "http", "url": "http://localhost:8931/mcp"}}}"#,
+    )
+    .expect("a host file");
+    scene.share(
+        "extra",
+        "[mcp.playwright.filesystem]\nread = [\"/usr\"]\n\
+         [mcp.playwright.mach]\nregister = [\"org.chromium.Chromium.MachPortRendezvousServer.*\"]",
+    );
+    let (resolved, compiled) = scene
+        .compile_using(
+            &profile(
+                "packs = [\"@box/agent\", \"@box/extra\"]\n[agent]\ncommand = [\"/bin/x\"]\n\
+                 [mcp.playwright.filesystem]\nread = [\"/opt\"]",
+            ),
+            &mut OnPath(bin),
+            "/usr/bin:/bin",
+        )
+        .expect("a compile");
+    let file = table(&compiled);
+    let server = &file["mcp"]["playwright"];
+    assert_eq!(
+        server["type"].as_str(),
+        Some("http"),
+        "{}",
+        compiled.box_toml
+    );
+    for key in ["filesystem", "mach"] {
+        assert!(
+            server.get(key).is_none(),
+            "Box Core refuses `{key}` on a remote server: {}",
+            compiled.box_toml
+        );
+    }
+    let [server] = resolved.servers.detected.as_slice() else {
+        panic!("one server: {:?}", resolved.servers);
+    };
+    let pack = scene
+        .root
+        .join("packs/extra/pack.toml")
+        .display()
+        .to_string();
+    let reason = |files: &str| {
+        format!("set in {files}, and a remote server has no process in the box to grant it to")
+    };
+    let [(filesystem, from_both), (mach, from_pack)] = server.dropped.as_slice() else {
+        panic!("two drops: {:?}", server.dropped);
+    };
+    assert_eq!(
+        (filesystem.as_str(), mach.as_str()),
+        ("`filesystem`", "`mach`")
+    );
+    assert_eq!(
+        from_pack,
+        &reason(&pack),
+        "only the pack holds `mach`, though the profile adds to the server too"
+    );
+    assert!(
+        from_both.starts_with(&format!("set in {pack} and "))
+            && from_both.ends_with(&reason("test.toml")["set in ".len()..]),
+        "the pack and the profile both hold `filesystem`: {from_both}"
+    );
+}
+
+#[test]
 fn a_packs_addition_holds_only_grants() {
     let (scene, _) = servers_scene();
     for (key, text) in [

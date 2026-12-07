@@ -56,6 +56,7 @@ pub(crate) fn resolve(
 ) -> Result<Resolved, Error> {
     let credentials = Credentials::of(&merged.table, &merged.sources);
     let additions = merged.mcp_packs.clone();
+    let grant_sources = merged.mcp_grant_sources.clone();
     let (mut resolved, mcp_sources) = resolve_tools(merged, sources, inputs, path, &credentials)?;
     let programs: Vec<(String, String)> = resolved
         .processes()
@@ -110,6 +111,7 @@ pub(crate) fn resolve(
             project,
             profile: path,
             additions: &additions,
+            grant_sources: &grant_sources,
             refusals: &resolved.storage.refusals,
             egress: &resolved.egress,
             programs: &programs,
@@ -310,6 +312,7 @@ fn resolve_tools(
         hidden_tools,
         grammars,
         mcp_packs: _,
+        mcp_grant_sources: _,
         sources: owners,
     } = merged;
     refuse_hidden_dependencies(&table, &hidden_tools).map_err(invalid)?;

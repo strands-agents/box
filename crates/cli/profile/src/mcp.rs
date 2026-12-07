@@ -21,6 +21,9 @@ pub(crate) const KNOWN_FIELDS: &[&str] = &[
     "type", "command", "args", "env", "url", "enabled", "disabled",
 ];
 
+/// The grants of an addition that reach a local server's process, which a remote server drops.
+pub(crate) const LOCAL_GRANTS: &[&str] = &["filesystem", "mach"];
+
 /// The known stdio fields that accept the `references` role.
 pub(crate) const EXPANDED_FIELDS: &[&str] = &["command", "args", "env"];
 
@@ -736,6 +739,8 @@ pub(crate) struct Context<'a> {
     pub(crate) profile: &'a Path,
     /// The pack file of each addition that a pack holds, which a skipped addition names instead.
     pub(crate) additions: &'a BTreeMap<String, PathBuf>,
+    /// Each file that holds an addition's `filesystem` or `mach`, which a dropped grant names.
+    pub(crate) grant_sources: &'a BTreeMap<(String, String), Vec<PathBuf>>,
     pub(crate) refusals: &'a Refusals,
     /// The profile's routes, whose hosts a remote server cannot share.
     pub(crate) egress: &'a toml::Table,
@@ -1150,7 +1155,32 @@ pub(crate) fn detect(
         let mut table = candidate.table;
         let addition = mcp.remove(&name);
         let extended = addition.is_some();
+        let mut unusable = Vec::new();
         if let Some(toml::Value::Table(mut additions)) = addition {
+            if candidate.transport == Transport::Http {
+                for key in LOCAL_GRANTS {
+                    if additions.remove(*key).is_some() {
+                        let files = context
+                            .grant_sources
+                            .get(&(name.clone(), key.to_string()))
+                            .map(|files| {
+                                files
+                                    .iter()
+                                    .map(|file| tilde(context.home, file))
+                                    .collect::<Vec<_>>()
+                                    .join(" and ")
+                            })
+                            .unwrap_or_else(|| tilde(context.home, context.profile));
+                        unusable.push((
+                            format!("`{key}`"),
+                            format!(
+                                "set in {files}, and a remote server has no process in the box \
+                                 to grant it to"
+                            ),
+                        ));
+                    }
+                }
+            }
             if let (Some(toml::Value::Array(held)), Some(toml::Value::Array(added))) = (
                 table.get("destinations").cloned(),
                 additions.get("destinations").cloned(),
@@ -1218,6 +1248,7 @@ pub(crate) fn detect(
         }
         let mut env = candidate.env;
         let mut dropped = candidate.dropped;
+        dropped.extend(unusable);
         if direct && !candidate.held.is_empty() {
             let mut files = Vec::new();
             if let toml::Value::Table(own) = table
@@ -3060,6 +3091,7 @@ mod tests {
                     project: crate::profile::ProjectAccess::Write,
                     profile: Path::new("profile.toml"),
                     additions: &BTreeMap::new(),
+                    grant_sources: &BTreeMap::new(),
                     refusals: &refusals,
                     egress: &self.egress,
                     programs: &self.others,

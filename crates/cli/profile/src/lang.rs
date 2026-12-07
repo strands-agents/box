@@ -2193,6 +2193,8 @@ pub struct Merged {
     pub(crate) grammars: BTreeMap<String, toml::Table>,
     /// The pack file that last set each `[mcp.<name>]` that the profile does not set, by name.
     pub(crate) mcp_packs: BTreeMap<String, PathBuf>,
+    /// Each file that holds the `filesystem` or `mach` of an `[mcp.<name>]`, by name and key.
+    pub(crate) mcp_grant_sources: BTreeMap<(String, String), Vec<PathBuf>>,
     /// The plugin, or `the profile`, that declares each `[secret-source.<scheme>]`, by scheme.
     pub sources: BTreeMap<String, String>,
 }
@@ -2243,6 +2245,7 @@ pub fn merge(layers: &[Layer]) -> Result<Merged, Error> {
     let mut declared_tools: BTreeSet<String> = BTreeSet::new();
     let mut grammars: BTreeMap<String, (String, Grammar)> = BTreeMap::new();
     let mut mcp_packs = BTreeMap::new();
+    let mut mcp_grant_sources: BTreeMap<(String, String), Vec<PathBuf>> = BTreeMap::new();
     let mut program_inputs = BTreeMap::new();
     let operator_commands = operator_commands(layers);
     let root = layers
@@ -2377,11 +2380,19 @@ pub fn merge(layers: &[Layer]) -> Result<Merged, Error> {
             }
         })?;
         if let Some(servers) = table.get("mcp").and_then(toml::Value::as_table) {
-            for name in servers.keys() {
+            for (name, server) in servers {
                 if layer.shared {
                     mcp_packs.insert(name.clone(), layer.path.clone());
                 } else {
                     mcp_packs.remove(name);
+                }
+                for key in mcp::LOCAL_GRANTS {
+                    if server.get(*key).is_some() {
+                        mcp_grant_sources
+                            .entry((name.clone(), key.to_string()))
+                            .or_default()
+                            .push(layer.path.clone());
+                    }
                 }
             }
         }
@@ -2480,6 +2491,7 @@ pub fn merge(layers: &[Layer]) -> Result<Merged, Error> {
         hidden_tools,
         grammars,
         mcp_packs,
+        mcp_grant_sources,
         sources: declared,
     })
 }
