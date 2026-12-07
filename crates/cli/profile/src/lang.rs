@@ -2193,7 +2193,7 @@ pub struct Merged {
     pub(crate) grammars: BTreeMap<String, toml::Table>,
     /// The pack file that last set each `[mcp.<name>]` that the profile does not set, by name.
     pub(crate) mcp_packs: BTreeMap<String, PathBuf>,
-    /// Each file that holds the `filesystem` or `mach` of an `[mcp.<name>]`, by name and key.
+    /// Each file that holds an `[mcp.<name>]` table of `mcp::LOCAL_GRANTS`, by name and key.
     pub(crate) mcp_grant_sources: BTreeMap<(String, String), Vec<PathBuf>>,
     /// The plugin, or `the profile`, that declares each `[secret-source.<scheme>]`, by scheme.
     pub sources: BTreeMap<String, String>,

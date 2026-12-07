@@ -509,9 +509,10 @@ destinations = ["cdn.example.com"]
   lookup = ["org.chromium.Chromium.MachPortRendezvousServer.*"]
   ```
 
-- A server at a URL runs no program in the box, so `box` leaves `filesystem` and `mach` out of a
-  table that adds to one. `box profile show` lists each one it leaves out and the files that set
-  it, and the run goes on.
+- A server at a URL runs no program in the box, so `box` leaves `filesystem`, `mach`, and
+  `network` out of it, whether `box` finds the server or your profile declares it with
+  `type = "http"`. `box profile show` lists each one it leaves out and the files that set it, and
+  the run goes on.
 
 - In a pack, a `when` goes on one entry of a list, not on the table.
 

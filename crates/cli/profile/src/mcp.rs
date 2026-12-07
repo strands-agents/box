@@ -21,8 +21,8 @@ pub(crate) const KNOWN_FIELDS: &[&str] = &[
     "type", "command", "args", "env", "url", "enabled", "disabled",
 ];
 
-/// The grants of an addition that reach a local server's process, which a remote server drops.
-pub(crate) const LOCAL_GRANTS: &[&str] = &["filesystem", "mach"];
+/// The tables that configure a local server's process, which `box` drops from a remote server.
+pub(crate) const LOCAL_GRANTS: &[&str] = &["filesystem", "mach", "network"];
 
 /// The known stdio fields that accept the `references` role.
 pub(crate) const EXPANDED_FIELDS: &[&str] = &["command", "args", "env"];
@@ -524,6 +524,9 @@ pub struct Servers {
     pub sources: Vec<(PathBuf, Reading)>,
     pub detected: Vec<Detected>,
     pub skipped: Vec<Skipped>,
+    /// Each grant left out of a remote server that the profile declares, as
+    /// `(name, key, profile, reason)`.
+    pub declared_drops: Vec<(String, String, PathBuf, String)>,
 }
 
 impl Servers {
@@ -601,7 +604,7 @@ impl Servers {
             .collect()
     }
 
-    /// Each variable a detected server goes without, as `(variable, name, source, reason)`.
+    /// Each variable or grant a server goes without, as `(variable, name, source, reason)`.
     pub fn dropped_lines(&self, home: &Path) -> Vec<(String, String, String, String)> {
         self.detected
             .iter()
@@ -615,6 +618,18 @@ impl Servers {
                     )
                 })
             })
+            .chain(
+                self.declared_drops
+                    .iter()
+                    .map(|(name, key, profile, reason)| {
+                        (
+                            key.clone(),
+                            name.clone(),
+                            tilde(home, profile),
+                            reason.clone(),
+                        )
+                    }),
+            )
             .collect()
     }
 
@@ -739,7 +754,7 @@ pub(crate) struct Context<'a> {
     pub(crate) profile: &'a Path,
     /// The pack file of each addition that a pack holds, which a skipped addition names instead.
     pub(crate) additions: &'a BTreeMap<String, PathBuf>,
-    /// Each file that holds an addition's `filesystem` or `mach`, which a dropped grant names.
+    /// Each file that holds an `[mcp.<name>]` table of `LOCAL_GRANTS`, which a dropped one names.
     pub(crate) grant_sources: &'a BTreeMap<(String, String), Vec<PathBuf>>,
     pub(crate) refusals: &'a Refusals,
     /// The profile's routes, whose hosts a remote server cannot share.
@@ -845,6 +860,37 @@ struct Import {
     /// The syntax that marks a variable in `command` and in `args`.
     command_syntax: Option<Syntax>,
     args_syntax: Option<Syntax>,
+}
+
+/// Remove each of `LOCAL_GRANTS` from the table of the remote server `name`, and return each one
+/// removed as `` (`key`, reason) ``, with the reason naming every file that sets it.
+fn drop_local_grants(
+    name: &str,
+    table: &mut toml::Table,
+    context: &Context<'_>,
+) -> Vec<(String, String)> {
+    let mut dropped = Vec::new();
+    for key in LOCAL_GRANTS {
+        if table.remove(*key).is_none() {
+            continue;
+        }
+        let files = context
+            .grant_sources
+            .get(&(name.to_string(), key.to_string()))
+            .map(|files| {
+                files
+                    .iter()
+                    .map(|file| tilde(context.home, file))
+                    .collect::<Vec<_>>()
+                    .join(" and ")
+            })
+            .unwrap_or_else(|| tilde(context.home, context.profile));
+        dropped.push((
+            format!("`{key}`"),
+            format!("set in {files}, and a remote server has no process in the box to grant it to"),
+        ));
+    }
+    dropped
 }
 
 /// Read each source for import, and add each supported server to `mcp`.
@@ -996,6 +1042,20 @@ pub(crate) fn detect(
         }
         for host in destinations(route) {
             hosts.push((format!("the route {name}"), host));
+        }
+    }
+    for (name, entry) in mcp.iter_mut() {
+        if entry.get("type").and_then(toml::Value::as_str) == Some("http")
+            && let toml::Value::Table(table) = entry
+        {
+            for (key, reason) in drop_local_grants(name, table, context) {
+                servers.declared_drops.push((
+                    name.clone(),
+                    key,
+                    context.profile.to_path_buf(),
+                    reason,
+                ));
+            }
         }
     }
     for (name, entry) in mcp.iter() {
@@ -1158,28 +1218,7 @@ pub(crate) fn detect(
         let mut unusable = Vec::new();
         if let Some(toml::Value::Table(mut additions)) = addition {
             if candidate.transport == Transport::Http {
-                for key in LOCAL_GRANTS {
-                    if additions.remove(*key).is_some() {
-                        let files = context
-                            .grant_sources
-                            .get(&(name.clone(), key.to_string()))
-                            .map(|files| {
-                                files
-                                    .iter()
-                                    .map(|file| tilde(context.home, file))
-                                    .collect::<Vec<_>>()
-                                    .join(" and ")
-                            })
-                            .unwrap_or_else(|| tilde(context.home, context.profile));
-                        unusable.push((
-                            format!("`{key}`"),
-                            format!(
-                                "set in {files}, and a remote server has no process in the box \
-                                 to grant it to"
-                            ),
-                        ));
-                    }
-                }
+                unusable = drop_local_grants(&name, &mut additions, context);
             }
             if let (Some(toml::Value::Array(held)), Some(toml::Value::Array(added))) = (
                 table.get("destinations").cloned(),

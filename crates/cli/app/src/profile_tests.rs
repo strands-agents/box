@@ -11785,6 +11785,59 @@ fn a_packs_addition_that_no_server_takes_is_dropped_and_names_the_pack() {
     );
 }
 
+/// A pack that adds every local grant to the server playwright.
+const LOCAL_GRANTS_PACK: &str = "[mcp.playwright.filesystem]\nread = [\"/usr\"]\n\
+     [mcp.playwright.mach]\nregister = [\"org.chromium.Chromium.MachPortRendezvousServer.*\"]\n\
+     [mcp.playwright.network]\ncontain_egress = false";
+
+#[test]
+fn a_packs_local_grants_on_a_remote_server_the_profile_declares_are_dropped_and_reported() {
+    let (scene, bin) = servers_scene();
+    scene.share("extra", LOCAL_GRANTS_PACK);
+    let (resolved, compiled) = scene
+        .compile_using(
+            &profile(
+                "packs = [\"@box/agent\", \"@box/extra\"]\n[agent]\ncommand = [\"/bin/x\"]\n\
+                 [mcp.playwright]\ntype = \"http\"\ndestinations = [\"localhost:8931\"]",
+            ),
+            &mut OnPath(bin),
+            "/usr/bin:/bin",
+        )
+        .expect("a compile");
+    let file = table(&compiled);
+    let server = &file["mcp"]["playwright"];
+    assert_eq!(
+        server["type"].as_str(),
+        Some("http"),
+        "{}",
+        compiled.box_toml
+    );
+    for key in ["filesystem", "mach", "network"] {
+        assert!(
+            server.get(key).is_none(),
+            "Box Core refuses `{key}` on a remote server: {}",
+            compiled.box_toml
+        );
+    }
+    let pack = scene
+        .root
+        .join("packs/extra/pack.toml")
+        .display()
+        .to_string();
+    let reason =
+        format!("set in {pack}, and a remote server has no process in the box to grant it to");
+    assert_eq!(
+        resolved.servers.dropped_lines(&scene.home()),
+        ["`filesystem`", "`mach`", "`network`"].map(|key| (
+            key.to_string(),
+            "playwright".to_string(),
+            "test.toml".to_string(),
+            reason.clone(),
+        )),
+        "each drop names the server, the profile that declares it, and the pack that sets the grant"
+    );
+}
+
 #[test]
 fn a_packs_local_grants_on_a_remote_server_are_dropped_and_name_the_pack() {
     let (scene, bin) = servers_scene();
@@ -11793,11 +11846,7 @@ fn a_packs_local_grants_on_a_remote_server_are_dropped_and_name_the_pack() {
         r#"{"mcpServers": {"playwright": {"type": "http", "url": "http://localhost:8931/mcp"}}}"#,
     )
     .expect("a host file");
-    scene.share(
-        "extra",
-        "[mcp.playwright.filesystem]\nread = [\"/usr\"]\n\
-         [mcp.playwright.mach]\nregister = [\"org.chromium.Chromium.MachPortRendezvousServer.*\"]",
-    );
+    scene.share("extra", LOCAL_GRANTS_PACK);
     let (resolved, compiled) = scene
         .compile_using(
             &profile(
@@ -11816,7 +11865,7 @@ fn a_packs_local_grants_on_a_remote_server_are_dropped_and_name_the_pack() {
         "{}",
         compiled.box_toml
     );
-    for key in ["filesystem", "mach"] {
+    for key in ["filesystem", "mach", "network"] {
         assert!(
             server.get(key).is_none(),
             "Box Core refuses `{key}` on a remote server: {}",
@@ -11834,18 +11883,24 @@ fn a_packs_local_grants_on_a_remote_server_are_dropped_and_name_the_pack() {
     let reason = |files: &str| {
         format!("set in {files}, and a remote server has no process in the box to grant it to")
     };
-    let [(filesystem, from_both), (mach, from_pack)] = server.dropped.as_slice() else {
-        panic!("two drops: {:?}", server.dropped);
+    let [
+        (filesystem, from_both),
+        (mach, from_pack),
+        (network, network_from),
+    ] = server.dropped.as_slice()
+    else {
+        panic!("three drops: {:?}", server.dropped);
     };
     assert_eq!(
-        (filesystem.as_str(), mach.as_str()),
-        ("`filesystem`", "`mach`")
+        (filesystem.as_str(), mach.as_str(), network.as_str()),
+        ("`filesystem`", "`mach`", "`network`")
     );
     assert_eq!(
         from_pack,
         &reason(&pack),
         "only the pack holds `mach`, though the profile adds to the server too"
     );
+    assert_eq!(network_from, &reason(&pack));
     assert!(
         from_both.starts_with(&format!("set in {pack} and "))
             && from_both.ends_with(&reason("test.toml")["set in ".len()..]),

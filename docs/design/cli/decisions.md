@@ -247,7 +247,7 @@ or when the operator's host configuration holds the value.
 operator's servers, and only the profile declares a server. A pack's `[mcp.<name>]` table adds no
 server: it holds only `filesystem`, `network`, and `mach`, and a `when` goes only on one entry of
 a list. It merges over a server that the operator configured, and a run that finds no server of
-that name drops it. A remote server drops its `filesystem` and `mach`, which grant nothing there. So a pack can grant what a known server needs to start in a box, as a pack
+that name drops it. A remote server drops its `filesystem`, `mach`, and `network`, which configure nothing there. So a pack can grant what a known server needs to start in a box, as a pack
 grants what a host tool needs, and it cannot change the program, the arguments, the environment,
 the destinations, or the key of the server. A `mach` grant is one such need: it applies only to
 that server's processes, and a server has none unless a table names it, so a pack can let a

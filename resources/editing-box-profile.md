@@ -1072,8 +1072,8 @@ A pack can add only `filesystem`, `network`, and `mach`; a profile can add other
 lists join across packs and the profile like the filesystem lists. Box Core checks each name, by
 the rules under Mach services in its configuration reference, and a name it refuses stops the run
 with the reason, before the agent starts. If the
-server is absent, an extension is omitted and reported. If the server is remote (`http`), its
-extension's `filesystem` and `mach` are omitted and reported. A profile table with `type` replaces the
+server is absent, an extension is omitted and reported. If the server is remote (`http`), found or
+declared, its `filesystem`, `mach`, and `network` are omitted and reported. A profile table with `type` replaces the
 discovered declaration. The host entry remains in the agent configuration import; the profile
 table supplies its permissions and Box configuration. If the host has no entry, supply the
 agent-side configuration separately. When the table changes the executable filename or
