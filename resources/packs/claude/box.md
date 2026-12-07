@@ -48,6 +48,10 @@ The box has no DNS. A lookup of a network host fails, with an error such as `ENO
 hosts through the box's proxy. On macOS, a tool that the profile lets connect directly is the
 exception.
 
+- If Box asks you to refresh a remote tool list, use `tools/list` at the same address with the
+  current session ID, if present. Fetch one complete list, up to 256 pages. If the tool is listed
+  and your inputs match its definition, retry the call once. If you cannot finish the list, the
+  tool or inputs no longer match, or the retry fails, stop and report the server and error.
 - Do not tell the user that a file or program does not exist when the box can have refused it.
   Say that the box probably refused it, and name the path, program, or host.
 - Do not work around a refusal: do not copy files to other places, reach a refused file with

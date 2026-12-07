@@ -267,6 +267,9 @@ interpreters are part of the code the operator must trust.
 1. It [hardens the trusted process](decisions.md#the-trusted-processs-memory-is-a-defended-asset)
    against memory access by other processes running as the same user. This adds protection but
    does not guarantee it. Root can bypass it.
+   On Linux, it prepares selected native filesystem checks and drops loader capabilities before creating runtime threads.
+   For library runs with an `on_ready` callback, an advisory configuration read can skip unused checks;
+   [the authoritative read still follows the callback](../user/native-filesystem-policy.md#linux-arm64-requirements).
 2. It reads `box.toml` and locks the box directory. It records the canonical path and filesystem
    identity of each source file it opens.
    [Later steps use the validated identities](decisions.md#a-run-validates-once-then-acts-on-the-identity-it-approved),
@@ -277,8 +280,11 @@ interpreters are part of the code the operator must trust.
    `reads` or `deny` entry whose path does not exist, which no sandbox of the run denies. Before those lines, it refuses a write grant that
    covers a program and a grant that reaches a path that a source protects.
    The check reads no table of a left-out tool. A run that
-   this check stops leaves a new box directory empty. It then stores the box record, prepares
-   the box directory, and takes the run lock.
+   this check stops leaves a new box directory empty. It then stores the box record and takes
+   the run lock. On the first run of a box directory, it also opens the policy history here and
+   installs the policy in it, so that a first run that a later step stops leaves a box directory
+   that the next run can use. [No control-plane record names that install](../user/telemetry.md#a-control-plane-record)
+   when the first run stops before step 4. It then prepares the box directory.
    It then prints a `left out` line on stderr for each tool that it left out. No later step sees
    a left-out tool, so it gets no grants, no file of its own, and no tool selection. Its grammar
    stays in the policy and still decides another table with the same program name.
@@ -286,7 +292,9 @@ interpreters are part of the code the operator must trust.
    and opens the collector to record the steps that follow. A read that fails here is on stderr
    alone.
 4. It installs the policy, in log-only mode when the `policy` table says so, and prints one line on
-   stderr naming what a log-only run exposes. Parsing or validation errors stop startup. Box also
+   stderr naming what a log-only run exposes. Parsing or validation errors stop startup. On a
+   first run, the policy is the one that step 2 installed, and a refusal of step 2 stops startup
+   here, after the collector records it. Box also
    [rejects rules it can prove will never match](decisions.md#a-rule-that-cannot-fire-is-refused-at-load-and-an-uncertain-one-warns).
    It warns when it finds a rule that may never match but cannot prove it.
    Box then binds each experimental tool grammar to the program file of each `[tool]` it covers,
@@ -310,6 +318,8 @@ interpreters are part of the code the operator must trust.
    event metadata, the host-wide event count, and each volume's history identifier, and that a
    root process can delete any volume's event history. A selected stdio MCP server gets it before
    the agent starts, and again when the server starts.
+   On macOS, a tool or stdio MCP server with a `mach` table gets a line listing each Mach service
+   it may register or look up.
    On Linux, `filesystem.receive_mounts` adds a line naming each selected directory and the
    whole-directory read, write, and execution contract. The line states that future mounts keep
    the trusted publisher's options. Local servers also get this disclosure before the agent starts

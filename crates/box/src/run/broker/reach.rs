@@ -1293,6 +1293,7 @@ mod linked_command_mutation_tests {
                 "reader".to_string(),
                 ProcessSpec {
                     file_watching: false,
+                    mach: Default::default(),
                     native_filesystem_policy: None,
                     command: vec![command.display().to_string()],
                     workspace: None,
