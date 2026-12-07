@@ -314,7 +314,8 @@ opens:
   header, the URL, or another setting of a remote server. The agent's copy of that server's
   settings loses each setting that holds the value, and a remote server whose URL holds it isn't
   in the copy. `box` also leaves out a remote server that takes its key from another variable
-  with that value. `box` doesn't look for that value in the `command` or another setting of a
+  with that value. `box` finds the value as you wrote it and in percent-encoded form, such as
+  `%2F` for `/` in a URL. `box` doesn't look for that value in the `command` or another setting of a
   local server, so don't paste one there. And a server that the box saved with such a setting
   before you listed the plugin keeps it. `box` reports the saved settings as different, except
   when no server is left to import into them. To drop the setting, follow the
