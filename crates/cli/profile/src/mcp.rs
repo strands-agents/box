@@ -2317,9 +2317,36 @@ fn sets_credential(fields: &Map<String, Value>, credentials: &Credentials) -> Op
     })
 }
 
+/// `text` with each `%XX` escape replaced by its byte, as a URL carries a character such as `/` or
+/// `+`. An escape that is not two hex digits stays as written, so a stray `%` hides no value after
+/// it.
+fn percent_unescaped(text: &str) -> String {
+    let mut bytes = Vec::with_capacity(text.len());
+    let mut rest = text.as_bytes();
+    while let Some((&byte, after)) = rest.split_first() {
+        let escape = (byte == b'%')
+            .then(|| after.get(..2))
+            .flatten()
+            .filter(|digits| digits.iter().all(u8::is_ascii_hexdigit))
+            .and_then(|digits| std::str::from_utf8(digits).ok())
+            .and_then(|digits| u8::from_str_radix(digits, 16).ok());
+        match escape {
+            Some(unescaped) => {
+                bytes.push(unescaped);
+                rest = &after[2..];
+            }
+            None => {
+                bytes.push(byte);
+                rest = after;
+            }
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 /// The first `(name, value)` of `env` whose value holds the operator's non-blank value of a
 /// variable that a `pass-secret-env` entry covers, a prefix entry included, as `(name, the
-/// variable, its source)`.
+/// variable, its source)`. A value holds it as written or in percent-encoded form.
 fn held_credential<'a>(
     env: impl Iterator<Item = (&'a str, &'a str)> + Clone,
     sources: &impl Sources,
@@ -2338,9 +2365,10 @@ fn held_credential<'a>(
         if value.trim().is_empty() {
             return None;
         }
-        let (name, _) = env
-            .clone()
-            .find(|(_, held)| held.contains(value.as_str()))?;
+        let (name, _) = env.clone().find(|(_, held)| {
+            held.contains(value.as_str())
+                || (held.contains('%') && percent_unescaped(held).contains(value.as_str()))
+        })?;
         Some((name, variable, source))
     })
 }
@@ -6146,6 +6174,7 @@ mod tests {
                 "arg-mixed": {"command": "tool", "args": ["--arg-mixed", "--as", "ops_real:${OP_ACCOUNT}"], "env": {"LEVEL": "info"}},
                 "arg-off": {"command": "tool", "args": ["--arg-off", "Bearer ops_real"], "enabled": false},
                 "arg-plain": {"command": "tool", "args": ["--arg-plain", "", "ops_other"]},
+                "arg-encoded": {"command": "tool", "args": ["--arg-encoded", "--url=https://x.example.com/?k=ops%5Freal"]},
                 "remote": {"url": "https://vault.example.com", "headers": {"X-Key": "${OP_SERVICE_ACCOUNT_TOKEN}"}}
             }}"#,
         );
@@ -6229,6 +6258,7 @@ mod tests {
                 vault_source(variable)
             )
         };
+        let arg_encoded = argument(2, "OP_SERVICE_ACCOUNT_TOKEN");
         let (arg_mixed, arg_pasted, arg_session) = (
             argument(3, "OP_SERVICE_ACCOUNT_TOKEN"),
             argument(2, "OP_SERVICE_ACCOUNT_TOKEN"),
@@ -6247,6 +6277,7 @@ mod tests {
             reasons(&servers),
             vec![
                 ("alias", alias.as_str()),
+                ("arg-encoded", arg_encoded.as_str()),
                 ("arg-mixed", arg_mixed.as_str()),
                 ("arg-off", other("arg-off")),
                 ("arg-pasted", arg_pasted.as_str()),
@@ -6298,7 +6329,8 @@ mod tests {
                 "arg-session",
                 "arg-mixed",
                 "arg-off",
-                "arg-plain"
+                "arg-plain",
+                "arg-encoded"
             ]
             .map(|name| imported[name].clone()),
             [
@@ -6313,6 +6345,7 @@ mod tests {
                 serde_json::json!({"command": "tool", "env": {"LEVEL": "info"}}),
                 serde_json::json!({"command": "tool", "enabled": false}),
                 serde_json::json!({"command": "tool", "args": ["--arg-plain", "", "ops_other"]}),
+                serde_json::json!({"command": "tool"}),
             ],
             "the agent's copy of a server that writes the value of a credential keeps no `env`, \
              and of one that writes it in an argument no `args`, whatever skips it, and a \
@@ -6320,11 +6353,21 @@ mod tests {
         );
     }
 
+    /// Only `%` and two hex digits make an escape, so a `%` before a sign or at the end of the
+    /// text stays as written and hides no value after it.
+    #[test]
+    fn a_percent_escape_is_two_hex_digits() {
+        assert_eq!(percent_unescaped("100%+a%2Fb%2fc%"), "100%+a/b/c%");
+        assert_eq!(percent_unescaped("%zz%4"), "%zz%4");
+        assert_eq!(percent_unescaped("p%C3%A4ss"), "päss");
+    }
+
     /// A remote server whose settings hold, as written, the operator's value of a variable that a
     /// secret source passes to its program is left out, and the agent's copy of it loses each
     /// setting that holds the value, in its name, a string, or a key at any depth, or the whole
-    /// server when its `url` holds it. No reason names the value. A remote server that takes its
-    /// key from another variable with that value is left out too.
+    /// server when its `url` holds it, as written or in percent-encoded form. No reason names the
+    /// value. A remote server that takes its key from another variable with that value is left
+    /// out too.
     #[test]
     fn a_remote_server_that_holds_the_value_of_a_vault_credential_is_skipped() {
         let mut host = Host::new();
@@ -6355,6 +6398,9 @@ mod tests {
                 "top-key": {"url": "https://topkey.example.com", "ops_real": "x"},
                 "top-both": {"url": "https://topboth.example.com", "session_real": {"k": "ops_real"}},
                 "disabled": {"url": "https://disabled.example.com/ops_real", "disabled": true},
+                "encoded-url": {"url": "https://enc.example.com/mcp?pct=100%&key=ops%5freal"},
+                "encoded-header": {"url": "https://ench.example.com", "headers": {"X-Callback": "https://cb.example.com/?t=session%5Freal"}},
+                "encoded-other": {"url": "https://enco.example.com/mcp?pct=100%&key=ops%5Fother"},
                 "bare": "session_real",
                 "plain": {"url": "https://plain.example.com", "headers": {"X-Key": "ops_other"}},
                 "other-key": {"url": "https://other.example.com", "headers": {"X-Key": "${OTHER_KEY}"}}
@@ -6423,6 +6469,14 @@ mod tests {
                 ("bearer-alias", alias),
                 ("disabled", "is turned off (disabled = true)"),
                 (
+                    "encoded-header",
+                    held("headers X-Callback", "OP_SESSION_my").as_str()
+                ),
+                (
+                    "encoded-url",
+                    held("url", "OP_SERVICE_ACCOUNT_TOKEN").as_str()
+                ),
+                (
                     "header",
                     held("headers Authorization", "OP_SERVICE_ACCOUNT_TOKEN").as_str()
                 ),
@@ -6464,8 +6518,9 @@ mod tests {
         );
         assert_eq!(
             mcp.keys().map(String::as_str).collect::<Vec<_>>(),
-            ["other-key", "plain"],
-            "a header with another key, pasted or in a variable, comes in"
+            ["encoded-other", "other-key", "plain"],
+            "a header with another key, pasted or in a variable, comes in, and so does a URL \
+             with another key in percent-encoded form"
         );
         assert_eq!(
             mcp["other-key"]["secret"]["ref"].as_str(),
@@ -6478,6 +6533,8 @@ mod tests {
                 "alias",
                 "alias-query",
                 "array",
+                "encoded-header",
+                "encoded-other",
                 "header",
                 "key",
                 "key-only",
@@ -6507,6 +6564,8 @@ mod tests {
                 "key-only",
                 "top-key",
                 "top-both",
+                "encoded-header",
+                "encoded-other",
                 "alias",
                 "plain"
             ]
@@ -6523,6 +6582,8 @@ mod tests {
                 serde_json::json!({"url": "https://keyonly.example.com"}),
                 serde_json::json!({"url": "https://topkey.example.com"}),
                 serde_json::json!({"url": "https://topboth.example.com"}),
+                serde_json::json!({"url": "https://ench.example.com"}),
+                serde_json::json!({"url": "https://enco.example.com/mcp?pct=100%&key=ops%5Fother"}),
                 serde_json::json!({"url": "https://alias.example.com", "headers": {"X-Key": "${MY_OP}"}}),
                 serde_json::json!({"url": "https://plain.example.com", "headers": {"X-Key": "ops_other"}}),
             ],
