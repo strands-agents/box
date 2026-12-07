@@ -2252,22 +2252,23 @@ done"#
                 }
                 let _ = program.input(format!("{frame}\n").into_bytes()).await;
                 let answer = next_output(&mut output).await;
-                let denies = recorder
+                let recorded = recorder
                     .recorded()
                     .iter()
-                    .filter(|decision| {
+                    .map(|decision| {
                         let (action, resource, rule, verdict, _) = decision.parts();
-                        action == r#"Box::Action::"mcp:call""#
-                            && resource == "issues-mcp"
-                            && rule
-                                == &crate::run::telemetry::EffectiveRule::Enforcement("mcp-frame")
-                            && verdict == crate::run::telemetry::EffectiveVerdict::Deny
+                        format!("{action} {resource} {rule:?} {verdict:?}")
                     })
-                    .count();
-                if answer["error"]["code"] != code || denies != 1 || forwarded(log.path(), frame) {
-                    failures.push(format!(
-                        "{name}: answer {answer}, mcp-frame denies {denies}"
-                    ));
+                    .collect::<Vec<_>>();
+                let expected = [
+                    r#"Box::Action::"mcp:call" issues-mcp Enforcement("mcp-frame") Deny"#
+                        .to_string(),
+                ];
+                if answer["error"]["code"] != code
+                    || recorded != expected
+                    || forwarded(log.path(), frame)
+                {
+                    failures.push(format!("{name}: answer {answer}, recorded {recorded:?}"));
                 }
                 program
                     .stop_and_wait()
