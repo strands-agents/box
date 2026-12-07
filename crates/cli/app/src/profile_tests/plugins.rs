@@ -1247,14 +1247,14 @@ fn a_profiles_own_source_program_and_files_are_refused_under_a_write_grant() {
 #[test]
 fn a_path_that_a_reference_completes_in_a_sources_command_is_checked() {
     let (scene, mut host) = plugins_scene();
-    let secrets = scene.root.join("secrets");
-    let team = secrets.join("team");
+    let names_dir = scene.root.join("secrets");
+    let team = names_dir.join("team");
     let inner = team.join("inner");
     std::fs::create_dir_all(&inner).expect("a folder in a folder");
     let home_grant = scene.home().join("vaultconf/team");
     std::fs::create_dir_all(&home_grant).expect("a folder under the home");
     // Box Core reads the reference of a route as written, so its name ends with the space.
-    let spaced = secrets.join("team ");
+    let spaced = names_dir.join("team ");
     std::fs::create_dir_all(&spaced).expect("a folder whose name ends with a space");
     let op = host.bin.join("op").display().to_string();
     let route = |reference: &str| {
@@ -1275,7 +1275,7 @@ fn a_path_that_a_reference_completes_in_a_sources_command_is_checked() {
             grant.display()
         )
     };
-    let in_secrets = format!("{}/{{ref}}", secrets.display());
+    let in_names_dir = format!("{}/{{ref}}", names_dir.display());
     // Box Core starts the program in `/`, so a path with no `/` at its start is read from there.
     let from_root = |path: &Path| {
         path.strip_prefix("/")
@@ -1302,7 +1302,7 @@ fn a_path_that_a_reference_completes_in_a_sources_command_is_checked() {
     };
     for (argument, grant, names, path, reference, holds) in [
         (
-            in_secrets.clone(),
+            in_names_dir.clone(),
             &team,
             route("vault://team"),
             team.clone(),
@@ -1310,7 +1310,7 @@ fn a_path_that_a_reference_completes_in_a_sources_command_is_checked() {
             false,
         ),
         (
-            format!("-file={in_secrets}"),
+            format!("-file={in_names_dir}"),
             &team,
             route("vault://team"),
             team.clone(),
@@ -1318,7 +1318,7 @@ fn a_path_that_a_reference_completes_in_a_sources_command_is_checked() {
             false,
         ),
         (
-            in_secrets.clone(),
+            in_names_dir.clone(),
             &team,
             route("vault://team#password"),
             team.clone(),
@@ -1326,7 +1326,7 @@ fn a_path_that_a_reference_completes_in_a_sources_command_is_checked() {
             false,
         ),
         (
-            in_secrets.clone(),
+            in_names_dir.clone(),
             &team,
             route("vault://team/key"),
             team.join("key"),
@@ -1334,7 +1334,7 @@ fn a_path_that_a_reference_completes_in_a_sources_command_is_checked() {
             false,
         ),
         (
-            in_secrets.clone(),
+            in_names_dir.clone(),
             &inner,
             route("vault://team"),
             team.clone(),
@@ -1342,7 +1342,7 @@ fn a_path_that_a_reference_completes_in_a_sources_command_is_checked() {
             true,
         ),
         (
-            in_secrets.clone(),
+            in_names_dir.clone(),
             &team,
             server.to_string(),
             team.clone(),
@@ -1350,7 +1350,7 @@ fn a_path_that_a_reference_completes_in_a_sources_command_is_checked() {
             false,
         ),
         (
-            in_secrets.clone(),
+            in_names_dir.clone(),
             &team,
             target.to_string(),
             team.clone(),
@@ -1358,7 +1358,7 @@ fn a_path_that_a_reference_completes_in_a_sources_command_is_checked() {
             false,
         ),
         (
-            in_secrets.clone(),
+            in_names_dir.clone(),
             &team,
             format!(
                 "{}{}",
@@ -1370,7 +1370,7 @@ fn a_path_that_a_reference_completes_in_a_sources_command_is_checked() {
             false,
         ),
         (
-            in_secrets.clone(),
+            in_names_dir.clone(),
             &spaced,
             route("vault://team "),
             spaced.clone(),
@@ -1378,7 +1378,7 @@ fn a_path_that_a_reference_completes_in_a_sources_command_is_checked() {
             false,
         ),
         (
-            in_secrets.clone(),
+            in_names_dir.clone(),
             &team,
             target.replace("vault://team", " vault://team "),
             team.clone(),
@@ -1402,7 +1402,7 @@ fn a_path_that_a_reference_completes_in_a_sources_command_is_checked() {
             false,
         ),
         (
-            format!("{}/{{ref}}", from_root(&secrets)),
+            format!("{}/{{ref}}", from_root(&names_dir)),
             &inner,
             route("vault://team"),
             team.clone(),
@@ -1461,11 +1461,11 @@ fn a_path_that_a_reference_completes_in_a_sources_command_is_checked() {
         );
     }
     for (argument, names) in [
-        (in_secrets.clone(), route("vault://shared")),
-        (in_secrets.clone(), route("vault://team ")),
-        (in_secrets.clone(), route("other://team")),
-        (in_secrets.clone(), route("env://TEAM")),
-        (format!("vault://{in_secrets}"), route("vault://team")),
+        (in_names_dir.clone(), route("vault://shared")),
+        (in_names_dir.clone(), route("vault://team ")),
+        (in_names_dir.clone(), route("other://team")),
+        (in_names_dir.clone(), route("env://TEAM")),
+        (format!("vault://{in_names_dir}"), route("vault://team")),
         ("{ref}".to_string(), route("vault://team")),
     ] {
         let text = source(&team, &argument, &names);
@@ -1486,7 +1486,7 @@ fn a_path_that_a_reference_completes_in_a_sources_command_is_checked() {
         "1password",
         &ONEPASSWORD.replace(
             "\"read\", \"op://{ref}\"",
-            &format!("\"--settings\", {in_secrets:?}, \"read\", \"op://{{ref}}\""),
+            &format!("\"--settings\", {in_names_dir:?}, \"read\", \"op://{{ref}}\""),
         ),
     );
     let text = format!(
