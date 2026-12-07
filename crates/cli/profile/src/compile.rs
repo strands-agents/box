@@ -1207,8 +1207,9 @@ fn with_flag_values(mut command: Vec<String>) -> Vec<String> {
 /// source as its table writes it, as `(the path, the reference)`: each element after the program
 /// that holds `{ref}`, with the name of the reference in its place, as Box Core writes it when it
 /// runs the program, and the value of such a `<flag>=<value>` element, when it is a full path or
-/// a path under the home. A path with a `..` step is there once more without it, because the
-/// reach check cannot follow that step through a folder that is absent.
+/// a path under the home, and each other such element or value as the path that it names from
+/// the folder that Box Core starts the program in. A path with a `..` step is there once more
+/// without it, because the reach check cannot follow that step through a folder that is absent.
 fn completed_paths(command: &[String], references: &[(String, String)]) -> Vec<(String, String)> {
     let mut found = Vec::new();
     for element in command
@@ -1220,11 +1221,14 @@ fn completed_paths(command: &[String], references: &[(String, String)]) -> Vec<(
             let element = element.replace(REF, name);
             let value = element.split_once('=').map(|(_, value)| value);
             for path in [Some(element.as_str()), value].into_iter().flatten() {
-                if !names_a_host_path(path) {
-                    continue;
-                }
-                let plain = without_parent_steps(path);
-                found.push((path.to_string(), reference.clone()));
+                // Box Core starts the program in `/`, so a relative path is read from there.
+                let path = if names_a_host_path(path) {
+                    path.to_string()
+                } else {
+                    format!("{SOURCE_DIRECTORY}{path}")
+                };
+                let plain = without_parent_steps(&path);
+                found.push((path.clone(), reference.clone()));
                 if plain != path {
                     found.push((plain, reference.clone()));
                 }
@@ -1234,8 +1238,13 @@ fn completed_paths(command: &[String], references: &[(String, String)]) -> Vec<(
     found
 }
 
-/// What Box Core replaces with the name of a reference in the `command` of a secret source.
+/// What Box Core replaces with the name of a reference in the `command` of a secret source. Keep
+/// it equal to Box Core's `SECRET_REFERENCE_TOKEN`, which Box Core does not export.
 const REF: &str = "{ref}";
+
+/// The folder that Box Core starts the program of a secret source in. Keep it equal to Box Core's
+/// `WORKING_DIRECTORY` of a command source, which Box Core does not export.
+const SOURCE_DIRECTORY: &str = "/";
 
 /// `path` with each `<name>/..` pair and each `.` step removed, as text. A leading `~` is the
 /// home, not a name, so `~/..` stays.

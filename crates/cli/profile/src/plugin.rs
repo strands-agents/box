@@ -1122,7 +1122,8 @@ pub(crate) fn refuse_pack_references(
 /// its end, which is what Box Core writes in place of `{ref}` in the source's `command`. Box Core
 /// reads the reference of a route or an MCP server as written, white space at its end included,
 /// and the reference of a telemetry target without the white space at its ends, so the name is
-/// taken the same way.
+/// taken the same way. Keep this in step with Box Core's `split_reference` and
+/// `telemetry_secret_uri`, which Box Core does not export.
 pub(crate) fn reference_names(
     egress: &toml::Table,
     mcp: &toml::Table,

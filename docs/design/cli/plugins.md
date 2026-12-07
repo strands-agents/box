@@ -131,7 +131,11 @@ of a profile is. `plugin::check_sources` checks it, and these checks cover both 
   checks each later element that holds `{ref}` once more as Box Core completes it: for each
   reference that the profile names in the source's scheme, with the name of that reference in
   place of `{ref}`. It checks that path also without each `..` step, which it cannot follow
-  through a folder that is absent (`compile::completed_paths`). `plugin::reference_names` takes
+  through a folder that is absent (`compile::completed_paths`). A completed element, or its `=`
+  value, that is no full path and no path under `~` is checked as the path that it names from
+  `/`, where Box Core starts the program (`compile::SOURCE_DIRECTORY`). An element that is
+  written in full with no `{ref}` is checked only when it is a full path, `~`, or a path under
+  `~`. `plugin::reference_names` takes
   the name as Box Core reads it: the reference of a route or an MCP server as written, and the
   reference of a telemetry target without the white space at its ends.
   A message about such a path names the reference. For

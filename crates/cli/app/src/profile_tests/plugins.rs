@@ -1276,6 +1276,15 @@ fn a_path_that_a_reference_completes_in_a_sources_command_is_checked() {
         )
     };
     let in_secrets = format!("{}/{{ref}}", secrets.display());
+    // Box Core starts the program in `/`, so a path with no `/` at its start is read from there.
+    let from_root = |path: &Path| {
+        path.strip_prefix("/")
+            .expect("a full path")
+            .display()
+            .to_string()
+    };
+    let relative_key = format!("vault://{}/key", from_root(&team));
+    let relative_steps = format!("vault://absent/../{}", from_root(&team));
     let message = |path: &Path, reference: &str, grant: &Path, holds: bool| {
         format!(
             "{}, which the reference {reference} completes, {} the write grant {} of `[agent]`, \
@@ -1377,6 +1386,38 @@ fn a_path_that_a_reference_completes_in_a_sources_command_is_checked() {
             false,
         ),
         (
+            "{ref}".to_string(),
+            &team,
+            route(&relative_key),
+            team.join("key"),
+            relative_key.as_str(),
+            false,
+        ),
+        (
+            "-file={ref}".to_string(),
+            &team,
+            route(&relative_key),
+            team.join("key"),
+            relative_key.as_str(),
+            false,
+        ),
+        (
+            format!("{}/{{ref}}", from_root(&secrets)),
+            &inner,
+            route("vault://team"),
+            team.clone(),
+            "vault://team",
+            true,
+        ),
+        (
+            "{ref}".to_string(),
+            &team,
+            route(&relative_steps),
+            team.clone(),
+            relative_steps.as_str(),
+            false,
+        ),
+        (
             "~/../absent/{ref}".to_string(),
             &team,
             route("vault://../secrets/team"),
@@ -1434,7 +1475,7 @@ fn a_path_that_a_reference_completes_in_a_sources_command_is_checked() {
                 panic!(
                     "a reference that completes a path outside every write grant, one with a \
                      space at its end included, a reference of another scheme, and an argument \
-                     that completes to no full path: \
+                     that completes to a path from `/` that no write grant reaches: \
                      {text}: {error}"
                 )
             });

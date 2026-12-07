@@ -98,6 +98,9 @@ each key.
 
 ## Limitations
 
+- `aws` reads a reference that starts with `file://` or `fileb://` from that file, not as the
+  name of a secret (AWS CLI 1.18.147, 1.46.3, and 2.34.48). `box` doesn't check that file. Don't
+  write such a reference.
 - The secret must be in the region that `aws` uses: set `AWS_DEFAULT_REGION`, or `region` in your
   AWS profile. AWS CLI version 2 also reads `AWS_REGION`, and version 1 doesn't. `aws` doesn't take the region from an ARN.
 - Keep the AWS profile that the plugin uses in `~/.aws/config` or `~/.aws/credentials`. The plugin
@@ -136,12 +139,14 @@ each key.
 
 ## Troubleshooting
 
-### The box stops on a secret whose name is a full path
+### The box stops on a secret whose name is also a path
 
-A name that starts with `/`, such as `/prod/db/password`, reaches `aws` as an argument that is a
-full path. `box` stops the run when that path is in your project, in `~/.strands/box`, or in a
-folder the agent can write, or holds such a folder. Use the ARN of the secret as the reference
-in place of its name.
+The name of a secret reaches `aws` as an argument, and `box` reads it as a path: a name that
+starts with `/`, such as `/prod/db/password`, as that full path, and any other name as a path
+from `/`, where Box starts `aws`. `box` stops the run when that path is in your project, in
+`~/.strands/box`, or in a folder the agent can write, or holds such a folder. So a secret named
+`tmp` stops the run when the agent can write a folder under `/tmp`. Use the ARN of the secret as
+the reference in place of its name.
 
 ### The box stops when it starts, with an error from aws
 
