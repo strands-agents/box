@@ -281,6 +281,30 @@ pub fn within(path: &Path, directory: &Path) -> bool {
     path.starts_with(directory)
 }
 
+/// `files` without each existing entry that a `folders` entry names too, or that lies inside one of
+/// them by its name and its target.
+pub(crate) fn drop_files_in_folders(
+    files: &mut Vec<String>,
+    folders: &[String],
+    home: &Path,
+    resolve: &impl Fn(&str) -> PathBuf,
+) {
+    let folders: Vec<(PathBuf, PathBuf)> = folders
+        .iter()
+        .map(|folder| (expand_home(home, Path::new(folder)), resolve(folder)))
+        .collect();
+    files.retain(|file| {
+        let name = expand_home(home, Path::new(file));
+        if std::fs::metadata(&name).is_err() {
+            return true;
+        }
+        let target = resolve(file);
+        !folders.iter().any(|(spelled, folder)| {
+            &name == spelled || (within(&name, folder) && within(&target, folder))
+        })
+    });
+}
+
 pub(crate) fn utf8(path: &Path) -> Result<String, Error> {
     path.to_str()
         .map(str::to_string)

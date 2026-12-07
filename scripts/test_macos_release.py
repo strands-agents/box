@@ -56,6 +56,7 @@ class MacOSReleaseTests(unittest.TestCase):
         from test_release_source import workflow_command
 
         command = workflow_command("Record the macOS build features")
+        # A release receipt follows the selected source, including older tags that used the flag.
         for index, defaults in enumerate([[], ["experimental-idle-flush"]]):
             with self.subTest(defaults=defaults):
                 source = self.root / str(index)
@@ -64,9 +65,10 @@ class MacOSReleaseTests(unittest.TestCase):
                 (crate / "src/lib.rs").write_text("")
                 manifest = (
                     '[package]\nname = "strands-box"\nversion = "0.1.1"\nedition = "2021"\n'
-                    '[features]\nexperimental-idle-flush = []\nnative-filesystem-policy = []\n'
+                    '[features]\nnative-filesystem-policy = []\n'
                 )
                 if defaults:
+                    manifest += "experimental-idle-flush = []\n"
                     manifest += "default = " + json.dumps(defaults) + "\n"
                 (crate / "Cargo.toml").write_text(manifest)
                 (source / "dist").mkdir()

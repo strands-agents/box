@@ -79,6 +79,7 @@ The box prints these warnings when it loads a policy, and then it starts.
 | `P0101` | warning | A `like` pattern names the operator's home after a wildcard, so the load cannot judge what it reaches. | Spell a path under the operator's home as `~/...`. See [address spellings that refuse to load](policy.md#address-spellings-that-refuse-to-load). |
 | `P0102` | warning | A `program` literal holds a path separator, so it matches only that spelling of the program. | Compare `context.input.program_path` to match the resolved binary. See [address spellings that refuse to load](policy.md#address-spellings-that-refuse-to-load). |
 | `P0103` | warning | A permit's temporal clause sits beside another permit for the same principal and action, so its budget may never apply. | Write the cap as a `forbid`. See [a cap written as a permit](policy.md#a-cap-written-as-a-permit). |
+| `P0104` | warning | A `like` pattern starts with `/` and can match the operator's home only in its absolute spelling, so the rule may leave the home out. | To cover what the pattern reaches under the home, also compare with the home-relative form the warning names, such as `like "~/project/*"` and `like "~/*/project/*"` for `/Users/*/project/*`, or with `"~"` and `like "~/*"` when the pattern reaches the whole home. See [address spellings that refuse to load](policy.md#address-spellings-that-refuse-to-load). |
 
 <a id="p02"></a>
 
@@ -165,6 +166,7 @@ is what you intended.
 | `B0212` | warning | A process's write grant reaches the program it runs, so the process can replace that program. | Move the program out of the writable grant, or narrow the grant. See [what is refused](config.md#what-is-refused). |
 | `B0213` | note | The policy runs in log-only mode, so each denial is recorded and the action goes ahead. | Use log-only mode only to trial a policy where it is acceptable that the policy protects nothing. See [log-only mode](policy.md#log-only-mode). |
 | `B0214` | warning | A credsd route names no secret.type, so it signs with AWS credentials. | Set `secret.type = "aws"`, or `"token"` for a token. A later release requires the key. See [credential sources](egress.md#credential-sources). |
+| `B0215` | note | A process may register or look up these macOS Mach services, with no policy decision over their messages, and a name it registers is unavailable to host programs. | Check each name. Remove an entry from the `mach` table if the process does not register or look up that service, and keep `register` entries narrow. See [Mach services](config.md#mach-services). |
 
 <a id="b03"></a>
 
