@@ -135,7 +135,12 @@ pub(crate) struct WhenChanges {
 #[derive(Debug, Clone)]
 pub(crate) enum When {
     Effects(WhenChanges),
-    Unmodeled(Patterns),
+    /// Makes the line `unmodeled`. It keeps its own `case`, so an action option that overrides a
+    /// global option matches the global's entry as the global does.
+    Unmodeled {
+        patterns: Patterns,
+        case: LetterCase,
+    },
 }
 
 impl When {
@@ -143,7 +148,7 @@ impl When {
     pub(super) fn patterns(&self) -> &Patterns {
         match self {
             Self::Effects(changes) => &changes.patterns,
-            Self::Unmodeled(patterns) => patterns,
+            Self::Unmodeled { patterns, .. } => patterns,
         }
     }
 }
@@ -413,6 +418,10 @@ impl EffectChanges {
         effects: &BTreeMap<EffectName, String>,
     ) -> Result<Self, GrammarRefusal> {
         let own = WhenChanges::read(place, entry, effects)?;
+        let letter_case = match case {
+            None | Some(CaseSpec::Sensitive) => LetterCase::Sensitive,
+            Some(CaseSpec::Insensitive) => LetterCase::Insensitive,
+        };
         let when = when
             .into_iter()
             .map(|entry| {
@@ -429,7 +438,10 @@ impl EffectChanges {
                     });
                 }
                 Ok(if unmodeled {
-                    When::Unmodeled(entry.patterns)
+                    When::Unmodeled {
+                        patterns: entry.patterns,
+                        case: letter_case,
+                    }
                 } else {
                     When::Effects(entry)
                 })
@@ -440,13 +452,9 @@ impl EffectChanges {
                 place: place.clone(),
             });
         }
-        let case = match case {
-            None | Some(CaseSpec::Sensitive) => LetterCase::Sensitive,
-            Some(CaseSpec::Insensitive) => LetterCase::Insensitive,
-        };
         Ok(Self {
             patterns: own.patterns,
-            case,
+            case: letter_case,
             adds: own.adds,
             removes: own.removes,
             when,
@@ -692,7 +700,10 @@ operands.refspec = { like = "+*", adds = ["force_push"], removes = ["network"], 
                     adds: effects(&["network"]),
                     removes: Vec::new(),
                 }),
-                When::Unmodeled(patterns(&["-*"], &[])),
+                When::Unmodeled {
+                    patterns: patterns(&["-*"], &[]),
+                    case: LetterCase::Insensitive,
+                },
             ],
             ..changes(&["+*"], &["force_push"], &["network"])
         };

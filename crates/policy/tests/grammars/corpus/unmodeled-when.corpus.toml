@@ -117,3 +117,31 @@ argv = ["pkg", "dist-tag", "add", "--otp=123", "x"]
 action = "dist_tag_add"
 fields = { otp = "123", spec = "x" }
 effects = ["network"]
+
+# An override adds its own effects
+[[case]]
+argv = ["pkg", "unpublish", "--prefix", "./x", "y"]
+action = "unpublish"
+fields = { prefix = "./x", spec = "y" }
+effects = ["custom_prefix", "network"]
+
+# An override keeps the global option's `unmodeled` entry, after the command words
+[[case]]
+argv = ["pkg", "unpublish", "--prefix", "-g", "y"]
+action = "unmodeled"
+
+# and before them
+[[case]]
+argv = ["pkg", "--prefix", "-g", "unpublish", "y"]
+action = "unmodeled"
+
+# A kept entry matches with the global option's `case`, not the override's
+[[case]]
+argv = ["pkg", "unpublish", "--scope", "NONE", "y"]
+action = "unmodeled"
+
+[[case]]
+argv = ["pkg", "unpublish", "--scope", "team", "y"]
+action = "unpublish"
+fields = { scope = "team", spec = "y" }
+effects = ["network"]

@@ -380,12 +380,12 @@ fn apply(
     adds: &mut BTreeSet<EffectName>,
     removes: &mut BTreeSet<EffectName>,
 ) -> Option<()> {
-    let values: Vec<Cow<'_, str>> = values
+    let folded: Vec<Cow<'_, str>> = values
         .iter()
         .map(|value| changes.case.fold(value))
         .collect();
     let matches = |patterns: &Patterns| {
-        values
+        folded
             .iter()
             .any(|value| patterns.matches(value, changes.case))
     };
@@ -394,14 +394,20 @@ fn apply(
         removes.extend(changes.removes.iter().cloned());
     }
     for when in &changes.when {
-        if !matches(when.patterns()) {
-            continue;
-        }
         match when {
-            When::Unmodeled(_) => return None,
+            When::Unmodeled { patterns, case } => {
+                if values
+                    .iter()
+                    .any(|value| patterns.matches(&case.fold(value), *case))
+                {
+                    return None;
+                }
+            }
             When::Effects(when) => {
-                adds.extend(when.adds.iter().cloned());
-                removes.extend(when.removes.iter().cloned());
+                if matches(&when.patterns) {
+                    adds.extend(when.adds.iter().cloned());
+                    removes.extend(when.removes.iter().cloned());
+                }
             }
         }
     }
