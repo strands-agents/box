@@ -5,6 +5,7 @@ on:
     paths:
       - .github/workflows/review-queue*.yml
       - scripts/collect_review_queue.py
+      - scripts/review_readiness.py
       - scripts/test_collect_review_queue.py
   schedule:
     - cron: '7,22,37,52 * * * *'
