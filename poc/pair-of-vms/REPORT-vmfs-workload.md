@@ -97,7 +97,7 @@ Getting the dev tools to run under Box Shell took config friction worth knowing:
 
 | # | Gap | Cause | Fix location | Size |
 |---|---|---|---|---|
-| 1 | Claude's Bash tool returns exit 1 on every call, and its shell snapshot is never sourced | The tool writes `$TMPDIR/claude-XXXX-cwd` and reads `$CLAUDE_CONFIG_DIR/shell-snapshots`. The shell that should see them is Box Shell in the other VM, where `/tmp` is memory-only and `~/.claude` doesn't exist | **Fixed (see "Fix: shared folders from box.toml grants").** vmfs serves `[agent.filesystem]` grants plus the workspace. The Claude config points both variables at a granted `~/.box-claude`, and a pack policy rule covers Shell's writes there. Session 3 had 0 cwd-file exit 1s, the snapshot was sourced, and `~/work` stayed clean. Not yet checked: whether a native box shows the same noise | vmfs (done: commit `c5b4541c`) plus pack config | ~430 lines in `exports.rs`, ~200 in `fs.rs` |
+| 1 | Claude's Bash tool returns exit 1 on every call, and its shell snapshot is never sourced | The tool writes `$TMPDIR/claude-XXXX-cwd` and reads `$CLAUDE_CONFIG_DIR/shell-snapshots`. The shell that should see them is Box Shell in the other VM, where `/tmp` is memory-only and `~/.claude` doesn't exist | **Fixed (see "Fix: shared folders from box.toml grants" and "Fix: every effect inside the grants is decided").** vmfs serves the `[agent.filesystem]` grants, the workspace included only when granted, and policy decides every effect inside them. The Claude config points both variables at a granted `~/.box-claude`, and a pack policy rule covers Shell's writes there. Session 3 had 0 cwd-file exit 1s, the snapshot was sourced, and `~/work` stayed clean. Not yet checked: whether a native box shows the same noise | vmfs (done: commit `c5b4541c`) plus pack config | ~430 lines in `exports.rs`, ~200 in `fs.rs` |
 | 2 | `EMFILE` on big trees | **Fixed (see "Fix: bounded directory descriptors").** vmfs keeps at most `VMFS_DIR_FDS` directory fds open (default 1024) and reopens an evicted directory from its nearest held ancestor. Box peaked at 1,098 fds on the pass that used to need 50,854, with no errors at the 4096 default limit | vmfs (done: commits `0fc04dc0` and `0d9d60a1`) | ~280 lines changed in `vmfs/fs.rs` |
 | 3 | Per-operation policy cost on big trees | ~0.4 ms of policy per LOOKUP or OPEN, ~1.7 ms per CREATE, 0.8–2.2 ms per UNLINK, MKDIR or RENAME. Grep over 34k files took 51 s; 10k creates took 26–31 s | Dogwood (cheaper history writes, as `REPORT-vmfs.md` found) and vmfs (reuse a permit, e.g. a recent read decision for a repeat OPEN) | Dogwood: unsized. Permit reuse: needs a policy-semantics decision |
 | 4 | The agent sees Shell's writes up to the TTL late, and no inotify event fires | Kernel attribute and data caching (1 s), and no server-to-guest invalidation | An invalidation path: FUSE notify needs a virtio-fs notification queue, which the Linux guest driver lacks (guest kernel + libkrun + vmfs). Or TTL 0 with cheap revalidation (policy design). Watchers (`jest --watch`, `tsc -w`, dev servers) in the agent VM miss Shell's writes until then | Large |
@@ -220,8 +220,8 @@ Commit `c5b4541c` on `feature/vmfs-poc` (local, not pushed), on top of `0d9d60a1
 vmfs used to serve one root, `~/work`. Now it serves the agent's `[agent.filesystem]` grants plus `workspace`, through the same single device, the same session and one synthetic tree.
 
 - **Shape.** The FUSE root and every directory above a served root are synthetic and read-only (`0555`). A LOOKUP in them finds only the next step towards a served root: an unserved sibling gets `ENOENT`, and OPEN or MKDIR in them gets `EACCES`. Each served root is a pinned `O_PATH` node, so the directory-descriptor LRU never evicts it.
-- **Manifest.** `STRANDS_BOX_VMFS=vsock:1028:/handoff/vmfs-exports` names a file where Box writes one `MOUNT<TAB>dir|file<TAB>rw|ro|policy` line per served root, by temp file and then rename. The host copies it into the read-only contract share. `agent-init` mounts the device at `/.box/fs` and bind-mounts `/.box/fs$MOUNT` at each `$MOUNT`. With no manifest, nothing is mounted.
-- **Mode per path** (`exports.rs`, `Rights::gate`). Each path gets the union of every rule that covers it:
+- **Manifest.** `STRANDS_BOX_VMFS=vsock:1028:/handoff/vmfs-exports` names a file where Box writes one `MOUNT<TAB>dir|file<TAB>rw|ro` line per served root (it had a third mode, `policy`, until the next fix), by temp file and then rename. The host copies it into the read-only contract share. `agent-init` mounts the device at `/.box/fs` and bind-mounts `/.box/fs$MOUNT` at each `$MOUNT`. With no manifest, nothing is mounted.
+- **Mode per path** (`exports.rs`, `Rights::gate`). *Superseded by "Fix: every effect inside the grants is decided": this design let grants skip policy, which was wrong.* Each path gets the union of every rule that covers it:
 
   | Source | Served | Operations allowed without a decision | Anything else |
   |---|---|---|---|
@@ -234,7 +234,7 @@ vmfs used to serve one root, `~/work`. Now it serves the agent's `[agent.filesys
 
   RENAME and LINK need write on both paths. A path outside every rule, under the workspace, falls back to policy. Anywhere else it is refused. Granted operations take no permit and leave no record. The identity, single-link, symlink and name checks run on every path, granted or not.
 - **System paths.** A grant under `/usr`, `/lib*`, `/bin`, `/sbin`, `/etc`, `/opt`, `/boot`, `/dev`, `/proc`, `/sys`, `/run` or `/nix` isn't served: the agent VM's image supplies it. This is one list (`IMAGE_SUPPLIED`), and each skipped grant is logged as `[vmfs] not serving X: the agent VM's image supplies it`. A missing path is also skipped and logged.
-- **Shell is unchanged.** The grants only stop vmfs from asking policy. A Box Shell write into a granted folder is still decided by policy. The pack therefore adds a rule for its scratch dir (`agent_scratch` in `workload/policy.dw`, which permits `fs:*` on `~/.box-claude/*`).
+- **Shell is unchanged.** The grants only stop vmfs from asking policy (no longer true: see the next fix). A Box Shell write into a granted folder is still decided by policy. The pack therefore adds a rule for its scratch dir (`agent_scratch` in `workload/policy.dw`, which permits `fs:*` on `~/.box-claude/*`).
 
 Claude's config now goes through generic configuration only. `workload/box.toml` sets `CLAUDE_CONFIG_DIR=/home/box/.box-claude/config` and `TMPDIR=CLAUDE_CODE_TMPDIR=/home/box/.box-claude/tmp` in `[agent.env]`. It also adds `/home/box/.box-claude` to `read` and `write`, beside the stub's `/handoff`. `workload/claude-env-mount` is gone, and Box has no Claude-specific code.
 
@@ -251,7 +251,7 @@ POC deployment changes, uncommitted:
 | `cargo test -p strands-box --all-features` | 1,911 passed, 3 failed, 7 ignored, with `--no-fail-fast`. The 3 failures were `overlapping_wildcard_commands_are_refused_before_the_workload_starts`, `two_servers_whose_commands_expand_to_one_command_are_refused_at_start` and `runtime_ignores_workspace_and_private_generated_schema_artifacts`, and each passed when rerun alone. The earlier lib-only run also failed `cached_image_exec_uses_the_opened_directory_after_a_path_swap` once (`ETXTBSY`), and it passed alone too. All four are startup or MCP tests that time out or race under parallel load. No test sets `STRANDS_BOX_VMFS`, so none of them runs vmfs |
 | Unit test `grants_map_to_served_roots_and_unasked_rights` | Passes. It covers write, read, list and metadata rights, deny and deny_write, the workspace policy fallback, skipped image paths, deduplication and nested roots, and the manifest |
 | Hostile client, native Box, `VMFS_DIR_FDS=4`, TTL 1 s | **53/53**: the 39 earlier checks plus 14 new ones, with roots `~/vmfs-ro` (read), `~/vmfs-rw` (read and write) and `~/work`. OPEN and MKDIR on the synthetic root give `EACCES`, and LOOKUP of an unserved sibling gives `ENOENT`. Under the read-only root, OPEN for read works, while OPEN for write and CREATE give `EACCES`, and `..` and `a/../../x` give `EINVAL` (no escape). Under the read-write root, CREATE, WRITE and UNLINK work. `/usr/share/zoneinfo` was logged as image-supplied |
-| Write grant makes no decision | The native run wrote 4 records: 2 name `~/work` and 2 are lifecycle. **0** name `vmfs-rw` or `vmfs-ro` |
+| Write grant makes no decision (the defect the next fix removes) | The native run wrote 4 records: 2 name `~/work` and 2 are lifecycle. **0** name `vmfs-rw` or `vmfs-ro` |
 | `vmfs.sh` in the pair, TTL 1 s | **All 23 result lines are identical** to the `0d9d60a1` run (`diff` is empty). The manifest served `/handoff` rw, `/poc/stub.sh` ro and `~/work` policy |
 | Claude session 3 (session 2's task, new config) | Below |
 
@@ -265,7 +265,7 @@ POC deployment changes, uncommitted:
 | Bash exit 1 | 2 (heredoc bug) | **2, both the heredoc bug** (`git commit -m "$(cat <<'EOF' …)"`: empty message). **0 from the cwd file**: Shell wrote 18 `~/.box-claude/tmp/claude-*-cwd` files, all permitted by `agent_scratch` |
 | Shell snapshot | Sourced | **Sourced**: Shell wrote it (4 writes) and read it on every Bash call (26 reads), all permitted |
 | `git status` | Claude's `.agent-claude/` sat in `~/work` | **Clean in `semver`.** In `ms`, only `?? package-lock.json`, which the seed already had from the host's `npm install`. `~/work` holds only `.env`, `README.md`, `ms` and `semver`. Claude's config, transcript, backups and temp files are all under `~/.box-claude` |
-| Decisions | 9,860 | **2,268**. `~/work`: 1,303 (fs:read 1,270, fs:write 22, fs:move 11). `~/.box-claude`: 48, all Shell's (the cwd files and the snapshot), plus 1 floor refusal. `/dev/null`: 323. Shell exec and spawn: 511. Egress: 77. Claude's own writes into `~/.box-claude` made **no decision** |
+| Decisions | 9,860 | **2,268**. `~/work`: 1,303 (fs:read 1,270, fs:write 22, fs:move 11). `~/.box-claude`: 48, all Shell's (the cwd files and the snapshot), plus 1 floor refusal. `/dev/null`: 323. Shell exec and spawn: 511. Egress: 77. Claude's own writes into `~/.box-claude` made **no decision** (now decided: 3,712 in the next fix's session) |
 | Denials | listed above | 11× `fs:read` of `/usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe` and 11× of `~/.local/bin/claude` (Shell running the snapshot's lookups; 12 + 12 in session 2). 1× `net:connect bedrock.us-west-2.amazonaws.com` (also in session 2). 1× **vmfs-floor hard link on `~/.box-claude/config/.claude.json`**: the floor applies in a granted folder too, and Claude carried on. No reach-floor symlink refusals and no `.env` read this time: Claude didn't run `find` over `node_modules` |
 | Box fds | not sampled | Peak 154 |
 
@@ -397,3 +397,74 @@ and no workload hit it.
 
 The logs are in `host/results/symfix-*` and `workload/results/symfix-*`. The instance is left
 running, with no SG or IAM changes.
+
+## Fix: every effect inside the grants is decided
+
+The previous two fixes served the grants without asking policy, and served the workspace even
+without a grant. That was a design error: it contradicts native filesystem policy, where grants
+bound what the workload can reach and policy decides each open, create, unlink, rename, truncate and
+chmod inside them ([native filesystem policy](../../docs/user/native-filesystem-policy.md): "Both
+restrictions apply. A policy permit cannot expand containment grants"). Box mediates the filesystem
+natively so that every effect is a policy decision; a mount that let a write grant act unasked
+undid that, and a `forbid` on a file inside a granted folder did nothing. The skip also bypassed
+the reach floor, which runs inside the same interceptor, so a granted path was judged by no floor
+either; only vmfs's own identity, name and single-link checks still applied.
+
+vmfs now matches native Box:
+- **It serves exactly the `[agent.filesystem]` grants**, each bounded by its mode. The workspace is
+  served only if a grant covers it.
+- **Every effect inside a served root is a policy decision.** An effect the grant's mode doesn't
+  cover (a write under a `read` grant, anything under `deny`) is refused with `EACCES` before policy
+  sees it, as containment refuses it natively.
+- **Removed:** the branch where a granted effect skipped policy (`Gate::Granted`, and the
+  `Option` permit it needed), the workspace special case (the `policy` right and the
+  `workspace` argument to `Exports::of_agent`), and the manifest's `policy` mode. Rust diff:
+  **+65 −147, net −82 lines**.
+- **Kept:** the synthetic tree, the mode bounds, the identity, name and single-link checks, and the
+  reach floor with its no-follow mode.
+
+Config changes:
+- `workload/box.toml` and `policy-vm/box.toml` grant `/home/box/work` read and write.
+- `workload/policy.dw`'s `agent_scratch` now permits `~/.box-claude` itself as well as everything
+  under it: the root's own LOOKUP is a decision now. It still covers Shell's scratch writes.
+- `host/vmfs-native-grants.sh` and `host/vmfs-native.dw` are the native hostile run, previously only
+  on the host. The policy adds permits for `~/vmfs-ro` and `~/vmfs-rw`, which the old design never
+  asked about, and `agent_scratch` plus a `forbid` on `~/.box-claude/forbidden.txt`.
+- `host/decisions.py` also prints filesystem decisions by root.
+
+| Check | Result |
+|---|---|
+| `cargo build`, `clippy --all-targets`, `fmt --check` (`-p strands-box`, `-p strands-box-shell`, `--all-features`) | Clean: 0 clippy warnings in either package, `fmt --check` clean. `cargo build` prints containment's 68 macOS dead-code warnings on Linux, which predate this change |
+| `cargo test -p strands-box --all-features` | **2,035 passed, 0 failed, 7 ignored**, no `skipping:` lines. The 3 flaky startup tests from the earlier runs passed this time. `cargo test -p strands-box-shell --all-features`: 156 passed, 0 failed |
+| Unit test `grants_are_the_served_roots_and_bound_what_policy_decides` | Passes. An ungranted workspace isn't served, and only its granted `out` is. Covers write, read and `deny_write` bounds, skipped image paths, and the manifest modes |
+| Hostile client, native Box, `VMFS_DIR_FDS=4` | **66/66**: the 63 earlier checks plus 3 new ones. No expectation changed. One label changed: "CREATE under a writable grant (no policy decision)" is now "(policy permits)", because the CREATE is now decided and passes only because `grant_rw` permits it |
+| The 3 new checks | An ungranted sibling of the workspace (`~/vmfs-sibling`) gives `ENOENT`. The CREATE under a write grant shows up in the decision log. A CREATE of `~/.box-claude/forbidden.txt` inside a write grant gives `EACCES` from the `forbid` |
+| Old binary, same config with `~/work` granted | **62/66.** It fails the decision-log check and the `forbid` check, and also **`LOOKUP .env (policy forbids)`**, which gave ok: once the workspace was granted, the old design read `.env` without asking policy. The 4th failure is the walk through `esc-dir`, which gave `ENOTDIR` instead of `EACCES`, because the granted walk skipped the floor's verdict. The sibling check passes on both binaries |
+| Decisions by root in the native run | `~/work` 45 permits and 3 denials, `~/vmfs-rw` 3, `~/vmfs-ro` 3, `~/.box-claude` 1 permit and 1 denial (the `forbid`) |
+| `vmfs.sh` in the pair, TTL 1 s and TTL 0 | **Every check line is identical** to the previous binary at both TTLs, and the two TTLs match. Only the mount lines changed: `~/work` is now `(rw)` instead of `(policy)`, and the stub's `/handoff` and `/poc/stub.sh` fail to bind-mount. Policy has no permit for them, so their root LOOKUP is denied. Before, both were served into the agent VM unasked, `/handoff` read-write. That is the trusted VM's handoff directory, holding `box.log` and the decision records |
+
+**Claude session** (`~/wl-claude.sh grants1`, session 3's config plus the `~/work` grant, same task):
+
+| | Session 3 | Symlinks session | This session |
+|---|---|---|---|
+| Task | Done | Done | **Done.** Both features, `cargo test` and `jest` passing, both commits, `ms/.git/COMMIT_EDITMSG` read back through the mount. Glob isn't available in the session, as before |
+| Wall / turns / cost | 195 s, 48, $0.75 | 228 s, 40, $0.61 | **252 s run (Claude's own 245 s), 58 turns, $0.92** |
+| Tool calls | Bash 25, Edit 11, Read 5 | — | Bash 33, Read 10, Edit 9, ToolSearch 4, Glob 1 |
+| Bash exit 1 | 2 heredoc | 2 heredoc | **3, all the heredoc pin bug** (gap 9a): Claude retried one commit before switching to several `-m` flags. One more Bash call hit the known glob bug (shell#421: `grep … src/*.rs`, "host path does not exist"), which Claude reported as failed but which didn't return exit 1 |
+| Decisions | 2,268 | 109,950 | **8,087.** Filesystem: `~/.box-claude` 3,712 permits and 1 denial, `~/work` 3,184 permits and 1 denial, `/dev` 391 |
+| Denials | 22 + 1 + 1 | 10 + 1 + 1 | 32× `fs:read` of the two `claude` binaries (the snapshot's lookups, as before), 1× `net:connect` bedrock (as before), 1× vmfs-floor hard link on `~/.box-claude/config/.claude.json` (as before), 1× `no_env` on `~/work/.env` (Shell, a recursive search). **New:** 2× `/handoff` and 2× `/poc/stub.sh`, which are agent-init's bind mounts of the stub's grants, now correctly unreachable |
+| Box fds | 154 | — | Peak 143 |
+
+The new denials need no pack rule: they are the stub's own grants, which the agent VM should never
+have reached. `~/.box-claude` was the one root whose effects moved from undecided to decided, and
+`agent_scratch` permits all 3,712 of them. That is the cost of mediating Claude's config and
+transcript I/O, about as many decisions as the workspace itself. It is the likely reason this
+session is slower than the earlier ones, together with session-to-session noise in turns. A pack
+that knows these files are the agent's own could still permit them with one rule, but the decision
+is policy's, not the mount's.
+
+**Deployment.** The host build is `~/box-vmfs`, from the working tree on top of `7898eb7c`, in
+`~/run/box-core/box` and in the trusted VM rootfs. The previous binary is kept at
+`~/run/box-core/box.prev-7898eb7c`. The host logs are `~/grants-hostile.log`,
+`~/grants-hostile-prev.log`, `~/grants-vmfs-{1000,0}.log` and `~/wl-out/grants1/`. The instance is
+left running, with no SG or IAM changes.

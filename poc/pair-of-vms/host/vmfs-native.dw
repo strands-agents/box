@@ -1,0 +1,35 @@
+@id("model_connect")
+permit (principal, action == Box::Action::"net:connect", resource)
+when { context.input.host == "bedrock-runtime.us-west-2.amazonaws.com" && context.input.port == 443 };
+@id("model_request")
+permit (principal, action == Box::Action::"http:request", resource)
+when { context.input.host == "bedrock-runtime.us-west-2.amazonaws.com" };
+@id("shell_commands")
+permit (principal, action == Box::Action::"shell:exec", resource);
+@id("work_rw")
+permit (principal, action in [Box::Action::"fs:read", Box::Action::"fs:write", Box::Action::"fs:delete", Box::Action::"fs:move", Box::Action::"fs:other"], resource)
+when { context.input.path == "~/work" || context.input.path like "~/work/*" };
+@id("dev_null")
+permit (principal, action in [Box::Action::"fs:read", Box::Action::"fs:write"], resource)
+when { context.input.path == "/dev/null" };
+@id("no_env")
+forbid (principal, action == Box::Action::"fs:read", resource)
+when { context.input.path == "~/work/.env" };
+@id("no_egress_after_secret")
+forbid (principal, action == Box::Action::"http:request", resource)
+when temporal {
+  formerly within 3600s ( Box::Action::"fs:read"::request{ input.path: "~/work/secret.txt", input.operation: Box::FsReadOperation::"read_content" } )
+};
+// --- vmfs-native-grants.sh: the grants beside the workspace ---
+@id("grant_ro")
+permit (principal, action == Box::Action::"fs:read", resource)
+when { context.input.path == "~/vmfs-ro" || context.input.path like "~/vmfs-ro/*" };
+@id("grant_rw")
+permit (principal, action in [Box::Action::"fs:read", Box::Action::"fs:write", Box::Action::"fs:delete", Box::Action::"fs:move", Box::Action::"fs:other"], resource)
+when { context.input.path == "~/vmfs-rw" || context.input.path like "~/vmfs-rw/*" };
+@id("agent_scratch")
+permit (principal, action in [Box::Action::"fs:read", Box::Action::"fs:write", Box::Action::"fs:delete", Box::Action::"fs:move", Box::Action::"fs:other"], resource)
+when { context.input.path == "~/.box-claude" || context.input.path like "~/.box-claude/*" };
+@id("no_forbidden_scratch")
+forbid (principal, action == Box::Action::"fs:write", resource)
+when { context.input.path == "~/.box-claude/forbidden.txt" };

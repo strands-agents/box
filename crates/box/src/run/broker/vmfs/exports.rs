@@ -1,12 +1,14 @@
-//! PROTOTYPE: which paths an agent VM's mount serves, and what each grant lets it do unasked.
+//! PROTOTYPE: which `[agent.filesystem]` grants an agent VM's mount serves, and what each bounds.
 //!
-//! | Source | Served | Unasked |
+//! As in native filesystem policy, a grant bounds what can be reached and policy decides each
+//! effect inside it; an effect outside every grant is refused before policy sees it.
+//!
+//! | Grant | Served | Policy may decide |
 //! |---|---|---|
-//! | `[agent.filesystem]` `write`, `write_file` | yes | read, write |
-//! | `read`, `read_file`, `exec` | yes | read |
+//! | `write`, `write_file` | yes | reads and writes |
+//! | `read`, `read_file`, `exec` | yes | reads |
 //! | `list`, `metadata` | yes | names, attributes |
 //! | `deny`, `deny_write` | no | removes access below it |
-//! | `workspace` | yes | nothing: policy decides each effect |
 //! | any of these under [`IMAGE_SUPPLIED`] | no | the agent VM's own image supplies it |
 
 use std::path::{Path, PathBuf};
@@ -38,32 +40,20 @@ pub(super) struct Root {
     pub(super) dir: bool,
 }
 
-/// What one path may do without a policy decision, and whether policy decides the rest.
+/// Which effects the grants covering one path leave for policy to decide.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Rights {
     read: bool,
     write: bool,
     list: bool,
     metadata: bool,
-    /// Under the workspace: an effect no grant covers is a policy decision, not a refusal.
-    policy: bool,
     deny: bool,
     deny_write: bool,
 }
 
-/// How the server handles one effect on one path.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Gate {
-    /// A grant covers it: act without asking, as containment does natively.
-    Granted,
-    /// Ask policy.
-    Decide,
-    /// No grant covers it and policy does not govern the path.
-    Refused,
-}
-
 impl Rights {
-    fn covers(&self, operation: &FsOperation) -> bool {
+    /// Whether a grant bounds `operation` here, so policy decides it rather than it being refused.
+    pub(super) fn covers(&self, operation: &FsOperation) -> bool {
         if self.deny {
             return false;
         }
@@ -80,29 +70,15 @@ impl Rights {
             | FsOperation::CreateDir
             | FsOperation::SetPermissions { .. }
             | FsOperation::SetTimes => write,
-            // An operation this table does not name is never granted unasked.
+            // An operation this table does not name is outside every grant.
             #[allow(unreachable_patterns)]
             _ => false,
         }
     }
 
-    pub(super) fn gate(&self, operation: &FsOperation) -> Gate {
-        if self.deny {
-            Gate::Refused
-        } else if self.covers(operation) {
-            Gate::Granted
-        } else if self.policy {
-            Gate::Decide
-        } else {
-            Gate::Refused
-        }
-    }
-
-    /// The mode the agent VM mounts a root with: `rw`, `ro`, or `policy`.
+    /// The mode the agent VM mounts a root with: `rw` or `ro`.
     fn mode(&self) -> &'static str {
-        if self.policy {
-            "policy"
-        } else if self.write && !self.deny_write {
+        if self.write && !self.deny_write {
             "rw"
         } else {
             "ro"
@@ -128,8 +104,8 @@ pub(crate) struct Exports {
 }
 
 impl Exports {
-    /// Derive the exports from the agent's `[agent.filesystem]` grants and its workspace.
-    pub(crate) fn of_agent(filesystem: Option<&Filesystem>, workspace: &Path, home: &Path) -> Self {
+    /// Derive the exports from the agent's `[agent.filesystem]` grants.
+    pub(crate) fn of_agent(filesystem: Option<&Filesystem>, home: &Path) -> Self {
         let mut exports = Self::default();
         let empty = Filesystem::default();
         let filesystem = filesystem.unwrap_or(&empty);
@@ -228,19 +204,6 @@ impl Exports {
                 candidates.push((mount, real));
             }
         }
-        let workspace_mount = workspace.display().to_string();
-        let workspace_real = real_path(&workspace_mount);
-        exports.rules.push(Rule {
-            path: workspace_real
-                .clone()
-                .unwrap_or_else(|| workspace_mount.clone()),
-            exact: false,
-            rights: Rights {
-                policy: true,
-                ..Rights::default()
-            },
-        });
-        candidates.push((workspace_mount, workspace_real));
 
         let mut roots: Vec<Root> = Vec::new();
         for (mount, real) in candidates {
@@ -291,7 +254,6 @@ impl Exports {
                 rights.write |= rule.rights.write;
                 rights.list |= rule.rights.list;
                 rights.metadata |= rule.rights.metadata;
-                rights.policy |= rule.rights.policy;
                 rights.deny |= rule.rights.deny;
                 rights.deny_write |= rule.rights.deny_write;
             }
@@ -306,7 +268,7 @@ impl Exports {
             .find(|root| path == root.real || (root.dir && under(path, &root.real)))
     }
 
-    /// One line per root for the agent VM: `MOUNT<TAB>dir|file<TAB>rw|ro|policy`.
+    /// One line per root for the agent VM: `MOUNT<TAB>dir|file<TAB>rw|ro`.
     pub(super) fn manifest(&self) -> String {
         self.roots
             .iter()
@@ -342,12 +304,8 @@ fn under(path: &str, root: &str) -> bool {
 mod tests {
     use super::*;
 
-    fn exports(workspace: &Path, filesystem: Filesystem) -> Exports {
-        Exports::of_agent(Some(&filesystem), workspace, Path::new("/nonexistent-home"))
-    }
-
     #[test]
-    fn grants_map_to_served_roots_and_unasked_rights() {
+    fn grants_are_the_served_roots_and_bound_what_policy_decides() {
         let base = tempfile::tempdir().expect("tempdir");
         let base = std::fs::canonicalize(base.path()).expect("canonical");
         let work = base.join("work");
@@ -356,31 +314,30 @@ mod tests {
         for dir in [&work, &scratch, &config, &work.join("out")] {
             std::fs::create_dir_all(dir).expect("mkdir");
         }
-        let exports = exports(
-            &work,
-            Filesystem {
-                read: vec![
-                    scratch.clone(),
-                    config.clone(),
-                    "/usr/lib".into(),
-                    work.join("out"),
-                ],
-                write: vec![scratch.clone(), work.join("out")],
-                deny_write: vec![config.join("locked")],
-                ..Filesystem::default()
-            },
-        );
+        let filesystem = Filesystem {
+            read: vec![
+                scratch.clone(),
+                config.clone(),
+                "/usr/lib".into(),
+                work.join("out"),
+            ],
+            write: vec![scratch.clone(), work.join("out")],
+            deny_write: vec![config.join("locked")],
+            ..Filesystem::default()
+        };
+        let exports = Exports::of_agent(Some(&filesystem), Path::new("/nonexistent-home"));
         let mounts: Vec<_> = exports
             .roots
             .iter()
             .map(|root| root.mount.clone())
             .collect();
+        // An ungranted workspace is not served; only its granted `out` is.
         assert_eq!(
             mounts,
             [
                 scratch.display().to_string(),
-                config.display().to_string(),
-                work.display().to_string()
+                work.join("out").display().to_string(),
+                config.display().to_string()
             ]
         );
         assert!(exports.skipped.iter().any(|(path, _)| path == "/usr/lib"));
@@ -388,44 +345,23 @@ mod tests {
             create: true,
             truncate: false,
         };
-        let path = |p: &Path| p.display().to_string();
-        assert_eq!(
-            exports.rights(&path(&scratch.join("f"))).gate(&write),
-            Gate::Granted
-        );
-        assert_eq!(
-            exports.rights(&path(&config.join("f"))).gate(&write),
-            Gate::Refused
-        );
-        assert_eq!(
-            exports
-                .rights(&path(&config.join("f")))
-                .gate(&FsOperation::ReadContent),
-            Gate::Granted
-        );
-        assert_eq!(
-            exports
-                .rights(&path(&work.join("f")))
-                .gate(&FsOperation::ReadContent),
-            Gate::Decide
-        );
-        assert_eq!(
-            exports.rights(&path(&work.join("out/f"))).gate(&write),
-            Gate::Granted
-        );
-        assert_eq!(
-            exports
-                .rights(&path(&base.join("elsewhere")))
-                .gate(&FsOperation::ReadContent),
-            Gate::Refused
-        );
+        let covers = |p: PathBuf, operation: &FsOperation| {
+            exports.rights(&p.display().to_string()).covers(operation)
+        };
+        assert!(covers(scratch.join("f"), &write));
+        assert!(!covers(config.join("f"), &write));
+        assert!(covers(config.join("f"), &FsOperation::ReadContent));
+        assert!(!covers(config.join("locked/f"), &write));
+        assert!(!covers(work.join("f"), &FsOperation::ReadContent));
+        assert!(covers(work.join("out/f"), &write));
+        assert!(!covers(base.join("elsewhere"), &FsOperation::ReadContent));
         assert_eq!(
             exports
                 .manifest()
                 .lines()
                 .map(|l| l.rsplit('\t').next().unwrap())
                 .collect::<Vec<_>>(),
-            ["rw", "ro", "policy"]
+            ["rw", "rw", "ro"]
         );
     }
 }

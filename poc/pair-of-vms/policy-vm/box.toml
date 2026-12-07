@@ -13,8 +13,8 @@ AWS_REGION = "us-west-2"
 [agent.filesystem]
 read_file = ["/poc/stub.sh"]
 exec = ["/usr/bin/sleep"]
-read = ["/handoff"]
-write = ["/handoff"]
+read = ["/handoff", "/home/box/work"]
+write = ["/handoff", "/home/box/work"]
 
 [egress.model]
 destinations = ["bedrock-runtime.us-west-2.amazonaws.com"]

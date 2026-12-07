@@ -15,3 +15,11 @@ print("--- denials")
 for r in rows:
     if r.get("strands.box.policy.verdict")!="permit":
         print({k.split(".")[-1]:v for k,v in r.items() if k not in("strands.box.policy.principal","strands.box.policy.category","file.path")})
+print("--- filesystem decisions by root (verdict counts)")
+roots=collections.defaultdict(collections.Counter)
+for r in rows:
+    res=r.get("strands.box.policy.resource")
+    if not (r.get("strands.box.policy.action") or "").startswith("fs:") or not isinstance(res,str): continue
+    parts=res.split("/")
+    roots["/".join(parts[:2]) if res.startswith("~") else "/".join(parts[:2]) or "/"][r.get("strands.box.policy.verdict")]+=1
+for k,v in sorted(roots.items()): print(f"  {k:24} {dict(v)}")

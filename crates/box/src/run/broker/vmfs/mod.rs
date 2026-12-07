@@ -3,7 +3,7 @@
 //! | Piece | Role |
 //! |---|---|
 //! | [`start_from_environment`] | Listens where `STRANDS_BOX_VMFS` says, one thread per connection |
-//! | [`Exports`] | The roots served, from the agent's grants and workspace, and what each path may do |
+//! | [`Exports`] | The roots served, from the agent's grants, and what each path may reach |
 //! | `serve_session` | Frames, decodes, and answers FUSE requests for one VM's mount |
 //! | [`fs::PolicyFs`] | The inode table; asks policy for every effect, then acts on the held fd |
 //!
@@ -58,10 +58,7 @@ pub(crate) fn start_from_environment(
         eprintln!("strands-box: [vmfs] not serving {path}: {why}");
     }
     if exports.roots.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "no grant or workspace to serve",
-        ));
+        return Err(io::Error::new(io::ErrorKind::NotFound, "no grant to serve"));
     }
     for root in &exports.roots {
         eprintln!(

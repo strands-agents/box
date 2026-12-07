@@ -1,10 +1,9 @@
-//! PROTOTYPE: a FUSE filesystem that serves an agent's grants and workspace at their own paths.
+//! PROTOTYPE: a FUSE filesystem that serves an agent's `[agent.filesystem]` grants at their paths.
 //!
 //! The root and the directories above each served root are synthetic: they list only the names
-//! leading to a served root, and nothing can be made in them. Below a root, an effect an
-//! `[agent.filesystem]` grant covers runs unasked, as containment allows it natively; under the
-//! workspace, any other effect is a Box policy decision; anywhere else it is refused
-//! ([`Exports`]).
+//! leading to a served root, and nothing can be made in them. Below a root, as in native
+//! filesystem policy, an effect the grant's mode bounds is a Box policy decision, and any other
+//! effect is refused before policy sees it ([`Exports`]).
 //!
 //! Each inode the guest knows is its parent inode, its name, and its identity. At most
 //! `VMFS_DIR_FDS` directories (default 1024) and the root keep an `O_PATH` descriptor open; any
@@ -45,7 +44,7 @@ use fuse_backend_rs::api::filesystem::{
     ZeroCopyWriter,
 };
 
-use super::exports::{Exports, Gate};
+use super::exports::Exports;
 use crate::run::broker::shell::{ShellSpec, reported_path};
 use crate::run::telemetry::{DecisionRecorder, EffectiveDecision};
 
@@ -404,44 +403,35 @@ impl PolicyFs {
         Ok(format!("{}/{name}", self.path(parent)?))
     }
 
-    /// How the exports treat one effect: run it unasked, ask policy, or refuse it.
-    fn gate(&self, effect: &EffectAttempt<'_>) -> Gate {
+    /// Whether the grants bound this effect, so policy may decide it.
+    fn granted(&self, effect: &EffectAttempt<'_>) -> bool {
         let write = FsOperation::WriteContent {
             create: true,
             truncate: false,
         };
         match effect {
             EffectAttempt::Filesystem { path, operation } => {
-                self.exports.rights(path).gate(operation)
+                self.exports.rights(path).covers(operation)
             }
             EffectAttempt::FilesystemPair {
                 from,
                 to,
                 operation: FsPairOperation::Rename { .. },
-            } => match (
-                self.exports.rights(from).gate(&write),
-                self.exports.rights(to).gate(&write),
-            ) {
-                (Gate::Granted, Gate::Granted) => Gate::Granted,
-                (Gate::Refused, _) | (_, Gate::Refused) => Gate::Refused,
-                _ => Gate::Decide,
-            },
+            } => self.exports.rights(from).covers(&write) && self.exports.rights(to).covers(&write),
             // A symlink's `from` is its target text; the effect is a new name at `to`.
             EffectAttempt::FilesystemPair {
                 to,
                 operation: FsPairOperation::Symlink,
                 ..
-            } => self.exports.rights(to).gate(&write),
-            _ => Gate::Decide,
+            } => self.exports.rights(to).covers(&write),
+            _ => false,
         }
     }
 
-    /// Admit one effect; a grant admits it with no decision, so there is no permit to settle.
-    fn admit(&self, effect: &EffectAttempt<'_>) -> io::Result<Option<Box<dyn EffectPermit>>> {
-        match self.gate(effect) {
-            Gate::Granted => return Ok(None),
-            Gate::Refused => return Err(errno(libc::EACCES)),
-            Gate::Decide => {}
+    /// Admit one effect within the grants by a policy decision; its permit records how it ended.
+    fn admit(&self, effect: &EffectAttempt<'_>) -> io::Result<Box<dyn EffectPermit>> {
+        if !self.granted(effect) {
+            return Err(errno(libc::EACCES));
         }
         let started = std::time::Instant::now();
         let cpu = Self::thread_cpu_nanos();
@@ -454,7 +444,7 @@ impl PolicyFs {
             Self::thread_cpu_nanos() - cpu,
             std::sync::atomic::Ordering::Relaxed,
         );
-        admitted.map(Some)
+        admitted
     }
 
     fn thread_cpu_nanos() -> u64 {
@@ -476,13 +466,10 @@ impl PolicyFs {
 
     fn settle<T>(
         &self,
-        permit: Option<Box<dyn EffectPermit>>,
+        permit: Box<dyn EffectPermit>,
         result: &io::Result<T>,
         success: EffectResult,
     ) {
-        let Some(permit) = permit else {
-            return;
-        };
         let outcome = match result {
             Ok(_) => success,
             Err(error) => EffectResult::Failed(error.kind()),
@@ -603,12 +590,11 @@ impl PolicyFs {
         let mut permits = Vec::new();
         for operation in operations {
             match self.admit(&EffectAttempt::Filesystem { path, operation }) {
-                Ok(Some(permit)) => permits.push(permit),
-                Ok(None) => {}
+                Ok(permit) => permits.push(permit),
                 Err(error) => {
                     let failed: io::Result<()> = Err(errno(libc::EACCES));
                     for permit in permits {
-                        self.settle(Some(permit), &failed, EffectResult::Completed);
+                        self.settle(permit, &failed, EffectResult::Completed);
                     }
                     return Err(error);
                 }
@@ -619,7 +605,7 @@ impl PolicyFs {
 
     fn settle_all<T>(&self, permits: Vec<Box<dyn EffectPermit>>, result: &io::Result<T>) {
         for permit in permits {
-            self.settle(Some(permit), result, EffectResult::DescriptorIssued);
+            self.settle(permit, result, EffectResult::DescriptorIssued);
         }
     }
 

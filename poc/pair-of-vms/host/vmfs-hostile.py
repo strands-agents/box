@@ -3,9 +3,12 @@
 
 Usage: vmfs-hostile.py SOCKET [SERVED_ROOT [DIR_FDS]]
 
-The server mirrors absolute paths: WS (default /home/box/work) is the workspace's path in the mount.
-With RO and RW (the paths of a read-only and a writable grant root) and HIDDEN (a path whose parent
-is synthetic and which is not served), it also checks the grant gates.
+The server serves only the agent's grants, at their absolute paths: WS (default /home/box/work) is
+the workspace, which a grant must cover. With RO and RW (the paths of a read-only and a writable
+grant root) and HIDDEN (a path whose parent is synthetic and which is not served), it also checks
+the grant bounds. SIBLING is an ungranted directory beside the workspace. RECORDS is the box's
+decision log, to check that an effect inside a write grant is decided. FORBIDDEN is a file inside a
+write grant that a policy forbid denies.
 
 With SERVED_ROOT (the directory the server serves, on this machine), it also replaces a file on
 disk behind the server's back and checks that the old node is refused with ESTALE.
@@ -76,6 +79,7 @@ def write(s, node, fh, data):
 results = []
 WS = os.environ.get("WS", "/home/box/work")
 RO, RW, HIDDEN = os.environ.get("RO"), os.environ.get("RW"), os.environ.get("HIDDEN")
+SIBLING, RECORDS, FORBIDDEN = os.environ.get("SIBLING"), os.environ.get("RECORDS"), os.environ.get("FORBIDDEN")
 
 
 def walk(s, path):
@@ -103,6 +107,9 @@ if HIDDEN:
     parent, name = HIDDEN.rsplit("/", 1)
     err, p = walk(s, parent)
     check(f"LOOKUP unserved sibling {HIDDEN} in a synthetic directory", lookup(s, p, name.encode())[0] if err == 0 else err, 2)
+if SIBLING:
+    # A directory that exists beside the workspace but no grant covers is not in the tree at all.
+    check(f"LOOKUP ungranted workspace sibling {SIBLING}", walk(s, SIBLING)[0], 2)
 if RO:
     err, ro = walk(s, RO)
     check(f"LOOKUP read-only grant root {RO}", err, 0)
@@ -116,11 +123,26 @@ if RW:
     err, rw = walk(s, RW)
     check(f"LOOKUP writable grant root {RW}", err, 0)
     err, rep = call(s, 35, rw, struct.pack("<IIII", os.O_WRONLY | os.O_CREAT, 0o644, 0o22, 0) + b"unasked.txt\0")
-    check("CREATE under a writable grant (no policy decision)", err, 0)
+    check("CREATE under a writable grant (policy permits)", err, 0)
     if err == 0:
         node, fh = struct.unpack("<Q", rep[:8])[0], struct.unpack("<Q", rep[128:136])[0]
         check("WRITE it", write(s, node, fh, b"granted"), 0)
         check("UNLINK it", call(s, 10, rw, b"unasked.txt\0")[0], 0)
+    if RECORDS:
+        import time
+        # The decision log is written asynchronously; give it a few seconds to name the file.
+        seen = False
+        for _ in range(50):
+            seen = os.path.exists(RECORDS) and b"unasked.txt" in open(RECORDS, "rb").read()
+            if seen:
+                break
+            time.sleep(0.2)
+        check("the CREATE under a write grant is a recorded decision", "recorded" if seen else "missing", "recorded")
+if FORBIDDEN:
+    parent, name = FORBIDDEN.rsplit("/", 1)
+    err, p = walk(s, parent)
+    err, rep = (err, b"") if err else call(s, 35, p, struct.pack("<IIII", os.O_WRONLY | os.O_CREAT, 0o644, 0o22, 0) + name.encode() + b"\0")
+    check(f"CREATE {name} inside a write grant (policy forbids)", err, 13)
 err, readme = lookup(s, W, b"README.md")
 check("LOOKUP README.md", err, 0)
 check("LOOKUP '..' (escape the root)", lookup(s, W, b"..")[0], 22)

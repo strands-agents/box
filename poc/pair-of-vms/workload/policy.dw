@@ -32,4 +32,4 @@ permit (principal, action == Box::Action::"http:request", resource)
 when { ["index.crates.io", "static.crates.io"].contains(context.input.host) };
 @id("agent_scratch")
 permit (principal, action in [Box::Action::"fs:read", Box::Action::"fs:write", Box::Action::"fs:delete", Box::Action::"fs:move", Box::Action::"fs:other"], resource)
-when { context.input.path like "~/.box-claude/*" };
+when { context.input.path == "~/.box-claude" || context.input.path like "~/.box-claude/*" };

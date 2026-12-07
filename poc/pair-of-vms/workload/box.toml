@@ -11,6 +11,7 @@ workspace = "/home/box/work"
 PATH = "/usr/bin:/bin"
 AWS_REGION = "us-west-2"
 # Claude Code's config and scratch dirs: granted below, so the agent VM mounts them at these paths.
+# vmfs serves only granted paths, so the workspace is granted too; policy decides each effect.
 CLAUDE_CONFIG_DIR = "/home/box/.box-claude/config"
 TMPDIR = "/home/box/.box-claude/tmp"
 CLAUDE_CODE_TMPDIR = "/home/box/.box-claude/tmp"
@@ -18,8 +19,8 @@ CLAUDE_CODE_TMPDIR = "/home/box/.box-claude/tmp"
 [agent.filesystem]
 read_file = ["/poc/stub.sh"]
 exec = ["/usr/bin/sleep"]
-read = ["/handoff", "/home/box/.box-claude"]
-write = ["/handoff", "/home/box/.box-claude"]
+read = ["/handoff", "/home/box/work", "/home/box/.box-claude"]
+write = ["/handoff", "/home/box/work", "/home/box/.box-claude"]
 
 [limits]
 shell.timeout = 900

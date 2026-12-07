@@ -204,7 +204,6 @@ impl BrokerHost {
         #[cfg(target_os = "linux")]
         let vmfs_exports = Arc::new(crate::run::broker::vmfs::Exports::of_agent(
             record.agent.as_ref().map(|agent| &agent.filesystem),
-            workspace,
             layout.operator_home().unwrap_or(home),
         ));
 
