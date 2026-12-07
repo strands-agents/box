@@ -1,18 +1,18 @@
-//! Load-time judgement of the path, program, host, and address literals a rule compares.
+//! Load-time judgement of the path, program, host, address, and resource uri literals a rule compares.
 
 use std::collections::{BTreeSet, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 
 use cedar_policy::{ActionConstraint, EntityUid, Policy, PolicySet};
-use egress_gateway::{is_bindable_host, normalize_host};
+use egress_gateway::{canonicalize_resource_uri, is_bindable_host, normalize_host};
 use serde_json::Value;
 
 use crate::PolicyError;
 use crate::check::{Refused, RuleRef};
 use crate::path::{FIRMLINK_ALIAS, home_names_with};
 use crate::schema::action::FS_OTHER;
-use crate::schema::attr::{CWD, HOST, IP4, IP6, PATH, PROGRAM, PROGRAM_PATH, REMOVED_IP};
+use crate::schema::attr::{CWD, HOST, IP4, IP6, PATH, PROGRAM, PROGRAM_PATH, REMOVED_IP, URI};
 
 const BOX_ACTION_TYPE: &str = "Box::Action";
 
@@ -543,6 +543,7 @@ enum Scope {
     Filesystem,
     Shell,
     Network,
+    Mcp,
 }
 
 /// Which judgements apply to one attribute under one scope.
@@ -581,6 +582,8 @@ impl Scope {
         } else if id.starts_with("net:") || id.starts_with("http:") || id.starts_with("websocket:")
         {
             Some(Self::Network)
+        } else if id.starts_with("mcp:") {
+            Some(Self::Mcp)
         } else {
             None
         }
@@ -591,7 +594,7 @@ impl Scope {
             (Self::Filesystem, PATH) | (Self::Shell, PROGRAM | PROGRAM_PATH | CWD) => {
                 Some(Checks { path: true })
             }
-            (Self::Network, HOST | IP4 | IP6) => Some(Checks { path: false }),
+            (Self::Network, HOST | IP4 | IP6) | (Self::Mcp, URI) => Some(Checks { path: false }),
             _ => None,
         }
     }
@@ -603,6 +606,9 @@ fn judge_literal(attribute: &str, literal: &str, homes: &[String], checks: Check
     }
     if attribute == IP4 || attribute == IP6 {
         return judge_address(attribute, &format!("\"{literal}\""), literal);
+    }
+    if attribute == URI {
+        return judge_uri_literal(&format!("\"{literal}\""), literal, str::to_string);
     }
     if attribute == PROGRAM {
         return if literal.contains('/') {
@@ -660,6 +666,9 @@ fn judge_pattern(
             }
             _ => judge_address_pattern(attribute, elements, &pattern),
         };
+    }
+    if attribute == URI {
+        return judge_uri_pattern(elements, &pattern);
     }
     if attribute == PROGRAM {
         let names_a_path = elements
@@ -755,6 +764,70 @@ fn judge_host_literal(literal: &str) -> Finding {
         ));
     }
     Finding::Sound
+}
+
+/// A resource uri literal a decision can bind, which it can only when the literal is its own
+/// [`canonicalize_resource_uri`] form; `spelled` writes that form as the comparison spells a literal.
+fn judge_uri_literal(subject: &str, literal: &str, spelled: fn(&str) -> String) -> Finding {
+    match canonicalize_resource_uri(literal) {
+        Ok(canonical) if canonical == literal => Finding::Sound,
+        Ok(canonical) => Finding::Inert(format!(
+            "compares context.input.{URI} with {subject}, and a decision reads a resource uri in \
+             its canonical spelling; write \"{}\"",
+            spelled(&canonical)
+        )),
+        Err(reason) => Finding::Inert(format!(
+            "compares context.input.{URI} with {subject}, which no resource read can equal: \
+             {reason}"
+        )),
+    }
+}
+
+/// A literal run as a `like` pattern spells it, with each `*` escaped.
+fn pattern_literal(text: &str) -> String {
+    render(&[PatternElement::Literal(text.to_string())])
+}
+
+/// A uri pattern some canonical uri can match, judged by the leading literal up to its last `/`.
+fn judge_uri_pattern(elements: &[PatternElement], pattern: &str) -> Finding {
+    let [PatternElement::Literal(first), rest @ ..] = elements else {
+        return Finding::Sound;
+    };
+    if rest.is_empty() {
+        return judge_uri_literal(
+            &format!("the pattern \"{pattern}\""),
+            first,
+            pattern_literal,
+        );
+    }
+    let Some(cut) = first.rfind('/') else {
+        return Finding::Sound;
+    };
+    let (leading, tail) = first.split_at(cut + 1);
+    // A cut the gateway cannot read proves nothing: the wildcard may complete what the cut removed.
+    match canonicalize_resource_uri(leading) {
+        Ok(canonical) if !canonical.starts_with(leading) => {
+            let reason = format!(
+                "compares context.input.{URI} with the pattern \"{pattern}\", and a decision reads \
+                 a resource uri in its canonical spelling, which never starts \"{leading}\""
+            );
+            // The pattern to write must reach what the rule as written names. A dropped fragment
+            // would widen it, and a wildcard that may still complete the authority would be
+            // narrowed to the local one.
+            let faithful =
+                !leading.contains('#') && !leading.ends_with(":/") && !leading.ends_with("://");
+            Finding::Inert(if faithful {
+                format!(
+                    "{reason}; write \"{}{}\"",
+                    pattern_literal(&format!("{canonical}{tail}")),
+                    render(rest)
+                )
+            } else {
+                reason
+            })
+        }
+        _ => Finding::Sound,
+    }
 }
 
 /// An address literal a pinned destination can equal under `attribute`, which it can only when
@@ -1485,11 +1558,12 @@ fn unjudged_read(scope: &Scope, node: &Value, judged: &HashSet<*const Value>) ->
     }
 }
 
-/// The checked attribute when `node` reads a path, program, host, or address under `context.input`.
+/// The checked attribute when `node` reads a path, program, host, address, or resource uri under
+/// `context.input`.
 fn input_attribute(node: &Value) -> Option<String> {
     let access = node.get(".")?;
     let attribute = access.get("attr")?.as_str()?;
-    if ![PATH, PROGRAM_PATH, PROGRAM, CWD, HOST, IP4, IP6].contains(&attribute) {
+    if ![PATH, PROGRAM_PATH, PROGRAM, CWD, HOST, IP4, IP6, URI].contains(&attribute) {
         return None;
     }
     is_context_input(access.get("left")?).then(|| attribute.to_string())
@@ -3496,5 +3570,221 @@ mod tests {
             &vec!["~/*.pem".to_string()],
             "the stated home still warns on macOS, with the same advice"
         );
+    }
+
+    const SECRET_URI: &str = "file:///data/secret.txt";
+
+    fn uri_rule(operator: &str, literal: &str) -> PolicySet {
+        parsed(&format!(
+            r#"@id("no_secret")
+            forbid(principal, action == Box::Action::"mcp:call", resource)
+            when {{ context.input has uri && context.input.uri {operator} "{literal}" }};"#
+        ))
+    }
+
+    /// A decision binds the canonical resource URI only, so each other spelling of it is refused.
+    #[test]
+    fn a_non_canonical_uri_literal_is_refused_with_its_canonical_spelling() {
+        for (literal, canonical) in [
+            ("file:/data/secret.txt", SECRET_URI),
+            ("FILE:///data/secret.txt", SECRET_URI),
+            ("file://localhost/data/secret.txt", SECRET_URI),
+            ("file:///data/./secret.txt", SECRET_URI),
+            ("file:///data/%73ecret.txt", SECRET_URI),
+            ("file:///data/secret.txt#top", SECRET_URI),
+            ("https://example.com:443/docs", "https://example.com/docs"),
+            ("https://Example.com/docs", "https://example.com/docs"),
+        ] {
+            let error = judge(&uri_rule("==", literal), &Operator::unanchored())
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("rule @id(\"no_secret\")"), "{error}");
+            assert!(error.contains(&format!("write \"{canonical}\"")), "{error}");
+        }
+    }
+
+    /// A scheme the gateway leaves alone and a literal with no scheme bind as they are written.
+    #[test]
+    fn a_uri_literal_a_decision_can_bind_is_sound() {
+        for literal in [
+            SECRET_URI,
+            "https://example.com/docs?page=2",
+            "notes://Team/Page",
+            "secret.txt",
+        ] {
+            let loaded = judge(&uri_rule("==", literal), &Operator::unanchored());
+            assert!(loaded.is_ok(), "{literal:?}: {loaded:?}");
+        }
+    }
+
+    /// The gateway refuses a read of each of these, so no decision binds one and none is respelled.
+    #[test]
+    fn a_uri_literal_the_gateway_refuses_to_read_is_refused() {
+        for literal in [
+            "file:///data/secret.txt?raw",
+            "file:data/secret.txt",
+            "http:/data/secret.txt",
+            "file:///data%2Fsecret.txt",
+        ] {
+            let error = judge(&uri_rule("==", literal), &Operator::unanchored())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("no resource read can equal"),
+                "{literal:?}: {error}"
+            );
+            assert!(!error.contains("write \""), "{literal:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_uri_pattern_is_refused_when_no_canonical_uri_starts_with_its_leading_literal() {
+        for (pattern, corrected) in [
+            ("file:/data/*", "file:///data/*"),
+            ("FILE:///data/*", "file:///data/*"),
+            ("file://localhost/data/*.txt", "file:///data/*.txt"),
+            ("file:///data/../etc/*", "file:///etc/*"),
+            ("https://Example.com/docs/*", "https://example.com/docs/*"),
+            ("FILE:///*", "file:///*"),
+            ("file:/data/secret.txt", SECRET_URI),
+        ] {
+            let error = judge(&uri_rule("like", pattern), &Operator::unanchored())
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("rule @id(\"no_secret\")"), "{error}");
+            assert!(error.contains(&format!("write \"{corrected}\"")), "{error}");
+        }
+    }
+
+    /// The pattern a refusal names reaches what the rule as written names: a dropped fragment would
+    /// widen it and a wildcard that may still complete the authority would be narrowed to the local
+    /// one, so neither refusal names a pattern to write.
+    #[test]
+    fn a_uri_pattern_refusal_names_no_pattern_wider_or_narrower_than_the_one_written() {
+        for pattern in [
+            "https://example.com/docs#top/*",
+            "https://example.com/docs/#top/more*",
+            "FILE:/*",
+            "FILE://*",
+        ] {
+            let error = judge(&uri_rule("like", pattern), &Operator::unanchored())
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("never starts \""), "{pattern:?}: {error}");
+            assert!(!error.contains("write \""), "{pattern:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn an_escaped_star_stays_escaped_in_the_uri_pattern_a_refusal_names() {
+        for (pattern, corrected) in [
+            (r"FILE:///data/a\*b/*", r"file:///data/a\*b/*"),
+            (r"FILE:///data/a\*b", r"file:///data/a\*b"),
+        ] {
+            let error = judge(&uri_rule("like", pattern), &Operator::unanchored())
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(&format!("write \"{corrected}\"")), "{error}");
+        }
+    }
+
+    /// A pattern is refused only on proof, so one whose leading literal a canonical URI can start
+    /// with, or whose cut the gateway cannot read, loads.
+    #[test]
+    fn a_uri_pattern_a_canonical_uri_can_match_is_sound() {
+        for pattern in [
+            "file:///etc/*",
+            "file:/*",
+            "file://*",
+            "file:*",
+            "http://example.com*",
+            "https://example.com:80*",
+            "https://example.com/docs/*",
+            "file:///data/.*",
+            "*secret*",
+            "*/../*",
+        ] {
+            let loaded = judge(&uri_rule("like", pattern), &Operator::unanchored());
+            assert!(loaded.is_ok(), "{pattern:?}: {loaded:?}");
+        }
+    }
+
+    /// The uri arm reaches the reversed-operand and set-membership shapes, not only a plain `==`.
+    #[test]
+    fn a_reversed_operand_and_a_set_membership_judge_the_uri() {
+        let reversed = parsed(
+            r#"forbid(principal, action == Box::Action::"mcp:call", resource)
+            when { "file:/data/secret.txt" == context.input.uri };"#,
+        );
+        assert!(judge(&reversed, &Operator::unanchored()).is_err());
+
+        let set = parsed(
+            r#"forbid(principal, action == Box::Action::"mcp:call", resource)
+            when { ["file:///data/a.txt", "file:/data/b.txt"].contains(context.input.uri) };"#,
+        );
+        assert!(judge(&set, &Operator::unanchored()).is_err());
+    }
+
+    /// Only a resource read carries a canonical uri, so a tool argument named `uri` is not judged.
+    #[test]
+    fn a_uri_literal_under_a_tool_action_is_a_tool_argument_and_loads() {
+        let tool = parsed(
+            r#"forbid(principal, action == alpha::Action::"fetch", resource)
+            when { context.input.uri == "file:/data/secret.txt" };"#,
+        );
+        assert!(judge(&tool, &Operator::unanchored()).is_ok());
+    }
+
+    #[test]
+    fn a_read_of_the_uri_in_a_shape_the_judge_cannot_read_is_refused() {
+        let unreadable = parsed(
+            r#"forbid(principal, action == Box::Action::"mcp:call", resource)
+            when { context.input.uri == context.input.server };"#,
+        );
+        let error = judge(&unreadable, &Operator::unanchored())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("context.input.uri"), "{error}");
+        assert!(error.contains("cannot be judged"), "{error}");
+
+        let other_attributes = parsed(
+            r#"forbid(principal, action == Box::Action::"mcp:call", resource)
+            when { context.input has uri && context.input.server == context.input.method };"#,
+        );
+        assert!(judge(&other_attributes, &Operator::unanchored()).is_ok());
+    }
+
+    /// The judge refuses on proof only, so a canonical uri loads as a literal and as every pattern
+    /// that keeps a prefix of it.
+    #[test]
+    fn no_uri_a_decision_binds_is_refused_as_a_literal_or_as_a_prefix_pattern() {
+        for raw in [
+            "file:/data/secret.txt",
+            "FILE://LOCALHOST/a/b/../c/",
+            "file:///",
+            "file:////etc//passwd",
+            "file:///data/a%20b/c.txt",
+            "https://Example.COM:443/Docs/%7Euser/?q=a/b#frag",
+            "https://example.com/a?",
+            "http://example.com",
+            "http://[::1]:8080/x/./y",
+            "http://127.0.0.1:80/a%2Fb/c",
+            "notes://Team/Page",
+            "urn:isbn:0451450523",
+            "/data/secret.txt",
+            "secret.txt",
+        ] {
+            let canonical = canonicalize_resource_uri(raw).expect("a uri the gateway reads");
+            let literal = judge(&uri_rule("==", &canonical), &Operator::unanchored());
+            assert!(literal.is_ok(), "{canonical:?}: {literal:?}");
+            for (cut, _) in canonical.char_indices().skip(1) {
+                let pattern = format!("{}*", &canonical[..cut]);
+                let loaded = judge(&uri_rule("like", &pattern), &Operator::unanchored());
+                assert!(
+                    loaded.is_ok(),
+                    "{pattern:?} matches {canonical:?}: {loaded:?}"
+                );
+            }
+        }
     }
 }

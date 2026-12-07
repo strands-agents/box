@@ -849,6 +849,29 @@ Two other host spellings each get their own refusal:
 - **An internationalized domain**, such as `bücher.example`. The gateway sees the punycode form, so
   write `xn--bcher-kva.example`.
 
+An MCP resource URI reaches policy in its
+[normalized form](../design/mcp.md#policy-levels), so an `mcp:call` rule spells its
+`uri` literal that way:
+
+```text
+@id("no_secret")
+forbid (principal, action == Box::Action::"mcp:call", resource)
+when { context.input has uri && context.input.uri == "file:/data/secret.txt" };
+```
+
+```text
+policy compares an inert literal: rule @id("no_secret") compares context.input.uri with "file:/data/secret.txt", and a decision reads a resource uri in its canonical spelling; write "file:///data/secret.txt"
+```
+
+A URI that Box refuses to read, such as a `file:` URI with a query, is refused as a literal too. A
+`like` pattern is judged by its text before the first `*`, up to the last `/`: `"file:/data/*"` is
+refused, and the refusal names `"file:///data/*"`. The rest of a pattern is not judged.
+
+The normalized spelling makes the rule match, but an exact `file:///…` literal names one host
+spelling. A `forbid` on a `file:` resource needs the pattern form in
+[the MCP design page](../design/mcp.md#policy-levels), `like "file://*/data/secret.txt"`, to cover a
+server that ignores the host.
+
 A pinned address reaches policy as two fields, one per address family. `ip4` holds the IPv4
 address, as a dotted quad. `ip6` holds the IPv6 address, compressed and in lowercase. Each needs its
 own `has` guard, so a rule that covers both families gives each one its own clause:

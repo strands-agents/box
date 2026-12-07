@@ -156,7 +156,10 @@ Match the provider to the box's configured endpoint. See the three agent example
    subtree — a subtree needs two clauses (the directory and its contents; see Common shapes). Prefer
    `~`-relative paths so the file is portable. For a host, get the exact hostname and port. Spell
    the hostname in lowercase, without a trailing dot, and in punycode for an internationalized
-   domain, because the load refuses every other spelling.
+   domain, because the load refuses every other spelling. For an MCP resource, spell the `uri` in
+   its normalized form, such as `file:///data/notes.txt`. The load refuses another spelling of a
+   whole `uri` literal. It checks a `like` pattern only in the text before its first `*`, up to the
+   last `/`, and checks no temporal pattern, so a clean load does not prove those match.
 5. **Temporal specifics** (if history is involved) — the highest-value disambiguations:
    - **"happened at least once recently"** → `formerly within W`.
    - **"the immediately preceding event"** → `previous within W`.
