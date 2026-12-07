@@ -135,7 +135,7 @@ fn sign_request_at(
     // with the published SigV4 `get-vanilla` vector, whose signed set is
     // `host;x-amz-date`.
     let hashed_payload = sha256_hex(body);
-    let signs_payload_header = service.eq_ignore_ascii_case("s3");
+    let signs_payload_header = uses_s3_rules(service);
     if signs_payload_header {
         add(&mut signed, "x-amz-content-sha256", hashed_payload.clone());
     }
@@ -296,9 +296,14 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (year, m as u32, d as u32)
 }
 
+/// Whether `service` signs with S3's SigV4 rules: the payload-hash header and the path as sent.
+fn uses_s3_rules(service: &str) -> bool {
+    service.eq_ignore_ascii_case("s3")
+}
+
 /// The canonical URI of `path`: the path as sent for S3, and the path encoded again otherwise.
 fn canonical_uri(service: &str, path: &str) -> String {
-    if service.eq_ignore_ascii_case("s3") {
+    if uses_s3_rules(service) {
         path.to_string()
     } else {
         uri_encode(path, false)
@@ -763,6 +768,15 @@ mod tests {
         // A value the client sent unencoded still encodes once, and sorting is by encoded key.
         assert_eq!(canonical_query("type=code&q=a b"), "q=a%20b&type=code");
         assert_eq!(canonical_query(""), "");
+    }
+
+    #[test]
+    fn only_the_s3_signing_name_uses_s3_rules() {
+        assert!(uses_s3_rules("s3"));
+        assert!(uses_s3_rules("S3"));
+        for service in ["execute-api", "dynamodb", "s3-outposts", "s3express", ""] {
+            assert!(!uses_s3_rules(service), "{service}");
+        }
     }
 
     #[test]
