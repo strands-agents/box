@@ -1719,6 +1719,16 @@ permit(principal == Box::Agent::"self", action == Box::Action::"fs:move", resour
         );
     }
 
+    /// The rename legs whose outcome a rule can key on: the action, the path, and a label for the
+    /// probe file that shows the rule fired. The source is `payload.txt` and the destination is
+    /// `protected.txt`. The source move records an outcome only when the rename fails.
+    const RENAME_HISTORY_LEGS: [(&str, &str, &str); 4] = [
+        ("fs:read", "payload.txt", "fs:read"),
+        ("fs:move", "payload.txt", "source-fs:move"),
+        ("fs:move", "protected.txt", "fs:move"),
+        ("fs:delete", "protected.txt", "fs:delete"),
+    ];
+
     fn rename_history_policy(home: &Path, delete_policy: &str) -> String {
         let mut rules = format!(
             r#"
@@ -1728,11 +1738,7 @@ permit(principal, action == Box::Action::"fs:move", resource);
 {delete_policy}
 "#
         );
-        for (action, name) in [
-            ("fs:read", "payload.txt"),
-            ("fs:move", "protected.txt"),
-            ("fs:delete", "protected.txt"),
-        ] {
+        for (action, name, label) in RENAME_HISTORY_LEGS {
             for event in ["error", "completed", "indeterminate"] {
                 let kind = if event == "error" {
                     "error"
@@ -1749,7 +1755,7 @@ forbid(principal, action == Box::Action::"fs:write", resource)
 when {{ context.input.path == "{probe}" }}
 when temporal {{ formerly within 300s Box::Action::"{action}"::{kind}{{ input.path: "{path}"{output} }} }};
 "#,
-                    probe = home.join(format!("probe-{action}-{event}")).display(),
+                    probe = home.join(format!("probe-{label}-{event}")).display(),
                     path = home.join(name).display(),
                 ));
             }
@@ -1763,11 +1769,11 @@ when temporal {{ formerly within 300s Box::Action::"{action}"::{kind}{{ input.pa
         outcome: Option<&str>,
         deleted: bool,
     ) {
-        for action in ["fs:read", "fs:move", "fs:delete"] {
+        for (action, _, label) in RENAME_HISTORY_LEGS {
             for event in ["error", "completed", "indeterminate"] {
                 let probe = policy::PathResolver::over([home.to_path_buf()])
                     .expect("fixture root")
-                    .approve_virtual(&home.join(format!("probe-{action}-{event}")))
+                    .approve_virtual(&home.join(format!("probe-{label}-{event}")))
                     .expect("fixture probe");
                 let (decision, _) = policy.decide(
                     &GovernedBox::assigned("codex"),
@@ -1778,13 +1784,13 @@ when temporal {{ formerly within 300s Box::Action::"{action}"::{kind}{{ input.pa
                     },
                 );
                 let delete_recorded = action != "fs:delete" || deleted;
-                let read_recorded = action != "fs:read" || outcome != Some("error");
+                let source_move_recorded = label != "source-fs:move" || outcome == Some("error");
                 let event_matches = Some(event) == outcome;
-                let expected = delete_recorded && read_recorded && event_matches;
+                let expected = delete_recorded && source_move_recorded && event_matches;
                 assert_eq!(
                     !matches!(decision, Decision::Allow { .. }),
                     expected,
-                    "unexpected {action} {event} history: {decision:?}"
+                    "unexpected {label} {event} history: {decision:?}"
                 );
             }
         }
