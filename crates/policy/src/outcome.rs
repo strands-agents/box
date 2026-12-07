@@ -87,9 +87,8 @@ pub enum Outcome<'a> {
         port: u16,
         /// The pinned address the attempt used.
         address: SocketAddr,
-        /// Whether the socket opened or may have opened. False only for a connect
-        /// that definitely failed, because only a definite failure records an
-        /// `error` event.
+        /// Whether the socket opened or may have opened, recorded as `output.connected`; false
+        /// only for a connect that definitely failed.
         connected: bool,
     },
     /// One HTTP exchange ended (`http:request::response`), at reply time or when no reply came.

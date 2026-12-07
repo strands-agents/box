@@ -1060,6 +1060,7 @@ pub(crate) fn expand_policy_source(source: &str) -> Result<Vec<ExpandedPolicy>, 
         .map_err(|error| parse_refused(source, &error, true))?;
     refuse_providers(&parsed, &[])?;
     refuse_unrecorded_mcp_errors(&parsed, &[])?;
+    refuse_unrecorded_connect_errors(&parsed, &[])?;
     refuse_unknown_mcp_replies(&parsed, &[])?;
     Ok(parsed
         .policies()
@@ -1411,6 +1412,7 @@ pub(crate) fn check_against(
         .map_err(|error| parse_refused(source, &error, authored))?;
     refuse_providers(&parsed, positions)?;
     refuse_unrecorded_mcp_errors(&parsed, positions)?;
+    refuse_unrecorded_connect_errors(&parsed, positions)?;
     refuse_unknown_mcp_replies(&parsed, positions)?;
     let canonical_policies = parsed
         .policies()
@@ -1548,6 +1550,36 @@ fn refuse_unrecorded_mcp_errors(
     parsed: &dogwood_language::ParsedPolicySet,
     positions: &[usize],
 ) -> Result<(), Refused> {
+    refuse_unrecorded_errors(
+        parsed,
+        positions,
+        is_mcp_event,
+        "Box records every MCP outcome as `::response`, so the predicate cannot match; name \
+         `::response` instead",
+    )
+}
+
+/// Refuse a temporal predicate on `net:connect::error`, which Box never records.
+fn refuse_unrecorded_connect_errors(
+    parsed: &dogwood_language::ParsedPolicySet,
+    positions: &[usize],
+) -> Result<(), Refused> {
+    refuse_unrecorded_errors(
+        parsed,
+        positions,
+        is_connect_event,
+        "Box records every connect outcome as `::response`, so the predicate cannot match; name \
+         `::response{ output.connected: false }` for a connect that failed",
+    )
+}
+
+/// Refuse a temporal predicate on the `::error` of an action `unrecorded` selects, with `advice`.
+fn refuse_unrecorded_errors(
+    parsed: &dogwood_language::ParsedPolicySet,
+    positions: &[usize],
+    unrecorded: fn(&[String], &str) -> bool,
+    advice: &str,
+) -> Result<(), Refused> {
     let mut findings = Vec::new();
     for policy in parsed.policies() {
         let mut predicates = Vec::new();
@@ -1556,9 +1588,7 @@ fn refuse_unrecorded_mcp_errors(
         }
         let mut named: Vec<String> = predicates
             .into_iter()
-            .filter(|(namespace, action, kind)| {
-                kind == KIND_ERROR && is_mcp_event(namespace, action)
-            })
+            .filter(|(namespace, action, kind)| kind == KIND_ERROR && unrecorded(namespace, action))
             .map(|(namespace, action, kind)| {
                 format!("{}::{action:?}::{kind}", namespace.join("::"))
             })
@@ -1585,11 +1615,7 @@ fn refuse_unrecorded_mcp_errors(
     }
     let named = findings.iter().map(Finding::message).collect::<Vec<_>>();
     Err(Refused::new(
-        PolicyError::UnsupportedClause(format!(
-            "{}; Box records every MCP outcome as `::response`, so the predicate cannot match; \
-             name `::response` instead",
-            named.join("; ")
-        )),
+        PolicyError::UnsupportedClause(format!("{}; {advice}", named.join("; "))),
         findings,
     ))
 }
@@ -1718,6 +1744,11 @@ fn is_mcp_event(namespace: &[String], action: &str) -> bool {
         [_, kind] => kind == "Action",
         _ => false,
     }
+}
+
+/// Whether a predicate's action is `net:connect`.
+fn is_connect_event(namespace: &[String], action: &str) -> bool {
+    namespace == FIXED_ACTION_NAMESPACE && action == crate::schema::action::NET_CONNECT
 }
 
 /// Collect the namespace, action, and kind of every predicate in a temporal condition.
@@ -2274,8 +2305,7 @@ fn entity_json_value(value: &serde_json::Value) -> Value {
     }
 }
 
-/// Build the history-kind event for one observed effect: a `response` when the
-/// effect happened, an `error` when it did not.
+/// Build the history-kind event for one observed effect, of the kind `outcome_kind` gives it.
 fn outcome_event(
     governed: &GovernedBox,
     principal: &Principal,
@@ -2293,16 +2323,12 @@ fn outcome_event(
 /// excludes the guess on `output.result` instead.
 ///
 /// A non-zero exit status is still a `response`: the command ran, and its status is
-/// the workload's outcome, not a mediation failure.
+/// the workload's outcome, not a mediation failure. A connect that failed is a `response`
+/// for the same reason, so a connect cap counts it, and `output.connected` separates it
+/// from an open socket.
 fn outcome_kind(outcome: &Outcome<'_>) -> &'static str {
     match outcome {
-        Outcome::Connect { connected, .. } => {
-            if *connected {
-                KIND_RESPONSE
-            } else {
-                KIND_ERROR
-            }
-        }
+        Outcome::Connect { .. } => KIND_RESPONSE,
         Outcome::Http { delivery, .. } => {
             if matches!(delivery, Delivery::Failed) {
                 KIND_ERROR
@@ -2520,7 +2546,7 @@ fn credential_read_fields(paths: &[String]) -> Vec<(&'static str, Value)> {
 /// The `input` fields of a response or error event.
 fn outcome_fields(outcome: &Outcome<'_>) -> Vec<(&'static str, Value)> {
     match outcome {
-        // Whether the socket opened is carried by the event KIND (`response` vs `error`).
+        // Whether the socket opened is carried by `output.connected`.
         Outcome::Connect {
             host,
             port,
@@ -2625,7 +2651,8 @@ fn outcome_fields(outcome: &Outcome<'_>) -> Vec<(&'static str, Value)> {
 }
 
 /// The `output` fields of a response event: `result` on every filesystem response,
-/// `status` on an HTTP response whose reply arrived, and `status` on every shell response.
+/// `status` on an HTTP response whose reply arrived, `status` on every shell response, and
+/// `connected` on every connect response.
 fn output_fields(outcome: &Outcome<'_>) -> Vec<(&'static str, Value)> {
     match outcome {
         Outcome::Fs { result, .. } => match result.response_result() {
@@ -2645,6 +2672,7 @@ fn output_fields(outcome: &Outcome<'_>) -> Vec<(&'static str, Value)> {
         Outcome::ShellRun { status, .. } | Outcome::ShellSpawn { status, .. } => {
             vec![(attr::STATUS, Value::Int(i64::from(*status)))]
         }
+        Outcome::Connect { connected, .. } => vec![(attr::CONNECTED, Value::Bool(*connected))],
         _ => Vec::new(),
     }
 }

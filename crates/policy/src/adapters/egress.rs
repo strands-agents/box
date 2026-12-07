@@ -812,8 +812,8 @@ impl LocalPolicyEffectPermit {
                     port: *port,
                     address: *address,
                     // False only for a connect that definitely failed. An
-                    // indeterminate outcome may have opened the socket, so it stays
-                    // a `response` and a rule capping connects still counts it.
+                    // indeterminate outcome may have opened the socket, so a rule
+                    // that counts opened sockets still counts it.
                     connected: !matches!(outcome, EgressEffectOutcome::ConnectFailed(_)),
                 },
             ),
