@@ -263,6 +263,18 @@ pub(crate) fn open_governed_upstream(
                     &error.to_string(),
                     correlation.clone(),
                 );
+                // A permit carries no reason, so the resolver's error goes to stderr, as for a
+                // request that fails after it is admitted.
+                let via = backend
+                    .as_ref()
+                    .map(|dial| format!(" (backend {}:{})", dial.host, dial.port))
+                    .unwrap_or_default();
+                diagnostics::diag!(
+                    B0501,
+                    "egress request to {}:{}{via} failed: {error}",
+                    connect.host,
+                    connect.port
+                );
                 // `NotFound` names a host that did not resolve; `PinnedDestination` keeps only the
                 // resolver's message, not its kind.
                 host_permit

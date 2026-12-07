@@ -1274,7 +1274,8 @@ fn a_policy_denied_target_keeps_only_the_refusals() {
 
 /// **A permitted host that fails to resolve records the operator's permit, not a deny.** The
 /// lookup failing is the connect's outcome, as for an address that refuses the dial, so the record
-/// names the rule that permitted the host and the workload still gets the 502.
+/// names the rule that permitted the host and the workload still gets the 502. A permit carries no
+/// reason, so the resolver's error goes to stderr as a failed egress request.
 #[test]
 fn a_permitted_host_that_fails_to_resolve_records_its_permit() {
     needs_a_box!("a_permitted_host_that_fails_to_resolve_records_its_permit");
@@ -1298,6 +1299,13 @@ printf '%s\n' "$status"
     ));
     assert!(output.status.success(), "{output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&format!(
+            "warning[B0501]: egress request to {host}:443 failed: upstream connect failed: resolving {host}"
+        )),
+        "the resolver's error reaches stderr: {stderr}"
+    );
     assert!(
         stdout.contains("HTTP/1.1 502"),
         "the failed lookup still answers 502: {output:?}"
