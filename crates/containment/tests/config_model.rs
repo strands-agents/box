@@ -605,6 +605,42 @@ fn the_file_watching_switch_round_trips_and_defaults_off() {
     assert_eq!(restored.to_json().expect("re-serialize"), on);
 }
 
+/// Mach grants survive the wire, an unselected config keeps its old wire shape, and a crafted
+/// payload naming an Apple service meets the refusal the builder call does.
+#[test]
+fn mach_grants_round_trip_and_a_crafted_apple_name_is_refused_on_load() {
+    let off = ContainmentConfig::new().to_json().expect("serialize");
+    let off_wire: serde_json::Value = serde_json::from_str(&off).expect("parse");
+    assert!(off_wire.get("mach_register").is_none());
+    assert!(off_wire.get("mach_lookup").is_none());
+
+    let on = ContainmentConfig::new()
+        .allow_mach_register("org.chromium.*")
+        .expect("a two-segment prefix")
+        .allow_mach_lookup("org.example.Exact")
+        .expect("an exact name")
+        .to_json()
+        .expect("serialize");
+    let mut wire: serde_json::Value = serde_json::from_str(&on).expect("parse");
+    assert_eq!(wire["mach_register"], serde_json::json!(["org.chromium.*"]));
+    assert_eq!(
+        wire["mach_lookup"],
+        serde_json::json!(["org.example.Exact"])
+    );
+    let restored = ContainmentConfig::from_json(&on).expect("round trip");
+    assert_eq!(restored.to_json().expect("re-serialize"), on);
+
+    assert!(
+        ContainmentConfig::new()
+            .allow_mach_lookup("com.apple.pasteboard.1")
+            .is_err()
+    );
+    wire["mach_lookup"] = serde_json::json!(["com.apple.pasteboard.1"]);
+    let error = ContainmentConfig::from_json(&wire.to_string())
+        .expect_err("a crafted Apple service is refused on load");
+    assert!(error.to_string().contains("com.apple."), "{error}");
+}
+
 /// A crafted payload meets every refusal a builder call does, because loading rebuilds.
 ///
 /// Four crafted shapes, one per refusal: a path that does not exist, a relative path, a

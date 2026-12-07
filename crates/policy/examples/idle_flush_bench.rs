@@ -1,5 +1,4 @@
 //! Measures Box policy decisions with and without periodic idle flushing.
-#[cfg(feature = "experimental-idle-flush")]
 mod benchmark {
     use policy::{
         ApprovedPath, FsOperation, FsResult, GovernedBox, Outcome, PathResolver, Policy,
@@ -239,16 +238,6 @@ mod benchmark {
         println!("{}", serde_json::to_string(&result).unwrap());
     }
 }
-#[cfg(feature = "experimental-idle-flush")]
 fn main() {
     benchmark::run()
-}
-#[cfg(not(feature = "experimental-idle-flush"))]
-#[allow(
-    clippy::print_stderr,
-    reason = "a bench example prints its own usage, not a box message"
-)]
-fn main() {
-    eprintln!("Enable experimental-idle-flush to run this prototype benchmark.");
-    std::process::exit(2)
 }

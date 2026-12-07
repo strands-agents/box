@@ -7,6 +7,7 @@
 //! | `env` | the literal environment, with no host inheritance |
 //! | `filesystem` | the permission lists and incoming mount declarations |
 //! | `grammar` | the tool grammar a `[tool.<name>]` carries, behind `tool-grammars` |
+//! | `mach` | the macOS Mach services a tool or stdio MCP server may register and look up |
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
@@ -59,6 +60,11 @@ pub(crate) struct ProcessSpec {
     /// `[agent]` refuses it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) network: Option<NetworkConfig>,
+
+    /// The macOS Mach services a leaf may register and look up, from `[tool.<name>.mach]` or
+    /// `[mcp.<name>.mach]`. `[agent]` refuses it, and Linux ignores it.
+    #[serde(default, skip_serializing_if = "MachTable::is_empty")]
+    pub(crate) mach: MachTable,
 
     /// The tool grammar of a `[tool.<name>]`. Every other table refuses it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -180,6 +186,37 @@ impl Filesystem {
                 .iter()
                 .map(move |path| (kind, path.as_path()))
         })
+    }
+}
+
+/// `[tool.<name>.mach]` and `[mcp.<name>.mach]`: Mach service names, each exact or a prefix with a
+/// trailing `*`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MachTable {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) register: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) lookup: Vec<String>,
+}
+
+impl MachTable {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.register.is_empty() && self.lookup.is_empty()
+    }
+
+    /// Add each name to `containment`, refusing any containment refuses.
+    pub(crate) fn grant(
+        &self,
+        mut containment: containment::ContainmentConfig,
+    ) -> Result<containment::ContainmentConfig, containment::ContainmentError> {
+        for name in &self.register {
+            containment = containment.allow_mach_register(name)?;
+        }
+        for name in &self.lookup {
+            containment = containment.allow_mach_lookup(name)?;
+        }
+        Ok(containment)
     }
 }
 
@@ -309,6 +346,16 @@ impl ProcessSpec {
                  `network.contain_egress`"
                     .into(),
             ));
+        }
+        if table == "[agent]" && !self.mach.is_empty() {
+            return Err(refuse(
+                "`mach` is refused on `[agent]`: only a `[tool.<name>]` or a stdio \
+                 `[mcp.<name>]` takes Mach service grants"
+                    .into(),
+            ));
+        }
+        if let Err(error) = self.mach.grant(containment::ContainmentConfig::new()) {
+            return Err(refuse(format!("`mach`: {error}")));
         }
         if self.grammar.is_some() && !table.starts_with("[tool.") {
             return Err(refuse(format!(
@@ -574,6 +621,41 @@ mod tests {
             "no network table stays on the gateway"
         );
         assert_eq!(absent.network, None);
+    }
+
+    #[test]
+    fn the_agent_refuses_a_mach_table_and_a_leaf_refuses_an_apple_name() {
+        let spec = |mach: &str| -> ProcessSpec {
+            toml::from_str(&format!("command = [\"x\"]\n[mach]\n{mach}")).expect("parses")
+        };
+        let granted = spec("lookup = [\"org.chromium.*\"]");
+        granted
+            .validate("[tool.x]")
+            .expect("a leaf takes a mach table");
+        granted
+            .validate("[mcp.x]")
+            .expect("an MCP leaf takes a mach table");
+        let refused = granted
+            .validate("[agent]")
+            .expect_err("the agent refuses it");
+        assert!(
+            refused
+                .to_string()
+                .contains("`mach` is refused on `[agent]`"),
+            "{refused}"
+        );
+        for entry in ["*", "org.*", "com.apple.pasteboard.1", "com.apple.*"] {
+            for key in ["register", "lookup"] {
+                let error = spec(&format!("{key} = [\"{entry}\"]"))
+                    .validate("[tool.x]")
+                    .expect_err("containment's refusal reaches box.toml");
+                assert!(error.to_string().contains(entry), "{error}");
+            }
+        }
+        assert!(
+            toml::from_str::<ProcessSpec>("command = [\"x\"]\n[mach]\nsend = [\"a.b\"]").is_err(),
+            "an unknown mach key is refused"
+        );
     }
 
     #[test]

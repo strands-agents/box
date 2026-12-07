@@ -1532,6 +1532,57 @@ fn agent_account_lookup_does_not_grant_leaf_network_runtime_services() {
     }
 }
 
+/// Chromium's startup sysctl rule renders once in a leaf with runtime services, and nowhere else.
+/// No profile publishes a Mach name without a `mach` grant.
+#[test]
+fn only_a_leaf_with_runtime_services_reads_chromiums_startup_sysctls() {
+    const CHROMIUM_RULES: [&str; 1] = [
+        "(allow sysctl-read (sysctl-name \"kern.osproductversion\") (sysctl-name \"hw.memsize\"))",
+    ];
+
+    let (_leaf_dir, leaf) = fixed_config_with_write(false);
+    let leaf_profile = generate_seatbelt_profile(&leaf.allow_broad_exec().allow_runtime_services())
+        .expect("the leaf renders");
+    let leaf_rules = rules(&leaf_profile);
+    for rule in CHROMIUM_RULES {
+        assert_eq!(
+            leaf_rules.matches(rule).count(),
+            1,
+            "a leaf with runtime services renders {rule} once: {leaf_profile}"
+        );
+    }
+    for needle in ["mach-register", "org.chromium.Chromium"] {
+        assert!(
+            !leaf_rules.contains(needle),
+            "a leaf with no mach grant names {needle}: {leaf_profile}"
+        );
+    }
+
+    let (_agent_dir, agent) = fixed_config_with_write(false);
+    let (_unopted_dir, unopted) = fixed_config_with_write(false);
+    for (shape, config) in [
+        ("the agent", agent),
+        (
+            "a leaf without runtime services",
+            unopted.allow_broad_exec(),
+        ),
+    ] {
+        let profile = generate_seatbelt_profile(&config).expect("the profile renders");
+        let rules = rules(&profile);
+        for needle in [
+            "kern.osproductversion",
+            "hw.memsize",
+            "mach-register",
+            "org.chromium.Chromium",
+        ] {
+            assert!(
+                !rules.contains(needle),
+                "{shape} carries no Chromium startup rule, but names {needle}: {profile}"
+            );
+        }
+    }
+}
+
 #[test]
 fn file_watching_adds_only_the_exact_fsevents_lookup() {
     for leaf in [false, true] {
@@ -1548,6 +1599,40 @@ fn file_watching_adds_only_the_exact_fsevents_lookup() {
             selected.replace(grant, ""),
             baseline,
             "selecting FSEvents changes no filesystem, network, or other service rule"
+        );
+    }
+}
+
+#[test]
+fn mach_grants_add_only_the_named_register_and_lookup_rules() {
+    for leaf in [false, true] {
+        let (_directory, mut config) = fixed_config();
+        if leaf {
+            config = config.allow_broad_exec().allow_runtime_services();
+        }
+        let baseline = generate_seatbelt_profile(&config).unwrap();
+        assert!(!baseline.contains("mach-register"));
+        let selected = config
+            .allow_mach_register("org.chromium.Chromium.MachPortRendezvousServer.*")
+            .unwrap()
+            .allow_mach_lookup("org.chromium.Chromium.MachPortRendezvousServer.*")
+            .unwrap()
+            .allow_mach_lookup("org.example.Exact")
+            .unwrap();
+        let selected = generate_seatbelt_profile(&selected).unwrap();
+        let grants = [
+            "(allow mach-register (global-name-prefix \"org.chromium.Chromium.MachPortRendezvousServer.\"))\n",
+            "(allow mach-lookup (global-name-prefix \"org.chromium.Chromium.MachPortRendezvousServer.\"))\n",
+            "(allow mach-lookup (global-name \"org.example.Exact\"))\n",
+        ];
+        let mut stripped = selected.clone();
+        for grant in grants {
+            assert_eq!(selected.matches(grant).count(), 1, "{grant}\n{selected}");
+            stripped = stripped.replace(grant, "");
+        }
+        assert_eq!(
+            stripped, baseline,
+            "a Mach grant changes no filesystem, network, or other service rule"
         );
     }
 }
