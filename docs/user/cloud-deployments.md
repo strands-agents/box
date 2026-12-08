@@ -100,6 +100,110 @@ A completed run can fail these checks. Normal completion does not establish canc
 Deleting task directories does not prove that task processes stopped.
 Repeat the checks when Box, the service runtime, the image, or the workload changes.
 
+## Run the deployment integration tests
+
+From a Box source checkout, run one command per target. Each command creates two fresh deployments in your
+test account. The first workload must succeed. The second must fail at a specific step. Both deployments
+must pass their cleanup checks. The scripted workloads use synthetic data and do not call a model.
+
+Use Python 3.12 with the example's pinned AWS SDK. Set `ACCOUNT` to your test account ID and `PROFILE` to
+its AWS profile. Set `EVIDENCE` to a new local directory for the results. The AWS identity must be able to
+call `sts:GetCallerIdentity`. Each target also needs the permissions listed below.
+
+```sh
+python3.12 -m venv .venv-box-deploy
+. .venv-box-deploy/bin/activate
+python -m pip install -r examples/cloud-deployments/agentcore-runtime/requirements-deploy.txt
+RUN=examples/cloud-deployments/integration/run.py
+```
+
+### Lambda MicroVM
+
+Use an account and Region with access to Lambda MicroVM. Supply an existing ARM64 image version that serves
+the [fixed Lambda
+example](https://github.com/strands-agents/box/tree/a7297c8d2a45c91c9a653b91f313348d56b9cfa5/examples/lambda-microvm)
+on port 8080. Its build receipt supplies the full Box source revision and the SHA-256 digest of the
+**executable**. The [image build
+instructions](https://github.com/strands-agents/box/blob/a7297c8d2a45c91c9a653b91f313348d56b9cfa5/docs/user/tutorials/lambda-microvm.md)
+cover preparing that shared image. Set `IMAGE_ARN`, `VERSION`, and `ROLE_ARN` to the image, version, and
+execution role in your account.
+
+The caller needs the MicroVM operations `GetMicrovmImageVersion`, `RunMicrovm`, `GetMicrovm`,
+`CreateMicrovmAuthToken`, and `TerminateMicrovm`. Grant `iam:PassRole` for the execution role. The
+application reads its Box binary and reports its digest before the test starts the workload.
+
+```sh
+python "$RUN" --account "$ACCOUNT" --profile "$PROFILE" --region "$LAMBDA_REGION" \
+  --evidence "$EVIDENCE/lambda" lambda-microvm --image "$IMAGE_ARN" --version "$VERSION" \
+  --role "$ROLE_ARN" --revision "$BOX_REVISION" --binary-sha256 "$BOX_BINARY_SHA256"
+```
+
+The first instance repairs a file and verifies that Box refused to delete a protected file. The second
+instance adds a policy rule that refuses the repair. The test requires a denied write to the repair file and
+a nonzero workload exit. It terminates each instance and checks its terminal state. It leaves the input
+image and execution role in place.
+
+### Amazon Elastic Kubernetes Service
+
+Use the [EKS build guide](./tutorials/eks.md#build-the-image) to publish the `scripted` ARM64 image. Set
+`IMAGE` to the registry reference with its full `@sha256:` digest. Set `CLUSTER`, `CONTEXT`, and `NAMESPACE`
+to an existing EKS cluster, its authenticated `kubectl` context, and a namespace that admits the sample Job.
+The test compares the context's certificate authority and server name with the cluster returned by
+`eks:DescribeCluster`. Run it from a host with access to the cluster endpoint.
+
+The Kubernetes identity needs `get` on the namespace, `create`, `get`, `list`, `watch`, and `delete` on
+Jobs, `get` and `list` on Pods, `list` on events, and `get` on Pod logs. The worker needs permission to pull
+the image. Optional `get` access to nodes records the worker's software versions.
+
+```sh
+python "$RUN" --account "$ACCOUNT" --profile "$PROFILE" --region "$EKS_REGION" \
+  --evidence "$EVIDENCE/eks" eks --cluster "$CLUSTER" --context "$CONTEXT" \
+  --namespace "$NAMESPACE" --image "$IMAGE"
+```
+
+Each Job runs the fixed repair and policy checks. After those checks pass, the second container exits with
+code 42. The runner requires a failed Job and that exact exit code. It saves the Pod configuration, output,
+and Job status, deletes the Job, and checks for remaining Jobs and Pods with its name.
+
+### Amazon Bedrock AgentCore Runtime
+
+Prepare the scripted shipment package from the repository root. The build needs Linux ARM64, Python 3.12,
+Git, and the Rust toolchain for the example's pinned Box revision. Choose an existing same-account S3 bucket
+in the Runtime Region. The runner uses a unique object key and stack name per case.
+
+```sh
+python examples/cloud-deployments/agentcore-runtime/prepare.py --framework scripted
+python "$RUN" --account "$ACCOUNT" --profile "$PROFILE" --region "$RUNTIME_REGION" \
+  --evidence "$EVIDENCE/runtime" runtime --bucket "$PACKAGE_BUCKET"
+```
+
+Allow CloudFormation to create, inspect, and delete the stack, its Runtime, and its execution role with an
+inline policy. The deploying identity needs permission to pass, tag, inspect, and delete the role and manage
+that policy. Allow the AgentCore operations to create, read, tag, and delete the Runtime, invoke it, and
+stop its sessions. Grant S3 bucket location and version listing, plus upload, read, and delete access to the
+test package versions. Allow CloudWatch Logs to list log groups, read events, and delete the groups for the
+test Runtimes. The [shipment example](./tutorials/agentcore-runtime.md) describes the execution role's
+package and log permissions.
+
+The first invocation dispatches an eligible replacement shipment and confirms that Box refused an earlier
+dispatch. The second package adds a rule that refuses even the eligible dispatch. The runner checks the
+failed workload's response and policy record. It stops the session, removes the stack, checks the Runtime
+and role, copies and removes its log groups, and checks that the bucket contains no versions of the test
+object.
+
+### Read the results
+
+Open `result.json` in each target's evidence directory. It records the command, checkout revision, test
+script digests, and both case results. Each case has a `case.json` with resource identifiers, workload and
+cleanup outcomes, and errors. A verified failure is a pass for the negative case. A missing prerequisite, an
+unexpected failure, or unverified cleanup gives the command a nonzero exit status. An interruption can leave
+a receipt marked `incomplete`. Inspect the recorded resource identifiers before retrying with a new evidence
+directory.
+
+The per-case files contain the submitted configuration, workload output, and cleanup observations. Keep them
+private because commands, resource identifiers, and service diagnostics can identify your account. The tests
+leave the shared cluster, namespace, package bucket, and image in place.
+
 ## Terms
 
 | Term | Definition | Notes |

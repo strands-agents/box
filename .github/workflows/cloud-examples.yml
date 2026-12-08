@@ -42,6 +42,8 @@ jobs:
       - name: Test Runtime adapters, packaging, and failure handling
         working-directory: examples/cloud-deployments/agentcore-runtime
         run: python run-tests.py
+      - name: Test deployment verification and cleanup reporting offline
+        run: python examples/cloud-deployments/integration/test_run.py
       - name: Test EKS Job receipts without a cluster
         run: python examples/cloud-deployments/eks/test_run.py
       - name: Test deployment service and cooldown checks without a model
