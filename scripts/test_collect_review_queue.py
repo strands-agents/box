@@ -20,6 +20,7 @@ class ReviewQueueTests(unittest.TestCase):
                      'Approve (reviewed head `e3cab9c`, the changes since `943aa5b5`)',
                      'Approve (comment only; nothing blocks the merge)',
                      'Approve, with one non-blocking inline suggestion.', 'Approve (no blocking findings)',
+                     'Approve (pending maintainer interface approval)', 'Approve (as a comment; no remaining findings)',
                      'Approve from the review side.', 'Approve. Tests cover what happens if the file is missing.',
                      'Approve (re-review at e3cab9c), pending the maintainer approval'):
             event = dict(comment, body='**Assessment**: ' + text)

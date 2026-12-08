@@ -17,11 +17,12 @@ SIGNOFF = re.compile(
     rf"approved?(?: from the review side|, with (?:one |a )?non-blocking inline suggestion"
     rf"|\s*\((?:(?:from the review side; )?{HEAD_LABEL}\s*{SHA}"
     rf"(?:, the changes since {SHA}|, after the `origin/main` merge)?"
-    r"|comment only[,;] nothing blocks the merge|no blocking findings|one non-blocking suggestion inline"
+    r"|comment only[,;] nothing blocks the merge|(?:as a comment; )?no (?:blocking|remaining) findings"
+    r"|one non-blocking suggestion inline"
     r"|the bot can only comment, so this counts as an approval recommendation"
     r"|from my side; a maintainer still has to approve"
     r"|from the review side; the decision entry still needs a maintainer's sign-off, as the description says"
-    r"|pending the maintainer question below)\))?"
+    r"|pending (?:the|one) maintainer question below|pending (?:the )?maintainer interface approval(?: noted earlier)?)\))?"
     r"(?:, pending (?:the maintainer approval|a maintainer's sign-off(?: on [\w -]+)?))?", re.I)
 BLOCKING = re.compile(r'^(?:\[blocking\]|blocking\s*:|blocker\s*:|(?:critical|important|suggestion)\s+\(blocking\):)', re.I)
 
