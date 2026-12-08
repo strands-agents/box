@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::model::{EffectChanges, EffectName, LetterCase, OptionValue, Patterns};
+use super::model::{EffectChanges, EffectName, LetterCase, OptionValue, Patterns, When};
 use super::shell_grammar::{
     ActionGrammar, FieldKind, FieldSource, FieldValue, OptionTable, Parsed, ShellGrammar,
 };
@@ -166,8 +166,9 @@ impl ActionGrammar {
             }
             if let Some(values) = &values
                 && (field.kind != FieldKind::Bool || set)
+                && apply(changes, values, &mut adds, &mut removes).is_none()
             {
-                apply(changes, values, &mut adds, &mut removes);
+                return Parsed::Unmodeled;
             }
         }
         Parsed::Action {
@@ -394,18 +395,19 @@ fn fill(
     Some(filled)
 }
 
+/// Apply `changes` for `values`, or `None` when a value makes the line `unmodeled`.
 fn apply(
     changes: &EffectChanges,
     values: &[String],
     adds: &mut BTreeSet<EffectName>,
     removes: &mut BTreeSet<EffectName>,
-) {
-    let values: Vec<Cow<'_, str>> = values
+) -> Option<()> {
+    let folded: Vec<Cow<'_, str>> = values
         .iter()
         .map(|value| changes.case.fold(value))
         .collect();
     let matches = |patterns: &Patterns| {
-        values
+        folded
             .iter()
             .any(|value| patterns.matches(value, changes.case))
     };
@@ -414,11 +416,24 @@ fn apply(
         removes.extend(changes.removes.iter().cloned());
     }
     for when in &changes.when {
-        if matches(&when.patterns) {
-            adds.extend(when.adds.iter().cloned());
-            removes.extend(when.removes.iter().cloned());
+        match when {
+            When::Unmodeled { patterns, case } => {
+                if values
+                    .iter()
+                    .any(|value| patterns.matches(&case.fold(value), *case))
+                {
+                    return None;
+                }
+            }
+            When::Effects(when) => {
+                if matches(&when.patterns) {
+                    adds.extend(when.adds.iter().cloned());
+                    removes.extend(when.removes.iter().cloned());
+                }
+            }
         }
     }
+    Some(())
 }
 
 impl LetterCase {

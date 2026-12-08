@@ -2,7 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::model::{ActionName, EffectChanges, EffectName, OptionValue, ShellAction, ShellOption};
+use super::model::{
+    ActionName, EffectChanges, EffectName, OptionValue, ShellAction, ShellOption, When,
+};
 use super::usage::{Separator, Usage};
 use super::{GrammarRefusal, Place};
 
@@ -294,7 +296,25 @@ impl ActionGrammar {
                     .map(option_field),
             );
         }
-        fields.extend(action.options.iter().map(option_field));
+        fields.extend(action.options.iter().map(|(option, shell_option)| {
+            let mut field = option_field((option, shell_option));
+            // An override takes the place of the global option's effects, but an `unmodeled` entry
+            // says how the program reads the flag's value, so the override keeps it.
+            if overrides(option)
+                && let Some(global) = global_options.get(option)
+                && let FieldSource::Option(changes) = &mut field.source
+            {
+                changes.when.extend(
+                    global
+                        .effects
+                        .when
+                        .iter()
+                        .filter(|when| matches!(when, When::Unmodeled { .. }))
+                        .cloned(),
+                );
+            }
+            field
+        }));
         let mut operands = Vec::new();
         for (index, placeholder) in usage.operands.iter().enumerate() {
             let declared = action.operands.get(&placeholder.name);
@@ -328,20 +348,18 @@ impl ActionGrammar {
                     place: operand_place(toolchain),
                 });
             }
-            if let Some(pattern) =
-                declared.and_then(|operand| {
-                    let changes = &operand.effects;
-                    changes
-                        .patterns
-                        .like
-                        .iter()
-                        .chain(&changes.patterns.not_like)
-                        .chain(changes.when.iter().flat_map(|when| {
-                            when.patterns.like.iter().chain(&when.patterns.not_like)
-                        }))
-                        .find(|pattern| pattern.starts_with('+'))
-                })
-            {
+            if let Some(pattern) = declared.and_then(|operand| {
+                let changes = &operand.effects;
+                changes
+                    .patterns
+                    .like
+                    .iter()
+                    .chain(&changes.patterns.not_like)
+                    .chain(changes.when.iter().flat_map(|when| {
+                        when.patterns().like.iter().chain(&when.patterns().not_like)
+                    }))
+                    .find(|pattern| pattern.starts_with('+'))
+            }) {
                 return Err(GrammarRefusal::ToolchainPattern {
                     place: operand_place(toolchain),
                     pattern: pattern.clone(),
