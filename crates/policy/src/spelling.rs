@@ -801,15 +801,21 @@ fn judge_uri_pattern(elements: &[PatternElement], pattern: &str) -> Finding {
         );
     }
     // The gateway reads no uri that holds a space, a control character, or a backslash, and it
-    // checks that first. The text before the first wildcard stays in every uri the pattern could
-    // match, so no wildcard completes it.
-    if first.contains(|ch: char| ch <= ' ' || ch == '\\')
-        && let Err(reason) = canonicalize_resource_uri(first)
-    {
-        return Finding::Inert(format!(
-            "compares context.input.{URI} with the pattern \"{pattern}\", which no resource read \
-             can match: {reason}"
-        ));
+    // checks that first. Every literal run stays in every uri the pattern could match, and the
+    // first run fixes the scheme once it holds the `:`, so no wildcard completes such a pattern.
+    let later = rest.iter().filter_map(|element| match element {
+        PatternElement::Literal(text) if first.contains(':') => Some(format!("{first}{text}")),
+        _ => None,
+    });
+    for probe in std::iter::once(first.clone()).chain(later) {
+        if probe.contains(|ch: char| ch <= ' ' || ch == '\\')
+            && let Err(reason) = canonicalize_resource_uri(&probe)
+        {
+            return Finding::Inert(format!(
+                "compares context.input.{URI} with the pattern \"{pattern}\", which no resource \
+                 read can match: {reason}"
+            ));
+        }
     }
     let Some(cut) = first.rfind('/') else {
         return Finding::Sound;
@@ -3708,6 +3714,8 @@ mod tests {
             "file:///data/my notes*",
             "file:my notes*",
             r"https://example.com/a\\b/*",
+            "file://*/data/my notes/secret.txt",
+            "file:///data/*/my notes/*",
         ] {
             let error = judge(&uri_rule("like", pattern), &Operator::unanchored())
                 .unwrap_err()
@@ -3737,6 +3745,8 @@ mod tests {
             "*/../*",
             "file:///data/my%20notes/*",
             "notes://Team/my notes/*",
+            "notes://*/my notes/*",
+            "fi*le:///my notes/*",
             "my notes/*",
             "*my notes*",
         ] {

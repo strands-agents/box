@@ -1477,4 +1477,23 @@ fn a_uri_pattern_that_holds_a_space_is_refused_and_its_escaped_form_forbids_the_
         .expect("the escaped pattern loads");
     assert!(!reads_resource(&engine, "file:///data/my%20notes/plan.txt"));
     assert!(reads_resource(&engine, "file:///data/other/plan.txt"));
+
+    let any_host = format!(
+        r#"{CALL_ALL}
+        forbid(principal, action == Box::Action::"mcp:call", resource)
+        when {{ context.input has uri && context.input.uri like "file://*/data/my notes/plan.txt" }};"#
+    );
+    let reason = refusal(home.open("spaced-after-wildcard", &any_host));
+    assert!(reason.contains("no resource read can match"), "{reason}");
+
+    let escaped_any_host = format!(
+        r#"{CALL_ALL}
+        forbid(principal, action == Box::Action::"mcp:call", resource)
+        when {{ context.input has uri && context.input.uri like "file://*/data/my%20notes/plan.txt" }};"#
+    );
+    let engine = home
+        .open("escaped-after-wildcard", &escaped_any_host)
+        .expect("the escaped pattern loads");
+    assert!(!reads_resource(&engine, "file:///data/my%20notes/plan.txt"));
+    assert!(reads_resource(&engine, "file:///data/other/plan.txt"));
 }

@@ -414,7 +414,8 @@ The inert-rule check sorts each rule into one of three classes:
   pattern is not judged, and loads unchanged. A `uri` pattern is judged only by its leading text up
   to the last `/` before the first wildcard, and only when Box can normalize that text, so a pattern
   that is inert in a later segment loads. The one refusal of text Box cannot normalize is a space, a
-  control character, or a backslash before the first wildcard, which no completion removes.
+  control character, or a backslash in a pattern whose text before the first wildcard names the
+  scheme, which no completion removes.
 
   The `ip` refusal is a check of Box's own, ahead of strict validation, and prevents a rule from
   loading without effect. `net:connect` carries `ip4` and `ip6` and no `ip`, so `context.input has
