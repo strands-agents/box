@@ -26,17 +26,27 @@ contained launcher, selected program, arguments, working directory, declared env
 filesystem sandbox. Keep the existing operator-home default for a server that omits `env.HOME`.
 For standalone discovery, deny outbound connections from the local server on every launch and
 retry, including for servers configured for native network access during a live run. This mode
-has no live gateway or policy engine. If Box cannot enforce the filesystem and network sandbox,
+has no live gateway or policy engine to restrict destinations. Direct network access could let a
+server send the contents of files it can read to an unapproved destination. If Box cannot enforce
+the filesystem and network sandbox,
 report the server name and stop before launching it. Never fall back to a host process.
 
 This changes today's network behavior and needs approval before implementation. For example,
 `npx -y @playwright/mcp` can download its package today. With an empty cache the proposed
 sandbox would start `npx`, deny the registry connection, and fail discovery if the server cannot
 provide its tool list. Show which server failed, explain that offline discovery disables network
-access, and preserve existing schemas. Operators can preinstall the server and point its
-`command` at the local executable. A server that needs a network service to list tools needs
-runtime discovery under the live network policy. Matching `HOME` makes local settings lookup
-consistent. Different network availability can still produce different tool lists.
+access, and preserve existing schemas. A network-dependent server can still advertise its tools
+during `box run` under the live network policy. Live discovery does not write the standalone
+schema files. Matching `HOME` makes local settings lookup consistent. Network availability can
+still affect the list a server advertises.
+
+For standalone schema files, use an installed server that can list its tools offline. If switching
+from `npx` changes the executable name or arguments, update the server's `command`, the matching
+entry in the agent harness, and any policy rule that names the old launch command. An absolute
+executable path requires stored record version 28 or newer. Follow the [executable selection and
+rollback rules](../../user/mcp.md#select-an-executable-by-path). The implementation should update
+the [MCP policy walkthrough](../../user/mcp-policy.md#step-3-find-the-tool-and-argument-names)
+and verify its first-run instructions on an empty cache.
 
 The operator's explicit command authorizes discovery. The live check that authorizes an agent
 to start a server still applies to agent requests. Standalone discovery needs neither that agent
