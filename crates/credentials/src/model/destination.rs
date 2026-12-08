@@ -233,7 +233,10 @@ impl DestinationPattern {
         if prefix.ends_with('/') {
             return true;
         }
-        matches!(candidate.as_bytes().get(prefix.len()), None | Some(b'/'))
+        matches!(
+            candidate.as_bytes().get(prefix.len()),
+            None | Some(b'/' | b'?' | b'#')
+        )
     }
 
     /// Host+port match: suffix-or-exact with a label-boundary check, and an **exact** port
@@ -517,6 +520,26 @@ mod tests {
     }
 
     // --- path: prefix + segment boundary -------------------------------------
+
+    #[test]
+    fn overlaps_detects_prefixes_at_query_or_fragment_boundary() {
+        let a = DestinationPattern::parse("api.example.com/v1/chat").unwrap();
+        let b = DestinationPattern::parse("api.example.com/v1/chat?x").unwrap();
+        let witness = Destination {
+            host: "api.example.com",
+            port: 443,
+            path: "/v1/chat?x",
+        };
+        assert!(a.matches(&witness));
+        assert!(b.matches(&witness));
+        assert!(a.overlaps(&b));
+        assert!(b.overlaps(&a));
+
+        let c = DestinationPattern::parse("api.example.com/v1/chat").unwrap();
+        let d = DestinationPattern::parse("api.example.com/v1/chat#frag").unwrap();
+        assert!(c.overlaps(&d));
+        assert!(d.overlaps(&c));
+    }
 
     #[test]
     fn path_prefix_respects_segment_boundary() {
