@@ -1,7 +1,10 @@
 """Check that a snapshot only reports revisions that still need review."""
 
 import json
+import os
+from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -10,18 +13,30 @@ import collect_review_queue as queue
 
 
 class ReviewQueueTests(unittest.TestCase):
-    def test_only_an_explicit_current_strandly_approval_clears_the_gate(self):
+    def test_real_issue_comment_assessments_need_a_verified_current_revision(self):
         head = 'e3cab9c' + '7' * 33
-        comment = {'author': {'login': 'github-actions', '__typename': 'Bot'},
-                   'body': '**Assessment**: Approve (re-review at `e3cab9c`).'}
-        self.assertEqual(strandly_evidence([comment], head, lambda event: event is comment)[0], '')
-        self.assertTrue(strandly_evidence([comment], head)[0])
-        for text in ('Approve', 'Approve-leaning', 'Approve if fixed', 'Comment'):
-            body = '**Assessment**: ' + text
-            self.assertTrue(strandly_evidence([comment, dict(comment, body=body)], head, lambda event: True)[0])
-        self.assertTrue(strandly_evidence([comment], 'f' * 40)[0])
-        self.assertTrue(strandly_evidence([dict(comment, author={'login': 'contributor'})], head)[0])
-        self.assertTrue(strandly_evidence([dict(comment, author={'login': 'github-actions', '__typename': 'User'})], head)[0])
+        comment = {'author': {'login': 'github-actions', '__typename': 'Bot'}, 'createdAt': 'now'}
+        for text in ('Approve', 'Approve (re-review of `e3cab9c`)',
+                     'Approve (reviewed head `e3cab9c`, the changes since `943aa5b5`)',
+                     'Approve (comment only; nothing blocks the merge)',
+                     'Approve, with one non-blocking inline suggestion.', 'Approve (no blocking findings)',
+                     'Approve from the review side.', 'Approve. Tests cover what happens if the file is missing.',
+                     'Approve (re-review at e3cab9c), pending the maintainer approval'):
+            event = dict(comment, body='**Assessment**: ' + text)
+            with self.subTest(text=text):
+                self.assertEqual(strandly_evidence([event], head, lambda e: head), ('', 'now'))
+                self.assertEqual(strandly_evidence([event], 'a' * 40, lambda e: head)[0],
+                                 'Waiting for Strandly on this commit')
+                self.assertEqual(strandly_evidence([event], head)[0], 'Strandly assessment needs verification')
+        for text in ('Approve-leaning', 'Approve if fixed', 'Approve (only if tests pass)',
+                     'Approve (reviewed head e3cab9c), pending a fix for the failing test.',
+                     'Approve (no blocking findings) if tests pass', 'Request Changes', 'Comment',
+                     'Approve (reviewed head `1234567`)'):
+            later = dict(comment, body='**Assessment**: ' + text)
+            self.assertTrue(strandly_evidence([event, later], head, lambda e: head)[0], text)
+        for author in ({'login': 'contributor'}, {'login': 'github-actions', '__typename': 'User'}):
+            self.assertTrue(strandly_evidence([dict(event, author=author)], head, lambda e: head)[0])
+        self.assertTrue(strandly_evidence([dict(event, lastEditedAt='later')], head, lambda e: head)[0])
 
     def test_only_unresolved_explicit_human_blockers_hold_an_approved_revision(self):
         event = {'author': {'login': 'strandly-the-agent'}, 'state': 'APPROVED', 'commit': {'oid': 'current'}}
@@ -30,10 +45,16 @@ class ReviewQueueTests(unittest.TestCase):
         history = {'headRefOid': 'current', 'assessments': {'nodes': [event]},
                    'reviewThreads': {'nodes': [thread], 'pageInfo': {'hasNextPage': False}}}
         self.assertEqual(review_evidence(history)[0], 'Human marked a discussion blocking')
+        for prefix in ('[blocking]', 'Blocker:', '**Important** (blocking):', '**Critical** (blocking):',
+                       '**Suggestion** (blocking):'):
+            comment['body'] = prefix + ' please fix'
+            self.assertEqual(review_evidence(history)[0], 'Human marked a discussion blocking')
         thread['isResolved'] = True
         self.assertEqual(review_evidence(history)[0], '')
         thread['isResolved'] = False
-        comment['body'] = 'Non-blocking: please consider this'
+        comment['body'] = '**Important** (non-blocking): please consider this'
+        self.assertEqual(review_evidence(history)[0], '')
+        comment['body'] = 'The previous review used **Suggestion** (blocking): as an example.'
         self.assertEqual(review_evidence(history)[0], '')
 
     def test_collect_reports_only_current_mergeable_pull_requests_with_passing_checks(self):
@@ -130,11 +151,52 @@ class ReviewQueueTests(unittest.TestCase):
         snapshot = dict(numbers, rows=[{"history": {"number": 1}, "checks": checks}])
         preview = dict(numbers, rows=[{"number": 1, "checks": checks}])
         queue.verify_preview(snapshot, preview)
+        with self.assertRaises(ValueError):
+            queue.verify_preview(dict(snapshot, waiting=[]), preview)
         for invalid in ({"status": "posted"}, dict(preview, rows=None), dict(preview, rows=[]),
                         dict(preview, rows=[{"number": 1, "checks": [["build", "yesterday"]]}]),
                         dict(preview, open_numbers=[]), dict(preview, blocked_numbers=[])):
             with self.subTest(invalid=invalid), self.assertRaises((KeyError, ValueError)):
                 queue.verify_preview(snapshot, invalid)
+
+    def test_delivery_publishes_only_after_the_receiver_verifies_the_same_snapshot(self):
+        repo = Path(__file__).resolve().parents[1]
+        checks = [['CI Gate', 'now']]
+        history = dict(number=1, headRefOid='current', baseRefName='main')
+        waiting = [dict(number=2, reason='Draft')]
+        snapshot = dict(rows=[dict(history=history, checks=checks)], open_numbers=[1, 2], blocked_numbers=[2],
+                        preview=True, repository=queue.REPO, waiting=waiting)
+        ready = dict(number=1, head='current', base='main', checks=checks)
+        preview = dict(snapshot, rows=[ready])
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            (tmp / 'review-queue.json').write_text(json.dumps(snapshot))
+            aws = tmp / 'aws'
+            aws.write_text('''#!/usr/bin/env python3
+import json, os, pathlib, sys
+root = pathlib.Path(os.environ['RUNNER_TEMP'])
+payload = json.loads(pathlib.Path(sys.argv[sys.argv.index('--payload') + 1][8:]).read_text())
+with (root / 'calls').open('a') as f:
+    print(json.dumps(payload), file=f)
+response = (root / 'preview').read_text() if payload['preview'] else '{"status": "updated"}'
+pathlib.Path(sys.argv[-1]).write_text(response)
+print('{"StatusCode": 200}')
+''')
+            aws.chmod(0o755)
+            for mode, returned, ok, count in (
+                    ('false', preview, True, 1), ('true', preview, True, 2),
+                    ('true', dict(preview, waiting=[dict(number=2, reason='Other')]), False, 1),
+                    ('true', dict(preview, rows=[dict(ready, head='old')]), False, 1)):
+                with self.subTest(mode=mode, returned=returned):
+                    (tmp / 'calls').write_text('')
+                    (tmp / 'preview').write_text(json.dumps(returned))
+                    env = dict(os.environ, RUNNER_TEMP=directory, PUBLISHER='test', PUBLISH=mode,
+                               PATH=directory + os.pathsep + os.environ['PATH'])
+                    result = subprocess.run(['bash', 'scripts/deliver_review_queue.sh'], env=env, cwd=repo,
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode == 0, ok, result.stderr)
+                    calls = [json.loads(line) for line in (tmp / 'calls').read_text().splitlines()]
+                    self.assertEqual(calls, [snapshot, dict(snapshot, preview=False)][:count])
 
     def test_changed_or_blocked_heads_are_not_ready(self):
         pr = dict(headRefOid="head", baseRefName="main", isDraft=False,
@@ -214,14 +276,49 @@ class ReviewQueueTests(unittest.TestCase):
         when = '2026-12-02T18:55:39Z'
         url = f'https://github.com/{queue.REPO}/pull/597#issuecomment-12345'
         run = dict(id=9,status='completed',updated_at='2026-12-02T18:56:00Z')
-        job = dict(id=10,name='finalize',started_at='2026-12-02T18:55:00Z',completed_at=run['updated_at'])
+        job = dict(id=10,name='finalize',run_attempt=1,started_at='2026-12-02T18:55:00Z',completed_at=run['updated_at'])
         def response(body):
             return subprocess.CompletedProcess('gh',0,body,'')
-        for line, matches in ((f'INFO: The requested URL is {url}',False),
-                              (f'{when} INFO | write_executor | Function output: PR comment added: {url}0',False),
-                              (f'{when} INFO | write_executor | Function output: PR comment added: {url}',True)):
-            receipts = [response(json.dumps([{'workflow_runs':[run]}])),response(json.dumps([{'jobs':[job]}])),response(line)]
-            queue.posted_by_strandly.cache_clear()
-            with patch.object(queue,'gh',side_effect=receipts):
-                self.assertEqual(queue.verified_action({'createdAt':when,'url':url}),matches)
-                self.assertFalse(queue.verified_action({'createdAt':when,'url':url,'lastEditedAt':when}))
+        sha = 'f' * 40
+        parser_group = '##[group]Run strands-agents/devtools/strands-command/actions/strands-input-parser@main'
+        setup_log = '\n'.join(f'{when} {line}' for line in (
+            parser_group, '  head_sha: ' + sha, '##[endgroup]',
+            'Building prompts - mode: reviewer, issue: 597, is PR: true'))
+        for invalid in (setup_log.replace('597', '598'), setup_log.replace('mode: reviewer', 'mode: implementer'),
+                        setup_log.replace('head_sha:', 'another_input:'), setup_log.replace(parser_group, 'other step'),
+                        setup_log.replace('  head_sha:', '##[endgroup]\n' + when + '   head_sha:'),
+                        setup_log.replace('##[endgroup]', '  head_sha: ' + 'e' * 40 + '\n' + when + ' ##[endgroup]')):
+            self.assertIsNone(queue.parser_review_head(invalid, 597))
+        setup = dict(id=11, name='setup-and-process', run_attempt=1, conclusion='success')
+        for line, expected in ((f'INFO: The requested URL is {url}', None),
+                               (f'{when} INFO | write_executor | Function output: PR comment added: {url}0', None),
+                               (f'{when} INFO | write_executor | Function output: PR comment added: {url}', sha)):
+            receipts = [response(json.dumps([{'workflow_runs': [run]}])), response(json.dumps([{'jobs': [job, setup]}])),
+                        response(line), response(setup_log)]
+            queue.published_review_head.cache_clear()
+            with patch.object(queue, 'gh', side_effect=receipts):
+                self.assertEqual(queue.verified_action_head({'createdAt': when, 'url': url}), expected)
+                self.assertIsNone(queue.verified_action_head({'createdAt': when, 'url': url, 'lastEditedAt': when}))
+
+        other = dict(run, id=8)
+        calls = [response(json.dumps([{'workflow_runs': [run, other]}])),
+                 response(json.dumps([{'jobs': [job, dict(setup, run_attempt=2)]}])),
+                 response(f'{when} INFO | write_executor | Function output: PR comment added: {url}'),
+                 response(json.dumps([{'jobs': [setup]}]))]
+        queue.published_review_head.cache_clear()
+        with patch.object(queue, 'gh', side_effect=calls):
+            self.assertIsNone(queue.verified_action_head({'createdAt': when, 'url': url}))
+
+    def test_collection_uses_the_reviewed_head_for_a_bare_approval(self):
+        event = dict(author={'login': 'github-actions', '__typename': 'Bot'}, createdAt='now',
+                     body='**Assessment**: Approve', url=f'https://github.com/{queue.REPO}/pull/1#issuecomment-2')
+        pr = dict(number=1, headRefOid='head', baseRefName='main')
+        history = dict(pr, assessments={'nodes': [event]},
+                       reviewThreads={'nodes': [], 'pageInfo': {'hasNextPage': False}})
+        api = subprocess.CompletedProcess('gh', 0, json.dumps({'data': {'repository': {'pullRequest': history}}}), '')
+        with patch.object(queue, 'required_checks', return_value={'checks': [['CI Gate', 'now']]}), \
+                patch.object(queue, 'gh', return_value=api), \
+                patch.object(queue, 'published_review_head', side_effect=['head', 'old']) as attest:
+            self.assertEqual(queue.check_candidate(pr)['history']['strandlyApprovedAt'], 'now')
+            self.assertEqual(queue.check_candidate(pr)['reason'], 'Waiting for Strandly on this commit')
+            attest.assert_called_with(event['url'], 'now')

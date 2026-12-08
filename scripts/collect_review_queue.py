@@ -163,10 +163,27 @@ def complete_reviews(history):
                 '{pageInfo{hasNextPage endCursor} nodes{author{login __typename} body}}')
 
 
+def parser_review_head(log, number):
+    """Read the pinned input for a successful reviewer setup on this PR."""
+    timestamp = r'^\d{4}-\d\d-\d\dT[\d:.]+Z '
+    groups = re.findall(timestamp + r'##\[group\]Run strands-agents/devtools/strands-command/actions/'
+                        r'strands-input-parser@[^\n]+\n(.*?)' + timestamp + r'##\[endgroup\]$', log, re.M | re.S)
+    if len(groups) != 1:
+        return None
+    heads = re.findall(timestamp + r'  head_sha: ([0-9a-f]{40})$', groups[0], re.M)
+    targets = re.findall(timestamp + r'Building prompts - mode: ([\w-]+), issue: (\d+), is PR: (\w+)$', log, re.M)
+    if len(heads) == 1 and targets == [('reviewer', str(number), 'true')]:
+        return heads[0]
+    return None
+
+
 @lru_cache(maxsize=256)
-def posted_by_strandly(url, timestamp):
-    # The GitHub Actions account is shared. Match the exact posted URL against
-    # the write executor's publication receipt in the trusted workflow on main.
+def published_review_head(url, timestamp):
+    # Attribute the exact publication and the reviewed revision to the same run.
+    target = re.fullmatch(r'https://github\.com/' + re.escape(REPO) +
+                          r'/pull/(\d+)#(?:issuecomment-|pullrequestreview-)\d+', url)
+    if not target:
+        return None
     when = datetime.fromisoformat(timestamp.replace('Z', '+00:00'))
     since = (when - timedelta(hours=2)).strftime('%Y-%m-%dT%H:%M:%SZ')
     runs = gh('api', f'repos/{REPO}/actions/workflows/strands-command.yml/runs', '--paginate', '--slurp',
@@ -175,8 +192,9 @@ def posted_by_strandly(url, timestamp):
         for run in page['workflow_runs']:
             if run['updated_at'] < timestamp and run['status'] == 'completed':
                 continue
-            jobs = gh('api', f'repos/{REPO}/actions/runs/{run["id"]}/jobs', '--paginate', '--slurp')
-            for job in (j for batch in json.loads(jobs.stdout) for j in batch['jobs']):
+            jobs = gh('api', f'repos/{REPO}/actions/runs/{run["id"]}/jobs?filter=all', '--paginate', '--slurp')
+            run_jobs = [job for batch in json.loads(jobs.stdout) for job in batch['jobs']]
+            for job in run_jobs:
                 if job['name'] != 'finalize' or not job['started_at'] or not job['completed_at']:
                     continue
                 if job['started_at'] <= timestamp <= job['completed_at']:
@@ -184,14 +202,21 @@ def posted_by_strandly(url, timestamp):
                     if logs.returncode == 0 and any(re.fullmatch(
                         r'\S+ INFO \| write_executor \| Function output: [^\r\n]*: ' + re.escape(url), line)
                         for line in logs.stdout.splitlines()):
-                        return True
-    return False
+                        for setup in run_jobs:
+                            if (setup['name'] == 'setup-and-process' and setup['conclusion'] == 'success'
+                                    and setup['run_attempt'] == job['run_attempt']):
+                                source = gh('api', '--allow-escape-sequences',
+                                            f'repos/{REPO}/actions/jobs/{setup["id"]}/logs', check=False)
+                                if source.returncode == 0:
+                                    return parser_review_head(source.stdout, target[1])
+    return None
 
 
-def verified_action(event):
+def verified_action_head(event):
     timestamp = event.get('submittedAt') or event.get('createdAt')
-    return bool(timestamp and event.get('url') and not event.get('lastEditedAt')
-                and posted_by_strandly(event['url'], timestamp))
+    if timestamp and event.get('url') and not event.get('lastEditedAt'):
+        return published_review_head(event['url'], timestamp)
+    return None
 
 
 def check_candidate(pr):
@@ -203,7 +228,7 @@ def check_candidate(pr):
     if not history or revision(history) != revision(pr):
         return None
     complete_reviews(history)
-    reason, approved_at = review_evidence(history, verified_action)
+    reason, approved_at = review_evidence(history, verified_action_head)
     # Raw review and discussion bodies stay in the collector.
     del history['assessments'], history['reviewThreads']
     history.pop('opinions', None)
@@ -278,6 +303,12 @@ def verify_preview(snapshot, preview):
             or sorted(snapshot["open_numbers"]) != sorted(preview["open_numbers"])
             or sorted(snapshot["blocked_numbers"]) != sorted(preview["blocked_numbers"])):
         raise ValueError("The preview differs from the submitted pull requests or required checks")
+    if 'waiting' in snapshot:
+        expected = sorted((row['history']['number'], row['history']['headRefOid'], row['history']['baseRefName'])
+                          for row in snapshot['rows'])
+        received = sorted((row['number'], row['head'], row['base']) for row in preview['rows'])
+        if preview['repository'] != snapshot['repository'] or received != expected:
+            raise ValueError("The publisher returned a different repository or ready revision")
 
 
 def main():

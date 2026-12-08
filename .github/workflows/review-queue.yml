@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - .github/workflows/review-queue*.yml
+      - scripts/deliver_review_queue.sh
       - scripts/collect_review_queue.py
       - scripts/review_readiness.py
       - scripts/test_collect_review_queue.py

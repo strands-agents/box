@@ -8,15 +8,29 @@ def automated(author):
         author.get('__typename') == 'Bot' and author.get('login') in ('github-actions', 'github-actions[bot]'))
 
 VERDICT = re.compile(r'^assessment\s*:\s*(.+)', re.I)
-SIGNOFF = re.compile(r'approve(?:d)?(?:\s*\((?:re-review at|reviewed at|review at|head sha:)\s*`?([0-9a-f]{7,40})`?\))?', re.I)
-BLOCKING = re.compile(r'^(?:\[blocking\]|blocking\s*:|blocker\s*:)', re.I)
+HEAD_LABEL = r'(?:re-review (?:at|of)|reviewed (?:at|head)|review at|head sha:|no new findings at)'
+SHA = r'`?([0-9a-f]{7,40})`?'
+CITED_HEAD = re.compile(rf'\b{HEAD_LABEL}\s*{SHA}\b', re.I)
+# A legacy heading can qualify scope or mention a human approval. Match that
+# whole clause so a new or conditional verdict waits for verification.
+SIGNOFF = re.compile(
+    rf"approved?(?: from the review side|, with (?:one |a )?non-blocking inline suggestion"
+    rf"|\s*\((?:(?:from the review side; )?{HEAD_LABEL}\s*{SHA}"
+    rf"(?:, the changes since {SHA}|, after the `origin/main` merge)?"
+    r"|comment only[,;] nothing blocks the merge|no blocking findings|one non-blocking suggestion inline"
+    r"|the bot can only comment, so this counts as an approval recommendation"
+    r"|from my side; a maintainer still has to approve"
+    r"|from the review side; the decision entry still needs a maintainer's sign-off, as the description says"
+    r"|pending the maintainer question below)\))?"
+    r"(?:, pending (?:the maintainer approval|a maintainer's sign-off(?: on [\w -]+)?))?", re.I)
+BLOCKING = re.compile(r'^(?:\[blocking\]|blocking\s*:|blocker\s*:|(?:critical|important|suggestion)\s+\(blocking\):)', re.I)
 
 
 def human(author):
     return (author or {}).get('__typename') == 'User' and not automated(author)
 
 
-def strandly_evidence(events, head, verify_action=lambda event: False):
+def strandly_evidence(events, head, action_head=lambda event: None):
     for event in reversed(events):
         if not automated(event.get('author') or {}):
             continue
@@ -28,24 +42,28 @@ def strandly_evidence(events, head, verify_action=lambda event: False):
             continue
         if state == 'DISMISSED':
             return 'Waiting for Strandly', None
-        heading = verdict[1].split('. ', 1)[0].rstrip('.!') if verdict else ''
-        signoff = SIGNOFF.fullmatch(heading)
-        if state == 'CHANGES_REQUESTED' or (verdict and not signoff):
+        heading = verdict[1].strip() if verdict else ''
+        clause = re.split(r'[.!](?:\s|$)', heading, maxsplit=1)[0]
+        if state == 'CHANGES_REQUESTED' or (verdict and not SIGNOFF.fullmatch(clause)):
             return 'Waiting for Strandly clearance', None
-        # An issue comment has no GitHub-attested revision. Require the reviewed
-        # commit in its sign-off line and ignore hashes in the rest of the body.
-        cited = signoff[1] if signoff else None
-        if commit and commit != head or cited and not head.startswith(cited.lower()):
-            return 'Waiting for Strandly on this commit', None
-        if not commit and not cited:
-            return 'Waiting for Strandly on this commit', None
-        if event['author']['login'] != 'strandly-the-agent' and not verify_action(event):
+        if event.get('lastEditedAt'):
             return 'Strandly assessment needs verification', None
+        if event['author']['login'] != 'strandly-the-agent':
+            reviewed = action_head(event)
+            if not reviewed:
+                return 'Strandly assessment needs verification', None
+            if reviewed != head:
+                return 'Waiting for Strandly on this commit', None
+        cited = CITED_HEAD.search(heading)
+        if (commit and commit != head) or (cited and not head.startswith(cited[1].lower())):
+            return 'Waiting for Strandly on this commit', None
+        if event['author']['login'] == 'strandly-the-agent' and not commit and not cited:
+            return 'Waiting for Strandly on this commit', None
         return '', event.get('submittedAt') or event.get('createdAt')
     return 'Waiting for Strandly', None
 
 
-def review_evidence(history, verify_action=lambda event: False):
+def review_evidence(history, action_head=lambda event: None):
     for opinion in history.get('opinions', {}).get('nodes', []):
         if opinion['state'] == 'CHANGES_REQUESTED' and human(opinion.get('author')):
             return 'Human requested changes', None
@@ -59,4 +77,4 @@ def review_evidence(history, verify_action=lambda event: False):
             return 'Review discussion needs verification', None
     if history['reviewThreads']['pageInfo']['hasNextPage']:
         return 'Review discussions need verification', None
-    return strandly_evidence(history['assessments']['nodes'], history['headRefOid'], verify_action)
+    return strandly_evidence(history['assessments']['nodes'], history['headRefOid'], action_head)

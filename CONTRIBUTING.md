@@ -147,7 +147,9 @@ must not break.
 
 ## Preview the review queue
 
-The `Review queue` workflow lists pull requests that need human review. A pull request is ready when Strandly approves its current commit, required checks pass, GitHub finds no merge conflicts, and no human reviewer has an active change request or an unresolved discussion explicitly marked as blocking. Ordinary review comments can remain open. The snapshot lists other open pull requests with a reason and omits pull requests that already have the required human approval.
+The `Review queue` workflow lists pull requests that need human review. A pull request is ready when Strandly approves its current commit, required checks pass, GitHub finds no merge conflicts, and no human reviewer has an active change request or an unresolved blocking discussion. The snapshot lists other open pull requests with a reason and omits pull requests that already have the required human approval.
+
+To block one discussion without submitting a formal **Request changes** review, start an inline comment with `Blocking:`, `Blocker:`, or `[blocking]`. You can also use the repository review format, such as `**Important** (blocking):`, with any of its three severity levels. Resolve the discussion when the author addresses it. Ordinary comments can remain open.
 
 To run the same preview locally, sign in to the GitHub CLI with read access to this repository and run `python3 scripts/collect_review_queue.py /tmp/box-review-queue.json`.
 
