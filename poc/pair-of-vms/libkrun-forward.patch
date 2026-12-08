@@ -1,32 +1,32 @@
-From 4af62528b2aeb41a022b5971806451d821afbfae Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: poc <x@x>
-Date: Sat, 5 Dec 2026 18:35:01 +0000
-Subject: [PATCH] virtio-fs: forward FUSE requests to a Unix socket server
+Date: Tue, 8 Dec 2026 19:00:00 +0000
+Subject: [PATCH] virtio-fs: forward FUSE requests, pipelined, to a Unix socket server
 
 ---
- include/libkrun.h                    | 10 +++
- src/devices/src/virtio/fs/device.rs  |  4 ++
- src/devices/src/virtio/fs/forward.rs | 94 ++++++++++++++++++++++++++++
- src/devices/src/virtio/fs/mod.rs     |  1 +
- src/devices/src/virtio/fs/worker.rs  |  9 ++-
- src/libkrun/src/lib.rs               | 45 +++++++++++++
- src/vmm/src/builder.rs               |  1 +
- src/vmm/src/vmm_config/fs.rs         |  2 +
- 8 files changed, 165 insertions(+), 1 deletion(-)
- create mode 100644 src/devices/src/virtio/fs/forward.rs
+ include/libkrun.h                    |  11 ++
+ src/devices/src/virtio/fs/device.rs  |   4 +
+ src/devices/src/virtio/fs/forward.rs | 282 +++++++++++++++++++++++++++++++++++
+ src/devices/src/virtio/fs/mod.rs     |   1 +
+ src/devices/src/virtio/fs/worker.rs  | 158 ++++++++++++++------
+ src/libkrun/src/lib.rs               |  45 ++++++
+ src/vmm/src/builder.rs               |   1 +
+ src/vmm/src/vmm_config/fs.rs         |   2 +
+ 8 files changed, 462 insertions(+), 42 deletions(-)
 
 diff --git a/include/libkrun.h b/include/libkrun.h
-index e6d44baf..b587d0f6 100644
+index e6d44ba..78f3087 100644
 --- a/include/libkrun.h
 +++ b/include/libkrun.h
-@@ -367,6 +367,16 @@ int32_t krun_add_virtiofs3(uint32_t ctx_id,
+@@ -367,6 +367,17 @@ int32_t krun_add_virtiofs3(uint32_t ctx_id,
                             uint64_t shm_size,
                             bool read_only);
  
 +/**
 + * Adds a virtio-fs device whose FUSE requests are forwarded, unparsed, to the server listening on
-+ * the Unix socket "c_socket_path". Each request is framed as u32 length, u32 reply capacity, bytes;
-+ * each reply as u32 length, bytes. The tag may not be "/dev/root".
++ * the Unix socket "c_socket_path". Requests are pipelined: each is framed as u64 tag, u32 length,
++ * u32 reply capacity, bytes; each reply, in any order, as u64 tag, u32 length, bytes. The tag is
++ * the VMM's own, never the guest's FUSE unique. The fs tag may not be "/dev/root".
 + *
 + * Returns:
 + *  Zero on success or a negative error number on failure.
@@ -37,7 +37,7 @@ index e6d44baf..b587d0f6 100644
   * Adds an independent virtio-fs device pointing to a host's directory with a
   * tag. This variant allows specifying the permission semantics to be emulated.
 diff --git a/src/devices/src/virtio/fs/device.rs b/src/devices/src/virtio/fs/device.rs
-index ae504cdf..f9d6f5ca 100644
+index ae504cd..f9d6f5c 100644
 --- a/src/devices/src/virtio/fs/device.rs
 +++ b/src/devices/src/virtio/fs/device.rs
 @@ -53,6 +53,7 @@ pub struct Fs {
@@ -74,106 +74,294 @@ index ae504cdf..f9d6f5ca 100644
              #[cfg(target_os = "macos")]
 diff --git a/src/devices/src/virtio/fs/forward.rs b/src/devices/src/virtio/fs/forward.rs
 new file mode 100644
-index 00000000..60dcdff0
+index 0000000..9dedecd
 --- /dev/null
 +++ b/src/devices/src/virtio/fs/forward.rs
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,282 @@
 +//! A virtio-fs backend that forwards each FUSE request, unparsed, to a server on a Unix socket.
 +//!
 +//! The VMM never decodes FUSE. It copies the readable part of each descriptor chain to the
-+//! server, and copies the server's reply into the writable part. Every request gets exactly one
-+//! reply frame, so a request the guest expects no answer to (FORGET) gets an empty one, and the
-+//! VMM needs no opcode table.
++//! server, keeps the chain's writable part until the server's reply for it arrives, copies the
++//! reply there, and returns the chain to the guest. Requests are pipelined: up to
++//! `MAX_IN_FLIGHT` are outstanding, and the server may answer them in any order. Every request
++//! gets exactly one reply frame, so a request the guest expects no answer to (FORGET) gets an
++//! empty one, and the VMM needs no opcode table.
 +//!
 +//! Frame, both directions, little-endian:
 +//!
 +//! | Direction | Header | Body |
 +//! |---|---|---|
-+//! | VMM → server | `u32` request length, `u32` reply capacity | the request bytes |
-+//! | server → VMM | `u32` reply length (≤ capacity) | the reply bytes |
++//! | VMM → server | `u64` tag, `u32` request length, `u32` reply capacity | the request bytes |
++//! | server → VMM | `u64` tag, `u32` reply length (≤ that request's capacity) | the reply bytes |
 +//!
-+//! The lengths come from the descriptor chain, never from the guest's FUSE header, so a guest
-+//! that lies in `fuse_in_header.len` cannot desynchronize the stream.
++//! The tag is the VMM's own counter, never the guest's FUSE `unique`, so a guest that repeats or
++//! forges uniques cannot make one reply complete another request's chain. The lengths come from
++//! the descriptor chain, never from the guest's FUSE header, so a guest that lies in
++//! `fuse_in_header.len` cannot desynchronize the stream.
++//!
++//! A reply with an unknown tag or a length beyond its request's capacity, or a broken stream,
++//! fails every outstanding request with an empty reply (the guest sees EIO), and from then on the
++//! device answers every request that way.
 +
++use std::collections::HashMap;
 +use std::io::{self, Read, Write};
++use std::net::Shutdown;
++use std::os::fd::{AsRawFd, RawFd};
 +use std::os::unix::net::UnixStream;
-+use std::sync::Mutex;
++use std::sync::{Arc, Mutex};
++use std::thread;
++
++use utils::eventfd::{EventFd, EFD_NONBLOCK};
++use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 +
 +use super::descriptor_utils::{Reader, Writer};
++use crate::virtio::queue::DescriptorChain;
 +
 +/// The largest request the VMM forwards: a 1 MiB write plus headers.
 +const MAX_REQUEST: usize = (1 << 20) + 4096;
 +/// The largest reply the VMM accepts: a 1 MiB read plus headers.
 +const MAX_REPLY: usize = (1 << 20) + 4096;
++/// The most requests outstanding at the server; past it the VMM stops taking chains off the queue.
++const MAX_IN_FLIGHT: usize = 256;
++
++/// What became of one descriptor chain handed to [`Forwarder::submit`].
++pub enum Submitted {
++    /// Sent; its completion arrives through [`Forwarder::take_completed`].
++    Pending,
++    /// Answered at once with a reply of this length; the caller returns the chain now.
++    Done(u32),
++    /// Too many requests are outstanding; the caller puts the chain back and waits for a completion.
++    Full,
++}
++
++/// A chain whose reply has been written to guest memory, ready to be returned to the guest.
++pub struct Completion {
++    pub queue: usize,
++    pub head: u16,
++    pub len: u32,
++}
++
++struct Pending {
++    queue: usize,
++    head: u16,
++    /// The chain's writable regions, in order.
++    regions: Vec<(GuestAddress, usize)>,
++    capacity: usize,
++}
++
++#[derive(Default)]
++struct State {
++    pending: HashMap<u64, Pending>,
++    completed: Vec<Completion>,
++    next_tag: u64,
++    failed: bool,
++}
++
++struct Shared {
++    state: Mutex<State>,
++    /// Signalled whenever `completed` gains an entry.
++    completion_evt: EventFd,
++    /// The stream, for shutting it down when either side fails.
++    control: UnixStream,
++}
++
++impl Shared {
++    /// Fail every outstanding request, and every later one, with an empty reply.
++    fn fail(&self, state: &mut State) {
++        if !state.failed {
++            state.failed = true;
++            let _ = self.control.shutdown(Shutdown::Both);
++        }
++        let failed: Vec<Pending> = state.pending.drain().map(|(_, p)| p).collect();
++        for p in failed {
++            state.completed.push(Completion {
++                queue: p.queue,
++                head: p.head,
++                len: 0,
++            });
++        }
++        let _ = self.completion_evt.write(1);
++    }
++}
 +
 +pub struct Forwarder {
-+    /// `None` once the stream has failed; the device then answers nothing and the guest sees EIO.
-+    stream: Mutex<Option<UnixStream>>,
++    /// Only the queue worker writes requests.
++    stream: Mutex<UnixStream>,
++    shared: Arc<Shared>,
 +}
 +
 +impl Forwarder {
-+    /// Connect to the server at `path`.
-+    pub fn connect(path: &str) -> io::Result<Self> {
++    /// Connect to the server at `path`, and start the thread that completes its replies.
++    pub fn connect(path: &str, mem: GuestMemoryMmap) -> io::Result<Self> {
 +        let stream = UnixStream::connect(path)?;
++        let shared = Arc::new(Shared {
++            state: Mutex::new(State::default()),
++            completion_evt: EventFd::new(EFD_NONBLOCK)?,
++            control: stream.try_clone()?,
++        });
++        let replies = stream.try_clone()?;
++        let reply_shared = Arc::clone(&shared);
++        thread::Builder::new()
++            .name("fs forward replies".into())
++            .spawn(move || receive(replies, reply_shared, mem))?;
 +        Ok(Self {
-+            stream: Mutex::new(Some(stream)),
++            stream: Mutex::new(stream),
++            shared,
 +        })
 +    }
 +
-+    /// Forward one descriptor chain, and return how many bytes the reply wrote.
-+    pub fn handle_message(&self, mut r: Reader, mut w: Writer) -> io::Result<usize> {
-+        let request_len = r.available_bytes();
-+        if request_len > MAX_REQUEST {
-+            return Err(io::Error::new(
-+                io::ErrorKind::InvalidInput,
-+                "request exceeds the forwarded maximum",
-+            ));
-+        }
-+        let capacity = w.available_bytes().min(MAX_REPLY);
-+        let mut frame = Vec::with_capacity(8 + request_len);
-+        frame.extend_from_slice(&(request_len as u32).to_le_bytes());
-+        frame.extend_from_slice(&(capacity as u32).to_le_bytes());
-+        frame.resize(8 + request_len, 0);
-+        r.read_exact(&mut frame[8..])?;
++    /// The descriptor the queue worker polls for completions.
++    pub fn completion_fd(&self) -> RawFd {
++        self.shared.completion_evt.as_raw_fd()
++    }
 +
-+        let mut guard = self.stream.lock().unwrap();
-+        let Some(stream) = guard.as_mut() else {
-+            return Err(io::Error::new(
-+                io::ErrorKind::NotConnected,
-+                "the forwarding stream failed earlier",
-+            ));
++    /// Take the chains whose replies have arrived since the last call.
++    pub fn take_completed(&self) -> Vec<Completion> {
++        let _ = self.shared.completion_evt.read();
++        std::mem::take(&mut self.shared.state.lock().unwrap().completed)
++    }
++
++    /// Forward one descriptor chain from queue `queue`.
++    pub fn submit(&self, queue: usize, head: DescriptorChain, mem: &GuestMemoryMmap) -> Submitted {
++        let index = head.index;
++        let frame = match request_frame(head.clone(), mem) {
++            Ok(frame) => frame,
++            Err(_) => return Submitted::Done(0),
 +        };
-+        let reply = match exchange(stream, &frame, capacity) {
-+            Ok(reply) => reply,
-+            Err(error) => {
-+                // A half-read frame leaves the stream unusable; fail closed from here on.
-+                *guard = None;
-+                return Err(error);
++        let (regions, capacity) = match writable_regions(head, mem) {
++            Ok(regions) => regions,
++            Err(_) => return Submitted::Done(0),
++        };
++        let tag = {
++            let mut state = self.shared.state.lock().unwrap();
++            if state.failed {
++                return Submitted::Done(0);
 +            }
++            if state.pending.len() >= MAX_IN_FLIGHT {
++                return Submitted::Full;
++            }
++            let tag = state.next_tag;
++            state.next_tag += 1;
++            // Recorded before it is sent, so its reply always finds it.
++            state.pending.insert(
++                tag,
++                Pending {
++                    queue,
++                    head: index,
++                    regions,
++                    capacity,
++                },
++            );
++            tag
 +        };
-+        drop(guard);
-+        w.write_all(&reply)?;
-+        Ok(reply.len())
++        let mut header = [0u8; 16];
++        header[..8].copy_from_slice(&tag.to_le_bytes());
++        header[8..12].copy_from_slice(&((frame.len()) as u32).to_le_bytes());
++        header[12..].copy_from_slice(&(capacity as u32).to_le_bytes());
++        let mut stream = self.stream.lock().unwrap();
++        if stream
++            .write_all(&header)
++            .and_then(|()| stream.write_all(&frame))
++            .is_err()
++        {
++            // A half-written frame leaves the stream unusable; this request fails with the rest.
++            let mut state = self.shared.state.lock().unwrap();
++            self.shared.fail(&mut state);
++        }
++        Submitted::Pending
 +    }
 +}
 +
-+fn exchange(stream: &mut UnixStream, frame: &[u8], capacity: usize) -> io::Result<Vec<u8>> {
-+    stream.write_all(frame)?;
-+    let mut header = [0u8; 4];
-+    stream.read_exact(&mut header)?;
-+    let len = u32::from_le_bytes(header) as usize;
-+    if len > capacity {
++/// The readable part of a chain, which is the request.
++fn request_frame(head: DescriptorChain, mem: &GuestMemoryMmap) -> io::Result<Vec<u8>> {
++    let mut r =
++        Reader::new(mem, head).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
++    let len = r.available_bytes();
++    if len > MAX_REQUEST {
 +        return Err(io::Error::new(
-+            io::ErrorKind::InvalidData,
-+            "the server's reply exceeds the guest's buffer",
++            io::ErrorKind::InvalidInput,
++            "request exceeds the forwarded maximum",
 +        ));
 +    }
-+    let mut reply = vec![0u8; len];
-+    stream.read_exact(&mut reply)?;
-+    Ok(reply)
++    let mut frame = vec![0u8; len];
++    r.read_exact(&mut frame)?;
++    Ok(frame)
++}
++
++/// The writable part of a chain, as `Writer` sees it, and how much of it a reply may fill.
++fn writable_regions(
++    head: DescriptorChain,
++    mem: &GuestMemoryMmap,
++) -> io::Result<(Vec<(GuestAddress, usize)>, usize)> {
++    // `Writer` checks that each region lies in guest memory and that the total does not overflow.
++    let w = Writer::new(mem, head.clone())
++        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
++    let capacity = w.available_bytes().min(MAX_REPLY);
++    let regions = head
++        .into_iter()
++        .writable()
++        .map(|desc| (desc.addr, desc.len as usize))
++        .collect();
++    Ok((regions, capacity))
++}
++
++/// Read replies until the stream fails, writing each into its chain's writable regions.
++fn receive(mut stream: UnixStream, shared: Arc<Shared>, mem: GuestMemoryMmap) {
++    let mut reply = Vec::with_capacity(MAX_REPLY);
++    loop {
++        let mut header = [0u8; 12];
++        if stream.read_exact(&mut header).is_err() {
++            break;
++        }
++        let tag = u64::from_le_bytes(header[..8].try_into().unwrap());
++        let len = u32::from_le_bytes(header[8..].try_into().unwrap()) as usize;
++        let Some(p) = shared.state.lock().unwrap().pending.remove(&tag) else {
++            error!("virtio-fs forward: a reply for a tag never sent; failing the device");
++            break;
++        };
++        let complete = |len: u32| {
++            let mut state = shared.state.lock().unwrap();
++            state.completed.push(Completion {
++                queue: p.queue,
++                head: p.head,
++                len,
++            });
++            let _ = shared.completion_evt.write(1);
++        };
++        if len > p.capacity {
++            error!("virtio-fs forward: a reply exceeds the guest's buffer; failing the device");
++            complete(0);
++            break;
++        }
++        reply.resize(len, 0);
++        if stream.read_exact(&mut reply).is_err() {
++            complete(0);
++            break;
++        }
++        let mut done = 0;
++        let mut written = true;
++        for &(addr, region_len) in &p.regions {
++            if done == len {
++                break;
++            }
++            let n = region_len.min(len - done);
++            if mem.write_slice(&reply[done..done + n], addr).is_err() {
++                written = false;
++                break;
++            }
++            done += n;
++        }
++        complete(if written && done == len {
++            len as u32
++        } else {
++            0
++        });
++    }
++    let mut state = shared.state.lock().unwrap();
++    shared.fail(&mut state);
 +}
 diff --git a/src/devices/src/virtio/fs/mod.rs b/src/devices/src/virtio/fs/mod.rs
-index f8ef6329..baeb05df 100644
+index f8ef632..baeb05d 100644
 --- a/src/devices/src/virtio/fs/mod.rs
 +++ b/src/devices/src/virtio/fs/mod.rs
 @@ -2,6 +2,7 @@ mod augment_fs;
@@ -185,14 +373,14 @@ index f8ef6329..baeb05df 100644
  mod inode_alloc;
  #[allow(dead_code)]
 diff --git a/src/devices/src/virtio/fs/worker.rs b/src/devices/src/virtio/fs/worker.rs
-index 9fc288f3..75395cbb 100644
+index 9fc288f..293b4b8 100644
 --- a/src/devices/src/virtio/fs/worker.rs
 +++ b/src/devices/src/virtio/fs/worker.rs
 @@ -17,6 +17,7 @@ use super::super::{FsError, Queue};
  use super::augment_fs::AugmentFs;
  use super::defs::{HPQ_INDEX, REQ_INDEX};
  use super::descriptor_utils::{Reader, Writer};
-+use super::forward::Forwarder;
++use super::forward::{Forwarder, Submitted};
  use super::inode_alloc::InodeAllocator;
  use super::null_fs::NullFs;
  use super::passthrough::{self, PassthroughFs};
@@ -204,15 +392,25 @@ index 9fc288f3..75395cbb 100644
  }
  
  impl FsServer {
-@@ -69,6 +71,7 @@ impl FsServer {
+@@ -69,6 +71,8 @@ impl FsServer {
                  #[cfg(target_os = "macos")]
                  map_sender,
              ),
-+            FsServer::Forward(f) => f.handle_message(r, w).map_err(FsError::EncodeMessage),
++            // Forwarded chains are submitted by `process_queue`, never handled in place.
++            FsServer::Forward(_) => unreachable!("a forwarded chain is submitted, not handled"),
          }
      }
  }
-@@ -99,12 +102,15 @@ impl FsWorker {
+@@ -85,6 +89,8 @@ pub struct FsWorker {
+     exit_code: Arc<AtomicI32>,
+     #[cfg(target_os = "macos")]
+     map_sender: Option<Sender<WorkerMessage>>,
++    /// A forwarding backend stopped taking chains until a completion frees a slot.
++    throttled: bool,
+ }
+ 
+ impl FsWorker {
+@@ -99,33 +105,37 @@ impl FsWorker {
          passthrough_cfg: Option<passthrough::Config>,
          read_only: bool,
          virtual_entries: Vec<VirtualDirEntry>,
@@ -223,22 +421,223 @@ index 9fc288f3..75395cbb 100644
      ) -> Result<Self, io::Error> {
          let inode_alloc = Arc::new(InodeAllocator::new());
 -        let server = match passthrough_cfg {
+-            Some(cfg) if read_only => {
+-                let inner = PassthroughFsRo::new(cfg, inode_alloc.clone())?;
+-                FsServer::ReadOnly(Server::new(AugmentFs::new(
+-                    inner,
+-                    &inode_alloc,
+-                    virtual_entries,
+-                )))
+-            }
+-            Some(cfg) => {
+-                let inner = PassthroughFs::new(cfg, inode_alloc.clone())?;
+-                FsServer::ReadWrite(Server::new(AugmentFs::new(
+-                    inner,
 +        let server = match (forward_socket, passthrough_cfg) {
-+            (Some(path), _) => FsServer::Forward(Forwarder::connect(&path)?),
++            (Some(path), _) => FsServer::Forward(Forwarder::connect(&path, mem.clone())?),
 +            (None, cfg) => match cfg {
-             Some(cfg) if read_only => {
-                 let inner = PassthroughFsRo::new(cfg, inode_alloc.clone())?;
-                 FsServer::ReadOnly(Server::new(AugmentFs::new(
-@@ -126,6 +132,7 @@ impl FsWorker {
-                 &inode_alloc,
-                 virtual_entries,
-             ))),
++                Some(cfg) if read_only => {
++                    let inner = PassthroughFsRo::new(cfg, inode_alloc.clone())?;
++                    FsServer::ReadOnly(Server::new(AugmentFs::new(
++                        inner,
++                        &inode_alloc,
++                        virtual_entries,
++                    )))
++                }
++                Some(cfg) => {
++                    let inner = PassthroughFs::new(cfg, inode_alloc.clone())?;
++                    FsServer::ReadWrite(Server::new(AugmentFs::new(
++                        inner,
++                        &inode_alloc,
++                        virtual_entries,
++                    )))
++                }
++                None => FsServer::Null(Server::new(AugmentFs::new(
++                    NullFs,
+                     &inode_alloc,
+                     virtual_entries,
+-                )))
+-            }
+-            None => FsServer::Null(Server::new(AugmentFs::new(
+-                NullFs,
+-                &inode_alloc,
+-                virtual_entries,
+-            ))),
++                ))),
 +            },
          };
          Ok(Self {
              queues,
+@@ -139,6 +149,7 @@ impl FsWorker {
+             exit_code,
+             #[cfg(target_os = "macos")]
+             map_sender,
++            throttled: false,
+         })
+     }
+ 
+@@ -153,6 +164,10 @@ impl FsWorker {
+         let virtq_hpq_ev_fd = self.queue_evts[HPQ_INDEX].as_raw_fd();
+         let virtq_req_ev_fd = self.queue_evts[REQ_INDEX].as_raw_fd();
+         let stop_ev_fd = self.stop_fd.as_raw_fd();
++        let completion_fd = match &self.server {
++            FsServer::Forward(f) => Some(f.completion_fd()),
++            _ => None,
++        };
+ 
+         let epoll = Epoll::new().unwrap();
+ 
+@@ -171,6 +186,13 @@ impl FsWorker {
+             stop_ev_fd,
+             &EpollEvent::new(EventSet::IN, stop_ev_fd as u64),
+         );
++        if let Some(fd) = completion_fd {
++            let _ = epoll.ctl(
++                ControlOperation::Add,
++                fd,
++                &EpollEvent::new(EventSet::IN, fd as u64),
++            );
++        }
+ 
+         loop {
+             let mut epoll_events = vec![EpollEvent::new(EventSet::empty(), 0); 32];
+@@ -186,6 +208,9 @@ impl FsWorker {
+                             EventSet::IN if source == virtq_req_ev_fd => {
+                                 self.handle_event(REQ_INDEX);
+                             }
++                            EventSet::IN if Some(source) == completion_fd => {
++                                self.complete_forwarded();
++                            }
+                             EventSet::IN if source == stop_ev_fd => {
+                                 debug!("stopping worker thread");
+                                 let _ = self.stop_fd.read();
+@@ -211,13 +236,20 @@ impl FsWorker {
+         if let Err(e) = self.queue_evts[queue_index].read() {
+             error!("Failed to get queue event: {e:?}");
+         }
++        self.drain_queue(queue_index);
++    }
+ 
++    fn drain_queue(&mut self, queue_index: usize) {
+         loop {
+             self.queues[queue_index]
+                 .disable_notification(&self.mem)
+                 .unwrap();
+ 
+-            self.process_queue(queue_index);
++            if self.process_queue(queue_index) {
++                // A completion resumes this queue; until then its notifications stay off.
++                self.throttled = true;
++                break;
++            }
+ 
+             if !self.queues[queue_index]
+                 .enable_notification(&self.mem)
+@@ -228,33 +260,74 @@ impl FsWorker {
+         }
+     }
+ 
+-    fn process_queue(&mut self, queue_index: usize) {
++    /// Return the forwarded chains whose replies have arrived, then resume a throttled queue.
++    fn complete_forwarded(&mut self) {
++        let FsServer::Forward(f) = &self.server else {
++            return;
++        };
++        let mut signal = vec![false; self.queues.len()];
++        for c in f.take_completed() {
++            let queue = &mut self.queues[c.queue];
++            if let Err(e) = queue.add_used(&self.mem, c.head, c.len) {
++                error!("failed to add used elements to the queue: {e:?}");
++            }
++            signal[c.queue] = true;
++        }
++        for (queue_index, signal) in signal.into_iter().enumerate() {
++            if signal
++                && self.queues[queue_index]
++                    .needs_notification(&self.mem)
++                    .unwrap()
++            {
++                self.interrupt.signal_used_queue();
++            }
++        }
++        if std::mem::take(&mut self.throttled) {
++            self.drain_queue(HPQ_INDEX);
++            self.drain_queue(REQ_INDEX);
++        }
++    }
++
++    /// Serve every available chain; true when a forwarding backend is full and stopped early.
++    fn process_queue(&mut self, queue_index: usize) -> bool {
+         let queue = &mut self.queues[queue_index];
+         while let Some(head) = queue.pop(&self.mem) {
+-            let reader = Reader::new(&self.mem, head.clone())
+-                .map_err(FsError::QueueReader)
+-                .unwrap();
+-            let writer = Writer::new(&self.mem, head.clone())
+-                .map_err(FsError::QueueWriter)
+-                .unwrap();
++            let index = head.index;
++            let len = if let FsServer::Forward(f) = &self.server {
++                match f.submit(queue_index, head, &self.mem) {
++                    Submitted::Pending => continue,
++                    Submitted::Full => {
++                        queue.undo_pop();
++                        return true;
++                    }
++                    Submitted::Done(len) => len as usize,
++                }
++            } else {
++                let reader = Reader::new(&self.mem, head.clone())
++                    .map_err(FsError::QueueReader)
++                    .unwrap();
++                let writer = Writer::new(&self.mem, head.clone())
++                    .map_err(FsError::QueueWriter)
++                    .unwrap();
+ 
+-            let len = match self.server.handle_message(
+-                reader,
+-                writer,
+-                self.allow_idmap,
+-                &self.shm_region,
+-                &self.exit_code,
+-                #[cfg(target_os = "macos")]
+-                &self.map_sender,
+-            ) {
+-                Ok(len) => len,
+-                Err(e) => {
+-                    error!("error handling message: {e:?}");
+-                    0
++                match self.server.handle_message(
++                    reader,
++                    writer,
++                    self.allow_idmap,
++                    &self.shm_region,
++                    &self.exit_code,
++                    #[cfg(target_os = "macos")]
++                    &self.map_sender,
++                ) {
++                    Ok(len) => len,
++                    Err(e) => {
++                        error!("error handling message: {e:?}");
++                        0
++                    }
+                 }
+             };
+ 
+-            if let Err(e) = queue.add_used(&self.mem, head.index, len as u32) {
++            if let Err(e) = queue.add_used(&self.mem, index, len as u32) {
+                 error!("failed to add used elements to the queue: {e:?}");
+             }
+ 
+@@ -262,5 +335,6 @@ impl FsWorker {
+                 self.interrupt.signal_used_queue();
+             }
+         }
++        false
+     }
+ }
 diff --git a/src/libkrun/src/lib.rs b/src/libkrun/src/lib.rs
-index cd984678..e4c27da9 100644
+index cd98467..e4c27da 100644
 --- a/src/libkrun/src/lib.rs
 +++ b/src/libkrun/src/lib.rs
 @@ -632,6 +632,7 @@ pub unsafe extern "C" fn krun_set_root(ctx_id: u32, c_root_path: *const c_char)
@@ -315,7 +714,7 @@ index cd984678..e4c27da9 100644
  
              ctx_cfg.set_block_root(device, fstype, options);
 diff --git a/src/vmm/src/builder.rs b/src/vmm/src/builder.rs
-index 0281dd04..8fe55720 100644
+index 0281dd0..8fe5572 100644
 --- a/src/vmm/src/builder.rs
 +++ b/src/vmm/src/builder.rs
 @@ -1982,6 +1982,7 @@ fn attach_fs_devices(
@@ -327,7 +726,7 @@ index 0281dd04..8fe55720 100644
              .unwrap(),
          ));
 diff --git a/src/vmm/src/vmm_config/fs.rs b/src/vmm/src/vmm_config/fs.rs
-index 9f298958..344a90b2 100644
+index 9f29895..344a90b 100644
 --- a/src/vmm/src/vmm_config/fs.rs
 +++ b/src/vmm/src/vmm_config/fs.rs
 @@ -14,4 +14,6 @@ pub struct FsDeviceConfig {
@@ -339,4 +738,3 @@ index 9f298958..344a90b2 100644
  }
 -- 
 2.50.1
-

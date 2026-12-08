@@ -24,6 +24,11 @@
 //!
 //! A regular file with more than one link is never served: its other name could launder a path
 //! policy forbids.
+//!
+//! Several workers serve one mount at once, so the table can change between any two of a
+//! request's steps. Each request works on descriptors it holds, and every step that reopens an
+//! inode checks its identity, so a concurrent rename, forget or eviction costs that request an
+//! `ESTALE`, never an effect on a different inode.
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CStr, CString};
@@ -317,7 +322,9 @@ impl PolicyFs {
     /// A descriptor for `inode`: a held one, or opened again by name from its nearest held
     /// ancestor, each step checked against the identity the table recorded.
     fn node(&self, inode: u64) -> io::Result<Arc<OwnedFd>> {
-        // One session thread serves a mount, so nothing changes the table between these locks.
+        // Other workers may change the table between these locks. Each name opened below is
+        // checked against the identity recorded here, and `cache` keeps nothing for a node that
+        // is gone, so a concurrent rename, forget or eviction yields ESTALE, not another inode.
         let mut chain = Vec::new();
         let mut base = {
             let mut table = self
@@ -1087,7 +1094,6 @@ impl FileSystem for PolicyFs {
         let from = self.child(&olddir, oldname)?;
         let to = self.child(&newdir, newname)?;
         let destination = fstatat(newdir.as_raw_fd(), newname).ok();
-        let moved = fstatat(olddir.as_raw_fd(), oldname).ok().map(|st| key(&st));
         let permit = self.admit(&EffectAttempt::FilesystemPair {
             from: &from,
             to: &to,
@@ -1109,8 +1115,10 @@ impl FileSystem for PolicyFs {
         })
         .map(drop)
         .map_err(os_error);
+        // The inode now at the new name is the one that moved, even if another request changed
+        // the old name between the decision and the rename.
         if result.is_ok()
-            && let Some(moved) = moved
+            && let Ok(moved) = fstatat(newdir.as_raw_fd(), newname).map(|st| key(&st))
         {
             let mut table = self
                 .table
@@ -1185,11 +1193,17 @@ impl FileSystem for PolicyFs {
         let exists = fstatat(parent.as_raw_fd(), name).is_ok();
         let permits = self.admit_open(&path, flags, !exists)?;
         let access = flags & libc::O_ACCMODE;
+        // Only a decided create may create: if the name was removed since it was seen, a
+        // concurrent request's doing, the open fails rather than creating undecided.
+        let create = if exists { 0 } else { libc::O_CREAT };
         let result = (|| {
+            if exists && flags & libc::O_EXCL != 0 {
+                return Err(errno(libc::EEXIST));
+            }
             let raw = openat(
                 parent.as_raw_fd(),
                 name,
-                libc::O_CREAT
+                create
                     | libc::O_NOFOLLOW
                     | libc::O_CLOEXEC
                     | access
@@ -1586,4 +1600,216 @@ fn os_error(error: io::Error) -> io::Error {
         io::ErrorKind::InvalidInput => libc::EINVAL,
         _ => libc::EIO,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::record::config::process::Filesystem;
+    use crate::run::broker::reach::Reach;
+    use policy::{GovernedBox, Policy};
+
+    /// A served directory, and a `PolicyFs` over it whose policy permits everything.
+    fn served_dir() -> (tempfile::TempDir, String, PolicyFs, u64) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real = std::fs::canonicalize(dir.path()).expect("canonical");
+        let spec = ShellSpec {
+            max_input: 1 << 16,
+            max_stdin: 1 << 16,
+            max_output: 1 << 16,
+            monty: false,
+            command_timeout: None,
+            request_timeout: None,
+            reach: Arc::new(Reach::over(&real, None, None).expect("reachable")),
+            policy: Arc::new(crate::test_support::open_policy(vec![Policy {
+                origin: "vmfs-test.dw".into(),
+                text: "permit(principal, action, resource);".to_string(),
+            }])),
+            governed: GovernedBox::assigned("codex"),
+            spawn_credentials: Default::default(),
+            mcp: Arc::new(Vec::new()),
+            mcp_registry: crate::run::broker::mcp::DiscoveryRegistry::testing(&[]),
+            mcp_working_directory: real.clone(),
+            mcp_working_directory_handle: None,
+            mcp_leaf_launcher: None,
+            egress: None,
+            phantoms: Vec::new(),
+            recorder: DecisionRecorder::discarding(),
+            host_spawner: None,
+            host_programs: Default::default(),
+        };
+        let filesystem = Filesystem {
+            read: vec![real.clone()],
+            write: vec![real.clone()],
+            ..Filesystem::default()
+        };
+        let exports = Arc::new(Exports::of_agent(
+            Some(&filesystem),
+            Path::new("/nonexistent-home"),
+        ));
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let fs = PolicyFs::open(exports, &spec, runtime).expect("serves");
+        let root = *fs
+            .table
+            .lock()
+            .unwrap()
+            .pinned
+            .keys()
+            .next()
+            .expect("one root");
+        let real = real.display().to_string();
+        (dir, real, fs, root)
+    }
+
+    fn name(s: &str) -> CString {
+        CString::new(s).unwrap()
+    }
+
+    /// The nodes the table holds besides the served roots.
+    fn unpinned(fs: &PolicyFs) -> usize {
+        let table = fs.table.lock().unwrap();
+        table
+            .nodes
+            .keys()
+            .filter(|inode| !table.pinned.contains_key(inode))
+            .count()
+    }
+
+    #[test]
+    fn a_request_keeps_its_descriptor_when_its_inode_is_forgotten() {
+        let (_dir, real, fs, root) = served_dir();
+        std::fs::create_dir(format!("{real}/d")).unwrap();
+        std::fs::write(format!("{real}/d/f"), "x").unwrap();
+        let ctx = Context::new();
+        let d = fs.lookup(&ctx, root, &name("d")).unwrap().inode;
+        // A request on `d` took its descriptor; then the guest forgets `d`.
+        let held = fs.node(d).unwrap();
+        fs.forget(&ctx, d, 1);
+        assert_eq!(unpinned(&fs), 0, "the forgotten node is gone");
+        assert!(
+            fstat(held.as_raw_fd()).is_ok(),
+            "the in-flight request's descriptor still works"
+        );
+        // That request now enters a child under the forgotten parent.
+        let child = openat(
+            held.as_raw_fd(),
+            &name("f"),
+            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0,
+        )
+        .unwrap();
+        let f = fs.entry(child, d, &name("f")).unwrap().inode;
+        // Neither inode can be reached again: no walk runs through a forgotten parent.
+        assert_eq!(fs.node(d).unwrap_err().raw_os_error(), Some(libc::ESTALE));
+        assert_eq!(fs.node(f).unwrap_err().raw_os_error(), Some(libc::ESTALE));
+        assert_eq!(
+            fs.lookup(&ctx, d, &name("f")).unwrap_err().raw_os_error(),
+            Some(libc::ESTALE)
+        );
+        fs.forget(&ctx, f, 1);
+        assert_eq!(unpinned(&fs), 0);
+        // A forgotten directory is never cached again by a walk that started before the forget.
+        fs.table.lock().unwrap().cache(d, held);
+        assert!(fs.table.lock().unwrap().dir_fds.is_empty());
+    }
+
+    #[test]
+    fn concurrent_lookups_renames_and_forgets_leave_the_table_consistent() {
+        let (_dir, real, fs, root) = served_dir();
+        for sub in ["a", "b"] {
+            std::fs::create_dir(format!("{real}/{sub}")).unwrap();
+            for i in 0..8 {
+                std::fs::write(format!("{real}/{sub}/f{i}"), "x").unwrap();
+            }
+        }
+        let fs = Arc::new(fs);
+        let threads: Vec<_> = (0..8)
+            .map(|t| {
+                let fs = Arc::clone(&fs);
+                std::thread::spawn(move || {
+                    let ctx = Context::new();
+                    let mut unexpected = Vec::new();
+                    for i in 0..30 {
+                        let (from, to) = if (t + i) % 2 == 0 {
+                            ("a", "b")
+                        } else {
+                            ("b", "a")
+                        };
+                        let file = name(&format!("f{}", (t * 7 + i) % 8));
+                        let Ok(dir) = fs.lookup(&ctx, root, &name(from)) else {
+                            continue;
+                        };
+                        let Ok(other) = fs.lookup(&ctx, root, &name(to)) else {
+                            fs.forget(&ctx, dir.inode, 1);
+                            continue;
+                        };
+                        match fs.lookup(&ctx, dir.inode, &file) {
+                            Ok(entry) => {
+                                if let Err(error) = fs.getattr(&ctx, entry.inode, None) {
+                                    unexpected.extend(
+                                        error.raw_os_error().filter(|&e| e != libc::ESTALE),
+                                    );
+                                }
+                                if i % 3 == 0 {
+                                    let moved = fs.rename(
+                                        &ctx,
+                                        dir.inode,
+                                        &file,
+                                        other.inode,
+                                        &file,
+                                        libc::RENAME_NOREPLACE,
+                                    );
+                                    if let Err(error) = moved {
+                                        unexpected.extend(error.raw_os_error().filter(|&e| {
+                                            ![libc::ENOENT, libc::ESTALE, libc::EEXIST].contains(&e)
+                                        }));
+                                    }
+                                }
+                                fs.forget(&ctx, entry.inode, 1);
+                            }
+                            Err(error) => unexpected.extend(
+                                error
+                                    .raw_os_error()
+                                    .filter(|&e| e != libc::ENOENT && e != libc::ESTALE),
+                            ),
+                        }
+                        fs.forget(&ctx, dir.inode, 1);
+                        fs.forget(&ctx, other.inode, 1);
+                    }
+                    unexpected
+                })
+            })
+            .collect();
+        for thread in threads {
+            assert_eq!(thread.join().unwrap(), Vec::<i32>::new());
+        }
+        // Every lookup was forgotten, so only the served root is left, with nothing pointing at
+        // a node the table no longer holds.
+        let table = fs.table.lock().unwrap();
+        assert_eq!(
+            table.nodes.len(),
+            table.pinned.len(),
+            "no node outlives its lookups"
+        );
+        assert!(
+            table
+                .by_key
+                .values()
+                .all(|inode| table.nodes.contains_key(inode))
+        );
+        assert!(
+            table
+                .dir_fds
+                .keys()
+                .all(|inode| table.nodes.contains_key(inode))
+        );
+        assert_eq!(table.lru.len(), table.dir_fds.len());
+        // Every file still exists exactly once.
+        let count = |sub: &str| std::fs::read_dir(format!("{real}/{sub}")).unwrap().count();
+        assert_eq!(count("a") + count("b"), 16);
+    }
 }

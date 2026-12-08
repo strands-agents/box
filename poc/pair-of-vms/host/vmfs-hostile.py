@@ -12,6 +12,10 @@ write grant that a policy forbid denies.
 
 With SERVED_ROOT (the directory the server serves, on this machine), it also replaces a file on
 disk behind the server's back and checks that the old node is refused with ESTALE.
+
+Frames are the forward backend's: u64 tag, u32 length, u32 reply capacity, request; and u64 tag,
+u32 length, reply. The server answers requests concurrently and in any order, so the concurrent
+checks pipeline many requests and match each reply to its request by tag.
 """
 import os, random, socket, struct, sys
 
@@ -22,6 +26,7 @@ DIR_FDS = int(sys.argv[3]) if len(sys.argv) > 3 else None
 E = {0: "ok", 1: "EPERM", 2: "ENOENT", 9: "EBADF", 13: "EACCES", 21: "EISDIR", 22: "EINVAL",
      20: "ENOTDIR", 38: "ENOSYS", 40: "ELOOP", 116: "ESTALE", 95: "EOPNOTSUPP"}
 uniq = [0]
+tags = [0]
 
 
 def conn():
@@ -40,17 +45,38 @@ def recvn(s, n):
     return b
 
 
-def call(s, opcode, nodeid, body=b"", cap=1 << 20, header_len=None):
-    uniq[0] += 1
-    hdr = struct.pack("<IIQQIIIHH", header_len or 40 + len(body), opcode, uniq[0], nodeid, 0, 0, 1, 0, 0)
-    req = hdr + body
-    s.sendall(struct.pack("<II", len(req), cap) + req)
-    (n,) = struct.unpack("<I", recvn(s, 4))
+def fuse(opcode, nodeid, body=b"", unique=None, header_len=None):
+    """One FUSE request: the 40-byte fuse_in_header, then the body."""
+    if unique is None:
+        uniq[0] += 1
+        unique = uniq[0]
+    return struct.pack("<IIQQIIIHH", header_len or 40 + len(body), opcode, unique, nodeid, 0, 0, 1, 0, 0) + body
+
+
+def frame(req, cap=1 << 20, tag=None):
+    if tag is None:
+        tags[0] += 1
+        tag = tags[0]
+    return tag, struct.pack("<QII", tag, len(req), cap) + req
+
+
+def receive(s):
+    """One reply frame: (tag, errno or None for an empty reply, unique, body)."""
+    tag, n = struct.unpack("<QI", recvn(s, 12))
     rep = recvn(s, n)
     if n == 0:
-        return None, b""
-    _, err, _ = struct.unpack("<IiQ", rep[:16])
-    return -err, rep[16:]
+        return tag, None, None, b""
+    _, err, unique = struct.unpack("<IiQ", rep[:16])
+    return tag, -err, unique, rep[16:]
+
+
+def call(s, opcode, nodeid, body=b"", cap=1 << 20, header_len=None):
+    tag, f = frame(fuse(opcode, nodeid, body, header_len=header_len), cap)
+    s.sendall(f)
+    got, err, _, rep = receive(s)
+    if got != tag:
+        raise RuntimeError(f"reply tag {got} for request tag {tag}")
+    return err, rep
 
 
 def init(s):
@@ -239,28 +265,42 @@ if ROOT and DIR_FDS:
         shutil.rmtree(os.path.join(ROOT, leftover), ignore_errors=True)
 check("GETXATTR (no xattrs)", call(s, 22, readme, struct.pack("<II", 64, 0) + b"security.capability\0")[0], 38)
 # FORGET has no reply: the server answers with an empty frame.
-uniq[0] += 1
-hdr = struct.pack("<IIQQIIIHH", 48, 2, uniq[0], readme, 0, 0, 1, 0, 0) + struct.pack("<Q", 1 << 40)
-s.sendall(struct.pack("<II", len(hdr), 0) + hdr)
-(n,) = struct.unpack("<I", recvn(s, 4))
-check("FORGET gets an empty frame", n, 0)
+check("FORGET gets an empty frame", call(s, 2, readme, struct.pack("<Q", 1 << 40), cap=0)[0], None)
 check("GETATTR README.md after FORGET (node gone)", call(s, 3, readme, struct.pack("<IIQ", 0, 0, 0))[0], 116)
-uniq[0] += 1
-hdr = struct.pack("<IIQQIIIHH", 48, 2, uniq[0], 1, 0, 0, 1, 0, 0) + struct.pack("<Q", 1 << 40)
-s.sendall(struct.pack("<II", len(hdr), 0) + hdr); recvn(s, 4)
+call(s, 2, 1, struct.pack("<Q", 1 << 40), cap=0)
 check("LOOKUP under the root after FORGET(root)", lookup(s, W, b"README.md")[0], 0)
 check("FUSE header len lies (says 4096, frame is 50): no reply, guest sees EIO", call(s, 1, W, b"README.md\0", header_len=4096)[0], None)
+err, readme = lookup(s, W, b"README.md")
+err, fh = open_(s, readme) if err == 0 else (err, None)
+err, rep = call(s, 15, readme, struct.pack("<QQIIQII", fh, 0, 4096, 0, 0, 0, 0), cap=16) if err == 0 else (err, b"")
+check("READ 4096 bytes into a 16-byte reply capacity: a bare EIO header", (err, len(rep)), (5, 0))
 s.close()
+
+
+def ends_session(s):
+    try:
+        s.settimeout(5)
+        while True:
+            got = s.recv(65536)
+            if not got:
+                return "closed"
+    except Exception as e:
+        return str(e)
+
 
 # Framing attacks end the session; the server keeps accepting.
 s = conn()
-s.sendall(struct.pack("<II", 64 << 20, 4096))
-try:
-    s.settimeout(3); got = s.recv(4)
-    check("oversized frame closes the session", got, b"")
-except Exception as e:
-    check("oversized frame closes the session", str(e), "")
-s = conn(); s.sendall(struct.pack("<II", 100, 4096) + b"\0" * 50); s.close()
+s.sendall(struct.pack("<QII", 1, 64 << 20, 4096))
+check("oversized frame closes the session", ends_session(s), "closed")
+s = conn()
+s.sendall(struct.pack("<QII", 1, 64, 64 << 20))
+check("oversized reply capacity closes the session", ends_session(s), "closed")
+s = conn(); init(s)
+err, W = walk(s, WS)
+# An oversized frame behind pipelined requests: the session still ends, and nothing hangs.
+s.sendall(b"".join(frame(fuse(1, W, b"README.md\0"))[1] for _ in range(32)) + struct.pack("<QII", 1, 64 << 20, 4096))
+check("oversized frame behind 32 in-flight requests closes the session", ends_session(s), "closed")
+s = conn(); s.sendall(struct.pack("<QII", 1, 100, 4096) + b"\0" * 50); s.close()
 random.seed(7)
 s = conn(); init(s)
 crashed = 0
@@ -273,6 +313,129 @@ for i in range(3000):
         crashed += 1
         s = conn(); init(s)
 print(f"info  3000 random requests: {crashed} sessions ended by the server")
+
+# Concurrent cases: many requests in flight on one session, matched to replies by tag.
+s = conn(); init(s)
+err, W = walk(s, WS)
+want = {b"README.md": 0, b".env": 13, b"..": 22, b"no-such-file": 2}
+sent = {}
+batch = b""
+for i in range(400):
+    name = list(want)[i % len(want)]
+    req = fuse(1, W, name + b"\0")
+    tag, f = frame(req)
+    sent[tag] = (struct.unpack("<Q", req[8:16])[0], want[name])
+    batch += f
+s.sendall(batch)
+got, order = {}, []
+for _ in sent:
+    tag, err, unique, _ = receive(s)
+    got.setdefault(tag, []).append((unique, err))
+    order.append(tag)
+check("400 interleaved LOOKUPs: one reply per tag", sorted(got) == sorted(sent) and all(len(v) == 1 for v in got.values()), True)
+check("... each reply is its own request's (unique and errno)", all(got[t][0] == sent[t] for t in sent), True)
+print(f"info  replies out of request order: {sum(1 for a, b in zip(order, sorted(order)) if a != b)} of {len(order)}")
+# Every request carries the same guest unique: only the tag correlates, and each still gets its answer.
+sent = {}
+batch = b""
+for i in range(200):
+    name = list(want)[i % len(want)]
+    tag, f = frame(fuse(1, W, name + b"\0", unique=777))
+    sent[tag] = want[name]
+    batch += f
+s.sendall(batch)
+got = {}
+for _ in sent:
+    tag, err, unique, _ = receive(s)
+    got[tag] = (unique, err)
+check("200 requests with one duplicated guest unique: each answered by tag", all(got.get(t) == (777, e) for t, e in sent.items()), True)
+# The same tag twice: the server echoes both, and correlation is the VMM's own business.
+_, f = frame(fuse(1, W, b"README.md\0"), tag=4242)
+s.sendall(f + f)
+check("a repeated VMM tag gets two replies, both tagged", (receive(s)[0], receive(s)[0]), (4242, 4242))
+# A request racing a FORGET of its inode: each gets one reply, an answer or ESTALE, and nothing breaks.
+os.makedirs(os.path.join(ROOT, "racedir"), exist_ok=True) if ROOT else None
+if ROOT:
+    with open(os.path.join(ROOT, "racedir", "f"), "w") as f_:
+        f_.write("x")
+races, outcomes, ok = 100, set(), True
+for i in range(races if ROOT else 0):
+    err, D = lookup(s, W, b"racedir")
+    if err != 0:
+        ok = False
+        break
+    reqs = [fuse(3, D, struct.pack("<IIQ", 0, 0, 0)), fuse(1, D, b"f\0"),
+            fuse(27, D, struct.pack("<II", 0, 0)), fuse(3, D, struct.pack("<IIQ", 0, 0, 0))]
+    # The FORGET goes anywhere in the batch, so some requests on the inode precede it.
+    reqs.insert(i % (len(reqs) + 1), fuse(2, D, struct.pack("<Q", 1)))
+    fr = [frame(r) for r in reqs]
+    s.sendall(b"".join(f for _, f in fr))
+    got = {}
+    for _ in fr:
+        tag, err, unique, rep = receive(s)
+        got[tag] = (err, rep)
+    if sorted(got) != sorted(t for t, _ in fr):
+        ok = False
+    for (tag, _), req in zip(fr, reqs):
+        err, rep = got.get(tag, ("missing", b""))
+        op = struct.unpack("<I", req[4:8])[0]
+        outcomes.add((op, err))
+        if op == 2 and err is not None:
+            ok = False
+        if op != 2 and err not in (0, 116):
+            ok = False
+        if op == 1 and err == 0:
+            call(s, 2, struct.unpack("<Q", rep[:8])[0], struct.pack("<Q", 1), cap=0)
+        if op == 27 and err == 0:
+            call(s, 29, D, struct.pack("<QIIQ", struct.unpack("<Q", rep[:8])[0], 0, 0, 0))
+if ROOT:
+    print(f"info  race outcomes (opcode, errno): {sorted(outcomes, key=str)}")
+    check(f"{races} rounds of requests racing a FORGET of their inode: one reply each, ok or ESTALE", ok, True)
+    check("... and the directory is served afterwards", lookup(s, W, b"racedir")[0], 0)
+    import shutil
+    shutil.rmtree(os.path.join(ROOT, "racedir"), ignore_errors=True)
+s.close()
+# A reply-less flood far past the server's in-flight bound: the server stops reading, the flooder
+# stalls, another session is served meanwhile, and once the flooder reads, every request is answered.
+s = conn(); init(s)
+err, W = walk(s, WS)
+flood = 20000
+one = frame(fuse(3, W, struct.pack("<IIQ", 0, 0, 0)))[1]
+data = b"".join(frame(fuse(3, W, struct.pack("<IIQ", 0, 0, 0)))[1] for _ in range(flood))
+s.setblocking(False)
+done, stalled = 0, False
+while done < len(data):
+    try:
+        done += s.send(data[done:done + (1 << 16)])
+    except BlockingIOError:
+        stalled = True
+        break
+whole, started = done // len(one), -(-done // len(one))
+check(f"a reply-less flood of {flood} GETATTRs stalls before it is all sent", stalled, True)
+print(f"info  flood: {whole} of {flood} frames sent whole before the stream stalled")
+other = conn(); init(other)
+err, W2 = walk(other, WS)
+check("... while it is stalled, another session is served", lookup(other, W2, b"README.md")[0] if err == 0 else err, 0)
+other.close()
+s.setblocking(True)
+import threading
+# The frame cut short by the stall is finished while the replies are read.
+rest = threading.Thread(target=s.sendall, args=(data[done:started * len(one)],))
+rest.start()
+answered, bad, seen = 0, 0, set()
+s.settimeout(30)
+try:
+    while answered < started:
+        tag, err, _, _ = receive(s)
+        answered += 1
+        bad += err != 0
+        seen.add(tag)
+except Exception as e:
+    print(f"info  flood: reading replies stopped: {e}")
+rest.join()
+check("... once the flooder reads, each request it sent is answered once, without error",
+      (answered, len(seen), bad), (started, started, 0))
+s.close()
 s = conn(); init(s)
 err, W = walk(s, WS)
 check("after all of it, a fresh session still serves README.md", lookup(s, W, b"README.md")[0] if err == 0 else err, 0)
