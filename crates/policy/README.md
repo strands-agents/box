@@ -496,10 +496,10 @@ Rules written against history:
   a predicate so a sum reads one quantity.
 - A window measures elapsed seconds. A rule over `net:connect` counts one event
   per pinned address; a rule over `http:request` counts one per exchange.
-- A `Connect` outcome records `host` and `port`, always as a `::response`. The `status` on a
-  `ShellRun` or `ShellSpawn` outcome, and the failure category of a `Delivery` reach no event,
-  so a failure-rate rule over them matches nothing. `Connect` and `Fs` outcomes are the
-  exceptions: they record `output.connected` and `output.result`.
+- A `Connect` outcome records `host` and `port`, always as a `::response`. The failure category
+  of a `Delivery` reaches no event, so a failure-rate rule over it matches nothing. `Connect`,
+  `Fs`, `ShellRun`, and `ShellSpawn` outcomes record `output.connected`, `output.result`, and
+  `output.status`.
 - Every window is bounded because each temporal operator carries an interval. The monitor
   drops state outside each rule's window. After each 10,000 submitted events, the durable
   engine attempts a checkpoint. A successful checkpoint snapshots monitor state and removes
