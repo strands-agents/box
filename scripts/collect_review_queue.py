@@ -314,16 +314,14 @@ def verify_preview(snapshot, preview):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--publish", action="store_true", help="Allow the receiver to publish this snapshot.")
-    mode.add_argument("--verify-preview", type=Path, help="Compare an existing snapshot with a publisher or desktop preview.")
+    parser.add_argument("--verify-preview", type=Path, help="Compare an existing snapshot with a publisher or desktop preview.")
     args = parser.parse_args()
     if args.verify_preview is not None:
         snapshot = json.loads(args.output.read_text(encoding="utf-8"))
         verify_preview(snapshot, json.loads(args.verify_preview.read_text(encoding="utf-8")))
     else:
         snapshot = collect()
-        snapshot["preview"] = not args.publish
+        snapshot["preview"] = True
         args.output.write_text(json.dumps(snapshot, separators=(",", ":")), encoding="utf-8")
     checks = review_checks(snapshot)
     ready = [number for number, _ in checks]

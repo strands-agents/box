@@ -39,6 +39,16 @@ class ReviewQueueTests(unittest.TestCase):
             self.assertTrue(strandly_evidence([dict(event, author=author)], head, lambda e: head)[0])
         self.assertTrue(strandly_evidence([dict(event, lastEditedAt='later')], head, lambda e: head)[0])
 
+    def test_scoped_legacy_verdict_asks_for_a_new_review(self):
+        event = dict(author={'login': 'github-actions', '__typename': 'Bot'}, createdAt='now')
+        for heading in ('Approve for the first decision (re-review at `aafd71a`), with one non-blocking comment.',
+                        'Approve for the tool-listing decision (re-review at `9715d9f`).'):
+            review = dict(event, body='**Assessment**: ' + heading)
+            self.assertEqual(strandly_evidence([review], 'a' * 40, lambda e: 'a' * 40),
+                             ('Unclear Strandly verdict. Rerun /strands review', None))
+        request = dict(event, body='**Assessment**: Request Changes')
+        self.assertEqual(strandly_evidence([request], 'a' * 40)[0], 'Waiting for Strandly clearance')
+
     def test_only_unresolved_explicit_human_blockers_hold_an_approved_revision(self):
         event = {'author': {'login': 'strandly-the-agent'}, 'state': 'APPROVED', 'commit': {'oid': 'current'}}
         comment = {'author': {'login': 'alice', '__typename': 'User'}, 'body': '**Blocking:** please fix'}

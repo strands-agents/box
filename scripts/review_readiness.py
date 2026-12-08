@@ -11,8 +11,8 @@ VERDICT = re.compile(r'^assessment\s*:\s*(.+)', re.I)
 HEAD_LABEL = r'(?:re-review (?:at|of)|reviewed (?:at|head)|review at|head sha:|no new findings at)'
 SHA = r'`?([0-9a-f]{7,40})`?'
 CITED_HEAD = re.compile(rf'\b{HEAD_LABEL}\s*{SHA}\b', re.I)
-# A legacy heading can qualify scope or mention a human approval. Match that
-# whole clause so a new or conditional verdict waits for verification.
+# Preserve recognized pre-format approvals. New headings use the reviewer prompt's
+# fixed format. An unfamiliar qualification asks for a fresh review.
 SIGNOFF = re.compile(
     rf"approved?(?: from the review side|, with (?:one |a )?non-blocking inline suggestion"
     rf"|\s*\((?:(?:from the review side; )?{HEAD_LABEL}\s*{SHA}"
@@ -45,7 +45,11 @@ def strandly_evidence(events, head, action_head=lambda event: None):
             return 'Waiting for Strandly', None
         heading = verdict[1].strip() if verdict else ''
         clause = re.split(r'[.!](?:\s|$)', heading, maxsplit=1)[0]
-        if state == 'CHANGES_REQUESTED' or (verdict and not SIGNOFF.fullmatch(clause)):
+        if state == 'CHANGES_REQUESTED':
+            return 'Waiting for Strandly clearance', None
+        if verdict and not SIGNOFF.fullmatch(clause):
+            if re.match(r'^approved?\b', heading, re.I):
+                return 'Unclear Strandly verdict. Rerun /strands review', None
             return 'Waiting for Strandly clearance', None
         if event.get('lastEditedAt'):
             return 'Strandly assessment needs verification', None
