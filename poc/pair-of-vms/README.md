@@ -10,9 +10,10 @@ syscalls still reach the workspace only through Box's policy?
 | libkrun's virtio-fs forward backend (`krun_add_virtiofs_forward`) | `libkrun-forward.patch`, against libkrun 1.19.8 |
 | VM launcher, VM init and run scripts | `krun-launch.c`, `host/`, `agent-vm/`, `policy-vm/`, `macos/` |
 | Remote tool exec: Box decides, the agent VM's exec helper runs | `crates/box/src/run/remote_exec.rs`, `exec-helper/` |
+| Agent VM booted from an OCI image; the trusted VM holds no tools | `crates/box/src/run/agent_image.rs`, `crates/shell/src/program.rs` (`bind_programs_to_image`), `host/oci-*.sh`, `host/box-layer.sh`, `host/image-manifest.py`, `agent-vm/image-*.sh`, `workload/image/`, `agent-vm/default-image/` |
 | Test suites | `host/vmfs-hostile.py` (raw FUSE frames), `agent-vm/vmfs.sh`, `agent-vm/coherence.sh`, `workload/` |
 | The libkrun vhost-user-fs check | `vhost-user-fs/` |
-| Findings | `REPORT.md` (the pair of VMs), `REPORT-vmfs.md`, `REPORT-vmfs-workload.md`, `REPORT-vmfs-macos.md`, `REPORT-vhost-user-fs.md` |
+| Findings | `REPORT.md` (the pair of VMs), `REPORT-vmfs.md`, `REPORT-vmfs-workload.md`, `REPORT-vmfs-macos.md`, `REPORT-vhost-user-fs.md`, `REPORT-exec-helper.md` |
 | Step-through diagram | `fs-path.html` |
 
 Notes:
@@ -25,3 +26,8 @@ Notes:
   switch; there is no `box.toml` surface yet.
 - Box reads `STRANDS_BOX_REMOTE_EXEC` (`vsock:<cid>:<port>` or `unix:<path>`) as a second
   prototype switch: tools Box Shell admits run in the agent VM through `exec-helper/`.
+- Box reads `STRANDS_BOX_AGENT_IMAGE_MANIFEST` (a JSON file of `{image, files: {path: {real,
+  sha256}}}`) as a third prototype switch. With it, Box resolves `[tool.*]` and `[mcp.*]` programs
+  from the agent image instead of its own filesystem, refuses at startup a program the image lacks,
+  and runs stdio MCP servers in the agent VM through the helper's streaming mode
+  (`STRANDS_BOX_REMOTE_ATTACH` names the local `exec-helper attach` binary).

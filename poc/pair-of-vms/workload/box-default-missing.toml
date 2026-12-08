@@ -1,0 +1,51 @@
+# PROTOTYPE (OCI image): the minimal default agent image (agent-vm/default-image), which the
+# agent VM boots when the operator names no image. Its one tool, git, is a file in that image.
+name = "pair"
+box_dir = "/home/box/pair/state"
+policy = "policy.dw"
+
+[agent]
+command = ["/bin/bash", "/poc/stub.sh"]
+workspace = "/home/box/work"
+
+[agent.env]
+PATH = "/usr/bin:/bin"
+AWS_REGION = "us-west-2"
+# Claude Code's config and scratch dirs: granted below, so the agent VM mounts them at these paths.
+# vmfs serves only granted paths, so the workspace is granted too; policy decides each effect.
+CLAUDE_CONFIG_DIR = "/home/box/.box-claude/config"
+TMPDIR = "/home/box/.box-claude/tmp"
+CLAUDE_CODE_TMPDIR = "/home/box/.box-claude/tmp"
+
+[agent.filesystem]
+read_file = ["/poc/stub.sh"]
+exec = ["/usr/bin/sleep"]
+read = ["/handoff", "/home/box/work", "/home/box/.box-claude"]
+write = ["/handoff", "/home/box/work", "/home/box/.box-claude"]
+
+[limits]
+shell.timeout = 900
+
+[egress.model]
+destinations = ["bedrock-runtime.us-west-2.amazonaws.com"]
+secret.ref = "aws://"
+
+[tool.git]
+command = ["/usr/bin/git"]
+[tool.git.env]
+PATH = "/usr/bin:/bin"
+GIT_CONFIG_NOSYSTEM = "1"
+GIT_CONFIG_GLOBAL = "/dev/null"
+GIT_AUTHOR_NAME = "Box Workload"
+GIT_AUTHOR_EMAIL = "workload@example.invalid"
+GIT_COMMITTER_NAME = "Box Workload"
+GIT_COMMITTER_EMAIL = "workload@example.invalid"
+GIT_EDITOR = "/usr/bin/true"
+GIT_PAGER = "cat"
+[tool.git.filesystem]
+read = ["/usr/libexec/git-core", "/usr/share/git-core", "/home/box/work"]
+write = ["/home/box/work"]
+
+# Not in the default image: Box refuses the run at startup.
+[tool.cargo]
+command = ["/usr/bin/cargo"]

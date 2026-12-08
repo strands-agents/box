@@ -4,8 +4,18 @@
 //! environment; this helper only executes what it is sent and returns the captured streams. It
 //! holds no policy. It refuses a program whose file here does not hash to what Box bound.
 //!
-//! Usage: `exec-helper (--vsock PORT | --unix PATH) [--allow-cid CID] [--log FILE] [--sudo-uid UID]`
+//! Usage:
+//! - `exec-helper (--vsock PORT | --unix PATH) [--allow-cid CID] [--log FILE] [--sudo-uid UID]
+//!   [--image FILE]`: serve run (`BXE2`) and stream (`BXS2`) requests. With `--image`, a request
+//!   must name the image digest that FILE holds.
+//! - `exec-helper attach`: in the trusted VM, turn the stream connection Box hands over as fd 3 back
+//!   into plain stdin and stdout, and exit with the program's status.
+//! - `exec-helper relay LISTEN CONNECT`: a byte relay, in place of socat. LISTEN is
+//!   `unix:PATH[:UID]` or `tcp:127.0.0.1:PORT`; CONNECT is `vsock:CID:PORT`.
+//! - `exec-helper drop UID GID PROGRAM ARGS...`: exec PROGRAM as UID and GID with no supplementary
+//!   groups, in place of `setpriv`, which an image may lack.
 //!
+//! Built static (`--target aarch64-unknown-linux-musl`), so it runs in any agent image.
 //! Wire format: see `crates/box/src/run/remote_exec.rs`.
 
 use std::collections::HashMap;
@@ -44,10 +54,30 @@ struct SockaddrVm {
 
 unsafe extern "C" {
     fn socket(domain: i32, kind: i32, protocol: i32) -> i32;
+    fn connect(fd: i32, address: *const SockaddrVm, length: u32) -> i32;
     fn bind(fd: i32, address: *const SockaddrVm, length: u32) -> i32;
     fn listen(fd: i32, backlog: i32) -> i32;
     fn accept4(fd: i32, address: *mut SockaddrVm, length: *mut u32, flags: i32) -> i32;
     fn kill(pid: i32, signal: i32) -> i32;
+    fn setgroups(size: usize, list: *const u32) -> i32;
+    fn setgid(gid: u32) -> i32;
+    fn setuid(uid: u32) -> i32;
+}
+
+/// `drop`: become UID and GID, then exec the rest.
+fn drop_to(uid: &str, gid: &str, program: &str, args: &[String]) -> ! {
+    let uid: u32 = uid.parse().expect("a numeric UID");
+    let gid: u32 = gid.parse().expect("a numeric GID");
+    // SAFETY: plain credential syscalls; each failure stops the exec.
+    unsafe {
+        if setgroups(0, std::ptr::null()) != 0 || setgid(gid) != 0 || setuid(uid) != 0 {
+            eprintln!("exec-helper drop: {}", io::Error::last_os_error());
+            std::process::exit(126);
+        }
+    }
+    let error = Command::new(program).args(args).exec();
+    eprintln!("exec-helper drop: {program}: {error}");
+    std::process::exit(127)
 }
 
 // ---- sha256 (FIPS 180-4) ----
@@ -184,6 +214,9 @@ fn digest(file: &mut File) -> io::Result<String> {
 
 // ---- request ----
 struct Request {
+    /// Whether the program streams (`BXS2`) rather than runs to completion (`BXE2`).
+    stream: bool,
+    image: String,
     executable: String,
     identity: String,
     sha256: String,
@@ -221,9 +254,12 @@ fn count(stream: &mut impl Read) -> io::Result<usize> {
 fn read_request(stream: &mut impl Read) -> io::Result<Request> {
     let mut magic = [0_u8; 4];
     stream.read_exact(&mut magic)?;
-    if &magic != b"BXE1" {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "bad magic"));
-    }
+    let streaming = match &magic {
+        b"BXE2" => false,
+        b"BXS2" => true,
+        _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "bad magic")),
+    };
+    let image = field(stream)?;
     let executable = field(stream)?;
     let identity = field(stream)?;
     let sha256 = field(stream)?;
@@ -238,6 +274,8 @@ fn read_request(stream: &mut impl Read) -> io::Result<Request> {
     }
     let working_directory = field(stream)?;
     Ok(Request {
+        stream: streaming,
+        image,
         executable,
         identity,
         sha256,
@@ -266,7 +304,15 @@ fn reply(
 }
 
 /// Why this VM's file is not the program Box bound, if it is not.
-fn identity_mismatch(request: &Request) -> Option<String> {
+fn identity_mismatch(request: &Request, config: &Config) -> Option<String> {
+    if let Some(image) = &config.image
+        && request.image != *image
+    {
+        return Some(format!(
+            "Box bound image {:?}, but this VM booted image {image}",
+            request.image
+        ));
+    }
     for path in [
         &request.executable,
         &request.identity,
@@ -301,6 +347,8 @@ fn identity_mismatch(request: &Request) -> Option<String> {
 
 struct Config {
     allow_cid: u32,
+    /// The digest of the image this VM booted, when it booted one.
+    image: Option<String>,
     log: Option<Mutex<File>>,
     sudo_uid: Option<String>,
 }
@@ -319,7 +367,7 @@ fn log(config: &Config, line: &str) {
     }
 }
 
-fn serve(stream: UnixStream, peer: String, config: &Config) -> io::Result<()> {
+fn serve(stream: UnixStream, peer: String, config: &'static Config) -> io::Result<()> {
     let started = Instant::now();
     let mut reader = stream.try_clone()?;
     let mut writer = stream;
@@ -328,36 +376,18 @@ fn serve(stream: UnixStream, peer: String, config: &Config) -> io::Result<()> {
         "{peer} {} argv0={} args={:?} cwd={}",
         request.identity, request.argument_zero, request.arguments, request.working_directory
     );
-    if let Some(reason) = identity_mismatch(&request) {
+    if let Some(reason) = identity_mismatch(&request, config) {
         log(config, &format!("REFUSED {summary}: {reason}"));
         let message = format!("exec-helper: refused: {reason}\n");
+        if request.stream {
+            return frame(&mut writer, FRAME_REFUSED, message.as_bytes());
+        }
         return reply(&mut writer, true, 126, b"", message.as_bytes());
     }
-    let mut command = Command::new(&request.executable);
-    command
-        .arg0(&request.argument_zero)
-        .args(&request.arguments)
-        .env_clear()
-        .envs(
-            request
-                .environment
-                .iter()
-                .map(|(name, value)| (name, value)),
-        )
-        .current_dir(&request.working_directory)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
-    // PROTOTYPE: root runs tools here, so git's ownership check needs the workspace owner's uid.
-    if let Some(uid) = &config.sudo_uid
-        && !request
-            .environment
-            .iter()
-            .any(|(name, _)| name == "SUDO_UID")
-    {
-        command.env("SUDO_UID", uid);
+    if request.stream {
+        return serve_stream(reader, writer, request, summary, config, started);
     }
+    let mut command = command_for(&request, config);
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
@@ -436,6 +466,309 @@ fn serve(stream: UnixStream, peer: String, config: &Config) -> io::Result<()> {
     sent
 }
 
+// ---- streaming ----
+const FRAME_STDOUT: u8 = 1;
+const FRAME_EXIT: u8 = 3;
+const FRAME_REFUSED: u8 = 4;
+
+fn frame(stream: &mut impl Write, kind: u8, bytes: &[u8]) -> io::Result<()> {
+    let mut out = Vec::with_capacity(bytes.len() + 5);
+    out.push(kind);
+    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(bytes);
+    stream.write_all(&out)
+}
+
+fn command_for(request: &Request, config: &Config) -> Command {
+    let mut command = Command::new(&request.executable);
+    command
+        .arg0(&request.argument_zero)
+        .args(&request.arguments)
+        .env_clear()
+        .envs(
+            request
+                .environment
+                .iter()
+                .map(|(name, value)| (name, value)),
+        )
+        .current_dir(&request.working_directory)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    // PROTOTYPE: root runs tools here, so git's ownership check needs the workspace owner's uid.
+    if let Some(uid) = &config.sudo_uid
+        && !request
+            .environment
+            .iter()
+            .any(|(name, _)| name == "SUDO_UID")
+    {
+        command.env("SUDO_UID", uid);
+    }
+    command
+}
+
+/// Run a long-lived program with its stdin and stdout on the connection; its stderr goes to the
+/// log. Either side closing ends it: the helper kills the program's group.
+fn serve_stream(
+    mut reader: UnixStream,
+    mut writer: UnixStream,
+    request: Request,
+    summary: String,
+    config: &'static Config,
+    started: Instant,
+) -> io::Result<()> {
+    let mut child = match command_for(&request, config).spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            log(config, &format!("SPAWNFAIL {summary}: {error}"));
+            let message = format!("exec-helper: {}: {error}\n", request.executable);
+            return frame(&mut writer, FRAME_REFUSED, message.as_bytes());
+        }
+    };
+    let group = child.id() as i32;
+    log(config, &format!("STREAM {summary} pid={group}"));
+    let done = Arc::new(AtomicBool::new(false));
+    let mut child_stdin = child.stdin.take();
+    let feeder_done = Arc::clone(&done);
+    let feeder = std::thread::spawn(move || {
+        let mut length = [0_u8; 4];
+        let mut forwarded = 0_u64;
+        loop {
+            if reader.read_exact(&mut length).is_err() {
+                break;
+            }
+            let length = u32::from_le_bytes(length) as usize;
+            if length == 0 {
+                drop(child_stdin.take());
+                let mut sink = [0_u8; 64];
+                while matches!(reader.read(&mut sink), Ok(read) if read > 0) {}
+                break;
+            }
+            let mut bytes = vec![0_u8; length];
+            if reader.read_exact(&mut bytes).is_err() {
+                break;
+            }
+            forwarded += length as u64;
+            if let Some(stdin) = child_stdin.as_mut()
+                && (stdin.write_all(&bytes).is_err() || stdin.flush().is_err())
+            {
+                drop(child_stdin.take());
+            }
+        }
+        if !feeder_done.load(Ordering::SeqCst) {
+            // SAFETY: signalling the child's own process group.
+            unsafe {
+                kill(-group, SIGKILL);
+            }
+        }
+        forwarded
+    });
+    let mut stderr = child.stderr.take().expect("piped");
+    let err_summary = request.identity.clone();
+    let err_thread = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stderr.read_to_end(&mut bytes);
+        let text = String::from_utf8_lossy(&bytes);
+        for line in text.lines().take(200) {
+            log(config, &format!("STDERR {err_summary}: {line}"));
+        }
+        bytes.len()
+    });
+    let mut stdout = child.stdout.take().expect("piped");
+    let mut buffer = vec![0_u8; 64 * 1024];
+    let mut sent = 0_u64;
+    let mut connection_lost = false;
+    loop {
+        match stdout.read(&mut buffer) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => {
+                sent += read as u64;
+                if frame(&mut writer, FRAME_STDOUT, &buffer[..read]).is_err() {
+                    connection_lost = true;
+                    // SAFETY: signalling the child's own process group.
+                    unsafe {
+                        kill(-group, SIGKILL);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    let status = child.wait()?;
+    done.store(true, Ordering::SeqCst);
+    // SAFETY: anything the program left behind in its group goes with it.
+    unsafe {
+        kill(-group, SIGKILL);
+    }
+    let code = status
+        .code()
+        .unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
+    if !connection_lost {
+        let _ = frame(&mut writer, FRAME_EXIT, &code.to_le_bytes());
+    }
+    let _ = writer.shutdown(std::net::Shutdown::Both);
+    let received = feeder.join().unwrap_or_default();
+    let err = err_thread.join().unwrap_or_default();
+    log(
+        config,
+        &format!(
+            "ENDED {summary} status={code} in={received}B out={sent}B err={err}B {}ms{}",
+            started.elapsed().as_millis(),
+            if connection_lost { " (Box closed)" } else { "" }
+        ),
+    );
+    Ok(())
+}
+
+/// `attach`: fd 3 is the stream connection Box opened; relay stdin and stdout over it.
+fn attach() -> ! {
+    // SAFETY: Box hands this process the connection as fd 3, which nothing else owns here.
+    let connection = unsafe { UnixStream::from_raw_fd(3) };
+    let mut writer = connection.try_clone().expect("the connection duplicates");
+    std::thread::spawn(move || {
+        let mut input = io::stdin().lock();
+        let mut buffer = vec![0_u8; 64 * 1024];
+        loop {
+            match input.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => {
+                    let mut out = (read as u32).to_le_bytes().to_vec();
+                    out.extend_from_slice(&buffer[..read]);
+                    if writer.write_all(&out).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+        let _ = writer.write_all(&0_u32.to_le_bytes());
+    });
+    let mut reader = connection;
+    let mut output = io::stdout().lock();
+    loop {
+        let mut head = [0_u8; 5];
+        if reader.read_exact(&mut head).is_err() {
+            eprintln!("exec-helper attach: the stream ended without an exit status");
+            std::process::exit(1);
+        }
+        let length = u32::from_le_bytes(head[1..5].try_into().unwrap()) as usize;
+        if length > MAX_FIELD as usize {
+            eprintln!("exec-helper attach: a frame is too long");
+            std::process::exit(1);
+        }
+        let mut bytes = vec![0_u8; length];
+        if reader.read_exact(&mut bytes).is_err() {
+            std::process::exit(1);
+        }
+        match head[0] {
+            FRAME_STDOUT => {
+                if output
+                    .write_all(&bytes)
+                    .and_then(|()| output.flush())
+                    .is_err()
+                {
+                    std::process::exit(1);
+                }
+            }
+            FRAME_EXIT if bytes.len() == 4 => {
+                std::process::exit(i32::from_le_bytes(bytes[..4].try_into().unwrap()));
+            }
+            FRAME_REFUSED => {
+                eprint!("{}", String::from_utf8_lossy(&bytes));
+                std::process::exit(126);
+            }
+            _ => {
+                eprintln!("exec-helper attach: an unknown frame");
+                std::process::exit(1);
+            }
+        }
+    }
+}
+
+// ---- relay (in place of socat) ----
+fn vsock_connect(cid: u32, port: u32) -> io::Result<UnixStream> {
+    // SAFETY: plain socket syscalls on a fresh descriptor.
+    unsafe {
+        let fd = socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let owned = OwnedFd::from_raw_fd(fd);
+        let address = SockaddrVm {
+            family: AF_VSOCK as u16,
+            port,
+            cid,
+            ..SockaddrVm::default()
+        };
+        if connect(fd, &address, std::mem::size_of::<SockaddrVm>() as u32) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(UnixStream::from(owned))
+    }
+}
+
+/// Copy both ways between two connected stream sockets until each side ends.
+fn splice_both(a: OwnedFd, b: OwnedFd) {
+    let pump = |from: OwnedFd, to: OwnedFd| {
+        std::thread::spawn(move || {
+            let mut from = File::from(from);
+            let mut to_file = File::from(to.try_clone().expect("dup"));
+            let _ = io::copy(&mut from, &mut to_file);
+            // SAFETY: a half-close on a socket this thread owns a copy of.
+            let _ = UnixStream::from(to).shutdown(std::net::Shutdown::Write);
+        })
+    };
+    let one = pump(a.try_clone().expect("dup"), b.try_clone().expect("dup"));
+    let two = pump(b, a);
+    let _ = one.join();
+    let _ = two.join();
+}
+
+fn relay(listen: &str, target: &str) -> ! {
+    let (cid, port) = target
+        .strip_prefix("vsock:")
+        .and_then(|rest| rest.split_once(':'))
+        .and_then(|(cid, port)| Some((cid.parse::<u32>().ok()?, port.parse::<u32>().ok()?)))
+        .expect("CONNECT is vsock:CID:PORT");
+    let connect_to = move || vsock_connect(cid, port);
+    if let Some(rest) = listen.strip_prefix("unix:") {
+        let (path, uid) = match rest.rsplit_once(':') {
+            Some((path, uid)) if uid.parse::<u32>().is_ok() => (path, uid.parse::<u32>().ok()),
+            _ => (rest, None),
+        };
+        let _ = std::fs::remove_file(path);
+        let listener = UnixListener::bind(path).expect("the socket binds");
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .expect("the socket mode is set");
+        if let Some(uid) = uid {
+            std::os::unix::fs::chown(path, Some(uid), Some(uid)).expect("the socket owner is set");
+        }
+        for accepted in listener.incoming() {
+            let Ok(accepted) = accepted else { continue };
+            std::thread::spawn(move || {
+                if let Ok(upstream) = connect_to() {
+                    splice_both(OwnedFd::from(accepted), OwnedFd::from(upstream));
+                }
+            });
+        }
+    } else if let Some(address) = listen.strip_prefix("tcp:") {
+        let listener = std::net::TcpListener::bind(address).expect("the port binds");
+        for accepted in listener.incoming() {
+            let Ok(accepted) = accepted else { continue };
+            let _ = accepted.set_nodelay(true);
+            std::thread::spawn(move || {
+                if let Ok(upstream) = connect_to() {
+                    splice_both(OwnedFd::from(accepted), OwnedFd::from(upstream));
+                }
+            });
+        }
+    } else {
+        panic!("LISTEN is unix:PATH[:UID] or tcp:ADDRESS:PORT");
+    }
+    std::process::exit(1)
+}
+
 fn vsock_listener(port: u32) -> io::Result<OwnedFd> {
     // SAFETY: plain socket syscalls on a fresh descriptor.
     unsafe {
@@ -458,10 +791,19 @@ fn vsock_listener(port: u32) -> io::Result<OwnedFd> {
 }
 
 fn main() {
+    let argv: Vec<String> = std::env::args().collect();
+    match argv.get(1).map(String::as_str) {
+        Some("attach") => attach(),
+        Some("relay") if argv.len() == 4 => relay(&argv[2], &argv[3]),
+        Some("relay") => panic!("relay LISTEN CONNECT"),
+        Some("drop") if argv.len() >= 5 => drop_to(&argv[2], &argv[3], &argv[4], &argv[5..]),
+        _ => {}
+    }
     let mut vsock_port = None;
     let mut unix_path = None;
     let mut config = Config {
         allow_cid: 2,
+        image: None,
         log: None,
         sudo_uid: None,
     };
@@ -481,6 +823,10 @@ fn main() {
                 config.log = Some(Mutex::new(file));
             }
             "--sudo-uid" => config.sudo_uid = Some(value()),
+            "--image" => {
+                let digest = std::fs::read_to_string(value()).expect("the image file reads");
+                config.image = Some(digest.trim().to_string());
+            }
             other => panic!("unknown argument {other}"),
         }
     }

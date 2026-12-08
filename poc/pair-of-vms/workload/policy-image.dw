@@ -1,0 +1,54 @@
+@id("model_connect")
+permit (principal, action == Box::Action::"net:connect", resource)
+when { context.input.host == "bedrock-runtime.us-west-2.amazonaws.com" && context.input.port == 443 };
+@id("model_request")
+permit (principal, action == Box::Action::"http:request", resource)
+when { context.input.host == "bedrock-runtime.us-west-2.amazonaws.com" };
+@id("shell_commands")
+permit (principal, action == Box::Action::"shell:exec", resource);
+@id("work_rw")
+permit (principal, action in [Box::Action::"fs:read", Box::Action::"fs:write", Box::Action::"fs:delete", Box::Action::"fs:move", Box::Action::"fs:other"], resource)
+when { context.input.path == "~/work" || context.input.path like "~/work/*" };
+@id("dev_null")
+permit (principal, action in [Box::Action::"fs:read", Box::Action::"fs:write"], resource)
+when { context.input.path == "/dev/null" };
+@id("no_env")
+forbid (principal, action == Box::Action::"fs:read", resource)
+when { context.input.path == "~/work/.env" };
+@id("no_egress_after_secret")
+forbid (principal, action == Box::Action::"http:request", resource)
+when temporal {
+  formerly within 3600s ( Box::Action::"fs:read"::request{ input.path: "~/work/secret.txt", input.operation: Box::FsReadOperation::"read_content" } )
+};
+// --- real-workload additions ---
+@id("dev_tools")
+permit (principal, action == Box::Action::"shell:spawn", resource)
+when { ["/usr/bin/git", "/usr/bin/cargo", "/usr/bin/node-22", "/usr/lib/node_modules_22/npm/bin/npm-cli.js", "/usr/lib/node_modules_22/npm/bin/npx-cli.js", "/usr/local/bin/whereami", "/opt/mcp-fetch/bin/mcp-server-fetch"].contains(context.input.program_path) };
+@id("crates_connect")
+permit (principal, action == Box::Action::"net:connect", resource)
+when { ["index.crates.io", "static.crates.io"].contains(context.input.host) && context.input.port == 443 };
+@id("crates_request")
+permit (principal, action == Box::Action::"http:request", resource)
+when { ["index.crates.io", "static.crates.io"].contains(context.input.host) };
+@id("agent_scratch")
+permit (principal, action in [Box::Action::"fs:read", Box::Action::"fs:write", Box::Action::"fs:delete", Box::Action::"fs:move", Box::Action::"fs:other"], resource)
+when { context.input.path == "~/.box-claude" || context.input.path like "~/.box-claude/*" };
+@id("no_git_push")
+forbid (principal, action == Box::Action::"shell:spawn", resource)
+when { context.input.program_path == "/usr/bin/git" && context.input has arg1 && context.input.arg1 == "push" };
+// --- OCI image additions: the fetch MCP server ---
+@id("fetch_calls")
+permit (principal, action == Box::Action::"mcp:call", resource)
+when { context.input.server == "fetch" };
+@id("example_connect")
+permit (principal, action == Box::Action::"net:connect", resource)
+when { context.input.host == "example.com" && context.input.port == 443 };
+@id("example_request")
+permit (principal, action == Box::Action::"http:request", resource)
+when { context.input.host == "example.com" };
+@id("no_example_org_connect")
+forbid (principal, action == Box::Action::"net:connect", resource)
+when { context.input.host == "example.org" };
+@id("no_example_org_request")
+forbid (principal, action == Box::Action::"http:request", resource)
+when { context.input.host == "example.org" };

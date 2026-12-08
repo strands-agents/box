@@ -1,0 +1,1 @@
+Using the Bash tool, run `echo hello from the box && pwd`, then run `git --version`, then run `ls /usr/bin | wc -l`. Report each output exactly, and say whether any tool call failed.

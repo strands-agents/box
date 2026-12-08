@@ -1,0 +1,1 @@
+Use the fetch MCP tool to fetch https://example.com/ and tell me the page heading. Then use it to fetch https://example.org/ and report exactly what happened. Do not use Bash for fetching. Finally, list every tool call that failed, with the tool name and the error.
