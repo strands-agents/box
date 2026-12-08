@@ -92,6 +92,13 @@ pub enum Outcome<'a> {
         /// `error` event.
         connected: bool,
     },
+    /// A permitted host failed to resolve, so no socket opened (`net:connect::error`, no address).
+    Unresolved {
+        /// The logical destination host.
+        host: &'a str,
+        /// The logical destination port.
+        port: u16,
+    },
     /// One HTTP exchange ended (`http:request::response`), at reply time or when no reply came.
     Http {
         /// The logical destination host.
