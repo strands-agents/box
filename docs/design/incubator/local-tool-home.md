@@ -1,149 +1,121 @@
 # Choosing a home for local tools
 
-**Box Core design proposal** · Kevin Orellana · AI-assisted draft · December 8, 2026
+Box Core design proposal · Kevin Orellana · AI-assisted draft · December 8, 2026
 
-If you give your agent its own home folder, Strands Shell looks there for settings. A registered tool
-such as Git can still look in your home. Box also uses your home when it asks a local server which tools it offers before a
-run, even if you chose a different folder for that server.
+Give a Box agent its own home folder and Shell looks there for settings. Local tools still look in
+your home unless you set theirs too.
 
-## For this review: should Box list local tools inside the sandbox?
+Suppose you give a local tool server the same home as the agent. During a run, the server reads its
+settings there. When you ask Box to list its tools before a run, Box starts that same server outside
+its sandbox and gives it your home. If its settings determine which tools it offers, you can save a
+list that differs from what the agent gets.
 
-Today, Box starts the server outside its sandbox to list tools before a run. It can read different
-settings there and return a tool list that differs from the one you get during a run.
+## Tool listing
 
-**Proposal.** Start the server inside its usual sandbox with its configured settings. Block outgoing
-connections because the network gateway that checks destinations during a run is unavailable for this
-check.
+We propose starting the server inside its sandbox with the settings you chose. Box would block
+outgoing connections while listing tools because its normal network controls are unavailable then.
+If the server downloads a package to start, install it first to save the list offline. You can still
+use the server during a run if its network rules allow the download.
 
-**What could break?** A server that needs to download software at startup could fail to list its tools.
-To save the list to disk, install the server first. For use during a normal run, Box can still ask the
-server under its usual network rules.
+## Home folder default
 
-<details>
-<summary>How the standalone command would work</summary>
+Today you can set the same path on every tool. A separate proposal would let tools use the agent’s
+home by default, with an override for each tool.
 
-The Box command `box policy generate-schema` saves descriptions of the tools a server offers. A local
-Model Context Protocol (MCP) server is a program that offers tools to Box. Today the command gives that
-program your `HOME` and `PATH` and drops the environment set for the server in `box.toml`.
+A tool may have permissions the agent lacks. If the agent can edit that tool’s settings, it can
+change how the tool uses those permissions. Sharing would require trusted settings that Box can
+protect. With the tutorial’s writable agent home, Box would refuse startup unless you give the tool
+a separate, trusted home.
 
-- **Startup.** Launch only the local servers in the selected configuration. Reuse the launcher,
-  executable, arguments, working directory, environment, and filesystem sandbox from a normal run. Use
-  your home if the server has no explicit `env.HOME`. You are responsible for trusting any home you
-  select explicitly.
-- **Permission.** Running the command yourself authorizes Box to list tools. You can generate the first
-  list from `box.toml` alone, even before a Box state directory or policy file exists. You can also
-  regenerate the list after adding a server that the existing policy does not mention.
-- **Scope.** The command lists tools without calling them or using a running agent’s credentials.
-  An agent starting a server during a run still needs the usual permission. This proposal covers local
-  servers only.
-- **Failure.** Block outgoing connections on every launch and retry, including for servers allowed
-  direct network access during a run. If Box cannot enforce the file or network restrictions, stop
-  before starting that server. Name the server, explain the failure, and preserve existing tool lists.
-- **Package downloads.** With an empty cache, `npx -y @playwright/mcp` needs to download its package.
-  Explain that offline discovery blocked the connection. A server may advertise different tools when it
-  has network access. Listing tools during `box run` does not save the standalone files.
-- **Switching to an installed server.** If the executable or arguments change, update the server’s
-  `command` in `box.toml`, the agent software’s matching launch entry, and any policy rule that names
-  the old command. Using an absolute executable path requires a Box configuration record at version 28
-  or newer. [Executable selection and rollback](../../user/mcp.md#select-an-executable-by-path)
-
-</details>
-
-## For later review: should tools use the agent’s home by default?
-
-Today you can give each tool the same absolute home path. If you move that folder, you must update
-every copy. We propose letting tools use the agent’s configured home by default, with an override for
-each tool or local server.
-
-**What if the agent can write there?** It could change settings that a tool with more permissions will
-follow. Box would accept a shared folder only if it contains trusted settings and Box can prevent
-programs in the box from changing them. With the tutorial’s writable agent home, you would need to
-choose a separate, trusted home for the tool before Box could start.
+The decision for this review is whether to list tools inside the sandbox with outgoing connections
+blocked. Before changing the home default, we need a deployment where repeating the path causes a problem.
 
 <details>
-<summary>Which folder each setting would select</summary>
+<summary>Local tool listing and first-run checks</summary>
 
-For example, Shell can report the agent’s home while Git misses a preference stored there in
-`.gitconfig`. Typing `git` in Shell selects the registered Git tool when one is configured. This
-example shows where Git looks for settings. How often users need to share settings still needs
-investigation.
+Box’s `box policy generate-schema` command saves tool descriptions from local Model Context Protocol
+(MCP) servers. Today it uses your `HOME` and `PATH` and drops the server’s configured environment.
+Use the live launcher with its program, arguments, working directory, environment, and file restrictions.
+Use your home when the server has no home setting. You choose which explicit homes to trust.
 
-In `box.toml`, `[agent].env.HOME` selects the agent’s home. The table shows how `env.HOME` would work
-in a named tool or local server’s configuration.
+Your command authorizes listing for the configured local servers. It calls no tools and needs no
+running agent’s credentials. You can start with `box.toml` alone or add a server unknown to the current
+policy. An agent still needs permission to start a server. Remote servers keep their existing rules.
 
-| Tool or server setting | Agent home | Where the tool looks for settings |
-| --- | --- | --- |
-| Omitted | No custom home | Your home, as today. |
-| Omitted | Custom home | The agent’s home, if Box can protect it. Otherwise Box rejects the configuration and names the tool, path, and conflicting access. |
-| Absolute path | Either | The folder you selected, subject to Box’s state-directory checks. A path that selects the agent’s home must pass the same protection checks as the default. Box also rejects paths inside an agent-writable home. |
-| `env.HOME = "~"` | Either | Your home. If that is also the agent’s home, the protection checks still apply. |
+Block outgoing connections on every launch and retry, even for servers allowed direct network access
+during a run. If Box cannot enforce the file or network restrictions, stop before launch. On failure, name
+the server, explain the cause, and preserve the existing list.
 
-Only the exact value `"~"` in a tool or local server’s home setting would gain this meaning. Selecting
-a home changes where the tool looks. File permissions, existing files, the working directory, and the
-agent’s own home syntax keep their current behavior.
+With an empty cache, `npx -y @playwright/mcp` needs a download. Report that offline listing blocked it.
+If installing the server changes the program or arguments, update its `command` in `box.toml`, the
+agent’s matching launch entry, and policy rules that name the old command. An absolute executable path
+requires stored record version 28 or newer. A live `box run` can list different tools when the network
+is available. It does not save the list to disk. [Executable selection and rollback](../../user/mcp.md#select-an-executable-by-path)
+
+On Linux and macOS, generate a first list, add a server, then regenerate. Compare the server’s settings
+file and environment variable during listing, a live call, and after restart. Verify that a missing
+restriction prevents launch. Update and test the [first-run instructions](../../user/mcp-policy.md#step-3-find-the-tool-and-argument-names)
+with an empty cache and with the server preinstalled. Check that failure preserves the previous files.
 
 </details>
 
 <details>
-<summary>Who protects the settings, and what Box must check</summary>
+<summary>Home settings, permissions, and upgrade</summary>
 
-1. **When you set up the folder,** use a clean directory and trusted settings. Removing write
-   permission cannot make files left by an earlier workload trustworthy. Keep writable session data
-   elsewhere. Protect the folder from changes by other boxes and host processes. Also protect any
-   external files the settings load, such as files included by Git. You choose which other explicit
-   homes to trust.
-2. **At every start,** Box would check the actual file and directory permissions it grants each program
-   in this box. Reject any grant that allows creating, editing, renaming, or replacing shared settings,
-   including through a writable parent or another name for the same file. Resolve the file identities
-   again on restart. Reading the settings is expected.
-3. **During a run,** Box would also protect the shared home whenever it performs file operations for
-   Shell or another program. Refuse writes and replacements before they take effect, even when a policy
-   rule permits them. Keep reads subject to policy. Report the protected home and affected programs at
-   startup, and name the path on a refused write. [Existing Box write
-   protections](../decisions.md#the-deny-only-floors-run-beneath-every-backend)
+In `box.toml`, `[agent].env.HOME` selects the agent’s home. For each named tool or local server,
+its own `env.HOME` would select a settings folder. This choice moves no files and grants no access.
+The working directory stays the same.
 
-These rules depend on the actual grants and file operations. Reading policy text cannot predict future
-writes. If the platform cannot protect the folder for the server’s lifetime, including when a path
-changes identity, Box must reject the shared home.
-
-</details>
-
-## Before changing the default
-
-Find a deployment where copying home paths causes a problem. Before implementing the new default, get
-separate approval for the configuration syntax, the settings Box passes to each process, and the write
-protections. If the checks exclude the intended users, document today’s override. If either Linux or macOS cannot protect the shared home, ship the
-tool-list change alone and keep the current default on both platforms. [Why Box currently uses your
-home](../decisions.md#home-is-the-operators-own-home-and-a-home-grants-no-reach)
-
-<details>
-<summary>Upgrade and rollback</summary>
-
-- **Before switching defaults,** ship the `"~"` override and a warning that names each affected tool or
-  server, its old and proposed homes, and how to keep its settings. For example, `read = ["~/.aws"]`
-  still grants access to files in your home. A tool using a different home may stop finding that
-  profile. Selecting `env.HOME = "~"` keeps the old lookup.
-- **Why the override matters.** In `box.toml`, `box_dir` selects the private Box state directory. Box
-  rejects a literal home path that contains that directory. The proposed `"~"` selector can choose your
-  home even when the Box state directory sits beneath it.
-- **To roll back,** restore a matching configuration and Box state directory saved before the upgrade.
-  Alternatively, remove the selector and use the newer Box binary to write a compatible record before
-  switching binaries. Verify that the older binary reads the record and policy history. Editing
-  `box.toml` alone does not update the stored record. [Stored configuration and
-  rollback](../../user/native-filesystem-policy.md#stored-configuration-and-rollback)
-
-</details>
-
-<details>
-<summary>Acceptance tests for Linux and macOS</summary>
-
-| Scenario | What the implementation must show |
+| Tool setting | Proposed home |
 | --- | --- |
-| First list and later updates | Generate the first list from `box.toml` alone. Add a server unknown to the existing policy and generate again. A local server that uses a settings file and an environment variable sees the same values during listing and a live call, including after restart. |
-| Offline startup | Try the documented `npx -y` server with an empty cache. Verify that Box blocks the registry connection, names the server, and preserves the prior list. Repeat with the server installed and readable, and verify listing succeeds. Update and check the [first-run instructions](../../user/mcp-policy.md#step-3-find-the-tool-and-argument-names). |
-| Sandbox unavailable | Verify that no server process starts and the prior files stay intact if a required restriction cannot be enforced. |
-| Home selection | Exercise each configuration row with a trusted read-only home and a harmless Git preference. Check Shell’s `$HOME`, Git’s lookup, the working directory, and effective file permissions. Include a missing or unreadable settings file. |
-| Protecting shared settings | Check writable homes, parents, individual files, and alternate names. Verify rejection before launch. A write through Box must still fail when policy permits it, name the path, and leave the file intact. Repeat after a path replacement or retry. |
-| Upgrade and rollback | Use the tutorial’s writable agent home and a profile found only in your home. Check the warning, the separate tool home, and rollback with `box_dir` inside and outside your home. Test both the `"~"` selector and a literal path. |
+| Omitted, no custom agent home | Your home. |
+| Omitted, custom agent home | The agent’s home if Box can protect it. Otherwise Box refuses to start. |
+| Absolute path | The selected folder, subject to the existing Box state-directory checks. |
+| `env.HOME = "~"` | Your home. Only this exact value in a tool or local server setting gains this meaning. |
+
+### Shared settings
+
+For a shared home, start with a clean folder and trusted settings. Files left by an earlier workload remain untrusted
+after write access ends. Keep writable session data elsewhere. You protect the folder from other
+boxes and host processes. You also protect external files the settings load.
+
+At each start, Box checks the file and directory permissions it grants every program. Reject any shared
+home where a program can create, edit, rename, or replace settings. Include writable parents, alternate
+names for the same file, and explicit overrides inside an agent-writable home. The checks apply to
+any setting that resolves to the shared folder, including `"~"`. Name the tool, path, and conflicting
+permission on rejection.
+
+During a run, Box also handles file operations for Shell and other programs. Refuse writes and
+replacements before they take effect, even when policy permits them. Reads still follow policy. Show
+the protected home and affected programs at startup. Name the path on refusal. Check actual permissions
+and file identities throughout the server’s lifetime and on restart. Policy text cannot predict writes.
+[Existing Box write protections](../decisions.md#the-deny-only-floors-run-beneath-every-backend)
+
+### Upgrade and rollback
+
+The default needs separate approval for configuration syntax, the process environment, and write
+protections. If the checks exclude the intended users, document today’s explicit override. If either
+Linux or macOS cannot protect the folder, keep the current default on both platforms.
+[Current home selection](../decisions.md#home-is-the-operators-own-home-and-a-home-grants-no-reach)
+
+Ship the `"~"` option before changing the default. Warn users which tools would change homes, show both
+paths, and explain how to keep current settings. A tool can have permission to read `~/.aws` and still
+miss its profile after its home changes. Choosing `"~"` keeps that lookup, even if your home contains
+`box_dir`, Box’s private state directory. Box rejects a literal home path that contains that directory.
+
+To roll back, restore the configuration and matching state directory saved before upgrade. Or remove
+the selector and use the newer binary to write a compatible record first. Check that the older binary
+reads the record and policy history. Editing `box.toml` alone does not update the record.
+[Stored configuration and rollback](../../user/native-filesystem-policy.md#stored-configuration-and-rollback)
+
+### Checks on Linux and macOS
+
+- Put a Git preference in the agent’s read-only home. For every table row, check Shell’s `$HOME` and
+  the preference read by the registered Git tool. Typing `git` in Shell selects that same tool. Include
+  missing or unreadable settings. Check the working directory and file permissions.
+- Verify startup rejects writable homes, parent folders, individual files, and alternate names that
+  permit writes. Verify a write through Box still fails when policy permits it. Verify the file stays intact after refusal. Repeat after a path replacement or retry.
+- Upgrade the tutorial’s writable home with a tool profile found only in your home. Check the warning,
+  separate tool home, and rollback. Test a literal path and `"~"` with `box_dir` inside and outside your home.
 
 </details>
