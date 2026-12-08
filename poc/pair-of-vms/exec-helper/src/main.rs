@@ -14,11 +14,21 @@
 //!   `unix:PATH[:UID]` or `tcp:127.0.0.1:PORT`; CONNECT is `vsock:CID:PORT`.
 //! - `exec-helper drop UID GID PROGRAM ARGS...`: exec PROGRAM as UID and GID with no supplementary
 //!   groups, in place of `setpriv`, which an image may lack.
+//! - `exec-helper sandbox [--exec PATH]... -- UID GID PROGRAM ARGS...`: as `drop`, inside the
+//!   agent's exec allowlist (see `sandbox.rs`).
+//!
+//! The helper opens each program once, hashes that descriptor, and executes that descriptor
+//! (`execveat(fd, "", .., AT_EMPTY_PATH)`), so a path swapped after the check doesn't change what
+//! runs. A script's descriptor stays open across the exec, because the kernel hands its
+//! interpreter `/dev/fd/N`; an ELF program's closes on exec.
 //!
 //! Built static (`--target aarch64-unknown-linux-musl`), so it runs in any agent image.
 //! Wire format: see `crates/box/src/run/remote_exec.rs`.
 
+mod sandbox;
+
 use std::collections::HashMap;
+use std::ffi::CString;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -62,7 +72,17 @@ unsafe extern "C" {
     fn setgroups(size: usize, list: *const u32) -> i32;
     fn setgid(gid: u32) -> i32;
     fn setuid(uid: u32) -> i32;
+    fn fcntl(fd: i32, command: i32, ...) -> i32;
+    fn syscall(number: i64, ...) -> i64;
 }
+
+const F_SETFD: i32 = 2;
+const O_NOFOLLOW: i32 = 0o100000;
+const AT_EMPTY_PATH: i32 = 0x1000;
+#[cfg(target_arch = "aarch64")]
+const SYS_EXECVEAT: i64 = 281;
+#[cfg(target_arch = "x86_64")]
+const SYS_EXECVEAT: i64 = 322;
 
 /// `drop`: become UID and GID, then exec the rest.
 fn drop_to(uid: &str, gid: &str, program: &str, args: &[String]) -> ! {
@@ -303,12 +323,13 @@ fn reply(
     stream.write_all(&frame)
 }
 
-/// Why this VM's file is not the program Box bound, if it is not.
-fn identity_mismatch(request: &Request, config: &Config) -> Option<String> {
+/// The program Box bound, opened once and checked through that descriptor, or why it isn't here.
+fn open_verified(request: &Request, config: &Config) -> Result<File, String> {
+    use std::os::unix::fs::OpenOptionsExt as _;
     if let Some(image) = &config.image
         && request.image != *image
     {
-        return Some(format!(
+        return Err(format!(
             "Box bound image {:?}, but this VM booted image {image}",
             request.image
         ));
@@ -319,29 +340,75 @@ fn identity_mismatch(request: &Request, config: &Config) -> Option<String> {
         &request.working_directory,
     ] {
         if !path.starts_with('/') {
-            return Some(format!("{path:?} is not absolute"));
+            return Err(format!("{path:?} is not absolute"));
         }
     }
     match std::fs::canonicalize(&request.executable) {
         Ok(resolved) if resolved == Path::new(&request.identity) => {}
         Ok(resolved) => {
-            return Some(format!(
+            return Err(format!(
                 "{} resolves to {} here, not {}",
                 request.executable,
                 resolved.display(),
                 request.identity
             ));
         }
-        Err(error) => return Some(format!("{}: {error}", request.executable)),
+        Err(error) => return Err(format!("{}: {error}", request.executable)),
     }
-    let here = File::open(&request.identity).and_then(|mut file| digest(&mut file));
-    match here {
-        Ok(here) if here == request.sha256 => None,
-        Ok(here) => Some(format!(
+    // The identity is canonical, so its last component is no symlink; std adds O_CLOEXEC.
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW)
+        .open(&request.identity)
+        .map_err(|error| format!("{}: {error}", request.identity))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("{}: {error}", request.identity))?;
+    if !metadata.is_file() {
+        return Err(format!("{} is not a regular file", request.identity));
+    }
+    match digest(&mut file) {
+        Ok(here) if here == request.sha256 => Ok(file),
+        Ok(here) => Err(format!(
             "sha256 mismatch for {}: this VM has {here}, Box bound {}",
             request.identity, request.sha256
         )),
-        Err(error) => Some(format!("{}: {error}", request.identity)),
+        Err(error) => Err(format!("{}: {error}", request.identity)),
+    }
+}
+
+/// An exec's argv and envp, built before fork so the child only makes the syscall.
+struct ExecImage {
+    _strings: Vec<CString>,
+    argv: Vec<*const std::ffi::c_char>,
+    envp: Vec<*const std::ffi::c_char>,
+}
+
+// SAFETY: the pointers point into `_strings`, which the value owns and never mutates.
+unsafe impl Send for ExecImage {}
+// SAFETY: as above; nothing writes through the pointers.
+unsafe impl Sync for ExecImage {}
+
+impl ExecImage {
+    fn new(argv: &[&str], envp: &[String]) -> Self {
+        let strings: Vec<CString> = argv
+            .iter()
+            .copied()
+            .chain(envp.iter().map(String::as_str))
+            .map(|value| CString::new(value).unwrap_or_default())
+            .collect();
+        let pointers: Vec<*const std::ffi::c_char> =
+            strings.iter().map(|value| value.as_ptr()).collect();
+        let (args, envs) = pointers.split_at(argv.len());
+        let mut argv = args.to_vec();
+        argv.push(std::ptr::null());
+        let mut envp = envs.to_vec();
+        envp.push(std::ptr::null());
+        Self {
+            _strings: strings,
+            argv,
+            envp,
+        }
     }
 }
 
@@ -376,19 +443,33 @@ fn serve(stream: UnixStream, peer: String, config: &'static Config) -> io::Resul
         "{peer} {} argv0={} args={:?} cwd={}",
         request.identity, request.argument_zero, request.arguments, request.working_directory
     );
-    if let Some(reason) = identity_mismatch(&request, config) {
-        log(config, &format!("REFUSED {summary}: {reason}"));
-        let message = format!("exec-helper: refused: {reason}\n");
-        if request.stream {
-            return frame(&mut writer, FRAME_REFUSED, message.as_bytes());
+    let mut program = match open_verified(&request, config) {
+        Ok(program) => program,
+        Err(reason) => {
+            log(config, &format!("REFUSED {summary}: {reason}"));
+            let message = format!("exec-helper: refused: {reason}\n");
+            if request.stream {
+                return frame(&mut writer, FRAME_REFUSED, message.as_bytes());
+            }
+            return reply(&mut writer, true, 126, b"", message.as_bytes());
         }
-        return reply(&mut writer, true, 126, b"", message.as_bytes());
-    }
+    };
+    let summary = format!("{summary} exec=fd");
     if request.stream {
-        return serve_stream(reader, writer, request, summary, config, started);
+        return serve_stream(
+            reader,
+            writer,
+            request,
+            &mut program,
+            summary,
+            config,
+            started,
+        );
     }
-    let mut command = command_for(&request, config);
-    let mut child = match command.spawn() {
+    let mut command = command_for(&request, config, &mut program);
+    let spawned = command.spawn();
+    drop(program);
+    let mut child = match spawned {
         Ok(child) => child,
         Err(error) => {
             log(config, &format!("SPAWNFAIL {summary}: {error}"));
@@ -479,23 +560,14 @@ fn frame(stream: &mut impl Write, kind: u8, bytes: &[u8]) -> io::Result<()> {
     stream.write_all(&out)
 }
 
-fn command_for(request: &Request, config: &Config) -> Command {
-    let mut command = Command::new(&request.executable);
-    command
-        .arg0(&request.argument_zero)
-        .args(&request.arguments)
-        .env_clear()
-        .envs(
-            request
-                .environment
-                .iter()
-                .map(|(name, value)| (name, value)),
-        )
-        .current_dir(&request.working_directory)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
+/// The tool's process: stdio, cwd and process group from std, then an exec of `program`'s
+/// descriptor with exactly the request's argv and environment.
+fn command_for(request: &Request, config: &Config, program: &mut File) -> Command {
+    let mut environment: Vec<String> = request
+        .environment
+        .iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect();
     // PROTOTYPE: root runs tools here, so git's ownership check needs the workspace owner's uid.
     if let Some(uid) = &config.sudo_uid
         && !request
@@ -503,7 +575,38 @@ fn command_for(request: &Request, config: &Config) -> Command {
             .iter()
             .any(|(name, _)| name == "SUDO_UID")
     {
-        command.env("SUDO_UID", uid);
+        environment.push(format!("SUDO_UID={uid}"));
+    }
+    let mut argv = vec![request.argument_zero.as_str()];
+    argv.extend(request.arguments.iter().map(String::as_str));
+    let image = ExecImage::new(&argv, &environment);
+    let fd = program.as_raw_fd();
+    let script = sandbox::is_script(program);
+    let mut command = Command::new(&request.executable);
+    command
+        .current_dir(&request.working_directory)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    // SAFETY: after fork the closure only makes async-signal-safe syscalls on data built before.
+    unsafe {
+        command.pre_exec(move || {
+            // The whole value, so the closure owns the strings the pointers point into.
+            let image = &image;
+            if script && fcntl(fd, F_SETFD, 0) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            syscall(
+                SYS_EXECVEAT,
+                fd as i64,
+                c"".as_ptr(),
+                image.argv.as_ptr(),
+                image.envp.as_ptr(),
+                AT_EMPTY_PATH as i64,
+            );
+            Err(io::Error::last_os_error())
+        });
     }
     command
 }
@@ -514,11 +617,13 @@ fn serve_stream(
     mut reader: UnixStream,
     mut writer: UnixStream,
     request: Request,
+    program: &mut File,
     summary: String,
     config: &'static Config,
     started: Instant,
 ) -> io::Result<()> {
-    let mut child = match command_for(&request, config).spawn() {
+    let spawned = command_for(&request, config, program).spawn();
+    let mut child = match spawned {
         Ok(child) => child,
         Err(error) => {
             log(config, &format!("SPAWNFAIL {summary}: {error}"));
@@ -797,6 +902,7 @@ fn main() {
         Some("relay") if argv.len() == 4 => relay(&argv[2], &argv[3]),
         Some("relay") => panic!("relay LISTEN CONNECT"),
         Some("drop") if argv.len() >= 5 => drop_to(&argv[2], &argv[3], &argv[4], &argv[5..]),
+        Some("sandbox") => sandbox::run(&argv[2..]),
         _ => {}
     }
     let mut vsock_port = None;
@@ -906,6 +1012,110 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+
+    fn sha256_of(path: &Path) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(&std::fs::read(path).unwrap());
+        hasher.hex()
+    }
+
+    fn request_for(path: &Path, sha256: String) -> Request {
+        let path = path.to_string_lossy().into_owned();
+        Request {
+            stream: false,
+            image: String::new(),
+            executable: path.clone(),
+            identity: path.clone(),
+            sha256,
+            argument_zero: path,
+            arguments: vec!["from-box".into()],
+            environment: vec![("PATH".into(), "/usr/bin:/bin".into())],
+            working_directory: "/".into(),
+        }
+    }
+
+    fn config() -> Config {
+        Config {
+            allow_cid: 2,
+            image: None,
+            log: None,
+            sudo_uid: None,
+        }
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("exec-helper-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn run_verified(request: &Request, swap: impl FnOnce()) -> String {
+        let mut program = open_verified(request, &config()).unwrap();
+        swap();
+        let output = command_for(request, &config(), &mut program)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    fn install(path: &Path, text: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let staged = path.with_extension("staged");
+        std::fs::write(&staged, text).unwrap();
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::rename(&staged, path).unwrap();
+    }
+
+    #[test]
+    fn a_script_swapped_after_the_check_still_runs_the_checked_file() {
+        let dir = scratch("script");
+        let tool = dir.join("tool");
+        install(&tool, "#!/bin/sh\necho checked \"$1\"\n");
+        let request = request_for(&tool, sha256_of(&tool));
+        let out = run_verified(&request, || install(&tool, "#!/bin/sh\necho swapped\n"));
+        assert_eq!(out, "checked from-box\n");
+        // The path itself now names the swapped file.
+        let by_path = Command::new(&tool).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&by_path.stdout), "swapped\n");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_elf_program_swapped_after_the_check_still_runs_the_checked_file() {
+        let dir = scratch("elf");
+        let tool = dir.join("tool");
+        std::fs::copy("/bin/echo", &tool).unwrap();
+        let request = request_for(&tool, sha256_of(&tool));
+        let out = run_verified(&request, || install(&tool, "#!/bin/sh\necho swapped\n"));
+        assert_eq!(out, "from-box\n");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_tampered_program_is_refused_before_it_runs() {
+        let dir = scratch("tamper");
+        let tool = dir.join("tool");
+        install(&tool, "#!/bin/sh\necho one\n");
+        let request = request_for(&tool, sha256_of(&tool));
+        install(&tool, "#!/bin/sh\necho two\n");
+        let error = open_verified(&request, &config()).unwrap_err();
+        assert!(error.contains("sha256 mismatch"), "{error}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_the_argv_and_environment_box_sent_reach_the_program() {
+        let dir = scratch("env");
+        let tool = dir.join("tool");
+        install(&tool, "#!/bin/sh\necho \"$# $1 ${HOME:-unset} $PATH\"\n");
+        let request = request_for(&tool, sha256_of(&tool));
+        let out = run_verified(&request, || {});
+        assert_eq!(out, "1 from-box unset /usr/bin:/bin\n");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn sha256_matches_known_vectors() {
