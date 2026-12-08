@@ -438,6 +438,7 @@ Other facts in those events remain available until normal history pruning remove
 | Variant | Records |
 |---|---|
 | `Connect` | `host`, `port`, `address`, `connected` |
+| `Unresolved` | `host`, `port`, always as a `net:connect` error |
 | `Http` | `host`, `port`, `method`, `path`, `delivery`, `status`, `intercepted`, `websocket` |
 | `ShellRun` | `command`, `program`, `args`, `cwd`, `status` |
 | `ShellSpawn` | the same, plus `program_path` |
@@ -495,7 +496,8 @@ Rules written against history:
   carries it as delivered. Pin the event kind (`::request` or `::response`) in
   a predicate so a sum reads one quantity.
 - A window measures elapsed seconds. A rule over `net:connect` counts one event
-  per pinned address; a rule over `http:request` counts one per exchange.
+  per pinned address, and one error for a host that fails to resolve; a rule over
+  `http:request` counts one per exchange.
 - A `Connect` outcome records `host` and `port`, always as a `::response`. The failure category
   of a `Delivery` reaches no event, so a failure-rate rule over it matches nothing. `Connect`,
   `Fs`, `ShellRun`, and `ShellSpawn` outcomes record `output.connected`, `output.result`, and

@@ -69,6 +69,7 @@ pub(crate) struct ShellAction {
     pub(super) adds: Vec<EffectName>,
     pub(super) options: BTreeMap<String, ShellOption>,
     pub(super) operands: BTreeMap<String, Operand>,
+    pub(super) options_first: bool,
 }
 
 /// One option of a shell action or of `[global]`.
@@ -97,7 +98,16 @@ pub(crate) enum OptionValue {
     None,
     Required,
     Optional,
+    OptionalNext,
+    Boolean,
     Many,
+}
+
+impl OptionValue {
+    /// Whether the option records a Bool and not the words it takes.
+    pub(crate) fn is_flag(self) -> bool {
+        matches!(self, Self::None | Self::Boolean)
+    }
 }
 
 /// The patterns an option or operand value is like, and the declared effects it adds or removes.
@@ -279,6 +289,7 @@ impl ShellAction {
             adds,
             options,
             operands,
+            options_first: spec.options_first,
         })
     }
 }
@@ -306,9 +317,11 @@ impl ShellOption {
             ValueSpec::None => OptionValue::None,
             ValueSpec::Required => OptionValue::Required,
             ValueSpec::Optional => OptionValue::Optional,
+            ValueSpec::OptionalNext => OptionValue::OptionalNext,
+            ValueSpec::Boolean => OptionValue::Boolean,
             ValueSpec::Many => OptionValue::Many,
         };
-        if value == OptionValue::None
+        if value.is_flag()
             && (!spec.like.is_empty()
                 || !spec.not_like.is_empty()
                 || !spec.when.is_empty()
@@ -316,7 +329,7 @@ impl ShellOption {
         {
             return refuse(OptionFault::PatternWithoutValue);
         }
-        if value == OptionValue::None && spec.repeated {
+        if value.is_flag() && spec.repeated {
             return refuse(OptionFault::RepeatedWithoutValue);
         }
         if spec.anywhere && !global {
@@ -709,6 +722,7 @@ operands.refspec = { like = "+*", adds = ["force_push"], removes = ["network"], 
                         effects: refspec,
                     },
                 )]),
+                options_first: false,
             },
         )]);
         let grammar = ShellGrammar::compile("git", &global_options, &actions)
