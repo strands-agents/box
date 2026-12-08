@@ -1,34 +1,45 @@
-# Choosing a home for local tools
+# Where local tools read their settings
 
 Box Core design proposal · Kevin Orellana · AI-assisted draft · December 8, 2026
 
-Give a Box agent its own home folder and Shell looks there for settings. Local tools still look in
-your home unless you set theirs too.
+## The challenge
 
-Suppose you give a local tool server the same home as the agent. During a run, the server reads its
-settings there. When you ask Box to list its tools before a run, Box starts that same server outside
-its sandbox and gives it your home. If its settings determine which tools it offers, you can save a
-list that differs from what the agent gets.
+You give an agent its own home folder so it can use different settings from yours. Box honors that
+choice in Shell. Local tools still look in your home unless you set their home too. For a local tool
+server, even an explicit setting works differently before and during a run.
 
-## Tool listing
+Suppose a server offers a search tool only when its settings enable it. You enable search in the
+agent’s home and tell Box to use that folder for the server. During a run, the server reads those
+settings and offers search. When you ask Box to list the tools beforehand, it starts the same server
+outside its sandbox and gives it your home. If your settings leave search off, the saved list omits
+a tool the agent can use.
 
-We propose starting the server inside its sandbox with the settings you chose. Box would block
-outgoing connections while listing tools because its normal network controls are unavailable then.
-If the server downloads a package to start, install it first to save the list offline. You can still
-use the server during a run if its network rules allow the download.
+## Proposed solution for tool listing
 
-## Home folder default
+Start the server in its usual sandbox with the settings you chose. In the example, the server would
+find the setting that enables search both times. Changing only the home folder would still leave the
+server’s startup code running outside its file restrictions.
 
-Today you can set the same path on every tool. A separate proposal would let tools use the agent’s
-home by default, with an override for each tool.
+We propose blocking outgoing connections while Box generates the list. The gateway that limits where
+a server can connect during a run is unavailable at this point. If a server needs to download a
+package to start, install it first to generate the list offline. It can still list its tools during
+a run if the network rules permit the download.
 
-A tool may have permissions the agent lacks. If the agent can edit that tool’s settings, it can
-change how the tool uses those permissions. Sharing would require trusted settings that Box can
-protect. With the tutorial’s writable agent home, Box would refuse startup unless you give the tool
-a separate, trusted home.
+## Why the home default is a separate decision
 
-The decision for this review is whether to list tools inside the sandbox with outgoing connections
-blocked. Before changing the home default, we need a deployment where repeating the path causes a problem.
+Tool listing can honor a folder you already chose. Picking that folder by default also means picking
+whose settings a tool trusts. A tool may have permissions the agent lacks. If the agent can edit the
+tool’s settings, it can influence how the tool uses those permissions.
+
+Today, moving the agent’s folder means updating each tool that uses it. The proposed default would
+let you set the home once, with an override for each tool. Sharing would require trusted settings
+that Box can protect from changes by programs in the box.
+With the tutorial’s writable agent home, you would need to give the tool a separate, trusted folder
+before Box could start.
+
+This review asks whether Box should list tools inside the sandbox with outgoing connections blocked.
+Before adopting the home default, find a deployment where repeating the path causes a problem and
+review the proposed write protections for Linux and macOS.
 
 <details>
 <summary>Local tool listing and first-run checks</summary>
@@ -74,6 +85,9 @@ The working directory stays the same.
 | `env.HOME = "~"` | Your home. Only this exact value in a tool or local server setting gains this meaning. |
 
 ### Shared settings
+
+A tool shares the agent’s home when both use the same custom folder and it differs from your home.
+If both use your ordinary home, omitting the tool setting or selecting `"~"` has the same effect.
 
 For a shared home, start with a clean folder and trusted settings. Files left by an earlier workload remain untrusted
 after write access ends. Keep writable session data elsewhere. You protect the folder from other
