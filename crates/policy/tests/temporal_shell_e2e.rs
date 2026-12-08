@@ -556,7 +556,7 @@ when temporal {
     // engine whose cost grows with the trace exceeds the bound both times.
     let mut medians = decision_latency_medians(source);
     if !latency_stays_bounded(&medians) {
-        eprintln!("decision latency medians {medians:?} exceed the bound; measuring once more");
+        report_retry(&medians);
         medians = decision_latency_medians(source);
     }
     let first = medians[0].as_micros().max(1);
@@ -565,6 +565,20 @@ when temporal {
         latency_stays_bounded(&medians),
         "decision latency must stay bounded as a denied workload grows the trace, in two \
          measurements; first={first}us last={last}us medians={medians:?}"
+    );
+}
+
+/// Write the retry line straight to stderr, past the harness capture, so a CI log shows it.
+fn report_retry(medians: &[std::time::Duration]) {
+    use std::io::Write as _;
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a test measurement, not a box message"
+    )]
+    let mut stderr = std::io::stderr().lock();
+    let _ = writeln!(
+        stderr,
+        "decision latency medians {medians:?} exceed the bound; measuring once more"
     );
 }
 
