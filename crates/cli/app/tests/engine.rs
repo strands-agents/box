@@ -6065,6 +6065,26 @@ fn expected_reach(
 
 #[test]
 fn the_shipped_policy_starters_keep_the_shell_and_python_out_of_credential_stores() {
+    let core: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../containment/src/containment-data/forbidden-paths.json"
+    ))
+    .expect("Box Core's store list");
+    let mut core: Vec<String> = core["rows"]
+        .as_array()
+        .expect("Box Core's rows")
+        .iter()
+        .filter(|row| row["class"] == "credential_store")
+        .map(|row| {
+            row["anchor"]
+                .as_str()
+                .expect("an anchor")
+                .replacen("~/", "", 1)
+        })
+        .collect();
+    core.sort_unstable();
+    let mut probed: Vec<&str> = CREDENTIAL_STORES.iter().map(|(_, store)| *store).collect();
+    probed.sort_unstable();
+    assert_eq!(probed, core, "probe each store that Box Core lists");
     let without = credential_store_reach(&format!("{PROBE_POLICY}\n{HOME_WIDE}"));
     assert_eq!(
         without,
