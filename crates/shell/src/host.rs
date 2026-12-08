@@ -20,6 +20,14 @@ use crate::kernel::Follow;
 /// The channel depth of one host writer, in chunks.
 const HOST_WRITER_DEPTH: usize = 16;
 
+/// The channel depth of one host reader, in chunks.
+const HOST_READER_DEPTH: usize = 16;
+
+/// The bytes one host reader reads into each chunk.
+// The Shell moves a chunk's unread bytes forward on each read and `read` takes one byte at a
+// time, so a small chunk keeps a line-by-line loop fast while losing little throughput.
+const HOST_READ_CHUNK: usize = 16 * 1024;
+
 /// One host folder the Shell names at `visible`.
 #[derive(Debug, Clone)]
 pub(crate) struct Mount {
@@ -405,8 +413,10 @@ fn open_file(
 
 /// Open the pinned file as a descriptor of `proc`.
 ///
-/// A write reaches the host before the writer's `write` returns, so a command's status follows
-/// its bytes.
+/// A read holds at most [`HOST_READER_DEPTH`] chunks in memory, whatever the file's size, and
+/// reads the first chunk here, so a read that fails at once, such as of a directory, fails the
+/// open. A write reaches the host before the writer's `write` returns, so a command's status
+/// follows its bytes.
 pub(super) async fn open(
     proc: &mut Process,
     host_path: &Path,
@@ -415,11 +425,25 @@ pub(super) async fn open(
 ) -> io::Result<Fd> {
     let mut file = open_file(host_path, flags, expected)?;
     if flags.read && !flags.write {
-        let mut data = Vec::new();
-        file.read_to_end(&mut data)?;
-        let (tx, rx) = strands_shell::os::pipe(data.len().max(64));
-        let _ = tx.send(bytes::Bytes::from(data)).await;
-        drop(tx);
+        // A regular file is read to the length it had at the open, as when the open read it
+        // whole, so `cat f >> f` still ends. A length of 0 bounds nothing, because procfs
+        // reports 0 for files that hold content.
+        let metadata = file.metadata()?;
+        let length = match metadata.len() {
+            length if metadata.is_file() && length > 0 => length,
+            _ => u64::MAX,
+        };
+        let mut reader = file.take(length);
+        let mut chunk = vec![0; HOST_READ_CHUNK];
+        let first = read_chunk(&mut reader, &mut chunk)?;
+        let (tx, rx) = strands_shell::os::pipe(HOST_READER_DEPTH);
+        if !first.is_empty() {
+            let more = reader.limit() > 0;
+            let _ = tx.send(first).await;
+            if more {
+                tokio::task::spawn_local(fill(reader, chunk, tx));
+            }
+        }
         return proc.alloc_fd(FdKind::ChannelReader {
             rx,
             buf: Vec::new(),
@@ -442,6 +466,32 @@ pub(super) async fn open(
     })?;
     tokio::task::spawn_local(drain(rx, file, flags.append, failed));
     Ok(fd)
+}
+
+/// Send the rest of `file` in chunks until its end, a read error, or the reader closing.
+///
+/// A read error after the open ends the stream, which the reader sees as the file's end.
+async fn fill(
+    mut file: impl io::Read,
+    mut chunk: Vec<u8>,
+    tx: tokio::sync::mpsc::Sender<bytes::Bytes>,
+) {
+    while let Ok(bytes) = read_chunk(&mut file, &mut chunk) {
+        if bytes.is_empty() || tx.send(bytes).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Read the next chunk of `file` through `chunk`, empty at the file's end.
+fn read_chunk(file: &mut impl io::Read, chunk: &mut [u8]) -> io::Result<bytes::Bytes> {
+    loop {
+        match file.read(chunk) {
+            Ok(read) => return Ok(bytes::Bytes::copy_from_slice(&chunk[..read])),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// Write each chunk to `file` as it arrives, before the writer sees it accepted.
@@ -908,6 +958,53 @@ mod tests {
 
     fn host(fixture: &Fixture, path: &str) -> Option<PathBuf> {
         fixture.mounts.resolve_host(path).map(|(host, _)| host)
+    }
+
+    /// How far a descriptor this process holds on `path` has read, or `None` when none does.
+    fn read_offset_of(path: &Path) -> Option<u64> {
+        let target = std::fs::metadata(path).ok()?;
+        (0..4096).find_map(|fd: libc::c_int| {
+            // SAFETY: fstat writes only into `held`, and fails for a descriptor that is not open.
+            let mut held: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::fstat(fd, &mut held) } != 0
+                || held.st_dev as u64 != target.dev()
+                || held.st_ino as u64 != target.ino()
+            {
+                return None;
+            }
+            // SAFETY: lseek with SEEK_CUR only reports the descriptor's offset.
+            let offset = unsafe { libc::lseek(fd, 0, libc::SEEK_CUR) };
+            u64::try_from(offset).ok()
+        })
+    }
+
+    #[test]
+    fn a_host_read_reads_ahead_only_as_far_as_its_channel_holds() {
+        let fixture = fixture();
+        std::fs::File::create(fixture.workspace.join("big"))
+            .and_then(|file| file.set_len(64 * 1024 * 1024))
+            .expect("a sparse file far larger than the read-ahead");
+        let path = host(&fixture, "/mnt/deep/ws/big").expect("a host path");
+        let identity = fixture
+            .mounts
+            .identity("/mnt/deep/ws/big", Follow::Yes)
+            .expect("a pinned identity");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&runtime, async {
+            let mut proc = Process::new(PathBuf::from("/"), Default::default());
+            let _fd = open(&mut proc, &path, &OpenFlags::read(), Some(&identity))
+                .await
+                .expect("the open succeeds");
+            for _ in 0..100 {
+                tokio::task::yield_now().await;
+            }
+            let read = read_offset_of(&path).expect("the reader holds the file open");
+            let bound = ((HOST_READER_DEPTH + 2) * HOST_READ_CHUNK) as u64;
+            assert!(read <= bound, "read {read} bytes ahead, more than {bound}");
+        });
     }
 
     #[test]

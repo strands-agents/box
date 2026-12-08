@@ -2785,6 +2785,69 @@ done"#;
         }));
     }
 
+    /// A read of a host file too large to finish yields as it goes, so the broker's deadline
+    /// stops it and the boundary keeps serving.
+    #[test]
+    fn the_broker_deadline_stops_a_read_of_a_huge_host_file() {
+        let marker = tempfile::tempdir().expect("marker");
+        std::fs::File::create(marker.path().join("big"))
+            .and_then(|file| file.set_len(64 * 1024 * 1024 * 1024))
+            .expect("a sparse file too large to read before the deadline");
+        let spec = spec_with(
+            marker.path(),
+            Duration::from_secs(30),
+            Duration::from_millis(500),
+        );
+        let (runtime, local) = runtime();
+        runtime.block_on(local.run_until(async {
+            let (_dir, socket) = serving_socket(spec);
+            let (mut reader, mut writer) = transport(&socket).await;
+            put(
+                &mut writer,
+                1,
+                Body::Open {
+                    mode: Interpreter::Shell,
+                },
+            )
+            .await;
+            put(
+                &mut writer,
+                1,
+                Body::Call {
+                    correlation: Default::default(),
+                    source: "wc -c big".to_string(),
+                },
+            )
+            .await;
+
+            let frame =
+                tokio::time::timeout(Duration::from_secs(30), read_frame::<Frame, _>(&mut reader))
+                    .await
+                    .expect("the deadline is answered while the read runs")
+                    .expect("read")
+                    .expect("a frame");
+            assert!(
+                matches!(
+                    frame.body,
+                    Body::Denied {
+                        kind: DeniedKind::Timeout,
+                        ..
+                    }
+                ),
+                "expected a timeout refusal, got {:?}",
+                frame.body
+            );
+
+            let alive = tokio::time::timeout(
+                Duration::from_secs(10),
+                submit(&socket, "printf still-serving"),
+            )
+            .await
+            .expect("the boundary survives the stopped read");
+            assert_eq!(alive.0, "still-serving");
+        }));
+    }
+
     #[test]
     fn a_deadline_that_no_longer_fits_the_clock_is_refused_before_execution() {
         let marker = tempfile::tempdir().expect("marker directory");

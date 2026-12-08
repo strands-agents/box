@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use monty_types::{
     ExcType, ExtFunctionResult, MontyException, MontyFileHandle, MontyObject, MontyPath,
-    OsFunctionCall, stat_result,
+    OsFunctionCall, ResourceError, stat_result,
 };
 use policy::{FsResult, RenameDestination, ScriptPermit, ScriptPolicyInterceptor, ScriptRefusal};
 
@@ -418,7 +418,7 @@ fn perform(call: &OsFunctionCall, path: &Path) -> (FsResult, ExtFunctionResult) 
                     .into(),
                 ),
             },
-            Err(error) => (FsResult::Failed, io_exception(&error).into()),
+            Err(exception) => (FsResult::Failed, exception.into()),
         },
         OsFunctionCall::WriteText(args) => put(&held, WRITE_FLAGS, args.data.as_bytes()),
         // `open()` returns a handle, which is a *value*: path, mode, position. The
@@ -495,7 +495,7 @@ fn perform(call: &OsFunctionCall, path: &Path) -> (FsResult, ExtFunctionResult) 
                 FsResult::Completed,
                 ExtFunctionResult::Return(MontyObject::bytes(bytes)),
             ),
-            Err(error) => (FsResult::Failed, io_exception(&error).into()),
+            Err(exception) => (FsResult::Failed, exception.into()),
         },
         OsFunctionCall::WriteBytes(args) => put(&held, WRITE_FLAGS, &args.data),
         OsFunctionCall::AppendText(args) => put(&held, APPEND_FLAGS, args.data.as_bytes()),
@@ -601,9 +601,33 @@ const WRITE_FLAGS: libc::c_int = libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC;
 /// missing file, as CPython `"a"` and `"ab"` do.
 const APPEND_FLAGS: libc::c_int = libc::O_WRONLY | libc::O_APPEND | libc::O_CREAT;
 
-fn read(held: &HeldPath) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    held.open(libc::O_RDONLY)?.read_to_end(&mut bytes)?;
+/// The held file's bytes, or `MemoryError` for a file larger than one script allocation.
+///
+/// The supervisor allocates these bytes outside the interpreter's tracker, so the size is checked
+/// before the read and the read stops one byte past the limit.
+fn read(held: &HeldPath) -> Result<Vec<u8>, MontyException> {
+    let limit = super::SCRIPT_MAX_ALLOCATION;
+    let too_large = |used: u64| {
+        let used = usize::try_from(used).unwrap_or(usize::MAX);
+        MontyException::new(
+            ExcType::MemoryError,
+            Some(ResourceError::Memory { limit, used }.to_string()),
+        )
+    };
+    let file = held
+        .open(libc::O_RDONLY)
+        .map_err(|error| io_exception(&error))?;
+    let size = file.metadata().map_err(|error| io_exception(&error))?.len();
+    if size > limit as u64 {
+        return Err(too_large(size));
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(size).unwrap_or(limit));
+    file.take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| io_exception(&error))?;
+    if bytes.len() > limit {
+        return Err(too_large(bytes.len() as u64));
+    }
     Ok(bytes)
 }
 
@@ -2142,6 +2166,32 @@ forbid(principal, action == Box::Action::"fs:delete", resource);
                 assert_eq!(exception.exc_type(), ExcType::OSError);
             }
             other => panic!("a missing file must raise an OSError, not return a value: {other:?}"),
+        }
+    }
+
+    /// A file larger than one script allocation raises `MemoryError` from its size, before the
+    /// supervisor allocates or reads its bytes.
+    #[test]
+    fn a_read_larger_than_one_allocation_raises_memory_error() {
+        let (root, reach) = fixture();
+        let sparse = std::fs::File::create(home(&root).join("big.bin")).expect("a file");
+        sparse
+            .set_len(super::super::SCRIPT_MAX_ALLOCATION as u64 + 1)
+            .expect("a sparse file one byte past the limit");
+        let policy = permissive();
+
+        for call in [
+            OsFunctionCall::ReadBytes(MontyPath::new("big.bin".to_string())),
+            OsFunctionCall::ReadText(MontyPath::new("big.bin".to_string())),
+        ] {
+            let result = admit_and_perform(&interceptor(&policy), call, &reach)
+                .expect("admission allows a reachable path; perform refuses the size");
+            match result {
+                ExtFunctionResult::Error(exception) => {
+                    assert_eq!(exception.exc_type(), ExcType::MemoryError);
+                }
+                other => panic!("an oversized read must raise MemoryError: {other:?}"),
+            }
         }
     }
 
