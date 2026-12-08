@@ -909,7 +909,13 @@ pub(crate) fn bind_pack(layer: &mut Layer) -> Result<(), Error> {
 }
 
 /// The keys of a pack's `[mcp.<name>]` table.
-const PACK_ADDITION_KEYS: &[&str] = &["filesystem", "network"];
+const PACK_ADDITION_KEYS: &[&str] = &["filesystem", "network", MACH];
+
+/// The table of the macOS Mach services that one stdio MCP server may register and look up.
+const MACH: &str = "mach";
+
+/// The lists of a `mach` table, which Box Core checks.
+const MACH_LISTS: &[&str] = &["register", "lookup"];
 
 /// Refuse a pack's `[mcp]` table unless each `[mcp.<name>]` holds only the grants that it adds to a
 /// server that the run finds.
@@ -937,7 +943,7 @@ fn check_pack_additions(table: &toml::Table) -> Result<(), Refusal> {
             return Err(Refusal::at(
                 format!(
                     "{declares}; a pack's `[mcp.{name}]` adds to a server this run finds, and \
-                     holds only `filesystem` and `network`, not `{key}`"
+                     holds only `filesystem`, `network`, and `mach`, not `{key}`"
                 ),
                 &["mcp", name, key],
             ));
@@ -952,7 +958,7 @@ fn check_pack_additions(table: &toml::Table) -> Result<(), Refusal> {
                     format!(
                         "a pack's `[mcp.{name}.{section}]` takes no `when`, because the merged \
                          table would drop the profile's own keys too; put `when` on one \
-                         filesystem entry"
+                         filesystem or `mach` entry"
                     ),
                     &["mcp", name, section, "when"],
                 ));
@@ -2187,6 +2193,8 @@ pub struct Merged {
     pub(crate) grammars: BTreeMap<String, toml::Table>,
     /// The pack file that last set each `[mcp.<name>]` that the profile does not set, by name.
     pub(crate) mcp_packs: BTreeMap<String, PathBuf>,
+    /// Each file that holds an `[mcp.<name>]` table of `mcp::LOCAL_GRANTS`, by name and key.
+    pub(crate) mcp_grant_sources: BTreeMap<(String, String), Vec<PathBuf>>,
     /// The plugin, or `the profile`, that declares each `[secret-source.<scheme>]`, by scheme.
     pub sources: BTreeMap<String, String>,
 }
@@ -2237,6 +2245,7 @@ pub fn merge(layers: &[Layer]) -> Result<Merged, Error> {
     let mut declared_tools: BTreeSet<String> = BTreeSet::new();
     let mut grammars: BTreeMap<String, (String, Grammar)> = BTreeMap::new();
     let mut mcp_packs = BTreeMap::new();
+    let mut mcp_grant_sources: BTreeMap<(String, String), Vec<PathBuf>> = BTreeMap::new();
     let mut program_inputs = BTreeMap::new();
     let operator_commands = operator_commands(layers);
     let root = layers
@@ -2371,11 +2380,19 @@ pub fn merge(layers: &[Layer]) -> Result<Merged, Error> {
             }
         })?;
         if let Some(servers) = table.get("mcp").and_then(toml::Value::as_table) {
-            for name in servers.keys() {
+            for (name, server) in servers {
                 if layer.shared {
                     mcp_packs.insert(name.clone(), layer.path.clone());
                 } else {
                     mcp_packs.remove(name);
+                }
+                for key in mcp::LOCAL_GRANTS {
+                    if server.get(*key).is_some() {
+                        mcp_grant_sources
+                            .entry((name.clone(), key.to_string()))
+                            .or_default()
+                            .push(layer.path.clone());
+                    }
                 }
             }
         }
@@ -2474,6 +2491,7 @@ pub fn merge(layers: &[Layer]) -> Result<Merged, Error> {
         hidden_tools,
         grammars,
         mcp_packs,
+        mcp_grant_sources,
         sources: declared,
     })
 }
@@ -3629,8 +3647,8 @@ fn replace_pack_ingress(rows: &mut Vec<toml::Value>) {
     });
 }
 
-/// Whether the list at `at` joins across profiles: a filesystem list, `dependency`,
-/// `[storage] directories`, or `[[storage.files]]`. Every other list is replaced, so `command` keeps its order.
+/// Whether the list at `at` joins across profiles: a filesystem list, an MCP server's `mach` list,
+/// `dependency`, `[storage] directories`, or `[[storage.files]]`. Every other list is replaced, so `command` keeps its order.
 fn joins(at: &[String]) -> bool {
     is_filesystem_list(at)
         || is_receive_mounts(at)
@@ -3641,6 +3659,7 @@ fn joins(at: &[String]) -> bool {
         || at == ["storage", "hooks"]
         || at == [MCP_SERVERS]
         || at == ["agent", "ingress"]
+        || matches!(at, [mcp, _, mach, list] if mcp == "mcp" && mach == MACH && MACH_LISTS.contains(&list.as_str()))
 }
 
 /// Refuse a malformed `[[mcp-servers]]` row in `table`.
