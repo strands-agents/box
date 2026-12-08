@@ -523,6 +523,76 @@ fn the_shipped_menu_offers_open_by_default_then_project() {
     assert!(project.contains("\n// permit ("), "{project}");
 }
 
+/// The credential stores each shipped policy starter keeps the box's shell and Python out of, by
+/// the name of its rule, in the order the starters list them.
+const CREDENTIAL_STORES: [(&str, &str); 12] = [
+    ("aws", "~/.aws"),
+    ("ssh", "~/.ssh"),
+    ("gnupg", "~/.gnupg"),
+    ("netrc", "~/.netrc"),
+    ("docker", "~/.docker"),
+    ("kube", "~/.kube"),
+    ("gcloud", "~/.config/gcloud"),
+    ("chrome_linux", "~/.config/google-chrome"),
+    ("mozilla", "~/.mozilla"),
+    ("keychains", "~/Library/Keychains"),
+    ("chrome", "~/Library/Application Support/Google/Chrome"),
+    ("firefox", "~/Library/Application Support/Firefox"),
+];
+
+#[test]
+fn each_shipped_policy_starter_forbids_every_action_on_each_credential_store() {
+    let lookup = Lookup {
+        vendored: Some(crate::resources::source_tree().join("packs")),
+        operator: PathBuf::from("/nonexistent/.strands/box/packs"),
+        collections: Vec::new(),
+        version: crate::VERSION,
+    };
+    let menu = PolicyMenu::load(&lookup).expect("the shipped menu");
+    for starter in &menu.starters {
+        let rules = starter.rules().expect("rules");
+        for (name, store) in CREDENTIAL_STORES {
+            let rule = format!(
+                "@id(\"credential_store_{name}\")\n\
+                 forbid (principal, action in [Box::Action::\"fs:read\", Box::Action::\"fs:write\",\n    \
+                 Box::Action::\"fs:delete\", Box::Action::\"fs:move\"], resource)\n\
+                 when {{ context.input.path == \"{store}\" || context.input.path like \"{store}/*\" }};"
+            );
+            assert!(rules.contains(&rule), "{}: {name} in {rules}", starter.name);
+        }
+        let folders = rules
+            .split("@id(\"credential_store_folders\")\n")
+            .nth(1)
+            .and_then(|rest| rest.split("};").next())
+            .unwrap_or_else(|| panic!("{}: the folders rule in {rules}", starter.name));
+        assert!(
+            folders.starts_with(
+                "forbid (principal, action in [Box::Action::\"fs:delete\", Box::Action::\"fs:move\"], resource)"
+            ),
+            "{}: {folders}",
+            starter.name
+        );
+        for folder in [
+            "~/.config",
+            "~/Library",
+            "~/Library/Application Support",
+            "~/Library/Application Support/Google",
+        ] {
+            assert!(
+                folders.contains(&format!("context.input.path == \"{folder}\"")),
+                "{}: {folder} in {folders}",
+                starter.name
+            );
+        }
+        assert_eq!(
+            rules.matches("@id(\"credential_store_").count(),
+            CREDENTIAL_STORES.len() + 1,
+            "{}: {rules}",
+            starter.name
+        );
+    }
+}
+
 #[test]
 fn a_copy_names_its_policy_starter_then_holds_its_rules() {
     let lookup = Lookup {
