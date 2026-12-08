@@ -1,6 +1,8 @@
 # Choosing a home for local tools
 
-**Status:** Proposal for Box Core. Implementation requires a separate decision.
+**Status:** Design review for Box Core. The decision requested now is whether to sandbox local
+server discovery with outbound network access disabled. Home inheritance is a direction for
+separate review before implementation.
 
 **Design owner:** Kevin Orellana. AI-assisted review draft, December 8, 2026.
 
@@ -16,16 +18,25 @@ Today that command starts a host process with the operator's `HOME` and `PATH`. 
 server's declared environment. The list it generates can therefore disagree with a live server
 that reads its settings from the configured home. Remote servers run on a different machine.
 
-## Put discovery inside the server's sandbox first
+## First decision: sandbox local discovery
 
 When an operator runs `box policy generate-schema`, Box should launch only the local servers in
 that command's selected configuration and ask them to list their tools. Use the live server's
 contained launcher, selected program, arguments, working directory, declared environment and
 filesystem sandbox. Keep the existing operator-home default for a server that omits `env.HOME`.
-Apply the configured limits before any server code runs, including on a retry. Where a restriction
-needs a live component, such as the network gateway, discovery must enforce it or stop before
-launch. Identify the server and the missing prerequisite. Preserve the existing schema files.
-Never substitute a host child when the sandbox is unavailable.
+For standalone discovery, deny outbound connections from the local server on every launch and
+retry, including for servers configured for native network access during a live run. This mode
+has no live gateway or policy engine. If Box cannot enforce the filesystem and network sandbox,
+report the server name and stop before launching it. Never fall back to a host process.
+
+This changes today's network behavior and needs approval before implementation. For example,
+`npx -y @playwright/mcp` can download its package today. With an empty cache the proposed
+sandbox would start `npx`, deny the registry connection, and fail discovery if the server cannot
+provide its tool list. Show which server failed, explain that offline discovery disables network
+access, and preserve existing schemas. Operators can preinstall the server and point its
+`command` at the local executable. A server that needs a network service to list tools needs
+runtime discovery under the live network policy. Matching `HOME` makes local settings lookup
+consistent. Different network availability can still produce different tool lists.
 
 The operator's explicit command authorizes discovery. The live check that authorizes an agent
 to start a server still applies to agent requests. Standalone discovery needs neither that agent
@@ -39,7 +50,7 @@ settings under the same sandbox as live execution. An operator who sets an expli
 responsible for trusting that directory, as at runtime today. The second stage below addresses
 the additional risk of Box choosing a shared home automatically.
 
-## When a tool can inherit the agent's home
+## Proposed direction for home inheritance
 
 For a named tool or local server with no `env.HOME`, use the configured agent home by default
 only if its settings can be trusted by that process. A tool can have credentials, network access,
@@ -124,7 +135,10 @@ below the operator's home. Remote servers and the agent's own home syntax keep t
    including after restart. Generate the first schema with `box.toml` alone, then add a second
    server and regenerate with an existing policy that names the first server’s tools. If the
    sandbox or a required restriction is unavailable, verify that no child starts and the prior
-   schema files retain their contents.
+   schema files retain their contents. With an empty package cache, try the documented `npx -y`
+   server and verify the registry connection is denied and discovery reports the server by name.
+   Repeat with the same server preinstalled and available under its file grants. Verify its
+   local tool list succeeds.
 2. Give the agent a trusted read-only home with a harmless Git preference. Read `$HOME` with a Shell
    builtin and the preference with the named Git tool. Exercise each table row, including
    an absent or unreadable settings file. Inspect the selected home, working directory, and effective file permissions.
