@@ -138,9 +138,7 @@ the same four plus `network`. One translator turns each of them into a set of sa
   shell, unless `env` overrides them. Box adds its own names, including the proxy and certificate
   variables. `HOME` is the operator's own home unless `env.HOME` names another directory, and a home
   grants nothing either. See [`HOME` is the operator's own
-  home](decisions.md#home-is-the-operators-own-home-and-a-home-grants-no-reach). The
-  [local tool home proposal](incubator/local-tool-home.md) describes a change to this default.
-  [`env`](../user/config.md)
+  home](decisions.md#home-is-the-operators-and-the-workspace-is-entered). [`env`](../user/config.md)
   refuses four kinds of entry. A library caller can check one entry with `check_workload_env(name,
   value)`. It uses the same checks as `box.toml` loading, except that it cannot reject a `HOME` in
   or above `box_dir` without knowing `box_dir`. The error's `kind()` returns an `EnvRefusal`.
