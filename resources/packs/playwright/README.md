@@ -161,8 +161,9 @@ When you move to a newer `@playwright/mcp`:
 - On macOS, the server may register and look up Chromium's
   `org.chromium.Chromium.MachPortRendezvousServer.<pid>` services. A lookup reaches whichever
   process registered that name, on your machine too, and the box's policy doesn't see the
-  messages. A name the server registers first is taken from the rest of your machine, so a
-  Chromium outside the box that gets the same process ID can fail to start.
+  messages. The server can register these names for any process ID, and a name it holds is taken
+  from the rest of your machine, so a Chromium outside the box can fail to start while the box
+  runs.
 
 ## Troubleshooting
 
