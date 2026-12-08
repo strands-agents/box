@@ -1,95 +1,79 @@
-# Where local tools read their settings
+# Which home should Box give local tools?
 
 Box Core design proposal · Kevin Orellana · AI-assisted draft · December 8, 2026
 
-## The challenge
+## The problem during an agent run
 
-The operator is the person or service that starts Box. Box reads the operator’s home directory from
-`HOME` in the Box process environment. In `box.toml`, the operator can set `env.HOME` under `[agent]`
-to select a different directory for the agent and Strands Shell. During `box run`, Box still passes
-the operator’s `HOME` to each registered tool and each local tool server it starts, unless the
-operator sets `env.HOME` for that tool or server.
+An operator can configure a home directory for an agent, then start a tool from Strands Shell and
+find that the tool uses a different profile. The operator is the person or service that starts Box.
+Box takes the operator’s home from the `HOME` environment variable of the Box process.
 
-Suppose the operator starts Box with `HOME=/home/sam`. A local server called `catalog` looks for
-`catalog.toml` in the directory named by its `HOME`. It offers a search tool only if that file
-enables search. The operator enables search in `/work/agent-home/catalog.toml`. In this `box.toml`
-excerpt, `env.HOME` selects the directory and `read_file` lets the server read its settings file.
+Suppose Box starts with `HOME=/home/sam`. In `box.toml`, the operator sets `env.HOME` to
+`/work/agent-home` under `[agent]` and puts a tool’s settings there. The agent and Shell receive
+`/work/agent-home`. When Shell launches a registered tool, Box gives the tool `/home/sam` by default.
+Box uses that same default for a local server that provides tools to the agent.
+
+A program that looks in `HOME` can therefore load the operator’s profile, miss the agent’s settings,
+or save preferences in the operator’s directory if it has write permission. Today the operator must
+repeat `/work/agent-home` for each tool and server that should use it, including when that path moves.
+
+## Proposed default and overrides
+
+**Set the agent’s home once.** Box would use that directory for each registered tool and local server
+unless the operator selects another home for it in `box.toml`. This excerpt shows how an operator
+would select a separate profile for one publishing tool.
 
 ```toml
 [agent]
 env.HOME = "/work/agent-home"
 
-[mcp.catalog]
-env.HOME = "/work/agent-home"
-
-[mcp.catalog.filesystem]
-read_file = ["/work/agent-home/catalog.toml"]
+[tool.publish]
+env.HOME = "/work/publish-home"
 ```
 
-During `box run`, the server reads `/work/agent-home/catalog.toml` and offers search. When the operator
-runs `box policy generate-schema` to save the tool names and argument types, Box starts the same server
-outside its sandbox with `HOME=/home/sam`. If `/home/sam/catalog.toml` disables search, Box omits
-search from the saved `actions.cedarschema` file even though the agent can use it during `box run`.
+With the proposed default, Shell and a local server without an override would receive `/work/agent-home`.
+The registered `publish` tool would receive `/work/publish-home`, including when the agent calls it
+from Shell. Without a custom agent home, both Shell and a tool without an override use the operator’s home.
+A remote server runs on another host and selects its own settings there.
 
-## Proposed solution for tool listing
+`HOME` tells a program where to look. The operator grants file access separately. For example, a local
+server named `catalog` can read `/work/agent-home/catalog.toml` when its `[mcp.catalog.filesystem]`
+`read_file` list includes that file. Each program keeps its working directory and other environment
+settings. In Box filesystem grants, `~` still refers to the operator’s home. When two paths name the
+same file, Box must apply the same access rules to both.
 
-`box policy generate-schema` would start the server with the same configured home and file restrictions
-as `box run`. In the example, the server would read `/work/agent-home/catalog.toml` on both launches.
-Changing only `HOME` would still let the server read files outside its configured permissions during
-schema generation.
+## What changes for existing configurations
 
-Box would block outgoing connections during schema generation because the live network gateway is
-unavailable before `box run`. If the server needs a package download to start, generation would fail
-and preserve the previous schema files. The operator can preinstall the server to generate those files
-offline. A live run can still list tools if its network rules permit the download.
+A tool that relies on a profile in the operator’s home could stop finding it on upgrade. Before
+changing the default, Box would warn the operator which tools would switch directories and introduce
+`env.HOME = "~"` as a per-tool or per-server choice to keep using the operator’s home. The files stay
+in place. An explicit tool home takes precedence, subject to the shared-settings checks below.
 
-## Why the home default is a separate decision
+Shared settings also need protection. A tool can have permissions the agent lacks. If the agent can
+edit settings the tool trusts, it can influence what the tool does with those permissions. For example,
+the tutorial grants the agent write access to its home. Under the proposed default, Box would reject
+that configuration before startup if a tool inherited the writable home. The operator could give that
+tool a separate trusted home or keep shared settings read-only and store writable session data elsewhere.
 
-Schema generation can honor a home the operator already selected. A separate proposal would let the
-operator set the agent’s home once and override it for individual tools and local servers. Moving the
-folder would then require fewer configuration edits.
+## Use the same home when listing a server’s tools
 
-A tool can have permissions the agent lacks. If the agent can edit settings the tool reads, the agent
-can influence how the tool uses those permissions. For example, the tutorial’s `[agent.filesystem]`
-`write` list includes the agent’s home. Under the proposed default, Box would reject that configuration
-before starting the workload if a tool inherited that home. The operator could select a separate,
-trusted home for the tool.
+A local server can choose which tools to offer from its settings file. Suppose the operator sets
+`env.HOME = "/work/agent-home"` under `[mcp.catalog]`. During `box run`, Box honors that setting.
+Today, when the operator runs `box policy generate-schema` to save the tool names and argument types,
+Box starts the same server outside its sandbox with the operator’s `HOME`.
+If only `/work/agent-home/catalog.toml` enables search, the saved list can omit a tool
+that works during the run. If only `/home/sam/catalog.toml` enables search, the list can advertise a
+tool the server does not offer during the run.
 
-This review asks whether Box should generate tool schemas inside each local server’s sandbox with
-outgoing connections blocked. Before adopting the home default, reviewers need a deployment where
-repeating home paths causes a problem and a review of the write protections on Linux and macOS.
+Box would start the server with the same home, configured environment, and file restrictions for both
+operations. Before a run, Box would block outgoing connections because the live network gateway is
+unavailable. If a server needs a download to start, the operator must preinstall it to generate the
+list offline. On failure Box would preserve the previous schema files, including `actions.cedarschema`.
 
-<details>
-<summary>Local tool listing and first-run checks</summary>
-
-For a local Model Context Protocol (MCP) server, schema generation currently discards the server’s
-configured environment. Box passes the operator’s home and the `PATH` from the Box process (or
-`/usr/bin:/bin` if `PATH` is unset). The proposal reuses the server launcher from `box run`, including
-the program, arguments, working directory, environment, and file restrictions. Until the default changes,
-the operator selects any custom server home explicitly.
-
-The operator’s command authorizes Box to list tools for the selected local servers. Box invokes no tool
-and uses no credentials from a running agent. The operator can start with `box.toml` alone or regenerate
-after adding a server unknown to the current policy. During `box run`, policy still decides whether
-the agent may start a server. The proposal applies only to servers that Box starts locally.
-
-During schema generation, Box would block outgoing connections on every launch and retry, even for
-servers allowed direct network access during a run. If Box could not enforce the file or network
-restrictions, it would stop before launching the server. If generation failed, Box would report the
-server name and cause and preserve existing schema files.
-
-With an empty cache, `npx -y @playwright/mcp` needs a download. Report that offline listing blocked it.
-If installing the server changes the program or arguments, update its `command` in `box.toml`, the
-agent’s matching launch entry, and policy rules that name the old command. An absolute executable path
-requires stored record version 28 or newer. A server may offer different tools when the network is
-available. Listing tools during `box run` does not update `actions.cedarschema`. [Executable selection and rollback](../../user/mcp.md#select-an-executable-by-path)
-
-On Linux and macOS, generate a first list, add a server, then regenerate. Compare the server’s settings
-file and environment variable during listing, a live call, and after restart. Verify that a missing
-restriction prevents launch. Update and test the [first-run instructions](../../user/mcp-policy.md#step-3-find-the-tool-and-argument-names)
-with an empty cache and with the server preinstalled. Check that failure preserves the previous schema files.
-
-</details>
+**Review and rollout.** Review the inheritance rule, the operator-home override, and the effect on
+existing profiles together. Box can first fix standalone listing for homes that operators already set.
+Before enabling the default, check the upgrade with an operator who repeats home paths today and
+verify protection for shared settings on Linux and macOS.
 
 <details>
 <summary>Home settings, permissions, and upgrade</summary>
@@ -149,9 +133,10 @@ reads the record and policy history. Editing `box.toml` alone does not update th
 
 ### Checks on Linux and macOS
 
-- Put a Git preference in the agent’s read-only home. For every table row, check Shell’s `$HOME` and
-  the preference read by the registered Git tool. Typing `git` in Shell selects that same tool. Include
-  missing or unreadable settings. Check the working directory and file permissions.
+- Register Git with its normal global settings lookup and grant it read access to the test profiles.
+  The bundled Git pack disables global settings. Use a distinct preference in each home. For every
+  table row, check Shell’s `$HOME` and the value the tool reads when called from Shell. Include missing
+  and unreadable settings. Check the working directory and file permissions.
 - Verify Box rejects the configuration at startup when a program can modify shared settings through
   a writable home, parent folder, individual file, or alternate name. During a run, request a write
   that policy permits and verify Box refuses it and leaves the file intact. Repeat after a path
@@ -159,5 +144,37 @@ reads the record and policy history. Editing `box.toml` alone does not update th
 - Upgrade the tutorial configuration with a tool profile found only in the operator’s home. Verify the
   warning, the per-tool override, and rollback. Test a literal path and `"~"` with `box_dir` inside and
   outside the operator’s home.
+
+</details>
+
+<details>
+<summary>Local tool listing and first-run checks</summary>
+
+For a local Model Context Protocol (MCP) server, schema generation currently discards the server’s
+configured environment. Box passes the operator’s home and the `PATH` from the Box process (or
+`/usr/bin:/bin` if `PATH` is unset). The proposal reuses the server launcher from `box run`, including
+the program, arguments, working directory, environment, and file restrictions. Until the default changes,
+the operator selects any custom server home explicitly.
+
+The operator’s command authorizes Box to list tools for the selected local servers. Box invokes no tool
+and uses no credentials from a running agent. The operator can start with `box.toml` alone or regenerate
+after adding a server unknown to the current policy. During `box run`, policy still decides whether
+the agent may start a server. The proposal applies only to servers that Box starts locally.
+
+During schema generation, Box would block outgoing connections on every launch and retry, even for
+servers allowed direct network access during a run. If Box could not enforce the file or network
+restrictions, it would stop before launching the server. If generation failed, Box would report the
+server name and cause and preserve existing schema files.
+
+With an empty cache, `npx -y @playwright/mcp` needs a download. Report that offline listing blocked it.
+If installing the server changes the program or arguments, update its `command` in `box.toml`, the
+agent’s matching launch entry, and policy rules that name the old command. An absolute executable path
+requires stored record version 28 or newer. A server may offer different tools when the network is
+available. Listing tools during `box run` does not update `actions.cedarschema`. [Executable selection and rollback](../../user/mcp.md#select-an-executable-by-path)
+
+On Linux and macOS, generate a first list, add a server, then regenerate. Compare the server’s settings
+file and environment variable during listing, a live call, and after restart. Verify that a missing
+restriction prevents launch. Update and test the [first-run instructions](../../user/mcp-policy.md#step-3-find-the-tool-and-argument-names)
+with an empty cache and with the server preinstalled. Check that failure preserves the previous schema files.
 
 </details>
