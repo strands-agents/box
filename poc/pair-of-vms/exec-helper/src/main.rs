@@ -14,7 +14,7 @@
 //!   `unix:PATH[:UID]` or `tcp:127.0.0.1:PORT`; CONNECT is `vsock:CID:PORT`.
 //! - `exec-helper drop UID GID PROGRAM ARGS...`: exec PROGRAM as UID and GID with no supplementary
 //!   groups, in place of `setpriv`, which an image may lack.
-//! - `exec-helper sandbox [--exec PATH]... -- UID GID PROGRAM ARGS...`: as `drop`, inside the
+//! - `exec-helper sandbox [--quiet] [--exec PATH]... -- UID GID PROGRAM ARGS...`: as `drop`, inside the
 //!   agent's exec allowlist (see `sandbox.rs`).
 //!
 //! The helper opens each program once, hashes that descriptor, and executes that descriptor

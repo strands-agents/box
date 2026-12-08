@@ -1,8 +1,9 @@
 #!/usr/bin/bash
-# PROTOTYPE (OCI image), agent VM as uid 1000: a direct MCP probe through Box's alias. The fetch
-# server is a program in the agent image; Box's broker in the trusted VM decides every frame.
+# PROTOTYPE (OCI image): a direct MCP probe through Box's alias, run as the agent inside its
+# sandbox. The fetch server is a program in the agent image; Box's broker in the trusted VM decides
+# every frame.
 cd /home/box/work
-coproc M { mcp-server-fetch; }
+coproc M { $BOX_SANDBOX --quiet -- 1000 1000 /home/box/pair/state/bin/mcp-server-fetch; }
 send() { echo "-> ${1:0:160}"; echo "$1" >&"${M[1]}"; }
 recv() { local line; IFS= read -r -t 60 line <&"${M[0]}"; echo "<- ${line:0:600}"; }
 echo "alias: $(command -v mcp-server-fetch)"

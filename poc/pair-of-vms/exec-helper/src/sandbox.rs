@@ -291,9 +291,10 @@ fn seccomp_program() -> Vec<SockFilter> {
     ]
 }
 
-/// `sandbox [--exec PATH]... -- UID GID PROGRAM ARGS...`: apply the allowlist and exec PROGRAM.
+/// `sandbox [--quiet] [--exec PATH]... -- UID GID PROGRAM ARGS...`: apply the allowlist and exec PROGRAM.
 pub fn run(argv: &[String]) -> ! {
     let mut allowed: Vec<PathBuf> = Vec::new();
+    let mut quiet = false;
     let mut rest = argv.iter();
     loop {
         match rest.next().map(String::as_str) {
@@ -305,6 +306,7 @@ pub fn run(argv: &[String]) -> ! {
                     Err(error) => fail(format!("{path}: {error}")),
                 }
             }
+            Some("--quiet") => quiet = true,
             Some("--") => break,
             other => fail(format!(
                 "unexpected {other:?}; usage: sandbox [--exec PATH]... -- UID GID PROGRAM ARGS..."
@@ -380,15 +382,17 @@ pub fn run(argv: &[String]) -> ! {
         )
         .unwrap_or_else(|error| fail(format!("exec {}: {error}", path.display())));
     }
-    eprintln!(
-        "exec-helper sandbox: {} mounts noexec; exec-capable: {}; seccomp: AF_VSOCK, io_uring refused",
-        points.len(),
-        capable
-            .iter()
-            .map(|path| path.display().to_string())
-            .collect::<Vec<_>>()
-            .join(" ")
-    );
+    if !quiet {
+        eprintln!(
+            "exec-helper sandbox: {} mounts noexec; exec-capable: {}; seccomp: AF_VSOCK, io_uring refused",
+            points.len(),
+            capable
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+    }
     let filter = seccomp_program();
     let fprog = SockFprog {
         len: filter.len() as u16,
