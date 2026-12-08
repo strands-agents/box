@@ -157,33 +157,60 @@ struct Elf {
     search: Vec<String>,
 }
 
-/// The dynamic-linking facts of a 64-bit little-endian ELF file, or `None` for another file.
+/// The dynamic-linking facts of a 64-bit little-endian ELF file, or `None` for another file. It
+/// reads only the headers, the interpreter, the dynamic section and the string table.
 fn read_elf(path: &Path) -> io::Result<Option<Elf>> {
-    let mut file = File::open(path)?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    if bytes.len() < 64 || &bytes[..4] != b"\x7fELF" || bytes[4] != 2 || bytes[5] != 1 {
+    use std::os::unix::fs::FileExt as _;
+    let file = File::open(path)?;
+    let size = file.metadata()?.len() as usize;
+    let read = |offset: usize, length: usize| -> io::Result<Vec<u8>> {
+        if offset.checked_add(length).is_none_or(|end| end > size) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ELF range past the end",
+            ));
+        }
+        let mut bytes = vec![0_u8; length];
+        file.read_exact_at(&mut bytes, offset as u64)?;
+        Ok(bytes)
+    };
+    if size < 64 {
         return Ok(None);
     }
-    let u16_at = |at: usize| u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap()) as usize;
-    let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
-    let u64_at = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap()) as usize;
-    let (phoff, phentsize, phnum) = (u64_at(0x20), u16_at(0x36), u16_at(0x38));
+    let header = read(0, 64)?;
+    if &header[..4] != b"\x7fELF" || header[4] != 2 || header[5] != 1 {
+        return Ok(None);
+    }
+    let u16_at =
+        |b: &[u8], at: usize| u16::from_le_bytes(b[at..at + 2].try_into().unwrap()) as usize;
+    let u32_at = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+    let u64_at =
+        |b: &[u8], at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap()) as usize;
+    let (phoff, phentsize, phnum) = (
+        u64_at(&header, 0x20),
+        u16_at(&header, 0x36),
+        u16_at(&header, 0x38),
+    );
+    if phentsize < 56 {
+        return Ok(None);
+    }
+    let table = read(phoff, phentsize * phnum)?;
     let mut interpreter = None;
     let mut dynamic = None;
     let mut loads = Vec::new();
     for index in 0..phnum {
-        let at = phoff + index * phentsize;
-        if at + 56 > bytes.len() {
-            break;
-        }
-        let (kind, offset, vaddr, filesz) =
-            (u32_at(at), u64_at(at + 8), u64_at(at + 16), u64_at(at + 32));
+        let at = index * phentsize;
+        let (kind, offset, vaddr, filesz) = (
+            u32_at(&table, at),
+            u64_at(&table, at + 8),
+            u64_at(&table, at + 16),
+            u64_at(&table, at + 32),
+        );
         match kind {
             1 => loads.push((vaddr, offset, filesz)),
             2 => dynamic = Some((offset, filesz)),
             3 => {
-                let raw = &bytes[offset..offset + filesz];
+                let raw = read(offset, filesz)?;
                 let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
                 interpreter = Some(String::from_utf8_lossy(&raw[..end]).into_owned());
             }
@@ -192,24 +219,29 @@ fn read_elf(path: &Path) -> io::Result<Option<Elf>> {
     }
     let mut needed = Vec::new();
     let mut search = Vec::new();
-    if let Some((offset, size)) = dynamic {
-        let entries: Vec<(u64, usize)> = (0..size / 16)
+    if let Some((offset, length)) = dynamic {
+        let section = read(offset, length)?;
+        let entries: Vec<(usize, usize)> = (0..length / 16)
             .map(|index| {
-                let at = offset + index * 16;
-                (u64_at(at) as u64, u64_at(at + 8))
+                (
+                    u64_at(&section, index * 16),
+                    u64_at(&section, index * 16 + 8),
+                )
             })
             .take_while(|(tag, _)| *tag != 0)
             .collect();
         let strtab = entries.iter().find(|(tag, _)| *tag == 5).map(|(_, v)| *v);
+        let strsz = entries.iter().find(|(tag, _)| *tag == 10).map(|(_, v)| *v);
         let strtab = strtab.and_then(|vaddr| {
             loads
                 .iter()
                 .find(|(start, _, size)| vaddr >= *start && vaddr < start + size)
                 .map(|(start, offset, _)| vaddr - start + offset)
         });
-        if let Some(strtab) = strtab {
+        if let (Some(strtab), Some(strsz)) = (strtab, strsz) {
+            let strings = read(strtab, strsz)?;
             let string = |at: usize| {
-                let raw = &bytes[strtab + at..];
+                let raw = strings.get(at..).unwrap_or_default();
                 let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
                 String::from_utf8_lossy(&raw[..end]).into_owned()
             };

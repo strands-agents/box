@@ -43,3 +43,7 @@ echo "### outside the sandbox, uid 1000 only (contrast)"
 /.box/bin/box-exec-helper drop 1000 1000 /poc/sandbox-probe vsock 2 1029
 /.box/bin/box-exec-helper drop 1000 1000 /poc/sandbox-probe vsock 2 1024
 /.box/bin/box-exec-helper drop 1000 1000 /poc/sandbox-probe exec /usr/bin/git --version
+echo "### cost of entering the sandbox (20 starts each)"
+t0=$(date +%s%N); for i in $(seq 20); do $Q iouring > /dev/null; done; t1=$(date +%s%N)
+for i in $(seq 20); do /.box/bin/box-exec-helper drop 1000 1000 /poc/sandbox-probe iouring > /dev/null; done; t2=$(date +%s%N)
+echo "sandbox start: $(( (t1-t0)/20000 )) us each; plain drop: $(( (t2-t1)/20000 )) us each"
