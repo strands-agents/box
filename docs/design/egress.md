@@ -99,7 +99,9 @@ flowchart TD
    there, so the gateway never looks up a refused host.
 2. The gateway resolves the host once and pins the addresses it gets. It connects only to those
    addresses, so a DNS answer that changes later can't redirect the connection. An empty answer or a
-   resolver error fails the request.
+   resolver error fails the request with a 502. Policy permitted the host, so the failure is the
+   outcome of that permit: the history gets a `net:connect` error with no address, and the
+   decision record stays the permit, as for an address that refuses the dial.
 3. Before it dials each pinned address, in order, the gateway decides `net:connect` again, with the
    address. A deny stops the request. The first permitted address that answers is the one the
    gateway uses, and it decides no later address.
@@ -237,6 +239,9 @@ Matches across chunk boundaries are redacted before delivery.
 
 HTTP MCP `tools/list` keeps bounded capture for each page and the existing schema-staging order
 ([runtime tool discovery](decisions.md#remote-tool-schemas-are-discovered-at-runtime-in-memory)).
+The gateway attaches the actual request's source identity and identifier to each captured page.
+The policy hook matches the response and keeps its catalog separate from other addresses and MCP
+sessions. See [separate HTTP catalog sources](mcp-discovery.md#separate-http-catalog-sources).
 The default 16 MiB cap still applies to requests and these catalog responses.
 
 For an HTTP MCP `tools/call`, the gateway asks the server for an uncompressed reply, and copies the

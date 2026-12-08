@@ -360,11 +360,16 @@ Both tables hold one process, in one shape:
 | `[<table>.filesystem]` | table | The path lists the process's own system calls reach. Eight for `[agent]`; six for a `[tool.<name>]`, which has no `metadata` or `exec` list. |
 | `native-filesystem-policy` | boolean | Optional override of the global experimental setting for this process and its descendants. See [workload selection](native-filesystem-policy.md#select-workloads). |
 | `file-watching` | boolean | `false` by default. On macOS, permit FSEvents for this process and its descendants, with the [limitations](#file-watching). Linux ignores this setting. |
+| `[tool.<name>.mach]` | table | `[tool.<name>]` only, empty by default. On macOS, the Mach services this tool may register and look up. See [Mach services](#mach-services). Linux ignores this setting. |
 | `[tool.<name>.grammar]` | table | Experimental, and `[tool.<name>]` only. The tool grammar for the program this tool runs. See [`[tool.<name>.grammar]`](#toolnamegrammar). |
 | `[[agent.ingress]]` | list of tables | `[agent]` only. Where callers reach the agent's servers, one entry per port. See [`[[agent.ingress]]`](#agentingress). |
 
 The box adds the runtime minimum to every process; see
 [the runtime minimum](../design/containment.md#the-runtime-minimum).
+
+Every box raises its own open-file limit as far as the system allows, because its egress gateway
+holds file descriptors for each connection in flight. The agent, every tool, and every stdio MCP
+server start with the open-file limit the box started with.
 
 The program is a full path or a bare name. A bare name uses `env.PATH` when set.
 Otherwise, Box uses the operator's `PATH`, or `/usr/bin:/bin` if it is absent. In the Shell, the last
@@ -478,6 +483,55 @@ A record with any selected process requires version 35.
 For rollback, remove the key from every process table, then follow the
 [rollback steps](native-filesystem-policy.md#stored-configuration-and-rollback).
 Older builds do not recognize the key, even when its value is `false`.
+
+### Mach services
+
+On macOS, a tool or local MCP server's sandbox refuses every Mach service registration and lookup
+that Box does not add itself. A program that hands Mach ports between its own processes, such as
+Chromium, aborts when that refusal reaches it. The `mach` table names the services one
+`[tool.<name>]` or stdio `[mcp.<name>]` may use:
+
+```toml
+[mcp.playwright.mach]
+register = ["org.chromium.Chromium.MachPortRendezvousServer.*"]
+lookup   = ["org.chromium.Chromium.MachPortRendezvousServer.*"]
+```
+
+| Key | Type | Meaning |
+|---|---|---|
+| `register` | string array | Services the process may register, so other processes can look them up. |
+| `lookup` | string array | Services the process may look up. |
+
+An entry with a trailing `*` matches every name that starts with the rest of it; any other entry
+matches one exact name. A grant reaches only the table that names it and that table's descendants;
+`[agent]` refuses the table with ``invalid `[agent]` table: `mach` is refused on `[agent]`: ...``, and so does a remote `http` `[mcp.<name>]`. Linux accepts the table and
+ignores it.
+
+Box refuses an entry that is a bare `*`, holds a `*` anywhere but the end, or holds a character
+other than an ASCII letter, a digit, `.`, `-`, or `_`. It refuses a prefix with fewer than two
+segments before the `*`, such as `org.*`. It also refuses any entry that could match a
+`com.apple.` service, in any letter case, because Apple's services can reach the clipboard or the
+keychain, or open apps outside the box. Each refusal names the table and the entry:
+``invalid `[tool.<name>]` table: `mach`: containment config validation failed: Mach service "<entry>" is refused: <reason>``.
+
+A granted lookup reaches whichever process registered that name, inside the box or not, and no
+policy decision covers the messages it sends. A granted register lets the process take any name it
+matches before a host process does, so a host program that uses the same names, such as a browser
+outside the box, can fail to start while the box runs. Name only the services the program itself
+uses, and keep each `register` entry as narrow as the program allows.
+
+On macOS, the startup disclosure lists each table's names before the agent starts. A stdio MCP server
+that has not started yet gets the same list.
+
+```text
+strands-box: note[B0215]: [mcp.playwright] Mach services:
+  register    org.chromium.Chromium.MachPortRendezvousServer.*
+  lookup      org.chromium.Chromium.MachPortRendezvousServer.*
+```
+
+A record with any `mach` table requires version 44. For rollback, remove the table from every
+process, then follow the
+[rollback steps](native-filesystem-policy.md#stored-configuration-and-rollback).
 
 ### Executable memory
 
@@ -613,10 +667,10 @@ On Linux, the box starts no listener's relay until the agent's sandbox reports t
 a caller that arrives earlier waits in the listen queue. A sandbox that does not report ready within
 60 seconds refuses the run.
 
-The box raises its own open-file limit as far as the system allows, and holds at most an eighth of
-it in callers at once, split evenly across the listeners; a further caller waits until one closes. The agent and every tool start with
-the open-file limit the box started with. When nothing accepts on `workload_port`, the box closes each caller and prints
-one line until a caller is served again.
+The box holds at most an eighth of [its own raised open-file limit](#agent-and-toolname) in callers
+at once, split evenly across the listeners. A further caller waits until one closes. When nothing
+accepts on `workload_port`, the box closes each caller and prints one line until a caller is served
+again.
 
 ## `[agent.filesystem]` and `[tool.<name>.filesystem]`
 
@@ -1325,11 +1379,7 @@ Each of these stops the box before the workload starts:
   strands-box: error[B0104]: `[egress.github] secret.ref` names a secret that the secret source `op` (/opt/homebrew/bin/op) did not return, so the box does not start
   ```
 
-  Sign in to the vault or correct the reference, then start the box again. When the entry is a
-  `[telemetry.<name>]` target and the run is the first one of a new box directory, also remove
-  the box directory before you start the box again. Box stores the box record before it reads
-  that secret, so the next run otherwise stops and says that
-  [the history is absent](policy.md#a-reused-box-whose-history-and-record-disagree).
+  Sign in to the vault or correct the reference, then start the box again.
 - A write grant covers the program, a symbolic link on the way to it, or a folder that holds
   one of them: ``this write grant can change
   [secret-source.op] command /opt/homebrew/Caskroom/1password-cli/2.42.0/op or its path. Keep the
@@ -1451,6 +1501,7 @@ read = ["~/.local/share/uv/tools/mcp-server-fetch", "~/.local/share/uv/python"]
 | `network.contain_egress` | bool | For `stdio`: `true` by default. `false` gives this one server direct network access, with no gateway, no policy decision per request, and no credential injection. |
 | `native-filesystem-policy` | boolean | For `stdio`: override the global experimental filesystem policy setting. Remote `http` entries refuse this field. See [workload selection](native-filesystem-policy.md#select-workloads). |
 | `file-watching` | boolean | For `stdio`: `false` by default. Permit macOS FSEvents with the [limitations](#file-watching). Linux ignores this setting. Remote `http` entries refuse this field. |
+| `mach` | table | For `stdio`: empty by default. The macOS Mach services the server may register and look up. See [Mach services](#mach-services). Linux ignores this setting. Remote `http` entries refuse this field. |
 | `destinations` | string array | For `http`: the hosts the server answers on. |
 | `secret.ref` | string | For `http`: the credential the gateway attaches on the way out. |
 | `secret.type` | string | For `http`, with a `credsd://` reference: `aws` or `token`, as on [`[egress.<name>]`](#egressname). |

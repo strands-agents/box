@@ -559,6 +559,7 @@ Read the complete declaration before changing an option or its constraints in a 
 | `values` | Allowed values |
 | `program` | For `type = "program"`, the executable name to discover; cannot be combined with `default` |
 | `search` | With `program`, ordered search folders; defaults to `PATH`. Entries may contain placeholders or `*`; `{ env = "PATH" }` expands the host's search path. Version matches are tried newest first. |
+| `installation` | With `program`, `["npm"]`: an npm global launcher resolves to the native program its platform package names. Grants nothing by itself. |
 | `warning` | What choosing a value permits. Creation shows it with the input's question and saves the answer even when it is the default. Cannot combine with `from` or program discovery. |
 
 The value precedence is the profile's option, then a nonempty `from` variable (with `key`, a
@@ -707,6 +708,9 @@ read_file = [
 
 The only entry keys are required `path`, optional `optional` (default `false`), and `when`.
 An optional missing path or broken link is dropped.
+A `read_file` or `write_file` entry for an existing file inside a folder that the same table's
+`read` or `write` names is dropped too, unless the file is a link that points outside that
+folder. The folder entry covers the file, and a `deny` entry still refuses it.
 
 ### Conditions
 

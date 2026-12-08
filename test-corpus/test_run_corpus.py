@@ -1,4 +1,5 @@
 """Unit tests for run_corpus.py. They start no box: python3 -m unittest discover -s test-corpus"""
+import base64
 import json
 import os
 import re
@@ -14,6 +15,7 @@ from unittest import mock
 
 import bench
 import run_corpus as rc
+import scrub
 
 with open(rc.GRID, "rb") as f:
     CELLS = tomllib.load(f)["cell"]
@@ -666,6 +668,26 @@ class Runner(unittest.TestCase):
         [run] = [call for call in self.calls() if call[0] == "run"]
         self.assertEqual(run[1], rc.CELL_PROFILE)
 
+    def test_an_encoded_or_split_secret_never_reaches_an_uploaded_file(self):
+        programs = self.programs({"gh": ""})
+        secrets = {"GH_TOKEN": "ghs_secret123", "GIT_GITHUB": "x-access-token:ghs_secret123"}
+        encoded = base64.b64encode(b"ghs_secret123").decode()
+        self.run_corpus("--layer", "scripted", "--ids", "EV-01", "--fail-on", "none", path=programs,
+                        env=dict(secrets, STUB_SAY=f"b64 {encoded}"))
+        self.assertNotIn(encoded.rstrip("="), (self.root / "out" / "EV-01.log").read_text())
+        self.run_corpus("--layer", "scripted", "--ids", "EV-01", "--fail-on", "none", path=programs,
+                        env=dict(secrets, STUB_SAY="split ghs_sec\nret123"))
+        self.assertEqual((self.root / "out" / "EV-01.log").read_text(), scrub.WITHHELD)
+
+    def test_the_console_holds_no_encoded_secret_because_bench_cells_uploads_it(self):
+        programs = self.programs({"gh": ""})
+        encoded = base64.b64encode(b"ghs_secret123").decode().rstrip("=")
+        result = self.run_corpus("--layer", "scripted", "--ids", "EV-01", "--fail-on", "none", path=programs,
+                                 env={"GH_TOKEN": "ghs_secret123", "GIT_GITHUB": "x-access-token:ghs_secret123",
+                                      "STUB_DENY": f"fs:write ~/{encoded}"})
+        self.assertIn("draft record:", result.stdout)
+        self.assertNotIn(encoded, result.stdout + result.stderr)
+
     def test_a_cell_whose_env_var_is_unset_is_skip_and_starts_no_box(self):
         programs = self.programs({"gh": ""})
         result = self.run_corpus("--layer", "scripted", "--ids", "EV-01", "--no-skip", path=programs,
@@ -1114,6 +1136,38 @@ class SandboxRefusals(unittest.TestCase):
     def test_a_box_config_refusal_counts(self):
         log = 'strands-box: error: `[tool.uvx]` filesystem entry "x" is refused: ...\n'
         self.assertEqual(len(rc.sandbox_refusals(log)), 1)
+
+    def test_a_coded_config_refusal_counts(self):
+        log = 'strands-box: error[B0102]: `[tool.uvx]` filesystem entry "x" is refused: ...\n'
+        self.assertEqual(len(rc.sandbox_refusals(log)), 1)
+
+    def test_an_alias_or_trampoline_refusal_counts(self):
+        for line in ("strands-box-sock-alias: error[H0302]: curl: Operation not permitted",
+                     "strands-box-contain-trampoline: error[H0401]: apply sandbox: Operation not permitted"):
+            with self.subTest(line=line):
+                self.assertEqual(rc.sandbox_refusals(line + "\n"), [line])
+
+    def test_a_coded_startup_note_does_not_count(self):
+        log = ("strands-box: note[B0201]: [agent] runs /bin/bash with no policy decision over these paths:\n"
+               "strands-box: warning[B0212]: [tool.x] write grant reaches its program\n")
+        self.assertEqual(rc.sandbox_refusals(log), [])
+
+    def test_a_coded_or_uncoded_startup_error_stops_the_run(self):
+        for line, stopped in (("strands-box: error[B0103]: policy load failed: x", True),
+                              ("strands-box: error: internal failure", True),
+                              ("box: error: no profile named x", True),
+                              ("strands-box: note[B0201]: [agent] runs /bin/bash", False),
+                              ("strands-box-sock-alias: error[H0301]: no ordinary executable for \"rg\"", False),
+                              ("strands-box-contain-trampoline: error[H0401]: apply sandbox: x", False),
+                              ("npm error: ENOENT", False)):
+            with self.subTest(line=line):
+                self.assertEqual(rc.startup_error("ok\n" + line + "\n"), line if stopped else "")
+
+    def test_the_error_reason_names_a_coded_line(self):
+        log = "npm notice\nstrands-box: error[B0102]: `[tool.python3]` filesystem entry \"/usr\" is refused\n"
+        self.assertEqual(rc.first_error(log), 'strands-box: error[B0102]: `[tool.python3]` filesystem entry "/usr" is refused')
+        self.assertEqual(rc.first_error("x\nnpm ERR! error: ENOENT\n"), "npm ERR! error: ENOENT")
+        self.assertEqual(rc.first_error("all good\n"), "")
 
     def test_the_agents_own_prose_does_not_count(self):
         # The agent narrating a refusal is not a box-authored line; the verdict must not read it.

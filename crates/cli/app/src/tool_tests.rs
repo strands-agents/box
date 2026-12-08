@@ -403,6 +403,7 @@ mod installation_grants {
                     box_dir: &box_dir,
                     storage: &storage,
                     os: "macos",
+                    arch: "aarch64",
                     tool_cache: None,
                     packs: None,
                 },
@@ -947,8 +948,39 @@ fn a_tool_keeps_a_read_file_link_and_resolves_other_grants() {
         let write = strings(&app["filesystem"]["write"]);
         assert!(write.contains(&text(&writable)), "{app}");
         assert!(!write.contains(&text(&readable.join("writable"))), "{app}");
-        assert_eq!(strings(&app["filesystem"]["write_file"]), [text(&state)]);
+        assert!(app["filesystem"].get("write_file").is_none(), "{app}");
     }
+}
+
+#[test]
+fn a_tool_file_entry_inside_its_read_folder_is_dropped() {
+    let host = FakeHost::new();
+    let trees = Trees::new();
+    binary(&trees.path("app/bin/app"));
+    let folder = trees.folder("data");
+    let inside = folder.join("inside.json");
+    write(&inside, "{}");
+    let outside = trees.path("other/outside.json");
+    write(&outside, "{}");
+    pack(
+        &host,
+        "app",
+        &format!(
+            "[tool.app]\nprogram = \"app\"\n[tool.app.filesystem]\n\
+             read = [{folder:?}]\nread_file = [{inside:?}, {outside:?}]"
+        ),
+    );
+    let generated = trial(&host, &[&trees.path("app/bin")])
+        .with("app")
+        .tools(Vec::<String>::new())
+        .generate()
+        .expect("a configuration");
+    let app = tool(&generated, "app");
+    assert_eq!(
+        strings(&app["filesystem"]["read_file"]),
+        [text(&outside)],
+        "{app}"
+    );
 }
 
 #[test]

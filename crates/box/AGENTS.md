@@ -36,8 +36,8 @@ Read [configuration](../../docs/user/config.md) for the surface, and the relevan
 - Check secret-source programs and protected paths before committing a new box record or running a
   source. Fetch telemetry secrets before opening telemetry, then route secrets after secret-free
   preflights. Consume `RouteSecrets` to open vaults and close declared sources; do not add another
-  backend or a way around those steps. A first-run telemetry fetch failure can still leave a record
-  with no history and require removing that box directory.
+  backend or a way around those steps.
+- Add no step to `commit_record_and_open_history` in `command/run.rs`. It stores the record and, on a first run, opens the policy history. A refusal between the two leaves a box directory that no later run accepts (`a_first_run_that_an_unset_telemetry_secret_stops_leaves_a_box_directory_that_starts`). A box that has a history opens it after the collector (`a_later_run_that_stops_before_the_collector_leaves_the_history_as_it_was`).
 - Protect every symbolic link on the route to a secret-source program. Protecting only the final
   inode lets the workload redirect the next run. Interpreter arguments and files a source loads
   itself are outside that protection; do not claim the whole command is pinned.

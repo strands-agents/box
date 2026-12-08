@@ -93,6 +93,12 @@ A rename is three or four decisions: `fs:read` and `fs:move` on the source, `fs:
 destination, and `fs:delete` on the destination when it exists (`remove_dir` for a directory,
 `remove_file` otherwise). All of them must permit. A denial names the path it refused.
 
+A rename that fails records `::error` for each of its decisions, the source's `fs:read` and `fs:move`
+as well as the destination's, so a rule can key on a failed probe of the source.
+
+A completed rename records its `fs:move::response` on the destination only. To watch a file by its
+original path, key the rule on that path's `fs:move::request`, which also records denied attempts.
+
 `fs:other` is reserved: the box raises it for no operation. A rule that names `fs:other` must also
 name a raised action, as `action in [Box::Action::"fs:read", Box::Action::"fs:other"]`. A rule that
 names only `fs:other` refuses to load.
@@ -248,6 +254,9 @@ tool grammar, and `events.dwschema`, with what a `when temporal` clause observes
 than a letter, a digit, or `_` changed to `_`. A leading digit gets a `_` prefix. Server `demo-mcp`
 and tool `lookup` give `demo_mcp::Action::"lookup"`.
 
+See [generated argument types](../mcp-policy.md#step-3-find-the-tool-and-argument-names) for object
+fields, free-form arguments, and schema refusals.
+
 A `tools/call` is two decisions: `mcp:call` first, then the tool's generated action when one exists.
 A per-tool `forbid` refuses the call. When no per-tool rule matches, the `mcp:call` verdict stands.
 
@@ -287,7 +296,7 @@ Each other action also carries one field for each of its options and operands, n
 
 | The option or operand | Type |
 |---|---|
-| An option with no `value` | Bool |
+| An option with no `value`, or with `value = "boolean"` | Bool |
 | An option with one value, or an operand `<name>` | String, and optional |
 | A `repeated` option, an option with `value = "many"`, or an operand `<name>...` | Set of String |
 
@@ -329,7 +338,7 @@ What each caller records as a response:
 | Action | Response recorded | `output` |
 |---|---|---|
 | `fs:*` | When the operation ends. A `test -e`, `test -L`, or `test -r` in the Shell, or an `os.stat()`, `Path.exists()`, `Path.is_file()`, `Path.is_dir()`, or `Path.is_symlink()` in Python, that got an answer is a response even when the answer is "no": for example, a missing file in an existing folder. A check of a path inside the reachable paths that can't be resolved, such as one under a missing folder or under a folder the operating system won't let Box search, is also a response, although the reachable paths check refuses it. This holds only when the path has no `.` or `..` component, crosses no symbolic link, and isn't in Box's own state. Any other check that Box itself refuses is an error: the reach floor refuses it, or a guard refuses it because a path changed during the check. | `result`, spelled `Box::FsResponseResult::"<value>"`: `completed`, `descriptor_issued`, or `indeterminate` |
-| `net:connect` | When the connect attempt ends | none |
+| `net:connect` | When the connect attempt ends. A permitted host that the gateway can't resolve records an error with no `ip4` or `ip6`, the same as a connect that doesn't open, and its decision is the permit, not a denial | none |
 | `http:request` | When the upstream response completes, fails, or reaches its deadline, once per exchange | `status`: the upstream's reply status, when received |
 | `shell:exec`, `shell:spawn` | When the command ends | `status`: the exit status. When a signal ends the command, `status` is `128` plus the signal number. |
 | A tool grammar action, `Tool::<name>::Action::"<action>"` | When a program the Shell started ends | `status`, as on `shell:spawn` |
@@ -338,6 +347,8 @@ What each caller records as a response:
 
 In the Shell, a content write (a redirect, `tee`, or `cp`) records `descriptor_issued` when it
 opens the file, and nothing when it finishes. A time change from `touch` records `completed`.
+In Python, `open()` in a mode that writes or appends records `descriptor_issued` too, and `"w"`
+empties the file at that point. Each write on the handle then records `completed`.
 
 An MCP outcome is always a response, so Box never records `mcp:call::error` or a per-tool
 `::error`. The load refuses a `when temporal` clause that names one, because it could never match.

@@ -92,6 +92,13 @@ pub enum Outcome<'a> {
         /// `error` event.
         connected: bool,
     },
+    /// A permitted host failed to resolve, so no socket opened (`net:connect::error`, no address).
+    Unresolved {
+        /// The logical destination host.
+        host: &'a str,
+        /// The logical destination port.
+        port: u16,
+    },
     /// One HTTP exchange ended (`http:request::response`), at reply time or when no reply came.
     Http {
         /// The logical destination host.
@@ -177,6 +184,8 @@ pub struct PendingToolResponse {
     pub(crate) request_id: crate::RequestId,
     pub(crate) identity: crate::schema::ActionIdentity,
     pub(crate) input: dogwood_language::Value,
+    /// The request-selected schema, retained while another source may become active.
+    pub(crate) output_schema: std::sync::Arc<crate::mcp_input::ToolInputs>,
 }
 
 impl std::fmt::Debug for PendingToolResponse {

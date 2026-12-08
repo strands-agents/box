@@ -18,4 +18,5 @@ mod playwright;
 mod pnpm;
 mod pnpx;
 mod rg;
+mod stash;
 mod uvx;

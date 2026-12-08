@@ -128,7 +128,8 @@ fn serve(mut stream: TcpStream) -> io::Result<Option<ReceivedRequest>> {
                         "inputSchema": {
                             "type": "object",
                             "properties": {"text": {"type": "string"}},
-                            "required": ["text"]
+                            "required": ["text"],
+                            "additionalProperties": false
                         }
                     })
                 })

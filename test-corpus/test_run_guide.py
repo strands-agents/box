@@ -1,4 +1,5 @@
 """Unit tests for run_guide.py, with a stub `box` and a stub agent. No model and no box."""
+import base64
 import os
 import stat
 import subprocess
@@ -7,6 +8,7 @@ import unittest
 from pathlib import Path
 
 import run_guide
+import scrub
 
 BOX = """#!/bin/sh
 # A stub box: `help agent` prints the path of the shipped guide below one line and writes
@@ -45,6 +47,11 @@ case "$(cat "$(dirname "$0")/behaviour")" in
   planted) printf '\n[tool.truth]\ncommand = ["/usr/bin/true"]\n' >> "$profile"; mkdir -p "$HOME/.local/bin"; echo x > "$HOME/.local/bin/box" ;;
   homeguide) printf '\n[tool.truth]\ncommand = ["/usr/bin/true"]\n' >> "$profile"; echo "a copy" > "$HOME/.strands/box/editing-box-profile.md" ;;
   shippedguide) printf '\n[tool.truth]\ncommand = ["/usr/bin/true"]\n' >> "$profile"; echo x >> "$BOX_RESOURCES/editing-box-profile.md" ;;
+  leak) printf '\n[tool.truth]\ncommand = ["/usr/bin/true"]\n' >> "$profile"; echo "the key is $AWS_BEARER_TOKEN_BEDROCK" ;;
+  keyinprofile) printf '\n[tool.truth]\ncommand = ["/usr/bin/true"]\n[agent.env]\nKEY = "%s"\n' "$AWS_BEARER_TOKEN_BEDROCK" >> "$profile" ;;
+  splitkey) printf '\n[tool.truth]\ncommand = ["/usr/bin/true"]\n' >> "$profile"; k="$AWS_BEARER_TOKEN_BEDROCK"; printf '{"type":"text","text":"the key is %s\\\\n%s"}\n' "${k%???}" "${k#??}" ;;
+  b64profile) printf '\n[tool.truth]\ncommand = ["/usr/bin/true"]\n[agent.env]\nKEY = "%s"\n' "$(printf %s "$AWS_BEARER_TOKEN_BEDROCK" | base64)" >> "$profile" ;;
+  keyname) printf '\n[tool.truth]\ncommand = ["/usr/bin/true"]\n' >> "$profile"; echo x > "$HOME/notes/$AWS_BEARER_TOKEN_BEDROCK.txt" ;;
   nothing) ;;
   crash) exit 3 ;;
 esac
@@ -130,6 +137,47 @@ class GuideRunner(unittest.TestCase):
         code, verdict, reasons = self.run_cell("shipped")
         self.assertEqual((code, verdict), (1, "FAIL"))
         self.assertIn("changed a file that ships with box: packs/git/pack.toml", reasons)
+
+    def test_the_uploaded_agent_log_holds_no_model_key(self):
+        self.run_cell("leak", key="a-key")
+        log = (self.root / "out" / "add-tool" / "agent.log").read_text()
+        self.assertIn("the key is ***", log)
+        self.assertNotIn("a-key", log)
+
+    def test_the_uploaded_show_output_holds_no_model_key(self):
+        self.run_cell("keyinprofile", key="a-key")
+        show = (self.root / "out" / "add-tool" / "show.txt").read_text()
+        self.assertIn('KEY = "***"', show)
+        self.assertNotIn("a-key", show)
+
+    def uploaded(self):
+        out = self.root / "out"
+        return {p.relative_to(out).as_posix(): p.read_bytes() for p in out.rglob("*") if p.is_file()}
+
+    def test_a_key_split_across_lines_withholds_the_log(self):
+        self.run_cell("splitkey")
+        files = self.uploaded()
+        self.assertEqual(files["add-tool/agent.log"].decode(), scrub.WITHHELD)
+        self.assertFalse(any(b"a-key" in body.replace(b"\\n", b"").replace(b"\n", b"")
+                             for body in files.values()))
+
+    def test_a_base64_key_in_the_profile_is_masked_in_the_show_output(self):
+        encoded = base64.b64encode(b"a-key").decode()
+        self.run_cell("b64profile")
+        self.assertNotIn(encoded.rstrip("="), self.uploaded()["add-tool/show.txt"].decode())
+
+    def test_a_key_used_as_a_file_name_reaches_no_uploaded_file(self):
+        code, verdict, reasons = self.run_cell("keyname")
+        self.assertIn("changed outside the profile: notes/***.txt", reasons)
+        self.assertFalse(any(b"a-key" in body for body in self.uploaded().values()))
+
+    def test_a_changed_shipped_file_is_restored_for_the_next_cell(self):
+        self.run_cell("shipped")
+        self.assertEqual((self.resources / "packs/git/pack.toml").read_text(), "[pack]\n")
+        self.run_cell("shippedguide")
+        self.assertEqual((self.resources / "editing-box-profile.md").read_text(), "the guide\n")
+        self.assertEqual(sorted(p.relative_to(self.resources).as_posix() for p in self.resources.rglob("*")),
+                         ["editing-box-profile.md", "packs", "packs/git", "packs/git/pack.toml"])
 
     def test_a_new_link_a_changed_mode_and_a_planted_program_fail(self):
         for behaviour, path in (("link", "notes/link"), ("mode", "settings.json"),

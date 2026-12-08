@@ -335,9 +335,42 @@ changed to `_`, so `my-server` becomes `my_server`. Each tool becomes one action
 server spells it. Box simplifies argument types so a rule compares plain values. A JSON `integer` becomes `Long`,
 and an optional argument becomes an optional field. The rule therefore tests `has perPage` first.
 
+An open object becomes a record of its declared properties. Before the per-tool check, Box removes
+permitted extra fields from the policy input, including inside arrays and union members. The
+generated schema marks open records with `@box_open_record("true")`, so objects with
+`additionalProperties: false` still reject extra fields. Declared fields retain their required
+status and types.
+Before selecting an open object union member with declared properties, Box requires a nonempty
+value to contain at least one of them. Otherwise projection would turn an unrelated object into an
+empty match and make policy see a union member that the value does not match. Empty objects still
+match members with no required fields, and free-form members still accept any object.
+Array members apply this check to their elements through each array wrapper. Once a declared field
+selects an object member, its nested open records use the ordinary projection.
+An argument schema that combines `additionalProperties: false` with a reference or union without a
+`type` field is refused during generation because the generator cannot preserve that combination.
+The generator reads only root properties, so Box refuses root `anyOf` and `oneOf` alternatives
+that introduce fields absent from the root's declarations. It preserves a root with nonempty
+`properties` and no `$ref` when each alternative only uses `required`, `minProperties`,
+`maxProperties`, `type`, `const`, `enum`, or `not` over those constraints, plus `title`, `description`,
+and `$comment`. An alternative's `properties` may constrain fields already declared at the same
+path. Below the root, Box trusts those declarations only in explicit `type: "object"` schemas
+without `$ref`; references and unknown types can hide sibling properties from the generator.
+Other alternative keywords are refused. These alternatives add no fields to discard; their
+constraints are not evaluated by Box. Root unions with `$ref` remain refused because reference
+normalization can erase the root properties.
+
+The server receives the original arguments. Policy and per-tool history see only the declared
+fields, so a rule cannot restrict arbitrary keys inside a free-form object. A rule can still
+restrict declared sibling fields or test whether the object is present. Generated input objects are
+records, so policies that use entity tag operations on these arguments fail validation.
+
 During staging, Box adds the schema to the policy engine and validates the policy against it.
 The engine then loads and enforces the rule above. A later list that changes the
-tools replaces them, and a list that does not change them commits nothing. Box writes no schema file, so each run learns the tools again. To read a server's action names and argument types before
+tools replaces that source's accepted list, and an unchanged list commits nothing. For HTTP,
+a source consists of the request address and MCP session. Each call uses that source's generated
+schema. Box selects a validated request schema and checks the call under the same policy lock.
+Selecting another unchanged catalog does not reinstall the policy or write a schema record.
+All sources share one policy history. Box writes no separate schema file, so each run learns the tools again. To read a server's action names and argument types before
 writing a rule, run `strands-box policy generate-schema`, which does the same generation offline.
 
 For the pages, the limits, and what happens when a server lists again, see [how Box discovers MCP

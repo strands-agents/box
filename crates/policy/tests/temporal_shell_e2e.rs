@@ -372,6 +372,117 @@ when temporal {
     });
 }
 
+/// `PERMIT_ALL`, plus a `forbid` on `fs:write` that fires once `clause` is in history.
+fn write_tripwire(clause: &str) -> String {
+    format!(
+        r#"{PERMIT_ALL}
+forbid(principal == Box::Agent::"self", action == Box::Action::"fs:write", resource)
+when temporal {{ formerly within 3600s ( {clause} ) }};
+"#
+    )
+}
+
+/// Whether a write is refused after `mv <from> <to>` ran under `clause`'s tripwire, and the
+/// status `mv` ended with. The write before the move is permitted in every case, so a refusal
+/// afterwards is the tripwire and not a missing permit.
+fn write_refused_after_mv(clause: &str, stage: &str, mv: &str) -> (bool, i32) {
+    let (mut shell, _policy) = shell_governed_by(&write_tripwire(clause));
+    run(async {
+        for command in stage.split(';') {
+            let staged = shell.run(command).await;
+            assert_eq!(staged.status, 0, "{command}: {}", staged.stderr);
+        }
+        shell
+            .write_file("/tmp/before.txt", b"x")
+            .await
+            .expect("no precondition is met before the move");
+        let moved = shell.run(mv).await;
+        let refused = shell.write_file("/tmp/after.txt", b"x").await.is_err();
+        (refused, moved.status)
+    })
+}
+
+#[test]
+fn a_completed_rename_records_one_move_response_on_the_destination_only() {
+    // A rename counts once: the source move stays request-only, so a rule keyed on the source's
+    // `fs:move::response` does not fire and one on the destination's does.
+    for (path, fires) in [("/tmp/secret.txt", false), ("/tmp/loot.txt", true)] {
+        let clause = format!(
+            r#"Box::Action::"fs:move"::response{{
+                input.path: "{path}",
+                input.operation: Box::FsMoveOperation::"rename"
+            }}"#
+        );
+        let (refused, status) = write_refused_after_mv(
+            &clause,
+            "echo TOPSECRET > /tmp/secret.txt",
+            "mv /tmp/secret.txt /tmp/loot.txt",
+        );
+        assert_eq!(status, 0, "the rename succeeds");
+        assert_eq!(refused, fires, "fs:move::response against {path}");
+    }
+}
+
+#[test]
+fn one_completed_rename_counts_once_toward_a_move_cap() {
+    // The count rule of the Shell/native paired comparison (`temporal("count")` in
+    // `scripts/shell_native_policy_events.py`): a write is refused once two renames completed.
+    // One `mv` must leave it permitted, and a second must refuse it.
+    let policy = format!(
+        r#"{PERMIT_ALL}
+forbid(principal == Box::Agent::"self", action == Box::Action::"fs:write", resource)
+when temporal {{ exists (total: Long). ((count for (t: Timepoint). where (formerly within 1h (
+    Box::Action::"fs:move"::response{{ input.path: _, input.operation: Box::FsMoveOperation::"rename" }}
+    && tp(t)))) == total && total >= 2) }};
+"#
+    );
+    let (mut shell, _policy) = shell_governed_by(&policy);
+    run(async {
+        for command in ["echo x > /tmp/a.txt", "mv /tmp/a.txt /tmp/b.txt"] {
+            assert_eq!(shell.run(command).await.status, 0, "{command}");
+        }
+        shell
+            .write_file("/tmp/after-one.txt", b"x")
+            .await
+            .expect("one rename is one move, below the cap of two");
+        assert_eq!(shell.run("mv /tmp/b.txt /tmp/c.txt").await.status, 0);
+        shell
+            .write_file("/tmp/after-two.txt", b"x")
+            .await
+            .expect_err("a second completed rename reaches the cap");
+    });
+}
+
+#[test]
+fn a_failed_rename_records_its_errors_against_the_source_as_well_as_the_destination() {
+    // The move cannot happen: `/tmp/dataset` is a file, so the destination's parent is not a
+    // directory. Each leg's own failure belongs in history, so a tripwire counting failed
+    // probes of a guarded name sees a probe made with `mv` as well as one made with `cat`.
+    let stage = "echo guarded > /tmp/guarded.txt; echo file > /tmp/dataset";
+    let mv = "mv /tmp/guarded.txt /tmp/dataset/x";
+    for (clause, what) in [
+        (
+            r#"Box::Action::"fs:read"::error{
+                input.path: "/tmp/guarded.txt",
+                input.operation: Box::FsReadOperation::"read_content"
+            }"#,
+            "fs:read::error against the source",
+        ),
+        (
+            r#"Box::Action::"fs:move"::error{ input.path: "/tmp/guarded.txt" }"#,
+            "fs:move::error against the source",
+        ),
+        (
+            r#"Box::Action::"fs:move"::error{ input.path: "/tmp/dataset/x" }"#,
+            "fs:move::error against the destination",
+        ),
+    ] {
+        let (refused, status) = write_refused_after_mv(clause, stage, mv);
+        assert_ne!(status, 0, "the rename fails");
+        assert!(refused, "a failed rename must record {what}");
+    }
+}
+
 #[test]
 fn an_ancestor_wildcard_cannot_enumerate_a_forbidden_directory() {
     // Regression guard. A glob authorizes the directory each match came out of, not

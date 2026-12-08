@@ -44,6 +44,8 @@ pub(crate) struct ShellActionSpec {
     pub(crate) options: BTreeMap<String, OptionSpec>,
     #[serde(default)]
     pub(crate) operands: BTreeMap<String, OperandSpec>,
+    #[serde(default)]
+    pub(crate) options_first: bool,
 }
 
 /// One `options.<name>` entry.
@@ -58,6 +60,10 @@ pub(crate) struct OptionSpec {
     pub(crate) repeated: bool,
     #[serde(default, deserialize_with = "one_or_many")]
     pub(crate) like: Vec<String>,
+    #[serde(default, deserialize_with = "one_or_many")]
+    pub(crate) not_like: Vec<String>,
+    #[serde(default)]
+    pub(crate) case: Option<CaseSpec>,
     #[serde(default)]
     pub(crate) adds: Vec<String>,
     #[serde(default)]
@@ -76,6 +82,10 @@ pub(crate) struct OptionSpec {
 pub(crate) struct OperandSpec {
     #[serde(default, deserialize_with = "one_or_many")]
     pub(crate) like: Vec<String>,
+    #[serde(default, deserialize_with = "one_or_many")]
+    pub(crate) not_like: Vec<String>,
+    #[serde(default)]
+    pub(crate) case: Option<CaseSpec>,
     #[serde(default)]
     pub(crate) adds: Vec<String>,
     #[serde(default)]
@@ -90,8 +100,10 @@ pub(crate) struct OperandSpec {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct WhenSpec {
-    #[serde(deserialize_with = "one_or_many")]
+    #[serde(default, deserialize_with = "one_or_many")]
     pub(crate) like: Vec<String>,
+    #[serde(default, deserialize_with = "one_or_many")]
+    pub(crate) not_like: Vec<String>,
     #[serde(default)]
     pub(crate) adds: Vec<String>,
     #[serde(default)]
@@ -120,5 +132,16 @@ pub(crate) enum ValueSpec {
     None,
     Required,
     Optional,
+    #[serde(rename = "optional-next")]
+    OptionalNext,
+    Boolean,
     Many,
+}
+
+/// Whether the patterns of an option or an operand match a value in any letter case.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum CaseSpec {
+    Sensitive,
+    Insensitive,
 }
