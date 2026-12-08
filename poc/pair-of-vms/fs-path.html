@@ -23,7 +23,6 @@
   main { flex: 1; width: 100%; padding: clamp(0.75rem, 2.5vw, 2rem); display: flex; flex-direction: column; gap: 0.75rem; }
   h1 { font-size: clamp(1.3rem, 1rem + 1.4vw, 2rem); margin: 0; }
   .sub { margin: 0; color: var(--mute); }
-  .sub code { font-family: var(--mono); font-size: 0.9em; color: var(--ink); }
   .bar { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; }
   [role="tablist"] { display: flex; flex-wrap: wrap; border: 1px solid var(--ink); }
   [role="tab"], .ctl { font: 600 0.88rem var(--mono); color: var(--ink); background: var(--paper); border: 0; padding: 0.5rem 0.8rem; cursor: pointer; }
@@ -35,6 +34,7 @@
   svg { width: 100%; height: auto; max-height: calc(100dvh - 12rem); }
   .caption { font: 1.05rem/1.4 var(--serif); min-height: 2.8em; margin: 0; }
   .caption b { font-family: var(--mono); font-size: 0.85em; margin-right: 0.4em; }
+  .caption code { font-family: var(--mono); font-size: 0.88em; }
   .verdict { font: 600 0.9rem var(--mono); }
   .verdict .bad { color: var(--red); }
 
@@ -66,13 +66,15 @@
 <body>
 <main>
   <h1>How requests move through the pair of VMs</h1>
-  <p class="sub">The prototype on one host: Claude Code in one libkrun VM, Box in another. Dashed red = new in this prototype.</p>
+  <p class="sub">The prototype on one host: Claude Code in one libkrun VM, Box in another. The VMs, guest kernels, VMMs and vsock stay put; each tab shows only the parts that request uses. Dashed red = new in this prototype.</p>
 
   <div class="bar">
     <div role="tablist" aria-label="Request">
       <button role="tab" aria-controls="fs" aria-selected="true">file syscall</button>
       <button role="tab" aria-controls="shell" aria-selected="false" tabindex="-1">shell command</button>
+      <button role="tab" aria-controls="tool" aria-selected="false" tabindex="-1">tool (git)</button>
       <button role="tab" aria-controls="net" aria-selected="false" tabindex="-1">network call</button>
+      <button role="tab" aria-controls="mcp" aria-selected="false" tabindex="-1">MCP stdio</button>
       <button role="tab" aria-controls="sym" aria-selected="false" tabindex="-1">symlink</button>
     </div>
     <button class="ctl" type="button" data-act="prev">◀</button>
@@ -87,59 +89,111 @@
       <marker id="ahr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--red)"></path></marker>
     </defs>
 
-    <!-- ===== Agent VM ===== -->
+    <!-- ===== Fixed frame ===== -->
     <rect class="vm" x="30" y="20" width="430" height="420" rx="6"></rect>
     <text class="lbl" x="48" y="46">Agent VM</text>
     <rect class="box" x="60" y="64" width="370" height="60" rx="4"></rect>
-    <text class="lbl" x="80" y="90">Claude Code</text><text class="small" x="80" y="110">Read · Edit · Bash · model calls</text>
+    <text class="lbl" x="80" y="90">Claude Code</text><text class="small" x="80" y="110">Read · Edit · Bash · MCP · model calls</text>
     <rect class="box" x="60" y="296" width="370" height="84" rx="4"></rect>
-    <text class="lbl" x="80" y="324">Guest kernel</text>
-    <text class="small" x="80" y="346">~/work = virtio-fs mount</text><text class="small" x="80" y="364">vsock</text>
+    <text class="lbl" x="80" y="324">Guest kernel</text><text class="small" x="80" y="364">vsock</text>
 
-    <!-- ===== Trusted VM ===== -->
     <rect class="vm" x="540" y="20" width="430" height="420" rx="6"></rect>
     <text class="lbl" x="558" y="46">TCB VM</text>
-    <g data-show="fs shell net">
-      <rect class="box" x="570" y="64" width="370" height="60" rx="4"></rect>
-      <text class="lbl" x="590" y="90">Box policy engine</text><text class="small" x="590" y="110">Dogwood · one history · decision log</text>
-    </g>
-    <g data-show="sym">
-      <rect class="box" x="570" y="64" width="190" height="60" rx="4"/>
-      <text class="lbl" x="586" y="90">Reach floor</text><text class="small" x="586" y="110">real path?</text>
-      <rect class="box" x="780" y="64" width="160" height="60" rx="4"/>
-      <text class="lbl" x="796" y="90">Policy</text><text class="small" x="796" y="110">Dogwood</text>
-    </g>
-    <rect class="box" x="570" y="170" width="110" height="64" rx="4"></rect>
-    <text class="lbl s" x="584" y="198">Shell</text><text class="small" x="584" y="218">Box's bash</text>
-    <rect class="box" x="700" y="170" width="110" height="64" rx="4"></rect>
-    <text class="lbl s" x="714" y="198">Gateway</text><text class="small" x="714" y="218">real creds</text>
-    <rect class="box new" x="830" y="170" width="110" height="64" rx="4"></rect>
-    <text class="lbl s" x="844" y="198">vmfs</text><text class="small" x="844" y="218">FUSE → fd</text><text class="newtag" x="934" y="184">new</text>
     <rect class="box" x="570" y="296" width="175" height="84" rx="4"></rect>
-    <text class="lbl" x="586" y="324">Guest kernel</text><text class="small" x="586" y="346">vsock · virtio-net</text>
-    <rect class="box" x="765" y="296" width="175" height="84" rx="4"></rect>
-    <text class="lbl" x="781" y="324">Workspace</text><text class="small" x="781" y="346" data-show="fs shell net">~/work</text>
-    <g data-show="sym">
-      <text class="tiny" x="779" y="346">node_modules/.bin/jest</text>
-      <text class="tiny" x="779" y="364">  → ../jest/bin/jest.js</text>
-    </g>
+    <text class="lbl" x="586" y="324">Guest kernel</text><text class="small" x="586" y="346">vsock</text>
 
-    <!-- ===== Host ===== -->
     <rect class="host" x="30" y="470" width="940" height="200" rx="6"></rect>
     <text class="lbl" x="410" y="494">Host</text><text class="small" x="458" y="494">thin · copies bytes</text>
     <rect class="vmm" x="60" y="505" width="330" height="140" rx="4"></rect>
     <text class="lbl s" x="76" y="530">Agent VMM</text><text class="small" x="182" y="530">libkrun</text>
-    <rect class="box new" x="75" y="560" width="175" height="70" rx="4"></rect>
-    <text class="lbl s" x="89" y="588">virtio-fs</text><text class="lbl s" x="89" y="606">forwarder</text><text class="newtag" x="244" y="574">new</text>
     <rect class="box" x="265" y="560" width="110" height="70" rx="4"></rect>
     <text class="lbl s" x="281" y="600">vsock</text>
     <rect class="box" x="410" y="560" width="180" height="70" rx="4"></rect>
-    <text class="lbl s" x="426" y="588">Unix sockets</text><text class="small" x="426" y="610">/tmp/pair/*.sock</text>
+    <text class="lbl s" x="426" y="588">Unix sockets</text><text class="small" x="426" y="610">one per port</text>
     <rect class="vmm" x="610" y="505" width="230" height="140" rx="4"></rect>
-    <text class="lbl s" x="626" y="530">TCB VMM</text><text class="small" x="744" y="530">libkrun</text>
+    <text class="lbl s" x="735" y="530">TCB VMM</text><text class="small" x="735" y="547">libkrun</text>
     <rect class="box" x="625" y="560" width="95" height="70" rx="4"></rect>
     <text class="lbl s" x="641" y="600">vsock</text>
-    <text class="small" x="907" y="718" style="text-anchor:middle;fill:var(--ink)">internet · Bedrock</text>
+
+    <!-- ===== Per-scene components ===== -->
+    <!-- Policy engine (one engine, one history) -->
+    <g data-show="fs shell tool net mcp">
+      <rect class="box" x="570" y="64" width="370" height="60" rx="4"></rect>
+      <text class="lbl" x="590" y="90">Box policy engine</text><text class="small" x="590" y="110">Dogwood · one history · decision log</text>
+    </g>
+    <g data-show="sym">
+      <rect class="box" x="570" y="64" width="190" height="60" rx="4"></rect>
+      <text class="lbl" x="586" y="90">Reach floor</text><text class="small" x="586" y="110">identity check</text>
+      <rect class="box" x="780" y="64" width="160" height="60" rx="4"></rect>
+      <text class="lbl" x="796" y="90">Policy</text><text class="small" x="796" y="110">Dogwood</text>
+    </g>
+
+    <!-- Agent VM, middle row -->
+    <g data-show="shell tool">
+      <rect class="box" x="60" y="170" width="100" height="64" rx="4"></rect>
+      <text class="lbl s" x="72" y="198">bash</text><text class="small" x="72" y="218">Box alias</text>
+    </g>
+    <g data-show="mcp">
+      <rect class="box" x="60" y="170" width="100" height="64" rx="4"></rect>
+      <text class="lbl s" x="72" y="198">fetch</text><text class="small" x="72" y="218">Box alias</text>
+    </g>
+    <g data-show="tool">
+      <rect class="box new" x="180" y="170" width="115" height="64" rx="4"></rect>
+      <text class="lbl s" x="192" y="198">exec helper</text><text class="small" x="192" y="218">no policy</text><text class="newtag" x="289" y="184">new</text>
+      <rect class="box" x="330" y="170" width="100" height="64" rx="4"></rect>
+      <text class="lbl s" x="342" y="198">git</text><text class="small" x="342" y="218">a process</text>
+    </g>
+    <g data-show="net">
+      <rect class="box" x="330" y="170" width="100" height="64" rx="4"></rect>
+      <text class="lbl s" x="342" y="198">proxy port</text><text class="small" x="342" y="218">127.0.0.1</text>
+    </g>
+    <!-- Agent kernel detail -->
+    <text class="small" x="80" y="346" data-show="fs tool sym">~/work = virtio-fs mount</text>
+    <text class="small" x="80" y="346" data-show="net">no network card</text>
+
+    <!-- TCB VM, middle row -->
+    <g data-show="shell tool">
+      <rect class="box" x="570" y="170" width="110" height="64" rx="4"></rect>
+      <text class="lbl s" x="584" y="198">Shell</text><text class="small" x="584" y="218">Box's bash</text>
+    </g>
+    <g data-show="mcp">
+      <rect class="box" x="570" y="170" width="110" height="64" rx="4"></rect>
+      <text class="lbl s" x="584" y="198">stdio broker</text><text class="small" x="584" y="218">JSON-RPC</text>
+      <rect class="box" x="730" y="170" width="110" height="64" rx="4"></rect>
+      <text class="lbl s" x="744" y="198">MCP server</text><text class="small" x="744" y="218">own sandbox</text>
+    </g>
+    <g data-show="net">
+      <rect class="box" x="700" y="170" width="110" height="64" rx="4"></rect>
+      <text class="lbl s" x="714" y="198">Gateway</text><text class="small" x="714" y="218">real creds</text>
+    </g>
+    <g data-show="fs tool sym">
+      <rect class="box new" x="830" y="170" width="110" height="64" rx="4"></rect>
+      <text class="lbl s" x="844" y="198">vmfs</text><text class="small" x="844" y="218">FUSE → fd</text><text class="newtag" x="934" y="184">new</text>
+    </g>
+    <!-- TCB VM, bottom right -->
+    <g data-show="fs shell tool sym">
+      <rect class="box" x="765" y="296" width="175" height="84" rx="4"></rect>
+      <text class="lbl" x="781" y="324">Workspace</text>
+      <text class="small" x="781" y="346" data-show="fs shell tool">~/work</text>
+    </g>
+    <g data-show="sym">
+      <text class="tiny" x="779" y="346">node_modules/.bin/jest</text>
+      <text class="tiny" x="779" y="364">  → ../jest/bin/jest.js</text>
+    </g>
+    <text class="small" x="586" y="364" data-show="net">virtio-net</text>
+
+    <!-- Host -->
+    <g data-show="fs tool sym">
+      <rect class="box new" x="75" y="560" width="175" height="70" rx="4"></rect>
+      <text class="lbl s" x="89" y="588">virtio-fs</text><text class="lbl s" x="89" y="606">forwarder</text><text class="newtag" x="244" y="574">new</text>
+    </g>
+    <g data-show="net">
+      <rect class="box" x="735" y="560" width="95" height="70" rx="4"></rect>
+      <text class="lbl s" x="747" y="600">virtio-net</text>
+      <rect class="box" x="860" y="560" width="95" height="70" rx="4"></rect>
+      <text class="lbl s" x="876" y="600">passt</text>
+      <text class="small" x="907" y="718" style="text-anchor:middle;fill:var(--ink)">internet · Bedrock</text>
+    </g>
 
     <!-- ===== fs: Claude's Read opens README.md ===== -->
     <g class="el step" data-sc="fs" data-step="1">
@@ -179,14 +233,14 @@
       <text class="alabel" x="64" y="152">contents</text>
     </g>
 
-    <!-- ===== shell: Bash runs cat README.md ===== -->
+    <!-- ===== shell: Bash runs cat README.md (a Shell builtin) ===== -->
     <g class="el step" data-sc="shell" data-step="1">
-      <path class="arrow" d="M148 124 V166" marker-end="url(#ah)"></path>
-      <text class="alabel" x="156" y="152">Bash: cat README.md</text>
+      <path class="arrow" d="M115 124 V166" marker-end="url(#ah)"></path>
+      <text class="alabel" x="123" y="150">Bash: cat README.md</text>
     </g>
     <g class="el step" data-sc="shell" data-step="2">
-      <path class="arrow" d="M148 234 V292" marker-end="url(#ah)"></path>
-      <text class="alabel" x="156" y="268">box.sock</text>
+      <path class="arrow" d="M100 234 V292" marker-end="url(#ah)"></path>
+      <text class="alabel" x="108" y="268">box.sock</text>
     </g>
     <g class="el step" data-sc="shell" data-step="3">
       <path class="arrow" d="M320 380 V556" marker-end="url(#ah)"></path>
@@ -199,11 +253,11 @@
     </g>
     <g class="el step" data-sc="shell" data-step="5">
       <path class="arrow" d="M672 556 V384" marker-end="url(#ah)"></path>
-      <path class="arrow" d="M625 296 V238" marker-end="url(#ah)"></path>
+      <path class="arrow" d="M600 296 V238" marker-end="url(#ah)"></path>
     </g>
     <g class="el step" data-sc="shell" data-step="6">
       <path class="arrow" d="M625 170 V128" marker-end="url(#ah)"></path>
-      <text class="alabel" x="633" y="152">exec cat? read README.md?</text>
+      <text class="alabel" x="633" y="152">read ~/work/README.md?</text>
     </g>
     <g class="el step badge allow" data-sc="shell" data-step="7">
       <rect x="858" y="79" width="72" height="30" rx="3"></rect><text x="894" y="94">ALLOW</text>
@@ -214,7 +268,69 @@
     </g>
     <g class="el step" data-sc="shell" data-step="9">
       <path class="arrow back" d="M60 202 H44 V94 H56" marker-end="url(#ah)"></path>
-      <text class="alabel" x="64" y="152">stdout</text>
+      <text class="alabel" x="64" y="163">stdout</text>
+    </g>
+
+    <!-- ===== tool: Bash runs git commit; git runs in the agent VM ===== -->
+    <g class="el step" data-sc="tool" data-step="1">
+      <path class="arrow" d="M115 124 V166" marker-end="url(#ah)"></path>
+      <text class="alabel" x="123" y="146">Bash: git commit -am fix</text>
+    </g>
+    <g class="el step" data-sc="tool" data-step="2">
+      <path class="arrow" d="M100 234 V292" marker-end="url(#ah)"></path>
+      <path class="arrow" d="M290 380 V556" marker-end="url(#ah)"></path>
+      <path class="arrow" d="M375 595 H406" marker-end="url(#ah)"></path>
+      <path class="arrow" d="M590 595 H621" marker-end="url(#ah)"></path>
+      <path class="arrow" d="M672 556 V384" marker-end="url(#ah)"></path>
+      <path class="arrow" d="M600 296 V238" marker-end="url(#ah)"></path>
+      <text class="alabel" x="298" y="420">vsock 1024</text>
+    </g>
+    <g class="el step" data-sc="tool" data-step="3">
+      <path class="arrow" d="M625 170 V128" marker-end="url(#ah)"></path>
+      <text class="alabel" x="633" y="152">spawn git?</text>
+    </g>
+    <g class="el step badge allow" data-sc="tool" data-step="4">
+      <rect x="760" y="79" width="72" height="30" rx="3"></rect><text x="796" y="94">ALLOW</text>
+    </g>
+    <g class="el step" data-sc="tool" data-step="5">
+      <path class="arrow" d="M655 234 V292" marker-end="url(#ah)"></path>
+      <path class="arrow" d="M705 380 V556" marker-end="url(#ah)"></path>
+      <path class="arrow" d="M621 615 H594" marker-end="url(#ah)"></path>
+      <path class="arrow" d="M406 615 H379" marker-end="url(#ah)"></path>
+      <path class="arrow" d="M350 556 V384" marker-end="url(#ah)"></path>
+      <path class="arrow" d="M245 296 V238" marker-end="url(#ah)"></path>
+      <text class="alabel" x="358" y="460">vsock 1029</text>
+      <text class="alabel" x="252" y="287">argv · env · sha256</text>
+    </g>
+    <g class="el step" data-sc="tool" data-step="6">
+      <path class="arrow" d="M295 202 H326" marker-end="url(#ah)"></path>
+      <text class="alabel" x="296" y="193">exec</text>
+    </g>
+    <g class="el step" data-sc="tool" data-step="7">
+      <path class="arrow" d="M400 234 V292" marker-end="url(#ah)"></path>
+      <path class="arrow" d="M160 380 V556" marker-end="url(#ah)"></path>
+      <path class="arrow" d="M162 630 V658 H500 V634" marker-end="url(#ah)"></path>
+      <path class="arrow" d="M590 578 H621" marker-end="url(#ah)"></path>
+      <path class="arrow" d="M690 556 V384" marker-end="url(#ah)"></path>
+      <path class="arrow" d="M720 296 V262 H860 V238" marker-end="url(#ah)"></path>
+      <text class="alabel end" x="395" y="256">write .git/…</text>
+      <text class="alabel" x="170" y="420">FUSE WRITE</text>
+      <text class="alabel" x="508" y="650">vsock 1028</text>
+    </g>
+    <g class="el step" data-sc="tool" data-step="8">
+      <path class="arrow" d="M885 170 V128" marker-end="url(#ah)"></path>
+      <text class="alabel end" x="878" y="152">write .git/…?</text>
+    </g>
+    <g class="el step badge allow" data-sc="tool" data-step="9">
+      <rect x="858" y="79" width="72" height="30" rx="3"></rect><text x="894" y="94">ALLOW</text>
+    </g>
+    <g class="el step" data-sc="tool" data-step="10">
+      <path class="arrow" d="M910 234 V292" marker-end="url(#ah)"></path>
+      <text class="alabel end" x="904" y="284">held fd</text>
+    </g>
+    <g class="el step" data-sc="tool" data-step="11">
+      <path class="arrow back" d="M60 202 H44 V94 H56" marker-end="url(#ah)"></path>
+      <text class="alabel" x="123" y="164">exit 0 · stdout</text>
     </g>
 
     <!-- ===== net: a model call to Bedrock ===== -->
@@ -248,52 +364,83 @@
     </g>
     <g class="el step" data-sc="net" data-step="8">
       <path class="arrow" d="M740 234 V292" marker-end="url(#ah)"></path>
-      <path class="arrow" d="M735 380 V556" marker-end="url(#ah)"></path>
-      <path class="arrow" d="M825 595 H856" marker-end="url(#ah)"></path>
-      <path class="arrow" d="M907 645 V700" marker-end="url(#ah)"></path>
-      <text class="alabel" x="745" y="460">TLS · real key</text>
+      <path class="arrow" d="M740 380 V556" marker-end="url(#ah)"></path>
+      <path class="arrow" d="M830 595 H856" marker-end="url(#ah)"></path>
+      <path class="arrow" d="M907 630 V700" marker-end="url(#ah)"></path>
+      <text class="alabel" x="750" y="460">TLS · real key</text>
     </g>
     <g class="el step" data-sc="net" data-step="9">
       <path class="arrow back" d="M430 202 H446 V94 H434" marker-end="url(#ah)"></path>
       <text class="alabel end" x="428" y="152">response</text>
     </g>
-    <!-- ===== sym: Claude reads a symlink npm created ===== -->
+
+    <!-- ===== mcp: Claude calls a stdio MCP server's tool ===== -->
+    <g class="el step" data-sc="mcp" data-step="1">
+      <path class="arrow" d="M115 124 V166" marker-end="url(#ah)"></path>
+      <text class="alabel" x="123" y="146">tools/call fetch</text>
+    </g>
+    <g class="el step" data-sc="mcp" data-step="2">
+      <path class="arrow" d="M100 234 V292" marker-end="url(#ah)"></path>
+      <path class="arrow" d="M320 380 V556" marker-end="url(#ah)"></path>
+      <path class="arrow" d="M375 595 H406" marker-end="url(#ah)"></path>
+      <path class="arrow" d="M590 595 H621" marker-end="url(#ah)"></path>
+      <path class="arrow" d="M672 556 V384" marker-end="url(#ah)"></path>
+      <path class="arrow" d="M600 296 V238" marker-end="url(#ah)"></path>
+      <text class="alabel" x="328" y="420">vsock 1024</text>
+    </g>
+    <g class="el step" data-sc="mcp" data-step="3">
+      <path class="arrow" d="M625 170 V128" marker-end="url(#ah)"></path>
+      <text class="alabel" x="633" y="152">mcp:call fetch(url)?</text>
+    </g>
+    <g class="el step badge allow" data-sc="mcp" data-step="4">
+      <rect x="858" y="79" width="72" height="30" rx="3"></rect><text x="894" y="94">ALLOW</text>
+    </g>
+    <g class="el step" data-sc="mcp" data-step="5">
+      <path class="arrow" d="M680 192 H726" marker-end="url(#ah)"></path>
+      <text class="alabel" x="686" y="185">stdin</text>
+    </g>
+    <g class="el step" data-sc="mcp" data-step="6">
+      <path class="arrow back" d="M730 216 H684" marker-end="url(#ah)"></path>
+      <text class="alabel" x="684" y="231">stdout</text>
+    </g>
+    <g class="el step" data-sc="mcp" data-step="7">
+      <path class="arrow back" d="M60 202 H44 V94 H56" marker-end="url(#ah)"></path>
+      <text class="alabel" x="64" y="163">result</text>
+    </g>
+
+    <!-- ===== sym: Claude reads a symlink npm created (fixed) ===== -->
     <g class="el step" data-sc="sym" data-step="1">
-      <path class="arrow" d="M245 124 V292" marker-end="url(#ah)"/>
+      <path class="arrow" d="M245 124 V292" marker-end="url(#ah)"></path>
       <text class="alabel" x="252" y="152">open(.bin/jest)</text>
     </g>
     <g class="el step" data-sc="sym" data-step="2">
-      <path class="arrow" d="M160 380 V556" marker-end="url(#ah)"/>
-      <path class="arrow" d="M162 630 V658 H500 V634" marker-end="url(#ah)"/>
-      <path class="arrow" d="M590 595 H621" marker-end="url(#ah)"/>
-      <path class="arrow" d="M672 556 V384" marker-end="url(#ah)"/>
-      <path class="arrow" d="M700 296 V262 H860 V238" marker-end="url(#ah)"/>
+      <path class="arrow" d="M160 380 V556" marker-end="url(#ah)"></path>
+      <path class="arrow" d="M162 630 V658 H500 V634" marker-end="url(#ah)"></path>
+      <path class="arrow" d="M590 595 H621" marker-end="url(#ah)"></path>
+      <path class="arrow" d="M672 556 V384" marker-end="url(#ah)"></path>
+      <path class="arrow" d="M700 296 V262 H860 V238" marker-end="url(#ah)"></path>
       <text class="alabel" x="170" y="420">LOOKUP "jest" in .bin</text>
     </g>
     <g class="el step" data-sc="sym" data-step="3">
-      <path class="arrow" d="M885 170 V128" marker-end="url(#ah)"/>
+      <path class="arrow" d="M885 170 V128" marker-end="url(#ah)"></path>
       <text class="alabel end" x="878" y="152">metadata of .bin/jest?</text>
     </g>
     <g class="el step badge allow" data-sc="sym" data-step="4">
-      <rect x="860" y="79" width="72" height="30" rx="3"/><text x="896" y="94">ALLOW</text>
+      <rect x="860" y="79" width="72" height="30" rx="3"></rect><text x="896" y="94">ALLOW</text>
     </g>
     <g class="el step" data-sc="sym" data-step="5">
-      <path class="arrow" d="M780 94 H764" marker-end="url(#ah)"/>
+      <path class="arrow" d="M780 94 H764" marker-end="url(#ah)"></path>
     </g>
     <g class="el step" data-sc="sym" data-step="6">
-      <path class="arrow" d="M640 124 V136 H956 V338 H944" marker-end="url(#ah)"/>
-      <text class="alabel end" x="948" y="286">canonicalize: follow the link</text>
+      <path class="arrow" d="M640 124 V136 H956 V338 H944" marker-end="url(#ah)"></path>
+      <text class="alabel end" x="948" y="286">lstat: real .bin/ + "jest"</text>
     </g>
-    <g class="el step" data-sc="sym" data-step="7">
-      <text class="alabel red end" x="955" y="404">real path: …/jest/bin/jest.js</text>
-      <text class="alabel red end" x="955" y="424">≠ the path policy judged</text>
+    <g class="el step badge allow" data-sc="sym" data-step="7">
+      <rect x="692" y="79" width="62" height="30" rx="3"></rect><text x="723" y="94">ALLOW</text>
     </g>
-    <g class="el step badge bad" data-sc="sym" data-step="8">
-      <rect x="690" y="79" width="62" height="30" rx="3"/><text x="721" y="94">DENY</text>
-    </g>
-    <g class="el step" data-sc="sym" data-step="9">
-      <path class="arrow back red" d="M60 338 H44 V94 H56" marker-end="url(#ahr)"/>
-      <text class="alabel red" x="64" y="152">EACCES</text>
+    <g class="el step" data-sc="sym" data-step="8">
+      <path class="arrow back" d="M60 338 H44 V94 H56" marker-end="url(#ah)"></path>
+      <text class="alabel" x="64" y="152">contents</text>
     </g>
   </svg>
   </div>
@@ -308,7 +455,7 @@
       "Claude's Read tool calls open() on ~/work/README.md. No Box code runs in this VM.",
       "~/work is a virtio-fs mount, so the agent's kernel turns open() into FUSE LOOKUP and OPEN requests.",
       "The forwarder in the agent's VMM doesn't decode them. It copies the raw bytes to a Unix socket.",
-      "That socket is the trusted VM's vsock port 1028.",
+      "That socket is the TCB VM's vsock port 1028.",
       "Box's vmfs server accepts only the host's connection (CID 2) and decodes the FUSE request.",
       "vmfs asks the same policy engine Shell uses: may the agent read ~/work/README.md?",
       "Allowed, and recorded in the same history as Shell and egress. For ~/work/.env the answer is no, and Claude gets EACCES.",
@@ -319,36 +466,56 @@
       "Claude's Bash tool runs cat README.md. In the agent VM, bash is Box's alias.",
       "The alias sends the command to box.sock.",
       "box.sock is carried over vsock port 1024.",
-      "The host relays the bytes to the trusted VM.",
+      "The host relays the bytes to the TCB VM.",
       "Box's broker hands the command to Shell, Box's own bash.",
-      "Shell asks policy about the command and each file it touches.",
+      "cat is a Shell builtin, so Shell asks policy about the file it touches.",
       "Allowed.",
-      "Shell reads the workspace itself. cat never runs in the agent VM.",
+      "Shell reads the workspace itself. Builtins never run in the agent VM.",
       "stdout comes back the same way to Claude."
-    ], verdict: '<span>commands run in Box, not the agent VM ✓</span> · <span>same history as file reads ✓</span>' },
+    ], verdict: '<span>builtins run in Box ✓</span> · <span>same history as file reads ✓</span> · <span>programs like git: see the tool tab</span>' },
+    tool: { caps: [
+      "Claude's Bash tool runs git commit -am fix. bash is Box's alias, as before.",
+      "The command reaches Shell in the TCB VM the same way a builtin does.",
+      "git isn't a builtin, so Shell asks policy before anything runs: may the agent spawn /usr/bin/git commit?",
+      "Allowed. <code>git push</code> would be denied here, by the no_git_push rule, and the request would never leave the TCB VM.",
+      "Shell sends the admitted spawn back down: argv, the environment Box composed, the cwd, and the sha256 of the git binary Shell checked. It travels on vsock 1029 to the exec helper in the agent VM.",
+      "The helper holds no policy. It refuses unless its own /usr/bin/git has the same sha256, then runs exactly that argv. git now runs in the agent VM, not next to the policy engine.",
+      "git writes .git/objects in ~/work. The mount turns each write into a FUSE request, which takes the same path as the file syscall tab.",
+      "vmfs asks policy about each write: may the agent write ~/work/.git/…? One commit made 477 of these decisions.",
+      "Allowed by the workspace grant.",
+      "vmfs writes through the fd it holds.",
+      "git exits. The helper sends the status and output back to Shell, and Shell returns them to Claude."
+    ], verdict: '<span>git runs in the agent VM ✓</span> · <span>the spawn is decided in the TCB VM ✓</span> · <span>every file write is decided ✓</span> · <span class="bad">the agent can still run git itself, bypassing Shell ✗ (next step: sandbox the agent in its VM)</span>' },
     net: { caps: [
       "Claude Code calls Bedrock. Its endpoint is a local proxy port, because the agent VM has no network card.",
       "The proxy port bridges 127.0.0.1 into the kernel's vsock.",
       "It goes out on vsock port 1025.",
-      "The host relays the bytes to the trusted VM.",
+      "The host relays the bytes to the TCB VM.",
       "Box's egress gateway terminates TLS with Box's own CA.",
       "It asks policy: may the agent POST to bedrock-runtime? A rule can deny it if a secret was read earlier, through the mount or Shell.",
       "Allowed. The gateway swaps the agent's phantom key for the real credential.",
-      "It opens the real connection: virtio-net, then passt on the host, then the internet.",
+      "It opens the real connection: the TCB VM's virtio-net, then passt on the host, then the internet.",
       "The response comes back to Claude. The real key never entered the agent VM."
-    ], verdict: '<span>the only network card is in the trusted VM ✓</span> · <span>credentials stay in Box ✓</span>' },
+    ], verdict: '<span>the only network card is in the TCB VM ✓</span> · <span>credentials stay in Box ✓</span>' },
+    mcp: { caps: [
+      "Claude calls the fetch tool of a stdio MCP server. Its MCP config starts Box's alias as the server's command.",
+      "The alias carries the JSON-RPC frames over box.sock and vsock 1024 to Box's stdio broker.",
+      "The broker asks policy about the call: may the agent call fetch with this url?",
+      "Allowed.",
+      "The broker writes the request to the server's stdin. The server is a program Box started in its own sandbox.",
+      "The server's reply comes back on stdout.",
+      "The broker returns the result to Claude."
+    ], verdict: '<span>every call is a policy decision ✓</span> · <span class="bad">stdio MCP servers still run in the TCB VM ✗</span> · <span class="bad">not exercised in the prototype</span>' },
     sym: { caps: [
-      "Claude's Read tool opens node_modules/.bin/jest. npm created it as a link: .bin/jest → ../jest/bin/jest.js. The link and its target are both in the workspace.",
-      "To walk the path, the agent's kernel first looks up the name jest inside .bin. That is a FUSE LOOKUP for the link's own entry, and it travels to vmfs as before.",
-      "vmfs asks about the link itself: may the agent read the metadata of ~/work/node_modules/.bin/jest, without following it?",
+      "Claude's Read tool opens node_modules/.bin/jest. npm created it as a link: .bin/jest → ../jest/bin/jest.js.",
+      "To walk the path, the agent's kernel first looks up the name jest inside .bin. That FUSE LOOKUP is for the link's own entry.",
+      "vmfs asks about the link itself: may the agent read the metadata of ~/work/node_modules/.bin/jest?",
       "Policy allows it, because it's in the workspace.",
-      "Next, the reach floor checks the path. It is the floor beneath policy, and Box Shell goes through it too.",
-      "The floor canonicalizes the path to find its real identity, and canonicalizing follows the link.",
-      "The real path is ~/work/node_modules/jest/bin/jest.js, which is not the path policy judged.",
-      "So the floor refuses: \"resolves to a different path, so it is not the identity policy judged\".",
-      "Claude gets EACCES, although the link and its target are both allowed. ls -la, readlink and rm on the link fail the same way, in Box Shell too."
-    ], verdict: '<span>why the floor does this: a link public/x → ../.env would otherwise read .env under an allowed name ✓</span> · <span class="bad">but every operation on a link itself fails ✗</span> · <span>fix: judge the link\'s real parent plus its own name, without following it</span>' }
-
+      "Then the reach floor, the identity check beneath policy, checks the same path.",
+      "The fix: the floor no longer follows the link. It judges the link as its parent's real path plus its own name, and checks identity with lstat.",
+      "Same path policy judged, so the floor allows it. Before the fix, following the link gave a different path and the floor refused with EACCES.",
+      "The kernel then reads the link and looks up its target, and each step gets its own decision. Claude gets the contents."
+    ], verdict: '<span>operations on a link itself work ✓</span> · <span>its target is judged when the kernel follows it ✓</span> · <span>a link to .env still gets .env judged ✓</span>' }
   };
   const tabs = [...document.querySelectorAll('[role="tab"]')];
   const cap = document.getElementById('cap'), ver = document.getElementById('verdict');
@@ -386,7 +553,5 @@
   open(named(location.hash) || 'fs');
 })();
 </script>
-
-
-<div id="fortidlp-input-element-parent"></div></body>
+</body>
 </html>
