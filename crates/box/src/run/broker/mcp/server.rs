@@ -575,6 +575,19 @@ fn invalid_data(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
+/// The line that `frame` puts on a stdio server's input, or a refusal when `frame` holds a
+/// carriage return or a line feed before its end.
+pub(super) fn single_line(frame: &str) -> io::Result<&str> {
+    let line = frame.trim_end();
+    if line.contains(['\r', '\n']) {
+        return Err(invalid_data(
+            "an MCP frame with a carriage return or a line feed before its line end is refused: \
+             a stdio frame is one line",
+        ));
+    }
+    Ok(line)
+}
+
 pub(super) async fn read_server_frame(
     stdout: &mut tokio::io::BufReader<tokio::process::ChildStdout>,
 ) -> io::Result<Vec<u8>> {
@@ -808,13 +821,15 @@ impl RunningMcpServer {
 
     async fn forward_before(&mut self, frame: &str, deadline: Instant) -> io::Result<()> {
         use tokio::io::AsyncWriteExt as _;
+        // Every write to the server passes here, so a frame reaches it as exactly one line.
+        let line = single_line(frame)?;
         let stdin = self
             .stdin
             .as_mut()
             .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "MCP stdin is closed"))?;
         let deadline = deadline.min(Instant::now() + MCP_BROKER_IO_TIMEOUT);
         tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), async {
-            stdin.write_all(frame.trim_end().as_bytes()).await?;
+            stdin.write_all(line.as_bytes()).await?;
             stdin.write_all(b"\n").await?;
             stdin.flush().await
         })
@@ -1211,6 +1226,51 @@ done
         reaped
             .await
             .expect("stop_and_wait reports only after child reap");
+    }
+
+    #[tokio::test]
+    async fn a_frame_that_holds_a_line_end_before_its_end_is_never_written_to_the_server() {
+        let admitted = McpServer {
+            argument_wildcards: false,
+            name: "echo-server".to_string(),
+            command: vec!["cat".to_string()],
+        };
+        let (mut running, stdout) =
+            RunningMcpServer::start(&admitted, Path::new("/tmp"), Path::new("/tmp"))
+                .await
+                .expect("cat starts");
+
+        for frame in [
+            "{\"a\":\r1}",
+            "{\"a\":\n1}",
+            "\r{\"a\":1}",
+            "{\"a\":\r1}\r\n",
+        ] {
+            let refusal = running
+                .forward(frame)
+                .await
+                .expect_err("a frame with a line end before its end is refused");
+            assert_eq!(refusal.kind(), io::ErrorKind::InvalidData, "{frame:?}");
+        }
+        running
+            .forward("{\"a\":1}\r\n")
+            .await
+            .expect("a frame that ends in a carriage return and a line feed is written");
+        running.close_stdin().await.expect("close the input");
+
+        let mut echoed = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::io::AsyncReadExt::read_to_string(
+                &mut tokio::io::BufReader::new(stdout),
+                &mut echoed,
+            ),
+        )
+        .await
+        .expect("cat ends within the test deadline")
+        .expect("read what cat echoed");
+        assert_eq!(echoed, "{\"a\":1}\n");
+        running.stop_and_wait().await.expect("reap child");
     }
 
     /// One frame on ONE line.
