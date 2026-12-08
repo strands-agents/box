@@ -91,7 +91,7 @@
 
     <!-- ===== Fixed frame ===== -->
     <rect class="vm" x="30" y="20" width="430" height="420" rx="6"></rect>
-    <text class="lbl" x="48" y="46">Agent VM</text>
+    <text class="lbl" x="48" y="46">Agent VM</text><text class="small" x="142" y="46">OCI image + Box layer</text>
     <rect class="box" x="60" y="64" width="370" height="60" rx="4"></rect>
     <text class="lbl" x="80" y="90">Claude Code</text><text class="small" x="80" y="110">Read · Edit · Bash · MCP · model calls</text>
     <rect class="box" x="60" y="296" width="370" height="84" rx="4"></rect>
@@ -137,11 +137,17 @@
       <rect class="box" x="60" y="170" width="100" height="64" rx="4"></rect>
       <text class="lbl s" x="72" y="198">fetch</text><text class="small" x="72" y="218">Box alias</text>
     </g>
-    <g data-show="tool">
+    <g data-show="tool mcp">
       <rect class="box new" x="180" y="170" width="115" height="64" rx="4"></rect>
       <text class="lbl s" x="192" y="198">exec helper</text><text class="small" x="192" y="218">no policy</text><text class="newtag" x="289" y="184">new</text>
+    </g>
+    <g data-show="tool">
       <rect class="box" x="330" y="170" width="100" height="64" rx="4"></rect>
-      <text class="lbl s" x="342" y="198">git</text><text class="small" x="342" y="218">a process</text>
+      <text class="lbl s" x="342" y="198">git</text><text class="small" x="342" y="218">image</text>
+    </g>
+    <g data-show="mcp">
+      <rect class="box" x="330" y="170" width="118" height="64" rx="4"></rect>
+      <text class="lbl s" x="340" y="198">MCP server</text><text class="small" x="340" y="218">image</text>
     </g>
     <g data-show="net">
       <rect class="box" x="330" y="170" width="100" height="64" rx="4"></rect>
@@ -159,8 +165,6 @@
     <g data-show="mcp">
       <rect class="box" x="570" y="170" width="110" height="64" rx="4"></rect>
       <text class="lbl s" x="584" y="198">stdio broker</text><text class="small" x="584" y="218">JSON-RPC</text>
-      <rect class="box" x="730" y="170" width="110" height="64" rx="4"></rect>
-      <text class="lbl s" x="744" y="198">MCP server</text><text class="small" x="744" y="218">own sandbox</text>
     </g>
     <g data-show="net">
       <rect class="box" x="700" y="170" width="110" height="64" rx="4"></rect>
@@ -396,14 +400,23 @@
       <rect x="858" y="79" width="72" height="30" rx="3"></rect><text x="894" y="94">ALLOW</text>
     </g>
     <g class="el step" data-sc="mcp" data-step="5">
-      <path class="arrow" d="M680 192 H726" marker-end="url(#ah)"></path>
-      <text class="alabel" x="686" y="185">stdin</text>
+      <path class="arrow" d="M655 234 V292" marker-end="url(#ah)"></path>
+      <path class="arrow" d="M705 380 V556" marker-end="url(#ah)"></path>
+      <path class="arrow" d="M621 615 H594" marker-end="url(#ah)"></path>
+      <path class="arrow" d="M406 615 H379" marker-end="url(#ah)"></path>
+      <path class="arrow" d="M350 556 V384" marker-end="url(#ah)"></path>
+      <path class="arrow" d="M245 296 V238" marker-end="url(#ah)"></path>
+      <text class="alabel" x="358" y="460">vsock 1029 · stream</text>
     </g>
     <g class="el step" data-sc="mcp" data-step="6">
-      <path class="arrow back" d="M730 216 H684" marker-end="url(#ah)"></path>
-      <text class="alabel" x="684" y="231">stdout</text>
+      <path class="arrow" d="M295 192 H326" marker-end="url(#ah)"></path>
+      <text class="alabel" x="252" y="160">stdin</text>
     </g>
     <g class="el step" data-sc="mcp" data-step="7">
+      <path class="arrow back" d="M330 216 H299" marker-end="url(#ah)"></path>
+      <text class="alabel" x="300" y="252">stdout</text>
+    </g>
+    <g class="el step" data-sc="mcp" data-step="8">
       <path class="arrow back" d="M60 202 H44 V94 H56" marker-end="url(#ah)"></path>
       <text class="alabel" x="64" y="163">result</text>
     </g>
@@ -478,8 +491,8 @@
       "The command reaches Shell in the TCB VM the same way a builtin does.",
       "git isn't a builtin, so Shell asks policy before anything runs: may the agent spawn /usr/bin/git commit?",
       "Allowed. <code>git push</code> would be denied here, by the no_git_push rule, and the request would never leave the TCB VM.",
-      "Shell sends the admitted spawn back down: argv, the environment Box composed, the cwd, and the sha256 of the git binary Shell checked. It travels on vsock 1029 to the exec helper in the agent VM.",
-      "The helper holds no policy. It refuses unless its own /usr/bin/git has the same sha256, then runs exactly that argv. git now runs in the agent VM, not next to the policy engine.",
+      "Shell sends the admitted spawn back down: argv, the environment Box composed, the cwd, the image digest, and the sha256 of /usr/bin/git from the image manifest. The TCB VM has no git of its own. The spawn travels on vsock 1029 to the exec helper in the agent VM.",
+      "The helper holds no policy. It refuses unless the VM booted that image and /usr/bin/git still has that sha256, then runs exactly that argv. git runs in the agent VM, from the operator's image.",
       "git writes .git/objects in ~/work. The mount turns each write into a FUSE request, which takes the same path as the file syscall tab.",
       "vmfs asks policy about each write: may the agent write ~/work/.git/…? One commit made 477 of these decisions.",
       "Allowed by the workspace grant.",
@@ -502,10 +515,11 @@
       "The alias carries the JSON-RPC frames over box.sock and vsock 1024 to Box's stdio broker.",
       "The broker asks policy about the call: may the agent call fetch with this url?",
       "Allowed.",
-      "The broker writes the request to the server's stdin. The server is a program Box started in its own sandbox.",
-      "The server's reply comes back on stdout.",
-      "The broker returns the result to Claude."
-    ], verdict: '<span>every call is a policy decision ✓</span> · <span class="bad">stdio MCP servers still run in the TCB VM ✗</span> · <span class="bad">not exercised in the prototype</span>' },
+      "The broker sends the frame down on vsock 1029. The helper started the server once, from the image, when the box started, and keeps a stream open to it.",
+      "The helper writes the frame to the server's stdin. The server runs in the agent VM; its own HTTP goes through the gateway like any other traffic.",
+      "The reply comes back on stdout and streams up to the broker, which reads every frame.",
+      "The broker returns the result to Claude. A fetch of a host policy denies, like example.org, never reaches the internet."
+    ], verdict: '<span>the server runs in the agent VM ✓</span> · <span>every call is decided in the TCB VM ✓</span> · <span class="bad">programs the server starts aren\'t spawn-checked ✗ (only the gateway sees their network)</span>' },
     sym: { caps: [
       "Claude's Read tool opens node_modules/.bin/jest. npm created it as a link: .bin/jest → ../jest/bin/jest.js.",
       "To walk the path, the agent's kernel first looks up the name jest inside .bin. That FUSE LOOKUP is for the link's own entry.",
