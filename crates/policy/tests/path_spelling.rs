@@ -1451,3 +1451,30 @@ fn a_uri_pattern_no_canonical_uri_starts_with_is_refused_and_its_canonical_form_
     assert!(!reads_resource(&engine, "file:///data/secret.txt"));
     assert!(reads_resource(&engine, "file:///demo/notes.txt"));
 }
+
+/// The gateway reads no uri that holds a space, so a pattern that spells one matches no read and
+/// the `%20` spelling is the one that denies.
+#[test]
+fn a_uri_pattern_that_holds_a_space_is_refused_and_its_escaped_form_forbids_the_read() {
+    let home = Home::new();
+    let inert = format!(
+        r#"{CALL_ALL}
+        @id("no_notes")
+        forbid(principal, action == Box::Action::"mcp:call", resource)
+        when {{ context.input has uri && context.input.uri like "file:///data/my notes/*" }};"#
+    );
+    let reason = refusal(home.open("spaced-pattern", &inert));
+    assert!(reason.contains("rule @id(\"no_notes\")"), "{reason}");
+    assert!(reason.contains("no resource read can match"), "{reason}");
+
+    let control = format!(
+        r#"{CALL_ALL}
+        forbid(principal, action == Box::Action::"mcp:call", resource)
+        when {{ context.input has uri && context.input.uri like "file:///data/my%20notes/*" }};"#
+    );
+    let engine = home
+        .open("escaped-pattern", &control)
+        .expect("the escaped pattern loads");
+    assert!(!reads_resource(&engine, "file:///data/my%20notes/plan.txt"));
+    assert!(reads_resource(&engine, "file:///data/other/plan.txt"));
+}

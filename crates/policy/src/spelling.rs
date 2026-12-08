@@ -800,6 +800,17 @@ fn judge_uri_pattern(elements: &[PatternElement], pattern: &str) -> Finding {
             pattern_literal,
         );
     }
+    // The gateway reads no uri that holds a space, a control character, or a backslash, and it
+    // checks that first. The text before the first wildcard stays in every uri the pattern could
+    // match, so no wildcard completes it.
+    if first.contains(|ch: char| ch <= ' ' || ch == '\\')
+        && let Err(reason) = canonicalize_resource_uri(first)
+    {
+        return Finding::Inert(format!(
+            "compares context.input.{URI} with the pattern \"{pattern}\", which no resource read \
+             can match: {reason}"
+        ));
+    }
     let Some(cut) = first.rfind('/') else {
         return Finding::Sound;
     };
@@ -3688,6 +3699,27 @@ mod tests {
         }
     }
 
+    /// The text before the first wildcard stays in every uri a pattern could match, so a character
+    /// the gateway reads in no uri makes the pattern one that no read can match.
+    #[test]
+    fn a_uri_pattern_holding_a_character_the_gateway_reads_in_no_uri_is_refused() {
+        for pattern in [
+            "file:///data/my notes/*",
+            "file:///data/my notes*",
+            "file:my notes*",
+            r"https://example.com/a\\b/*",
+        ] {
+            let error = judge(&uri_rule("like", pattern), &Operator::unanchored())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("no resource read can match"),
+                "{pattern:?}: {error}"
+            );
+            assert!(!error.contains("write \""), "{pattern:?}: {error}");
+        }
+    }
+
     /// A pattern is refused only on proof, so one whose leading literal a canonical URI can start
     /// with, or whose cut the gateway cannot read, loads.
     #[test]
@@ -3703,6 +3735,10 @@ mod tests {
             "file:///data/.*",
             "*secret*",
             "*/../*",
+            "file:///data/my%20notes/*",
+            "notes://Team/my notes/*",
+            "my notes/*",
+            "*my notes*",
         ] {
             let loaded = judge(&uri_rule("like", pattern), &Operator::unanchored());
             assert!(loaded.is_ok(), "{pattern:?}: {loaded:?}");

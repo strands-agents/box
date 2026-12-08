@@ -865,7 +865,9 @@ policy compares an inert literal: rule @id("no_secret") compares context.input.u
 
 A URI that Box refuses to read, such as a `file:` URI with a query, is refused as a literal too. A
 `like` pattern is judged by its text before the first `*`, up to the last `/`: `"file:/data/*"` is
-refused, and the refusal names `"file:///data/*"`. The rest of a pattern is not judged.
+refused, and the refusal names `"file:///data/*"`. A pattern that holds a space, a control
+character, or a backslash before its first `*` is refused too, because Box reads no such URI; write
+a space as `%20`. The rest of a pattern is not judged.
 
 The normalized spelling makes the rule match, but an exact `file:///…` literal names one host
 spelling. A `forbid` on a `file:` resource needs the pattern form in
