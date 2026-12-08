@@ -99,3 +99,13 @@ fn the_playwright_server_reads_the_fonts_on_linux() {
         }
     }
 }
+
+#[test]
+fn the_playwright_server_may_hand_chromium_its_mach_ports() {
+    let (host, _trees, search) = host_with();
+    let config = prepared(&host, &search);
+    let mach = &config["mcp"]["playwright"]["mach"];
+    let rendezvous = vec!["org.chromium.Chromium.MachPortRendezvousServer.*".to_owned()];
+    assert_eq!(strings(&mach["register"]), rendezvous, "{mach:?}");
+    assert_eq!(strings(&mach["lookup"]), rendezvous, "{mach:?}");
+}

@@ -22,3 +22,11 @@ read = [
   { path = "/etc/fonts", optional = true, when = "linux" },
   { path = "/usr/share/fonts", optional = true, when = "linux" },
 ]
+
+# On macOS, Chromium's parent process registers a rendezvous service, and its child processes
+# look it up to get their Mach ports. Without these names, the box refuses both and the browser
+# aborts at launch. The `*` matches the process ID that Chromium appends, and the prefix matches
+# no Apple service. Linux ignores the table.
+[mcp.playwright.mach]
+register = ["org.chromium.Chromium.MachPortRendezvousServer.*"]
+lookup = ["org.chromium.Chromium.MachPortRendezvousServer.*"]

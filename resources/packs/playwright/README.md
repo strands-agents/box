@@ -2,9 +2,10 @@
 
 The `@box/playwright` pack lets the [Playwright MCP server](https://github.com/microsoft/playwright-mcp)
 drive a headless Chromium in the box, so the agent can open pages, read them, click, and take
-screenshots. The [pack](../../../docs/cli/how-box-works.md) grants the server its browsers, its fonts, and a folder of its own. It
-can't change how your agent starts the server, so you add the server and a few variables
-yourself.
+screenshots. The [pack](../../../docs/cli/how-box-works.md) grants the server its browsers, its
+fonts on Linux, and on macOS the Mach service that Chromium's processes use to find each other.
+It can't change how your agent starts the server, so you add the server, a few variables, and
+the server's own folder yourself.
 
 This page was tested with `@playwright/mcp` 0.0.86 and Claude Code, on Linux and on macOS. You
 need `box` set up for Claude Code
@@ -154,6 +155,14 @@ When you move to a newer `@playwright/mcp`:
   browser.
 - The browser is a headless Chromium. Firefox, WebKit, and a browser window aren't tested.
 - Another agent needs the same server entry, with its own way to fill in `HTTPS_PROXY`.
+- The pack's grants are for a server that runs in the box. A server that you start yourself and
+  reach at a URL, such as `npx @playwright/mcp --port 8931`, runs outside the box, so `box` leaves
+  the pack's grants out of it, and `box profile show` lists each one it leaves out.
+- On macOS, the server may register and look up Chromium's
+  `org.chromium.Chromium.MachPortRendezvousServer.<pid>` services. A lookup reaches whichever
+  process registered that name, on your machine too, and the box's policy doesn't see the
+  messages. A name the server registers first is taken from the rest of your machine, so a
+  Chromium outside the box that gets the same process ID can fail to start.
 
 ## Troubleshooting
 
@@ -196,6 +205,19 @@ has `--proxy-server=${HTTPS_PROXY:-}` exactly, with the `:-`. Without the `:-`, 
 `${HTTPS_PROXY}` as text, and Chromium tries that text as its proxy. If you changed the entry, follow the refresh steps in
 [Update Playwright](#update-playwright).
 
+### `bootstrap_check_in` fails with `Permission denied (1100)` on macOS
+
+The browser stops at launch, and the tool's error shows:
+
+```text
+FATAL:base/apple/mach_port_rendezvous_mac.cc:159] Check failed: kr == KERN_SUCCESS. bootstrap_check_in org.chromium.Chromium.MachPortRendezvousServer.8825: Permission denied (1100)
+```
+
+The box refused the Mach service that Chromium's processes use to find each other. The pack
+grants it to a server named `playwright`, so check that `box profile show <profile> --full` has
+an `[mcp.playwright.mach]` table. If it doesn't, the profile doesn't use `@box/playwright`, or
+your agent's entry gives the server another name.
+
 ### `is not installed` or `icudtl.dat not found in bundle`
 
 The server can't read the browsers. Run step 1, and check that `PLAYWRIGHT_BROWSERS_PATH` is the
@@ -216,6 +238,16 @@ A screenshot shows the page's background and images but no text, and a click fai
 `element is not visible`. Chromium can't read the fonts. The pack gives the server `/etc/fonts`
 and `/usr/share/fonts`, so if your fonts are somewhere else, add that folder under
 `[mcp.playwright.filesystem]`, as above. Your profile's grants add to the pack's.
+
+### `box profile show` says it dropped `filesystem` or `mach`
+
+```text
+! dropped `mach` from MCP server playwright (from ~/.claude.json): set in .../packs/playwright/pack.toml, and a remote server has no process in the box to grant it to
+```
+
+Your agent's entry reaches Playwright at a URL, so the server runs outside the box and the pack's
+grants don't apply to it. The run goes on. To run the server in the box instead, replace the
+entry with the one in step 3.
 
 ### A screenshot is refused
 
