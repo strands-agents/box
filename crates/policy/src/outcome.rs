@@ -91,7 +91,8 @@ pub enum Outcome<'a> {
         /// only for a connect that definitely failed.
         connected: bool,
     },
-    /// A permitted host failed to resolve, so no socket opened (`net:connect::error`, no address).
+    /// A permitted host failed to resolve, so no socket opened (`net:connect::response`, no
+    /// address, `output.connected` false).
     Unresolved {
         /// The logical destination host.
         host: &'a str,

@@ -185,7 +185,7 @@ type NetworkResponseOutput = {
 };
 
 // How a connect ended, on the `output` of a `net:connect` response event. `connected` is
-// false only for a dial that definitely failed, so a rule that counts opened sockets
+// false only for a connect that definitely failed, so a rule that counts opened sockets
 // names `output.connected: true`.
 type NetworkConnectOutput = {
   connected: Bool

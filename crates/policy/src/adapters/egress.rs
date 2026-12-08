@@ -220,7 +220,7 @@ impl EgressEffectInterceptor for EgressPolicyInterceptor {
         effect: &EgressEffectAttempt<'_>,
     ) -> io::Result<Box<dyn EgressEffectPermit>> {
         let decision = match effect {
-            // Name resolution records a request, and an error only when the lookup fails; each
+            // Name resolution records a request, and a response only when the lookup fails; each
             // address has its own connect attempt.
             EgressEffectAttempt::Resolve { host, port } => match self.policy.admit(
                 &self.governed,
@@ -2442,11 +2442,11 @@ mod tests {
         );
     }
 
-    /// A permitted name that fails to resolve records its connect as an `error` against the host
-    /// decision's request, with the host and port and no address, so a rule reads it as a connect
-    /// that did not open.
+    /// A permitted name that fails to resolve records its connect as a `response` against the host
+    /// decision's request, with the host and port, no address, and `output.connected` false, so a
+    /// rule reads it as a connect that did not open.
     #[test]
-    fn a_failed_resolution_records_a_connect_error_with_no_address() {
+    fn a_failed_resolution_records_a_connect_response_with_no_address() {
         use crate::adapters::correlation_tests::{assert_pair, events};
         let fixture =
             interceptor(r#"permit(principal, action == Box::Action::"net:connect", resource);"#);
@@ -2461,11 +2461,16 @@ mod tests {
         assert_eq!(
             events.len(),
             2,
-            "the host request and its error: {events:?}"
+            "the host request and its response: {events:?}"
         );
         assert_pair(&events[0], &events[1]);
         assert_eq!(events[1].action(), "net:connect");
-        assert_eq!(events[1].kind(), "error");
+        assert_eq!(events[1].kind(), "response");
+        assert_eq!(
+            events[1].field_path(&["output".to_string(), "connected".to_string()]),
+            Some(&dogwood_language::Value::Bool(false)),
+            "no socket opened"
+        );
         let field = |name: &str| events[1].field_path(&["input".to_string(), name.to_string()]);
         assert_eq!(
             field("host"),
@@ -2487,7 +2492,9 @@ mod tests {
                when { context.input.port == 9443 }
                when temporal {
                    formerly within 3600s (
-                       Box::Action::"net:connect"::error{ input.host: "api.github.com" }
+                       Box::Action::"net:connect"::response{
+                           input.host: "api.github.com", output.connected: false
+                       }
                    )
                };"#,
         );
@@ -2506,7 +2513,7 @@ mod tests {
             .expect("the failed lookup records");
         assert!(
             fixture.intercept(&probe).is_err(),
-            "the failed lookup is a connect error the rule reads"
+            "the failed lookup is a connect that did not open, which the rule reads"
         );
     }
 

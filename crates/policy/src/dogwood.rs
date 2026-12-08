@@ -2328,9 +2328,7 @@ fn outcome_event(
 /// from an open socket.
 fn outcome_kind(outcome: &Outcome<'_>) -> &'static str {
     match outcome {
-        Outcome::Connect { .. } => KIND_RESPONSE,
-        // A host that did not resolve opened no socket.
-        Outcome::Unresolved { .. } => KIND_ERROR,
+        Outcome::Connect { .. } | Outcome::Unresolved { .. } => KIND_RESPONSE,
         Outcome::Http { delivery, .. } => {
             if matches!(delivery, Delivery::Failed) {
                 KIND_ERROR
@@ -2680,6 +2678,8 @@ fn output_fields(outcome: &Outcome<'_>) -> Vec<(&'static str, Value)> {
             vec![(attr::STATUS, Value::Int(i64::from(*status)))]
         }
         Outcome::Connect { connected, .. } => vec![(attr::CONNECTED, Value::Bool(*connected))],
+        // A host that did not resolve opened no socket.
+        Outcome::Unresolved { .. } => vec![(attr::CONNECTED, Value::Bool(false))],
         _ => Vec::new(),
     }
 }
