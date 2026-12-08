@@ -18,21 +18,26 @@ that reads its settings from the configured home. Remote servers run on a differ
 
 ## Put discovery inside the server's sandbox first
 
-Use the live server's contained launcher and configuration to start local servers for standalone
-discovery. Use the same program, arguments, working directory, environment, file permissions,
-network and credential restrictions, and start authorization. Apply those controls before any
-server code runs, on the initial start and each retry. If discovery cannot establish them,
-stop before starting the server, identify it in the error, and leave the existing schemas in place.
+When an operator runs `box policy generate-schema`, Box should launch only the local servers in
+that command's selected configuration and ask them to list their tools. Use the live server's
+contained launcher, selected program, arguments, working directory, declared environment and
+filesystem sandbox. Keep the existing operator-home default for a server that omits `env.HOME`.
+Apply the configured limits before any server code runs, including on a retry. Where a restriction
+needs a live component, such as the network gateway, discovery must enforce it or stop before
+launch. Identify the server and the missing prerequisite. Preserve the existing schema files.
+Never substitute a host child when the sandbox is unavailable.
 
-Today, discovery can work with `box.toml` alone. Requiring permission to launch a local server
-changes that command's contract and needs approval. For first-time discovery, the operator would
-supply the configured policy file with a start rule that works with Box's built-in schema. The first run should work before
-Box creates `box_dir`, the directory that holds its state. Use a fresh, isolated discovery context
-with the configured policy. If that policy is missing, depends on unavailable history, or cannot
-authorize the launch before the tool list exists, report the missing prerequisite. Do not weaken
-the policy to make discovery run. Remote-only discovery keeps its existing prerequisites.
-This repair can ship independently under today's operator-home default. Passing a different `HOME`
-to the current host launcher would let a host process consume settings the agent can change.
+The operator's explicit command authorizes discovery. The live check that authorizes an agent
+to start a server still applies to agent requests. Standalone discovery needs neither that agent
+permission nor a prior schema, policy file, or existing Box state directory (`box_dir`). An
+operator can generate the first schema or regenerate it after adding a server whose tools the
+current policy does not yet know. Discovery lists tools without invoking them or borrowing
+credentials from a running agent. Remote discovery keeps its current rules.
+
+This first stage can ship under today's default. It can honor a server's explicitly declared
+settings under the same sandbox as live execution. An operator who sets an explicit home is
+responsible for trusting that directory, as at runtime today. The second stage below addresses
+the additional risk of Box choosing a shared home automatically.
 
 ## When a tool can inherit the agent's home
 
@@ -57,19 +62,24 @@ The operator owns the initial contents. Box is responsible for preventing subseq
 protects these files from other boxes and host processes. The operator also controls any external
 files a tool's settings choose to load, such as files included from Git configuration.
 
-Before accepting a shared home, Box must establish that the agent and other untrusted workloads
-cannot create, change, or replace its settings. Check effective write access to the directory,
-its descendants (including individual files), and paths that could replace or redirect them.
-Include direct and broker-mediated writes. Check the actual filesystem objects, including aliases,
-and keep that protection in force through launch, later reads, and restart. A path-prefix test
-or a one-time check of directory permissions is insufficient. When Box cannot establish this
-protection, it must refuse the shared home. Reuse the file identities and protected paths Box
-already enforces for its own state only where they cover the same operations. Verify that coverage
-on each platform before changing the default. Selecting the same directory by another spelling,
-including `"~"` when it resolves there, must give the same result. A separate absolute override
-is an operator-selected trust decision. If that directory sits inside the agent's writable home,
-Box must also reject it. Document that overrides used for privileged settings must be protected
-from workload writes.
+Box would enforce this rule when it loads the configuration and when a workload writes a file.
+
+- When loading the configuration, check the resolved filesystem grants for every workload in this
+  box. Refuse a shared home if any effective directory or individual file grant can create,
+  modify, rename, or replace settings there. Include writable ancestors and aliases for the same
+  file or directory. Read-only access to the home is expected. Recheck identities at each start.
+- At runtime, add the selected shared home to Box's write protections for brokered file operations.
+  Refuse writes and replacements before the effect, even if Shell or another broker client has a
+  policy permit. Read permissions still come from policy. Show the protected home and affected
+  workloads in the startup report. A refused operation identifies the protected path. This
+  extends the [existing deny-only protections](../decisions.md#the-deny-only-floors-run-beneath-every-backend).
+
+Box would check declared grants and enforce protected paths. It would never infer future writes
+by inspecting the policy text. Protection must hold through later reads and restarts, including
+when a path changes identity. If a backend cannot enforce it for the full server lifetime, refuse
+the shared home. Another spelling of the same directory, including `"~"` when it resolves there,
+must give the same result. Reject an absolute override inside the agent's writable home as well.
+For other explicit homes the operator is responsible for choosing a trusted settings directory.
 
 For example, the getting-started configuration grants the agent write access to its settings
 directory. With the new default, adding a named tool with no home override would cause Box to
@@ -80,8 +90,11 @@ reject that configuration. An operator could keep those session files where they
 
 The [current decision](../decisions.md#home-is-the-operators-own-home-and-a-home-grants-no-reach)
 uses the operator's home so local servers can find the operator's session. The second stage would
-supersede that default for tools and local servers with a custom agent home. Get explicit approval
-for the `box.toml` and process environment changes before implementation. Retaining today's
+supersede that default for tools and local servers with a custom agent home. Review the discovery
+change first. Before proceeding with inheritance, identify a real deployment where repeating an
+absolute path causes a problem. The Git example demonstrates lookup behavior only. Get separate
+approval for the `box.toml`, process environment, and new write protections before implementing
+that stage. Retaining today's
 default and documenting the absolute-path override remains an option if the safety condition
 rules out the use cases that motivate inheritance. If either platform cannot protect a shared
 home, ship discovery on its own and keep the current default on both platforms.
@@ -108,15 +121,18 @@ below the operator's home. Remote servers and the agent's own home syntax keep t
 
 1. On Linux and macOS, use a harmless server whose tool list depends on a settings file and a
    declared environment variable. Verify the tool list and a live call read the same values,
-   including after restart. Test a first run without a prior state directory and a missing policy.
-   If sandbox setup or start authorization fails, verify that no child starts and existing schema files retain their
-   contents.
+   including after restart. Generate the first schema with `box.toml` alone, then add a second
+   server and regenerate with an existing policy that names the first server’s tools. If the
+   sandbox or a required restriction is unavailable, verify that no child starts and the prior
+   schema files retain their contents.
 2. Give the agent a trusted read-only home with a harmless Git preference. Read `$HOME` with a Shell
    builtin and the preference with the named Git tool. Exercise each table row, including
    an absent or unreadable settings file. Inspect the selected home, working directory, and effective file permissions.
 3. Try a shared home the agent can write, a writable ancestor, an individual writable settings
    file, and a second name for the same object. Verify rejection before any process starts.
-   Check that a later path replacement or retry cannot make a tool consume mutable settings.
+   Permit a brokered write in policy and verify that the protected-home check refuses it, names
+   the path, and leaves the file intact. Check that a later replacement or retry cannot make
+   a tool consume mutable settings.
 4. Start with the tutorial's writable agent home and an operator-only tool profile. Verify the
    advance diagnostic, the upgrade with a separate home, and rollback. Put `box_dir` both inside
    and outside the operator's home. Verify the selector and literal-path checks in each layout.
