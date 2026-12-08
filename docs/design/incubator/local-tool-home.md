@@ -6,9 +6,9 @@
 
 Box can give an agent a separate settings folder through `[agent].env.HOME` in `box.toml`.
 Strands Shell uses that folder. A named tool with no home setting uses the operator's home.
-For example, Git can read a preference from the agent's `.gitconfig` in Shell and miss that
-preference when invoked as a named tool. Setting the same absolute home on each tool works
-for runtime use today. Every copy must be updated when the operator moves the agent's home.
+For example, Shell can report the agent's home in `$HOME` while a named Git tool misses a
+preference stored only in that home's `.gitconfig`. Typing `git` in Shell also selects the named
+tool when it is configured. Operators can already set the same absolute home on each tool at runtime. Every copy must be updated when the operator moves the agent's home.
 
 A local Model Context Protocol (MCP) server provides tools through a child process. A second
 problem affects `box policy generate-schema`, which starts the server to list those tools.
@@ -23,7 +23,15 @@ discovery. Use the same program, arguments, working directory, environment, file
 network and credential restrictions, and start authorization. Apply those controls before any
 server code runs, on the initial start and each retry. If discovery cannot establish them,
 stop before starting the server, identify it in the error, and leave the existing schemas in place.
-This repair can ship on its own under today's operator-home default. Passing a different `HOME`
+
+Today, discovery can work with `box.toml` alone. Requiring permission to launch a local server
+changes that command's contract and needs approval. For first-time discovery, the operator would
+supply the configured policy file with a start rule that works with Box's built-in schema. The first run should work before
+Box creates `box_dir`, the directory that holds its state. Use a fresh, isolated discovery context
+with the configured policy. If that policy is missing, depends on unavailable history, or cannot
+authorize the launch before the tool list exists, report the missing prerequisite. Do not weaken
+the policy to make discovery run. Remote-only discovery keeps its existing prerequisites.
+This repair can ship independently under today's operator-home default. Passing a different `HOME`
 to the current host launcher would let a host process consume settings the agent can change.
 
 ## When a tool can inherit the agent's home
@@ -43,8 +51,11 @@ when it reads instructions from a settings file. A shared home therefore needs a
 The operator must provision shared settings from a trusted source outside the workloads. For a
 new shared home, use a clean directory. Files left by a previous workload stay untrusted after
 its write permission is removed. Keep writable session data in a separate directory. Operators
-who need an agent-writable home can select a separate, trusted home for each tool that needs one. The operator owns the initial contents.
-Box is responsible for preventing subsequent workload writes.
+who need an agent-writable home can select a separate, trusted home for each tool that needs one.
+
+The operator owns the initial contents. Box is responsible for preventing subsequent writes from workloads in this box. The operator
+protects these files from other boxes and host processes. The operator also controls any external
+files a tool's settings choose to load, such as files included from Git configuration.
 
 Before accepting a shared home, Box must establish that the agent and other untrusted workloads
 cannot create, change, or replace its settings. Check effective write access to the directory,
@@ -55,7 +66,10 @@ or a one-time check of directory permissions is insufficient. When Box cannot es
 protection, it must refuse the shared home. Reuse the file identities and protected paths Box
 already enforces for its own state only where they cover the same operations. Verify that coverage
 on each platform before changing the default. Selecting the same directory by another spelling,
-including `"~"` when it resolves there, must give the same result.
+including `"~"` when it resolves there, must give the same result. A separate absolute override
+is an operator-selected trust decision. If that directory sits inside the agent's writable home,
+Box must also reject it. Document that overrides used for privileged settings must be protected
+from workload writes.
 
 For example, the getting-started configuration grants the agent write access to its settings
 directory. With the new default, adding a named tool with no home override would cause Box to
@@ -75,12 +89,15 @@ home, ship discovery on its own and keep the current default on both platforms.
 The absolute override can express sharing on one machine, but cannot always select the operator’s
 home. Box rejects an absolute path that encloses `box_dir`. This is why the proposal adds a selector.
 
-Ship an advance diagnostic under the old default. For each affected tool or server, name the old
-home, proposed home, and the action needed to keep its current settings. The release that changes
-the default must support the operator-home selector. A file grant such as `read = ["~/.aws"]`
-continues to point at the operator's folder. A tool whose `HOME` moves may stop finding its
+Ship the operator-home selector and an advance diagnostic while the old default still applies.
+For each affected tool or server, name the old home, proposed home, and how to keep its settings.
+A file grant such as `read = ["~/.aws"]` continues to point at the operator's folder. A tool whose `HOME` moves may stop finding its
 profile even with that grant. Choose `env.HOME = "~"` on the tool to retain the old lookup.
-Before rolling back, remove the selector so the old version can parse the configuration.
+Before the upgrade, preserve a matching configuration and Box state directory. For rollback,
+restore that pair, or remove the selector and write a compatible stored record with the newer
+binary before switching. Verify that the older binary can read both the record and policy
+history. Editing `box.toml` alone cannot update a record.
+[Stored configuration and rollback](../../user/native-filesystem-policy.md#stored-configuration-and-rollback).
 
 Box would leave files in place. Choosing a home grants no file access and does not move the
 workspace. Absolute homes must still pass the existing checks for Box's state directory,
@@ -91,11 +108,12 @@ below the operator's home. Remote servers and the agent's own home syntax keep t
 
 1. On Linux and macOS, use a harmless server whose tool list depends on a settings file and a
    declared environment variable. Verify the tool list and a live call read the same values,
-   including after restart. If sandbox setup or start authorization fails, verify that no child
-   starts and existing schema files retain their contents.
-2. Give the agent a trusted read-only home with a harmless Git preference. Read the preference
-   through Shell and the named tool. Exercise each table row, including an absent or unreadable
-   settings file. Inspect the selected home, working directory, and effective file permissions.
+   including after restart. Test a first run without a prior state directory and a missing policy.
+   If sandbox setup or start authorization fails, verify that no child starts and existing schema files retain their
+   contents.
+2. Give the agent a trusted read-only home with a harmless Git preference. Read `$HOME` with a Shell
+   builtin and the preference with the named Git tool. Exercise each table row, including
+   an absent or unreadable settings file. Inspect the selected home, working directory, and effective file permissions.
 3. Try a shared home the agent can write, a writable ancestor, an individual writable settings
    file, and a second name for the same object. Verify rejection before any process starts.
    Check that a later path replacement or retry cannot make a tool consume mutable settings.
