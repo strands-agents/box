@@ -731,6 +731,42 @@ impl RunningMcpServer {
         ))
     }
 
+    /// PROTOTYPE (pair-of-VMs): adopt the local attach child of a server that runs in the agent VM.
+    /// The child leads its own process group, so every forward, stop, and drop path is the
+    /// uncontained one; stopping the child ends the connection, and the agent VM's helper then
+    /// kills the server's group there.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn from_remote(
+        admitted: &McpServer,
+        mut child: tokio::process::Child,
+    ) -> io::Result<(Self, tokio::process::ChildStdout)> {
+        let process_group = child
+            .id()
+            .ok_or_else(|| io::Error::other("the remote MCP attach has no process id"))?
+            as libc::pid_t;
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            signal_process_group(process_group, libc::SIGKILL);
+            return Err(io::Error::other(
+                "the remote MCP attach's streams were not piped",
+            ));
+        };
+        Ok((
+            Self {
+                server: admitted.name.clone(),
+                stdin: Some(stdin),
+                child,
+                process_group,
+                #[cfg(test)]
+                output: None,
+                pending: Vec::new(),
+                #[cfg(test)]
+                stop_and_wait_completion: None,
+                _leaf_retention: None,
+            },
+            stdout,
+        ))
+    }
+
     /// Adopt an already-contained streaming leaf as a running MCP server. The leaf's child and its
     /// process group become this handle's, so every forward, stop, and drop path is the uncontained
     /// one; the leaf's retention (its boundary and — on Linux — its netns relays) rides along so the

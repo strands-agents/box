@@ -410,6 +410,31 @@ async fn start_mcp_server(
     if let Some(launcher) = spec.mcp_leaf_launcher.as_deref()
         && launcher.contains(&server.name)
     {
+        // PROTOTYPE (pair-of-VMs): with an agent image the server runs there; this VM still
+        // decides its start here and every frame in the broker.
+        #[cfg(target_os = "linux")]
+        if let Some(launch) = launcher
+            .prepare_remote(server, received)
+            .map_err(|error| io::Error::other(error.to_string()))?
+        {
+            let credential_reads = launcher.credential_reads(&server.name, Path::new(home));
+            authorize_mcp_start(
+                spec,
+                server,
+                &launch.program_identity,
+                &launch.arguments,
+                &launch.working_directory,
+                &credential_reads,
+            )
+            .await?;
+            let remote = crate::run::remote_exec::configured()?.ok_or_else(|| {
+                io::Error::other(
+                    "an agent image needs STRANDS_BOX_REMOTE_EXEC to start a stdio MCP server",
+                )
+            })?;
+            let child = remote.stream(&launch)?;
+            return crate::run::broker::mcp::RunningMcpServer::from_remote(server, child);
+        }
         let boundary = launcher
             .prepare(server, received)
             .map_err(|error| io::Error::other(error.to_string()))?;

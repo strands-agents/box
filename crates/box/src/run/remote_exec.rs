@@ -4,13 +4,23 @@
 //! |---|---|
 //! | [`configured`] | Reads `STRANDS_BOX_REMOTE_EXEC` (`vsock:<cid>:<port>` or `unix:<path>`) once |
 //! | [`Remote::run`] | Sends one translated spawn, streams its stdin, and returns the captured outcome |
+//! | [`Remote::run_image`] | The same for a tool that runs from the agent image ([`RemoteLaunch`]) |
+//! | [`Remote::stream`] | Starts a long-lived program (a stdio MCP server) and returns a local child whose stdin and stdout are the program's |
 //! | `program_digest` | The sha256 of the program file this VM bound, which the helper must match |
 //!
 //! The `shell:spawn` decision, tool selection and environment composition all stay here; the
-//! helper only executes. Request: `BXE1`, then length-prefixed strings for the executable, the
-//! program identity, its sha256, `argv[0]`, the arguments, the environment and the working
-//! directory. Then stdin frames (`u32` length and bytes; length 0 ends stdin). Reply: `BXR1`,
-//! `u32` kind (0 ran, 1 refused), `i32` status, then stdout and stderr as `u64` length and bytes.
+//! helper only executes. Request: `BXE2` (run and capture) or `BXS2` (stream), then
+//! length-prefixed strings for the image digest (empty without an agent image), the executable,
+//! the program identity, its sha256, `argv[0]`, the arguments, the environment and the working
+//! directory. Then stdin frames (`u32` length and bytes; length 0 ends stdin). `BXE2` reply:
+//! `BXR1`, `u32` kind (0 ran, 1 refused), `i32` status, then stdout and stderr as `u64` length and
+//! bytes. `BXS2` reply: frames of a `u8` kind and a `u32` length: 1 stdout bytes, 3 the exit
+//! status (`i32`), 4 a refusal message. The stream's stderr stays in the helper's log.
+//!
+//! A stream runs behind a local `exec-helper attach` child, which owns the connection as fd 3 and
+//! turns it back into plain stdin and stdout. The broker reads that child's stdout and decides
+//! every frame exactly as it does for a local server; killing the child's process group closes the
+//! connection, and the helper then kills the remote program's group.
 
 // PROTOTYPE: the remote spawner reports to stderr instead of through telemetry.
 #![allow(clippy::print_stderr)]
@@ -25,7 +35,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use sha2::{Digest, Sha256};
 
-use crate::run::contain::boundary::Boundary;
+use crate::run::contain::boundary::{Boundary, RemoteLaunch};
+
+/// The helper binary in this VM that `attach`es a stream, unless `STRANDS_BOX_REMOTE_ATTACH` names
+/// another.
+const ATTACH_DEFAULT: &str = "/usr/local/libexec/box-exec-helper";
 
 /// The largest stdout or stderr accepted back from the helper.
 const MAX_STREAM: u64 = 1 << 30;
@@ -79,6 +93,8 @@ fn parse(value: &str) -> Result<Remote, String> {
 /// What one remote spawn sends, taken from the boundary the local launch would have used.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Request {
+    /// The agent image's digest, or empty for a program this VM bound.
+    pub(crate) image: String,
     pub(crate) executable: String,
     pub(crate) identity: String,
     pub(crate) sha256: String,
@@ -102,6 +118,7 @@ impl Request {
         let environment: BTreeMap<String, String> =
             serde_json::from_str(boundary.target_environment()).map_err(io::Error::other)?;
         Ok(Self {
+            image: String::new(),
             executable: text(boundary.executable())?,
             identity: text(boundary.program_identity())?,
             sha256: program_digest(boundary.program_identity())?,
@@ -112,13 +129,36 @@ impl Request {
         })
     }
 
-    /// The request header, before any stdin frame.
-    pub(crate) fn encode(&self) -> Vec<u8> {
-        let mut out = b"BXE1".to_vec();
+    /// The request for a program that runs from the agent image, identified by the manifest.
+    pub(crate) fn of_image(launch: &RemoteLaunch) -> io::Result<Self> {
+        let text = |path: &Path| {
+            path.to_str().map(str::to_string).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "a remote spawn path is not UTF-8",
+                )
+            })
+        };
+        Ok(Self {
+            image: launch.image.clone(),
+            executable: text(&launch.executable)?,
+            identity: text(&launch.program_identity)?,
+            sha256: launch.sha256.clone(),
+            argument_zero: text(&launch.argument_zero)?,
+            arguments: launch.arguments.clone(),
+            environment: launch.environment.clone(),
+            working_directory: text(&launch.working_directory)?,
+        })
+    }
+
+    /// The request header, before any stdin frame: `BXE2` to run and capture, `BXS2` to stream.
+    pub(crate) fn encode(&self, magic: &[u8; 4]) -> Vec<u8> {
+        let mut out = magic.to_vec();
         let mut put = |value: &str| {
             out.extend_from_slice(&(value.len() as u32).to_le_bytes());
             out.extend_from_slice(value.as_bytes());
         };
+        put(&self.image);
         put(&self.executable);
         put(&self.identity);
         put(&self.sha256);
@@ -276,11 +316,83 @@ impl Remote {
         boundary: &Boundary,
         stdin: Option<OwnedFd>,
     ) -> io::Result<crate::run::contain::supervise::CapturedLeaf> {
-        let request = Request::of(boundary)?;
+        self.run_request(Request::of(boundary)?, stdin).await
+    }
+
+    /// Run the admitted tool `launch` describes from the agent image and return what it printed.
+    pub(crate) async fn run_image(
+        &self,
+        launch: &RemoteLaunch,
+        stdin: Option<OwnedFd>,
+    ) -> io::Result<crate::run::contain::supervise::CapturedLeaf> {
+        self.run_request(Request::of_image(launch)?, stdin).await
+    }
+
+    /// Start the admitted long-lived program `launch` describes from the agent image, behind a
+    /// local attach child whose stdin and stdout are the program's.
+    pub(crate) fn stream(&self, launch: &RemoteLaunch) -> io::Result<tokio::process::Child> {
+        let request = Request::of_image(launch)?;
+        let connection = self.connect()?;
+        {
+            let mut stream = UnixStream::from(connection.try_clone()?);
+            stream.write_all(&request.encode(b"BXS2"))?;
+        }
+        let attach = std::env::var_os("STRANDS_BOX_REMOTE_ATTACH")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(ATTACH_DEFAULT));
+        let mut command = tokio::process::Command::new(&attach);
+        command
+            .arg("attach")
+            .env_clear()
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::inherit())
+            .kill_on_drop(true)
+            .process_group(0);
+        let socket = connection.as_raw_fd();
+        // SAFETY: only async-signal-safe `dup2` runs between fork and exec.
+        unsafe {
+            command.pre_exec(move || {
+                let moved = if socket == 3 {
+                    libc::fcntl(3, libc::F_SETFD, 0)
+                } else {
+                    libc::dup2(socket, 3)
+                };
+                if moved < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = command.spawn().map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("start the remote attach {}: {error}", attach.display()),
+            )
+        })?;
+        if std::env::var_os("REMOTE_EXEC_TRACE").is_some() {
+            eprintln!(
+                "strands-box: [remote-exec] stream {} {:?} in image {} through attach pid {:?}",
+                request.identity,
+                request.arguments,
+                request.image,
+                child.id()
+            );
+        }
+        // The child holds its own copy; this one closes here.
+        drop(connection);
+        Ok(child)
+    }
+
+    async fn run_request(
+        &self,
+        request: Request,
+        stdin: Option<OwnedFd>,
+    ) -> io::Result<crate::run::contain::supervise::CapturedLeaf> {
         let started = std::time::Instant::now();
         let connection = Arc::new(self.connect()?);
         let _shutdown = ShutdownOnDrop(Arc::clone(&connection));
-        let header = request.encode();
+        let header = request.encode(b"BXE2");
         let trace = std::env::var_os("REMOTE_EXEC_TRACE").is_some();
         let program = request.identity.clone();
         let reply = tokio::task::spawn_blocking(move || -> io::Result<Reply> {

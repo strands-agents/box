@@ -92,6 +92,21 @@ impl ApprovedReach {
             .tables
             .iter()
             .map(|table| {
+                // PROTOTYPE (pair-of-VMs): a tool's or stdio MCP server's lists name paths in the
+                // agent image, and nothing contains it here, so this VM judges none of them.
+                if crate::run::agent_image::active().is_some()
+                    && (table.name.starts_with("[tool.") || table.name.starts_with("[mcp."))
+                {
+                    let reach = DirectReach {
+                        command: commands.get(&table.name).cloned(),
+                        installation: Some(std::sync::Arc::clone(&installation)),
+                        grants: Vec::new(),
+                        refusals: Vec::new(),
+                        write_protections: Vec::new(),
+                        write_protection_identities: Vec::new(),
+                    };
+                    return Ok((table.name.clone(), reach));
+                }
                 let mut reach = judge_lists(&table.spec, &table.name, &judged, protected_sources)?;
                 commands.validate_reach(&table.name, &reach)?;
                 installation.validate_reach(&table.name, &reach)?;
@@ -355,6 +370,31 @@ pub(crate) struct Boundary {
     /// Where the box listens for the agent, and the agent's own port, one pair per
     /// `[[agent.ingress]]` entry.
     ingress: Vec<(std::net::SocketAddr, u16)>,
+}
+
+/// PROTOTYPE (pair-of-VMs): one admitted process that runs from the agent image.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RemoteLaunch {
+    /// The image's content digest.
+    pub(crate) image: String,
+    /// The spelling the helper execs, inside the image.
+    pub(crate) executable: PathBuf,
+    /// The canonical path inside the image that the decision named.
+    pub(crate) program_identity: PathBuf,
+    /// The sha256 the image manifest records for that file.
+    pub(crate) sha256: String,
+    /// What the process reads as `argv[0]`.
+    pub(crate) argument_zero: PathBuf,
+    pub(crate) arguments: Vec<String>,
+    pub(crate) environment: BTreeMap<String, String>,
+    pub(crate) working_directory: PathBuf,
+}
+
+impl RemoteLaunch {
+    pub(crate) fn with_arguments(mut self, arguments: Vec<String>) -> Self {
+        self.arguments = arguments;
+        self
+    }
 }
 
 /// Every absolute directory the operator's own `PATH` names.
@@ -801,10 +841,16 @@ impl Boundary {
                 }
                 .into());
             }
+            // PROTOTYPE (pair-of-VMs): an agent image program is never contained here.
+            let opened = command.opened().ok_or_else(|| ConfigError::Process {
+                table: table.to_string(),
+                reason: "runs from the agent image, so it cannot be contained in this VM"
+                    .to_string(),
+            })?;
             containment = if command.has_several_names() {
-                containment.require_command_identity(command.path(), command.opened())?
+                containment.require_command_identity(command.path(), opened)?
             } else {
-                containment.require_file_identity(command.path(), command.opened())?
+                containment.require_file_identity(command.path(), opened)?
             };
         }
 
@@ -944,6 +990,120 @@ impl Boundary {
                 .iter()
                 .filter_map(|ingress| Some((ingress.listen_address()?, ingress.workload_port)))
                 .collect(),
+        })
+    }
+
+    /// PROTOTYPE (pair-of-VMs): what a tool or stdio MCP server that runs from the agent image
+    /// needs from this VM: its program in the image, its arguments, its composed environment and
+    /// its working directory. No program file, grant or containment config is read or written here,
+    /// because nothing contains the process in this VM.
+    pub(crate) fn remote(
+        spec: &ProcessSpec,
+        launch: Launch<'_>,
+        site: &Site<'_>,
+        image: &crate::run::agent_image::Manifest,
+    ) -> Result<RemoteLaunch, BoxError> {
+        let table = launch.table;
+        let layout = site.layout;
+        let attachment = site.attachment;
+        let operator_home = crate::record::layout::operator_home_directory()?;
+        let declared_home = spec.env.get("HOME").map(PathBuf::from);
+        if let Some(declared) = &declared_home {
+            crate::record::layout::refuse_home_in_box_state(declared, layout.root(), table)?;
+        }
+        let home = declared_home.unwrap_or(operator_home);
+        if let Some(reason) = environment::program_refusal(spec) {
+            return Err(ConfigError::Process {
+                table: table.to_string(),
+                reason,
+            }
+            .into());
+        }
+        let declared_search_path: OsString = spec.search_path();
+        let (executable, entry) = image
+            .find(spec.program(), &declared_search_path)
+            .ok_or_else(|| ConfigError::Process {
+                table: table.to_string(),
+                reason: image.refusal(spec.program(), &declared_search_path),
+            })?;
+        if let Some(command) = launch.approved.and_then(|reach| reach.command.as_ref())
+            && command.path() != entry.real
+        {
+            return Err(ConfigError::Process {
+                table: table.to_string(),
+                reason: "configured command identity changed before launch".to_string(),
+            }
+            .into());
+        }
+        let (working_directory, spelled) = match &spec.workspace {
+            Some(declared) => (declared.as_path(), "`workspace`"),
+            None => (launch.fallback_workspace, "the working directory"),
+        };
+        let working_directory =
+            working_directory
+                .canonicalize()
+                .map_err(|source| ConfigError::Process {
+                    table: table.to_string(),
+                    reason: format!(
+                        "cannot resolve {spelled} {}: {source}",
+                        working_directory.display()
+                    ),
+                })?;
+        if !working_directory.is_dir() {
+            return Err(ConfigError::Process {
+                table: table.to_string(),
+                reason: format!(
+                    "{spelled} {} is not a directory",
+                    working_directory.display()
+                ),
+            }
+            .into());
+        }
+        crate::record::workspace::refuse_operator_home(&working_directory)?;
+        let trust_bundle = match (launch.egress, attachment.trust_bundle.as_ref()) {
+            (EgressMode::Gateway, Some(bundle)) => Some(bundle.path.clone()),
+            _ => None,
+        };
+        let phantoms: Vec<(String, String)> = attachment
+            .phantoms
+            .iter()
+            .map(|phantom| (phantom.name.clone(), phantom.value.clone()))
+            .collect();
+        let environment = environment::compose(&environment::Inputs {
+            phantoms: &phantoms,
+            declared: &spec.env,
+            home: &home,
+            search_path: &declared_search_path,
+            alias_directory: &layout.bin_directory(),
+            aliases_first: false,
+            working_directory: &working_directory,
+            attachment,
+            route: match launch.egress {
+                EgressMode::Gateway => environment::Route::Gateway {
+                    trust_bundle: trust_bundle.as_deref(),
+                },
+                EgressMode::Native => environment::Route::Native,
+            },
+        })?;
+        let mut arguments: Vec<String> = environment::expanded_arguments(spec, attachment)
+            .map_err(|reason| ConfigError::Process {
+                table: table.to_string(),
+                reason,
+            })?;
+        arguments.extend(launch.trailing.iter().cloned());
+        let argument_zero = launch
+            .argument_zero
+            .unwrap_or(executable.as_path())
+            .to_path_buf();
+        Ok(RemoteLaunch {
+            image: image.image.clone(),
+            executable,
+            program_identity: entry.real.clone(),
+            sha256: entry.sha256.clone(),
+            argument_zero,
+            arguments,
+            environment,
+            working_directory,
         })
     }
 

@@ -27,6 +27,8 @@ pub(crate) mod descriptor_limit;
 #[cfg(unix)]
 pub(crate) mod diagnostics;
 pub(crate) mod events;
+// PROTOTYPE (pair-of-VMs): the agent image's program files, which tools and stdio MCP servers run.
+pub(crate) mod agent_image;
 pub(crate) mod hardening;
 pub(crate) mod hosted;
 pub(crate) mod installation;

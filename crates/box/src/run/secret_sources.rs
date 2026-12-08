@@ -209,6 +209,7 @@ impl SecretSources {
                 .source(&scheme)
                 .ok_or_else(|| refuse("its program was not checked".to_string()))?
                 .opened()
+                .ok_or_else(|| refuse("its program file is not open".to_string()))?
                 .try_clone()
                 .map_err(|error| {
                     refuse(format!("its program file cannot be held open: {error}"))

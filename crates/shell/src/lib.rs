@@ -31,5 +31,6 @@ pub use floor::check_url_safe;
 pub use kernel::{Filesystem, ShellKernel};
 pub use network::Network;
 pub use program::{
-    HostPrograms, HostSpawn, HostSpawnFuture, HostSpawnOutcome, HostSpawner, implements_program,
+    HostPrograms, HostSpawn, HostSpawnFuture, HostSpawnOutcome, HostSpawner, ProgramIdentities,
+    bind_programs_to_image, implements_program,
 };

@@ -72,6 +72,32 @@ pub(crate) struct LeftOut {
 pub(crate) fn leave_out_absent(record: &mut Record) -> Result<Vec<LeftOut>, BoxError> {
     use super::contain::boundary::environment;
 
+    // PROTOTYPE (pair-of-VMs): with an agent image, a tool or stdio MCP program the image lacks
+    // refuses the run, and nothing is left out for this VM lacking it.
+    if let Some(image) =
+        super::agent_image::configured().map_err(|reason| ConfigError::Contract { reason })?
+    {
+        for (label, spec) in &record.tool {
+            if image.find(spec.program(), &spec.search_path()).is_none() {
+                return Err(ConfigError::Process {
+                    table: format!("[tool.{label}]"),
+                    reason: image.refusal(spec.program(), &spec.search_path()),
+                }
+                .into());
+            }
+        }
+        for (name, contained) in &record.contained_mcp {
+            let spec = &contained.spec;
+            if image.find(spec.program(), &spec.search_path()).is_none() {
+                return Err(ConfigError::Process {
+                    table: format!("[mcp.{name}]"),
+                    reason: image.refusal(spec.program(), &spec.search_path()),
+                }
+                .into());
+            }
+        }
+        return Ok(Vec::new());
+    }
     let mut left_out = Vec::new();
     for (label, spec) in &record.tool {
         if !super::contain::executable::is_absent(spec.program(), &spec.search_path()) {
@@ -102,7 +128,8 @@ pub(crate) struct ConfiguredCommand {
     routes: Vec<PathBuf>,
     /// Each symbolic link that the resolution of a secret source program passes through.
     links: Vec<PathBuf>,
-    opened: File,
+    /// The opened program file, or `None` for a program in the agent image (PROTOTYPE).
+    opened: Option<File>,
     identity: (u64, u64),
     loaded: FileState,
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -136,11 +163,13 @@ impl ConfiguredCommands {
             .tool
             .iter()
             .map(|(label, spec)| {
-                let command = ConfiguredCommand::load(
-                    format!("[tool.{label}]"),
-                    spec.program(),
-                    &spec.search_path(),
-                )?;
+                let table = format!("[tool.{label}]");
+                // PROTOTYPE (pair-of-VMs): a tool runs from the agent image, not this VM.
+                if let Some(image) = super::agent_image::active() {
+                    let command = ConfiguredCommand::from_image(table, spec, image)?;
+                    return Ok((label.clone(), Arc::new(command)));
+                }
+                let command = ConfiguredCommand::load(table, spec.program(), &spec.search_path())?;
                 Ok((label.clone(), Arc::new(command)))
             })
             .collect::<Result<_, BoxError>>()?;
@@ -429,7 +458,7 @@ impl ConfiguredCommand {
             invoked,
             routes,
             links: Vec::new(),
-            opened,
+            opened: Some(opened),
             identity: (metadata.dev(), metadata.ino()),
             loaded,
             #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -439,10 +468,52 @@ impl ConfiguredCommand {
         Ok(command)
     }
 
+    /// PROTOTYPE (pair-of-VMs): the command `spec` names in the agent image. Its identity is the
+    /// image's canonical path; the exec helper checks the file's sha256 before it runs it.
+    pub(crate) fn from_image(
+        table: String,
+        spec: &crate::record::config::process::ProcessSpec,
+        image: &super::agent_image::Manifest,
+    ) -> Result<Self, BoxError> {
+        let (invoked, entry) =
+            image
+                .find(spec.program(), &spec.search_path())
+                .ok_or_else(|| ConfigError::Process {
+                    table: table.clone(),
+                    reason: image.refusal(spec.program(), &spec.search_path()),
+                })?;
+        let mut routes = vec![invoked.clone()];
+        let authored = Path::new(spec.program());
+        if authored.is_absolute() && authored != invoked {
+            routes.push(authored.to_path_buf());
+        }
+        Ok(Self {
+            table,
+            path: entry.real.clone(),
+            invoked,
+            routes,
+            links: Vec::new(),
+            opened: None,
+            // No file here has this identity.
+            identity: (u64::MAX, u64::MAX),
+            loaded: FileState {
+                links: 1,
+                owner: 0,
+                group: 0,
+                mode: 0,
+            },
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            needs_alias_scan: false,
+        })
+    }
+
     /// Whether the current target can omit the hard-link scan for this command.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn every_name_beside(&self, target: &Path) -> bool {
-        aliases::every_name_beside(&self.path, &self.opened, self.identity, target)
+        match &self.opened {
+            Some(opened) => aliases::every_name_beside(&self.path, opened, self.identity, target),
+            None => true,
+        }
     }
 
     pub(crate) fn path(&self) -> &Path {
@@ -457,12 +528,17 @@ impl ConfiguredCommand {
         self.loaded.links > 1
     }
 
-    pub(crate) fn opened(&self) -> &File {
-        &self.opened
+    /// The opened program file, or `None` for a program in the agent image (PROTOTYPE).
+    pub(crate) fn opened(&self) -> Option<&File> {
+        self.opened.as_ref()
     }
 
     pub(crate) fn verify(&self) -> Result<(), BoxError> {
-        let unchanged_names = self.opened.metadata().is_ok_and(|metadata| {
+        // PROTOTYPE (pair-of-VMs): an image program has no file here; the exec helper checks it.
+        let Some(opened) = &self.opened else {
+            return Ok(());
+        };
+        let unchanged_names = opened.metadata().is_ok_and(|metadata| {
             let now = FileState::of(&metadata);
             if self.loaded.links == 1 {
                 now.links == 1
@@ -472,7 +548,7 @@ impl ConfiguredCommand {
                 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
                 let protected_by_reach = false;
                 now == self.loaded
-                    && (protected_by_reach || !writable_by_this_user(&self.opened, &self.path, now))
+                    && (protected_by_reach || !writable_by_this_user(opened, &self.path, now))
             }
         });
         if unchanged_names
@@ -1482,7 +1558,7 @@ mod tests {
                 loaded: loaded.unwrap_or_else(|| FileState::of(&metadata)),
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
                 needs_alias_scan: false,
-                opened,
+                opened: Some(opened),
             }
         };
         loaded_as(&system, None)

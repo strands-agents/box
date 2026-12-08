@@ -590,6 +590,34 @@ async fn hosted(
     };
     for (label, spec) in &locked.record.tool {
         let table = format!("[tool.{label}]");
+        // PROTOTYPE (pair-of-VMs): a tool from the agent image is checked against the manifest and
+        // disclosed by its image identity; nothing about it is read from this VM.
+        #[cfg(target_os = "linux")]
+        if let Some(image) = crate::run::agent_image::active() {
+            let launch = Boundary::remote(
+                spec,
+                Launch {
+                    table: &table,
+                    trailing: &[],
+                    fallback_workspace: &locked.workspace,
+                    shebang_interpreters: ShebangInterpreters::Granted,
+                    runtime_reach: RuntimeReach::Leaf,
+                    argument_zero: None,
+                    egress: EgressMode::for_spec(spec),
+                    approved: hosted.approved().table(&table),
+                },
+                &site,
+                image,
+            )?;
+            ::diagnostics::diag!(
+                B0201,
+                "{table} runs in the agent VM from image {}: {} (sha256 {})",
+                launch.image,
+                launch.program_identity.display(),
+                launch.sha256
+            );
+            continue;
+        }
         let boundary = Boundary::translate(
             spec,
             Launch {

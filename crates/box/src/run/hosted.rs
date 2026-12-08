@@ -412,6 +412,61 @@ fn tool_spawner(
                 stored: &selection.record,
                 protected_sources: &protected_sources,
             };
+            // PROTOTYPE (pair-of-VMs): a tool from the agent image runs there, identified by the
+            // image manifest; this VM holds no copy of it and builds no containment for it.
+            #[cfg(target_os = "linux")]
+            if let Some(image) = crate::run::agent_image::active() {
+                let launch = Boundary::remote(
+                    &selected.spec,
+                    Launch {
+                        table: &table,
+                        trailing: &selected.trailing,
+                        fallback_workspace: &cwd,
+                        shebang_interpreters: selected.shebang_interpreters,
+                        runtime_reach: RuntimeReach::Leaf,
+                        argument_zero: Some(&spawn.invoked),
+                        egress: EgressMode::for_spec(&selected.spec),
+                        approved: Some(reach),
+                    },
+                    &site,
+                    image,
+                )
+                .map_err(|error| std::io::Error::other(error.to_string()))?;
+                if launch.working_directory != spawn.cwd.as_path() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "the tool working directory does not match the policy-approved directory",
+                    ));
+                }
+                if launch.program_identity != spawn.program {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "the tool program does not match the program the decision named",
+                    ));
+                }
+                if selected.spec.native_egress() {
+                    let label = table
+                        .strip_prefix("[tool.")
+                        .and_then(|rest| rest.strip_suffix(']'))
+                        .unwrap_or(&table);
+                    recorder.record(telemetry::EffectiveDecision::enforcement_permit(
+                        "egress:native",
+                        label.to_string(),
+                        "native-egress",
+                    ));
+                }
+                let remote = crate::run::remote_exec::configured()?.ok_or_else(|| {
+                    std::io::Error::other(
+                        "an agent image needs STRANDS_BOX_REMOTE_EXEC to run its tools",
+                    )
+                })?;
+                let captured = remote.run_image(&launch, spawn.stdin).await?;
+                return Ok(box_shell::HostSpawnOutcome {
+                    status: captured.status,
+                    stdout: captured.stdout,
+                    stderr: captured.stderr,
+                });
+            }
             let boundary = Boundary::translate(
                 &selected.spec,
                 Launch {
@@ -640,6 +695,71 @@ impl McpLeafLauncher {
         Ok(boundary.with_arguments(arguments))
     }
 
+    /// PROTOTYPE (pair-of-VMs): the server's launch from the agent image, with its effective
+    /// arguments, or `None` when no agent image is configured.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn prepare_remote(
+        &self,
+        server: &crate::record::config::mcp::McpServer,
+        received: &[String],
+    ) -> Result<Option<crate::run::contain::boundary::RemoteLaunch>, BoxError> {
+        let Some(image) = crate::run::agent_image::active() else {
+            return Ok(None);
+        };
+        let contained = self.record.contained_mcp.get(&server.name).ok_or_else(|| {
+            BoxError::from(ConfigError::Contract {
+                reason: format!("no contained MCP server named {:?}", server.name),
+            })
+        })?;
+        let table = format!("[mcp.{}]", server.name);
+        let site = Site {
+            attachment: &self.attachment,
+            layout: &self.layout,
+            stored: &self.record,
+            protected_sources: &self.protected_sources,
+        };
+        let launch = Boundary::remote(
+            &contained.spec,
+            Launch {
+                table: &table,
+                trailing: &[],
+                fallback_workspace: &self.workspace,
+                shebang_interpreters: ShebangInterpreters::Granted,
+                argument_zero: None,
+                runtime_reach: RuntimeReach::Leaf,
+                egress: EgressMode::for_spec(&contained.spec),
+                approved: self.approved.table(&table),
+            },
+            &site,
+            image,
+        )?;
+        if !server.argument_wildcards {
+            return Ok(Some(launch));
+        }
+        if received.len() != launch.arguments.len() {
+            return Err(ConfigError::Mcp {
+                name: server.name.clone(),
+                reason: "received argument count differs from the configured command".into(),
+            }
+            .into());
+        }
+        let arguments = contained
+            .spec
+            .fixed_arguments()
+            .iter()
+            .zip(&launch.arguments)
+            .zip(received)
+            .map(|((declared, expanded), received)| {
+                if declared == "*" {
+                    received.clone()
+                } else {
+                    expanded.clone()
+                }
+            })
+            .collect();
+        Ok(Some(launch.with_arguments(arguments)))
+    }
+
     /// Spawn the contained streaming leaf `boundary` describes.
     pub(crate) async fn spawn(
         &self,
@@ -813,7 +933,14 @@ impl HostedBox {
             if spec.grammar.is_some() && name != crate::record::config::grammar::called_name(spec) {
                 program_finds_command(label, name, command, search_path)?;
             }
-            bindings.declare_tool(command.opened(), command.path(), command.invoked(), name)?;
+            // PROTOTYPE (pair-of-VMs): a grammar binds an opened file, which an image program lacks.
+            let opened = command.opened().ok_or_else(|| ConfigError::Process {
+                table: table.clone(),
+                reason: "a tool grammar needs its program file in this VM, which an agent image \
+                         program is not (PROTOTYPE)"
+                    .to_string(),
+            })?;
+            bindings.declare_tool(opened, command.path(), command.invoked(), name)?;
         }
         for contained in record.contained_mcp.values() {
             let spec = &contained.spec;
@@ -1298,7 +1425,8 @@ fn program_finds_command(
         .as_deref()
         .and_then(|path| std::fs::metadata(path).ok())
         .map(identity);
-    if reached.is_some() && reached == command.opened().metadata().ok().map(identity) {
+    let opened = command.opened().and_then(|opened| opened.metadata().ok());
+    if reached.is_some() && reached == opened.map(identity) {
         return Ok(());
     }
     let finds = match &found {

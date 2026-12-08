@@ -8,6 +8,28 @@ use std::sync::Arc;
 /// The absolute file each bare name runs, looked up before `PATH`.
 pub type HostPrograms = Arc<BTreeMap<String, PathBuf>>;
 
+/// PROTOTYPE (pair of VMs): maps a program spelling to its canonical identity in the image the
+/// program runs from, or `None` when that image has no such file.
+pub type ProgramIdentities = Arc<dyn Fn(&Path) -> Option<PathBuf> + Send + Sync>;
+
+static PROGRAM_IDENTITIES: std::sync::OnceLock<ProgramIdentities> = std::sync::OnceLock::new();
+
+/// PROTOTYPE (pair of VMs): bind host programs through `identities` instead of this machine's
+/// filesystem, for the rest of the process. The decision stays here; only where a program's identity
+/// comes from changes. The first call wins.
+pub fn bind_programs_to_image(identities: ProgramIdentities) {
+    let _ = PROGRAM_IDENTITIES.set(identities);
+}
+
+/// The canonical identity of `path`: in the image when one is bound, else on this machine.
+fn identity_of(path: &Path) -> io::Result<PathBuf> {
+    match PROGRAM_IDENTITIES.get() {
+        Some(identities) => identities(path)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "not in the agent image")),
+        None => path.canonicalize(),
+    }
+}
+
 /// One host-binary spawn handed to a [`HostSpawner`].
 pub struct HostSpawn {
     /// The canonical identity of the program that runs.
@@ -87,7 +109,7 @@ pub(super) fn host_program(
     if !program.contains('/')
         && let Some(declared) = declared.get(program)
     {
-        return Some(match declared.canonicalize() {
+        return Some(match identity_of(declared) {
             Ok(identity) => HostProgram::bound(&identity, &lexical_absolute(declared)),
             Err(_) => HostProgram::unbound(declared),
         });
@@ -104,13 +126,13 @@ fn host_program_on(program: &str, cwd: &Path, path_var: &str) -> Option<HostProg
         } else {
             cwd.join(spelled)
         };
-        return Some(match candidate.canonicalize() {
+        return Some(match identity_of(&candidate) {
             Ok(identity) => HostProgram::bound(&identity, &lexical_absolute(&candidate)),
             Err(_) => HostProgram::unbound(&candidate),
         });
     }
     let found = PathBuf::from(host_path_lookup(program, path_var)?);
-    let identity = found.canonicalize().ok()?;
+    let identity = identity_of(&found).ok()?;
     Some(HostProgram::bound(&identity, &lexical_absolute(&found)))
 }
 
@@ -141,6 +163,9 @@ fn host_path_lookup(program: &str, path_var: &str) -> Option<String> {
 
 fn is_host_executable(candidate: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt as _;
+    if let Some(identities) = PROGRAM_IDENTITIES.get() {
+        return identities(candidate).is_some();
+    }
     std::fs::metadata(candidate)
         .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
 }
