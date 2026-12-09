@@ -1,5 +1,6 @@
-//! A rule whose only action is reserved, two rules with one `@id`, a cap written as a permit
-//! beside a broader permit, or a read of the input across action families refuses the load.
+//! A rule whose only action is reserved, two rules with one `@id`, an unknown annotation, a cap
+//! written as a permit beside a broader permit, or a read of the input across action families
+//! refuses the load.
 
 mod support;
 
@@ -194,6 +195,121 @@ fn distinct_ids_load_and_blank_or_absent_ids_never_conflict() {
     "#;
     validate(blank).expect("blank ids validate");
     assert!(open(blank).expect("blank ids load").warnings().is_empty());
+}
+
+const UNKNOWN_ANNOTATION: &str = r#"
+    permit(principal == Box::Agent::"self", action == Box::Action::"shell:exec", resource);
+    @id("no_new_dependencies")
+    @reason("New dependencies need review by the team")
+    forbid(principal == Box::Agent::"self", action == Box::Action::"fs:write", resource);
+"#;
+
+fn unknown_annotation_refusal(result: Result<(), PolicyError>) -> String {
+    match result {
+        Err(PolicyError::UnknownAnnotation(reason)) => reason,
+        Err(other) => panic!("expected an unknown-annotation refusal, got {other}"),
+        Ok(()) => panic!("a rule with an unknown annotation must refuse the load"),
+    }
+}
+
+#[test]
+fn an_unknown_annotation_is_refused_and_the_refusal_names_it_its_rule_and_a_known_name() {
+    let reason = unknown_annotation_refusal(validate(UNKNOWN_ANNOTATION));
+    assert_eq!(
+        reason,
+        "rule @id(\"no_new_dependencies\") (rule 2) carries the unknown annotation `@reason`; \
+         did you mean `@description`?"
+    );
+    assert_eq!(
+        unknown_annotation_refusal(open(UNKNOWN_ANNOTATION).map(|_| ())),
+        reason
+    );
+    assert_eq!(
+        PolicyError::UnknownAnnotation(reason.clone()).to_string(),
+        "policy uses an unknown annotation: rule @id(\"no_new_dependencies\") (rule 2) carries \
+         the unknown annotation `@reason`; did you mean `@description`?"
+    );
+
+    let check = PolicyEngine::check(&Operator::unanchored(), &[source(UNKNOWN_ANNOTATION)], true);
+    let [finding] = check.errors() else {
+        panic!("expected one finding, got {:?}", check.errors());
+    };
+    assert_eq!(
+        format!(
+            "{}; {}",
+            finding.message(),
+            finding.help().expect("a known name")
+        ),
+        reason
+    );
+    let rule = &finding.rules()[0];
+    assert_eq!(
+        (rule.position(), rule.id()),
+        (2, Some("no_new_dependencies"))
+    );
+
+    let every_one = unknown_annotation_refusal(validate(
+        r#"@ID("a") @reviewed permit(principal, action == Box::Action::"fs:read", resource);"#,
+    ));
+    assert_eq!(
+        every_one,
+        "the permit rule with no @id (rule 1) carries the unknown annotation `@ID`; did you \
+         mean `@id`?; the permit rule with no @id (rule 1) carries the unknown annotation \
+         `@reviewed`; did you mean `@description`?"
+    );
+}
+
+#[test]
+fn a_rule_with_only_known_annotations_loads_with_no_warning() {
+    let known = UNKNOWN_ANNOTATION.replace("@reason", "@description");
+    validate(&known).expect("known annotations validate");
+    let engine = open(&known).expect("known annotations load");
+    assert!(engine.warnings().is_empty(), "{:?}", engine.warnings());
+
+    // The second line of the description starts with `@reason(` and is text, not an annotation.
+    let two_lines = "permit(principal, action == Box::Action::\"shell:exec\", resource);
+@description(\"New dependencies need review.
+@reason(\\\"ask the team\\\")\")
+forbid(principal, action == Box::Action::\"fs:write\", resource);";
+    validate(two_lines).expect("a description over two lines validates");
+    open(two_lines).expect("a description over two lines loads");
+}
+
+#[test]
+fn every_staged_load_path_refuses_an_unknown_annotation_on_a_rule_that_waits_for_a_tool_schema() {
+    let waiting = r#"permit(principal, action == Box::Action::"shell:exec", resource);
+        @id("alpha_read") @reason("Reads need review")
+        forbid(principal, action == alpha::Action::"read", resource);"#;
+    let expected = "rule @id(\"alpha_read\") (rule 2) carries the unknown annotation `@reason`; \
+                    did you mean `@description`?";
+    assert_eq!(
+        unknown_annotation_refusal(PolicyEngine::validate_staged(&[source(waiting)])),
+        expected
+    );
+    let check = PolicyEngine::check(&Operator::unanchored(), &[source(waiting)], false);
+    let [finding] = check.errors() else {
+        panic!("expected one finding, got {:?}", check.errors());
+    };
+    assert_eq!(
+        format!(
+            "{}; {}",
+            finding.message(),
+            finding.help().expect("a known name")
+        ),
+        expected
+    );
+    let history = tempfile::tempdir().expect("history directory");
+    match PolicyEngine::open_staged(
+        &Operator::unanchored(),
+        vec![source(waiting)],
+        &history.path().join("dogwood.redb"),
+    ) {
+        Err(PolicyStagingError::Policy(PolicyError::UnknownAnnotation(reason))) => {
+            assert_eq!(reason, expected);
+        }
+        Err(other) => panic!("expected an unknown-annotation refusal, got {other}"),
+        Ok(_) => panic!("a rule with an unknown annotation must refuse the staged load"),
+    }
 }
 
 /// The content writes completed in the last hour, as a temporal count compared with `{op}`.

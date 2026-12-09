@@ -187,10 +187,10 @@ permit ( principal, action == Drupe::Action::"SellShares", resource )
 when { context.input.shares <= 50 };
 ```
 
-The value string is optional, so both `@id("x")` and a bare `@reviewed` are legal. A rule
-may carry any number of annotations. Annotations are purely for diagnostics and reporting
-(the `@id` key names a rule so tools can refer to it) — they never change whether a rule
-matches.
+The grammar makes the value string optional and accepts any key, but the box refuses at
+load any annotation other than `@id` and `@description`, so a bare `@reviewed` does not
+load. Annotations are purely for diagnostics and reporting (the `@id` key names a rule so
+tools can refer to it) — they never change whether a rule matches.
 
 #### `@description` — guidance the agent reads on a denial
 
