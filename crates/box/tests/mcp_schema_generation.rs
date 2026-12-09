@@ -200,13 +200,13 @@ fn install_failing_server(bin: &Path, program: &str) {
     );
 }
 
-/// Grant only the shell interpreter, the fixture's optional input script, and its trace files.
+/// Grant read access to the fixture and its shell, plus read-write access to any trace files.
 fn allow_server_fixture(
     config: &Path,
     workspace: &Path,
     name: &str,
     trace: Option<&str>,
-    script: Option<&Path>,
+    executable: &Path,
 ) {
     use std::io::Write as _;
     let mut reads = vec![
@@ -215,8 +215,13 @@ fn allow_server_fixture(
             .expect("resolve the shell interpreter"),
     ];
     let mut writes = Vec::new();
-    if let Some(script) = script {
-        reads.push(script.to_path_buf());
+    // On macOS the executable grant lets the kernel start a script. Its interpreter still has
+    // to open the script to read it. An alias of the shell itself is already covered above.
+    let executable = executable
+        .canonicalize()
+        .expect("resolve the fixture executable");
+    if !reads.contains(&executable) {
+        reads.push(executable);
     }
     if let Some(program) = trace {
         for extension in ["trace", "home"] {
@@ -492,7 +497,13 @@ fn generate_schema_uses_the_selected_config_outside_the_operator_home() {
     .expect("write the selected config");
     install_server(&bin, "chosen-mcp", "selected_tool", "value");
 
-    allow_server_fixture(&config, &working, "selected", Some("chosen-mcp"), None);
+    allow_server_fixture(
+        &config,
+        &working,
+        "selected",
+        Some("chosen-mcp"),
+        &bin.join("chosen-mcp"),
+    );
     let output = Command::new(box_binary())
         .args([
             "policy",
@@ -558,7 +569,13 @@ fn generate_schema_leaves_out_a_tool_whose_schema_does_not_generate() {
     });
     install_server_response(&bin, "repro-mcp", &tools);
 
-    allow_server_fixture(&config, root.path(), "repro", Some("repro-mcp"), None);
+    allow_server_fixture(
+        &config,
+        root.path(),
+        "repro",
+        Some("repro-mcp"),
+        &bin.join("repro-mcp"),
+    );
     let output = Command::new(box_binary())
         .args([
             "policy",
@@ -595,6 +612,77 @@ fn generate_schema_leaves_out_a_tool_whose_schema_does_not_generate() {
     assert!(!actions.contains(r#"action "create_account""#), "{actions}");
 }
 
+#[cfg(unix)]
+#[test]
+fn a_shell_server_lists_tools_with_read_access_to_its_script() {
+    let fixture = schema_fixture_root();
+    let root = fixture.path();
+    let workspace = root.join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let config = root.join("box.toml");
+    let server = root.join("catalog");
+    let shell = std::fs::canonicalize("/bin/sh").unwrap();
+    let previous = install_existing_artifacts(&workspace.join("schemas"));
+    install_server(root, "catalog", "catalog_tool", "value");
+    let base_config = format!(
+        r#"name = "schema"
+box_dir = {state:?}
+
+[mcp.catalog]
+type = "stdio"
+command = [{server:?}]
+"#,
+        state = root.join("state")
+    );
+    let list = |readable_executable: &Path| {
+        std::fs::write(&config, &base_config).unwrap();
+        allow_server_fixture(
+            &config,
+            &workspace,
+            "catalog",
+            Some("catalog"),
+            readable_executable,
+        );
+        Command::new(box_binary())
+            .args(["policy", "generate-schema", "--config"])
+            .arg(&config)
+            .args(["--output-dir", "schemas"])
+            .current_dir(&workspace)
+            .env("HOME", root)
+            .output()
+            .unwrap()
+    };
+    if cfg!(target_os = "macos") {
+        let first = list(&shell);
+        assert!(
+            !first.status.success(),
+            "Seatbelt requires the interpreter to be able to read the script"
+        );
+        let stderr = String::from_utf8_lossy(&first.stderr);
+        assert!(
+            stderr.contains("cannot discover MCP server \"catalog\""),
+            "{stderr}"
+        );
+        assert_existing_artifacts(&previous);
+        assert!(
+            std::fs::read(workspace.join("catalog.trace"))
+                .unwrap()
+                .is_empty()
+        );
+    }
+    let granted = list(&server);
+    assert!(
+        granted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&granted.stderr)
+    );
+    assert!(
+        std::fs::read_to_string(previous.0)
+            .unwrap()
+            .contains(r#"action "catalog_tool""#)
+    );
+}
+
 #[test]
 fn generate_schema_uses_an_absolute_command_instead_of_a_path_decoy() {
     let home = schema_fixture_root();
@@ -617,7 +705,13 @@ fn generate_schema_uses_an_absolute_command_instead_of_a_path_decoy() {
     )
     .expect("write the selected executable");
 
-    allow_server_fixture(&config, &workspace, "selected", Some("chosen-mcp"), None);
+    allow_server_fixture(
+        &config,
+        &workspace,
+        "selected",
+        Some("chosen-mcp"),
+        &selected.join("chosen-mcp"),
+    );
     let output = Command::new(box_binary())
         .args(["policy", "generate-schema", "--config"])
         .arg(&config)
@@ -817,14 +911,14 @@ fn generate_schema_writes_the_engine_composition_from_a_nested_directory() {
         &nested,
         "issues-mcp",
         Some("fake-issues-mcp"),
-        None,
+        &bin.join("fake-issues-mcp"),
     );
     allow_server_fixture(
         &config.join("box.toml"),
         &nested,
         "aws-mcp",
         Some("fake-aws-mcp"),
-        None,
+        &bin.join("fake-aws-mcp"),
     );
     let output = Command::new(box_binary())
         .args(["policy", "generate-schema", "--config"])
@@ -1490,14 +1584,14 @@ fn top_level_type_names_are_readable_and_scoped_per_server() {
         &workspace,
         "issues-mcp",
         Some("fake-issues-mcp"),
-        None,
+        &bin.join("fake-issues-mcp"),
     );
     allow_server_fixture(
         &config.join("box.toml"),
         &workspace,
         "aws-mcp",
         Some("fake-aws-mcp"),
-        None,
+        &bin.join("fake-aws-mcp"),
     );
     let output = Command::new(box_binary())
         .args(["policy", "generate-schema", "--config"])
@@ -1564,7 +1658,7 @@ fn duplicate_tool_names_are_refused_before_schema_install() {
             &workspace,
             "duplicate",
             None,
-            Some(&bin.join("fake-duplicate-mcp")),
+            &bin.join("fake-duplicate-mcp"),
         );
         let output = Command::new(box_binary())
             .args(["policy", "generate-schema", "--config"])
@@ -1633,14 +1727,14 @@ fn colliding_server_namespaces_are_refused_before_schema_install() {
         &workspace,
         "a.b",
         Some("fake-a-dot-mcp"),
-        None,
+        &bin.join("fake-a-dot-mcp"),
     );
     allow_server_fixture(
         &config.join("box.toml"),
         &workspace,
         "a-b",
         Some("fake-a-dash-mcp"),
-        None,
+        &bin.join("fake-a-dash-mcp"),
     );
     let output = Command::new(box_binary())
         .args(["policy", "generate-schema", "--config"])
@@ -1691,7 +1785,7 @@ fn input_local_type_shadows_the_same_named_server_type() {
         &workspace,
         "shadow",
         Some("fake-shadow-mcp"),
-        None,
+        &bin.join("fake-shadow-mcp"),
     );
     let output = Command::new(box_binary())
         .args(["policy", "generate-schema", "--config"])
@@ -1794,7 +1888,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"tools":[{"name":"second","desc
         &workspace,
         "paged",
         Some("paged"),
-        None,
+        &bin.join("fake-paged-mcp"),
     );
     let output = Command::new(box_binary())
         .args(["policy", "generate-schema", "--config"])
@@ -1942,7 +2036,13 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2099-01-01",
     )
     .expect("write box.toml");
 
-    allow_server_fixture(&config.join("box.toml"), &workspace, "future", None, None);
+    allow_server_fixture(
+        &config.join("box.toml"),
+        &workspace,
+        "future",
+        None,
+        &bin.join("fake-future-mcp"),
+    );
     let output = Command::new(box_binary())
         .args(["policy", "generate-schema", "--config"])
         .arg(config.join("box.toml"))
@@ -1995,7 +2095,13 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05",
     )
     .expect("write box.toml");
 
-    allow_server_fixture(&config.join("box.toml"), &workspace, "no-tools", None, None);
+    allow_server_fixture(
+        &config.join("box.toml"),
+        &workspace,
+        "no-tools",
+        None,
+        &bin.join("fake-no-tools-mcp"),
+    );
     let output = Command::new(box_binary())
         .args(["policy", "generate-schema", "--config"])
         .arg(config.join("box.toml"))
@@ -2087,12 +2193,20 @@ fn npx_lists_a_cached_version_offline_and_preserves_schemas_with_an_empty_cache(
     let fixture = schema_fixture_root();
     let root = fixture.path();
     let workspace = root.join("work");
+    let server_workspace = root.join("npm-workspace");
     let home = root.join("home");
     let package = root.join("package");
     let trusted = root.join("trusted-cache");
     let warm = root.join("server-cache");
     let empty = root.join("empty-cache");
-    for directory in [&workspace, &home, &package, &trusted, &empty] {
+    for directory in [
+        &workspace,
+        &server_workspace,
+        &home,
+        &package,
+        &trusted,
+        &empty,
+    ] {
         std::fs::create_dir(directory).unwrap();
     }
     let name = "box-schema-fixture";
@@ -2201,7 +2315,7 @@ require('node:readline').createInterface({{input:process.stdin}}).on('line', lin
     let output_dir = workspace.join("schemas");
     let paths = artifact_paths(&output_dir);
     let npm = npx.parent().unwrap().parent().unwrap();
-    let shell = std::fs::canonicalize("/bin/sh").unwrap();
+    let shell = std::fs::canonicalize("/bin/bash").unwrap();
     let env = std::fs::canonicalize("/usr/bin/env").unwrap();
     let list = |cache: &Path| {
         std::fs::write(
@@ -2212,13 +2326,14 @@ box_dir = {state:?}
 [mcp.cached]
 type = "stdio"
 command = [{npx:?}, "--yes", {package_spec:?}]
+workspace = {server_workspace:?}
 env.PATH = {search_path:?}
 env.npm_config_registry = {registry:?}
 env.npm_config_cache = {cache:?}
 env.npm_config_offline = "true"
 env.npm_config_script_shell = {shell:?}
 [mcp.cached.filesystem]
-read = [{npm:?}, {cache:?}]
+read = [{npm:?}, {cache:?}, {server_workspace:?}]
 write = [{cache:?}]
 read_file = [{env:?}, {node:?}, {shell:?}]
 "#,
@@ -2241,11 +2356,24 @@ read_file = [{env:?}, {node:?}, {shell:?}]
             .unwrap()
     };
     let listed = list(&warm);
-    assert!(
-        listed.status.success(),
-        "{}",
-        String::from_utf8_lossy(&listed.stderr)
-    );
+    if !listed.status.success() {
+        let logs = std::fs::read_dir(warm.join("_logs"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|log| std::fs::read_to_string(log.path()).ok())
+            .flat_map(|text| {
+                text.lines()
+                    .filter(|line| line.contains("error"))
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        panic!(
+            "{}\nnpm fixture errors: {logs:?}",
+            String::from_utf8_lossy(&listed.stderr)
+        );
+    }
     let actions = std::fs::read(&paths.0).unwrap();
     let events = std::fs::read(&paths.1).unwrap();
     assert!(String::from_utf8_lossy(&actions).contains(r#"action "cached_profile_tool""#));
@@ -2329,7 +2457,7 @@ network.contain_egress = false
 env.PROFILE = "catalog"
 env.TEST_PORT = "{port}"
 [mcp.catalog.filesystem]
-read_file = [{bash:?}, {settings:?}, {trace:?}]
+read_file = [{server:?}, {bash:?}, {settings:?}, {trace:?}]
 write_file = [{trace:?}]
 "#,
         ),
@@ -2446,7 +2574,13 @@ command=[{server:?}]
             ),
         )
         .unwrap();
-        allow_server_fixture(&config, &workspace, "catalog", Some("catalog-server"), None);
+        allow_server_fixture(
+            &config,
+            &workspace,
+            "catalog",
+            Some("catalog-server"),
+            &server,
+        );
         Command::new(box_binary())
             .args([
                 "policy",
@@ -2527,9 +2661,15 @@ fn one_server_failure_leaves_every_existing_schema_unchanged() {
         &workspace,
         "a-good",
         Some("fake-good-mcp"),
-        None,
+        &bin.join("fake-good-mcp"),
     );
-    allow_server_fixture(&config.join("box.toml"), &workspace, "z-broken", None, None);
+    allow_server_fixture(
+        &config.join("box.toml"),
+        &workspace,
+        "z-broken",
+        None,
+        &bin.join("fake-broken-mcp"),
+    );
     let output = Command::new(box_binary())
         .args(["policy", "generate-schema", "--config"])
         .arg(config.join("box.toml"))

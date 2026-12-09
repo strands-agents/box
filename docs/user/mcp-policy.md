@@ -157,7 +157,10 @@ strands-box policy generate-schema --config my-box/box.toml --output-dir /tmp/sc
 
 For a local server, Box uses the command, arguments, working directory, environment, and file grants
 that `box run` uses. If the server reads a profile under its `HOME`, grant it read access to that
-file in `box.toml`. Box blocks network connections during listing and on every retry, even when the
+file in `box.toml`. On macOS, the shell also needs to read the server script. If no existing read
+grant covers the script, add its path to `read_file` in `[mcp.<name>.filesystem]`.
+
+Box blocks network connections during listing and on every retry, even when the
 server can connect directly during a run. Box starts no gateway and supplies no gateway credentials.
 A local server cannot use native filesystem policy during offline listing. In `box.toml`,
 `[experimental-features] native-filesystem-policy = true` applies to every local server. If the
@@ -189,7 +192,8 @@ when `box run` starts the server. Box allows 30 seconds for the server to report
 3. Under `[mcp.<name>]`, set `command = ["npx", "--yes", "<package>@<exact-version>"]` and
    `env.npm_config_cache` to the absolute path of the server’s copy. Set `env.npm_config_registry`
    if the registry differs from npm’s default. Grant read access to npm’s installation, Node.js,
-   and the shell npm starts. [Script commands on Linux](config.md#script-commands-on-linux)
+   and the shell npm starts. Give npm a working directory it can read to find its project settings.
+   [Script commands on Linux](config.md#script-commands-on-linux)
 4. Run `strands-box policy generate-schema --config my-box/box.toml --output-dir /tmp/schema`.
    An empty cache prevents offline listing. Prepare a fresh copy from the private cache before
    retrying. If the server command or arguments change, update the agent’s matching launch entry

@@ -154,8 +154,12 @@ fn registered_git_uses_the_selected_home_after_upgrade_and_restart() {
         eprintln!("skipping: the namespace launcher is not usable on this host");
         return;
     }
-    let fixture = ContractFixture::new();
+    let mut fixture = ContractFixture::new();
     let operator = fixture.home.path().canonicalize().unwrap();
+    // Keep the readable working directory separate from the Box configuration, policy, and profiles.
+    fixture.workspace = operator.join("git-project");
+    std::fs::create_dir(&fixture.workspace).unwrap();
+    let workspace = &fixture.workspace;
     let agent = operator.join("agent-profile");
     let separate = operator.join("tool-profile");
     let empty = operator.join("empty-profile");
@@ -173,11 +177,10 @@ fn registered_git_uses_the_selected_home_after_upgrade_and_restart() {
         std::fs::write(&profile, format!("[fixture]\n    profile = {marker}\n")).unwrap();
         profiles.push(profile);
     }
-    std::fs::write(
-        ungranted.join(".gitconfig"),
-        "[fixture]\nprofile = ungranted\n",
-    )
-    .unwrap();
+    let mut all_profiles = profiles.clone();
+    let initially_ungranted = ungranted.join(".gitconfig");
+    std::fs::write(&initially_ungranted, "[fixture]\nprofile = ungranted\n").unwrap();
+    all_profiles.push(initially_ungranted);
     // Use the actual Git executable on macOS, where /usr/bin/git can be a developer-tools launcher.
     #[cfg(target_os = "macos")]
     let git = {
@@ -194,20 +197,39 @@ fn registered_git_uses_the_selected_home_after_upgrade_and_restart() {
     let empty_env = format!("env.HOME = {empty:?}");
     let ungranted_env = format!("env.HOME = {ungranted:?}");
     let workload = r#"set -eu
-printf 'agent=%s\n' "$HOME"
+printf 'agent=%s\nagent-cwd=%s\n' "$HOME" "$PWD"
 while read -r field equals value; do
     if [ "$field" = profile ]; then printf 'agent-profile=%s\n' "$value"; fi
 done < "$HOME/.gitconfig"
-zsh -c 'printf "shell=%s\n" "$HOME"; git config --global --get fixture.profile || printf "missing\n"'"#;
-    for (inherit, agent_home, tool_env, expected) in [
-        (false, Some(&agent), "", "operator"),
-        (true, Some(&agent), "", "agent"),
-        (true, Some(&agent), "", "agent"), // A new Box process resumes the same stored configuration.
-        (true, Some(&agent), r#"env.HOME = "~""#, "operator"),
-        (true, Some(&agent), separate_env.as_str(), "tool"),
-        (true, Some(&agent), empty_env.as_str(), "missing"),
-        (true, Some(&agent), ungranted_env.as_str(), "missing"),
-        (true, None, "", "operator"),
+zsh -c 'printf "shell=%s\nshell-cwd=%s\n" "$HOME" "$PWD"; git config --global --get fixture.profile || printf "missing\n"'"#;
+    for (inherit, agent_home, tool_env, tool_reads, expected) in [
+        (false, Some(&agent), "", &profiles, "operator"),
+        (true, Some(&agent), "", &profiles, "agent"),
+        (true, Some(&agent), "", &profiles, "agent"), // A new Box process resumes the same stored configuration.
+        (
+            true,
+            Some(&agent),
+            r#"env.HOME = "~""#,
+            &profiles,
+            "operator",
+        ),
+        (true, Some(&agent), separate_env.as_str(), &profiles, "tool"),
+        (true, Some(&agent), empty_env.as_str(), &profiles, "missing"),
+        (
+            true,
+            Some(&agent),
+            ungranted_env.as_str(),
+            &profiles,
+            "missing",
+        ),
+        (
+            true,
+            Some(&agent),
+            ungranted_env.as_str(),
+            &all_profiles,
+            "ungranted",
+        ),
+        (true, None, "", &profiles, "operator"),
     ] {
         let opt_in = if inherit {
             "[experimental-features]\ninherit-agent-home = true"
@@ -223,9 +245,10 @@ zsh -c 'printf "shell=%s\n" "$HOME"; git config --global --get fixture.profile |
             "/bin/bash",
             &agent_env,
             &format!(
-                "[agent.filesystem]\nread_file = {profiles:?}\n\
+                "[agent.filesystem]\nread = [{workspace:?}]\nread_file = {profiles:?}\n\
                  [tool.git]\ncommand = [{git:?}]\nenv.GIT_CONFIG_NOSYSTEM = \"1\"\n{tool_env}\n\
-                 [tool.git.filesystem]\nread_file = {profiles:?}\n{opt_in}"
+                 env.GIT_CEILING_DIRECTORIES = {operator:?}\n\
+                 [tool.git.filesystem]\nread = [{workspace:?}]\nread_file = {tool_reads:?}\n{opt_in}"
             ),
         );
         let output = fixture.run(&fixture.config, &["-c", workload]);
@@ -237,10 +260,12 @@ zsh -c 'printf "shell=%s\n" "$HOME"; git config --global --get fixture.profile |
         } else {
             "operator"
         };
+        let cwd = workspace.display();
         assert_eq!(
             String::from_utf8_lossy(&output.stdout).trim(),
             format!(
-                "agent={expected_home}\nagent-profile={expected_agent_profile}\nshell={expected_home}\n{expected}"
+                "agent={expected_home}\nagent-cwd={cwd}\nagent-profile={expected_agent_profile}\n\
+                 shell={expected_home}\nshell-cwd={cwd}\n{expected}"
             ),
             "{reported}"
         );
