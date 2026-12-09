@@ -2322,6 +2322,16 @@ require('node:readline').createInterface({{input:process.stdin}}).on('line', lin
     let output_dir = workspace.join("schemas");
     let paths = artifact_paths(&output_dir);
     let npm = npx.parent().unwrap().parent().unwrap();
+    let bin = node.parent().unwrap();
+    let prefix = bin.parent().unwrap();
+    // On macOS, npx from a Node bundle needs to read that bundle's bin directory to start.
+    let read_bundle_bin = cfg!(target_os = "macos")
+        && prefix.join("include/node/node_version.h").is_file()
+        && npm == prefix.join("lib/node_modules/npm")
+        && !matches!(
+            prefix.to_str(),
+            Some("/" | "/usr" | "/usr/local" | "/opt/homebrew")
+        );
     let shell = std::fs::canonicalize("/bin/bash").unwrap();
     let env = std::fs::canonicalize("/usr/bin/env").unwrap();
     let diagnostic = server_workspace.join("report-npx-error");
@@ -2337,6 +2347,13 @@ exit "$status"
 "#,
     );
     let list = |cache: &Path, trace: bool| {
+        let mut readable = vec![npm, cache, &server_workspace];
+        let mut readable_files = vec![&env, &shell];
+        if read_bundle_bin {
+            readable.push(bin);
+        } else {
+            readable_files.push(&node);
+        }
         let mut command = vec![npx.to_str().unwrap(), "--yes", &package_spec];
         if trace {
             command.insert(0, diagnostic.to_str().unwrap());
@@ -2360,9 +2377,9 @@ env.npm_config_userconfig = {user_config:?}
 env.npm_config_globalconfig = {global_config:?}
 env.npm_config_script_shell = {shell:?}
 [mcp.cached.filesystem]
-read = [{npm:?}, {cache:?}, {server_workspace:?}]
+read = {readable:?}
 write = [{cache:?}]
-read_file = [{env:?}, {node:?}, {shell:?}]
+read_file = {readable_files:?}
 "#,
                 state = root.join("state")
             ),
