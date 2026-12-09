@@ -8,6 +8,7 @@ use std::sync::Arc;
 use policy::{Policy, PolicyEngine, ToolGrammars};
 
 use crate::error::{BoxError, ConfigError, DaemonError};
+#[cfg(test)]
 use crate::record::config::process::ProcessSpec;
 use crate::record::config::{
     AuthoritySource, ConfigureRequest, Record, RunContract, trailing_arguments,
@@ -15,7 +16,7 @@ use crate::record::config::{
 use crate::record::layout::BoxRoot;
 use crate::run::commands::ConfiguredCommands;
 use crate::run::contain::boundary::{
-    Boundary, EgressMode, Launch, RuntimeReach, ShebangInterpreters, Site,
+    ApprovedReach, Boundary, EgressMode, Launch, RuntimeReach, ShebangInterpreters, Site,
     file_watching_disclosure, incoming_mounts_disclosure, mach_disclosure,
 };
 use crate::run::contain::supervise::Contained;
@@ -84,6 +85,8 @@ fn commit_record_and_open_history(
 
 /// One locked box, before `HostedBox::open`.
 struct LockedRun {
+    /// Inherited-home runs validate and pin settings before replacing a compatible record.
+    approved: Option<Arc<ApprovedReach>>,
     root: BoxRoot,
     record: Record,
     /// The agent's effective working directory, canonical.
@@ -119,7 +122,8 @@ fn write_home_warnings(
 ) -> std::io::Result<()> {
     use crate::record::layout::disk_identity;
 
-    if agent_home == operator_home
+    if record.experimental_features.inherit_agent_home
+        || agent_home == operator_home
         || disk_identity(operator_home).is_some_and(|id| disk_identity(agent_home) == Some(id))
     {
         return Ok(());
@@ -135,7 +139,7 @@ fn write_home_warnings(
             ::diagnostics::diag!(
                 into output,
                 B0216,
-                "[{kind}.{name}] uses the operator's HOME {}. If the default changes to the agent's HOME {}, set env.HOME = \"~\" in [{kind}.{name}] to keep the operator's profile.",
+                "[{kind}.{name}] uses the operator's HOME {}. If the default changes to the agent's HOME {}, set env.HOME = \"~\" in [{kind}.{name}] to keep the operator's profile. If the Box CLI generates box.toml, edit profile.toml.",
                 operator_home.display().to_string().escape_debug(), agent_home.display().to_string().escape_debug()
             )?;
         }
@@ -559,15 +563,19 @@ async fn hosted(
         .agent
         .clone()
         .ok_or(ConfigError::EmptyWorkload)?;
-    let home = agent_home(&agent)?;
+    let operator_home = crate::record::layout::operator_home_directory()?;
+    let home = agent.home().path(&operator_home).to_path_buf();
     write_home_warnings(
         &locked.record,
         &home,
-        &crate::record::layout::operator_home_directory()?,
+        &operator_home,
         ::diagnostics::stderr().lock(),
     )
     .map_err(|source| ConfigError::Disclosure { source })?;
-    let commands = Arc::new(ConfiguredCommands::load(&locked.record)?);
+    let commands = match &locked.approved {
+        Some(approved) => Arc::clone(approved.commands()),
+        None => Arc::new(ConfiguredCommands::load(&locked.record)?),
+    };
     let policy = Arc::new(HostedBox::bind_tool_grammars(
         policy,
         &locked.record,
@@ -607,11 +615,19 @@ async fn hosted(
         .map_err(|source| ConfigError::Disclosure { source })?;
     ::diagnostics::diag!(B0302, "starting workload");
     let control = Arc::clone(&collector);
+    let approved = match locked.approved {
+        Some(approved) => approved,
+        None => Arc::new(ApprovedReach::judge_with(
+            &locked.record,
+            &locked.sources,
+            commands,
+        )?),
+    };
     let hosted = HostedBox::open(
         &locked.root,
         &locked.record,
         policy,
-        commands,
+        approved,
         collector,
         policy_decisions,
         secrets,
@@ -729,14 +745,6 @@ async fn hosted(
     contained.wait().await
 }
 
-/// The agent's `HOME`: its `env.HOME`, else the operator's own home.
-fn agent_home(agent: &ProcessSpec) -> Result<PathBuf, BoxError> {
-    match agent.env.get("HOME") {
-        Some(home) => Ok(PathBuf::from(home)),
-        None => crate::record::layout::operator_home_directory(),
-    }
-}
-
 fn read_contract(config: &Path) -> Result<RunContract, BoxError> {
     let invocation = std::env::current_dir().map_err(|source| ConfigError::Read {
         path: PathBuf::from("."),
@@ -813,6 +821,11 @@ fn prepare_contract(
     })?;
     // Before the record is stored, so no refusal sits between the record and the history of a
     // first run.
+    let approved = record
+        .experimental_features
+        .inherit_agent_home
+        .then(|| ApprovedReach::judge(&record, &request.sources).map(Arc::new))
+        .transpose()?;
     let operator = crate::record::config::policy_operator()?;
     let sources: Vec<Policy> = request.policy.iter().cloned().collect();
     let policy_subject = telemetry::policy_subject(&sources);
@@ -849,6 +862,7 @@ fn prepare_contract(
     write_left_out_tools(&left_out, ::diagnostics::stderr().lock())
         .map_err(|source| ConfigError::Disclosure { source })?;
     let locked = LockedRun {
+        approved,
         root,
         record,
         workspace,

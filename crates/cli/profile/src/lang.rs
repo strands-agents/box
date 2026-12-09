@@ -1040,7 +1040,7 @@ fn check_limits(table: &toml::Table) -> Result<(), Refusal> {
     }
 }
 
-/// Refuse an experimental feature other than the boolean native filesystem policy switch.
+/// Check the boolean experimental settings a profile can pass to Box Core.
 fn check_experimental_features(table: &toml::Table) -> Result<(), Refusal> {
     let Some(value) = table.get(EXPERIMENTAL_FEATURES) else {
         return Ok(());
@@ -1054,15 +1054,17 @@ fn check_experimental_features(table: &toml::Table) -> Result<(), Refusal> {
     refuse_unknown_keys(
         table,
         &[EXPERIMENTAL_FEATURES],
-        &[NATIVE_FILESYSTEM_POLICY, "when"],
+        &[NATIVE_FILESYSTEM_POLICY, "inherit-agent-home", "when"],
     )?;
-    if let Some(value) = features.get(NATIVE_FILESYSTEM_POLICY)
-        && !unwrapped(value).is_bool()
-    {
-        return Err(Refusal::at(
-            format!("`{EXPERIMENTAL_FEATURES}.{NATIVE_FILESYSTEM_POLICY}` is `true` or `false`"),
-            &[EXPERIMENTAL_FEATURES, NATIVE_FILESYSTEM_POLICY],
-        ));
+    for key in [NATIVE_FILESYSTEM_POLICY, "inherit-agent-home"] {
+        if let Some(value) = features.get(key)
+            && !unwrapped(value).is_bool()
+        {
+            return Err(Refusal::at(
+                format!("`{EXPERIMENTAL_FEATURES}.{key}` is `true` or `false`"),
+                &[EXPERIMENTAL_FEATURES, key],
+            ));
+        }
     }
     Ok(())
 }

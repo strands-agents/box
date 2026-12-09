@@ -495,7 +495,7 @@ pub(crate) struct McpLeafLauncher {
 }
 
 impl McpLeafLauncher {
-    fn new(
+    pub(crate) fn new(
         attachment: Attachment,
         layout: BoxRoot,
         record: Record,
@@ -571,6 +571,24 @@ impl McpLeafLauncher {
         server: &crate::record::config::mcp::McpServer,
         received: &[String],
     ) -> Result<Boundary, BoxError> {
+        self.prepare_with_egress(server, received, None)
+    }
+
+    /// Start a local server for offline listing with all network connections blocked.
+    pub(crate) async fn start_offline(
+        &self,
+        server: &crate::record::config::mcp::McpServer,
+    ) -> Result<crate::run::contain::supervise::StreamingLeaf, BoxError> {
+        let boundary = self.prepare_with_egress(server, &[], Some(EgressMode::Offline))?;
+        self.spawn(boundary).await
+    }
+
+    fn prepare_with_egress(
+        &self,
+        server: &crate::record::config::mcp::McpServer,
+        received: &[String],
+        forced_egress: Option<EgressMode>,
+    ) -> Result<Boundary, BoxError> {
         let contained = self.record.contained_mcp.get(&server.name).ok_or_else(|| {
             BoxError::from(ConfigError::Contract {
                 reason: format!("no contained MCP server named {:?}", server.name),
@@ -588,7 +606,20 @@ impl McpLeafLauncher {
             stored: &self.record,
             protected_sources: &self.protected_sources,
         };
-        let egress = EgressMode::for_spec(&contained.spec);
+        let egress = forced_egress.unwrap_or_else(|| EgressMode::for_spec(&contained.spec));
+        if egress == EgressMode::Offline
+            && contained
+                .spec
+                .native_filesystem_policy
+                .unwrap_or(self.record.experimental_features.native_filesystem_policy)
+        {
+            return Err(ConfigError::Process {
+                table,
+                reason: "offline discovery cannot attach this server’s native filesystem policy"
+                    .to_string(),
+            }
+            .into());
+        }
         let boundary = Boundary::translate(
             &contained.spec,
             Launch {
@@ -833,7 +864,7 @@ impl HostedBox {
         root: &BoxRoot,
         record: &Record,
         policy: Arc<PolicyEngine>,
-        commands: Arc<ConfiguredCommands>,
+        approved: Arc<ApprovedReach>,
         collector: Arc<telemetry::Collector>,
         policy_decisions: Option<crate::PolicyDecisionSender>,
         secrets: RouteSecrets,
@@ -1058,12 +1089,15 @@ impl HostedBox {
         };
         crate::record::config::mcp::refuse_a_shared_command(&record.mcp, launched)?;
         crate::record::config::mcp::refuse_overlapping_wildcard_commands(&record.mcp, launched)?;
-        // Every process table's lists, judged once, before any of them spawns.
-        let approved = Arc::new(ApprovedReach::judge_with(
-            record,
-            protected_sources,
-            commands,
-        )?);
+        approved.shared_homes().verify()?;
+        for (path, tables) in approved.shared_homes().disclosures() {
+            ::diagnostics::diag!(
+                B0217,
+                "protecting shared HOME {} against writes for {}",
+                path.display().to_string().escape_debug(),
+                tables.join(", ")
+            );
+        }
         let broker_listener = BrokerHost::bind(root)?;
         #[cfg(all(target_os = "macos", feature = "native-filesystem-policy"))]
         let monitor_required = record.experimental_features.native_filesystem_policy;
@@ -1139,6 +1173,7 @@ impl HostedBox {
             std::sync::Arc::clone(approved.commands()),
             std::sync::Arc::clone(approved.installation()),
             approved.hosted_mount_roots(),
+            Arc::clone(approved.shared_homes()),
         )?;
         BoxLive::publish(root, proxy_port)?;
         let published = PublishedRecord(root.clone());
@@ -2248,12 +2283,13 @@ permit (principal, action == alpha::Action::"read", resource);"#
             .expect("the lock opens")
             .expect("the lock is free");
         let workspace = workspace_of(root);
-        let commands = Arc::new(ConfiguredCommands::load(record).expect("the commands load"));
+        let approved =
+            Arc::new(ApprovedReach::judge(record, &[]).expect("approved process grants"));
         let hosted = HostedBox::open(
             root,
             record,
             Arc::clone(&policy),
-            commands,
+            approved,
             Arc::clone(&collector),
             None,
             RouteSecrets::none(),
@@ -2686,7 +2722,7 @@ when temporal {
                 &root,
                 &record,
                 policy,
-                Arc::new(ConfiguredCommands::load(&record).expect("the commands load")),
+                Arc::new(ApprovedReach::judge(&record, &[])?),
                 collector,
                 None,
                 RouteSecrets::none(),

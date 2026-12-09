@@ -147,6 +147,100 @@ fn linux_read_grant(entry: &Path) -> String {
     }
 }
 
+/// The agent and Shell keep their selected home while a registered Git reads the selected global profile.
+#[test]
+fn registered_git_uses_the_selected_home_after_upgrade_and_restart() {
+    if !namespace_launcher_is_usable() {
+        eprintln!("skipping: the namespace launcher is not usable on this host");
+        return;
+    }
+    let fixture = ContractFixture::new();
+    let operator = fixture.home.path().canonicalize().unwrap();
+    let agent = operator.join("agent-profile");
+    let separate = operator.join("tool-profile");
+    let empty = operator.join("empty-profile");
+    let ungranted = operator.join("ungranted-profile");
+    for folder in [&agent, &separate, &empty, &ungranted] {
+        std::fs::create_dir(folder).unwrap();
+    }
+    let mut profiles = Vec::new();
+    for (home, marker) in [
+        (&operator, "operator"),
+        (&agent, "agent"),
+        (&separate, "tool"),
+    ] {
+        let profile = home.join(".gitconfig");
+        std::fs::write(&profile, format!("[fixture]\n    profile = {marker}\n")).unwrap();
+        profiles.push(profile);
+    }
+    std::fs::write(
+        ungranted.join(".gitconfig"),
+        "[fixture]\nprofile = ungranted\n",
+    )
+    .unwrap();
+    // Use the actual Git executable on macOS, where /usr/bin/git can be a developer-tools launcher.
+    #[cfg(target_os = "macos")]
+    let git = {
+        let found = Command::new("xcrun")
+            .args(["--find", "git"])
+            .output()
+            .unwrap();
+        assert!(found.status.success(), "{found:?}");
+        PathBuf::from(String::from_utf8(found.stdout).unwrap().trim())
+    };
+    #[cfg(not(target_os = "macos"))]
+    let git = PathBuf::from("/usr/bin/git");
+    let separate_env = format!("env.HOME = {separate:?}");
+    let empty_env = format!("env.HOME = {empty:?}");
+    let ungranted_env = format!("env.HOME = {ungranted:?}");
+    let workload = r#"set -eu
+printf 'agent=%s\n' "$HOME"
+while read -r field equals value; do
+    if [ "$field" = profile ]; then printf 'agent-profile=%s\n' "$value"; fi
+done < "$HOME/.gitconfig"
+zsh -c 'printf "shell=%s\n" "$HOME"; git config --global --get fixture.profile || printf "missing\n"'"#;
+    for (inherit, agent_home, tool_env, expected) in [
+        (false, Some(&agent), "", "operator"),
+        (true, Some(&agent), "", "agent"),
+        (true, Some(&agent), "", "agent"), // A new Box process resumes the same stored configuration.
+        (true, Some(&agent), r#"env.HOME = "~""#, "operator"),
+        (true, Some(&agent), separate_env.as_str(), "tool"),
+        (true, Some(&agent), empty_env.as_str(), "missing"),
+        (true, Some(&agent), ungranted_env.as_str(), "missing"),
+        (true, None, "", "operator"),
+    ] {
+        let opt_in = if inherit {
+            "[experimental-features]\ninherit-agent-home = true"
+        } else {
+            ""
+        };
+        let agent_env = agent_home
+            .map(|p| format!("env.HOME = {p:?}"))
+            .unwrap_or_default();
+        fixture.write_document(
+            Some("permit(principal, action, resource);"), "/bin/bash", &agent_env,
+            &format!("[agent.filesystem]\nread_file = {profiles:?}\n[tool.git]\ncommand = [{git:?}]\n{tool_env}\n[tool.git.filesystem]\nread_file = {profiles:?}\n{opt_in}"),
+        );
+        let output = fixture.run(&fixture.config, &["-c", workload]);
+        let reported = text(&output);
+        assert!(output.status.success(), "{reported}");
+        let expected_home = agent_home.unwrap_or(&operator).display();
+        let expected_agent_profile = if agent_home.is_some() {
+            "agent"
+        } else {
+            "operator"
+        };
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            format!(
+                "agent={expected_home}\nagent-profile={expected_agent_profile}\nshell={expected_home}\n{expected}"
+            ),
+            "{reported}"
+        );
+        assert_eq!(reported.contains("warning[B0216]"), !inherit, "{reported}");
+    }
+}
+
 /// Startup names each local process that would switch profiles and gives its valid TOML table.
 #[test]
 fn startup_home_warnings_identify_only_processes_that_would_switch_profiles() {
@@ -199,6 +293,49 @@ env.HOME = {agent_home:?}
             "{line}"
         );
     }
+}
+
+#[test]
+fn refused_home_inheritance_preserves_the_previous_record() {
+    if !namespace_launcher_is_usable() {
+        eprintln!("skipping: the namespace launcher is unavailable");
+        return;
+    }
+    let fixture = ContractFixture::new();
+    let policy = Some("permit(principal, action, resource);");
+    fixture.write(policy);
+    let setup = fixture.run(&fixture.config, &[]);
+    assert!(setup.status.success(), "{setup:?}");
+    let previous = std::fs::read(fixture.record()).expect("previous record");
+    let settings = fixture
+        .home
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("agent-settings");
+    std::fs::create_dir(&settings).unwrap();
+    let settings = settings.to_str().unwrap();
+    fixture.write_document(
+        policy,
+        no_op_program(),
+        &format!("env.HOME = {settings:?}"),
+        &format!(
+            r#"[experimental-features]
+inherit-agent-home = true
+[agent.filesystem]
+read = [{settings:?}]
+write = [{settings:?}]
+[tool.viewer]
+command = ["/bin/echo"]"#
+        ),
+    );
+    let refused = fixture.run(&fixture.config, &[]);
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("read-only settings directory"),
+        "{refused:?}"
+    );
+    assert_eq!(std::fs::read(fixture.record()).unwrap(), previous);
 }
 
 /// **A box survives its first use, and a later run recovers from a partial private record.**

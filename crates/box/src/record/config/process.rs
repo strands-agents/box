@@ -267,6 +267,15 @@ pub(crate) enum Home<'a> {
     Directory(&'a Path),
 }
 
+impl<'a> Home<'a> {
+    pub(crate) fn path(self, operator_home: &'a Path) -> &'a Path {
+        match self {
+            Self::Directory(path) => path,
+            Self::Default | Self::Operator => operator_home,
+        }
+    }
+}
+
 impl ProcessSpec {
     /// Interpret the declared `HOME` without resolving it against the current operator.
     pub(crate) fn home(&self) -> Home<'_> {

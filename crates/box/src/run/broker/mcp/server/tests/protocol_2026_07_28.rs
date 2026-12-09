@@ -12,7 +12,12 @@ async fn discover_script(script: &str, log: &Path) -> io::Result<Value> {
             log.to_string_lossy().into_owned(),
         ],
     };
-    list_tools(&server, Path::new("/tmp"), Path::new("/tmp")).await
+    discover(DiscoveryLaunch::Fixture(
+        &server,
+        Path::new("/tmp"),
+        Path::new("/tmp"),
+    ))
+    .await
 }
 
 #[tokio::test]

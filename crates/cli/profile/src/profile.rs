@@ -105,11 +105,17 @@ pub(crate) struct ExperimentalFeatures {
         skip_serializing_if = "Option::is_none"
     )]
     pub(crate) native_filesystem_policy: Option<bool>,
+    #[serde(
+        default,
+        rename = "inherit-agent-home",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) inherit_agent_home: Option<bool>,
 }
 
 impl ExperimentalFeatures {
     fn is_empty(&self) -> bool {
-        self.native_filesystem_policy.is_none()
+        self.native_filesystem_policy.is_none() && self.inherit_agent_home.is_none()
     }
 }
 

@@ -18,7 +18,15 @@ use crate::record::layout::{
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod aliases;
 
-#[derive(Debug, Default)]
+/// Check for aliases of protected files and directories inside a writable filesystem grant.
+pub(crate) fn contains_protected_identity(
+    path: &Path,
+    identities: &std::collections::BTreeSet<(u64, u64)>,
+) -> std::io::Result<bool> {
+    aliases::contains_matching(path, &|id| identities.contains(&id))
+}
+
+#[derive(Clone, Debug, Default)]
 pub(crate) struct ConfiguredCommands {
     tools: BTreeMap<String, Arc<ConfiguredCommand>>,
     /// The program of each `[secret-source.<scheme>]` table, which no workload may change.
@@ -132,7 +140,12 @@ impl FileState {
 
 impl ConfiguredCommands {
     pub(crate) fn load(record: &Record) -> Result<Self, BoxError> {
-        let tools = record
+        Self::of_secret_sources(&record.secret_source)?.with_tools(record)
+    }
+
+    /// Bind the executable tools to the secret-source identities already checked by this command.
+    pub(crate) fn with_tools(mut self, record: &Record) -> Result<Self, BoxError> {
+        self.tools = record
             .tool
             .iter()
             .map(|(label, spec)| {
@@ -144,8 +157,7 @@ impl ConfiguredCommands {
                 Ok((label.clone(), Arc::new(command)))
             })
             .collect::<Result<_, BoxError>>()?;
-        let sources = Self::source_programs(&record.secret_source)?;
-        Ok(Self { tools, sources })
+        Ok(self)
     }
 
     /// The program of each `[secret-source.<scheme>]` table alone, opened and checked.

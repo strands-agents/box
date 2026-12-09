@@ -148,12 +148,27 @@ when { context.input has "zone-id" && context.input["zone-id"] == "private-zone"
 A `when temporal` or `unless temporal` clause can't name an argument like this: it reads only
 arguments with plain names.
 
-`policy generate-schema` starts each declared server, reads its `tools/list`, and writes the
-per-tool actions and their argument types:
+`policy generate-schema` asks each configured MCP server for its tool list. Run it with `box.toml`
+before writing a policy, or run it again after adding a server.
 
 ```sh
 ./box-core/box policy generate-schema --config my-box/box.toml --output-dir /tmp/schema
 ```
+
+For a local server, Box uses the command, arguments, working directory, environment, and file grants
+that `box run` uses. If the server reads a profile under its `HOME`, grant it read access to that
+file in `box.toml`. Box blocks network connections during listing and on every retry, even when the
+server can connect directly during a run. Box starts no gateway and supplies no gateway credentials.
+A server that requires native filesystem policy cannot start during offline listing. Remote HTTP
+servers use their configured endpoint and authentication. The local launcher requires its `HOME`,
+working directory, and program search path to use UTF-8.
+
+Install the local server before generating a schema. For example, `npx -y @playwright/mcp` needs to
+download the package on a machine with an empty cache. If installation changes the launch command,
+update `box.toml`, the agent’s matching launch entry, and any policy rules that name the command.
+Keep the output directory outside the local servers’ write grants. If a server fails, Box reports
+its name and leaves existing schema files in place. A local server
+may list different tools when online. Running the agent does not refresh the saved schema.
 
 `/tmp/schema/actions.cedarschema` holds one `namespace` per server, one `action` per tool, and the
 arguments of each tool. A JSON `integer` or `number` is a `Long`, and an `enum` is its base type.

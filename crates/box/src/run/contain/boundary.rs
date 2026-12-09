@@ -19,6 +19,7 @@ use sha2::{Digest as _, Sha256};
 use crate::error::{BoxError, ConfigError, TrampolineError};
 use crate::record::config::filesystem::{self, DirectGrant, DirectReach, FilesystemContext};
 use crate::record::config::process::{Home, MachTable, ProcessSpec};
+use crate::record::config::shared_home::SharedHomes;
 use crate::record::config::{AuthoritySource, ProcessTables, Record};
 use crate::record::layout::{BoxRoot, disk_identity, lies_within, respelled_under};
 use crate::run::contain::executable;
@@ -59,6 +60,7 @@ pub(crate) struct Launch<'a> {
 /// judged once when the run starts and acted on at every spawn.
 #[derive(Debug)]
 pub(crate) struct ApprovedReach {
+    shared_homes: std::sync::Arc<SharedHomes>,
     tables: BTreeMap<String, DirectReach>,
     hosted_mount_roots: Vec<PathBuf>,
     commands: std::sync::Arc<crate::run::commands::ConfiguredCommands>,
@@ -67,7 +69,6 @@ pub(crate) struct ApprovedReach {
 
 impl ApprovedReach {
     /// Judge every process table's lists, once, before any of them spawns.
-    #[cfg(test)]
     pub(crate) fn judge(
         stored: &Record,
         protected_sources: &[AuthoritySource],
@@ -87,12 +88,16 @@ impl ApprovedReach {
         // The tables that the early check of a secret source program judges, so no table reaches
         // one judgement and not the other.
         let judged = stored.process_tables();
+        let operator_home = crate::record::layout::operator_home_directory()?;
+        let shared_homes = std::sync::Arc::new(SharedHomes::load(stored, &operator_home)?);
         let mut hosted_mount_roots = Vec::new();
         let tables = judged
             .tables
             .iter()
             .map(|table| {
                 let mut reach = judge_lists(&table.spec, &table.name, &judged, protected_sources)?;
+                shared_homes.validate_reach(&table.name, &table.spec, &reach)?;
+                reach.shared_homes = Some(std::sync::Arc::clone(&shared_homes));
                 commands.validate_reach(&table.name, &reach)?;
                 installation.validate_reach(&table.name, &reach)?;
                 let receiving = super::mounts::prepare(
@@ -116,11 +121,16 @@ impl ApprovedReach {
             })
             .collect::<Result<BTreeMap<_, _>, BoxError>>()?;
         Ok(Self {
+            shared_homes,
             tables,
             hosted_mount_roots,
             commands,
             installation,
         })
+    }
+
+    pub(crate) fn shared_homes(&self) -> &std::sync::Arc<SharedHomes> {
+        &self.shared_homes
     }
 
     /// The agent's canonical receiving roots that hosted interpreters may access under policy.
@@ -151,7 +161,12 @@ fn judge_filesystem(
     stored: &Record,
     protected_sources: &[AuthoritySource],
 ) -> Result<DirectReach, BoxError> {
-    judge_lists(spec, table, &stored.process_tables(), protected_sources)
+    let mut reach = judge_lists(spec, table, &stored.process_tables(), protected_sources)?;
+    let operator_home = crate::record::layout::operator_home_directory()?;
+    let homes = std::sync::Arc::new(SharedHomes::load(stored, &operator_home)?);
+    homes.validate_reach(table, spec, &reach)?;
+    reach.shared_homes = Some(homes);
+    Ok(reach)
 }
 
 /// The direct reach of one process table of the configuration whose tables are `tables`.
@@ -267,6 +282,8 @@ pub(crate) enum EgressMode {
     /// credential injection, and per-request `net:*` policy for this process; filesystem containment
     /// still applies.
     Native,
+    /// Offline server discovery has no gateway, relay, or outbound connectivity.
+    Offline,
 }
 
 impl EgressMode {
@@ -407,15 +424,17 @@ impl Boundary {
         let table = launch.table;
 
         let operator_home = crate::record::layout::operator_home_directory()?;
-        let home = match spec.home() {
-            Home::Directory(path) => {
-                crate::record::layout::refuse_home_in_box_state(path, layout.root(), table)?;
-                path.to_path_buf()
-            }
-            Home::Operator | Home::Default => operator_home.clone(),
-        };
-        let declared_search_path: OsString = spec.search_path();
         let mediated = launch.runtime_reach == RuntimeReach::Agent;
+        let selected_home = if mediated {
+            spec.home()
+        } else {
+            stored.local_home(spec)
+        };
+        if let Home::Directory(path) = selected_home {
+            crate::record::layout::refuse_home_in_box_state(path, layout.root(), table)?;
+        }
+        let home = selected_home.path(&operator_home).to_path_buf();
+        let declared_search_path: OsString = spec.search_path();
         // Only the agent is reached from outside.
         let ingress: &[crate::record::config::ingress::Ingress] =
             if mediated { &spec.ingress } else { &[] };
@@ -434,7 +453,11 @@ impl Boundary {
         let box_directory = ContainmentConfig::prepare_filesystem_path(layout.root())?;
         let guard = GuardedBoxState {
             private: private.resolved_path(),
-            box_directory: box_directory.resolved_path(),
+            box_directory: if launch.egress == EgressMode::Offline {
+                &stored.box_dir
+            } else {
+                box_directory.resolved_path()
+            },
         };
         // Core's own grants pass the private-state guard alone. Everything the spec states, the
         // command included, is additionally judged against the whole box directory.
@@ -503,7 +526,7 @@ impl Boundary {
         // egress joins the host network and needs no gateway relay, so its list is empty — otherwise
         // the relay would block waiting for a listening descriptor the trampoline never sends.
         let served_ports = match launch.egress {
-            EgressMode::Native => Vec::new(),
+            EgressMode::Native | EgressMode::Offline => Vec::new(),
             EgressMode::Gateway => vec![attachment.proxy_port, attachment.telemetry_port],
         };
         // Native egress bypasses the gateway (AllowAll); the default routes through it (Localhost on
@@ -516,6 +539,7 @@ impl Boundary {
             // public internet, the VPC, and the host's own services. Every other containment axis
             // (filesystem, PID, user, IPC, seccomp) is unchanged, so the grant is network-only.
             EgressMode::Native => Network::AllowAll,
+            EgressMode::Offline => Network::Blocked,
             EgressMode::Gateway => Network::Localhost {
                 connect: served_ports.clone(),
                 listen: ingress
@@ -545,6 +569,9 @@ impl Boundary {
                 &judged
             }
         };
+        if let Some(homes) = &reach.shared_homes {
+            homes.verify()?;
+        }
         let installation = match &reach.installation {
             Some(installation) => std::sync::Arc::clone(installation),
             None => std::sync::Arc::new(crate::run::installation::TrustedInstallation::load()?),
@@ -769,6 +796,19 @@ impl Boundary {
         }
         // The box's private tree is refused beneath every grant.
         containment = containment.refuse(guard.private, Scope::Root)?;
+        if launch.egress == EgressMode::Offline
+            && stored
+                .box_dir
+                .try_exists()
+                .map_err(|error| ConfigError::Contract {
+                    reason: format!(
+                        "cannot check configured box_dir {}: {error}",
+                        stored.box_dir.display()
+                    ),
+                })?
+        {
+            containment = containment.refuse(&stored.box_dir, Scope::Root)?;
+        }
         for grant in &reach.grants {
             if grant.operation == Operation::Exec
                 && grant.scope == Scope::File
@@ -792,6 +832,9 @@ impl Boundary {
 
         for tree in &reach.write_protections {
             containment = containment.protect_write_tree(tree)?;
+        }
+        if let Some(homes) = &reach.shared_homes {
+            containment = homes.protect(containment)?;
         }
 
         if let Some(command) = reach.command.as_ref() {
@@ -838,6 +881,7 @@ impl Boundary {
                     trust_bundle: trust_bundle.as_deref(),
                 },
                 EgressMode::Native => environment::Route::Native,
+                EgressMode::Offline => environment::Route::Offline,
             },
         })?;
         let target_environment = serde_json::to_string(&composed)
@@ -1717,6 +1761,8 @@ pub(crate) mod environment {
         /// Direct: no proxy name and no CA name, so the spec's own `env` and the client's
         /// defaults decide.
         Native,
+        /// No gateway, trust bundle, or telemetry endpoint exists during standalone discovery.
+        Offline,
     }
 
     /// Compose the environment the process receives: phantoms beneath the spec's variables beneath
@@ -1748,7 +1794,9 @@ pub(crate) mod environment {
             environment.insert("no_proxy".to_string(), LOOPBACK_EXEMPTION.to_string());
         }
         // The agent's own instrumentation exports here, with no credential.
-        environment.extend(expandable(inputs.attachment));
+        if !matches!(inputs.route, Route::Offline) {
+            environment.extend(expandable(inputs.attachment));
+        }
         environment.insert("PWD".to_string(), utf8(inputs.working_directory, "PWD")?);
         environment.insert("USER".to_string(), WORKLOAD_USER.to_string());
         environment.insert(
@@ -1768,7 +1816,7 @@ pub(crate) mod environment {
                     environment.insert(name.to_string(), value.clone());
                 }
             }
-            Route::Gateway { trust_bundle: None } | Route::Native => {}
+            Route::Gateway { trust_bundle: None } | Route::Native | Route::Offline => {}
         }
         Ok(environment)
     }

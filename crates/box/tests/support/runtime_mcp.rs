@@ -477,6 +477,8 @@ while True:
                 text = "resolved:" + resolve_target
             except OSError as error:
                 text = "resolve-failed:" + repr(error)
+        elif tool == "read_home_profile":
+            text = (pathlib.Path.home() / "tool-profile").read_text()
         elif fetch_target:
             # Native-egress proof: reach a host endpoint the box did not proxy. Under
             # contain_egress = false the leaf has the host network and this succeeds; under the

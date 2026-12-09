@@ -359,6 +359,40 @@ const MINIMAL: &str = r#"
 command = ["/usr/bin/true"]
 "#;
 
+#[test]
+fn profile_compilation_preserves_local_home_choices() {
+    let scene = Scene::new();
+    for enabled in [true, false] {
+        let text = format!(
+            r#"{MINIMAL}
+[experimental-features]
+inherit-agent-home = {enabled}
+[tool.git]
+command = ["/usr/bin/git"]
+env.HOME = "~"
+[mcp.local]
+type = "stdio"
+command = ["true"]
+env.HOME = "/work/server-profile"
+"#
+        );
+        let config = table(
+            &scene
+                .compile(&profile(&text), None)
+                .expect("profile compiles"),
+        );
+        assert_eq!(
+            config["experimental-features"]["inherit-agent-home"].as_bool(),
+            Some(enabled)
+        );
+        assert_eq!(config["tool"]["git"]["env"]["HOME"].as_str(), Some("~"));
+        assert_eq!(
+            config["mcp"]["local"]["env"]["HOME"].as_str(),
+            Some("/work/server-profile")
+        );
+    }
+}
+
 const WITH_TOOL_AND_SERVER: &str = r#"
 [agent]
 command = ["/usr/bin/true"]

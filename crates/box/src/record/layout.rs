@@ -194,8 +194,7 @@ impl Drop for RootLock {
 }
 
 impl BoxRoot {
-    /// Create the box rooted at `root`, whatever sited it.
-    #[cfg(test)]
+    /// Create the private layout used for standalone local discovery or a test.
     pub(crate) fn create_at(root: PathBuf, name: &str) -> Result<Self, BoxError> {
         create_private_directory(&root)?;
         for child in BOX_ROOT_CHILDREN {

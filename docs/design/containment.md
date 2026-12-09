@@ -136,9 +136,9 @@ the same four plus `network`. One translator turns each of them into a set of sa
   filesystem list grants that access.
 - `env` supplies the process's environment variables. Only `HOME` and `PATH` come from the host OS's
   shell, unless `env` overrides them. Box adds its own names, including the proxy and certificate
-  variables. `HOME` is the operator's own home unless `env.HOME` names another directory, and a home
-  grants nothing either. See [`HOME` is the operator's own
-  home](decisions.md#home-is-the-operators-and-the-workspace-is-entered). [`env`](../user/config.md)
+  variables. By default, local programs receive the operator’s home. With `inherit-agent-home`
+  enabled, tools and local servers receive the agent’s home unless their own table overrides it.
+  Selecting a home grants no access. See [home selection](../user/config.md#home-selection-for-local-tools). [`env`](../user/config.md)
   refuses four kinds of entry. For processes using the gateway, a library caller can check an agent entry with
   `check_workload_env(name, value)` and a registered tool or local server entry with
   `check_local_tool_env(name, value)`. Only the local tool and server tables accept `HOME="~"`.

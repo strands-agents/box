@@ -680,6 +680,115 @@ fi
     assert!(!records.contains("server-env-secret"), "{records}");
 }
 
+/// A running server reads its profile from the inherited home or its own selected directory.
+#[test]
+fn a_local_server_reads_its_selected_home_profile() {
+    if !fixture::namespace_launcher_is_usable() {
+        eprintln!("skipping: the namespace launcher is not usable on this host");
+        return;
+    }
+    let mut box_ = RuntimeMcpBox::new("mcp-home-profiles");
+    let operator = box_.operator_home().canonicalize().unwrap();
+    let agent = operator.join("agent-profile");
+    let separate = operator.join("server-profile");
+    for home in [&agent, &separate] {
+        std::fs::create_dir(home).unwrap();
+    }
+    let mut profiles = Vec::new();
+    for (home, marker) in [
+        (&operator, "operator"),
+        (&agent, "agent"),
+        (&separate, "server"),
+    ] {
+        let profile = home.join("tool-profile");
+        std::fs::write(&profile, marker).unwrap();
+        profiles.push(profile);
+    }
+    let servers = [
+        Server::new(
+            "default",
+            "default-mcp",
+            "read_home_profile",
+            DiscoveryBehavior::Ready,
+        ),
+        Server::new(
+            "operator",
+            "operator-mcp",
+            "read_home_profile",
+            DiscoveryBehavior::Ready,
+        )
+        .with_env("HOME", "~"),
+        Server::new(
+            "separate",
+            "separate-mcp",
+            "read_home_profile",
+            DiscoveryBehavior::Ready,
+        )
+        .with_env("HOME", separate.to_str().unwrap()),
+    ];
+    for server in &servers {
+        box_.install_server(server);
+    }
+    box_.set_agent_env("WORKLOAD_MARKERS", box_.box_home().to_str().unwrap());
+    box_.write_workspace(
+        "permit(principal, action, resource);",
+        &servers,
+        r#"set -eu
+: > "$WORKLOAD_MARKERS/workload.started"
+while [ ! -e "$WORKLOAD_MARKERS/release" ]; do :; done"#,
+    );
+    let path = operator.join("workspace/.strands-box/box.toml");
+    let mut config: toml::Table = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    config.extend(
+        toml::from_str::<toml::Table>("[experimental-features]\ninherit-agent-home = true")
+            .unwrap(),
+    );
+    config["agent"]["env"]["HOME"] = toml::Value::String(agent.display().to_string());
+    for server in &servers {
+        config["mcp"][server.name]["filesystem"]
+            .as_table_mut()
+            .unwrap()
+            .entry("read_file")
+            .or_insert_with(|| toml::Value::Array(Vec::new()))
+            .as_array_mut()
+            .unwrap()
+            .extend(
+                profiles
+                    .iter()
+                    .map(|p| toml::Value::String(p.display().to_string())),
+            );
+    }
+    std::fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
+    let mut run = box_.spawn();
+    run.wait_for(box_.workload_path("workload.started"), BOX_STARTUP);
+    for (server, expected_home, marker) in [
+        (&servers[0], &agent, "agent"),
+        (&servers[1], &operator, "operator"),
+        (&servers[2], &separate, "server"),
+    ] {
+        let mut client = box_.open_client(server.program);
+        run.wait_for_through_alias(box_.server_started(server.program), STARTUP);
+        client.initialize_and_activate(json!(1), STARTUP);
+        let catalog = client.list_root(json!(2), STARTUP);
+        assert_eq!(
+            catalog["result"]["tools"][0]["name"], server.tool,
+            "{catalog}"
+        );
+        let response = client.call(json!(3), server.tool, STARTUP);
+        assert_eq!(
+            response["result"]["content"][0]["text"], marker,
+            "{response}"
+        );
+        assert_eq!(
+            box_.trace(server.program, "home"),
+            expected_home.display().to_string()
+        );
+    }
+    box_.release_workload();
+    let output = run.wait(SHUTDOWN);
+    assert!(output.status.success(), "{output:?}");
+}
+
 /// **An `[agent] env` runtime option does not reach a stdio MCP server.**
 #[test]
 fn an_agent_runtime_option_does_not_reach_an_mcp_server() {

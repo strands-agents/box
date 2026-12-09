@@ -1091,6 +1091,8 @@ fn only_the_check_builds_the_sources_and_only_they_read() {
             "TelemetrySecrets::fetch_routes",
             "RouteSecrets::backend (run)",
             // `policy generate-schema`, whose type has no read step and reaches no vault.
+            // Offline launch reuses the checked executable identities, without getting a reader.
+            "SchemaSecrets::commands",
             "SchemaSecrets::reads",
             "SchemaSecrets::backend",
         ]

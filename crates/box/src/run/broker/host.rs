@@ -171,6 +171,7 @@ impl BrokerHost {
         commands: Arc<crate::run::commands::ConfiguredCommands>,
         installation: Arc<crate::run::installation::TrustedInstallation>,
         hosted_mount_roots: &[PathBuf],
+        shared_homes: Arc<crate::record::config::shared_home::SharedHomes>,
     ) -> Result<Self, BoxError> {
         let host_programs = commands
             .bare_names(record, &crate::run::contain::executable::host_search_path())
@@ -187,6 +188,7 @@ impl BrokerHost {
                 hosted_mount_roots,
             )
             .map_err(|source| ShellError::Serve { source })?
+            .with_shared_homes(shared_homes)
             .with_commands(commands)
             .with_installation(installation)
             .with_upstream_trust(crate::run::contain::boundary::upstream_trust()),

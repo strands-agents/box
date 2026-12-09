@@ -615,7 +615,10 @@ pub(crate) fn render_profile_with_streams(
             );
         }
     }
-    for tree in config.write_protected_trees() {
+    for tree in config
+        .write_protected_trees()
+        .chain(config.mutation_denied_trees())
+    {
         let path = escaped(tree)?;
         cells
             .entry(WRITE_PROTECTION)
@@ -1488,6 +1491,34 @@ mod tests {
                     .rfind(&meta_deny)
                     .expect("the store metadata deny renders"),
             "the announced store's metadata re-allow must follow the discovery metadata deny"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_settings_write_denial_does_not_add_a_read_or_metadata_grant() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let program = root.join("agent");
+        std::fs::write(&program, "agent").unwrap();
+        let settings = root.join("settings");
+        std::fs::create_dir(&settings).unwrap();
+        let config = ContainmentConfig::new()
+            .set_network(Network::localhost().connect(33085))
+            .unwrap()
+            .allow(&program, Operation::Exec, Scope::File)
+            .unwrap()
+            .deny_tree_mutation(&settings)
+            .unwrap();
+        let config = ContainmentConfig::from_json(&config.to_json().unwrap()).unwrap();
+        let profile = render_profile(&config).unwrap();
+        let path = escaped(&settings).unwrap();
+        assert!(profile.contains(&format!("(deny file-write* (subpath \"{path}\"))")));
+        assert!(profile.contains(&format!("(deny file-link (subpath \"{path}\"))")));
+        assert!(
+            !profile
+                .lines()
+                .any(|line| line.contains("(allow") && line.contains(&path))
         );
     }
 

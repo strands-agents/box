@@ -408,6 +408,11 @@ impl RouteSecrets {
 }
 
 impl SchemaSecrets {
+    /// Executable identities checked for the secrets referenced by standalone discovery.
+    pub(crate) fn commands(&self) -> &ConfiguredCommands {
+        &self.0.commands
+    }
+
     /// Whether a declared source reads the secret that `reference` names.
     pub(crate) fn reads(&self, reference: &str) -> bool {
         self.0.reads(reference)

@@ -37,6 +37,10 @@ pub struct ContainmentConfig {
     /// Directories inside a write grant whose whole tree the workload may read but not write.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     write_protected_trees: Vec<WriteProtectedTree>,
+    /// Seatbelt denies on read-only settings trees, including attempts to create a hard link.
+    #[cfg(target_os = "macos")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    mutation_denied_trees: Vec<WriteProtectedTree>,
     /// Program files that keep the link count they had when opened.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     command_identities: Vec<CommandIdentity>,
@@ -113,6 +117,8 @@ impl ContainmentConfig {
             identity_requirements: Vec::new(),
             write_protections: Vec::new(),
             write_protected_trees: Vec::new(),
+            #[cfg(target_os = "macos")]
+            mutation_denied_trees: Vec::new(),
             command_identities: Vec::new(),
             network: Network::Blocked,
             process: Process::default(),
@@ -380,6 +386,14 @@ impl ContainmentConfig {
         Ok(self)
     }
 
+    /// Deny mutations and hard links under a directory without granting access to it on macOS.
+    #[cfg(target_os = "macos")]
+    pub fn deny_tree_mutation(mut self, path: impl AsRef<Path>) -> Result<Self> {
+        self.mutation_denied_trees
+            .push(WriteProtectedTree::new(path.as_ref())?);
+        Ok(self)
+    }
+
     /// Refuse a write-protected tree that no write grant reaches, or that a refusal already removes.
     fn require_protectable(&self, tree: &Path) -> Result<()> {
         if !self
@@ -598,11 +612,23 @@ impl ContainmentConfig {
         &self.write_protections
     }
 
-    /// Every write-protected directory, as its resolved path.
+    /// Protected trees whose existing write grants also allow identity checks after sandboxing.
     pub(crate) fn write_protected_trees(&self) -> impl Iterator<Item = &Path> {
         self.write_protected_trees
             .iter()
             .map(|tree| tree.path.as_path())
+    }
+
+    /// Additional Seatbelt write denials that confer no file or metadata access.
+    pub(crate) fn mutation_denied_trees(&self) -> impl Iterator<Item = &Path> {
+        #[cfg(target_os = "macos")]
+        let paths = self
+            .mutation_denied_trees
+            .iter()
+            .map(|tree| tree.path.as_path());
+        #[cfg(not(target_os = "macos"))]
+        let paths = std::iter::empty();
+        paths
     }
 
     /// Every write-protected directory with the device and inode recorded when it was protected.
@@ -693,6 +719,12 @@ impl ContainmentConfig {
         }
         for granted in &self.paths {
             granted.validate_live_identity()?;
+        }
+        // A subtractive Seatbelt rule must not grant stat access to a previously hidden tree.
+        // Validate its identity while still privileged; the rule continues to deny its path.
+        #[cfg(target_os = "macos")]
+        for tree in &self.mutation_denied_trees {
+            tree.validate_live_identity()?;
         }
         self.require_live_file_identities()
     }

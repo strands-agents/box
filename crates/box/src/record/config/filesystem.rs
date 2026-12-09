@@ -145,6 +145,8 @@ impl FileIdentity {
 /// the grant without them is the configuration these keys must never produce.
 #[derive(Debug)]
 pub(crate) struct DirectReach {
+    /// Profile directories that must keep their approved identities when a local process starts.
+    pub(crate) shared_homes: Option<std::sync::Arc<super::shared_home::SharedHomes>>,
     pub(crate) command: Option<std::sync::Arc<crate::run::commands::ConfiguredCommand>>,
     pub(crate) installation: Option<std::sync::Arc<crate::run::installation::TrustedInstallation>>,
     /// What the process's own syscalls reach.
@@ -292,6 +294,7 @@ pub(crate) fn direct_grants(
         }
     }
     Ok(DirectReach {
+        shared_homes: None,
         grants,
         refusals,
         write_protections,

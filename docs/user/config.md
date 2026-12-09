@@ -86,7 +86,7 @@ The file carries fourteen keys. `name` and `box_dir` are required.
 | `[mcp.<name>]` | tables | The MCP servers this box declares. |
 | `[telemetry.<label>]` | tables | Where this box's decision records and agent spans go. |
 | `file-attributes` | boolean | Whether write folders on macOS may also set file times, and with them set-ID bits, the group, the owner, and access control lists. `false` by default. |
-| `[experimental-features]` | table | Optional experimental features: native filesystem policy checks, tool grammars, ingress, and secret sources. Each is disabled by default. |
+| `[experimental-features]` | table | Optional experimental features: agent home inheritance, native filesystem policy checks, tool grammars, ingress, and secret sources. Each is disabled by default. |
 | `[limits]` | table | Execution limits for Strands Shell. |
 | `monty` | boolean | Whether a bare `python3` or `python` in the Shell runs Monty, Box's built-in Python subset. `true` by default. With `false`, both names resolve like any other program: a `[tool.python3]` or `[tool.python]`, else the host's `PATH`. |
 | `[gateway]` | table | Settings for every request through the egress gateway: `upgrade_http`, the hosts whose plain `http://` on port 80 the gateway sends as `https://` on port 443. See [`[gateway]`](#gateway). |
@@ -335,6 +335,9 @@ On Linux, startup can report `this kernel cannot transfer O_PATH handles; path-o
 This warning disables path-only opens. Other supported native operations remain available.
 See [Linux coverage and limits](native-filesystem-policy.md#linux-arm64) for the probe and its failure behavior.
 
+`inherit-agent-home = true` makes registered tools and local servers use the agent’s `HOME` by default.
+See [Home selection for local tools](#home-selection-for-local-tools) for overrides and write restrictions.
+
 `tool-grammars = true` turns on [tool grammars](#toolnamegrammar), which are experimental and off
 by default.
 
@@ -356,7 +359,7 @@ Both tables hold one process, in one shape:
 |---|---|---|
 | `command` | string array | The first entry is the program; the rest are its fixed leading arguments. Arguments passed to `run` come after them. |
 | `workspace` | string | The process's initial working directory. The box enters it; a `filesystem` list grants reach to it. |
-| `env` | table | The process environment. `HOME` and `PATH` default to the operator's own. See [Home selection for local tools](#home-selection-for-local-tools). |
+| `env` | table | The process environment. `PATH` defaults to the Box process’s search path. See [Home selection for local tools](#home-selection-for-local-tools). |
 | `[<table>.filesystem]` | table | The path lists the process's own system calls reach. Eight for `[agent]`; six for a `[tool.<name>]`, which has no `metadata` or `exec` list. |
 | `native-filesystem-policy` | boolean | Optional override of the global experimental setting for this process and its descendants. See [workload selection](native-filesystem-policy.md#select-workloads). |
 | `file-watching` | boolean | `false` by default. On macOS, permit FSEvents for this process and its descendants, with the [limitations](#file-watching). Linux ignores this setting. |
@@ -488,20 +491,46 @@ Older builds do not recognize the key, even when its value is `false`.
 
 ### Home selection for local tools
 
-When the operator sets `env.HOME` under `[agent]`, the agent and Strands Shell use that directory.
-A registered tool or local server with no `env.HOME` uses the operator's home during `box run`.
-If those directories differ, Box reports both paths and names each tool or local server that relies
-on the default. To keep the operator's profile explicitly, set `env.HOME = "~"` under `[tool.<name>]`
-or a local `[mcp.<name>]`. Box passes the directory named by the Box process's `HOME` to that program.
-To use a different directory, set an absolute path. File access still requires the program's own
-grants. A configuration that uses the selector writes [record version 45](native-filesystem-policy.md#stored-configuration-and-rollback).
+The agent and Strands Shell use the home set by `[agent] env.HOME`. By default, registered tools
+and local servers look for settings in the home of the process that started Box. If these homes
+differ, startup warning `B0216` names each program that uses the operator’s profile.
 
-For example, an operator who runs Box with `HOME=/home/alex` and sets the agent's home to
-`/work/agent` sees this warning for a registered tool named `git`:
+To use the agent’s profile for local programs, add the following settings to `box.toml`. If the Box
+CLI generates that file, edit [the source profile](../cli/profiles-reference.md#home-directories-for-local-tools) instead.
 
-```text
-strands-box: warning[B0216]: [tool.git] uses the operator's HOME /home/alex. If the default changes to the agent's HOME /work/agent, set env.HOME = "~" in [tool.git] to keep the operator's profile.
+```toml
+[experimental-features]
+inherit-agent-home = true
+
+[agent]
+env.HOME = "/work/agent-settings"
 ```
+
+In this example, a registered Git tool looks for `.gitconfig` in `/work/agent-settings` when Shell
+starts it. Grant Git read access to that file in `[tool.git.filesystem]`. Selecting a home grants
+no file access. The `~` prefix in filesystem grants still refers to the operator’s home.
+
+| `env.HOME` on a registered tool or local server | Where the program looks for settings |
+|---|---|
+| Omitted | The agent’s home when inheritance is enabled. Otherwise, the operator’s home. |
+| `"~"` | The operator’s home, including when it contains `box_dir`. |
+| An absolute directory | The directory named in that tool or server’s configuration. |
+
+If the agent has no custom home, it uses the operator’s home. A remote server selects settings on
+its own host. For a local server, [schema generation](mcp-policy.md) uses the same home as a live run.
+
+**Prepare a read-only settings directory before enabling inheritance.** Use a small directory of
+trusted settings and configure programs to write sessions and caches elsewhere. With inheritance
+enabled, Box inspects a custom home shared with a local program, including a tool profile inside
+the agent’s home. Box refuses startup if any program has a write grant for the protected files or
+a directory that can replace them. During a run, Box also refuses writes that Shell asks it to
+perform there. Error messages identify the path. The operator must protect those settings from
+other programs on the host. Box refuses shared directories with links to external files or special
+entries such as sockets. It also refuses `receive_mounts` when a custom home is shared, because a
+new writable mount could expose the same settings through a different path.
+
+The `"~"` override requires stored record version 45. Inheritance requires version 46.
+See [stored configuration and rollback](native-filesystem-policy.md#stored-configuration-and-rollback).
 
 ### Mach services
 
@@ -1514,7 +1543,7 @@ read = ["~/.local/share/uv/tools/mcp-server-fetch", "~/.local/share/uv/python"]
 | `type` | string | `stdio` or `http`. |
 | `command` | string array | For `stdio`: a bare program name or absolute executable path, followed by its arguments. The executable's filename names the alias in the box's `bin/`. The harness runs that alias with the arguments. Two tables can share an alias when their arguments distinguish them. See [executable paths](mcp.md#select-an-executable-by-path). |
 | `workspace` | string | For `stdio`: the server's initial working directory. It grants nothing. |
-| `env` | table | For `stdio`: the environment the server receives. `HOME` and `PATH` default to the operator's own. See [Home selection for local tools](#home-selection-for-local-tools). |
+| `env` | table | For `stdio`, the environment the server receives. `PATH` defaults to the Box process’s search path. See [Home selection for local tools](#home-selection-for-local-tools). |
 | `filesystem` | table | For `stdio`: the six lists the server's own syscalls reach, the same six a `[tool.<name>.filesystem]` takes; a `metadata` or `exec` list is refused by name. An absent table grants nothing, so the server's sandbox has the runtime minimum and the reach that [a local MCP server's sandbox](../design/containment.md#local-mcp-servers) states. |
 | `argument_wildcards` | bool | For `stdio`: `false` by default. `true` lets this server's whole-argument `*` entries match and forward caller-supplied values. See [argument wildcards](mcp.md#argument-wildcards). |
 | `network.contain_egress` | bool | For `stdio`: `true` by default. `false` gives this one server direct network access, with no gateway, no policy decision per request, and no credential injection. |

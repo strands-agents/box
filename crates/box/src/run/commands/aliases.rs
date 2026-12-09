@@ -102,9 +102,16 @@ fn every_name_in_directory(
 
 /// Inspect existing names without following symbolic links or accepting an incomplete directory walk.
 pub(super) fn contains(path: &Path, identities: &[(u64, u64)]) -> io::Result<bool> {
+    contains_matching(path, &|id| identities.contains(&id))
+}
+
+pub(super) fn contains_matching(
+    path: &Path,
+    matches: &impl Fn((u64, u64)) -> bool,
+) -> io::Result<bool> {
     contains_before_deadline(
         path,
-        identities,
+        matches,
         Instant::now() + SCAN_TIMEOUT,
         &check_deadline,
     )
@@ -112,17 +119,13 @@ pub(super) fn contains(path: &Path, identities: &[(u64, u64)]) -> io::Result<boo
 
 fn contains_before_deadline(
     path: &Path,
-    identities: &[(u64, u64)],
+    matches: &impl Fn((u64, u64)) -> bool,
     deadline: Instant,
     check: &impl Fn(Instant) -> io::Result<()>,
 ) -> io::Result<bool> {
     let before = checked_io(deadline, check, || std::fs::symlink_metadata(path))?;
-    if before.is_file() {
-        return finish_before_deadline(
-            deadline,
-            check,
-            Ok(identities.contains(&(before.dev(), before.ino()))),
-        );
+    if (before.is_dir() || before.is_file()) && matches((before.dev(), before.ino())) {
+        return finish_before_deadline(deadline, check, Ok(true));
     }
     if !before.is_dir() {
         return finish_before_deadline(deadline, check, Ok(false));
@@ -135,7 +138,7 @@ fn contains_before_deadline(
                 .custom_flags(DIRECTORY_FLAGS)
                 .open(path)
         })?;
-        let found = inspect(&directory, &before, identities, deadline, check, 0)?;
+        let found = inspect(&directory, &before, matches, deadline, check, 0)?;
         let after = checked_io(deadline, check, || std::fs::symlink_metadata(path))?;
         require_unchanged(&before, &after)?;
         finish_before_deadline(deadline, check, Ok(found))
@@ -177,7 +180,7 @@ fn finish_before_deadline<T>(
 fn inspect(
     directory: &File,
     before: &Metadata,
-    identities: &[(u64, u64)],
+    matches: &impl Fn((u64, u64)) -> bool,
     deadline: Instant,
     check: &impl Fn(Instant) -> io::Result<()>,
     depth: usize,
@@ -190,44 +193,33 @@ fn inspect(
     let stream = DirectoryStream::new(directory, deadline, check)?;
     while let Some(name) = stream.next(deadline, check)? {
         let metadata = checked_io(deadline, check, || entry_metadata(directory, &name))?;
-        match metadata.st_mode & libc::S_IFMT {
-            libc::S_IFREG => {
-                if identities.contains(&entry_identity(&metadata)) {
-                    return finish_before_deadline(deadline, check, Ok(true));
+        let kind = metadata.st_mode & libc::S_IFMT;
+        if matches!(kind, libc::S_IFREG | libc::S_IFDIR) && matches(entry_identity(&metadata)) {
+            return finish_before_deadline(deadline, check, Ok(true));
+        }
+        if kind == libc::S_IFDIR {
+            let child = checked_io(deadline, check, || {
+                // SAFETY: the directory descriptor and terminated name stay live during openat.
+                let descriptor = unsafe {
+                    libc::openat(
+                        directory.as_raw_fd(),
+                        name.as_ptr(),
+                        libc::O_RDONLY | DIRECTORY_FLAGS,
+                    )
+                };
+                if descriptor == -1 {
+                    return Err(io::Error::last_os_error());
                 }
+                // SAFETY: openat returned a new descriptor, now owned by child.
+                Ok(unsafe { File::from_raw_fd(descriptor) })
+            })?;
+            let child_before = checked_io(deadline, check, || child.metadata())?;
+            require_same_entry(&metadata, &child_before)?;
+            if inspect(&child, &child_before, matches, deadline, check, depth + 1)? {
+                return finish_before_deadline(deadline, check, Ok(true));
             }
-            libc::S_IFDIR => {
-                let child = checked_io(deadline, check, || {
-                    // SAFETY: the directory descriptor and terminated name stay live during openat.
-                    let descriptor = unsafe {
-                        libc::openat(
-                            directory.as_raw_fd(),
-                            name.as_ptr(),
-                            libc::O_RDONLY | DIRECTORY_FLAGS,
-                        )
-                    };
-                    if descriptor == -1 {
-                        return Err(io::Error::last_os_error());
-                    }
-                    // SAFETY: openat returned a new descriptor, now owned by child.
-                    Ok(unsafe { File::from_raw_fd(descriptor) })
-                })?;
-                let child_before = checked_io(deadline, check, || child.metadata())?;
-                require_same_entry(&metadata, &child_before)?;
-                if inspect(
-                    &child,
-                    &child_before,
-                    identities,
-                    deadline,
-                    check,
-                    depth + 1,
-                )? {
-                    return finish_before_deadline(deadline, check, Ok(true));
-                }
-                let after = checked_io(deadline, check, || entry_metadata(directory, &name))?;
-                require_same_entry(&after, &child_before)?;
-            }
-            _ => {}
+            let after = checked_io(deadline, check, || entry_metadata(directory, &name))?;
+            require_same_entry(&after, &child_before)?;
         }
     }
     let after = checked_io(deadline, check, || directory.metadata())?;
@@ -528,7 +520,7 @@ mod tests {
             inspect(
                 &directory,
                 &before,
-                &[(0, 0)],
+                &|_| false,
                 Instant::now() + SCAN_TIMEOUT,
                 &check_deadline,
                 0,
@@ -547,7 +539,7 @@ mod tests {
             inspect(
                 &directory,
                 &before,
-                &[(0, 0)],
+                &|_| false,
                 Instant::now() + SCAN_TIMEOUT,
                 &check_deadline,
                 MAX_DEPTH,
@@ -561,8 +553,8 @@ mod tests {
     fn an_expired_deadline_refuses_even_an_empty_tree() {
         let root = tempfile::tempdir().unwrap();
         let expired = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
-        let error =
-            contains_before_deadline(root.path(), &[(0, 0)], expired, &check_deadline).unwrap_err();
+        let error = contains_before_deadline(root.path(), &|_| false, expired, &check_deadline)
+            .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert!(error.to_string().contains("30 seconds"));
     }
@@ -582,7 +574,8 @@ mod tests {
             check_deadline(seen)
         };
         assert!(
-            contains_before_deadline(&tree, &[identity(&command)], deadline, &check).unwrap(),
+            contains_before_deadline(&tree, &|id| id == identity(&command), deadline, &check)
+                .unwrap(),
             "the alias in the grandchild must be inspected"
         );
     }

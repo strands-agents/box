@@ -132,6 +132,7 @@ codes! {
     B0214 => strands_box warning, "untyped credsd routes", "A credsd route names no secret.type, so it signs with AWS credentials.";
     B0215 => strands_box note, "Mach service disclosures", "A process may register or look up these macOS Mach services, with no policy decision over their messages, and a name it registers is unavailable to host programs.";
     B0216 => strands_box warning, "local tool home selection", "The tool uses the operator's home by default and would switch profiles if it inherited the agent's configured home.";
+    B0217 => strands_box note, "read-only shared settings", "Box protects this shared settings directory against writes by programs in the box.";
     // Box: lifecycle.
     B0301 => strands_box note, "box state changes", "The box was created, opened, or refreshed.";
     B0302 => strands_box note, "workload starts", "The box starts its workload.";

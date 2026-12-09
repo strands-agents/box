@@ -38,6 +38,7 @@ pub(crate) mod mcp;
 pub(crate) mod mounts;
 pub(crate) mod process;
 pub(crate) mod secret_source;
+pub(crate) mod shared_home;
 pub(crate) mod telemetry;
 
 use std::collections::BTreeMap;
@@ -426,6 +427,19 @@ impl RunContract {
 
     /// Read the selected configuration and settle the agent's workspace against `invocation`.
     pub(crate) fn read(path: &Path, invocation: &Path) -> Result<Self, BoxError> {
+        Self::read_with_layout(path, invocation, true)
+    }
+
+    /// Read process settings without creating or opening a running box.
+    pub(crate) fn for_discovery(path: &Path, invocation: &Path) -> Result<Self, BoxError> {
+        Self::read_with_layout(path, invocation, false)
+    }
+
+    fn read_with_layout(
+        path: &Path,
+        invocation: &Path,
+        create_layout: bool,
+    ) -> Result<Self, BoxError> {
         let (source, text) = AuthoritySource::read(path, "configuration")?;
         let file = ConfigFile::parse(&text, source.path())?;
         let grammars = grammar::tool_grammars(&file.tool)?;
@@ -436,7 +450,9 @@ impl RunContract {
             }
             .into());
         }
-        crate::record::layout::create_box_directory_if_absent(&box_directory)?;
+        if create_layout {
+            crate::record::layout::create_box_directory_if_absent(&box_directory)?;
+        }
         let workspace = file
             .agent
             .as_ref()
@@ -546,26 +562,59 @@ impl RunContract {
         self,
         root: &crate::record::layout::BoxRoot,
     ) -> Result<ConfigureRequest, BoxError> {
+        self.request(root, true)
+    }
+
+    /// Prepare local discovery without requiring a policy or previously generated schema.
+    pub(crate) fn discovery_request(
+        self,
+        scratch: &crate::record::layout::BoxRoot,
+    ) -> Result<ConfigureRequest, BoxError> {
+        self.request(scratch, false)
+    }
+
+    fn request(
+        self,
+        root: &crate::record::layout::BoxRoot,
+        load_policy: bool,
+    ) -> Result<ConfigureRequest, BoxError> {
         let policy_path = self.file.policy_path(self.source.path());
         let (mcp_servers, http_mcp) = crate::record::config::mcp::partition(&self.file.mcp)?;
         mcp::refuse_overlapping_wildcard_commands(&mcp_servers, |server| {
             Some(server.arguments().to_vec())
         })?;
         let contained_mcp = crate::record::config::mcp::contained_specs(&self.file.mcp);
-        let (policy, policy_source) = read_authored_policy(
-            policy_path.as_deref(),
-            mcp_servers.is_empty() && http_mcp.is_empty(),
-            &policy_operator()?,
-            &self.grammars,
-        )?;
+        let (policy, policy_source) = if load_policy {
+            read_authored_policy(
+                policy_path.as_deref(),
+                mcp_servers.is_empty() && http_mcp.is_empty(),
+                &policy_operator()?,
+                &self.grammars,
+            )?
+        } else {
+            let source = policy_path
+                .as_ref()
+                .map(|path| match AuthoritySource::read(path, "policy") {
+                    Ok((source, _)) => Ok(Some(source)),
+                    Err(ConfigError::AuthorityRead { source, .. })
+                        if source.kind() == std::io::ErrorKind::NotFound =>
+                    {
+                        Ok(None)
+                    }
+                    Err(error) => Err(error),
+                })
+                .transpose()?
+                .flatten();
+            (None, source)
+        };
         if let Some(source) = &policy_source
-            && crate::record::layout::lies_within(source.path(), root.root())
+            && crate::record::layout::lies_within(source.path(), &self.box_directory)
         {
             return Err(ConfigError::Contract {
                 reason: format!(
                     "policy source {} is inside `box_dir` {}",
                     source.path().display(),
-                    root.root().display()
+                    self.box_directory.display()
                 ),
             }
             .into());
@@ -604,7 +653,7 @@ impl RunContract {
         if let Some(source) = policy_source {
             sources.push(source);
         }
-        let telemetry = telemetry::checked(&self.file.telemetry, root.root(), &declared)?;
+        let telemetry = telemetry::checked(&self.file.telemetry, &self.box_directory, &declared)?;
         Ok(ConfigureRequest {
             record: Record {
                 version: record_version(
@@ -636,9 +685,17 @@ impl RunContract {
                 gateway: self.file.gateway.clone(),
                 limits: self.file.limits.clone(),
                 box_id: root.box_id().to_string(),
-                box_dir: root.root().to_path_buf(),
+                box_dir: if load_policy {
+                    root.root().to_path_buf()
+                } else {
+                    self.box_directory
+                },
                 name: self.file.name.clone(),
-                policy: policy.as_ref().map(|source| source.origin.clone()),
+                policy: if load_policy {
+                    policy.as_ref().map(|source| source.origin.clone())
+                } else {
+                    policy_path
+                },
                 enforcement: self
                     .file
                     .policy
@@ -865,6 +922,8 @@ const SECRET_TYPE_RECORD_VERSION: u32 = 43;
 const MACH_RECORD_VERSION: u32 = 44;
 /// The first version that recognizes an explicit operator-home selector on a local tool or server.
 const OPERATOR_HOME_RECORD_VERSION: u32 = 45;
+/// A build that can enforce read-only shared homes must open an opted-in record.
+const INHERITED_HOME_RECORD_VERSION: u32 = 46;
 
 /// Experimental mechanisms require explicit operator selection.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -878,6 +937,8 @@ pub(crate) struct ExperimentalFeatures {
     pub(crate) ingress: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) secret_sources: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) inherit_agent_home: bool,
 }
 
 impl ExperimentalFeatures {
@@ -886,6 +947,7 @@ impl ExperimentalFeatures {
             && !self.tool_grammars
             && !self.ingress
             && !self.secret_sources
+            && !self.inherit_agent_home
     }
 
     fn record_version(&self) -> u32 {
@@ -934,7 +996,9 @@ fn record_version<'a>(
     secret_type: bool,
 ) -> u32 {
     let ingress = agent.is_some_and(|agent| !agent.ingress.is_empty());
-    if specs
+    if features.inherit_agent_home {
+        INHERITED_HOME_RECORD_VERSION
+    } else if specs
         .clone()
         .any(|spec| spec.home() == process::Home::Operator)
     {
@@ -1254,6 +1318,17 @@ fn refuse_removed_keys(text: &str, path: &Path) -> Result<(), ConfigError> {
 }
 
 impl Record {
+    /// Select a registered tool or local server's home for both a run and standalone discovery.
+    pub(crate) fn local_home<'a>(&'a self, spec: &'a ProcessSpec) -> process::Home<'a> {
+        match spec.home() {
+            process::Home::Default if self.experimental_features.inherit_agent_home => self
+                .agent
+                .as_ref()
+                .map_or(process::Home::Default, ProcessSpec::home),
+            home => home,
+        }
+    }
+
     /// Parse a stored record, refusing a version this build does not know.
     pub(crate) fn parse(text: &str, path: &Path) -> Result<Self, ConfigError> {
         /// Just enough of the record to read its version, with every other key ignored.
@@ -1295,6 +1370,7 @@ impl Record {
             SECRET_TYPE_RECORD_VERSION,
             MACH_RECORD_VERSION,
             OPERATOR_HOME_RECORD_VERSION,
+            INHERITED_HOME_RECORD_VERSION,
         ]
         .contains(&stamped.version)
         {
@@ -2614,8 +2690,7 @@ native-filesystem-policy = false
                     let features = ExperimentalFeatures {
                         native_filesystem_policy,
                         tool_grammars: true,
-                        ingress: false,
-                        secret_sources: false,
+                        ..Default::default()
                     };
                     for override_value in [None, Some(false)] {
                         spec.native_filesystem_policy = override_value;
@@ -3247,6 +3322,26 @@ native-filesystem-policy = false
         assert!(error.to_string().contains("deny-write"), "{error}");
     }
 
+    /// An older build must refuse an opted-in record even if no tool selects an explicit home.
+    #[test]
+    fn inherited_home_is_versioned_even_without_an_override() {
+        let mut record = pinned_record("[experimental-features]\ninherit-agent-home = true\n");
+        assert_eq!(record.version, INHERITED_HOME_RECORD_VERSION);
+        assert_eq!(parsed_record(&record.to_toml().unwrap()).unwrap(), record);
+        record.version = OPERATOR_HOME_RECORD_VERSION;
+        assert!(matches!(
+            parsed_record(&record.to_toml().unwrap()),
+            Err(ConfigError::RecordVersion {
+                expected: INHERITED_HOME_RECORD_VERSION,
+                ..
+            })
+        ));
+        assert_eq!(
+            pinned_record("[experimental-features]\ninherit-agent-home = false\n").version,
+            RECORD_VERSION
+        );
+    }
+
     /// Only local tools and servers accept the exact operator-home selector in a versioned record.
     #[test]
     fn operator_home_selectors_are_versioned_and_scoped_to_leaves() {
@@ -3831,7 +3926,7 @@ env = {}
     /// A foreign version refuses, and the refusal names BOTH versions.
     #[test]
     fn a_record_from_another_format_is_refused() {
-        for found in [RECORD_VERSION - 1, OPERATOR_HOME_RECORD_VERSION + 1] {
+        for found in [RECORD_VERSION - 1, INHERITED_HOME_RECORD_VERSION + 1] {
             let text = format!("version = {found}\n");
 
             let error = parsed_record(&text).expect_err("a foreign version must be refused");

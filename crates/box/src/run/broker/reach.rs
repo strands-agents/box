@@ -55,6 +55,7 @@ pub(super) struct Reach {
     /// The exact authority-source identities that this run loaded.
     forbidden_exactly: Vec<AuthoritySource>,
 
+    shared_homes: std::sync::Arc<crate::record::config::shared_home::SharedHomes>,
     commands: std::sync::Arc<crate::run::commands::ConfiguredCommands>,
     installation: Option<std::sync::Arc<crate::run::installation::TrustedInstallation>>,
 
@@ -237,6 +238,7 @@ impl Reach {
             forbidden_exactly: protected_sources.to_vec(),
             commands: std::sync::Arc::default(),
             installation: None,
+            shared_homes: Default::default(),
             upstream_trust: Vec::new(),
             upstream_trust_identities: Vec::new(),
             upstream_trust_enclosing: Vec::new(),
@@ -281,6 +283,14 @@ impl Reach {
         self.upstream_trust = upstream_trust.to_vec();
         self.upstream_trust_identities = identities;
         self.upstream_trust_enclosing = enclosing;
+        self
+    }
+
+    pub(super) fn with_shared_homes(
+        mut self,
+        homes: std::sync::Arc<crate::record::config::shared_home::SharedHomes>,
+    ) -> Self {
+        self.shared_homes = homes;
         self
     }
 
@@ -394,6 +404,9 @@ impl Reach {
         if mutates && let Some(refusal) = self.commands.mutation_refusal(named) {
             return Err(Refused::new(reported_as, command_mutation_reason(refusal)));
         }
+        if mutates && let Some(reason) = self.shared_homes.mutation_refusal(named) {
+            return Err(Refused::new(reported_as, reason));
+        }
         if mutates && self.changes_upstream_trust(named) {
             return Err(Refused::new(reported_as, UPSTREAM_TRUST));
         }
@@ -437,6 +450,9 @@ impl Reach {
         }
         if mutates && let Some(refusal) = self.commands.mutation_refusal(approved) {
             return Err(Refused::new(reported_as, command_mutation_reason(refusal)));
+        }
+        if mutates && let Some(reason) = self.shared_homes.mutation_refusal(approved) {
+            return Err(Refused::new(reported_as, reason));
         }
         if mutates && self.changes_upstream_trust(approved) {
             return Err(Refused::new(reported_as, UPSTREAM_TRUST));

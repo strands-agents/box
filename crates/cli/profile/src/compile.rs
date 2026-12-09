@@ -375,6 +375,9 @@ pub fn compile(run: &Run<'_>) -> Result<Compiled, Error> {
         .filter(|(_, route)| !is_open_route(route))
         .collect();
     let mut experimental_features = toml::Table::new();
+    if let Some(enabled) = profile.experimental_features.inherit_agent_home {
+        experimental_features.insert("inherit-agent-home".into(), enabled.into());
+    }
     if let Some(enabled) = profile.experimental_features.native_filesystem_policy {
         experimental_features.insert("native-filesystem-policy".into(), enabled.into());
     }

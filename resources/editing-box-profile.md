@@ -496,9 +496,10 @@ prerequisites above still apply. If the condition is unmet, Box removes the sett
 The default is `false`, including when a condition removes the setting. To disable native
 checks, remove the setting or set it to `false` in `profile.toml`. Remove or disable any explicit
 process-level `true` values too; they require the global selection.
-Do not copy other Box Core experimental settings into this table;
-only `native-filesystem-policy` is accepted. Box enables tool grammars when a configured tool
-has one.
+The profile also accepts `inherit-agent-home`. Set it to `true` to give registered tools and
+local servers the agent’s configured home. Use a read-only directory for shared settings. Set
+`env.HOME = "~"` on a tool or local server to keep the operator’s home. Box enables tool grammars
+when a configured tool has one.
 
 The agent, each tool, and each local MCP server inherit the global value independently. In a
 profile, set `native-filesystem-policy = false` in an existing `[agent]`, `[tool.<name>]`, or local

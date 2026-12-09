@@ -8,11 +8,14 @@ use policy::{event_schema_source, generate_mcp_schema_with_omissions};
 
 use crate::error::{BoxError, McpSchemaError};
 use crate::record::config::CREDSD_SCHEME;
+use crate::record::config::RunContract;
 use crate::record::config::egress::EgressSecret;
 use crate::record::config::{
     read_mcp_servers, read_remote_mcp_servers, read_secret_sources, read_tool_grammars,
 };
-use crate::record::layout::operator_home_directory;
+use crate::record::layout::BoxRoot;
+use crate::run::contain::boundary::ApprovedReach;
+use crate::run::hosted::{Attachment, McpLeafLauncher};
 use crate::run::secret_sources::{SchemaSecrets, SecretSources};
 
 const ACTION_SCHEMA_FILE: &str = "actions.cedarschema";
@@ -25,6 +28,7 @@ pub(crate) async fn generate_schema(
     let working =
         std::env::current_dir().map_err(|source| McpSchemaError::WorkingDirectory { source })?;
     let config = working.join(config);
+    let directory = working.join(output_dir);
     let grammars = read_tool_grammars(&config)?;
     let servers = read_mcp_servers(&config)?;
     // Read the remote servers first: a re-routed one is refused here, so the whole run fails before
@@ -53,21 +57,40 @@ pub(crate) async fn generate_schema(
             with_secret(&server.name, secret, &secrets, |_| ())?;
         }
     }
-    let home = operator_home_directory()?;
-
     let mut generated = Vec::with_capacity(servers.len());
-    for server in &servers {
-        let response = crate::run::broker::mcp::list_tools(server, &home, &working)
-            .await
-            .map_err(|source| McpSchemaError::Discover {
-                server: server.name.clone(),
-                source,
-            })?;
-        let schema = generate_left_out_warned(&server.name, &response.to_string())?;
-        generated.push((server.name.clone(), schema));
+    if let Some(first) = servers.first() {
+        let scratch = tempfile::tempdir().map_err(|source| McpSchemaError::Discover {
+            server: first.name.clone(),
+            source,
+        })?;
+        let launcher = offline_launcher(
+            &config,
+            &working,
+            scratch.path(),
+            &directory,
+            &servers,
+            &secrets,
+        )
+        .map_err(|error| McpSchemaError::Discover {
+            server: first.name.clone(),
+            source: std::io::Error::other(error),
+        })?;
+        for server in &servers {
+            let response = crate::run::broker::mcp::list_tools(server, &launcher)
+                .await
+                .map_err(|source| McpSchemaError::Discover {
+                    server: server.name.clone(),
+                    source: std::io::Error::new(
+                        source.kind(),
+                        format!("offline listing (network blocked): {source}"),
+                    ),
+                })?;
+            let schema = generate_left_out_warned(&server.name, &response.to_string())?;
+            generated.push((server.name.clone(), schema));
+        }
     }
 
-    // Remote MCP servers (`[egress.<name>]` speaking `mcp`) are discovered over HTTP by a direct
+    // Remote MCP servers (`[mcp.<name>] type = "http"`) are discovered over HTTP by a direct
     // client, not spawned. There is no gateway before `run`, so the credential is resolved and
     // attached here rather than injected as a phantom.
     for server in remote_servers {
@@ -92,19 +115,147 @@ pub(crate) async fn generate_schema(
     let actions = grammars
         .compose_action_schema(&schemas)
         .map_err(McpSchemaError::from)?;
-    let directory = working.join(output_dir);
     std::fs::create_dir_all(&directory).map_err(|source| McpSchemaError::Write {
         path: directory.clone(),
         source,
     })?;
     let action_path = directory.join(ACTION_SCHEMA_FILE);
     let event_path = directory.join(EVENT_SCHEMA_FILE);
-    write_schema(&directory, &action_path, actions.as_bytes())?;
-    write_schema(&directory, &event_path, event_schema_source().as_bytes())?;
+    write_schemas(
+        &directory,
+        actions.as_bytes(),
+        event_schema_source().as_bytes(),
+    )?;
 
     println!("Generated {}", action_path.display());
     println!("Generated {}", event_path.display());
     Ok(ExitCode::SUCCESS)
+}
+
+/// Build the local server launcher from the selected config without opening the running box or starting a gateway.
+fn offline_launcher(
+    config: &Path,
+    invocation: &Path,
+    scratch: &Path,
+    output: &Path,
+    servers: &[crate::record::config::mcp::McpServer],
+    secrets: &SchemaSecrets,
+) -> Result<McpLeafLauncher, BoxError> {
+    let contract = RunContract::for_discovery(config, invocation)?;
+    let workspace = contract.workspace().to_path_buf();
+    let layout = BoxRoot::create_at(scratch.join("box"), "discovery")?;
+    let mut request = contract.discovery_request(&layout)?;
+    if request.record.mcp != servers {
+        return Err(crate::error::ConfigError::Contract {
+            reason:
+                "local MCP configuration changed while preparing discovery; run the command again"
+                    .to_owned(),
+        }
+        .into());
+    }
+    crate::run::commands::leave_out_absent(&mut request.record)?;
+    let commands = std::sync::Arc::new(secrets.commands().clone().with_tools(&request.record)?);
+    let reach = ApprovedReach::judge_with(&request.record, &request.sources, commands)?;
+    check_output_grants(&reach, servers, output)?;
+    let attachment = Attachment {
+        proxy_port: 0,
+        telemetry_port: 0,
+        trust_bundle: None,
+        phantoms: Vec::new(),
+    };
+    Ok(McpLeafLauncher::new(
+        attachment,
+        layout,
+        request.record,
+        std::sync::Arc::new(reach),
+        request.sources,
+        workspace,
+        #[cfg(all(
+            any(target_os = "macos", target_os = "linux"),
+            feature = "native-filesystem-policy"
+        ))]
+        None,
+    ))
+}
+
+/// A server must not be able to edit an old schema or create one before its listing succeeds.
+fn check_output_grants(
+    reach: &ApprovedReach,
+    servers: &[crate::record::config::mcp::McpServer],
+    output: &Path,
+) -> Result<(), BoxError> {
+    use crate::record::layout::{lies_within, resolved_through_links};
+    use containment::{Operation, Scope};
+    use std::os::unix::fs::MetadataExt as _;
+    for name in [ACTION_SCHEMA_FILE, EVENT_SCHEMA_FILE] {
+        let authored = output.join(name);
+        let (resolved, mut spellings) =
+            resolved_through_links(&authored).map_err(|source| McpSchemaError::Write {
+                path: authored.clone(),
+                source,
+            })?;
+        spellings.push(authored.clone());
+        spellings.push(resolved.clone());
+        // A second mount name can refer to a single-link file or to its parent directory.
+        // Protect existing ancestors even when the output file has not been created yet.
+        let mut identities = std::collections::BTreeSet::new();
+        for path in resolved.ancestors() {
+            match std::fs::metadata(path) {
+                Ok(metadata) => {
+                    identities.insert((metadata.dev(), metadata.ino()));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(source) => {
+                    return Err(McpSchemaError::Write {
+                        path: path.to_owned(),
+                        source,
+                    }
+                    .into());
+                }
+            }
+        }
+        for server in servers {
+            let table = format!("[mcp.{}]", server.name);
+            let checked =
+                reach
+                    .table(&table)
+                    .ok_or_else(|| crate::error::ConfigError::Contract {
+                        reason: format!("missing filesystem permissions for {table}"),
+                    })?;
+            for grant in checked
+                .grants
+                .iter()
+                .filter(|grant| grant.operation == Operation::Write)
+            {
+                let writes_name = spellings.iter().any(|path| match grant.scope {
+                    Scope::Root | Scope::Dir => lies_within(path, &grant.resolved),
+                    Scope::File => path == &grant.resolved,
+                });
+                let writes_alias = match crate::run::commands::contains_protected_identity(
+                    &grant.resolved,
+                    &identities,
+                ) {
+                    Ok(found) => found,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(source) => {
+                        return Err(McpSchemaError::Write {
+                            path: authored.clone(),
+                            source,
+                        }
+                        .into());
+                    }
+                };
+                if writes_name || writes_alias {
+                    return Err(crate::error::ConfigError::Filesystem {
+                        table,
+                        entry: grant.authored.clone(),
+                        reason: format!("this server could change schema output {}; select an output directory outside its writable paths", authored.display()),
+                    }.into());
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The schema of `server`, after a warning for each tool it leaves out.
@@ -184,24 +335,65 @@ fn resolve_auth(
     Ok((header, value))
 }
 
-fn write_schema(directory: &Path, path: &Path, schema: &[u8]) -> Result<(), McpSchemaError> {
-    let mut temporary =
-        tempfile::NamedTempFile::new_in(directory).map_err(|source| McpSchemaError::Write {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    temporary
-        .write_all(schema)
-        .map_err(|source| McpSchemaError::Write {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    temporary
-        .persist(path)
-        .map_err(|error| McpSchemaError::Write {
-            path: path.to_path_buf(),
-            source: error.error,
-        })?;
+/// Stage both outputs before replacing either file. Cooperating Box writers hold the directory
+/// lock through both renames and any rollback. An external reader can see the individual renames.
+fn write_schemas(directory: &Path, actions: &[u8], events: &[u8]) -> Result<(), McpSchemaError> {
+    let at = |path: &Path, source| McpSchemaError::Write {
+        path: path.to_owned(),
+        source,
+    };
+    let staging = tempfile::tempdir_in(directory).map_err(|source| at(directory, source))?;
+    let stage = |name, bytes: &[u8]| {
+        let target = directory.join(name);
+        let mut file = tempfile::NamedTempFile::new_in(staging.path())
+            .map_err(|source| at(&target, source))?;
+        file.write_all(bytes)
+            .map_err(|source| at(&target, source))?;
+        Ok::<_, McpSchemaError>(file.into_temp_path())
+    };
+    let new_actions = stage(ACTION_SCHEMA_FILE, actions)?;
+    let new_events = stage(EVENT_SCHEMA_FILE, events)?;
+    let action_path = directory.join(ACTION_SCHEMA_FILE);
+    let event_path = directory.join(EVENT_SCHEMA_FILE);
+    let directory_lock = std::fs::File::open(directory).map_err(|source| at(directory, source))?;
+    directory_lock
+        .lock()
+        .map_err(|source| at(directory, source))?;
+    let replaceable = |path: &Path| match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() || metadata.is_symlink() => Ok(true),
+        Ok(_) => Err(at(
+            path,
+            std::io::Error::other("expected a regular file or a symlink"),
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(at(path, error)),
+    };
+    let had_actions = replaceable(&action_path)?;
+    replaceable(&event_path)?;
+    let backup = staging.path().join("previous-actions");
+    if had_actions {
+        std::fs::hard_link(&action_path, &backup).map_err(|source| at(&action_path, source))?;
+    }
+    std::fs::rename(new_actions, &action_path).map_err(|source| at(&action_path, source))?;
+    if let Err(error) = std::fs::rename(new_events, &event_path) {
+        let rollback = if had_actions {
+            std::fs::rename(&backup, &action_path)
+        } else {
+            std::fs::remove_file(&action_path)
+        };
+        if let Err(restore) = rollback {
+            let retained = staging.keep();
+            return Err(at(
+                &event_path,
+                std::io::Error::other(format!(
+                    "{error}; restoring {} failed: {restore}; staged files retained in {}",
+                    action_path.display(),
+                    retained.display()
+                )),
+            ));
+        }
+        return Err(at(&event_path, error));
+    }
     Ok(())
 }
 
@@ -230,13 +422,23 @@ mod tests {
     }
 
     #[test]
+    fn an_unwritable_event_destination_preserves_existing_actions() {
+        let directory = tempfile::tempdir().unwrap();
+        let actions = directory.path().join(ACTION_SCHEMA_FILE);
+        std::fs::write(&actions, b"previous actions").unwrap();
+        std::fs::create_dir(directory.path().join(EVENT_SCHEMA_FILE)).unwrap();
+        assert!(write_schemas(directory.path(), b"new actions", b"events").is_err());
+        assert_eq!(std::fs::read(actions).unwrap(), b"previous actions");
+    }
+
+    #[test]
     fn writing_a_schema_replaces_its_inode() {
         let directory = tempfile::tempdir().expect("schema directory");
         let path = directory.path().join(ACTION_SCHEMA_FILE);
         std::fs::write(&path, "old schema").expect("old schema");
         let old_inode = std::fs::metadata(&path).expect("old metadata").ino();
 
-        write_schema(directory.path(), &path, b"new schema").expect("replace schema");
+        write_schemas(directory.path(), b"new schema", b"events").expect("replace schema");
 
         let new_inode = std::fs::metadata(&path).expect("new metadata").ino();
         assert_ne!(

@@ -247,7 +247,9 @@ and the write cannot redirect the operation because
 The reachable paths check runs after policy and can still refuse the operation. It rejects host
 filesystem access outside the [hosted filesystem roots](../user/config.md#hosted-filesystem-roots),
 inside the box directory, and to the configuration and policy files loaded for this run. A policy
-permit cannot override these restrictions. The resolver and Shell binds use the approved canonical storage
+permit cannot override these restrictions. When an operator enables home inheritance, the same check
+refuses writes to [shared settings](../user/config.md#home-selection-for-local-tools), including replacements.
+The resolver and Shell binds use the approved canonical storage
 paths; accepting a symbolic link in a native mount selection does not create a hosted alias.
 
 That check does not protect credentials elsewhere in the operator's home. An `fs:read` permit with

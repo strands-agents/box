@@ -68,12 +68,41 @@ pub(crate) enum McpToolDiscoveryError {
     Cleanup(io::Error),
 }
 
-/// Start one declared MCP server, initialize it, and return its `tools/list` response.
-pub(crate) async fn list_tools(admitted: &McpServer, home: &Path, cwd: &Path) -> io::Result<Value> {
+/// The launch used for both the first discovery probe and every protocol retry.
+#[derive(Clone, Copy)]
+enum DiscoveryLaunch<'a> {
+    Offline(&'a McpServer, &'a crate::run::hosted::McpLeafLauncher),
+    #[cfg(test)]
+    Fixture(&'a McpServer, &'a Path, &'a Path),
+}
+
+impl DiscoveryLaunch<'_> {
+    async fn start(self) -> io::Result<(RunningMcpServer, tokio::process::ChildStdout)> {
+        match self {
+            Self::Offline(server, launcher) => {
+                let leaf = launcher
+                    .start_offline(server)
+                    .await
+                    .map_err(io::Error::other)?;
+                RunningMcpServer::from_leaf(server, leaf)
+            }
+            #[cfg(test)]
+            Self::Fixture(server, home, cwd) => RunningMcpServer::start(server, home, cwd).await,
+        }
+    }
+}
+
+/// List a local server's tools through the same contained launch on every attempt.
+pub(crate) async fn list_tools(
+    admitted: &McpServer,
+    launcher: &crate::run::hosted::McpLeafLauncher,
+) -> io::Result<Value> {
+    discover(DiscoveryLaunch::Offline(admitted, launcher)).await
+}
+
+async fn discover(launch: DiscoveryLaunch<'_>) -> io::Result<Value> {
     match list_tools_until_cancelled(
-        admitted,
-        home,
-        cwd,
+        launch,
         std::future::pending(),
         MAXIMUM_DISCOVERY_RESPONSE_BYTES,
     )
@@ -91,13 +120,12 @@ pub(crate) async fn list_tools(admitted: &McpServer, home: &Path, cwd: &Path) ->
 }
 
 async fn list_tools_until_cancelled(
-    admitted: &McpServer,
-    home: &Path,
-    cwd: &Path,
+    launch: DiscoveryLaunch<'_>,
     cancellation: impl std::future::Future<Output = ()>,
     maximum_response_bytes: usize,
 ) -> Result<Value, McpToolDiscoveryError> {
-    let (running, stdout) = RunningMcpServer::start(admitted, home, cwd)
+    let (running, stdout) = launch
+        .start()
         .await
         .map_err(McpToolDiscoveryError::Discovery)?;
     list_tools_from_running_server_until_cancelled(
@@ -106,7 +134,7 @@ async fn list_tools_until_cancelled(
         cancellation,
         maximum_response_bytes,
         MCP_DISCOVERY_RESPONSE_TIMEOUT,
-        Some((admitted, home, cwd)),
+        Some(launch),
     )
     .await
 }
@@ -117,7 +145,7 @@ async fn list_tools_from_running_server_until_cancelled(
     cancellation: impl std::future::Future<Output = ()>,
     maximum_response_bytes: usize,
     response_timeout: Duration,
-    restart: Option<(&McpServer, &Path, &Path)>,
+    restart: Option<DiscoveryLaunch<'_>>,
 ) -> Result<Value, McpToolDiscoveryError> {
     let result = {
         let mut stdout = tokio::io::BufReader::new(stdout);
@@ -148,7 +176,7 @@ async fn list_tools_before_deadline(
     running: &mut RunningMcpServer,
     stdout: &mut tokio::io::BufReader<tokio::process::ChildStdout>,
     maximum_response_bytes: usize,
-    restart: Option<(&McpServer, &Path, &Path)>,
+    restart: Option<DiscoveryLaunch<'_>>,
 ) -> io::Result<Value> {
     let mut restart = restart;
     let probe = match probe_modern(running, stdout).await {
@@ -290,10 +318,10 @@ enum LegacyHandshake {
 async fn restart_server(
     running: &mut RunningMcpServer,
     stdout: &mut tokio::io::BufReader<tokio::process::ChildStdout>,
-    (admitted, home, cwd): (&McpServer, &Path, &Path),
+    launch: DiscoveryLaunch<'_>,
 ) -> io::Result<()> {
     running.stop_and_wait().await?;
-    let (replacement, output) = RunningMcpServer::start(admitted, home, cwd).await?;
+    let (replacement, output) = launch.start().await?;
     *running = replacement;
     *stdout = tokio::io::BufReader::new(output);
     Ok(())
@@ -1156,9 +1184,7 @@ done
             .map(|page| serde_json::to_vec(page).expect("the page serializes").len() + 1)
             .sum::<usize>();
         let error = list_tools_until_cancelled(
-            &admitted,
-            Path::new("/tmp"),
-            Path::new("/tmp"),
+            DiscoveryLaunch::Fixture(&admitted, Path::new("/tmp"), Path::new("/tmp")),
             std::future::pending(),
             page_bytes - 1,
         )

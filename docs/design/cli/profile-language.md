@@ -551,6 +551,13 @@ installed, and one resolver finds the one program the agent uses. How an install
 is host discovery, so it is code
 ([decision](decisions.md#an-installation-pack-names-a-layout)).
 
+## Inherit the agent’s home
+
+An operator can set `[experimental-features] inherit-agent-home` in `profile.toml`. The compiler
+copies the selected boolean to `box.toml`. Box Core uses it to select the default `HOME` for
+registered tools and local servers. A tool or local server can set `env.HOME` in the profile to
+keep the operator’s home (`"~"`) or select an absolute path. Packs cannot set experimental features.
+
 ## Experimental native filesystem policy
 
 Only `profile.toml` accepts `[experimental-features].native-filesystem-policy` as a boolean,

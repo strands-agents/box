@@ -192,6 +192,43 @@ fn install_failing_server(bin: &Path, program: &str) {
     );
 }
 
+/// Grant only the shell interpreter, the fixture's optional input script, and its trace files.
+fn allow_server_fixture(
+    config: &Path,
+    workspace: &Path,
+    name: &str,
+    trace: Option<&str>,
+    script: Option<&Path>,
+) {
+    use std::io::Write as _;
+    let mut reads = vec![
+        Path::new("/bin/sh")
+            .canonicalize()
+            .expect("resolve the shell interpreter"),
+    ];
+    let mut writes = Vec::new();
+    if let Some(script) = script {
+        reads.push(script.to_path_buf());
+    }
+    if let Some(program) = trace {
+        for extension in ["trace", "home"] {
+            let path = workspace.join(format!("{program}.{extension}"));
+            std::fs::write(&path, []).expect("create the fixture trace file");
+            reads.push(path.clone());
+            writes.push(path);
+        }
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(config)
+        .unwrap();
+    writeln!(
+        file,
+        "\n[mcp.{name:?}.filesystem]\nread_file = {reads:?}\nwrite_file = {writes:?}"
+    )
+    .unwrap();
+}
+
 fn trace(workspace: &Path, program: &str) -> Vec<Value> {
     std::fs::read_to_string(workspace.join(format!("{program}.trace")))
         .expect("the server recorded its requests")
@@ -425,8 +462,8 @@ fn generate_schema_refuses_a_positional_output_directory() {
 
 #[test]
 fn generate_schema_uses_the_selected_config_outside_the_operator_home() {
-    let home = tempfile::tempdir().expect("an operator home");
-    let root = tempfile::tempdir().expect("an external configuration tree");
+    let home = tempfile::tempdir_in("/var/tmp").expect("an operator home");
+    let root = tempfile::tempdir_in("/var/tmp").expect("an external configuration tree");
     let working = root.path().join("caller/deep");
     let ambient = root.path().join("caller/.strands-box");
     let config = root.path().join("chosen.toml");
@@ -447,6 +484,7 @@ fn generate_schema_uses_the_selected_config_outside_the_operator_home() {
     .expect("write the selected config");
     install_server(&bin, "chosen-mcp", "selected_tool", "value");
 
+    allow_server_fixture(&config, &working, "selected", Some("chosen-mcp"), None);
     let output = Command::new(box_binary())
         .args([
             "policy",
@@ -487,8 +525,8 @@ fn generate_schema_uses_the_selected_config_outside_the_operator_home() {
 
 #[test]
 fn generate_schema_leaves_out_a_tool_whose_schema_does_not_generate() {
-    let home = tempfile::tempdir().expect("an operator home");
-    let root = tempfile::tempdir().expect("a configuration tree");
+    let home = tempfile::tempdir_in("/var/tmp").expect("an operator home");
+    let root = tempfile::tempdir_in("/var/tmp").expect("a configuration tree");
     let bin = root.path().join("bin");
     std::fs::create_dir(&bin).expect("create the server directory");
     let config = root.path().join("box.toml");
@@ -512,6 +550,7 @@ fn generate_schema_leaves_out_a_tool_whose_schema_does_not_generate() {
     });
     install_server_response(&bin, "repro-mcp", &tools);
 
+    allow_server_fixture(&config, root.path(), "repro", Some("repro-mcp"), None);
     let output = Command::new(box_binary())
         .args([
             "policy",
@@ -530,9 +569,14 @@ fn generate_schema_leaves_out_a_tool_whose_schema_does_not_generate() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
     assert_eq!(
-        stderr.trim(),
-        "strands-box: warning[B0403]: MCP server \"repro\" tool \"create_account\" is left out, \
+        stderr
+            .lines()
+            .filter(|line| line.contains("warning[B0403]"))
+            .collect::<Vec<_>>(),
+        [
+            "strands-box: warning[B0403]: MCP server \"repro\" tool \"create_account\" is left out, \
          and its calls are refused: unexpected token `-`"
+        ]
     );
     let actions = std::fs::read_to_string(root.path().join("schemas/actions.cedarschema"))
         .expect("read actions");
@@ -545,7 +589,7 @@ fn generate_schema_leaves_out_a_tool_whose_schema_does_not_generate() {
 
 #[test]
 fn generate_schema_uses_an_absolute_command_instead_of_a_path_decoy() {
-    let home = tempfile::tempdir().expect("an operator home");
+    let home = tempfile::tempdir_in("/var/tmp").expect("an operator home");
     let workspace = home.path().join("workspace");
     let selected = home.path().join("selected tools");
     let decoy = home.path().join("bin");
@@ -565,6 +609,7 @@ fn generate_schema_uses_an_absolute_command_instead_of_a_path_decoy() {
     )
     .expect("write the selected executable");
 
+    allow_server_fixture(&config, &workspace, "selected", Some("chosen-mcp"), None);
     let output = Command::new(box_binary())
         .args(["policy", "generate-schema", "--config"])
         .arg(&config)
@@ -723,7 +768,7 @@ fn generate_schema_refuses_a_file_as_the_output_directory() {
 
 #[test]
 fn generate_schema_writes_the_engine_composition_from_a_nested_directory() {
-    let home = tempfile::tempdir().expect("an operator home");
+    let home = tempfile::tempdir_in("/var/tmp").expect("an operator home");
     let workspace = home.path().join("work/service");
     let nested = workspace.join("src/deep");
     let config = workspace.join(".strands-box");
@@ -759,6 +804,20 @@ fn generate_schema_writes_the_engine_composition_from_a_nested_directory() {
     )
     .expect("write box.toml");
 
+    allow_server_fixture(
+        &config.join("box.toml"),
+        &nested,
+        "issues-mcp",
+        Some("fake-issues-mcp"),
+        None,
+    );
+    allow_server_fixture(
+        &config.join("box.toml"),
+        &nested,
+        "aws-mcp",
+        Some("fake-aws-mcp"),
+        None,
+    );
     let output = Command::new(box_binary())
         .args(["policy", "generate-schema", "--config"])
         .arg("../../.strands-box/box.toml")
@@ -1392,7 +1451,7 @@ fn a_remote_mcp_failure_keeps_existing_schema_artifacts() {
 
 #[test]
 fn top_level_type_names_are_readable_and_scoped_per_server() {
-    let home = tempfile::tempdir().expect("an operator home");
+    let home = tempfile::tempdir_in("/var/tmp").expect("an operator home");
     let workspace = home.path().join("work/service");
     let config = workspace.join(".strands-box");
     let directory = workspace.join("schemas");
@@ -1418,6 +1477,20 @@ fn top_level_type_names_are_readable_and_scoped_per_server() {
     )
     .expect("write box.toml");
 
+    allow_server_fixture(
+        &config.join("box.toml"),
+        &workspace,
+        "issues-mcp",
+        Some("fake-issues-mcp"),
+        None,
+    );
+    allow_server_fixture(
+        &config.join("box.toml"),
+        &workspace,
+        "aws-mcp",
+        Some("fake-aws-mcp"),
+        None,
+    );
     let output = Command::new(box_binary())
         .args(["policy", "generate-schema", "--config"])
         .arg(config.join("box.toml"))
@@ -1452,7 +1525,7 @@ fn top_level_type_names_are_readable_and_scoped_per_server() {
 #[test]
 fn duplicate_tool_names_are_refused_before_schema_install() {
     for across_pages in [false, true] {
-        let home = tempfile::tempdir().expect("an operator home");
+        let home = tempfile::tempdir_in("/var/tmp").expect("an operator home");
         let workspace = home.path().join("work/service");
         let config = workspace.join(".strands-box");
         let directory = workspace.join("schemas");
@@ -1470,7 +1543,7 @@ fn duplicate_tool_names_are_refused_before_schema_install() {
         box_dir = "/nonexistent/schema-generation"
             [mcp.duplicate]
             type = "stdio"
-            command = ["/usr/bin/env", "/bin/sh", {}]
+            command = [{}]
             "#,
                 serde_json::to_string(&bin.join("fake-duplicate-mcp"))
                     .expect("quote the fake server path"),
@@ -1478,6 +1551,13 @@ fn duplicate_tool_names_are_refused_before_schema_install() {
         )
         .expect("write box.toml");
 
+        allow_server_fixture(
+            &config.join("box.toml"),
+            &workspace,
+            "duplicate",
+            None,
+            Some(&bin.join("fake-duplicate-mcp")),
+        );
         let output = Command::new(box_binary())
             .args(["policy", "generate-schema", "--config"])
             .arg(config.join("box.toml"))
@@ -1501,7 +1581,7 @@ fn duplicate_tool_names_are_refused_before_schema_install() {
 #[cfg(unix)]
 #[test]
 fn colliding_server_namespaces_are_refused_before_schema_install() {
-    let home = tempfile::tempdir().expect("an operator home");
+    let home = tempfile::tempdir_in("/var/tmp").expect("an operator home");
     let workspace = home.path().join("work/service");
     let config = workspace.join(".strands-box");
     let directory = workspace.join("schemas");
@@ -1540,6 +1620,20 @@ fn colliding_server_namespaces_are_refused_before_schema_install() {
     )
     .expect("write box.toml");
 
+    allow_server_fixture(
+        &config.join("box.toml"),
+        &workspace,
+        "a.b",
+        Some("fake-a-dot-mcp"),
+        None,
+    );
+    allow_server_fixture(
+        &config.join("box.toml"),
+        &workspace,
+        "a-b",
+        Some("fake-a-dash-mcp"),
+        None,
+    );
     let output = Command::new(box_binary())
         .args(["policy", "generate-schema", "--config"])
         .arg(config.join("box.toml"))
@@ -1563,7 +1657,7 @@ fn colliding_server_namespaces_are_refused_before_schema_install() {
 
 #[test]
 fn input_local_type_shadows_the_same_named_server_type() {
-    let home = tempfile::tempdir().expect("an operator home");
+    let home = tempfile::tempdir_in("/var/tmp").expect("an operator home");
     let workspace = home.path().join("work/service");
     let config = workspace.join(".strands-box");
     let directory = workspace.join("schemas");
@@ -1584,6 +1678,13 @@ fn input_local_type_shadows_the_same_named_server_type() {
     )
     .expect("write box.toml");
 
+    allow_server_fixture(
+        &config.join("box.toml"),
+        &workspace,
+        "shadow",
+        Some("fake-shadow-mcp"),
+        None,
+    );
     let output = Command::new(box_binary())
         .args(["policy", "generate-schema", "--config"])
         .arg(config.join("box.toml"))
@@ -1638,7 +1739,7 @@ fn input_local_type_shadows_the_same_named_server_type() {
 
 #[test]
 fn paginated_tools_and_a_server_ping_complete_one_schema() {
-    let home = tempfile::tempdir().expect("an operator home");
+    let home = tempfile::tempdir_in("/var/tmp").expect("an operator home");
     let workspace = home.path().join("work/service");
     let config = workspace.join(".strands-box");
     let directory = workspace.join("schemas");
@@ -1680,6 +1781,13 @@ printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"tools":[{"name":"second","desc
     )
     .expect("write box.toml");
 
+    allow_server_fixture(
+        &config.join("box.toml"),
+        &workspace,
+        "paged",
+        Some("paged"),
+        None,
+    );
     let output = Command::new(box_binary())
         .args(["policy", "generate-schema", "--config"])
         .arg(config.join("box.toml"))
@@ -1721,9 +1829,9 @@ printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"tools":[{"name":"second","desc
 
 #[cfg(unix)]
 #[test]
-fn non_utf8_home_and_workspace_paths_keep_their_approved_identity() {
+fn unrepresentable_home_and_workspace_paths_refuse_offline_launch() {
     use std::ffi::OsString;
-    use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+    use std::os::unix::ffi::OsStringExt as _;
 
     let root = tempfile::tempdir().expect("a fixture root");
     let home = root.path().join(OsString::from_vec(b"home-\xff".to_vec()));
@@ -1780,23 +1888,23 @@ fn non_utf8_home_and_workspace_paths_keep_their_approved_identity() {
         .output()
         .expect("run the schema command");
     assert!(
-        output.status.success(),
-        "schema generation failed: {}",
-        String::from_utf8_lossy(&output.stderr)
+        !output.status.success(),
+        "a contained server needs representable paths"
     );
-    assert!(workspace.join("fake-path-mcp.trace").exists());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("UTF-8") || stderr.contains("invalid unicode"),
+        "{stderr}"
+    );
+    assert!(!workspace.join("fake-path-mcp.trace").exists());
     assert!(!lossy_workspace.join("fake-path-mcp.trace").exists());
-    assert_eq!(
-        std::fs::read(workspace.join("fake-path-mcp.home")).expect("the server's HOME trace"),
-        home.as_os_str().as_bytes()
-    );
-    assert!(directory.join("actions.cedarschema").is_file());
-    assert!(directory.join("events.dwschema").is_file());
+    assert!(!directory.join("actions.cedarschema").exists());
+    assert!(!directory.join("events.dwschema").exists());
 }
 
 #[test]
 fn an_incompatible_initialize_result_is_refused_before_tools_list() {
-    let home = tempfile::tempdir().expect("an operator home");
+    let home = tempfile::tempdir_in("/var/tmp").expect("an operator home");
     let workspace = home.path().join("work/service");
     let config = workspace.join(".strands-box");
     let directory = workspace.join("schemas");
@@ -1826,6 +1934,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2099-01-01",
     )
     .expect("write box.toml");
 
+    allow_server_fixture(&config.join("box.toml"), &workspace, "future", None, None);
     let output = Command::new(box_binary())
         .args(["policy", "generate-schema", "--config"])
         .arg(config.join("box.toml"))
@@ -1848,7 +1957,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2099-01-01",
 
 #[test]
 fn a_server_without_the_tools_capability_is_refused_before_tools_list() {
-    let home = tempfile::tempdir().expect("an operator home");
+    let home = tempfile::tempdir_in("/var/tmp").expect("an operator home");
     let workspace = home.path().join("work/service");
     let config = workspace.join(".strands-box");
     let directory = workspace.join("schemas");
@@ -1878,6 +1987,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05",
     )
     .expect("write box.toml");
 
+    allow_server_fixture(&config.join("box.toml"), &workspace, "no-tools", None, None);
     let output = Command::new(box_binary())
         .args(["policy", "generate-schema", "--config"])
         .arg(config.join("box.toml"))
@@ -1944,9 +2054,204 @@ fn no_declared_servers_write_both_canonical_artifacts_and_keep_legacy_files() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn offline_retry_uses_the_same_profile_without_network_or_gateway() {
+    let scratch = tempfile::tempdir_in("/var/tmp").unwrap();
+    let root = scratch.path().canonicalize().unwrap();
+    let operator = root.join("operator");
+    let home = root.join("profile");
+    let workspace = root.join("project");
+    for directory in [&operator, &home, &workspace] {
+        std::fs::create_dir(directory).unwrap();
+    }
+    let settings = home.join("tools");
+    std::fs::write(&settings, "profile_tool\n").unwrap();
+    let trace = workspace.join("launches");
+    std::fs::write(&trace, b"").unwrap();
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let script = r#"
+set -eu
+if (echo test > "/dev/tcp/127.0.0.1/$TEST_PORT") 2>/dev/null; then exit 2; fi
+IFS= read -r tool < "$HOME/tools"
+printf '%s|%s|%s|%s|%s|%s\n' "$HOME" "$PWD" "$PROFILE" "${MOCK_GATEWAY_CREDENTIAL-unset}" "${HTTPS_PROXY-unset}" "${OTEL_EXPORTER_OTLP_ENDPOINT-unset}" >> launches
+IFS= read -r request
+case $request in *server/discover*) exit 0;; esac
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"offline","version":"1"}}}'
+IFS= read -r initialized
+IFS= read -r tools
+printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"%s","inputSchema":{"type":"object","properties":{}}}]}}\n' "$tool"
+"#;
+    let config = workspace.join("box.toml");
+    let bash = Path::new("/bin/bash").canonicalize().unwrap();
+    let server = root.join("catalog-server");
+    install_script(&server, &format!("#!/bin/bash\n{script}"));
+    let state = root.join("unused-state");
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+name = "offline"
+box_dir = {state:?}
+[experimental-features]
+inherit-agent-home = true
+secret-sources = true
+[secret-source.unused]
+protocol = "box.secret-source.v1"
+command = ["/nonexistent/schema-fixture/reader", "read", "{{ref}}"]
+[tool.optional]
+command = ["/nonexistent/schema-fixture/optional"]
+[agent]
+command = ["/bin/echo"]
+env.HOME = {home:?}
+[mcp.catalog]
+type = "stdio"
+command = [{server:?}]
+network.contain_egress = false
+env.PROFILE = "catalog"
+env.TEST_PORT = "{port}"
+[mcp.catalog.filesystem]
+read_file = [{bash:?}, {settings:?}, {trace:?}]
+write_file = [{trace:?}]
+"#,
+        ),
+    )
+    .unwrap();
+    let output = Command::new(box_binary())
+        .args(["policy", "generate-schema", "--config"])
+        .arg(config)
+        .args(["--output-dir", "schemas"])
+        .current_dir(&workspace)
+        .env("HOME", &operator)
+        .env("MOCK_GATEWAY_CREDENTIAL", "fixture")
+        .env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://example.invalid")
+        .env("HTTPS_PROXY", "http://example.invalid")
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let expected = format!(
+        "{}|{}|catalog|unset|unset|unset\n",
+        home.display(),
+        workspace.display()
+    );
+    assert_eq!(std::fs::read_to_string(trace).unwrap(), expected.repeat(2));
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    assert!(
+        std::fs::read_to_string(workspace.join("schemas/actions.cedarschema"))
+            .unwrap()
+            .contains(r#"action "profile_tool""#)
+    );
+    assert!(
+        !state.exists(),
+        "listing must not create persistent box state"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn an_offline_server_cannot_write_either_schema_before_discovery_succeeds() {
+    let scratch = tempfile::tempdir_in("/var/tmp").unwrap();
+    let root = scratch.path().canonicalize().unwrap();
+    let workspace = root.join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let directory = root.join("output");
+    let previous = install_existing_artifacts(&directory);
+    let server = root.join("fixture-server");
+    install_failing_server(&root, "fixture-server");
+    let config = workspace.join("box.toml");
+    for schema in [&previous.0, &previous.1] {
+        std::fs::write(
+            &config,
+            format!(
+                r#"name="offline"
+box_dir="/nonexistent/schema-generation"
+[mcp.example]
+type="stdio"
+command=[{server:?}]
+[mcp.example.filesystem]
+read_file=[{shell:?}, {schema:?}]
+write_file=[{schema:?}]
+"#,
+                shell = Path::new("/bin/sh").canonicalize().unwrap()
+            ),
+        )
+        .unwrap();
+        let output = Command::new(box_binary())
+            .args(["policy", "generate-schema", "--config"])
+            .arg(&config)
+            .arg("--output-dir")
+            .arg(&directory)
+            .env("HOME", &root)
+            .current_dir(&workspace)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("could change schema output"), "{stderr}");
+        assert_existing_artifacts(&previous);
+    }
+}
+
+#[cfg(all(unix, feature = "native-filesystem-policy"))]
+#[test]
+fn offline_listing_refuses_a_server_that_requires_native_filesystem_policy() {
+    let scratch = tempfile::tempdir_in("/var/tmp").unwrap();
+    let root = scratch.path().canonicalize().unwrap();
+    let workspace = root.join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let previous = install_existing_artifacts(&workspace.join("schemas"));
+    let server = root.join("catalog-server");
+    install_failing_server(&root, "catalog-server");
+    std::fs::write(
+        workspace.join("box.toml"),
+        format!(
+            r#"name="offline"
+box_dir="/nonexistent/schema-generation"
+[experimental-features]
+native-filesystem-policy=true
+[mcp.catalog]
+type="stdio"
+command=[{server:?}]
+native-filesystem-policy=true
+"#
+        ),
+    )
+    .unwrap();
+    let output = Command::new(box_binary())
+        .args([
+            "policy",
+            "generate-schema",
+            "--config",
+            "box.toml",
+            "--output-dir",
+            "schemas",
+        ])
+        .env("HOME", &root)
+        .current_dir(&workspace)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("offline discovery cannot attach") && stderr.contains("catalog"),
+        "{stderr}"
+    );
+    assert_existing_artifacts(&previous);
+}
+
 #[test]
 fn one_server_failure_leaves_every_existing_schema_unchanged() {
-    let home = tempfile::tempdir().expect("an operator home");
+    let home = tempfile::tempdir_in("/var/tmp").expect("an operator home");
     let workspace = home.path().join("work/service");
     let config = workspace.join(".strands-box");
     let directory = workspace.join("schemas");
@@ -1973,6 +2278,14 @@ fn one_server_failure_leaves_every_existing_schema_unchanged() {
     )
     .expect("write box.toml");
 
+    allow_server_fixture(
+        &config.join("box.toml"),
+        &workspace,
+        "a-good",
+        Some("fake-good-mcp"),
+        None,
+    );
+    allow_server_fixture(&config.join("box.toml"), &workspace, "z-broken", None, None);
     let output = Command::new(box_binary())
         .args(["policy", "generate-schema", "--config"])
         .arg(config.join("box.toml"))

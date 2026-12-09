@@ -414,8 +414,10 @@ the initial working directory. Box renders one entry-only cell for it, so `chdir
 relative paths resolve. The workload's own reads and writes remain refused, as
 `the_workspace_is_enterable_and_unreadable_until_listed` checks. During a run, a registered tool or local MCP server receives the operator's home by default.
 An operator can select this same directory explicitly with `env.HOME = "~"` on that process.
-An absolute override selects a different settings directory. Each process still needs its own
-filesystem grants.
+An absolute override selects a different settings directory. A profile that enables
+`[experimental-features] inherit-agent-home` gives local programs the agent’s home unless they
+select an override. Box protects shared custom settings against writes. Each process still needs
+its own filesystem grants. See [home selection and write restrictions](../user/config.md#home-selection-for-local-tools).
 
 <a id="direct-filesystem-reach-is-declared-and-disclosed"></a>
 ### Direct filesystem reach is declared in the configuration and disclosed at startup
