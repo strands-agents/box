@@ -4,8 +4,15 @@ on:
   pull_request:
     paths:
       - .github/workflows/review-queue*.yml
+      - scripts/deliver_review_queue.sh
       - scripts/collect_review_queue.py
+      - scripts/review_readiness.py
+      - scripts/review_publication.py
       - scripts/test_collect_review_queue.py
+      - .github/strands/pr-risk.*
+      - .github/workflows/auto-strands-review.yml
+      - scripts/test_pr_risk.cjs
+      - .github/workflows/strands-command.yml
   schedule:
     - cron: '7,22,37,52 * * * *'
   workflow_dispatch:
@@ -27,6 +34,8 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - name: Test review risk labels
+        run: node --test scripts/test_pr_risk.cjs
       - name: Test review queue collection
         run: python3 -m unittest discover -s scripts -p test_collect_review_queue.py
       - name: Preview ready pull requests

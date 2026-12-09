@@ -296,7 +296,7 @@ Each other action also carries one field for each of its options and operands, n
 
 | The option or operand | Type |
 |---|---|
-| An option with no `value` | Bool |
+| An option with no `value`, or with `value = "boolean"` | Bool |
 | An option with one value, or an operand `<name>` | String, and optional |
 | A `repeated` option, an option with `value = "many"`, or an operand `<name>...` | Set of String |
 
@@ -331,14 +331,15 @@ calls as indeterminate outcomes. Each outcome uses the original call's request I
 
 To cap how many times the agent tries an action, count `A::request`, which also counts denied
 attempts. Use `A::response` when a later rule needs a recorded outcome. Partial or indeterminate
-outcomes also count; an MCP response does not establish tool success.
+outcomes also count; an MCP response does not establish tool success, and a `net:connect` response
+does not establish that the socket opened.
 
 What each caller records as a response:
 
 | Action | Response recorded | `output` |
 |---|---|---|
 | `fs:*` | When the operation ends. A `test -e`, `test -L`, or `test -r` in the Shell, or an `os.stat()`, `Path.exists()`, `Path.is_file()`, `Path.is_dir()`, or `Path.is_symlink()` in Python, that got an answer is a response even when the answer is "no": for example, a missing file in an existing folder. A check of a path inside the reachable paths that can't be resolved, such as one under a missing folder or under a folder the operating system won't let Box search, is also a response, although the reachable paths check refuses it. This holds only when the path has no `.` or `..` component, crosses no symbolic link, and isn't in Box's own state. Any other check that Box itself refuses is an error: the reach floor refuses it, or a guard refuses it because a path changed during the check. | `result`, spelled `Box::FsResponseResult::"<value>"`: `completed`, `descriptor_issued`, or `indeterminate` |
-| `net:connect` | When the connect attempt ends | none |
+| `net:connect` | When the connect attempt ends, whether the socket opened or not. A permitted host that the gateway can't resolve records a response with no `ip4` or `ip6`, and its decision is the permit, not a denial | `connected`, a Bool: `false` only when the connect definitely failed, for example because the destination refused it or the host didn't resolve. `true` when the socket opened or may have opened. |
 | `http:request` | When the upstream response completes, fails, or reaches its deadline, once per exchange | `status`: the upstream's reply status, when received |
 | `shell:exec`, `shell:spawn` | When the command ends | `status`: the exit status. When a signal ends the command, `status` is `128` plus the signal number. |
 | A tool grammar action, `Tool::<name>::Action::"<action>"` | When a program the Shell started ends | `status`, as on `shell:spawn` |
@@ -352,6 +353,10 @@ empties the file at that point. Each write on the handle then records `completed
 
 An MCP outcome is always a response, so Box never records `mcp:call::error` or a per-tool
 `::error`. The load refuses a `when temporal` clause that names one, because it could never match.
+A connect outcome is always a response too, so Box never records `net:connect::error`, and the load
+refuses a clause that names it. A rule that counts `net:connect::response` counts every connect,
+including one that failed. Name `::response{ output.connected: true }` to read only a socket that
+opened, and `::response{ output.connected: false }` to read only a connect that failed.
 A `tools/call` to a tool that no per-tool action declares records only `mcp:call::response`.
 
 Each temporal operator carries a window of at most `24h`. A temporal predicate names exactly one

@@ -58,6 +58,8 @@ The workload is untrusted, and the trusted process is the only thing that stands
 
 Start each comment with its severity from the SOP: **Critical**, **Important**, or **Suggestion**. Say if it blocks the merge. Then give the concrete case: the exact input or situation, where it comes from, and what the change does with it, or the rule it breaks and where that rule is written.
 
+Start the summary with `**Assessment**: Approve (reviewed head <SHA>)`, `**Assessment**: Request Changes (reviewed head <SHA>)`, or `**Assessment**: Comment (reviewed head <SHA>)`. Replace `<SHA>` with the full commit from `git rev-parse HEAD`. Put qualifications and explanations on subsequent lines. Use `Request Changes` for an approval that depends on a fix.
+
 ```
 **Important** (non-blocking): [One-sentence claim]
 **Example**: [Concrete case, where it comes from, and what the change does with it]

@@ -89,7 +89,8 @@ ambiguous or invalid session headers before forwarding the request.
 Both `EffectPermit` methods consume `self: Box<Self>`, so one permit reaches
 exactly one terminal transition. The proxy reports `EffectOutcome::Connected`,
 `ConnectFailed`, `Replied`, `Completed`, `Failed`, `Partial`, or `Indeterminate`. A dropped
-permit becomes `mark_indeterminate`, so an early return or a panic still reports.
+permit becomes `mark_indeterminate`, so an early return or a panic still reports. A host that
+fails to resolve reports `ConnectFailed` on its `Resolve` permit.
 
 For an MCP `tools/call`, a permit can return a `ReplyObserver` from `reply_observer`, and the
 proxy asks the server for an uncompressed reply. The proxy copies the reply as it passes to the
