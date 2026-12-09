@@ -333,9 +333,9 @@ impl ReachFloor {
                 to,
                 operation,
             } => {
-                let source = pair_source(from, to, *operation);
                 let mutates_source = !matches!(operation, box_shell::FsPairOperation::Symlink);
-                self.approve_named(Path::new(source.as_ref()), from, mutates_source)?;
+                // A relative symlink target is stored as text. The host checks it against the mount.
+                self.approve_one(from, mutates_source)?;
                 self.approve_one(to, true)
             }
             // An attempt this box does not map never reaches here: the policy adapter
@@ -345,11 +345,8 @@ impl ReachFloor {
     }
 
     /// Approve one path, or pass a name the host does not back.
-    fn approve_one(&self, named: &str, mutates: bool) -> Result<(), Refused> {
-        self.approve_named(Path::new(named), named, mutates)
-    }
-
-    fn approve_named(&self, named: &Path, reported_as: &str, mutates: bool) -> Result<(), Refused> {
+    fn approve_one(&self, reported_as: &str, mutates: bool) -> Result<(), Refused> {
+        let named = Path::new(reported_as);
         if !self.reach.names_a_host_path(named) {
             return Ok(());
         }
