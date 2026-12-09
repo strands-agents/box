@@ -692,7 +692,7 @@ mounted aliases, and enclosing directories.
 | `list` | List the directory without content access on macOS. Linux refuses this list. |
 | `metadata` | Inspect file properties below a directory without content access on macOS. Linux omits this grant without an error. **`[agent.filesystem]` only.** |
 | `exec` | Run the path. A file entry names an executable; a directory entry covers the binaries below it. **`[agent.filesystem]` only.** |
-| `deny` | Refuse the path, even when another list grants it. Linux requires the target to exist. |
+| `deny` | Refuse the path, even when another list grants it. Linux requires the target to exist, and shows an empty file in place of a file, a socket, or a FIFO. The empty file stays with the socket that is there when a sandbox starts. If its app makes the socket again while the box runs, a sandbox that already runs can reach the new socket, so deny the folder that holds the socket. |
 | `deny_write` | Refuse every write below an existing directory inside a `write` directory. Reads and `exec` grants there still apply. The box stores its record at version 38. The agent, a tool, and a local MCP server take it. |
 
 Use `deny_write` for a directory that the agent runs code from, such as a Python virtual
@@ -1397,7 +1397,6 @@ Each of these stops the box before the workload starts:
 - A grant reaches a `reads` or `deny` path: ``this grant reaches /Users/me/.aws, which the secret
   source `aws-secretsmanager` keeps from each workload (its `reads` entry "~/.aws"). Keep each
   grant outside the paths that a secret source names in `reads` and `deny` ``. Remove the grant.
-- On Linux, a `reads` or `deny` entry names a socket or another path that is not a folder or a regular file: ``invalid `[secret-source.op]` table: `deny` entry "~/.op/agent.sock" names /home/me/.op/agent.sock, which is not a folder or a regular file. On Linux, Box protects only a folder or a regular file: name the folder that holds it, or remove the entry``. Name the folder that holds the socket. Don't make a folder at the path of a socket, because the vault's app can't make its socket there.
 - A reference that the program can't take: the text after `<scheme>://` starts with `-`, names
   no secret, or ends with an empty `#FIELD`. Box starts no program for it.
 - A secret that is a JSON object, on a reference with no `#FIELD`. Name one field.
@@ -1426,7 +1425,7 @@ it, or a folder that holds it. That includes a credential store that a grant can
 exactly: with `reads = ["~/.aws"]`, a tool can't take `read = ["~/.aws"]`. A `deny_write` entry
 at such a path grants nothing, and Box refuses the `write` entry that it needs around it. Each
 sandbox also denies these
-paths, as it denies an entry of its own `deny` list. An entry that is a symbolic link protects the link and the path that it names. On macOS, a path that is absent when the box starts stays closed if it appears later. That includes a path behind a link, such as a socket that an app makes when it starts. On Linux, a sandbox gets an empty, read-only folder or an empty file in place of each path that exists when the box starts. Box skips an entry whose path doesn't exist then, or whose symbolic link names a target that doesn't exist: the box starts, and no sandbox denies that path in this run. No grant can reach it, as on macOS. Box prints one line for the entry after the line of its source:
+paths, as it denies an entry of its own `deny` list. An entry that is a symbolic link protects the link and the path that it names. On macOS, a path that is absent when the box starts stays closed if it appears later. That includes a path behind a link, such as a socket that an app makes when it starts. On Linux, a sandbox gets an empty, read-only folder or an empty file in place of each path that exists when the box starts. A socket or a FIFO gets an empty file, so no sandbox can connect to it. Box skips an entry whose path doesn't exist then, or whose symbolic link names a target that doesn't exist: the box starts, and no sandbox denies that path in this run. No grant can reach it, as on macOS. Box prints one line for the entry after the line of its source:
 
 ```text
 strands-box: note[B0203]: [secret-source.op]: `reads` entry "~/.op" names /home/me/.op, which does not exist when the box starts, so no sandbox denies it in this run

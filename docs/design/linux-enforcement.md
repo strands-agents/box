@@ -132,7 +132,7 @@ The comparison explains [overlap and exact-file scope](platform-differences.md#a
 
 `deny` subtracts access from broader grants.
 Linux configuration refuses a deny path that does not exist.
-For an existing denied file, Linux can substitute an empty file.
+For an existing denied file, socket, or FIFO, Linux can substitute an empty file.
 A read can then succeed with empty output while writes fail.
 
 For denied files and directories beneath writable grants, Box protects the intermediate ancestor directories.
