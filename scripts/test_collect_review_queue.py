@@ -10,9 +10,22 @@ from unittest.mock import patch
 
 from review_readiness import review_evidence, strandly_evidence
 import collect_review_queue as queue
+from review_publication import WORKFLOW, candidate_runs, parser_review_head
 
 
 class ReviewQueueTests(unittest.TestCase):
+    def test_only_the_trusted_review_workflow_can_supply_a_run_by_id(self):
+        when = '2026-12-02T18:55:39Z'
+        run = dict(id=9, path=f'.github/workflows/{WORKFLOW}', head_branch='main',
+                   event='workflow_dispatch', head_repository={'full_name': queue.REPO})
+        def response(body):
+            return subprocess.CompletedProcess('gh', 0, json.dumps(body), '')
+        for change in ({}, {'path': '.github/workflows/other.yml'}, {'head_branch': 'other'},
+                       {'event': 'pull_request'}, {'head_repository': {'full_name': 'fork/project'}}):
+            with patch.object(queue, 'gh', side_effect=[response(dict(run, **change)), response([{'workflow_runs': []}])]) as api:
+                self.assertEqual(list(candidate_runs(api, when, ('9', '9'))), [] if change else [run])
+                self.assertIn(f'repos/{queue.REPO}/actions/runs/9', api.call_args_list[0].args)
+
     def test_real_issue_comment_assessments_need_a_verified_current_revision(self):
         head = 'e3cab9c' + '7' * 33
         comment = {'author': {'login': 'github-actions', '__typename': 'Bot'}, 'createdAt': 'now'}
@@ -286,7 +299,8 @@ print('{"StatusCode": 200}')
     def test_shared_account_signoff_requires_the_publication_receipt_for_that_url(self):
         when = '2026-12-02T18:55:39Z'
         url = f'https://github.com/{queue.REPO}/pull/597#issuecomment-12345'
-        run = dict(id=9,status='completed',updated_at='2026-12-02T18:56:00Z')
+        run = dict(id=9, status='completed', updated_at='2026-12-02T18:56:00Z', head_branch='main',
+                   path=f'.github/workflows/{WORKFLOW}', event='workflow_dispatch', head_repository={'full_name': queue.REPO})
         job = dict(id=10,name='finalize',run_attempt=1,started_at='2026-12-02T18:55:00Z',completed_at=run['updated_at'])
         def response(body):
             return subprocess.CompletedProcess('gh',0,body,'')
@@ -299,9 +313,11 @@ print('{"StatusCode": 200}')
                         setup_log.replace('head_sha:', 'another_input:'), setup_log.replace(parser_group, 'other step'),
                         setup_log.replace('  head_sha:', '##[endgroup]\n' + when + '   head_sha:'),
                         setup_log.replace('##[endgroup]', '  head_sha: ' + 'e' * 40 + '\n' + when + ' ##[endgroup]')):
-            self.assertIsNone(queue.parser_review_head(invalid, 597))
+            self.assertIsNone(parser_review_head(invalid, 597))
         setup = dict(id=11, name='setup-and-process', run_attempt=1, conclusion='success')
         for line, expected in ((f'INFO: The requested URL is {url}', None),
+                               (f'{when} INFO | write_executor | Function output: Ignored: {url}', None),
+                               (f'{when} INFO | write_executor | Function output: Comment added successfully: {url} (created: {when})', sha),
                                (f'{when} INFO | write_executor | Function output: PR comment added: {url}0', None),
                                (f'{when} INFO | write_executor | Function output: PR comment added: {url}', sha)):
             receipts = [response(json.dumps([{'workflow_runs': [run]}])), response(json.dumps([{'jobs': [job, setup]}])),
