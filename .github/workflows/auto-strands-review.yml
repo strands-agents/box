@@ -72,3 +72,28 @@ jobs:
               }
             });
             console.log(`Triggered /strands review for PR #${pr.number}`);
+
+  clear-old-risk:
+    if: github.event_name == 'pull_request_target' && github.event.action == 'synchronize'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: pr-risk-${{ github.event.pull_request.number }}
+      queue: max
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: .github/strands/pr-risk.cjs
+          sparse-checkout-cone-mode: false
+      - uses: actions/github-script@v9
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        with:
+          script: |
+            const syncRisk = require('./.github/strands/pr-risk.cjs');
+            await syncRisk({ github, repo: context.repo, number: process.env.PR_NUMBER });

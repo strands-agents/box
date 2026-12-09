@@ -3,6 +3,7 @@ permissions, from which commit."""
 
 from pathlib import Path
 import re
+import subprocess
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -36,7 +37,7 @@ class ReviewerTests(unittest.TestCase):
         setup = job(COMMAND, "setup-and-process")
         checkout = steps(setup)["Check out the reviewer prompt"]
         self.assertIn("ref: ${{ github.sha }}", checkout)
-        for path in (".github/strands/change-view-prompt.md", ".agents/skills/change-view/SKILL.md",
+        for path in (".github/strands/pr-risk.md", ".github/strands/change-view-prompt.md", ".agents/skills/change-view/SKILL.md",
                      ".agents/skills/change-view/references/model.md"):
             self.assertIn(f"            {path}\n", checkout)
             self.assertIn(f"cat trusted-prompt/{path}\n", steps(setup)["Read the reviewer prompt"])
@@ -68,14 +69,18 @@ class ReviewerTests(unittest.TestCase):
     def test_only_a_review_gets_the_change_view_prompt(self):
         read = steps(job(COMMAND, "setup-and-process"))["Read the reviewer prompt"]
         self.assertIn("COMMAND: ${{ inputs.command || github.event.comment.body }}", read)
-        branch = read.split('case "$COMMAND" in', 1)[1].split("esac", 1)[0]
-        self.assertIn('review*|"/strands review"*)', branch)
-        for path in (".github/strands/change-view-prompt.md", ".agents/skills/change-view/SKILL.md",
+        condition = next(line.strip() for line in read.splitlines() if line.strip().startswith('if [['))
+        branch = read.split(condition, 1)[1].split('            fi', 1)[0]
+        for command, expected in [('review', True), ('/strands review', True), ('/strands  review', True),
+                                  ('/strands implement', False), ('release-notes', False)]:
+            result = subprocess.run(['bash', '-c', condition + ' exit 0; fi; exit 1'], env={'COMMAND': command})
+            self.assertEqual(result.returncode == 0, expected, command)
+        for path in (".github/strands/pr-risk.md", ".github/strands/change-view-prompt.md", ".agents/skills/change-view/SKILL.md",
                      ".agents/skills/change-view/references/model.md"):
             self.assertIn(f"cat trusted-prompt/{path}", branch)
             self.assertEqual(read.count(f"cat trusted-prompt/{path}"), 1)
         self.assertLess(read.index("cat trusted-prompt/.github/strands/reviewer-system-prompt.md"),
-                        read.index('case "$COMMAND" in'))
+                        read.index(condition))
 
     def test_the_change_view_runs_only_when_the_agent_wrote_a_model(self):
         call = job(COMMAND, "change-view")

@@ -75,6 +75,8 @@ jobs:
 
   setup-and-process:
     needs: [authorization-check]
+    outputs:
+      risk-head: ${{ steps.risk-target.outputs.head }}
     environment:
       name: ${{ needs.authorization-check.outputs.approval-env }}
       deployment: false
@@ -100,6 +102,7 @@ jobs:
           sparse-checkout: |
             .github/strands/reviewer-system-prompt.md
             .github/strands/change-view-prompt.md
+            .github/strands/pr-risk.md
             .agents/skills/change-view/SKILL.md
             .agents/skills/change-view/references/model.md
           sparse-checkout-cone-mode: false
@@ -114,20 +117,20 @@ jobs:
           {
             echo "suffix<<$delimiter"
             cat trusted-prompt/.github/strands/reviewer-system-prompt.md
-            case "$COMMAND" in
-              review*|"/strands review"*)
-                echo
-                cat trusted-prompt/.github/strands/change-view-prompt.md
-                echo
-                echo '## The change-view skill (.agents/skills/change-view/SKILL.md)'
-                echo
-                cat trusted-prompt/.agents/skills/change-view/SKILL.md
-                echo
-                echo '## The change-view model (.agents/skills/change-view/references/model.md)'
-                echo
-                cat trusted-prompt/.agents/skills/change-view/references/model.md
-                ;;
-            esac
+            if [[ "$COMMAND" =~ ^(/strands[[:space:]]*)?review ]]; then
+              echo
+              cat trusted-prompt/.github/strands/pr-risk.md
+              echo
+              cat trusted-prompt/.github/strands/change-view-prompt.md
+              echo
+              echo '## The change-view skill (.agents/skills/change-view/SKILL.md)'
+              echo
+              cat trusted-prompt/.agents/skills/change-view/SKILL.md
+              echo
+              echo '## The change-view model (.agents/skills/change-view/references/model.md)'
+              echo
+              cat trusted-prompt/.agents/skills/change-view/references/model.md
+            fi
             echo "$delimiter"
           } >> "$GITHUB_OUTPUT"
 
@@ -148,6 +151,11 @@ jobs:
           head_sha: ${{ inputs.head_sha || needs.authorization-check.outputs.head-sha }}
           head_repo: ${{ inputs.head_repo || needs.authorization-check.outputs.head-repo }}
           head_ref: ${{ inputs.head_ref || needs.authorization-check.outputs.head-ref }}
+
+      - name: Identify the pull request reviewed by this command
+        id: risk-target
+        run: |
+          jq -r 'select(.mode == "reviewer" and (.head_sha // "" | test("^[a-f0-9]{40}$"))) | "head=\(.head_sha)"' strands-parsed-input.json >> "$GITHUB_OUTPUT"
 
   execute-readonly-agent:
     needs: [setup-and-process]
@@ -236,3 +244,29 @@ jobs:
     steps:
       - name: Execute write operations
         uses: strands-agents/devtools/strands-command/actions/strands-finalize@main
+
+  publish-risk:
+    needs: [setup-and-process, execute-readonly-agent, finalize]
+    if: github.ref == 'refs/heads/main' && needs.setup-and-process.outputs.risk-head != ''
+    runs-on: ubuntu-latest
+    concurrency:
+      group: pr-risk-${{ inputs.issue_id || github.event.issue.number }}
+      queue: max
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: .github/strands/pr-risk.cjs
+          sparse-checkout-cone-mode: false
+      - uses: actions/github-script@v9
+        env:
+          PR_NUMBER: ${{ inputs.issue_id || github.event.issue.number }}
+        with:
+          script: |
+            const syncRisk = require('./.github/strands/pr-risk.cjs');
+            await syncRisk({ github, repo: context.repo, number: process.env.PR_NUMBER });
