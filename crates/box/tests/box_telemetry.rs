@@ -5,6 +5,7 @@
 //! | A box that declares nothing records every effective decision | `a_box_that_declares_no_target_records_every_effective_decision` |
 //! | A declared target replaces the default | `a_declared_file_target_is_where_the_records_go` |
 //! | A target naming only `deny` keeps only refusals | `a_policy_denied_target_keeps_only_the_refusals` |
+//! | A permitted host that fails to resolve records the permit, not a deny | `a_permitted_host_that_fails_to_resolve_records_its_permit` |
 //! | The workload can neither read nor remove the record | `the_workload_can_neither_read_nor_remove_the_record` |
 //! | Two boxes share no record | `two_boxes_share_no_record` |
 //! | A misspelled signal refuses before the box exists | `a_misspelled_signal_refuses_before_the_box_exists` |
@@ -14,6 +15,10 @@
 //! | The agent holds the endpoint and never the secret | `the_agent_holds_the_endpoint_and_never_the_vendor_secret` |
 //! | With `trace`, a span is kept and cannot forge a record | `at_trace_an_agent_span_is_kept_and_cannot_claim_the_boxs_namespace` |
 //! | Without `trace`, a span is answered and discarded | `below_trace_an_agent_span_is_answered_and_discarded` |
+//! | A vendor kind sends where the vendor takes it | `a_langfuse_kind_sends_spans_where_langfuse_takes_them` |
+//! | The debug variable prints a failed export and its cause | `the_debug_variable_prints_a_failed_export_and_its_cause` |
+//! | An `aws://` profile that cannot sign stops the run | `a_telemetry_profile_that_cannot_sign_stops_the_run` |
+//! | A `credsd://` credential with no daemon stops the run | `a_telemetry_credsd_credential_without_a_daemon_stops_the_run` |
 //!
 //! **A probe of the workload's own environment must not go through the `zsh` alias.** That alias
 //! reaches the hosted Shell, which has its own synthesized environment, so `zsh -c 'env'` reports
@@ -778,6 +783,98 @@ fn the_control_plane_is_recorded_beside_the_decisions() {
     );
 }
 
+/// **A run records that its workload started once the box's setup is done.**
+///
+/// The record falls after `box_started`, which the box writes before it builds the sandbox, and
+/// before `box_stopped`, so a reader can time the box's setup from the two.
+#[test]
+fn a_run_records_its_workload_start_between_its_start_and_stop() {
+    needs_a_box!("a_run_records_its_workload_start_between_its_start_and_stop");
+    let configured = Request::with_policy("telemetry-workload", READ_ONE_FILE).expect();
+    assert!(configured.bash("zsh -c 'true'").status.success());
+
+    let path = default_records(&configured.root());
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("{} must hold the records: {error}", path.display()));
+    let control = control_records(&text);
+    let position = |name: &str| {
+        control
+            .iter()
+            .rposition(|(operation, ..)| operation == name)
+            .unwrap_or_else(|| panic!("{name} missing from the records: {control:?}"))
+    };
+
+    let started = position("box_started");
+    let workload = position("workload_started");
+    let stopped = position("box_stopped");
+    assert!(
+        started < workload && workload < stopped,
+        "the workload starts after the box and before its stop: {control:?}"
+    );
+    assert_eq!(
+        control[workload].1, "ok",
+        "a launched workload is recorded as ok: {control:?}"
+    );
+}
+
+/// **A workload whose `exec` fails inside the box records no start.**
+///
+/// The program resolves on the host, so the box spawns the trampoline, and the trampoline's `exec`
+/// then fails. `workload_started` waits for that `exec`, so this run records `box_started` and a
+/// refused `box_stopped` with no `workload_started` between them.
+#[test]
+fn a_workload_whose_exec_fails_after_the_spawn_records_no_start() {
+    needs_a_box!("a_workload_whose_exec_fails_after_the_spawn_records_no_start");
+    let configured = Request::with_policy("telemetry-exec-fails", READ_ONE_FILE).expect();
+    let program = configured.box_home().join("not-a-program");
+    std::fs::write(
+        &program,
+        b"\x00\x01\x02\x03 no shebang and no executable format\n",
+    )
+    .expect("the program file");
+    std::fs::set_permissions(
+        &program,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .expect("the program's mode");
+
+    let refused = configured.run(&[program.to_str().expect("a UTF-8 path")]);
+    assert!(
+        !refused.status.success(),
+        "a program that cannot exec must fail the run: {}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+
+    let path = default_records(&configured.root());
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("{} must hold the records: {error}", path.display()));
+    let control = control_records(&text);
+    let count = |name: &str| {
+        control
+            .iter()
+            .filter(|(operation, ..)| operation == name)
+            .count()
+    };
+    assert_eq!(
+        count("box_started"),
+        2,
+        "the creating run and the failed run each start a box: {control:?}"
+    );
+    assert_eq!(
+        count("workload_started"),
+        1,
+        "only the creating run launched its workload: {control:?}"
+    );
+    let last_stop = control
+        .iter()
+        .rposition(|(operation, ..)| operation == "box_stopped")
+        .expect("the failed run records its stop");
+    assert_eq!(
+        control[last_stop].1, "refused",
+        "the failed exec ends the run as refused: {control:?}"
+    );
+}
+
 /// **A run that fails before its workload starts records its stop, and records it as refused.**
 ///
 /// `execute` is the one teardown point, and this is what pins it: an unresolvable workload fails in
@@ -824,6 +921,14 @@ fn a_run_that_fails_before_its_workload_still_records_its_stop() {
     assert_eq!(
         stopped[0].1, "ok",
         "the creating run succeeded: {control:?}"
+    );
+    let workloads = control
+        .iter()
+        .filter(|(operation, ..)| operation == "workload_started")
+        .count();
+    assert_eq!(
+        workloads, 1,
+        "only the creating run launched a workload: {control:?}"
     );
     // The whole point of the record: a reader must be able to tell this run died.
     assert_eq!(
@@ -893,7 +998,7 @@ fn an_unreachable_target_reports_the_lost_records_once() {
         .collect();
     assert_eq!(lines.len(), 1, "exactly one loss line: {stderr}");
     assert!(
-        lines[0].starts_with("strands-box: warning: telemetry records were lost: "),
+        lines[0].starts_with("telemetry: warning[T0101]: telemetry records were lost: "),
         "{stderr}"
     );
     assert!(
@@ -903,6 +1008,240 @@ fn an_unreachable_target_reports_the_lost_records_once() {
     assert!(
         !lines[0].contains("did not finish"),
         "a final export that failed at once is not a drain that ran out of time: {stderr}"
+    );
+}
+
+/// One decision record's attributes as `key=value` text, for each record whose resource ends with
+/// `resource`.
+fn decisions_on(text: &str, resource: &str) -> Vec<Vec<String>> {
+    let mut found = Vec::new();
+    for line in text.lines() {
+        let parsed: serde_json::Value =
+            serde_json::from_str(line).expect("one OTLP request per line");
+        for resource_logs in parsed["resourceLogs"].as_array().into_iter().flatten() {
+            for scope in resource_logs["scopeLogs"].as_array().into_iter().flatten() {
+                if scope["scope"]["name"] != "strands-box.policy" {
+                    continue;
+                }
+                for entry in scope["logRecords"].as_array().into_iter().flatten() {
+                    let attributes: Vec<String> = entry["attributes"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|attribute| {
+                            let value = &attribute["value"];
+                            let text = value["stringValue"]
+                                .as_str()
+                                .map(str::to_string)
+                                .or_else(|| {
+                                    value["boolValue"].as_bool().map(|flag| flag.to_string())
+                                })
+                                .or_else(|| {
+                                    value["arrayValue"]["values"].as_array().map(|items| {
+                                        items
+                                            .iter()
+                                            .filter_map(|item| item["stringValue"].as_str())
+                                            .collect::<Vec<_>>()
+                                            .join(",")
+                                    })
+                                })
+                                .unwrap_or_default();
+                            format!("{}={text}", attribute["key"].as_str().unwrap_or_default())
+                        })
+                        .collect();
+                    if attributes.iter().any(|pair| {
+                        pair.starts_with("strands.box.policy.resource=") && pair.ends_with(resource)
+                    }) {
+                        found.push(attributes);
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+/// **In log-only mode a denied read goes ahead, and its record keeps the policy's denial.** The
+/// record says `verdict = deny`, `enforced = false`, and, as the run's first, `first_flip = true`;
+/// the permitted read carries neither; and `policy_installed` states the mode. The same box
+/// enforcing refuses the read, which is the paired control.
+#[test]
+fn a_log_only_box_lets_a_denied_read_through_and_records_it_unenforced() {
+    needs_a_box!("a_log_only_box_lets_a_denied_read_through_and_records_it_unenforced");
+    for (name, command) in [
+        (
+            "shell",
+            r#"zsh -c 'cat "$HOME/allowed.txt"; cat "$HOME/secret.txt"'"#,
+        ),
+        (
+            "monty",
+            r#"python3 -c "from pathlib import Path; print(Path('$HOME/allowed.txt').read_text()); print(Path('$HOME/secret.txt').read_text())""#,
+        ),
+    ] {
+        let trial = Request::with_policy(&format!("log-only-{name}"), READ_ONE_FILE)
+            .log_only()
+            .expect();
+        std::fs::write(trial.box_home().join("allowed.txt"), "public").expect("the allowed file");
+        std::fs::write(trial.box_home().join("secret.txt"), "private-text")
+            .expect("the denied file");
+        let output = trial.bash(command);
+        assert!(output.status.success(), "{name}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("private-text"),
+            "{name}: the denied read went ahead: {output:?}"
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("log-only mode"),
+            "{name}: the run states the mode on stderr: {output:?}"
+        );
+
+        let text = std::fs::read_to_string(default_records(&trial.root())).expect("the records");
+        let secret = decisions_on(&text, "secret.txt");
+        assert!(
+            !secret.is_empty(),
+            "{name}: the denied read is recorded: {text}"
+        );
+        for expected in [
+            "strands.box.policy.verdict=deny",
+            "strands.box.policy.cause=no_match",
+            "strands.box.policy.enforced=false",
+            "strands.box.policy.first_flip=true",
+        ] {
+            assert!(
+                secret[0].iter().any(|pair| pair == expected),
+                "{name}: {expected} is missing: {:?}",
+                secret[0]
+            );
+        }
+        let allowed = decisions_on(&text, "allowed.txt");
+        assert!(
+            allowed.iter().flatten().all(|pair| {
+                !pair.starts_with("strands.box.policy.enforced")
+                    && !pair.starts_with("strands.box.policy.first_flip")
+            }),
+            "{name}: an applied verdict carries neither: {allowed:?}"
+        );
+        assert!(
+            text.contains(
+                r#""key":"strands.box.control.enforcement","value":{"stringValue":"log_only"}"#
+            ),
+            "{name}: policy_installed states the mode: {text}"
+        );
+    }
+
+    let enforced = Request::with_policy("log-only-control", READ_ONE_FILE).expect();
+    std::fs::write(enforced.box_home().join("secret.txt"), "private-text")
+        .expect("the denied file");
+    let output = enforced.bash("zsh -c 'cat $HOME/secret.txt || true'");
+    assert!(
+        !String::from_utf8_lossy(&output.stdout).contains("private-text"),
+        "the enforcing box refuses the read: {output:?}"
+    );
+    let text = std::fs::read_to_string(default_records(&enforced.root())).expect("the records");
+    assert!(
+        text.contains(
+            r#""key":"strands.box.control.enforcement","value":{"stringValue":"enforce"}"#
+        ),
+        "an enforcing run states its mode too: {text}"
+    );
+}
+
+/// **In log-only mode a Shell symlink to a read-forbidden file goes ahead, and its record names the
+/// read leg's `forbid`.** The symlink raises three legs, and in log-only mode the denied read leg
+/// does not stop the others, so the first leg let through decides the record, not the last permit.
+#[test]
+fn a_log_only_symlink_records_the_read_leg_that_would_have_denied_it() {
+    needs_a_box!("a_log_only_symlink_records_the_read_leg_that_would_have_denied_it");
+    let policy = r#"
+permit(principal, action == Box::Action::"shell:exec", resource);
+permit(principal, action == Box::Action::"fs:write", resource)
+when { context.input.path like "{box_home}/*" };
+permit(principal, action == Box::Action::"fs:read", resource)
+when { context.input.path like "{box_home}*" };
+@id("no-secret-read")
+forbid(principal, action == Box::Action::"fs:read", resource)
+when { context.input.path like "{box_home}/secret.txt" };
+"#;
+    let trial = Request::with_policy("log-only-symlink", policy)
+        .log_only()
+        .expect();
+    std::fs::write(trial.box_home().join("secret.txt"), "private-text").expect("the denied file");
+    let output = trial.bash(r#"zsh -c 'cd "$HOME" && ln -s secret.txt link.txt'"#);
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        trial.box_home().join("link.txt").is_symlink(),
+        "the symlink went ahead: {output:?}"
+    );
+
+    let text = std::fs::read_to_string(default_records(&trial.root())).expect("the records");
+    let flipped: Vec<_> = decisions_on(&text, "")
+        .into_iter()
+        .filter(|record| {
+            record
+                .iter()
+                .any(|pair| pair == "strands.box.policy.enforced=false")
+        })
+        .collect();
+    let [record] = flipped.as_slice() else {
+        panic!("one unenforced decision: {flipped:#?}");
+    };
+    // The record is the attempt's own, on the link, governed by the read leg's `forbid`.
+    for expected in [
+        "strands.box.policy.action=fs:write",
+        "strands.box.policy.verdict=deny",
+        "strands.box.policy.cause=forbidden",
+        "strands.box.policy.rule=no-secret-read",
+        "strands.box.policy.first_flip=true",
+    ] {
+        assert!(
+            record.iter().any(|pair| pair == expected),
+            "{expected} is missing: {record:?}"
+        );
+    }
+}
+
+/// **In log-only mode a Shell `mv` whose source read and destination are each forbidden goes ahead, and
+/// its one record names both rules**, so one trial finds every rule the move would break.
+#[test]
+fn a_log_only_move_names_every_leg_that_would_have_denied_it() {
+    needs_a_box!("a_log_only_move_names_every_leg_that_would_have_denied_it");
+    let policy = r#"
+permit(principal, action, resource);
+@id("no-read-a")
+forbid(principal, action == Box::Action::"fs:read", resource)
+when { context.input.path like "{box_home}/a.txt" };
+@id("no-move-onto-b")
+forbid(principal, action == Box::Action::"fs:move", resource)
+when { context.input.path like "{box_home}/b.txt" };
+"#;
+    let trial = Request::with_policy("log-only-move", policy)
+        .log_only()
+        .expect();
+    std::fs::write(trial.box_home().join("a.txt"), "moved").expect("the source");
+    let output = trial.bash(r#"zsh -c 'cd "$HOME" && mv a.txt b.txt'"#);
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        trial.box_home().join("b.txt").exists(),
+        "the move went ahead: {output:?}"
+    );
+
+    let text = std::fs::read_to_string(default_records(&trial.root())).expect("the records");
+    let flipped: Vec<_> = decisions_on(&text, "")
+        .into_iter()
+        .filter(|record| {
+            record
+                .iter()
+                .any(|pair| pair == "strands.box.policy.enforced=false")
+        })
+        .collect();
+    let [record] = flipped.as_slice() else {
+        panic!("one unenforced decision: {flipped:#?}");
+    };
+    assert!(
+        record
+            .iter()
+            .any(|pair| pair == "strands.box.policy.would_deny.ids=no-read-a,no-move-onto-b"),
+        "both rules are named: {record:?}"
     );
 }
 
@@ -931,6 +1270,62 @@ fn a_policy_denied_target_keeps_only_the_refusals() {
         !text.contains("\"permit\""),
         "a permit must not reach a refusals-only target: {text}"
     );
+}
+
+/// **A permitted host that fails to resolve records the operator's permit, not a deny.** The
+/// lookup failing is the connect's outcome, as for an address that refuses the dial, so the record
+/// names the rule that permitted the host and the workload still gets the 502. A permit carries no
+/// reason, so the resolver's error goes to stderr as a failed egress request.
+#[test]
+fn a_permitted_host_that_fails_to_resolve_records_its_permit() {
+    needs_a_box!("a_permitted_host_that_fails_to_resolve_records_its_permit");
+    // `.invalid` is reserved to never resolve (RFC 2606), so this is deterministic and offline.
+    let host = "no-such-host-370.invalid";
+    let configured = Request::with_policy(
+        "telemetry-unresolved",
+        r#"
+@id("connect_anywhere")
+permit(principal, action == Box::Action::"net:connect", resource);
+"#,
+    )
+    .expect();
+    let output = configured.bash(&format!(
+        r#"
+exec 3<>/dev/tcp/127.0.0.1/${{HTTPS_PROXY##*:}}
+printf 'CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n' >&3
+read -r status <&3
+printf '%s\n' "$status"
+"#
+    ));
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(&format!(
+            "warning[B0501]: egress request to {host}:443 failed: upstream connect failed: resolving {host}"
+        )),
+        "the resolver's error reaches stderr: {stderr}"
+    );
+    assert!(
+        stdout.contains("HTTP/1.1 502"),
+        "the failed lookup still answers 502: {output:?}"
+    );
+
+    let records = std::fs::read_to_string(default_records(&configured.root())).unwrap();
+    let decisions = decisions_on(&records, &format!("{host}:443"));
+    assert_eq!(decisions.len(), 1, "one connection decision: {decisions:?}");
+    for expected in [
+        "strands.box.policy.action=net:connect",
+        "strands.box.policy.verdict=permit",
+        "strands.box.policy.cause=permitted",
+        "strands.box.policy.rule=connect_anywhere",
+    ] {
+        assert!(
+            decisions[0].iter().any(|pair| pair == expected),
+            "{expected} in {:?}",
+            decisions[0]
+        );
+    }
 }
 
 /// **A target narrowed to refusals still receives the agent's own log records and metrics.**
@@ -1314,14 +1709,19 @@ fn an_otlp_target_receives_the_records_with_the_secret_attached() {
     // Several connections, not one: a box exports its control-plane records and its decisions in
     // separate batches, so serving one would answer whichever raced first and drop the other.
     std::thread::spawn(move || {
-        for stream in listener.incoming().take(8) {
+        'connections: for stream in listener.incoming().take(8) {
             let Ok(mut stream) = stream else { continue };
             let mut reader = BufReader::new(stream.try_clone().expect("clone"));
             let mut head = String::new();
             let mut length = 0usize;
             loop {
                 let mut line = String::new();
-                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                let read = reader.read_line(&mut line).expect("read HTTP headers");
+                // A connection can close before sending any request bytes.
+                if read == 0 && head.is_empty() {
+                    continue 'connections;
+                }
+                if read == 0 || line == "\r\n" {
                     break;
                 }
                 if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
@@ -1380,6 +1780,165 @@ fn an_otlp_target_receives_the_records_with_the_secret_attached() {
         verdict_crossed,
         "no batch carried a verdict, across {seen} received"
     );
+}
+
+/// A stand-in OTLP endpoint that answers `200` and hands back each request's head and body.
+fn stand_in_endpoint() -> (u16, mpsc::Receiver<(String, Vec<u8>)>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a stand-in endpoint");
+    let port = listener.local_addr().expect("its port").port();
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().take(64) {
+            let Ok(mut stream) = stream else { continue };
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut head = String::new();
+            let mut length = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap_or(0);
+                }
+                head.push_str(&line);
+            }
+            let mut body = vec![0u8; length];
+            reader.read_exact(&mut body).ok();
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n");
+            let _ = sender.send((head, body));
+        }
+    });
+    (port, receiver)
+}
+
+/// Every request the endpoint received until one carried a verdict, or the deadline passed.
+fn received_until_a_verdict(
+    receiver: &mpsc::Receiver<(String, Vec<u8>)>,
+) -> Vec<(String, Vec<u8>)> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let mut received = Vec::new();
+    while std::time::Instant::now() < deadline {
+        let Ok((head, body)) = receiver.recv_timeout(std::time::Duration::from_secs(20)) else {
+            break;
+        };
+        let verdict = String::from_utf8_lossy(&body).contains("strands.box.policy.verdict");
+        received.push((head, body));
+        if verdict {
+            break;
+        }
+    }
+    // A late batch on another route would show here, so wait out one export interval.
+    while let Ok(late) = receiver.recv_timeout(std::time::Duration::from_millis(1500)) {
+        received.push(late);
+    }
+    received
+}
+
+/// One header's value in a received head, matched case-insensitively.
+fn header_in<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    head.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.trim()
+            .eq_ignore_ascii_case(name)
+            .then_some(value.trim())
+    })
+}
+
+/// **A Langfuse-shaped target gets spans only, under Basic auth the box encodes from the vault.**
+///
+/// Langfuse takes traces at `/api/public/otel/v1/traces` with `Authorization: Basic
+/// base64(public:secret)` and answers `404` on the other routes. The stand-in is on loopback, which
+/// is why the credential may cross it in the clear.
+#[test]
+fn a_langfuse_target_receives_spans_under_basic_auth() {
+    use base64::Engine as _;
+
+    needs_a_box!("a_langfuse_target_receives_spans_under_basic_auth");
+    let (port, receiver) = stand_in_endpoint();
+    let configured = Request::with_config(
+        "telemetry-langfuse",
+        READ_ONE_FILE,
+        &format!(
+            "[telemetry.langfuse]\nkind = \"otlp\"\n\
+             destination = \"http://127.0.0.1:{port}/api/public/otel\"\n\
+             accepts = [\"traces\"]\n\
+             headers = {{ \"x-langfuse-ingestion-version\" = \"4\" }}\n\
+             secret = {{ ref = \"env://LANGFUSE_AUTH\", placement = \"basic_auth\" }}\n"
+        ),
+    )
+    .env("LANGFUSE_AUTH", "pk-lf-e2e:sk-lf-e2e")
+    .expect();
+    assert!(configured.bash("zsh -c 'true'").status.success());
+
+    let received = received_until_a_verdict(&receiver);
+    assert!(
+        received
+            .iter()
+            .any(|(_, body)| String::from_utf8_lossy(body).contains("strands.box.policy.verdict")),
+        "no span carried a verdict, across {} received",
+        received.len()
+    );
+    let expected = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode("pk-lf-e2e:sk-lf-e2e")
+    );
+    for (head, _) in &received {
+        let line = head.lines().next().unwrap_or("");
+        assert!(
+            line.starts_with("POST /api/public/otel/v1/traces "),
+            "a traces-only target received another route: {line}"
+        );
+        assert_eq!(
+            header_in(head, "authorization"),
+            Some(expected.as_str()),
+            "{head}"
+        );
+        assert_eq!(header_in(head, "x-langfuse-ingestion-version"), Some("4"));
+        assert!(
+            !head.contains("strands_box_"),
+            "the phantom never rides upstream: {head}"
+        );
+    }
+}
+
+/// **A LangSmith-shaped target gets spans with its key in `x-api-key` and a project header.**
+#[test]
+fn a_langsmith_target_receives_spans_with_its_api_key() {
+    needs_a_box!("a_langsmith_target_receives_spans_with_its_api_key");
+    let (port, receiver) = stand_in_endpoint();
+    let configured = Request::with_config(
+        "telemetry-langsmith",
+        READ_ONE_FILE,
+        &format!(
+            "[telemetry.langsmith]\nkind = \"otlp\"\n\
+             destination = \"http://127.0.0.1:{port}/otel\"\n\
+             accepts = [\"traces\"]\n\
+             headers = {{ \"Langsmith-Project\" = \"strands-box-e2e\" }}\n\
+             secret = {{ ref = \"env://LANGSMITH_API_KEY\", header = \"x-api-key\" }}\n"
+        ),
+    )
+    .env("LANGSMITH_API_KEY", "lsv2_pt_e2e")
+    .expect();
+    assert!(configured.bash("zsh -c 'true'").status.success());
+
+    let received = received_until_a_verdict(&receiver);
+    assert!(
+        received
+            .iter()
+            .any(|(_, body)| String::from_utf8_lossy(body).contains("strands.box.policy.verdict")),
+        "no span carried a verdict, across {} received",
+        received.len()
+    );
+    for (head, _) in &received {
+        let line = head.lines().next().unwrap_or("");
+        assert!(line.starts_with("POST /otel/v1/traces "), "{line}");
+        assert_eq!(header_in(head, "x-api-key"), Some("lsv2_pt_e2e"), "{head}");
+        assert_eq!(
+            header_in(head, "langsmith-project"),
+            Some("strands-box-e2e")
+        );
+    }
 }
 
 /// **The agent holds this box's endpoint and never a vendor credential.**
@@ -1551,5 +2110,188 @@ fn below_trace_an_agent_span_is_answered_and_discarded() {
     assert!(
         !text.contains("agent-work"),
         "a debug target must keep no agent span: {text}"
+    );
+}
+
+/// **A `langfuse` kind sends spans where Langfuse takes them**: its path, its ingestion header, and
+/// Basic auth. The operator writes only the base address and the key.
+#[test]
+fn a_langfuse_kind_sends_spans_where_langfuse_takes_them() {
+    use base64::Engine as _;
+
+    needs_a_box!("a_langfuse_kind_sends_spans_where_langfuse_takes_them");
+    let (port, receiver) = stand_in_endpoint();
+    let configured = Request::with_config(
+        "telemetry-langfuse-kind",
+        READ_ONE_FILE,
+        &format!(
+            "[telemetry.langfuse]\nkind = \"langfuse\"\n\
+             destination = \"http://127.0.0.1:{port}\"\n\
+             secret.ref = \"env://LANGFUSE_AUTH\"\n"
+        ),
+    )
+    .env("LANGFUSE_AUTH", "pk-lf-kind:sk-lf-kind")
+    .expect();
+    assert!(configured.bash("zsh -c 'true'").status.success());
+
+    let received = received_until_a_verdict(&receiver);
+    assert!(
+        received
+            .iter()
+            .any(|(_, body)| String::from_utf8_lossy(body).contains("strands.box.policy.verdict")),
+        "no span carried a verdict, across {} received",
+        received.len()
+    );
+    let expected = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode("pk-lf-kind:sk-lf-kind")
+    );
+    for (head, _) in &received {
+        let line = head.lines().next().unwrap_or("");
+        assert!(
+            line.starts_with("POST /api/public/otel/v1/traces "),
+            "the kind sends only spans, on Langfuse's path: {line}"
+        );
+        assert_eq!(
+            header_in(head, "authorization"),
+            Some(expected.as_str()),
+            "{head}"
+        );
+        assert_eq!(header_in(head, "x-langfuse-ingestion-version"), Some("4"));
+    }
+}
+
+/// A stand-in OTLP endpoint that refuses every request with `500` and a body that names itself.
+fn refusing_endpoint() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a stand-in endpoint");
+    let port = listener.local_addr().expect("its port").port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().take(64) {
+            let Ok(mut stream) = stream else { continue };
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut length = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; length];
+            reader.read_exact(&mut body).ok();
+            let answer = "the stand-in refused this batch";
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 500 Internal Server Error\r\ncontent-length: {}\r\n\r\n{answer}",
+                    answer.len()
+                )
+                .as_bytes(),
+            );
+        }
+    });
+    port
+}
+
+/// **`STRANDS_BOX_TELEMETRY_DEBUG` prints each failed export and the endpoint's answer**, and
+/// without it a failed export is only counted.
+#[test]
+fn the_debug_variable_prints_a_failed_export_and_its_cause() {
+    needs_a_box!("the_debug_variable_prints_a_failed_export_and_its_cause");
+    for (name, debug) in [("telemetry-debug-on", true), ("telemetry-debug-off", false)] {
+        let port = refusing_endpoint();
+        let mut request = Request::with_config(
+            name,
+            READ_ONE_FILE,
+            &format!(
+                "[telemetry.refusing]\nkind = \"otlp\"\ndestination = \"http://127.0.0.1:{port}\"\n"
+            ),
+        );
+        if debug {
+            request = request.env("STRANDS_BOX_TELEMETRY_DEBUG", "1");
+        }
+        let (_, output) = request.attempt();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "a failed export is not the box's failure: {stderr}"
+        );
+        // The per-failure line and the endpoint's answer are the variable's own output. The drain's
+        // one summary line is not, so it prints with or without the variable.
+        let reported = stderr.contains("telemetry: warning[T0102]: telemetry export failed:")
+            && stderr.contains("the stand-in refused this batch");
+        assert_eq!(
+            reported, debug,
+            "the failure line and the answer appear only with the variable set: {stderr}"
+        );
+        assert_eq!(
+            stderr
+                .matches("telemetry: warning[T0101]: telemetry records were lost:")
+                .count(),
+            1,
+            "the drain reports the loss once, with or without the variable: {stderr}"
+        );
+    }
+}
+
+/// **A telemetry `aws://` profile that cannot sign stops the run before the workload starts**,
+/// rather than dropping every batch after it does.
+#[test]
+fn a_telemetry_profile_that_cannot_sign_stops_the_run() {
+    needs_a_box!("a_telemetry_profile_that_cannot_sign_stops_the_run");
+    let missing = tempfile::tempdir().expect("tempdir");
+    let (_, output) = Request::with_config(
+        "telemetry-unsigned",
+        READ_ONE_FILE,
+        "[telemetry.cloudwatch]\nkind = \"cloudwatch_logs\"\nregion = \"us-west-2\"\n\
+         log_group = \"box\"\nlog_stream = \"e2e\"\nsecret.ref = \"aws://box-e2e-missing\"\n",
+    )
+    .env(
+        "AWS_SHARED_CREDENTIALS_FILE",
+        &missing.path().join("credentials").to_string_lossy(),
+    )
+    .env(
+        "AWS_CONFIG_FILE",
+        &missing.path().join("config").to_string_lossy(),
+    )
+    .attempt();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "the run must refuse: {stderr}");
+    assert!(
+        stderr.contains("cloudwatch") && stderr.contains("cannot sign"),
+        "the refusal names the target and the reason: {stderr}"
+    );
+    assert!(
+        !stderr.contains("starting workload"),
+        "the workload never starts: {stderr}"
+    );
+}
+
+/// **A telemetry `credsd://` credential with no daemon stops the run before the workload starts.**
+#[test]
+fn a_telemetry_credsd_credential_without_a_daemon_stops_the_run() {
+    needs_a_box!("a_telemetry_credsd_credential_without_a_daemon_stops_the_run");
+    let missing = tempfile::tempdir().expect("tempdir");
+    let (_, output) = Request::with_config(
+        "telemetry-no-daemon",
+        READ_ONE_FILE,
+        "[telemetry.xray]\nkind = \"cloudwatch_traces\"\nregion = \"us-west-2\"\n\
+         secret.ref = \"credsd://box-e2e\"\n",
+    )
+    .env(
+        "CREDSD_SOCKET",
+        &missing.path().join("credsd.sock").to_string_lossy(),
+    )
+    .attempt();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "the run must refuse: {stderr}");
+    assert!(
+        stderr.contains("credsd"),
+        "the refusal names the daemon: {stderr}"
+    );
+    assert!(
+        !stderr.contains("starting workload"),
+        "the workload never starts: {stderr}"
     );
 }

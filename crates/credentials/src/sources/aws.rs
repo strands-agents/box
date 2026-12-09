@@ -16,6 +16,25 @@ const ALGORITHM: &str = "AWS4-HMAC-SHA256";
 /// The fixed terminator string for the credential scope and signing-key derivation.
 const REQUEST_TYPE: &str = "aws4_request";
 
+/// The headers that the signer does not sign, which are the same as in
+/// `SigV4Auth.headers_to_sign` of `botocore/auth.py` in botocore 1.43.127.
+const UNSIGNED_HEADERS: &[&str] = &[
+    "baggage",
+    "connection",
+    "expect",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "traceparent",
+    "tracestate",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+    "user-agent",
+    "x-amzn-trace-id",
+];
+
 /// Sign an outbound request with AWS Signature Version 4, returning the headers to attach.
 pub(crate) fn sign_request(
     credentials: &AwsSessionCredentials,
@@ -71,9 +90,9 @@ fn sign_request_at(
         .filter(|t| !t.is_empty());
 
     // --- Canonical headers -----------------------------------------------------------------------
-    // Collect the headers we sign: the caller's clean headers, plus the amz headers we add. Keyed by
-    // lowercased name (BTreeMap → sorted); duplicate names have their values comma-joined per the
-    // SigV4 spec.
+    // Collect the headers we sign: the clean headers from the caller but not `UNSIGNED_HEADERS`,
+    // plus the amz headers we add. Keyed by lowercased name (BTreeMap → sorted); duplicate names
+    // have their values comma-joined per the SigV4 spec.
     use std::collections::BTreeMap;
     fn add(signed: &mut BTreeMap<String, Vec<String>>, name: &str, value: String) {
         signed
@@ -82,7 +101,11 @@ fn sign_request_at(
             .push(value);
     }
     let mut signed: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (name, value) in clean_headers {
+    for (name, value) in clean_headers.iter().filter(|(name, _)| {
+        !UNSIGNED_HEADERS
+            .iter()
+            .any(|unsigned| name.eq_ignore_ascii_case(unsigned))
+    }) {
         add(&mut signed, name, canonical_header_value(value));
     }
     // A host header is mandatory in the signature; derive it from the URL when absent.
@@ -112,7 +135,7 @@ fn sign_request_at(
     // with the published SigV4 `get-vanilla` vector, whose signed set is
     // `host;x-amz-date`.
     let hashed_payload = sha256_hex(body);
-    let signs_payload_header = service.eq_ignore_ascii_case("s3");
+    let signs_payload_header = uses_s3_rules(service);
     if signs_payload_header {
         add(&mut signed, "x-amz-content-sha256", hashed_payload.clone());
     }
@@ -133,7 +156,7 @@ fn sign_request_at(
     let canonical_request = Zeroizing::new(format!(
         "{}\n{}\n{}\n{}\n{}\n{}",
         method.to_ascii_uppercase(),
-        uri_encode(&path, false),
+        canonical_uri(service, &path),
         canonical_query(&query),
         *canonical_headers,
         signed_headers,
@@ -271,6 +294,20 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if m <= 2 { y + 1 } else { y };
     (year, m as u32, d as u32)
+}
+
+/// Whether `service` signs with S3's SigV4 rules: the payload-hash header and the path as sent.
+fn uses_s3_rules(service: &str) -> bool {
+    service.eq_ignore_ascii_case("s3")
+}
+
+/// The canonical URI of `path`: the path as sent for S3, and the path encoded again otherwise.
+fn canonical_uri(service: &str, path: &str) -> String {
+    if uses_s3_rules(service) {
+        path.to_string()
+    } else {
+        uri_encode(path, false)
+    }
 }
 
 /// URI-encode per RFC 3986 (SigV4 rules): the unreserved set (`A-Z a-z 0-9 - _ . ~`) passes
@@ -458,7 +495,7 @@ pub(crate) enum AmbientFallbackPolicy {
 pub(crate) enum AwsAcquisition {
     /// Credentials came from the declared scoped `profile`.
     Profile(String),
-    /// Credentials came from the named `credsd` environment. Never an ambient fallback, so it
+    /// Credentials came from the named `credsd` credential. Never an ambient fallback, so it
     /// carries no warning.
     Credsd(String),
     /// No scoped `profile` was declared; the AWS SDK default credential provider chain was resolved
@@ -469,16 +506,12 @@ pub(crate) enum AwsAcquisition {
 
 impl AwsAcquisition {
     /// The operator-facing warning for this acquisition, if any. Present only for
-    /// [`DefaultChain`](Self::DefaultChain) — a scoped profile or a `credsd` environment names its
+    /// [`DefaultChain`](Self::DefaultChain) — a scoped profile or a `credsd` credential names its
     /// identity, so neither needs a warning.
     pub(crate) fn warning(&self) -> Option<&'static str> {
         match self {
             AwsAcquisition::Profile(_) | AwsAcquisition::Credsd(_) => None,
-            AwsAcquisition::DefaultChain => Some(
-                "signing with the host's ambient AWS identity: a bare aws:// resolved the default \
-                 credential provider chain. Name a scoped profile (aws://PROFILE) to pin which \
-                 identity signs, and grant the workload no write access to ~/.aws",
-            ),
+            AwsAcquisition::DefaultChain => Some("signs with this machine's AWS identity"),
         }
     }
 }
@@ -663,9 +696,9 @@ use super::credsd::{CredentialResult, CredsdClient, SESSION_CREDENTIALS_TYPE};
 /// route. The one AWS-aware piece of the credsd path — the client itself names no type.
 pub(crate) fn credsd_session_credentials(
     client: &CredsdClient,
-    environment: &str,
+    credential: &str,
 ) -> Result<AwsSessionCredentials> {
-    session_credentials_from(client.get(environment)?, environment)
+    session_credentials_from(client.get(credential)?, credential)
 }
 
 /// Map a `credsd` result onto [`AwsSessionCredentials`], asserting the material tag.
@@ -675,12 +708,12 @@ pub(crate) fn credsd_session_credentials(
 /// the region is `None` — the signing region comes from the route host, never from credsd.
 fn session_credentials_from(
     result: CredentialResult,
-    environment: &str,
+    credential: &str,
 ) -> Result<AwsSessionCredentials> {
     let mut material = result.material;
     if material.kind != SESSION_CREDENTIALS_TYPE {
         return Err(CredentialError::Credential(format!(
-            "credsd environment {environment:?} returned {kind:?} material, but an AWS route needs \
+            "credsd credential {credential:?} returned {kind:?} material, but an AWS route needs \
              {SESSION_CREDENTIALS_TYPE}",
             kind = material.kind
         )));
@@ -694,7 +727,7 @@ fn session_credentials_from(
         || material.session_token.is_empty()
     {
         return Err(CredentialError::Credential(format!(
-            "credsd environment {environment:?} returned session_credentials with an empty access \
+            "credsd credential {credential:?} returned session_credentials with an empty access \
              key id, secret access key, or session token"
         )));
     }
@@ -735,6 +768,82 @@ mod tests {
         // A value the client sent unencoded still encodes once, and sorting is by encoded key.
         assert_eq!(canonical_query("type=code&q=a b"), "q=a%20b&type=code");
         assert_eq!(canonical_query(""), "");
+    }
+
+    #[test]
+    fn only_the_s3_signing_name_uses_s3_rules() {
+        assert!(uses_s3_rules("s3"));
+        assert!(uses_s3_rules("S3"));
+        for service in ["execute-api", "dynamodb", "s3-outposts", "s3express", ""] {
+            assert!(!uses_s3_rules(service), "{service}");
+        }
+    }
+
+    #[test]
+    fn canonical_uri_keeps_an_s3_path_as_sent() {
+        for path in [
+            "/bucket/a%2Fb",
+            "/bucket/my%20key",
+            "/bucket/a-b_c.d~e/f",
+            "/",
+        ] {
+            assert_eq!(canonical_uri("s3", path), path);
+        }
+    }
+
+    #[test]
+    fn canonical_uri_encodes_a_non_s3_path_again() {
+        assert_eq!(canonical_uri("service", "/a%2Fb"), "/a%252Fb");
+        assert_eq!(canonical_uri("service", "/my%20key"), "/my%2520key");
+        assert_eq!(canonical_uri("service", "/a-b_c.d~e/f"), "/a-b_c.d~e/f");
+    }
+
+    /// Each signature is the one that `S3SigV4Auth` or `SigV4Auth` in AWS CLI 2.34.27 makes.
+    #[test]
+    fn sign_request_matches_botocore_for_an_encoded_path() {
+        let time = SigningTime::from_unix_secs(1_440_938_160);
+        for (service, host, path, signature) in [
+            (
+                "s3",
+                "s3.us-east-1.amazonaws.com",
+                "/bucket/a%2Fb",
+                "32b9c8e5f4a215a254d796d934aa995c21b4eddfaf8bf6dfd89fc5db3359ef58",
+            ),
+            (
+                "s3",
+                "s3.us-east-1.amazonaws.com",
+                "/bucket/my%20key",
+                "1c03c06f40e389fa53430a4a733e7380cebc4c5be920008b562f08243d31e576",
+            ),
+            (
+                "service",
+                "example.amazonaws.com",
+                "/a%2Fb",
+                "1f6a184cf6814c4a68548c923194021e047ba5e48b0caba93a1c8936b11c5328",
+            ),
+        ] {
+            let headers = [("Host".to_string(), host.to_string())];
+            let signed = sign_request_at(
+                &fixed_creds(),
+                service,
+                "us-east-1",
+                "GET",
+                &format!("https://{host}{path}"),
+                &headers,
+                b"",
+                &time,
+            )
+            .unwrap();
+            let authorization = signed
+                .iter()
+                .find(|(k, _)| k == "Authorization")
+                .map(|(_, v)| v.as_str())
+                .expect("Authorization header present");
+            assert!(
+                authorization.ends_with(&format!("Signature={signature}")),
+                "{service} {path}: {authorization}"
+            );
+        }
     }
 
     /// The signing-time integer date math reproduces the canonical `get-vanilla` timestamp.
@@ -995,6 +1104,144 @@ mod tests {
         );
     }
 
+    const GATEWAY_HOST: &str = "gw.gateway.bedrock-agentcore.us-east-1.amazonaws.com";
+
+    const GATEWAY_BODY: &[u8] = br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+
+    /// The signed headers of a request to an AgentCore Gateway.
+    fn gateway_headers() -> Vec<(String, String)> {
+        [
+            ("Host", GATEWAY_HOST),
+            ("Content-Type", "application/json"),
+            ("Accept-Encoding", "identity"),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect()
+    }
+
+    /// One of each header that botocore does not sign, with mixed uppercase and lowercase letters.
+    fn unsigned_headers() -> Vec<(String, String)> {
+        [
+            (
+                "X-Amzn-Trace-Id",
+                "Root=1-5759e988-bd862e3fe1be46a994272793;Parent=53995c3f42cd8ad8;Sampled=1",
+            ),
+            (
+                "traceparent",
+                "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+            ),
+            ("TraceState", "rojo=00f067aa0ba902b7"),
+            ("BAGGAGE", "userId=alice"),
+            ("User-Agent", "Boto3/1.40.0 md/Botocore#1.43.127"),
+            ("Expect", "100-continue"),
+            ("Connection", "keep-alive"),
+            ("Keep-Alive", "timeout=5"),
+            ("TE", "trailers"),
+            ("Trailer", "Expires"),
+            ("Transfer-Encoding", "chunked"),
+            ("Upgrade", "websocket"),
+            ("Proxy-Authorization", "Basic ZHVtbXk6ZHVtbXk="),
+            ("Proxy-Authenticate", "Basic realm=\"dummy\""),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect()
+    }
+
+    /// The `Authorization` value for a `POST` of `body` to `url` with `headers`.
+    fn authorization_for(
+        service: &str,
+        url: &str,
+        headers: &[(String, String)],
+        body: &[u8],
+    ) -> String {
+        sign_request_at(
+            &fixed_creds(),
+            service,
+            "us-east-1",
+            "POST",
+            url,
+            headers,
+            body,
+            &SigningTime::from_unix_secs(1_440_938_160),
+        )
+        .unwrap()
+        .into_iter()
+        .find(|(name, _)| name == "Authorization")
+        .expect("Authorization header present")
+        .1
+        .to_string()
+    }
+
+    /// A request with the headers that botocore does not sign gets the signature that botocore
+    /// 1.43.127 calculates for the same input.
+    #[test]
+    fn sign_request_matches_botocore_when_the_request_carries_unsigned_headers() {
+        let mut headers = gateway_headers();
+        headers.extend(unsigned_headers());
+        assert_eq!(
+            authorization_for(
+                "bedrock-agentcore",
+                &format!("https://{GATEWAY_HOST}/mcp"),
+                &headers,
+                GATEWAY_BODY,
+            ),
+            "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/bedrock-agentcore/aws4_request, \
+             SignedHeaders=accept-encoding;content-type;host;x-amz-date, \
+             Signature=738d2b606d098cc4c8bf2efa4091bb40259b2c49ac2530f2afc660d244f18dba",
+        );
+    }
+
+    /// Each unsigned header, in lowercase, uppercase, or mixed letters, keeps the canonical request
+    /// the same.
+    #[test]
+    fn an_unsigned_header_in_any_case_leaves_the_signature_unchanged() {
+        let url = format!("https://{GATEWAY_HOST}/mcp");
+        let baseline =
+            authorization_for("bedrock-agentcore", &url, &gateway_headers(), GATEWAY_BODY);
+        for (name, value) in unsigned_headers() {
+            for spelling in [
+                name.clone(),
+                name.to_ascii_lowercase(),
+                name.to_ascii_uppercase(),
+            ] {
+                let mut headers = gateway_headers();
+                headers.push((spelling.clone(), value.clone()));
+                assert_eq!(
+                    authorization_for("bedrock-agentcore", &url, &headers, GATEWAY_BODY),
+                    baseline,
+                    "{spelling} must stay out of the signature"
+                );
+            }
+        }
+    }
+
+    /// A header that only starts with an unsigned name is signed, and so is the S3 payload hash.
+    #[test]
+    fn sign_request_still_signs_every_other_header() {
+        let mut headers = vec![
+            ("Host".to_string(), "s3.us-east-1.amazonaws.com".to_string()),
+            ("Content-Type".to_string(), "text/plain".to_string()),
+            ("X-Amzn-Trace-Id-Copy".to_string(), "copy".to_string()),
+            ("User-Agent-Extra".to_string(), "extra".to_string()),
+        ];
+        headers.extend(unsigned_headers());
+        let authorization = authorization_for(
+            "s3",
+            "https://s3.us-east-1.amazonaws.com/bucket/key",
+            &headers,
+            b"payload-bytes",
+        );
+        assert!(
+            authorization.contains(
+                "SignedHeaders=content-type;host;user-agent-extra;x-amz-content-sha256;\
+                 x-amz-date;x-amzn-trace-id-copy,"
+            ),
+            "{authorization}"
+        );
+    }
+
     /// Empty service or region, or a URL with no host, is a hard, fail-closed error.
     #[test]
     fn sign_request_rejects_missing_scope_or_host() {
@@ -1145,18 +1392,6 @@ mod tests {
             "the default chain must warn"
         );
         assert_eq!(recorder.0.lock().unwrap().as_slice(), [None]);
-    }
-
-    /// The no-profile acquisition names the default chain and carries the ambient-identity warning.
-    #[test]
-    fn default_chain_acquisition_warns() {
-        let warning = AwsAcquisition::DefaultChain
-            .warning()
-            .expect("the default chain warns");
-        assert!(
-            warning.contains("ambient") && warning.contains("aws://"),
-            "the warning names the ambient identity and the bare spelling: {warning}"
-        );
     }
 
     /// A scoped profile names its identity, so its acquisition carries no warning.
@@ -1348,7 +1583,10 @@ mod tests {
                 access_key_id: "ASIACREDSDEXAMPLE".to_string(),
                 secret_access_key: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY".to_string(),
                 session_token: session_token.to_string(),
+                token: Default::default(),
+                token_type: String::new(),
             },
+            expires_at: None,
         }
     }
 
@@ -1384,7 +1622,7 @@ mod tests {
         );
         assert!(
             error.to_string().contains("prod-inference"),
-            "the error names the environment"
+            "the error names the credential"
         );
         assert!(
             !error.to_string().contains("wJalr"),
@@ -1407,14 +1645,17 @@ mod tests {
                     access_key_id: access_key_id.to_string(),
                     secret_access_key: secret_access_key.to_string(),
                     session_token: session_token.to_string(),
+                    token: Default::default(),
+                    token_type: String::new(),
                 },
+                expires_at: None,
             };
             let error = session_credentials_from(result, "prod-inference")
                 .expect_err("empty AWS fields must fail closed");
             assert!(matches!(error, CredentialError::Credential(_)));
             assert!(
                 error.to_string().contains("prod-inference"),
-                "names the environment: {error}"
+                "names the credential: {error}"
             );
         }
     }

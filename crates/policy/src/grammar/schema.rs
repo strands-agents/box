@@ -73,11 +73,10 @@ impl Grammar {
             } else {
                 format!(" in [{ALL_ACTIONS:?}]")
             };
-            let _ = writeln!(schema, "  type {action}Input = {{ {record} }};");
             let _ = writeln!(
                 schema,
                 "  action {action:?}{group} appliesTo {{ principal: [Box::Agent], \
-                 resource: [Box::Resource], context: {{ input: {action}Input, output?: Output }} }};"
+                 resource: [Box::Resource], context: {{ input: {{ {record} }}, output?: Output }} }};"
             );
         }
         schema.push_str("}\n");
@@ -470,6 +469,39 @@ mod tests {
     }
 
     #[test]
+    fn a_grammar_with_many_actions_declares_no_type_per_action_and_loads() {
+        const ACTIONS: usize = 200;
+        let mut text =
+            String::from("name = \"many\"\nprogram = \"many\"\nformat = 1\nversion = 1\n");
+        for index in 0..ACTIONS {
+            let _ = write!(
+                text,
+                "[shell.op_{index}]\nusage = \"many op-{index} [options]\"\n\
+                 options.force = {{ flag = \"--force\" }}\n"
+            );
+        }
+        let grammar = Grammar::parse(&text).expect("the generated grammar loads");
+        let fragment = grammar.schema();
+        let types: Vec<&str> = fragment
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("type "))
+            .collect();
+        let last = ACTIONS - 1;
+        let source = format!(
+            "permit (principal, action in Tool::many::Action::\"*\", resource);\n\
+             forbid (principal, action == Tool::many::Action::\"op_{last}\", resource)\n\
+             when {{ context.input.force }}\n\
+             unless temporal {{\n\
+                 formerly within 1h Tool::many::Action::\"op_0\"::response{{ input.force: false }}\n\
+             }};\n"
+        );
+
+        assert_eq!(types, ["type Output = { status: Long };"]);
+        assert_eq!(load(&source, std::slice::from_ref(&grammar), &[]), Ok(()));
+    }
+
+    #[test]
     fn every_action_of_a_grammar_is_in_its_group_and_unmodeled_is_not() {
         let grammar = valid("git-push-commit-status");
         let schema = grammar_action_schema(std::slice::from_ref(&grammar), &[])
@@ -577,5 +609,20 @@ mod tests {
         assert_eq!(valid("git").namespace(), "Tool::git");
         assert_eq!(at_version("git", 2).namespace(), "Tool::git::v2");
         assert_eq!(at_version("git", 13).namespace(), "Tool::git::v13");
+    }
+
+    #[test]
+    fn a_boolean_option_types_as_bool_and_an_optional_next_option_as_string() {
+        let path = Path::new(GRAMMARS)
+            .join("corpus")
+            .join("value-modes.grammar.toml");
+        let schema = Grammar::load(&path)
+            .expect("the fixture grammar loads")
+            .schema();
+
+        assert!(schema.contains(r#""dry_run": Bool"#), "{schema}");
+        assert!(schema.contains(r#""debug": Bool"#), "{schema}");
+        assert!(schema.contains(r#""tag"?: String"#), "{schema}");
+        assert!(schema.contains(r#""bin"?: String"#), "{schema}");
     }
 }

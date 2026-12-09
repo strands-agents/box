@@ -15,8 +15,8 @@ state, and one selects the workload:
 
 | Input | Kind | Spelled | What it decides |
 |---|---|---|---|
-| Policy | authority | `policy` in the config file | Which effects this box may cause, decided per request. Scoped to this box |
-| Credentials | authority | `[egress.<name>]` in the config file | Which secret is attached once a request is permitted |
+| Policy | authority | `policy` in the config file | Which effects this box may cause, decided per request. Scoped to this box. In log-only mode a denial is recorded and the effect goes ahead |
+| Credentials | authority | `[egress.<name>]` in the config file | Which secret is attached once a request is permitted, which in log-only mode includes a request the policy would deny |
 | Identity and state | state | `name` in the config file, and `RunOptions::box_id` for a library caller | Which box this is, and where it keeps its persistent state |
 | Workload | selection | `[agent] command` in the config file, and `run`'s trailing argv | Which process runs |
 
@@ -38,12 +38,9 @@ strands-box run    --config <file> [-- <args>...]
 strands-box policy generate-schema --config <file> --output-dir <dir>
 ```
 
-On Linux x86-64, both verbs require the operator environment variable
-`EXPERIMENTAL_X86_SUPPORT=TRUE`. If the variable is unset or has any other value,
-Box refuses execution before reading the configuration or starting a workload. `--help` and `--version`
-remain available. The same check applies to the Rust library functions `run` and
-`generate_policy_schema`; set the variable before starting the host application.
-ARM64 does not require the flag. This startup opt-in does not change sandbox permissions.
+On Linux ARM64 and x86-64, neither verb requires an environment opt-in. The Rust
+library functions `run` and `generate_policy_schema` follow the same startup behavior.
+Configuration validation and sandbox requirements still apply.
 
 There are two verbs. The caller that created `box_dir` owns its lifecycle: it holds the path, so it
 stops a box by ending the `run` process and deletes one by removing the directory.
@@ -80,10 +77,10 @@ every harness's stored credentials, through an interpreter that runs outside con
 refusal tells the operator to make a directory for the workspace and to work there, and
 `the_operator_home_is_not_a_project` pins it.
 
-The config file's complete key set is **twelve**: `name`, `box_dir`, `policy`, `[agent]`,
-`[tool.<label>]`, `[egress.<name>]`, `[mcp.<name>]`, `[telemetry.<kind>]`,
-`[experimental-features]`, `file-attributes`, `[limits]`, and `[gateway]`. `name` and `box_dir`
-are required. The file rejects an unknown key rather than ignoring it, so a typo is a load error, and
+The config file's complete key set is **fourteen**: `name`, `box_dir`, `policy`, `[agent]`,
+`[tool.<label>]`, `[egress.<name>]`, `[secret-source.<scheme>]`, `[mcp.<name>]`,
+`[telemetry.<kind>]`, `[experimental-features]`, `file-attributes`, `[limits]`, `[gateway]`, and `monty`.
+`name` and `box_dir` are required. The file rejects an unknown key rather than ignoring it, so a typo is a load error, and
 every removed spelling is refused by its own name with its replacement.
 `four_inputs.rs::the_config_record_carries_only_the_four_inputs` pins the set, and
 `run_config.rs::name_is_required_and_every_removed_key_is_refused_by_name` pins the refusals.
@@ -96,9 +93,9 @@ the execution timeout for each submitted Strands Shell call. The default is 30 s
 For ten minutes, set `shell.timeout = 600`; for unlimited execution, set `shell.timeout = false`.
 The nested table `[limits.shell]` accepts the same values under `timeout`.
 `shell.max_input` and `shell.max_output` accept nonnegative integer byte counts, with defaults
-of 262144 and 65536. Shell applies the output limit to both output buffers and source-file reads.
+of 262144 and 1048576. Shell applies the output limit to both output buffers and source-file reads, and Box applies it to each `curl` response body.
 Set either size to `0` to disable that Shell limit, or omit it to keep its default.
-`shell.max_stdin` is a positive byte count, 65536 by default, of the standard input one command
+`shell.max_stdin` is a positive byte count, 1048576 by default, of the standard input one command
 receives through a Shell alias; it cannot be disabled.
 Invalid or unrepresentable durations and sizes are load errors. Python retains its existing limits.
 See [execution limits](../../docs/user/config.md#limits).
@@ -128,18 +125,49 @@ Both tables hold the same four fields, and a `[tool.<label>]` also holds `gramma
 that decides a spawn of a bound program.
 
 `[agent]`, each `[tool.<label>]`, and each stdio `[mcp.<name>]` also take `file-watching`,
-`false` by default, which permits macOS FSEvents for that process alone. It can disclose denied names
-and event metadata, so Box prints that limitation at startup. See
+`false` by default, which permits macOS FSEvents for that process alone. It can disclose denied names,
+event metadata, the host-wide event count, and each volume's history identifier. A root process can
+also delete any volume's event history. Box prints these limitations at startup. See
 [file watching](../../docs/user/config.md#file-watching).
 
-`filesystem` holds eight lists — `read`, `write`, `read_file`, `write_file`, `list`, `metadata`,
-`exec`, and `deny`. They give this process's own filesystem calls direct reach, because an
+Each `[tool.<label>]` and each stdio `[mcp.<name>]` also takes a `mach` table, empty by default,
+whose `register` and `lookup` lists name the macOS Mach services that process may register and look
+up. A trailing `*` makes an entry a prefix. Box refuses a bare `*`, a prefix of fewer than two
+segments, and any `com.apple.` name, and prints the granted names at startup. `[agent]` refuses
+it, and Linux ignores it. See [Mach services](../../docs/user/config.md#mach-services).
+
+`filesystem` holds nine permission lists: `read`, `write`, `read_file`, `write_file`, `list`,
+`metadata`, `exec`, `deny`, and `deny_write`. The `deny_write` list keeps an existing directory
+inside a `write` directory read-only. A tool and a local MCP server take `deny_write` too.
+They give this process's own filesystem calls direct reach, because an
 unmodified coding agent's `Read`, `Write` and `Edit` issue those calls and containment refuses every
 one. A directory entry is recursive, and a file entry is exact. `write` does not imply `read`. Linux
 is the residual: a writable bind reads there, and the startup disclosure says so on that entry's
 line.
 
-What a grant costs is that no `fs:*` decision records these operations, so the box prints each one
+On Linux, `filesystem.receive_mounts` in `box.toml` selects directories where the agent, a tool,
+or a local MCP server receives host-mounted filesystems. Each process has its own selection.
+Selection adds no native grant or hosted policy permission. The agent needs whole-directory read,
+write, and execution grants; tools and servers need read and write grants under their existing
+execution rules.
+Box rejects intersecting denied or protected paths and incompatible native filesystem policy.
+
+For Shell and Monty, see [hosted filesystem roots](../../docs/user/config.md#hosted-filesystem-roots).
+That section defines which selections extend hosted access, the required path spelling, and the
+separate policy and protected-path checks.
+
+Each selected directory must already be a dedicated mount point connected to an upstream publisher.
+Box verifies the approved directory identity and prepares the receiving connection before the process
+starts. Linux delivers later mounts directly. Future arrivals keep the trusted publisher's options;
+Box does not add restrictions to them. No experimental feature flag is required.
+
+An empty or omitted selection keeps private mount behavior on Linux. On macOS, any `receive_mounts`
+key rejects configuration loading, including an empty array. The removed
+`[experimental-features] linux-storage-mounts` key is an error at either value. See
+[incoming mount declarations](../../docs/user/config.md#incoming-mount-declarations) for setup
+requirements and the permission contract.
+
+Without experimental native filesystem policy, no `fs:*` decision records these operations, so the box prints each grant
 on stderr when it starts. A grant that would expose the box's own directory is refused, which
 `run_config.rs::a_tool_grant_cannot_expose_the_box_directory` pins, and a command inside a writable
 grant is disclosed as a warning, which `a_writable_command_is_disclosed_as_a_warning` pins.
@@ -250,7 +278,7 @@ reply's `output.status`, so a temporal rule can count server errors; a rule cann
 reply's size.
 
 **Four** enforcement points read the same authority, and each sees the actions it can enforce. The
-egress gateway decides `net:connect` and `http:request`. The Strands Shell decides `shell:exec`,
+egress gateway decides `net:connect`, `http:request`, and `websocket:connect`. The Strands Shell decides `shell:exec`,
 `shell:spawn`, and `fs:*`. The Python interpreter decides `fs:*`. The local MCP broker decides
 `mcp:call` and generated tool refinements. All four are adapters over the one `PolicyEngine` the
 trusted `run` process holds for that box, so they share one decision history.
@@ -293,6 +321,30 @@ so nothing is reachable.
 Egress is the enforced principal. The proxy asks the policy per request, and no
 destination allowlist exists beside it.
 
+<a id="experimental-history-timer"></a>
+### History persistence
+
+Box batches policy-history writes in every build, including `--no-default-features` builds.
+
+The [operator guide](../../docs/user/policy.md#history-persistence-and-process-crashes)
+gives the flush thresholds, explains which events a crash can lose, and describes the
+impact on builds that previously persisted each event.
+
+After successful startup, explicit shutdown first stops the workload, closes policy reload and discovery admission,
+and joins the broker, discovery, native monitoring, and gateway connection workers.
+Box then stops and joins the timer and performs the final history flush. Gateway shutdown
+interrupts client sockets while allowing the existing upstream outcome handling to finish.
+Cleanup after a startup error is best effort; it does not certify that every producer stopped.
+Shutdown can wait for an upstream request or callback to finish; it has no fixed completion deadline.
+
+A recorded timer failure stops the supervised workload and makes the run fail, even if
+a later flush succeeds. A final-flush failure also makes the run fail; an earlier run
+failure remains visible. If native monitoring cannot stop, Box reports the failure and
+stops the timer without claiming a final flush after all producers stopped.
+
+The [policy timer interface](../policy/README.md#experimental-idle-history-flushing)
+describes explicit shutdown and completed-call counters.
+
 ## Egress targets
 
 `.strands-box/box.toml` declares which host-side secret is attached at which
@@ -331,18 +383,38 @@ secret.ref   = "aws://prod"
 |---|---|---|
 | `destinations` | required | One or more destinations this secret is attached at. Each is an exact host, a `*.` suffix wildcard, an explicit `:port`, and a path prefix or `/*suffix`. Not a regex. |
 | `protocol` | `http` | What the destination speaks. `mcp` makes the gateway parse JSON-RPC frames and raise `mcp:call`; `http` is an ordinary request. |
-| `secret.ref` | required unless a backend is declared | `env://NAME`, `aws://profile` (static keys), or a bare `aws://` (the AWS default credential chain). No other scheme. See below. Beside a backend it must be `env://`, and it is phantom-only: the box provisions the placeholder and strips it, and never injects the real destination credential (the backend handles the destination's auth). |
+| `secret.ref` | required unless a backend is declared | `env://NAME`, `aws://profile` (static keys), a bare `aws://` (the AWS default credential chain), `credsd://credential` (a credential the credsd daemon serves by that name), or a reference in a scheme that a `[secret-source.<scheme>]` table declares. No other scheme. See below. Beside a backend it must be `env://`, and it is phantom-only: the box provisions the placeholder and strips it, and never injects the real destination credential (the backend handles the destination's auth). |
+| `secret.env` | `NAME` for `env://NAME` | The workload variable that holds the phantom. Required with a declared scheme. With `env://NAME` it is optional and equals `NAME`. Optional with a credsd token; without it the token route needs `secret.inject = "always"`. A signed route and a backend `auth` take none. Two entries with one variable and different references are refused. |
+| `secret.type` | `aws`, with a warning | `credsd://` only: `aws` signs in the boundary, and `token` attaches the credential's access token behind a phantom and refreshes it near expiry. It accepts the placement keys of an `env://` route. Refused with every other scheme. A token route needs `secret.env` or `secret.inject = "always"`. |
 | `backends.url` | — | A single backend this destination re-routes to, as `scheme://host[:port][/prefix]` (`https` or `http`; a path prefix is allowed, a query or fragment is not). Box dials the backend, presents the backend host (SNI, certificate, and `Host`), prepends the `url`'s path prefix to the agent's path, and keeps the original destination and path in policy and audit. At most one. |
-| `backends.auth.ref` | — | `env://NAME` for the backend's own token. The box attaches it (no phantom; it takes `backends.auth.header`, `backends.auth.placement`, `backends.auth.prefix`, `backends.auth.param`, but no `inject` or `phantom_prefix`). A signed (`aws://` or `credsd://`) auth is refused, and an auth needs an `https` backend. |
+| `backends.auth.ref` | — | `env://NAME`, or a reference in a declared scheme, for the backend's own token. The box attaches it (no phantom; it takes `backends.auth.header`, `backends.auth.placement`, `backends.auth.prefix`, `backends.auth.param`, but no `env`, `inject`, or `phantom_prefix`). A signed (`aws://` or `credsd://`) auth is refused, and an auth needs an `https` backend. |
 | `secret.placement` | `header` | Where the credential lands: `header`, `basic_auth`, or `query_param`. |
 | `secret.header` | `Authorization` | The header the credential is attached under. `header` placement only. |
 | `secret.prefix` | `Bearer ` for `Authorization`, else empty | Literal text prepended to the credential in the header value. `header` placement only, and carries no braces. |
 | `secret.param` | required for `query_param` | The query-parameter name the credential is attached under. |
-| `secret.inject` | `phantom` | When the gateway attaches the real secret. `phantom` attaches it only to a request that carries the route's phantom, and refuses any other; `always` attaches it to every request to the destinations, and warns. `env://` only. |
-| `secret.phantom_prefix` | `strands_box_` | The literal prefix the minted phantom carries, before its random suffix. `env://` only, so a harness that checks its key format accepts the phantom. |
+| `secret.inject` | `phantom` | When the gateway attaches the real secret. `phantom` attaches it only to a request that carries the route's phantom, and refuses any other; `always` attaches it to every request to the destinations, and warns. `env://`, a declared scheme, and a credsd token only. |
+| `secret.phantom_prefix` | `strands_box_` | The literal prefix the minted phantom carries, before its random suffix. `env://`, a declared scheme, and a credsd token only, so a harness that checks its key format accepts the phantom. |
 
-The entry carries no credential-type key, so a `secret.type` on any scheme is an unknown key the box
-refuses.
+Only a `credsd://` reference takes `secret.type`, because only its reference does not say what it
+holds. The type is fixed when the configuration loads, before the box contacts the daemon, because a
+token route mints a phantom at open and a signed route does not.
+
+**A `[secret-source.<scheme>]` table declares the host program that reads a secret for a scheme.**
+It is experimental: it needs `[experimental-features] secret-sources = true`. The table takes `protocol`, `command`, `output`, `pass-env`, `pass-secret-env`, `reads`, and
+`deny`, and `credentials::SecretSourceCommand` checks the first five. A reference in that scheme is
+then valid on an egress route and a remote MCP server (with `secret.env`), and on a backend
+`auth.ref` and a telemetry `secret.ref` (with no placeholder variable). An `env://NAME` or
+`secret://NAME` reference is refused when a `pass-secret-env` entry names `NAME`. The record stores
+each declaration at record version 39. `record::config::secret_source` holds the table and its
+checks. When a run starts, `run::secret_sources` checks each program file, prints one line for each
+source on stderr, and runs each program once for each secret before a workload starts: the secrets
+of telemetry targets first, then the others. The workload gets a placeholder in the `secret.env`
+variable. `policy generate-schema` reads the secret of a remote MCP server through the same
+declarations. `run::commands` protects each source program as it protects a configured tool
+command: no write grant covers it, and no interpreter changes it. Before a program first starts,
+`run::secret_sources` also refuses a grant that reaches a `reads` or `deny` path. Each
+sandbox denies the `reads` and `deny` paths. The interpreters do not: policy alone decides a
+read or a change of those paths through Strands Shell or Monty.
 
 **A host pattern is not a reachability claim.** An entry says only what is
 attached to a request the policy already permitted, so widening one attaches a
@@ -373,8 +445,9 @@ credentials, and the signed leg strips whatever it signed with before signing ag
 profile: its static keys, `credential_process`, assume-role, or web identity. It never reads the
 ambient `AWS_*` keys or instance metadata, and a missing profile is refused rather than signing as
 the ambient identity. A bare `aws://` resolves the default chain under the host's ambient identity,
-and the box warns on every signed request. AWS SSO and `aws login` profiles are refused (the `sso` provider is
-compiled out), and the refusal names the missing provider.
+with a warning ([credential sources](../../docs/user/egress.md#credential-sources)). AWS SSO and
+`aws login` profiles are refused (the `sso` provider is compiled out), and the refusal names the
+missing provider.
 
 Because either form reads `credential_process`, which the trusted process runs outside containment,
 an `aws://` route is a remote-code-execution path when the workload can write `~/.aws`; the shipped
@@ -382,15 +455,14 @@ box has no setting that refuses the bare form. See
 [the egress guide](../../docs/user/egress.md#credential-sources) for both forms, the warning, and the
 `~/.aws` rule.
 
-**Only `env://` and `aws://` are accepted**, and the config load refuses the rest by
-name.
-`file://` and `op://` resolve host-side and place nothing in the workload's
-environment — which for a credential the workload must present is not a different
-mode but an unusable one: the vault mints a phantom the box cannot deliver, so every
-request to that destination is refused for a missing placeholder. `cmd://` and
-`oauth2://` have no mint path at all. The vault still dereferences `file://` and
-`op://` for callers that need one secret and no placeholder, such as an ingress
-front door; this narrows the box's config surface, not the crate's.
+**Only `env://`, `aws://`, and a scheme that a `[secret-source.<scheme>]` table declares are
+accepted**, and the config load refuses the rest by name. `file://` resolves host-side and names no
+variable for a placeholder, so the box cannot deliver a credential that the workload must present.
+`op://` is accepted only when a `[secret-source.op]` table declares it. `secret.env` then names the
+variable that holds the phantom. `cmd://` and `oauth2://` have no mint path at all. The vault still
+dereferences `file://` and its built-in `op://` source for callers that need one secret and no
+placeholder, such as an ingress front door. This rule narrows the config surface of the box, not
+the surface of the crate.
 
 A credential whose value is empty, only whitespace, or carrying a control character
 is refused — at the config load for `env://`, and by the vault at box load for any
@@ -416,6 +488,8 @@ Refused, each at startup with the destination named:
 | `destinations = ["*.*"]` | A misplaced wildcard names no destination. |
 | `destinations = [""]` | A destination must name a host. |
 | `destinations = ["api.test:0"]` | The port must be 1–65535. |
+| `destinations = [".api.test"]`, `["api..test"]`, `["bücher.example"]`, or `["10.5"]` | No connecting host can equal it, and a resolver reads a name that ends in a number as an IPv4 address. Write the host without an empty label, and an internationalized name in its punycode (`xn--`) form. A trailing dot is removed at load, so `api.test.` loads as `api.test`. |
+| A `[mcp.x] type = "http"` destination `*.example.com` | The gateway recognizes a remote MCP server by its exact host. |
 | `secret.ref = ""` | A destination alone is a reachability claim. |
 | `secret.ref = "STRIPE_KEY"` | A bare name is not a URI. |
 | `secret.ref = "env://PATH"` | The box sets that variable itself. |
@@ -427,6 +501,7 @@ Refused, each at startup with the destination named:
 | A signed (`aws://`/`credsd://`) `secret` beside a backend | A re-routed destination secret is phantom-only, so it must be `env://`; a signed secret mints no phantom to strip. |
 | Two `[[egress.x.backends]]` tables | At most one backend per destination in this version. |
 | A backend `url` with a query or fragment | A backend is an origin plus an optional path prefix; merging a query or sending a fragment is request rewriting. |
+| A backend `url` host that another entry re-routes or declares as a remote MCP server | The box dials a backend directly, so the dial would skip that re-route or the server's `mcp:call` decisions. |
 | A backend entry whose destination is not one exact host (a path, a wildcard, or several destinations) | A re-route is matched per connection (host and port), and the box presents the backend host on the wire, so anything but one exact host would bypass the backend or reach it with the agent's host lost. |
 | A signed (`aws://`/`credsd://`) `backends.auth` | A re-route rewrites the `Host`, which invalidates a SigV4 signature. |
 | A `backends.auth` on an `http` backend | A credential does not ride a plaintext upstream. |
@@ -604,6 +679,127 @@ permits exec on the literals the box granted, so a longer `PATH` advertises noth
 run. `a_declared_home_and_path_win_beneath_cores_names` pins the order.
 
 `TERM`, `TMPDIR`, `LANG`, and `TZ` are the operator's to set, in `env`.
+
+## Use Box as a Rust library
+
+Link the `strands-box` package in `crates/box`, then call:
+
+```rust,no_run
+let exit_code = strands_box::run("/absolute/box.toml".into(), Vec::new(), Default::default());
+```
+
+This runs the existing Box command in the calling process and waits until it finishes.
+By default, it uses the process's terminal and returns its exit
+code. The second argument appends arguments to `[agent] command`.
+Use `RunOptions::terminal` to supply the workload's terminal and `RunOptions::on_ready`
+to start host threads after hardening and signal registration, before workload setup.
+Use `RunOptions::policy_decisions` to receive each policy decision in memory as the box makes it
+(see [Policy decisions for a library caller](#policy-decisions-for-a-library-caller)).
+Use `RunOptions::events` to learn, in memory, why the box itself failed
+(see [Run events for a library caller](#run-events-for-a-library-caller)).
+Use `RunOptions::box_id` to give a new box your own ID, such as
+`my-app-3f9a1c0e7b2d4a6f`: a prefix of 1 to 15 letters, digits, `.`, `_`, or `-`, then `-` and 16
+lowercase hexadecimal digits. Box stores it, prints it, and labels telemetry with it. A box that
+already has an ID refuses a different one. Without `box_id`, Box generates `box-` and 16
+hexadecimal digits.
+Call it before starting application threads or loading secrets, and use one Box workload
+per host process. Later `run` calls fail, even if the first call failed, unless `run` refused a
+malformed `box_id`.
+Ship the matching Box helper binaries beside the host application.
+
+A run raises the open-file limit of the calling process, as
+[every box does](../../docs/user/config.md#agent-and-toolname), and does not put it back when the
+run ends. The host application keeps the raised limit, and each process that the application starts
+itself inherits it.
+
+To replace the running box's policy from a host thread:
+
+```rust,no_run
+strands_box::reload(&[strands_box::Policy {
+    origin: "policy.dw".into(),
+    text: new_policy_text,
+}])?;
+```
+
+`reload` waits until the change takes effect. Invalid policy returns `ReloadRefused` and leaves
+the current policy in place. An empty list denies all policy requests. Policy files and the
+OS sandbox stay unchanged. A box must be open; `on_ready` runs too early.
+Use `ReloadRefused::is_not_running()` to distinguish that case from a rejected policy.
+A rule for an MCP tool can reload only after Box loads that server's tool definitions.
+Without them, even reloading the unchanged policy is refused. If policy blocks discovery,
+waiting will not help. The current policy stays in place.
+
+To generate policy schemas:
+
+```rust,no_run
+let exit_code = strands_box::generate_policy_schema(
+    "/absolute/box.toml".into(),
+    "/absolute/schemas".into(),
+);
+```
+
+## Policy decisions for a library caller
+
+A program that runs a box through the library can receive each policy decision as the box makes it,
+without reading a records file. Make a channel with `policy_decisions(capacity)`, pass its sender in
+`RunOptions::policy_decisions`, and read the receiver from a thread that `RunOptions::on_ready`
+starts, because a host starts its threads only after hardening.
+
+```rust
+let (sender, receiver) = strands_box::policy_decisions(4096);
+strands_box::run(config, workload, strands_box::RunOptions {
+    policy_decisions: Some(sender),
+    on_ready: Some(Box::new(move || {
+        std::thread::spawn(move || {
+            while let Ok(decision) = receiver.recv() {
+                if !decision.permitted {
+                    eprintln!("denied {} {} ({})", decision.action, decision.resource, decision.rule);
+                }
+            }
+        });
+        Ok(())
+    })),
+    ..Default::default()
+});
+```
+
+A `PolicyDecision` holds the values that the decision's record states in its
+`strands.box.policy.*` attributes: the time, the verdict, the action and its category, the
+resource, the rule, the cause, and the reason. The channel reserves room for `capacity` decisions
+when it is made. The box never waits for the reader. When the channel
+holds `capacity` unread decisions, the box drops the next one from the channel, and
+`PolicyDecisionReceiver::dropped` counts it. The records file and the telemetry targets still
+receive it as their `include` lists select. `recv` waits for the next decision. Once the run has
+ended and the channel is empty, it returns an error, and `try_recv` and `recv_timeout` return
+`Disconnected`, so the reader above stops with the run. While the run goes on, they return `Empty`
+and `Timeout` instead.
+
+## Run events for a library caller
+
+A program that runs a box through the library can learn what happened to the run without reading
+its stderr or a records file. Make a channel with `run_events()`, pass its sender in
+`RunOptions::events`, and read the receiver after `run` returns.
+
+```rust
+let (sender, receiver) = strands_box::run_events();
+let code = strands_box::run(config, workload, strands_box::RunOptions {
+    events: Some(sender),
+    ..Default::default()
+});
+while let Ok(event) = receiver.try_recv() {
+    match event {
+        strands_box::RunEvent::Refused { code } => eprintln!("box failed: {code:?}"),
+        _ => {}
+    }
+}
+```
+
+When the box itself ends the run, before or after its workload starts, it sends one
+`RunEvent::Refused` with the [message code](../../docs/user/message-codes.md) of the failure's
+stderr line, such as `B0101` or `B0114`. The code holds no path, host, or message; the message
+still goes to stderr. An error or warning in a run that keeps going, and a workload that exits
+non-zero, send nothing. The channel is unbounded, so no event is dropped. `RunEvent` may gain
+variants, so match it with a wildcard arm.
 
 ## Running
 

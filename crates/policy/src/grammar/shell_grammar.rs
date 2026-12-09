@@ -2,7 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::model::{ActionName, EffectChanges, EffectName, OptionValue, ShellAction, ShellOption};
+use super::model::{
+    ActionName, EffectChanges, EffectName, OptionValue, ShellAction, ShellOption, When,
+};
 use super::usage::{Separator, Usage};
 use super::{GrammarRefusal, Place};
 
@@ -41,6 +43,7 @@ pub(crate) const BASE_FIELDS: [&str; 6] = [
 pub(crate) struct ShellGrammar {
     pub(super) globals: OptionTable,
     pub(super) toolchain: bool,
+    pub(super) bare: bool,
     pub(super) actions: Vec<ActionGrammar>,
 }
 
@@ -57,6 +60,7 @@ pub(super) struct ActionGrammar {
     pub(super) after: OptionTable,
     pub(super) operands: Vec<OperandSlot>,
     pub(super) separator: Separator,
+    pub(super) options_first: bool,
     pub(super) fields: Vec<Field>,
 }
 
@@ -108,7 +112,7 @@ pub(crate) enum FieldKind {
 pub(super) enum FieldSource {
     Option(EffectChanges),
     Operand(usize, EffectChanges),
-    Toolchain,
+    Toolchain(EffectChanges),
 }
 
 impl ShellGrammar {
@@ -136,9 +140,30 @@ impl ShellGrammar {
                 &mut spellings,
             )?);
         }
+        if let Some(selector) = compiled.iter().find(|action| action.toolchain.is_some()) {
+            for action in &compiled {
+                for (index, spelling) in action.spellings.iter().enumerate() {
+                    if spelling.first().is_some_and(|word| word.starts_with('+')) {
+                        let name = action.name.as_str().to_string();
+                        return Err(GrammarRefusal::PlusBesideToolchain {
+                            place: if index == 0 {
+                                Place::ActionUsage(name)
+                            } else {
+                                Place::ActionAliases(name)
+                            },
+                            spelling: spelling.join(" "),
+                            other: Box::new(Place::ActionUsage(selector.name.as_str().to_string())),
+                        });
+                    }
+                }
+            }
+        }
         Ok(Self {
             globals: OptionTable::of(global_options, |_| true),
             toolchain: compiled.iter().any(|action| action.toolchain.is_some()),
+            bare: compiled
+                .iter()
+                .any(|action| action.spellings.iter().any(Vec::is_empty)),
             actions: compiled,
         })
     }
@@ -175,7 +200,14 @@ impl ActionGrammar {
                 place: Place::ActionUsage(name.as_str().to_string()),
                 fault,
             })?;
+        let bare = usage.words.is_empty();
         if let Some(other) = spellings.insert(usage.words.clone(), name.as_str().to_string()) {
+            if bare {
+                return Err(GrammarRefusal::SecondBareAction {
+                    place,
+                    other: Box::new(Place::Action(other)),
+                });
+            }
             return Err(GrammarRefusal::SpellingTaken {
                 place,
                 spelling: usage.words.join(" "),
@@ -185,33 +217,71 @@ impl ActionGrammar {
         if !action.options.is_empty() && !usage.options {
             return Err(GrammarRefusal::OptionsNotInUsage { place });
         }
-        if usage.globals {
-            for (option, shell_option) in &action.options {
-                if let Some((flag, global)) = shell_option
-                    .flags
-                    .iter()
-                    .find_map(|flag| anywhere.flags.get(flag).map(|slot| (flag, slot)))
+        let every_global = OptionTable::of(global_options, |_| true);
+        let reachable = if bare { &every_global } else { anywhere };
+        if action.options_first && usage.separator != Separator::None {
+            return Err(GrammarRefusal::OptionsFirstWithSeparator { place });
+        }
+        if action.options_first && usage.globals && !reachable.flags.is_empty() {
+            return Err(GrammarRefusal::OptionsFirstWithAnywhere { place });
+        }
+        let overrides = |option: &String| {
+            usage.globals
+                && action
+                    .options
+                    .get(option)
+                    .is_some_and(|shell_option| shell_option.overrides)
+        };
+        for (option, shell_option) in &action.options {
+            let option_place = || Place::ActionOption {
+                action: name.as_str().to_string(),
+                option: option.clone(),
+            };
+            if shell_option.overrides {
+                let Some(global) = global_options
+                    .get(option)
+                    .filter(|global| global.anywhere && usage.globals)
+                else {
+                    return Err(GrammarRefusal::NothingToOverride {
+                        place: option_place(),
+                    });
+                };
+                let mut flags = shell_option.flags.clone();
+                let mut global_flags = global.flags.clone();
+                flags.sort();
+                global_flags.sort();
+                if flags != global_flags
+                    || shell_option.value != global.value
+                    || shell_option.repeated != global.repeated
                 {
-                    return Err(GrammarRefusal::FlagTaken {
-                        place: Place::ActionOption {
-                            action: name.as_str().to_string(),
-                            option: option.clone(),
-                        },
-                        flag: flag.clone(),
-                        other: Box::new(Place::GlobalOption(global.field.clone())),
+                    return Err(GrammarRefusal::BadOverride {
+                        place: option_place(),
+                        other: Box::new(Place::GlobalOption(option.clone())),
                     });
                 }
+                continue;
+            }
+            if usage.globals
+                && let Some((flag, global)) = shell_option
+                    .flags
+                    .iter()
+                    .find_map(|flag| reachable.flags.get(flag).map(|slot| (flag, slot)))
+            {
+                return Err(GrammarRefusal::FlagTaken {
+                    place: option_place(),
+                    flag: flag.clone(),
+                    other: Box::new(Place::GlobalOption(global.field.clone())),
+                });
             }
         }
         let operand_place = |operand: &str| Place::Operand {
             action: name.as_str().to_string(),
             operand: operand.to_string(),
         };
-        if let Some(operand) = action
-            .operands
-            .keys()
-            .find(|operand| !usage.operands.iter().any(|slot| &slot.name == *operand))
-        {
+        if let Some(operand) = action.operands.keys().find(|operand| {
+            usage.toolchain.as_ref() != Some(*operand)
+                && !usage.operands.iter().any(|slot| &slot.name == *operand)
+        }) {
             return Err(GrammarRefusal::OperandNotInUsage {
                 place: operand_place(operand),
             });
@@ -219,9 +289,32 @@ impl ActionGrammar {
 
         let mut fields = Vec::new();
         if usage.globals {
-            fields.extend(global_options.iter().map(option_field));
+            fields.extend(
+                global_options
+                    .iter()
+                    .filter(|(option, _)| !overrides(option))
+                    .map(option_field),
+            );
         }
-        fields.extend(action.options.iter().map(option_field));
+        fields.extend(action.options.iter().map(|(option, shell_option)| {
+            let mut field = option_field((option, shell_option));
+            // An override takes the place of the global option's effects, but an `unmodeled` entry
+            // says how the program reads the flag's value, so the override keeps it.
+            if overrides(option)
+                && let Some(global) = global_options.get(option)
+                && let FieldSource::Option(changes) = &mut field.source
+            {
+                changes.when.extend(
+                    global
+                        .effects
+                        .when
+                        .iter()
+                        .filter(|when| matches!(when, When::Unmodeled { .. }))
+                        .cloned(),
+                );
+            }
+            field
+        }));
         let mut operands = Vec::new();
         for (index, placeholder) in usage.operands.iter().enumerate() {
             let declared = action.operands.get(&placeholder.name);
@@ -249,10 +342,37 @@ impl ActionGrammar {
             });
         }
         if let Some(toolchain) = &usage.toolchain {
+            let declared = action.operands.get(toolchain);
+            if declared.is_some_and(|operand| operand.rest) {
+                return Err(GrammarRefusal::BadRest {
+                    place: operand_place(toolchain),
+                });
+            }
+            if let Some(pattern) = declared.and_then(|operand| {
+                let changes = &operand.effects;
+                changes
+                    .patterns
+                    .like
+                    .iter()
+                    .chain(&changes.patterns.not_like)
+                    .chain(changes.when.iter().flat_map(|when| {
+                        when.patterns().like.iter().chain(&when.patterns().not_like)
+                    }))
+                    .find(|pattern| pattern.starts_with('+'))
+            }) {
+                return Err(GrammarRefusal::ToolchainPattern {
+                    place: operand_place(toolchain),
+                    pattern: pattern.clone(),
+                });
+            }
             fields.push(Field {
                 name: toolchain.clone(),
                 kind: FieldKind::String,
-                source: FieldSource::Toolchain,
+                source: FieldSource::Toolchain(
+                    declared
+                        .map(|operand| operand.effects.clone())
+                        .unwrap_or_default(),
+                ),
             });
         }
         if let Some(field) = fields
@@ -281,7 +401,7 @@ impl ActionGrammar {
         let mut after = OptionTable::of(&action.options, |_| true);
         let mut between = OptionTable::default();
         if usage.globals {
-            after.flags.extend(anywhere.flags.clone());
+            after.flags.extend(reachable.flags.clone());
             between = anywhere.clone();
         }
         let mut action_spellings = vec![usage.words];
@@ -296,6 +416,7 @@ impl ActionGrammar {
             after,
             operands,
             separator: usage.separator,
+            options_first: action.options_first,
             fields,
         })
     }
@@ -327,7 +448,7 @@ fn option_field((name, option): (&String, &ShellOption)) -> Field {
     Field {
         name: name.clone(),
         kind: match option.value {
-            OptionValue::None => FieldKind::Bool,
+            OptionValue::None | OptionValue::Boolean => FieldKind::Bool,
             OptionValue::Many => FieldKind::Set,
             _ if option.repeated => FieldKind::Set,
             _ => FieldKind::String,

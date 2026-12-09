@@ -43,7 +43,7 @@ pub(super) struct Reach {
     /// The canonical host identity that backs the home's visible spelling.
     home_source: String,
 
-    /// The one resolver over the agent's home, the operator home, and the workspace.
+    /// The one resolver over every hosted filesystem root.
     resolver: PathResolver,
 
     /// The deny floor: roots no path may resolve into, whatever policy says.
@@ -58,11 +58,23 @@ pub(super) struct Reach {
     commands: std::sync::Arc<crate::run::commands::ConfiguredCommands>,
     installation: Option<std::sync::Arc<crate::run::installation::TrustedInstallation>>,
 
+    /// The host trust the egress gateway reads, which no interpreter may change.
+    upstream_trust: Vec<PathBuf>,
+
+    /// The on-disk identities of the host trust paths that existed when the set was declared.
+    upstream_trust_identities: Vec<(u64, u64)>,
+
+    /// The on-disk identities of each host trust path and its existing ancestors.
+    upstream_trust_enclosing: Vec<(u64, u64)>,
+
     /// The operator home both interpreters may name under policy.
     shared: Option<String>,
 
     /// The directory a relative path means: the workspace, when the box has one.
     working: Option<String>,
+
+    /// Canonical agent receiving roots retained from the run's filesystem approval.
+    receiving: Vec<String>,
 }
 
 impl Reach {
@@ -73,7 +85,7 @@ impl Reach {
         operator_home: Option<&Path>,
         working: Option<&Path>,
     ) -> io::Result<Self> {
-        Self::over_with_floor(home, operator_home, working, None, &[])
+        Self::over_with_floor(home, operator_home, working, None, &[], &[])
     }
 
     pub(super) fn over_box(
@@ -82,6 +94,7 @@ impl Reach {
         working: Option<&Path>,
         box_root: &Path,
         protected_sources: &[AuthoritySource],
+        receiving: &[PathBuf],
     ) -> io::Result<Self> {
         Self::over_with_floor(
             home,
@@ -89,6 +102,7 @@ impl Reach {
             working,
             Some(box_root),
             protected_sources,
+            receiving,
         )
     }
 
@@ -98,6 +112,7 @@ impl Reach {
         working: Option<&Path>,
         box_root: Option<&Path>,
         protected_sources: &[AuthoritySource],
+        receiving: &[PathBuf],
     ) -> io::Result<Self> {
         let home_text = utf8(home, "the agent's home")?;
 
@@ -107,6 +122,16 @@ impl Reach {
             ))
         })?;
         let home_source = utf8(&canonical_home, "the resolved home")?;
+
+        if home_text != home_source
+            && receiving
+                .iter()
+                .any(|root| canonical_home.starts_with(root) || root.starts_with(&canonical_home))
+        {
+            return Err(invalid_input(format!(
+                "the agent's home {home_text} resolves to {home_source} and overlaps a receiving directory; use the resolved home path"
+            )));
+        }
 
         let mut forbidden = forbidden_roots();
         if let Some(box_root) = box_root {
@@ -150,6 +175,17 @@ impl Reach {
             })?;
             if !roots.iter().any(|root| canonical.starts_with(root)) {
                 roots.push(canonical);
+            }
+        }
+        // These paths already passed the agent's receiving-root approval; preserve that spelling.
+        let receiving = receiving
+            .iter()
+            .map(|root| utf8(root, "an approved receiving directory"))
+            .collect::<io::Result<Vec<_>>>()?;
+        for root in &receiving {
+            let root = Path::new(root);
+            if !roots.iter().any(|existing| root.starts_with(existing)) {
+                roots.push(root.to_path_buf());
             }
         }
         let mut resolver = PathResolver::over(roots).map_err(|refusal| {
@@ -201,10 +237,14 @@ impl Reach {
             forbidden_exactly: protected_sources.to_vec(),
             commands: std::sync::Arc::default(),
             installation: None,
+            upstream_trust: Vec::new(),
+            upstream_trust_identities: Vec::new(),
+            upstream_trust_enclosing: Vec::new(),
             shared: shared
                 .map(|home| utf8(&home, "the operator home"))
                 .transpose()?,
             working: working_text,
+            receiving,
         })
     }
 
@@ -222,6 +262,40 @@ impl Reach {
     ) -> Self {
         self.installation = Some(installation);
         self
+    }
+
+    pub(super) fn with_upstream_trust(mut self, upstream_trust: &[PathBuf]) -> Self {
+        // The identities are taken once, as the deny floor's are. Judging each trust path with
+        // `lies_within` stats it and each ancestor per mutation: with `SSL_CERT_DIR=/etc/ssl/certs`
+        // (366 trust paths) that measured about 6.5 ms per mutation, against 20 µs without them.
+        let mut identities = Vec::new();
+        let mut enclosing = Vec::new();
+        for trust in upstream_trust {
+            identities.extend(disk_identity(trust));
+            enclosing.extend(trust.ancestors().filter_map(disk_identity));
+        }
+        for set in [&mut identities, &mut enclosing] {
+            set.sort_unstable();
+            set.dedup();
+        }
+        self.upstream_trust = upstream_trust.to_vec();
+        self.upstream_trust_identities = identities;
+        self.upstream_trust_enclosing = enclosing;
+        self
+    }
+
+    /// Whether changing `path` would change, replace, or move the host trust the gateway reads:
+    /// `path` is a trust path or lies within one, or encloses one, by spelling or on-disk identity.
+    fn changes_upstream_trust(&self, path: &Path) -> bool {
+        if self.upstream_trust.is_empty() {
+            return false;
+        }
+        let enclosing = &self.upstream_trust_enclosing;
+        self.upstream_trust
+            .iter()
+            .any(|trust| path.starts_with(trust) || trust.starts_with(path))
+            || has_ancestor_among(path, &self.upstream_trust_identities)
+            || disk_identity(path).is_some_and(|id| enclosing.binary_search(&id).is_ok())
     }
 
     /// The directory a relative path means, and what the interpreters report as `PWD`.
@@ -268,7 +342,11 @@ impl Reach {
         ]
         .into_iter()
         .flatten()
-        {
+        .chain(
+            self.receiving
+                .iter()
+                .map(|root| (root.as_str(), root.as_str())),
+        ) {
             if roots
                 .iter()
                 .any(|(_, destination)| Path::new(candidate.1).starts_with(destination))
@@ -316,6 +394,9 @@ impl Reach {
         if mutates && let Some(refusal) = self.commands.mutation_refusal(named) {
             return Err(Refused::new(reported_as, command_mutation_reason(refusal)));
         }
+        if mutates && self.changes_upstream_trust(named) {
+            return Err(Refused::new(reported_as, UPSTREAM_TRUST));
+        }
         if !self.is_inside_the_set(named) {
             return Err(Refused::new(reported_as, OUTSIDE_THE_SET));
         }
@@ -356,6 +437,9 @@ impl Reach {
         }
         if mutates && let Some(refusal) = self.commands.mutation_refusal(approved) {
             return Err(Refused::new(reported_as, command_mutation_reason(refusal)));
+        }
+        if mutates && self.changes_upstream_trust(approved) {
+            return Err(Refused::new(reported_as, UPSTREAM_TRUST));
         }
         // The authority this run loaded is trusted Box state wherever it sits, so no operation
         // reaches it; changing its enclosing directory is refused too. It keeps its own reason, so
@@ -422,6 +506,7 @@ impl Reach {
         ]
         .into_iter()
         .flatten()
+        .chain(self.receiving.iter().map(String::as_str))
         .any(|root| named.starts_with(root))
     }
 }
@@ -459,6 +544,9 @@ fn command_mutation_reason(refusal: CommandMutationRefusal) -> Cow<'static, str>
         }
     }
 }
+
+const UPSTREAM_TRUST: &str = "is or holds host trust that `SSL_CERT_FILE` or `SSL_CERT_DIR` names for \
+     the egress gateway, which no policy may change";
 
 const AUTHORITY_SOURCE: &str =
     "resolves to an authority source that this run loaded, which no policy may open or change";
@@ -737,6 +825,7 @@ mod tests {
                 None,
                 &resolved.join("boxes/codex"),
                 &[],
+                &[],
             )
             .expect("the reachable set is usable")
         });
@@ -797,7 +886,7 @@ mod tests {
 
         for target in [home.clone(), home.join("note.txt")] {
             let reach = crate::test_support::with_operator_home(&resolved, || {
-                Reach::over_box(&home, Some(&resolved), None, &box_root, &[])
+                Reach::over_box(&home, Some(&resolved), None, &box_root, &[], &[])
                     .expect("the reachable set is declarable")
             });
             let spelled = target.to_str().expect("UTF-8");
@@ -861,7 +950,7 @@ mod tests {
             Path::new("/System/Volumes/Data").join(box_directory.strip_prefix("/").unwrap());
 
         let reach = crate::test_support::with_operator_home(&resolved, || {
-            Reach::over_box(&resolved, Some(&resolved), None, &data_volume, &[])
+            Reach::over_box(&resolved, Some(&resolved), None, &data_volume, &[], &[])
                 .expect("the reachable set is declarable")
         });
         let spelled = target.to_str().expect("UTF-8");
@@ -934,6 +1023,7 @@ mod tests {
                 None,
                 &resolved.join("box"),
                 &[source],
+                &[],
             )
             .expect("the reachable set is usable")
         });
@@ -982,6 +1072,7 @@ mod tests {
                 None,
                 &resolved.join("box"),
                 &[source],
+                &[],
             )
             .expect("the reachable set is usable")
         });
@@ -1013,6 +1104,7 @@ mod tests {
                 Some(&resolved.join("workspace")),
                 &resolved.join("box"),
                 &[source],
+                &[],
             )
             .expect("the reachable set is usable")
         });
@@ -1064,7 +1156,8 @@ mod private_tree_mutation_tests {
         let box_root = home.join("grandparent/parent/dummy-box");
         std::fs::create_dir_all(box_root.join("private/child")).expect("dummy directories");
         std::fs::create_dir_all(home.join("sibling")).expect("sibling directory");
-        let reach = Reach::over_box(&home, None, None, &box_root, &[]).expect("reachable fixture");
+        let reach =
+            Reach::over_box(&home, None, None, &box_root, &[], &[]).expect("reachable fixture");
         (temporary, reach, box_root)
     }
 
@@ -1184,9 +1277,11 @@ mod linked_command_mutation_tests {
             .expect("executable command");
         std::fs::hard_link(&command, staging.join("alias")).expect("preexisting hard link");
         let record = Record {
+            enforcement: Default::default(),
             version: crate::record::config::RECORD_VERSION,
             experimental_features: Default::default(),
             file_attributes: false,
+            monty: true,
             gateway: Default::default(),
             limits: Default::default(),
             box_id: "linked-command-reach".to_string(),
@@ -1198,6 +1293,7 @@ mod linked_command_mutation_tests {
                 "reader".to_string(),
                 ProcessSpec {
                     file_watching: false,
+                    mach: Default::default(),
                     native_filesystem_policy: None,
                     command: vec![command.display().to_string()],
                     workspace: None,
@@ -1213,6 +1309,7 @@ mod linked_command_mutation_tests {
             mcp: Default::default(),
             contained_mcp: Default::default(),
             telemetry: Default::default(),
+            secret_source: Default::default(),
         };
         let commands = ConfiguredCommands::load(&record).expect("linked command is admitted");
         let reach = Reach::over(&home, None, None)
@@ -1231,6 +1328,92 @@ mod linked_command_mutation_tests {
                 format!("{reported_as}: {reason}")
             );
         }
+    }
+
+    /// **Host trust the gateway reads is beneath the floor for a change, whatever policy permits.**
+    /// A write to the file, to a hard link to it, or into a named directory, and a change to the
+    /// directory that holds them are refused; reading stays reachable.
+    #[test]
+    fn host_trust_refuses_mutation_and_stays_readable() {
+        let (_temporary, reach, home) = fixture();
+        std::fs::create_dir(home.join("trust")).expect("a trust directory");
+        std::fs::create_dir(home.join("trust/certs")).expect("a certificate directory");
+        std::fs::write(home.join("trust/roots.pem"), "").expect("a trust file");
+        std::fs::hard_link(home.join("trust/roots.pem"), home.join("output/alias.pem"))
+            .expect("a hard link to it");
+        let reach =
+            reach.with_upstream_trust(&[home.join("trust/roots.pem"), home.join("trust/certs")]);
+        for (relative, reported_as) in [
+            ("trust/roots.pem", "roots.pem"),
+            ("output/alias.pem", "alias.pem"),
+            ("trust/certs/new.pem", "new.pem"),
+            ("trust", "trust"),
+        ] {
+            mutation_refused_for(&reach, &home.join(relative), reported_as, UPSTREAM_TRUST);
+        }
+        assert_eq!(
+            reach
+                .approve(&home.join("trust/roots.pem"), "roots.pem")
+                .expect("reading remains reachable"),
+            home.join("trust/roots.pem")
+        );
+        reach
+            .approve_mutation(&home.join("output/other.pem"), "other.pem")
+            .expect("an unrelated write remains reachable");
+    }
+
+    /// **Stated limit: policy alone decides a read or a change of a `reads` or `deny` path of a
+    /// secret source through an interpreter**, and the program of the source keeps its refusal.
+    #[test]
+    fn the_interpreters_leave_a_path_of_a_secret_source_to_policy() {
+        let temporary = tempfile::tempdir().expect("fixture directory");
+        let home = temporary.path().canonicalize().expect("canonical fixture");
+        std::fs::create_dir_all(home.join(".config/op")).expect("the folder of the vault");
+        // The folder of a socket that is not there yet.
+        for folder in ["tools", ".op"] {
+            std::fs::create_dir(home.join(folder)).expect("a folder");
+        }
+        std::fs::write(home.join(".config/op/config"), "").expect("the settings of the vault");
+        let program = home.join("tools/op");
+        std::fs::write(&program, "#!/bin/sh\nexit 0\n").expect("the program of the source");
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755))
+            .expect("executable program");
+        let entries = BTreeMap::from([(
+            "op".to_string(),
+            crate::record::config::secret_source::SecretSourceEntry {
+                command: vec![program.display().to_string(), "{ref}".to_string()],
+                reads: vec![home.join(".config/op").display().to_string()],
+                deny: vec![home.join(".op/socket").display().to_string()],
+                ..Default::default()
+            },
+        )]);
+        let commands =
+            ConfiguredCommands::of_secret_sources(&entries).expect("the source is admitted");
+        let reach = Reach::over(&home, None, None)
+            .expect("reachable fixture")
+            .with_commands(Arc::new(commands));
+        // The program is refused, so the passes below are not for want of the commands.
+        mutation_refused_for(
+            &reach,
+            &program,
+            "tools/op",
+            "is a configured tool command or its ancestor, which this run does not allow to change",
+        );
+        for relative in [".config/op/config", ".config/op", ".op/socket", ".op"] {
+            reach
+                .approve_mutation(&home.join(relative), relative)
+                .unwrap_or_else(|refusal| {
+                    panic!("{relative}: a floor refuses the change: {refusal}")
+                });
+            reach
+                .refuse_forbidden(&home.join(relative), relative, true)
+                .unwrap_or_else(|refusal| {
+                    panic!("{relative}: a floor refuses the change: {refusal}")
+                });
+        }
+        reach
+            .approve(&home.join(".config/op/config"), ".config/op/config")
+            .expect("a read stays with policy");
     }
 
     #[test]
@@ -1341,5 +1524,109 @@ mod linked_command_mutation_tests {
             ),
         );
         mutation_refused_for(&reach, &home.join("tools"), "tools", CONFIGURED_COMMAND);
+    }
+}
+
+#[cfg(test)]
+mod receiving_tests {
+    use super::*;
+
+    #[test]
+    fn aliased_home_requires_canonical_spelling_for_overlapping_storage() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let home = root.join("home");
+        let nested = home.join("storage");
+        let alias = root.join("alias");
+        let state = root.join("state");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir(&state).unwrap();
+        std::os::unix::fs::symlink(&home, &alias).unwrap();
+        for selected in [&root, &home, &nested] {
+            let result = Reach::over_box(
+                &alias,
+                None,
+                None,
+                &state,
+                &[],
+                std::slice::from_ref(selected),
+            );
+            assert!(
+                result
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("use the resolved home path")
+            );
+        }
+        assert!(Reach::over_box(&alias, None, None, &state, &[], &[]).is_ok());
+    }
+
+    /// A receiving root joins every hosted view without admitting adjacent paths or hiding floors.
+    #[test]
+    fn receiving_roots_join_the_resolver_membership_and_shell_binds() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let home = root.join("home");
+        let workspace = root.join("workspace");
+        let state = root.join("state");
+        let selected = root.join("selected");
+        let neighbor = root.join("selected-neighbor");
+        for path in [&home, &workspace, &state, &selected, &neighbor] {
+            std::fs::create_dir(path).unwrap();
+            std::fs::write(path.join("value"), "fixture").unwrap();
+        }
+        let policy = workspace.join("policy.dw");
+        std::fs::write(&policy, "permit(principal, action, resource);").unwrap();
+        let (authority, _) = AuthoritySource::read(&policy, "policy").unwrap();
+        std::fs::hard_link(&policy, selected.join("authority-alias")).unwrap();
+        std::os::unix::fs::symlink(&neighbor, selected.join("escape")).unwrap();
+        std::os::unix::fs::symlink(&state, selected.join("state-alias")).unwrap();
+        let reach = Reach::over_box(
+            &home,
+            Some(&home),
+            Some(&workspace),
+            &state,
+            &[authority],
+            std::slice::from_ref(&selected),
+        )
+        .unwrap();
+        let value = selected.join("value");
+        assert!(reach.names_a_host_path(&value));
+        assert_eq!(reach.approve(&value, "value").unwrap(), value);
+        assert_eq!(reach.approve_mutation(&value, "value").unwrap(), value);
+        let selected_text = selected.to_str().unwrap();
+        assert!(
+            reach
+                .shell_binds()
+                .contains(&(selected_text, selected_text))
+        );
+        assert!(!reach.names_a_host_path(&neighbor));
+        for path in [
+            neighbor.join("value"),
+            selected.join("escape/value"),
+            selected.join("authority-alias"),
+            selected.join("state-alias/value"),
+        ] {
+            assert!(
+                reach.approve(&path, "refused").is_err(),
+                "{}",
+                path.display()
+            );
+            assert!(
+                reach.approve_mutation(&path, "refused").is_err(),
+                "{}",
+                path.display()
+            );
+        }
+        let ordinary =
+            Reach::over_box(&home, Some(&home), Some(&workspace), &state, &[], &[]).unwrap();
+        assert!(!ordinary.names_a_host_path(&value));
+        assert!(ordinary.approve(&value, "unselected").is_err());
+        assert!(
+            !ordinary
+                .shell_binds()
+                .contains(&(selected_text, selected_text))
+        );
     }
 }

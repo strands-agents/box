@@ -1,15 +1,14 @@
 # Policy action reference
 
 A rule names one action. The action decides which `context.input` fields the rule can read. The box
-ships ten actions, and generates one more for each MCP tool it discovers. Each experimental [tool
+ships eleven actions, and generates one more for each MCP tool it discovers. Each experimental [tool
 grammar](../config.md#toolnamegrammar) adds its own `Tool::<name>` actions.
 
 Audience: an operator writing a `policy.dw` who needs the exact action name, its `context.input`
 fields, and which part of the box raises it. [Policy](../policy.md) introduces the rules, and
 [common rules](../policy.md#common-rules) shows each field in use.
 
-> **Status.** The vocabulary can change before 1.0.0. Pin the Box build you install. A rule that
-> names an action the build does not have refuses to load.
+A rule that names an action the build does not have refuses to load.
 
 ## The fixed parts
 
@@ -37,9 +36,9 @@ one family: actions whose names start the same way before the `:`, such as `fs:r
 `fs:write`. Each MCP tool action is a family of its own. A rule that checks `context.input` for
 `fs:read` and `http:request` together refuses to load, so write one rule for each.
 
-## The ten actions
+## The eleven actions
 
-Ten actions in four categories, and one generated action per MCP tool:
+Eleven actions in four categories, and one generated action per MCP tool:
 
 - **[Filesystem](#filesystem)**, raised by Strands Shell (the box's shell) and by Monty (the box's
   Python interpreter).
@@ -53,6 +52,7 @@ Ten actions in four categories, and one generated action per MCP tool:
 - **[Network](#network)**, raised by the egress gateway.
   - `net:connect`: each connection, before TLS.
   - `http:request`: each HTTP request inside the connection, after TLS on an HTTPS connection.
+  - `websocket:connect`: each WebSocket handshake, in place of `http:request`.
 - **[Shell](#shell)**, raised by Strands Shell.
   - `shell:exec`: a command line that runs a program the shell implements, such as `cat` or `grep`.
   - `shell:spawn`: a command line that runs a program of the surrounding OS, such as `git`. The box
@@ -93,6 +93,12 @@ A rename is three or four decisions: `fs:read` and `fs:move` on the source, `fs:
 destination, and `fs:delete` on the destination when it exists (`remove_dir` for a directory,
 `remove_file` otherwise). All of them must permit. A denial names the path it refused.
 
+A rename that fails records `::error` for each of its decisions, the source's `fs:read` and `fs:move`
+as well as the destination's, so a rule can key on a failed probe of the source.
+
+A completed rename records its `fs:move::response` on the destination only. To watch a file by its
+original path, key the rule on that path's `fs:move::request`, which also records denied attempts.
+
 `fs:other` is reserved: the box raises it for no operation. A rule that names `fs:other` must also
 name a raised action, as `action in [Box::Action::"fs:read", Box::Action::"fs:other"]`. A rule that
 names only `fs:other` refuses to load.
@@ -132,6 +138,20 @@ with `expected ipaddr but saw String`.
 
 A rule on `path` has caveats for repeated slashes and `%2F`.
 [Forbid one URL path on a host](../policy.md#forbid-one-url-path-on-a-host) lists them.
+
+`host.box.internal` is your machine's loopback, decided as `ip4 = "127.0.0.1"`; see
+[reach a service on your machine](../policy.md#reach-a-service-on-your-machine).
+
+**`websocket:connect`**, once per WebSocket, on its handshake, in place of `http:request`. Its fields
+are those of `http:request` without `body_bytes`, because a handshake has no body. The reply's
+`status` is on `output`. It is 101 when the server answered 101, even if the gateway then refused
+that reply because it didn't switch to WebSocket.
+
+A permit on `http:request` doesn't admit a WebSocket. A permit on `websocket:connect` admits the whole
+WebSocket, because the gateway asks policy nothing after the `101`. A `forbid` on `http:request`
+doesn't stop a handshake, so a guard that must stop all outbound traffic names both actions. A guard
+that reads `context.input` is one rule for each action, because the two are of different families. A
+guard or a budget can refuse the next handshake, but it cannot close a WebSocket that is open.
 
 Cloud metadata and link-local protection is two `forbid` rules on `net:connect`;
 [what Box always enforces](../security.md#what-box-always-enforces) lists them.
@@ -219,7 +239,10 @@ when { context.input.server == "demo" && context.input has tool && context.input
 ```
 
 **A generated per-tool action**, `<server>::Action::"<tool>"`, carries the tool's arguments as
-`context.input.<argument>`, with the types the server's `tools/list` declares. Run the
+`context.input.<argument>`, with the types the server's `tools/list` declares. An argument whose
+name isn't a plain name, such as `zone-id`, keeps it, and a rule reads it as
+`context.input["zone-id"]`. A `temporal` clause can't name such an argument; it reads only
+arguments with plain names. Run the
 `policy generate-schema` verb to see the exact names:
 
 ```sh
@@ -230,6 +253,9 @@ It writes `actions.cedarschema`, with every action and its fields, including the
 tool grammar, and `events.dwschema`, with what a `when temporal` clause observes. The namespace is the server name with every character other
 than a letter, a digit, or `_` changed to `_`. A leading digit gets a `_` prefix. Server `demo-mcp`
 and tool `lookup` give `demo_mcp::Action::"lookup"`.
+
+See [generated argument types](../mcp-policy.md#step-3-find-the-tool-and-argument-names) for object
+fields, free-form arguments, and schema refusals.
 
 A `tools/call` is two decisions: `mcp:call` first, then the tool's generated action when one exists.
 A per-tool `forbid` refuses the call. When no per-tool rule matches, the `mcp:call` verdict stands.
@@ -270,7 +296,7 @@ Each other action also carries one field for each of its options and operands, n
 
 | The option or operand | Type |
 |---|---|
-| An option with no `value` | Bool |
+| An option with no `value`, or with `value = "boolean"` | Bool |
 | An option with one value, or an operand `<name>` | String, and optional |
 | A `repeated` option, an option with `value = "many"`, or an operand `<name>...` | Set of String |
 
@@ -305,22 +331,32 @@ calls as indeterminate outcomes. Each outcome uses the original call's request I
 
 To cap how many times the agent tries an action, count `A::request`, which also counts denied
 attempts. Use `A::response` when a later rule needs a recorded outcome. Partial or indeterminate
-outcomes also count; an MCP response does not establish tool success.
+outcomes also count; an MCP response does not establish tool success, and a `net:connect` response
+does not establish that the socket opened.
 
 What each caller records as a response:
 
 | Action | Response recorded | `output` |
 |---|---|---|
-| `fs:*` | When the operation ends. A Shell write to a file opened only for writing, such as `printf x > f`, `tee`, or `cp`, ends when the last command holding the file open closes it, and the Shell decides nothing else until that response is recorded. So does the write of a read-write `<>` open of a file in a host folder. Any other Shell open, such as a read, a write to `/dev/null`, or a `<>` open of a file only in the Shell's memory, ends when it opens, with result `descriptor_issued`. A `test -e`, `test -L`, or `test -r` in the Shell, or an `os.stat()`, `Path.exists()`, `Path.is_file()`, `Path.is_dir()`, or `Path.is_symlink()` in Python, that got an answer is a response even when the answer is "no": for example, a missing file in an existing folder. A check of a path inside the reachable paths that can't be resolved, such as one under a missing folder or under a folder the operating system won't let Box search, is also a response, although the reachable paths check refuses it. This holds only when the path has no `.` or `..` component, crosses no symbolic link, and isn't in Box's own state. Any other check that Box itself refuses is an error: the reach floor refuses it, or a guard refuses it because a path changed during the check. | `result`, spelled `Box::FsResponseResult::"<value>"`: `completed`, `descriptor_issued`, or `indeterminate` |
-| `net:connect` | When the connect attempt ends | none |
+| `fs:*` | When the operation ends. A Shell write to a file opened only for writing, such as `printf x > f`, `tee`, or `cp`, ends when the last command holding the file open closes it, and the Shell decides nothing else until that response is recorded. One that wrote no bytes, such as `: > f` or a `touch` that creates a file, records `descriptor_issued` when it closes. So does the write of a read-write `<>` open of a file in a host folder. Any other Shell open, such as a read, a write to `/dev/null`, or a `<>` open of a file only in the Shell's memory, ends when it opens, with result `descriptor_issued`. A `test -e`, `test -L`, or `test -r` in the Shell, or an `os.stat()`, `Path.exists()`, `Path.is_file()`, `Path.is_dir()`, or `Path.is_symlink()` in Python, that got an answer is a response even when the answer is "no": for example, a missing file in an existing folder. A check of a path inside the reachable paths that can't be resolved, such as one under a missing folder or under a folder the operating system won't let Box search, is also a response, although the reachable paths check refuses it. This holds only when the path has no `.` or `..` component, crosses no symbolic link, and isn't in Box's own state. Any other check that Box itself refuses is an error: the reach floor refuses it, or a guard refuses it because a path changed during the check. | `result`, spelled `Box::FsResponseResult::"<value>"`: `completed`, `descriptor_issued`, or `indeterminate` |
+| `net:connect` | When the connect attempt ends, whether the socket opened or not. A permitted host that the gateway can't resolve records a response with no `ip4` or `ip6`, and its decision is the permit, not a denial | `connected`, a Bool: `false` only when the connect definitely failed, for example because the destination refused it or the host didn't resolve. `true` when the socket opened or may have opened. |
 | `http:request` | When the upstream response completes, fails, or reaches its deadline, once per exchange | `status`: the upstream's reply status, when received |
 | `shell:exec`, `shell:spawn` | When the command ends | `status`: the exit status. When a signal ends the command, `status` is `128` plus the signal number. |
 | A tool grammar action, `Tool::<name>::Action::"<action>"` | When a program the Shell started ends | `status`, as on `shell:spawn` |
 | `mcp:call` | For `tools/call`, `prompts/get`, and `resources/read`: when the call completes or ends indeterminately over stdio, or when the upstream response completes, fails, or reaches its deadline over HTTP | none |
 | A per-tool action, `<server>::Action::"<tool>"` | Beside each `mcp:call::response` for a `tools/call` that the per-tool action decided and allowed. Its `input` is the call's arguments, as its `::request` recorded them | `reply`, a string: `result`, `tool_error`, or `protocol_error` for the server's answer; `cancelled`; or `indeterminate` when the connection ended, when the reply only accepted an MCP task or asked for input (`resultType` other than `complete`), or when Box couldn't read an http reply in full (over 16 MiB, compressed, or cut off). `structured`, when the tool declares an `outputSchema` and the reply is a `result`: the reply's `structuredContent`, keeping only the fields the `outputSchema` declares, converted like `input`. An optional field that doesn't match its declared type is left out. Box records no `structured` when a required field doesn't match |
 
+In the Shell, a content write (a redirect, `tee`, or `cp`) records `descriptor_issued` when it
+opens the file, and nothing when it finishes. A time change from `touch` records `completed`.
+In Python, `open()` in a mode that writes or appends records `descriptor_issued` too, and `"w"`
+empties the file at that point. Each write on the handle then records `completed`.
+
 An MCP outcome is always a response, so Box never records `mcp:call::error` or a per-tool
 `::error`. The load refuses a `when temporal` clause that names one, because it could never match.
+A connect outcome is always a response too, so Box never records `net:connect::error`, and the load
+refuses a clause that names it. A rule that counts `net:connect::response` counts every connect,
+including one that failed. Name `::response{ output.connected: true }` to read only a socket that
+opened, and `::response{ output.connected: false }` to read only a connect that failed.
 A `tools/call` to a tool that no per-tool action declares records only `mcp:call::response`.
 
 Each temporal operator carries a window of at most `24h`. A temporal predicate names exactly one

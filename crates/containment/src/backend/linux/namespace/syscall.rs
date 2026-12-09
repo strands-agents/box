@@ -199,6 +199,13 @@ pub(crate) const WORKLOAD_PERMITTED: &[PermittedSyscall] = &[
         name: "chdir",
         number: libc::SYS_chdir,
     },
+    // `fchdir` enters a folder the workload already holds open, so it reaches nothing `chdir`
+    // cannot. Go's `testing.T.Chdir` returns to the saved folder with it when a test ends, and
+    // a refusal there panics the test.
+    PermittedSyscall {
+        name: "fchdir",
+        number: libc::SYS_fchdir,
+    },
     PermittedSyscall {
         name: "fchmod",
         number: libc::SYS_fchmod,
@@ -418,6 +425,15 @@ pub(crate) const WORKLOAD_PERMITTED: &[PermittedSyscall] = &[
         name: "tgkill",
         number: libc::SYS_tgkill,
     },
+    // A harness stops a program it started with `kill`, such as Node's `child.kill()` or
+    // Playwright closing its browser. A positive pid, `-1`, or a negated group id is looked up in
+    // the PID namespace, so it reaches no process outside it. `kill(0, ..)` is refused; see the
+    // mediated entry. The kernel drops a signal to the reaper, namespace PID 1, unless it handles
+    // it, and its `SIGTERM` and `SIGINT` handlers forward to the workload.
+    PermittedSyscall {
+        name: "kill",
+        number: libc::SYS_kill,
+    },
     PermittedSyscall {
         name: "setsid",
         number: libc::SYS_setsid,
@@ -443,6 +459,13 @@ pub(crate) const WORKLOAD_PERMITTED: &[PermittedSyscall] = &[
         name: "prctl",
         number: libc::SYS_prctl,
     },
+    // Chromium drops its capabilities in each helper it starts, and stops on the refusal. The
+    // launcher has already cleared every set, the bounding set included, and set `no_new_privs`, so
+    // a call can only drop what is already gone.
+    PermittedSyscall {
+        name: "capset",
+        number: libc::SYS_capset,
+    },
     PermittedSyscall {
         name: "getpid",
         number: libc::SYS_getpid,
@@ -466,6 +489,15 @@ pub(crate) const WORKLOAD_PERMITTED: &[PermittedSyscall] = &[
     PermittedSyscall {
         name: "getegid",
         number: libc::SYS_getegid,
+    },
+    // These read only the caller's real, effective, and saved ids in its user namespace.
+    PermittedSyscall {
+        name: "getresuid",
+        number: libc::SYS_getresuid,
+    },
+    PermittedSyscall {
+        name: "getresgid",
+        number: libc::SYS_getresgid,
     },
     PermittedSyscall {
         name: "getgroups",
@@ -523,6 +555,19 @@ pub(crate) const WORKLOAD_PERMITTED: &[PermittedSyscall] = &[
         name: "recvfrom",
         number: libc::SYS_recvfrom,
     },
+    // Chromium's processes pass descriptors to each other over Unix sockets (`SCM_RIGHTS`), and
+    // the browser stops when the first `sendmsg` is refused. A message reaches only a socket the
+    // workload could already connect to, and carries only descriptors the sender holds. A peer
+    // outside the box that the workload reaches can hand it a descriptor too. On an `AF_INET`
+    // socket it sends what `sendto` sends, through the same network namespace.
+    PermittedSyscall {
+        name: "sendmsg",
+        number: libc::SYS_sendmsg,
+    },
+    PermittedSyscall {
+        name: "recvmsg",
+        number: libc::SYS_recvmsg,
+    },
     PermittedSyscall {
         name: "setsockopt",
         number: libc::SYS_setsockopt,
@@ -546,6 +591,11 @@ pub(crate) const WORKLOAD_PERMITTED: &[PermittedSyscall] = &[
     PermittedSyscall {
         name: "clone",
         number: libc::SYS_clone,
+    },
+    #[cfg(target_arch = "x86_64")]
+    PermittedSyscall {
+        name: "fork",
+        number: libc::SYS_fork,
     },
     #[cfg(target_arch = "x86_64")]
     PermittedSyscall {
@@ -590,6 +640,21 @@ pub(crate) const WORKLOAD_PERMITTED: &[PermittedSyscall] = &[
     PermittedSyscall {
         name: "statx",
         number: libc::SYS_statx,
+    },
+    // The names of a file's extended attributes, and not their values: `getxattr` and `setxattr`
+    // stay refused. Python's `shutil.copy2` lists them and treats only `ENOTSUP`, `ENODATA` and
+    // `EINVAL` as "none", so the refusal's `EPERM` failed every copy that keeps metadata.
+    PermittedSyscall {
+        name: "listxattr",
+        number: libc::SYS_listxattr,
+    },
+    PermittedSyscall {
+        name: "llistxattr",
+        number: libc::SYS_llistxattr,
+    },
+    PermittedSyscall {
+        name: "flistxattr",
+        number: libc::SYS_flistxattr,
     },
     PermittedSyscall {
         name: "rseq",
@@ -652,30 +717,15 @@ pub(crate) const MEDIATED: &[MediatedSyscall] = &[
         reason: "execveat with AT_EMPTY_PATH execs an inherited descriptor rather than \
                  a path, so the mount view never sees the bytes that run",
     },
-    // Route 3 of W^X: writable memory becoming executable.
-    MediatedSyscall {
-        name: "mmap",
-        number: libc::SYS_mmap,
-        disposition: Disposition::ArgumentScoped,
-        reason: "a mapping that is writable and executable at once is attacker-authored \
-                 code the mount view cannot govern",
-    },
-    MediatedSyscall {
-        name: "mprotect",
-        number: libc::SYS_mprotect,
-        disposition: Disposition::ArgumentScoped,
-        reason: "adding PROT_EXEC turns a page the workload has already written into \
-                 code, which is route 3 of W^X",
-    },
-    // `pkey_mprotect` reaches the same effect with a protection key argument, so denying only
-    // `mprotect` would be the same shape of fail-open that denying only `mount` and only `unshare`
-    // each turned out to be.
+    // `pkey_mprotect` is `mprotect` with a protection key. It stays refused together with
+    // `pkey_alloc`, so protection keys are admitted or refused as one decision; a JIT runtime with
+    // no key uses the permitted `mprotect` instead.
     MediatedSyscall {
         name: "pkey_mprotect",
         number: libc::SYS_pkey_mprotect,
         disposition: Disposition::ArgumentScoped,
-        reason: "pkey_mprotect adds PROT_EXEC exactly as mprotect does, and denying only \
-                 mprotect would leave the same route open under a second spelling",
+        reason: "pkey_mprotect pairs with pkey_alloc, which is unpermitted, so protection keys \
+                 stay refused as one unit and a runtime uses mprotect instead",
     },
     // The new mount API reaches the same effect as `mount(2)` without calling it.
     MediatedSyscall {
@@ -802,6 +852,13 @@ pub(crate) const MEDIATED: &[MediatedSyscall] = &[
         disposition: Disposition::ArgumentScoped,
         reason: "moving the workload or its children between process groups would \
                  complicate signal cleanup",
+    },
+    MediatedSyscall {
+        name: "kill",
+        number: libc::SYS_kill,
+        disposition: Disposition::ArgumentScoped,
+        reason: "pid 0 signals the caller's process group without a namespace lookup, and that \
+                 group holds the trampoline that supervises the box from outside the namespace",
     },
     MediatedSyscall {
         name: "pidfd_getfd",
@@ -945,7 +1002,7 @@ pub(crate) struct SyscallFilters {
 /// The static system-call policy for one containment request.
 #[derive(Debug)]
 pub(crate) struct SyscallPolicy {
-    #[cfg(all(feature = "native-filesystem-policy", box_native_adapter_tests))]
+    #[cfg(feature = "native-filesystem-policy")]
     native_filesystem: bool,
 }
 
@@ -953,12 +1010,12 @@ impl SyscallPolicy {
     /// Derive the policy from one request.
     pub(crate) fn for_config(_network: &Network) -> Self {
         Self {
-            #[cfg(all(feature = "native-filesystem-policy", box_native_adapter_tests))]
+            #[cfg(feature = "native-filesystem-policy")]
             native_filesystem: false,
         }
     }
 
-    #[cfg(all(feature = "native-filesystem-policy", box_native_adapter_tests))]
+    #[cfg(feature = "native-filesystem-policy")]
     pub(crate) fn with_native_filesystem(mut self, enabled: bool) -> Self {
         self.native_filesystem = enabled;
         self
@@ -967,7 +1024,7 @@ impl SyscallPolicy {
     /// Compile both filters before containment starts.
     pub(crate) fn compile(&self) -> Result<SyscallFilters, ContainmentError> {
         let permit_rules = build_permit_rules(WORKLOAD_PERMITTED, true)?;
-        #[cfg(all(feature = "native-filesystem-policy", box_native_adapter_tests))]
+        #[cfg(feature = "native-filesystem-policy")]
         let permit_rules = {
             let mut rules = permit_rules;
             if self.native_filesystem {
@@ -1001,7 +1058,7 @@ impl SyscallPolicy {
         )?;
 
         let notification_rules = BTreeMap::from([(libc::SYS_statfs, Vec::new())]);
-        #[cfg(all(feature = "native-filesystem-policy", box_native_adapter_tests))]
+        #[cfg(feature = "native-filesystem-policy")]
         let notification_rules = {
             let mut rules = notification_rules;
             if self.native_filesystem {
@@ -1068,14 +1125,14 @@ impl SyscallPolicy {
         if entry.number == libc::SYS_execveat {
             return execveat_rules();
         }
-        if entry.number == libc::SYS_mmap {
-            return write_execute_mmap_rules();
-        }
-        if entry.number == libc::SYS_mprotect || entry.number == libc::SYS_pkey_mprotect {
+        if entry.number == libc::SYS_pkey_mprotect {
             return add_execute_rules();
         }
         if entry.number == libc::SYS_setpgid {
             return setpgid_rules();
+        }
+        if entry.number == libc::SYS_kill {
+            return own_process_group_signal_rules();
         }
         Err(ContainmentError::ApplyFailed {
             backend: MECHANISM.to_string(),
@@ -1248,6 +1305,12 @@ fn build_permit_rules(
         libc::SYS_setresgid,
         setresgid_rules()?,
     )?;
+    insert_permitted_scoped(
+        &mut rules,
+        "renameat2",
+        libc::SYS_renameat2,
+        renameat2_rules()?,
+    )?;
     #[cfg(target_arch = "x86_64")]
     insert_permitted_scoped(
         &mut rules,
@@ -1296,12 +1359,30 @@ fn x86_thread_setup_rules() -> Result<Vec<SeccompRule>, ContainmentError> {
     ])
 }
 
+/// `renameat2` with no flags is the permitted `renameat`, and `RENAME_NOREPLACE` only adds "fail if
+/// the new name exists". The `tempfile` crate creates a name with `RENAME_NOREPLACE` and falls back
+/// to a hard link only on `ENOSYS` or `EINVAL`, so the permit table's `EPERM` failed every
+/// `tempfile` persist, such as uv's cache lock. `RENAME_EXCHANGE` and `RENAME_WHITEOUT` stay refused.
+fn renameat2_rules() -> Result<Vec<SeccompRule>, ContainmentError> {
+    [0, u64::from(libc::RENAME_NOREPLACE)]
+        .into_iter()
+        .map(|flags| {
+            SeccompRule::new(vec![
+                // The kernel reads the flags as an unsigned int, so match their low 32 bits.
+                SeccompCondition::new(4, SeccompCmpArgLen::Dword, SeccompCmpOp::Eq, flags)
+                    .map_err(filter_error)?,
+            ])
+            .map_err(filter_error)
+        })
+        .collect()
+}
+
 fn setresuid_rules() -> Result<Vec<SeccompRule>, ContainmentError> {
-    exact_three_argument_rule(0)
+    unchanged_identity_rules()
 }
 
 fn setresgid_rules() -> Result<Vec<SeccompRule>, ContainmentError> {
-    exact_three_argument_rule(u32::MAX as u64)
+    unchanged_identity_rules()
 }
 
 fn setpgid_rules() -> Result<Vec<SeccompRule>, ContainmentError> {
@@ -1316,14 +1397,37 @@ fn setpgid_rules() -> Result<Vec<SeccompRule>, ContainmentError> {
         .collect()
 }
 
-fn exact_three_argument_rule(value: u64) -> Result<Vec<SeccompRule>, ContainmentError> {
-    let conditions = (0..3)
-        .map(|index| {
-            SeccompCondition::new(index, SeccompCmpArgLen::Dword, SeccompCmpOp::Eq, value)
-                .map_err(filter_error)
+/// Refuse `kill` with pid `0`, which signals the caller's process group, the trampoline included.
+fn own_process_group_signal_rules() -> Result<Vec<SeccompRule>, ContainmentError> {
+    Ok(vec![
+        SeccompRule::new(vec![
+            SeccompCondition::new(0, SeccompCmpArgLen::Dword, SeccompCmpOp::Eq, 0)
+                .map_err(filter_error)?,
+        ])
+        .map_err(filter_error)?,
+    ])
+}
+
+/// One rule for each way to name the workload's own id, `0` in its user namespace, or `-1` for
+/// "leave it", in each of the real, effective, and saved positions.
+fn unchanged_identity_rules() -> Result<Vec<SeccompRule>, ContainmentError> {
+    const LEAVE: u64 = u32::MAX as u64;
+    (0..8u8)
+        .map(|combination| {
+            let conditions = (0..3u8)
+                .map(|index| {
+                    let value = if combination & (1 << index) == 0 {
+                        0
+                    } else {
+                        LEAVE
+                    };
+                    SeccompCondition::new(index, SeccompCmpArgLen::Dword, SeccompCmpOp::Eq, value)
+                        .map_err(filter_error)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            SeccompRule::new(conditions).map_err(filter_error)
         })
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(vec![SeccompRule::new(conditions).map_err(filter_error)?])
+        .collect()
 }
 
 fn compile_filter(
@@ -1358,24 +1462,7 @@ fn execveat_rules() -> Result<Vec<SeccompRule>, ContainmentError> {
     ])
 }
 
-/// Deny `mmap` only when the mapping is writable **and** executable at once.
-fn write_execute_mmap_rules() -> Result<Vec<SeccompRule>, ContainmentError> {
-    let mask = (libc::PROT_WRITE | libc::PROT_EXEC) as u64;
-    Ok(vec![
-        SeccompRule::new(vec![
-            SeccompCondition::new(
-                2,
-                SeccompCmpArgLen::Dword,
-                SeccompCmpOp::MaskedEq(mask),
-                mask,
-            )
-            .map_err(filter_error)?,
-        ])
-        .map_err(filter_error)?,
-    ])
-}
-
-/// Deny `mprotect`/`pkey_mprotect` when the new protection adds `PROT_EXEC`.
+/// Deny `pkey_mprotect` when the new protection adds `PROT_EXEC`.
 fn add_execute_rules() -> Result<Vec<SeccompRule>, ContainmentError> {
     let mask = libc::PROT_EXEC as u64;
     Ok(vec![
@@ -1447,13 +1534,16 @@ mod tests {
     #[test]
     fn permit_filter_has_the_expected_workload_and_installer_entries() {
         let x86_entries = usize::from(cfg!(target_arch = "x86_64"));
-        assert_eq!(WORKLOAD_PERMITTED.len(), 117 + 18 * x86_entries);
+        assert_eq!(WORKLOAD_PERMITTED.len(), 127 + 19 * x86_entries);
         let rules =
             build_permit_rules(WORKLOAD_PERMITTED, true).expect("the permit table must be unique");
-        assert_eq!(rules.len(), 120 + 19 * x86_entries);
+        assert_eq!(rules.len(), 131 + 20 * x86_entries);
         assert!(rules.contains_key(&libc::SYS_seccomp));
-        assert_eq!(rules[&libc::SYS_setresuid].len(), 1);
-        assert_eq!(rules[&libc::SYS_setresgid].len(), 1);
+        // `0` or `-1` in each of three positions.
+        assert_eq!(rules[&libc::SYS_setresuid].len(), 8);
+        assert_eq!(rules[&libc::SYS_setresgid].len(), 8);
+        // No flags, or RENAME_NOREPLACE; RENAME_EXCHANGE and RENAME_WHITEOUT match neither.
+        assert_eq!(rules[&libc::SYS_renameat2].len(), 2);
         assert!(
             !WORKLOAD_PERMITTED
                 .iter()
@@ -1665,6 +1755,8 @@ mod tests {
             "geteuid",
             "getgid",
             "getegid",
+            "getresuid",
+            "getresgid",
             "getgroups",
             "faccessat2",
         ] {

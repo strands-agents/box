@@ -87,10 +87,17 @@ pub enum Outcome<'a> {
         port: u16,
         /// The pinned address the attempt used.
         address: SocketAddr,
-        /// Whether the socket opened or may have opened. False only for a connect
-        /// that definitely failed, because only a definite failure records an
-        /// `error` event.
+        /// Whether the socket opened or may have opened, recorded as `output.connected`; false
+        /// only for a connect that definitely failed.
         connected: bool,
+    },
+    /// A permitted host failed to resolve, so no socket opened (`net:connect::response`, no
+    /// address, `output.connected` false).
+    Unresolved {
+        /// The logical destination host.
+        host: &'a str,
+        /// The logical destination port.
+        port: u16,
     },
     /// One HTTP exchange ended (`http:request::response`), at reply time or when no reply came.
     Http {
@@ -108,6 +115,8 @@ pub enum Outcome<'a> {
         status: Option<u16>,
         /// Whether the gateway decrypted a TLS exchange. `false` for plain HTTP.
         intercepted: bool,
+        /// Whether this is a WebSocket handshake, which `websocket:connect` decides.
+        websocket: bool,
     },
     /// A resolved command line finished (`shell:exec::response`).
     ///
@@ -175,6 +184,8 @@ pub struct PendingToolResponse {
     pub(crate) request_id: crate::RequestId,
     pub(crate) identity: crate::schema::ActionIdentity,
     pub(crate) input: dogwood_language::Value,
+    /// The request-selected schema, retained while another source may become active.
+    pub(crate) output_schema: std::sync::Arc<crate::mcp_input::ToolInputs>,
 }
 
 impl std::fmt::Debug for PendingToolResponse {
@@ -241,6 +252,12 @@ impl McpReply {
         "cancelled",
         "indeterminate",
     ];
+
+    /// The value as `output.reply` records it, which is also how a log record spells it.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        self.eid()
+    }
 
     /// The value as `output.reply` records it.
     pub(crate) fn eid(self) -> &'static str {

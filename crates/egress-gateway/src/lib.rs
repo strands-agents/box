@@ -2,6 +2,11 @@
 
 #![warn(missing_docs, unreachable_pub)]
 
+/// The voice of this crate's stderr messages, which `diagnostics::diag!` reads.
+// Only the TLS interception code prints.
+#[cfg(feature = "tls-intercept")]
+const DIAGNOSTIC_SOURCE: diagnostics::Source = diagnostics::Source::StrandsBox;
+
 mod audit;
 mod boundary;
 mod capability;
@@ -24,14 +29,17 @@ pub use boundary::{
 pub use capability::{CapabilitySet, CredentialCapability, is_bindable_host, normalize_host};
 pub use effect::{
     EffectAttempt, EffectInterceptor, EffectOutcome, EffectPermit, McpFrame, McpListReply,
-    ReplyObserver,
+    McpSource, ReplyObserver,
 };
+pub(crate) use error::PROXY_FAILURE_VALUE;
 pub use error::{PROXY_ORIGIN_HEADER, PROXY_ORIGIN_VALUE, ProxyError, Result};
 pub use mcp::{
-    McpTarget, McpTargetIdentity, canonicalize_mcp_frame, mcp_denial_response,
-    refuse_duplicate_mcp_keys,
+    McpTarget, McpTargetIdentity, canonicalize_mcp_frame, canonicalize_resource_uri,
+    mcp_denial_response, refuse_duplicate_mcp_keys,
 };
 pub use seams::{Emitter, StubEmitter};
 
 #[cfg(feature = "tls-intercept")]
-pub use intercept::{BackendDial, MitmConfig, MitmHandle, MitmInterceptor, ResponseLimits};
+pub use intercept::{
+    BackendDial, HostRoots, MitmConfig, MitmHandle, MitmInterceptor, ResponseLimits,
+};

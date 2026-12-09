@@ -184,12 +184,19 @@ type NetworkResponseOutput = {
   status: Long
 };
 
+// How a connect ended, on the `output` of a `net:connect` response event. `connected` is
+// false only for a connect that definitely failed, so a rule that counts opened sockets
+// names `output.connected: true`.
+type NetworkConnectOutput = {
+  connected: Bool
+};
+
 // The L4 connect, raised once per pinned address. Holds even against an agent that
-// links its own TLS.
+// links its own TLS. Every dial records one `net:connect::response`, failed or not.
 action "net:connect" appliesTo {
   principal: Agent,
   resource: Resource,
-  context: { input: NetworkConnectInput }
+  context: { input: NetworkConnectInput, output?: NetworkConnectOutput }
 };
 
 // The L7 HTTP decision. The reply decides nothing. One exchange records exactly one
@@ -199,6 +206,20 @@ action "http:request" appliesTo {
   principal: Agent,
   resource: Resource,
   context: { input: NetworkRequestInput, output?: NetworkResponseOutput }
+};
+
+type WebSocketConnectInput = {
+  host: String,
+  port: Long,
+  method: String,
+  path: String,
+  intercepted: Bool
+};
+
+action "websocket:connect" appliesTo {
+  principal: Agent,
+  resource: Resource,
+  context: { input: WebSocketConnectInput, output?: NetworkResponseOutput }
 };
 
 // ─────────────────────────────────────────────────────────────────────────────

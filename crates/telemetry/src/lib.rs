@@ -4,6 +4,9 @@
 //!
 //! `README.md` serves a Rust consumer; `AGENTS.md` holds the boundaries.
 
+/// The voice of this crate's stderr messages, which `diagnostics::diag!` reads.
+const DIAGNOSTIC_SOURCE: diagnostics::Source = diagnostics::Source::Telemetry;
+
 mod collector;
 mod config;
 mod correlation;
@@ -11,13 +14,14 @@ mod error;
 mod export;
 mod receive;
 mod record;
+mod tool;
 
 pub use collector::Collector;
-pub use config::{Target, TargetKind, TargetSecret, TelemetryConfig};
+pub use config::{Payload, Target, TargetKind, TargetSecret, TelemetryConfig};
 pub use correlation::Correlation;
 pub use error::{Result, TelemetryError};
 pub use record::{
-    ControlOperation, ControlRecord, DecisionCause, DecisionRecord, DeterminingPolicy,
+    ControlOperation, ControlRecord, DecisionCause, DecisionRecord, DeterminingPolicy, McpToolCall,
     McpUnmatched, Signal, Subject,
 };
 

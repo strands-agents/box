@@ -8,9 +8,11 @@ mod error;
 mod facade;
 mod floors;
 mod grants;
+mod mach;
 mod model;
 mod os_paths;
 mod platform;
+mod receiving;
 
 #[cfg(any(test, feature = "test-support"))]
 /// Test doubles (gated by the `test-support` cargo feature). Exposes
@@ -32,3 +34,7 @@ pub use platform::Platform;
 
 /// Containment operation result.
 pub type Result<T> = std::result::Result<T, ContainmentError>;
+
+/// The voice of the messages the containment library prints; only the Linux supervisors print.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const DIAGNOSTIC_SOURCE: diagnostics::Source = diagnostics::Source::StrandsBox;

@@ -94,7 +94,8 @@ pub(super) async fn open(
 /// Write each chunk as it arrives at this writer's own position, or at the end for an append,
 /// keeping the prefix that fits under the cap.
 ///
-/// A refused chunk leaves the file holding part of the write, so the write is indeterminate.
+/// A refused chunk leaves the file holding part of the write, so the write is indeterminate, and a
+/// write of no bytes transferred nothing, so it reports only its descriptor.
 async fn drain(
     vfs: Arc<tokio::sync::Mutex<Vfs>>,
     ino: strands_shell::vfs::Ino,
@@ -103,7 +104,9 @@ async fn drain(
     append: bool,
 ) -> EffectResult {
     let mut position = 0;
+    let mut written = 0;
     while let Some(chunk) = rx.recv().await {
+        written += chunk.len();
         let mut vfs = match vfs.try_lock() {
             Ok(vfs) => vfs,
             Err(_) => vfs.lock().await,
@@ -140,6 +143,9 @@ async fn drain(
             failed.store(true, Ordering::Relaxed);
             return EffectResult::Indeterminate;
         }
+    }
+    if written == 0 {
+        return EffectResult::DescriptorIssued;
     }
     EffectResult::Completed
 }

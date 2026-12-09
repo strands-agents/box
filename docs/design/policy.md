@@ -77,7 +77,7 @@ authority](decisions.md#the-authored-policy-is-the-only-decision-authority).
 - The reachable paths check runs in the Shell and Monty after the engine. It refuses the box
   directory, the `box.toml` and policy this run loaded, and anything outside the operator's home and
   the workspace. It also refuses writes, deletion, replacement, and enclosing-path changes for
-  configured tool programs and the [installed trusted
+  configured tool programs, the programs of declared secret sources, and the [installed trusted
   binaries](binaries.md#trampoline---strands-box-contain-trampoline). Reads of these files remain
   subject to policy. Policy decides first, so a counting rule still sees the attempt, and the
   refusal is recorded beside policy's verdict.
@@ -111,16 +111,17 @@ scopes the rule](decisions.md#one-principal-one-resource-and-the-action-scopes-t
 |---|---|
 | Strands Shell | `shell:exec` or `shell:spawn` per command line, and `fs:read`, `fs:write`, `fs:delete`, or `fs:move` per file operation |
 | Monty | `fs:read`, `fs:write`, `fs:delete`, or `fs:move` per `os` call |
-| Egress gateway | `net:connect`, `http:request`, and `mcp:call` with its per-tool action for a remote MCP server |
+| Egress gateway | `net:connect`, `http:request`, `websocket:connect`, and `mcp:call` with its per-tool action for a remote MCP server |
 | MCP broker | `mcp:call` with its per-tool action for a local MCP server |
 
 The Shell asks once per command line, after it has resolved the program, and then once per file
 operation the command makes, on the resolved path. See [the Shell asks policy at two
 levels](decisions.md#the-shell-checks-policy-at-two-levels).
 
-Each decision changes history. The engine appends the request before evaluating the rules and writes
-the append to disk before returning the verdict. After the operation runs, the caller records how it
-ended. Only these trusted callers write history, and the workload never does. See [only trusted
+Each decision changes history. The engine appends the request before evaluating the rules.
+Box batches history writes, so a verdict can return before its event reaches disk.
+After the operation runs, the caller records how it ended. Only these trusted callers write
+history, and the workload never does. See [only trusted
 enforcement points submit history](decisions.md#only-trusted-enforcement-points-submit-history).
 
 ## What a history rule sees
@@ -130,12 +131,15 @@ A history rule, which Dogwood calls a temporal rule, is an ordinary `permit` or 
 context](decisions.md#temporal-rules-ride-the-closed-context). For each action, the history holds
 three kinds of event:
 
-- `::request` for every durably submitted attempt, whether it was allowed or denied.
-- `::response` for an operation that happened, or may have happened.
-- `::error` for an operation that definitely didn't happen.
+- `::request` for every recorded attempt, whether it was allowed or denied.
+- `::response` for an operation that happened, or may have happened, and for every connect,
+  including one that failed.
+- `::error` for any other operation that definitely didn't happen.
 
 An MCP call records only `::response`, both as `mcp:call` and, for a `tools/call` a per-tool action
-decided, as that tool's action with the request's `input`. A completed call is a response whatever
+decided, as that tool's action with the request's `input`, after
+[MCP argument projection](mcp.md#per-tool-actions-and-their-arguments).
+A completed call is a response whatever
 the server replied, and so is a cancelled or uncertain one, so a budget over responses can't be
 escaped by making calls fail. The tool's response carries `output.reply`, a string that says how the
 call ended, so a precondition can require `result` and exclude a failed or abandoned call. For a tool
@@ -210,12 +214,14 @@ leave the other two out. A Shell write to a regular file opened only for writing
 read-write in a host folder, records its result when the last copy of its file descriptor closes,
 and the Shell's next decision waits for that record, so a count of completed writes includes every
 such write that closed before it. A read, a write to a device such as `/dev/null`, and a read-write
-open of a file in the Shell's memory record `descriptor_issued` at the open, so that count leaves
-them out. A shell response carries the command's exit status as `output.status`, and a command that
-a signal killed records 128 plus the signal number, so a rule can require a passing test before it
-permits a commit. A connect that definitely failed is a `::error`, and one that may have opened a
-socket is a `::response`, so a rule can count failed connects, and a cap on connects still counts
-the uncertain ones.
+open of a file in the Shell's memory record `descriptor_issued` at the open, and a write that closes
+having written no bytes records `descriptor_issued` at the close, so that count leaves them out. A
+shell response carries the command's exit status as `output.status`, and a command that a signal
+killed records 128 plus the signal number, so a rule can require a passing test before it permits a
+commit. A connect response carries `output.connected`, which is false only for a connect that
+definitely failed. A refused connect still tells the workload that the port is closed, so it is a
+`::response` and a cap on connects counts it, and a rule that needs an open socket requires
+`output.connected: true`.
 
 For an HTTP request, the gateway records accepted request bytes and any received status when the
 upstream response completes, fails, or reaches its deadline. HTTP MCP calls record their outcome at
@@ -246,10 +252,11 @@ Dogwood's default, and a longer window refuses to load.
 ## Durable history
 
 Each box keeps one history file, `<box_dir>/private/dogwood.redb`, and a restart reuses it. See
-[history is durable per box](decisions.md#history-is-durable-per-box-and-has-no-rewind). That's what
-stops a restart from resetting a budget. The history follows these rules:
+[history is durable per box](decisions.md#history-is-durable-per-box-and-has-no-rewind). A restart
+recovers the last persisted history; a crash can lose newer events, allowing requests that would otherwise exceed a limit.
+The history follows these rules:
 
-- Opening the engine recovers the history in full, or the run fails. The box never falls back to an
+- Opening the engine recovers the persisted history in full, or the run fails. The box never falls back to an
   empty history. A damaged file refuses the next run and is left as it was found. The run also
   refuses when the box's record says it has run before but the history is missing or empty, and when
   a history exists but the record says the box has never run.
@@ -285,6 +292,49 @@ History is not an audit record and has no tamper evidence. It cannot be rewound 
 The operation and its recorded outcome do not commit together. If the process stops between them,
 the history omits that outcome and a `::response` count is too low.
 
+### Dogwood upgrades
+
+Box pins the Dogwood language and local engine packages to 1.1.2. The adapter marks new history
+with Box-owned compatibility generation `1` under `box.dogwood.history-generation`. The generation
+identifies compatible saved policies and activity, independently of the package versions. Change it
+only when recovery or policy/state identity changes make existing history incompatible. Compatible
+package upgrades retain the generation. The adapter refuses previously used history without a
+supported generation before recovery or policy reconciliation. The workload does not start.
+
+The operator can keep the old box directory and select a new directory for the new build. The
+new directory has no earlier activity, so counts reset and history-based prerequisites must be
+satisfied again. Box does not erase or convert the old directory's history. See
+[start with fresh history](../user/policy.md#start-with-fresh-history-after-a-dogwood-upgrade).
+
+*Figure: the Box policy adapter uses Dogwood 1.1.2 in a new box directory. The old history stays
+with the old directory. Box batches history writes.*
+
+![Before the upgrade, the Box policy adapter uses dogwood-language and dogwood-local-engine 1.0.0. After the upgrade, it uses both packages at 1.1.2 and dogwood-language depends on dogwood-syntax 1.1.2. The new box directory starts with fresh history; the old history remains separate. Cedar and redb versions remain fixed. Box batches history writes.](images/dogwood-upgrade.png)
+
+[Editable figure](images/dogwood-upgrade.drawio)
+
+<a id="experimental-periodic-persistence"></a>
+<a id="periodic-persistence-by-default"></a>
+### Periodic persistence
+
+Hosted Box selects periodic persistence and owns the timer that saves idle history.
+The [operator guide](../user/policy.md#history-persistence-and-process-crashes) describes
+the flush thresholds, the crash-recovery window, and migration from per-event builds.
+
+After successful startup, explicit hosted shutdown stops and joins event producers before stopping the timer and
+flushing the remaining history. A recorded timer failure stops the workload, and a final
+flush failure makes the run fail. If native monitoring cannot stop, Box reports the
+shutdown failure and stops the timer without claiming a completed final flush. The
+[policy persistence interface](../../crates/policy/README.md#experimental-idle-history-flushing)
+describes explicit timer shutdown, counters, and errors. The
+[hosted integration](../../crates/box/README.md#experimental-history-timer) describes producer
+shutdown and failure reporting.
+
+![Box's history timer periodically flushes history. Explicit shutdown stops and joins producers, stops the timer, then performs a final flush.](images/dogwood-idle-history-flush.png)
+
+The figure uses the former name “Experimental idle flush” for the timer that now runs in every Box build.
+Shutdown can wait for an upstream request or callback beyond the timer interval.
+
 ## What refuses to load
 
 An invalid policy stops the box. A `forbid` that never matches can appear to protect a resource
@@ -296,15 +346,19 @@ load](decisions.md#a-rule-that-cannot-fire-is-refused-at-load-and-an-uncertain-o
 refuses a rule that reads `context.input` under actions of more than one family, or under no action,
 because a field means what the action makes it mean. See [a rule that reads the input names one
 action family](decisions.md#a-rule-that-reads-the-input-names-one-action-family). It also refuses a
-temporal predicate on `mcp:call::error` or a per-tool `::error`, because an MCP call records only
-`::response`.
+rule whose action list names actions of more than one action type, such as a `Box::Action` beside an
+MCP tool's action or the actions of two servers, whether or not it reads the input: Cedar refuses a set
+of mixed types, so the rule would stay pending until discovery finishes and then be dropped, and its
+other arms would go unenforced. It also
+refuses a temporal predicate on `mcp:call::error` or a per-tool `::error`, because an MCP call records only
+`::response`, and one on `net:connect::error`, because a connect records only `::response`.
 
 The `run` verb validates the policy before it writes any box state. A box with no local MCP server
-validates against the complete action schema, and that check accepts and refuses exactly what the
-later load does, so a policy that passes it loads at the next run.
+validates against the complete action schema. Passing this check confirms the policy text;
+opening or recovering saved history can still prevent startup.
 
 A box with a local MCP server can finish the check only after the server reports its tools. Up
-front, `run` checks syntax, macro expansion, provider use, MCP `::error` predicates, and the action
+front, `run` checks syntax, macro expansion, provider use, MCP and connect `::error` predicates, and the action
 family of each rule that reads `context.input`. The per-tool actions don't exist until a server
 reports its tools, so `run` stages each server's schema as it arrives and validates the whole policy
 once more when every server has reported. Until then a tool call for that server is denied without
@@ -326,7 +380,8 @@ as ``did you mean `path`?``.
 
 A policy that validates can still fail to run, because opening the history has its own refusals;
 [durable history](#durable-history) lists them. Before a workload starts, Box also refuses
-configured tool programs that overlap with direct writable grants. On macOS and Linux, a command
+configured tool programs, and programs of declared secret sources, that overlap with direct
+writable grants. On macOS and Linux, a command
 with multiple hard links can remain writable by the operator. Box first requires a complete scan
 of every process's declared writable directories. The scan includes subdirectories excluded by
 `deny` and refuses startup if it finds another name for the command.
@@ -344,7 +399,9 @@ The inert-rule check sorts each rule into one of three classes:
 
 - Box refuses rules it can prove are inert. These include undeclared actions or fields,
   `context.input.ip` under a network action, and path or host literals that cannot match any
-  reported path or destination host. It also refuses address literals that cannot match a pinned
+  reported path or destination host. Under `mcp:call` it refuses a `uri` literal that is not the
+  [normalized resource URI](mcp.md#policy-levels) a decision reads. It also refuses address
+  literals that cannot match a pinned
   destination or belong to the other address family, and `ip6` patterns with a dotted quad outside
   the `::ffff:` form. Two rules cannot share an `@id`. A cap written as a `permit` beside an
   unconditional `permit` for the same action is also refused, because it cannot narrow that permit.
@@ -355,13 +412,31 @@ The inert-rule check sorts each rule into one of three classes:
   make it match.
   The path checks include `cwd` on `shell:exec` and `shell:spawn`: an absolute literal below the
   operator's home must use `~/…` instead.
+  The home is judged under each name it has: as stated and as canonical. The macOS
+  `/System/Volumes/Data` firmlink adds a name on macOS only; see
+  [the operator home](../user/policy.md#a-literal-that-nothing-can-match).
+  The check reads a literal through a record or a set around both operands, and through
+  `contains`, `containsAny`, and `containsAll`. It also refuses, as an unsupported clause, a rule
+  that reads a `context.input` path, program, host, or resource `uri` attribute where it cannot read
+  the comparison, so such a read never loads as a rule that decides nothing. A literal in a temporal
+  pattern is not judged, and loads unchanged. A `uri` pattern is judged only by its leading text up
+  to the last `/` before the first wildcard, and only when Box can normalize that text, so a pattern
+  that is inert in a later segment loads. The one refusal of text Box cannot normalize is a space, a
+  control character, or a backslash in a pattern whose text before the first wildcard names the
+  scheme, which no completion removes.
 
   The `ip` refusal is a check of Box's own, ahead of strict validation, and prevents a rule from
   loading without effect. `net:connect` carries `ip4` and `ip6` and no `ip`, so `context.input has
   ip` is statically false; the validator then never typechecks the comparison behind that guard, and
   the rule would load and enforce nothing. The refusal names both replacements.
 - Box warns when a rule may be inert, such as a `program` literal written as a path, or a cap beside
-  a conditional `permit`.
+  a conditional `permit`. A `like` pattern that starts with `/` and can match the home or a path
+  under it, such as `/*` or `/home/*`, also warns, for a `permit` as for a `forbid`. It holds only in
+  the absolute spelling and a decision reports the home as `~/…`, but it still matches paths
+  outside the home, so it is not provably inert. The warning runs after every refusal, so a pattern
+  that is provably inert, such as one ending in `/`, is still refused. A rule that covers every home-relative form the pattern reaches, or leaves the home out in an
+  `unless` clause, does not warn. The exact forms are listed once, in
+  [the user page](../user/policy.md#a-literal-that-nothing-can-match).
 - The validator accepts two forms it cannot prove inert: a comparison between different enum types
   and a `has`-guarded read of `context.output` outside a `when temporal` clause.
 
@@ -385,7 +460,7 @@ has these limits:
 
 - Decisions serialize. Every decision waits for one disk sync and for the one lock, so requests in a
   burst wait for earlier decisions.
-- A temporal macro can lose its history. In Dogwood 1.0.0, a rule that calls a temporal macro such
+- A temporal macro can lose its history. In Dogwood 1.1.2, a rule that calls a temporal macro such
   as `count_within` loses its accumulated state when the text before the call changes, even by a
   comment. A rule written inline keeps its state. Nothing Box ships calls a macro.
 - A verdict is allow or deny. No rule can pause a request for human approval. See [there is no

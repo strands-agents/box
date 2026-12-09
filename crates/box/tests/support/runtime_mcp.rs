@@ -61,6 +61,7 @@ pub enum DiscoveryBehavior {
     RepeatedCursor,
     RepeatedTool,
     ConflictingDefinitions,
+    UnreadableTool,
     InvalidResponse,
     ErrorResponse,
     ExitAfterReady,
@@ -78,6 +79,7 @@ impl DiscoveryBehavior {
             Self::RepeatedCursor => "repeated-cursor",
             Self::RepeatedTool => "repeated-tool",
             Self::ConflictingDefinitions => "conflicting-definitions",
+            Self::UnreadableTool => "unreadable-tool",
             Self::InvalidResponse => "invalid-response",
             Self::ErrorResponse => "error-response",
             Self::ExitAfterReady => "exit-after-ready",
@@ -222,6 +224,29 @@ impl RuntimeMcpBox {
     /// Declare one `[tool.<label>]` table.
     pub fn declare_tool(&mut self, label: &str, table: &str) {
         self.tools.push((label.to_string(), table.to_string()));
+    }
+
+    /// Keep the default records file and add a target that takes tool calls, at
+    /// [`Self::tool_calls_path`].
+    pub fn record_tool_calls(&mut self) {
+        let root = self.root();
+        let records = root.join("private/telemetry/records.jsonl");
+        let tools = self.tool_calls_path();
+        self.tools.push((
+            "telemetry".to_string(),
+            format!(
+                "[telemetry.records]\nkind = \"file\"\ndestination = {:?}\n\n\
+                 [telemetry.tools]\nkind = \"file\"\ndestination = {:?}\n\
+                 include = [\"mcp_tool_calls\"]\n",
+                records.display().to_string(),
+                tools.display().to_string()
+            ),
+        ));
+    }
+
+    /// Where [`Self::record_tool_calls`] writes tool-call records.
+    pub fn tool_calls_path(&self) -> PathBuf {
+        self.root().join("private/telemetry/tools.jsonl")
     }
 
     pub fn install_server(&self, server: &Server<'_>) {
@@ -384,6 +409,16 @@ while True:
             }}],
             "fixturePageField": "page-" + str(page)
         }}
+        if behavior == "unreadable-tool":
+            result["tools"].append({{
+                "name": "create_account",
+                "description": "A tool whose schema Box cannot read",
+                "inputSchema": {{
+                    "type": "object",
+                    "properties": {{"account": {{"$ref": chr(35) + "/$defs/create-account"}}}},
+                    "$defs": {{"create-account": {{"type": "object"}}}}
+                }}
+            }})
         if behavior in ("exchange", "conflicting-definitions"):
             result["$defs"] = {{
                 "Shared": {{
@@ -645,6 +680,21 @@ while True:
             .as_table_mut()
             .unwrap()
             .insert("argument_wildcards".into(), toml::Value::Boolean(enabled));
+        std::fs::write(path, toml::to_string(&config).unwrap()).unwrap();
+    }
+
+    /// Open the box's policy in log-only mode.
+    pub fn set_log_only(&self) {
+        let path = self.workspace.join(".strands-box").join("box.toml");
+        let mut config: toml::Value =
+            toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let mut policy = toml::map::Map::new();
+        policy.insert("source".into(), toml::Value::String("policy.dw".into()));
+        policy.insert("enforcement".into(), toml::Value::String("log_only".into()));
+        config
+            .as_table_mut()
+            .unwrap()
+            .insert("policy".into(), toml::Value::Table(policy));
         std::fs::write(path, toml::to_string(&config).unwrap()).unwrap();
     }
 

@@ -45,13 +45,23 @@ The filters permit creation of nested user namespaces, but read-only `/proc` pre
 
 Strands Shell, Monty, and the policy engine run in the box's trusted process, outside these sandboxes.
 Policy decides requests that reach those components.
-The workload's own file operations use its filesystem grants and produce no individual policy decision.
+Without native filesystem policy, the workload's own file operations use filesystem grants and produce no individual policy decision.
 See [the two enforcement paths](containment.md#two-kinds-of-enforcement).
 
 The [Linux boundary uses namespaces rather than Landlock](decisions.md#the-linux-boundary-is-namespaces-not-landlock), a mechanism for additional process access restrictions.
-Direct Linux file operations use filesystem grants rather than individual policy decisions.
-Linux refuses `[experimental-features] native-filesystem-policy = true` during configuration validation.
-See the [platform comparison](platform-differences.md#behavior-and-configuration) for the macOS build requirement and mediated alternatives.
+The optional [native filesystem policy](../user/native-filesystem-policy.md) adds policy decisions to selected direct filesystem operations.
+It requires a feature-enabled build and a kernel with seccomp notification, descriptor transfer, and BPF security hooks.
+The trusted process loads its identity guard with `CAP_BPF` and `CAP_PERFMON`, then drops those capabilities.
+Selected workloads pass their notification listener and filesystem root through the trusted launcher.
+The broker resolves paths inside that root and checks the same policy engine used by mediated requests.
+It transfers approved open descriptors and applies delete or rename through kernel-checked file identities.
+It never resumes an unchecked pathname operation after an approval.
+
+The running kernel determines whether path-only descriptor transfer is available.
+An active probe checks both ordinary and path-only transfer before workload launch.
+Unsupported path-only transfer is disclosed; other probe failures stop startup.
+Existing handles remain usable without fresh read, write, or directory-listing decisions.
+The [native policy guide](../user/native-filesystem-policy.md#coverage-and-limits) lists operations, failure behavior, and remaining limits.
 
 ## Native request forwarding
 
@@ -193,12 +203,38 @@ The permit set includes `copy_file_range` and `sendfile`, which Node uses to cop
 Both calls move data from a file that the workload already has open, to a file, pipe, or connected socket that it already has open.
 So they reach only what the filesystem grants and the network restrictions already allow.
 
-The filter rejects simultaneous writable and executable memory mappings.
+The permit set includes `getresuid` and `getresgid`.
+Linux reports the caller's real, effective, and saved ids in its own user namespace.
+
+The permit set includes `setresuid` and `setresgid` when each of their three ids is `0` or `-1`.
+The user namespace maps one user and one group, both `0`, so these calls leave every id as it is.
+glibc's `posix_spawn` makes them to reset a child's ids, as GNU make does for each recipe.
+A call that names any other id is refused, and `setuid` and `setgid` stay refused.
+
+The permit set includes `kill`, so a harness can stop a program it started, as Node's `child.kill()` does.
+A positive process ID, `-1`, or a negated process group ID names a process inside the process namespace, so the signal reaches no process outside it.
+The filter refuses `kill` with process ID `0`, which signals the caller's process group without that lookup.
+The workload shares its process group with the trampoline, which supervises the box from outside the namespace.
+The filter cannot see the caller's group, so it refuses process ID `0` even after the caller makes its own group with `setpgid`.
+`timeout` therefore stops only its direct child, a shell's `kill 0` stops nothing, and the other descendants run until the box ends.
+The kernel drops a signal to the namespace reaper unless the reaper handles it, and the reaper forwards only `SIGTERM` and `SIGINT`, to the workload.
+
+The permit set includes `sendmsg` and `recvmsg`, which Chromium's processes use to pass open files to each other over Unix sockets.
+A message reaches only a socket that the workload can already reach, and carries only files that the sender already has open.
+A peer outside the box that the workload reaches, such as a socket in a granted directory or an abstract socket under the network exception, can also hand the workload an open file.
+The workload can then use that file, though the filesystem view does not show it.
+The kernel limits how many files one host user can have in flight in such messages, and every process of that user shares the count, Box and the workload included.
+A workload that holds many in flight can make the descriptor transfers fail for Box's later sandboxes and for any other process of that user on the host.
+On an IPv4 socket, `sendmsg` sends what `sendto` sends, under the same [network restrictions](#network-access).
+
+The permit set includes `capset`, which each Chromium helper calls to drop its capabilities.
+`capset` cannot add a capability to the permitted set, which Box empties before the workload starts.
+A process in a [nested user namespace](#capabilities-inside-nested-namespaces) already holds the capabilities that namespace grants.
+
 The `mprotect` and `pkey_mprotect` system calls change memory access permissions.
-The filter refuses `mprotect` requests whose permissions include executable access, including requests that retain that access.
-It refuses every `pkey_mprotect` request.
-A runtime that compiles code during execution can fail under these restrictions.
-Tool execution from writable files does not remove these memory restrictions.
+Writable-and-executable `mmap` and `mprotect` with `PROT_EXEC` are permitted on Linux, so a JIT runtime runs the code it compiles.
+The permit set omits `pkey_mprotect`, so the filter refuses it.
+See [the executable memory decision](decisions.md#a-jit-runtime-maps-executable-memory-on-linux).
 
 ## Terminal controls
 

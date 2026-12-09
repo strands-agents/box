@@ -3,7 +3,9 @@
 use std::borrow::Borrow;
 use std::collections::BTreeMap;
 
-use super::format::{GrammarFile, OperandSpec, OptionSpec, ShellActionSpec, ValueSpec, WhenSpec};
+use super::format::{
+    CaseSpec, GrammarFile, OperandSpec, OptionSpec, ShellActionSpec, ValueSpec, WhenSpec,
+};
 use super::shell_grammar::ShellGrammar;
 use super::{GrammarRefusal, OptionFault, Place};
 use crate::schema::cedar_identifier;
@@ -67,6 +69,7 @@ pub(crate) struct ShellAction {
     pub(super) adds: Vec<EffectName>,
     pub(super) options: BTreeMap<String, ShellOption>,
     pub(super) operands: BTreeMap<String, Operand>,
+    pub(super) options_first: bool,
 }
 
 /// One option of a shell action or of `[global]`.
@@ -77,6 +80,7 @@ pub(crate) struct ShellOption {
     pub(super) value: OptionValue,
     pub(super) repeated: bool,
     pub(super) anywhere: bool,
+    pub(super) overrides: bool,
     pub(super) effects: EffectChanges,
 }
 
@@ -94,26 +98,81 @@ pub(crate) enum OptionValue {
     None,
     Required,
     Optional,
+    OptionalNext,
+    Boolean,
     Many,
+}
+
+impl OptionValue {
+    /// Whether the option records a Bool and not the words it takes.
+    pub(crate) fn is_flag(self) -> bool {
+        matches!(self, Self::None | Self::Boolean)
+    }
 }
 
 /// The patterns an option or operand value is like, and the declared effects it adds or removes.
 #[cfg_attr(test, derive(PartialEq))]
 #[derive(Debug, Clone, Default)]
 pub(crate) struct EffectChanges {
-    pub(super) like: Vec<String>,
+    pub(super) patterns: Patterns,
+    pub(super) case: LetterCase,
     pub(super) adds: Vec<EffectName>,
     pub(super) removes: Vec<EffectName>,
-    pub(super) when: Vec<WhenChanges>,
+    pub(super) when: Vec<When>,
 }
 
-/// The effects one `when` entry adds or removes when a value is like its patterns.
+/// The effects one `when` entry adds or removes when a value matches its patterns.
 #[cfg_attr(test, derive(PartialEq))]
 #[derive(Debug, Clone)]
 pub(crate) struct WhenChanges {
-    pub(super) like: Vec<String>,
+    pub(super) patterns: Patterns,
     pub(super) adds: Vec<EffectName>,
     pub(super) removes: Vec<EffectName>,
+}
+
+/// What one `when` entry does when a value matches its patterns.
+#[cfg_attr(test, derive(PartialEq))]
+#[derive(Debug, Clone)]
+pub(crate) enum When {
+    Effects(WhenChanges),
+    /// Makes the line `unmodeled`. It keeps its own `case`, so an action option that overrides a
+    /// global option matches the global's entry as the global does.
+    Unmodeled {
+        patterns: Patterns,
+        case: LetterCase,
+    },
+}
+
+impl When {
+    /// The patterns that a value must match for this entry to apply.
+    pub(super) fn patterns(&self) -> &Patterns {
+        match self {
+            Self::Effects(changes) => &changes.patterns,
+            Self::Unmodeled { patterns, .. } => patterns,
+        }
+    }
+}
+
+/// A value matches when it is like a `like` pattern, or `like` is empty, and like no `not_like` pattern.
+#[cfg_attr(test, derive(PartialEq))]
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Patterns {
+    pub(super) like: Vec<String>,
+    pub(super) not_like: Vec<String>,
+}
+
+/// Whether patterns compare letters exactly, or after ASCII lowercasing of both sides.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum LetterCase {
+    #[default]
+    Sensitive,
+    Insensitive,
+}
+
+impl Patterns {
+    pub(super) fn is_empty(&self) -> bool {
+        self.like.is_empty() && self.not_like.is_empty()
+    }
 }
 
 impl Grammar {
@@ -253,6 +312,7 @@ impl ShellAction {
             adds,
             options,
             operands,
+            options_first: spec.options_first,
         })
     }
 }
@@ -280,27 +340,43 @@ impl ShellOption {
             ValueSpec::None => OptionValue::None,
             ValueSpec::Required => OptionValue::Required,
             ValueSpec::Optional => OptionValue::Optional,
+            ValueSpec::OptionalNext => OptionValue::OptionalNext,
+            ValueSpec::Boolean => OptionValue::Boolean,
             ValueSpec::Many => OptionValue::Many,
         };
-        if value == OptionValue::None && (!spec.like.is_empty() || !spec.when.is_empty()) {
+        if value.is_flag()
+            && (!spec.like.is_empty()
+                || !spec.not_like.is_empty()
+                || !spec.when.is_empty()
+                || spec.case.is_some())
+        {
             return refuse(OptionFault::PatternWithoutValue);
         }
-        if value == OptionValue::None && spec.repeated {
+        if value.is_flag() && spec.repeated {
             return refuse(OptionFault::RepeatedWithoutValue);
         }
         if spec.anywhere && !global {
             return refuse(OptionFault::AnywhereOnAction);
+        }
+        if spec.overrides && global {
+            return refuse(OptionFault::OverridesOnGlobal);
         }
         Ok(Self {
             flags: spec.flag,
             value,
             repeated: spec.repeated,
             anywhere: spec.anywhere,
+            overrides: spec.overrides,
             effects: EffectChanges::read(
                 place,
-                spec.like,
-                spec.adds,
-                spec.removes,
+                WhenSpec {
+                    like: spec.like,
+                    not_like: spec.not_like,
+                    adds: spec.adds,
+                    removes: spec.removes,
+                    unmodeled: false,
+                },
+                spec.case,
                 spec.when,
                 effects,
             )?,
@@ -318,9 +394,14 @@ impl Operand {
             rest: spec.rest,
             effects: EffectChanges::read(
                 place,
-                spec.like,
-                spec.adds,
-                spec.removes,
+                WhenSpec {
+                    like: spec.like,
+                    not_like: spec.not_like,
+                    adds: spec.adds,
+                    removes: spec.removes,
+                    unmodeled: false,
+                },
+                spec.case,
                 spec.when,
                 effects,
             )?,
@@ -331,42 +412,119 @@ impl Operand {
 impl EffectChanges {
     fn read(
         place: &Place,
-        like: Vec<String>,
-        adds: Vec<String>,
-        removes: Vec<String>,
+        entry: WhenSpec,
+        case: Option<CaseSpec>,
         when: Vec<WhenSpec>,
         effects: &BTreeMap<EffectName, String>,
     ) -> Result<Self, GrammarRefusal> {
-        let adds = declared(place, adds, effects)?;
-        let removes = declared(place, removes, effects)?;
+        let own = WhenChanges::read(place, entry, effects)?;
+        let letter_case = match case {
+            None | Some(CaseSpec::Sensitive) => LetterCase::Sensitive,
+            Some(CaseSpec::Insensitive) => LetterCase::Insensitive,
+        };
         let when = when
             .into_iter()
             .map(|entry| {
-                Ok(WhenChanges {
-                    like: entry.like,
-                    adds: declared(place, entry.adds, effects)?,
-                    removes: declared(place, entry.removes, effects)?,
+                let unmodeled = entry.unmodeled;
+                if unmodeled && (!entry.adds.is_empty() || !entry.removes.is_empty()) {
+                    return Err(GrammarRefusal::UnmodeledWithEffects {
+                        place: place.clone(),
+                    });
+                }
+                let entry = WhenChanges::read(place, entry, effects)?;
+                if entry.patterns.is_empty() {
+                    return Err(GrammarRefusal::WhenWithoutPattern {
+                        place: place.clone(),
+                    });
+                }
+                Ok(if unmodeled {
+                    When::Unmodeled {
+                        patterns: entry.patterns,
+                        case: letter_case,
+                    }
+                } else {
+                    When::Effects(entry)
                 })
             })
-            .collect::<Result<_, GrammarRefusal>>()?;
+            .collect::<Result<Vec<_>, GrammarRefusal>>()?;
+        if case.is_some() && own.patterns.is_empty() && when.is_empty() {
+            return Err(GrammarRefusal::CaseWithoutPattern {
+                place: place.clone(),
+            });
+        }
         Ok(Self {
-            like,
-            adds,
-            removes,
+            patterns: own.patterns,
+            case: letter_case,
+            adds: own.adds,
+            removes: own.removes,
             when,
         })
     }
 }
 
-/// Whether `word` is a command word: lowercase ASCII letters, digits, and `-`, not first a `-`.
+impl WhenChanges {
+    fn read(
+        place: &Place,
+        entry: WhenSpec,
+        effects: &BTreeMap<EffectName, String>,
+    ) -> Result<Self, GrammarRefusal> {
+        if !entry.not_like.is_empty() && !entry.removes.is_empty() {
+            return Err(GrammarRefusal::NegatedRemoval {
+                place: place.clone(),
+            });
+        }
+        if let Some(pattern) = entry.not_like.iter().find(|pattern| has_wildcard(pattern)) {
+            return Err(GrammarRefusal::WildcardNotLike {
+                place: place.clone(),
+                pattern: pattern.clone(),
+            });
+        }
+        Ok(Self {
+            patterns: Patterns {
+                like: entry.like,
+                not_like: entry.not_like,
+            },
+            adds: declared(place, entry.adds, effects)?,
+            removes: declared(place, entry.removes, effects)?,
+        })
+    }
+}
+
+/// Whether `pattern` holds a `*` that is not escaped as `\*`.
+fn has_wildcard(pattern: &str) -> bool {
+    let mut characters = pattern.chars().peekable();
+    while let Some(character) = characters.next() {
+        match character {
+            '\\' if characters.peek() == Some(&'*') => {
+                characters.next();
+            }
+            '*' => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether `word` is a command word: spelled like one, and not all uppercase.
 pub(super) fn command_word(word: &str) -> bool {
-    let mut characters = word.chars();
+    spelled_like_a_command_word(word) && !all_uppercase(word)
+}
+
+/// Whether `word` is one optional `+`, then `[A-Za-z0-9][A-Za-z0-9_-]*`.
+pub(super) fn spelled_like_a_command_word(word: &str) -> bool {
+    let mut characters = word.strip_prefix('+').unwrap_or(word).chars();
     characters
         .next()
-        .is_some_and(|first| first.is_ascii_lowercase() || first.is_ascii_digit())
+        .is_some_and(|first| first.is_ascii_alphanumeric())
         && characters.all(|character| {
-            character.is_ascii_lowercase() || character.is_ascii_digit() || character == '-'
+            character.is_ascii_alphanumeric() || character == '-' || character == '_'
         })
+}
+
+/// Whether `word` has an uppercase letter and no lowercase letter, as `FILE` does.
+pub(super) fn all_uppercase(word: &str) -> bool {
+    word.chars().any(|character| character.is_ascii_uppercase())
+        && !word.chars().any(|character| character.is_ascii_lowercase())
 }
 
 /// Whether a command line can give `flag`: `--` and a name with no `=`, or `-` and one character.
@@ -447,12 +605,44 @@ mod tests {
             .collect()
     }
 
+    fn patterns(like: &[&str], not_like: &[&str]) -> Patterns {
+        Patterns {
+            like: strings(like),
+            not_like: strings(not_like),
+        }
+    }
+
     fn changes(like: &[&str], adds: &[&str], removes: &[&str]) -> EffectChanges {
         EffectChanges {
-            like: strings(like),
+            patterns: patterns(like, &[]),
+            case: LetterCase::Sensitive,
             adds: effects(adds),
             removes: effects(removes),
             when: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_command_word_is_literal_and_may_start_with_one_plus() {
+        for word in [
+            "push",
+            "payment_intents",
+            "test_helpers",
+            "emptyTrash",
+            "batchUpdate",
+            "Xy",
+            "3d",
+            "3D_x",
+            "+send",
+            "+Send_2-x",
+        ] {
+            assert!(command_word(word), "{word:?} is a command word");
+        }
+        for word in [
+            "", "+", "++send", "+-send", "+_send", "-send", "_send", "send+", "a.b", "a/b", "é",
+            "<send>", "+<send>", "X", "FILE", "DEP_ID", "+SEND", "3D",
+        ] {
+            assert!(!command_word(word), "{word:?} is not a command word");
         }
     }
 
@@ -479,29 +669,42 @@ aliases = ["send"]
 adds = ["network"]
 options.lease = { flag = ["--force-with-lease"], value = "optional", like = ["*:*", "*"], when = [{ like = "*", adds = ["force_push"], removes = ["network"] }] }
 options.dry_run = { flag = ["-n", "--dry-run"], removes = ["force_push"] }
-operands.refspec = { like = "+*", adds = ["force_push"], removes = ["network"], when = [{ like = ["a", "b"] }], rest = true }
+operands.refspec = { like = "+*", adds = ["force_push"], removes = ["network"], case = "insensitive", when = [{ like = ["a", "b"] }, { not_like = "c", adds = ["network"] }, { like = "-*", unmodeled = true }], rest = true }
 "#;
         let option = |flags: &[&str], value, repeated, anywhere, effects| ShellOption {
             flags: strings(flags),
             value,
             repeated,
             anywhere,
+            overrides: false,
             effects,
         };
         let lease = EffectChanges {
-            when: vec![WhenChanges {
-                like: strings(&["*"]),
+            when: vec![When::Effects(WhenChanges {
+                patterns: patterns(&["*"], &[]),
                 adds: effects(&["force_push"]),
                 removes: effects(&["network"]),
-            }],
+            })],
             ..changes(&["*:*", "*"], &[], &[])
         };
         let refspec = EffectChanges {
-            when: vec![WhenChanges {
-                like: strings(&["a", "b"]),
-                adds: Vec::new(),
-                removes: Vec::new(),
-            }],
+            case: LetterCase::Insensitive,
+            when: vec![
+                When::Effects(WhenChanges {
+                    patterns: patterns(&["a", "b"], &[]),
+                    adds: Vec::new(),
+                    removes: Vec::new(),
+                }),
+                When::Effects(WhenChanges {
+                    patterns: patterns(&[], &["c"]),
+                    adds: effects(&["network"]),
+                    removes: Vec::new(),
+                }),
+                When::Unmodeled {
+                    patterns: patterns(&["-*"], &[]),
+                    case: LetterCase::Insensitive,
+                },
+            ],
             ..changes(&["+*"], &["force_push"], &["network"])
         };
         let global_options = BTreeMap::from([
@@ -561,6 +764,7 @@ operands.refspec = { like = "+*", adds = ["force_push"], removes = ["network"], 
                         effects: refspec,
                     },
                 )]),
+                options_first: false,
             },
         )]);
         let grammar = ShellGrammar::compile("git", &global_options, &actions)

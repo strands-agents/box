@@ -57,6 +57,9 @@ pub(super) struct ShellSpec {
     /// The most stdin one Shell Program receives.
     pub(super) max_stdin: usize,
     pub(super) max_output: usize,
+    /// Whether a bare `python3` or `python` runs Monty. `false` installs no Monty runner, so both
+    /// names resolve like any other program: a declared tool, or the host's `PATH`.
+    pub(super) monty: bool,
     /// The Shell's own bound on one submitted Shell call.
     pub(super) command_timeout: Option<Duration>,
     /// The broker's backstop deadline on one Call, distinct from `command_timeout`. The Shell's own
@@ -153,12 +156,14 @@ impl ShellSpec {
         );
         verify_direct_binds(&backend, &self.reach.shell_binds())?;
         let correlation = recorder.request_context();
-        let mut kernel = ShellKernel::over(backend, interceptor)
-            .programs(Arc::clone(&self.host_programs))
-            .python(
+        let mut kernel =
+            ShellKernel::over(backend, interceptor).programs(Arc::clone(&self.host_programs));
+        if self.monty {
+            kernel = kernel.python(
                 self.max_output,
                 self.script_interpreter(correlation.clone()),
             );
+        }
         // With no gateway the network stays off: a fail-closed refusal, never a direct dial.
         if let Some(egress) = &self.egress {
             super::kernel::verify_gateway_ca(egress)?;
@@ -457,20 +462,18 @@ fn fs_action(operation: FsOperation) -> &'static str {
         | FsOperation::Exec => r#"Box::Action::"fs:read""#,
         FsOperation::WriteContent { .. }
         | FsOperation::CreateDir
-        | FsOperation::SetPermissions { .. } => r#"Box::Action::"fs:write""#,
+        | FsOperation::SetPermissions { .. }
+        | FsOperation::SetTimes => r#"Box::Action::"fs:write""#,
         FsOperation::RemoveFile | FsOperation::RemoveDir => r#"Box::Action::"fs:delete""#,
         _ => r#"Box::Action::"fs:other""#,
     }
 }
 
 fn reported_path(path: &str, home: Option<&Path>) -> String {
-    let Some(home) = home else {
-        return path.to_string();
-    };
-    match Path::new(path).strip_prefix(home) {
-        Ok(relative) if relative.as_os_str().is_empty() => "~".to_string(),
-        Ok(relative) => format!("~/{}", relative.display()),
-        Err(_) => path.to_string(),
+    // The policy crate spells the path, so the record names what the rule saw.
+    match home {
+        Some(home) => policy::reported_under(Path::new(path), home),
+        None => path.to_string(),
     }
 }
 
@@ -842,6 +845,7 @@ mod tests {
             FsOperation::RemoveDir,
             FsOperation::CreateDir,
             FsOperation::SetPermissions { mode: 0o644 },
+            FsOperation::SetTimes,
             FsOperation::ChangeDir,
             FsOperation::ReadLink,
         ] {
@@ -1176,7 +1180,7 @@ mod tests {
             .expect("this box's private directory");
         std::fs::write(&refused, "secret").expect("the refused file");
         let reach = Arc::new(crate::test_support::with_operator_home(&shared, || {
-            Reach::over_box(&home, Some(&shared), Some(&shared), &box_root, &[])
+            Reach::over_box(&home, Some(&shared), Some(&shared), &box_root, &[], &[])
                 .expect("the reachable set is usable")
         }));
         let policy = Arc::new(
@@ -1249,7 +1253,7 @@ mod tests {
         let checked = shared.join("checked.txt");
         std::fs::write(&checked, "checked").expect("the checked file");
         let reach = Arc::new(crate::test_support::with_operator_home(&shared, || {
-            Reach::over_box(&shared, Some(&shared), Some(&shared), &box_root, &[])
+            Reach::over_box(&shared, Some(&shared), Some(&shared), &box_root, &[], &[])
                 .expect("the reachable set is usable")
         }));
         let policy = Arc::new(open_policy(vec![Policy {
@@ -1320,7 +1324,7 @@ mod tests {
     /// A floor over `shared` whose read of `~/gated.txt` needs an earlier `operation` response.
     fn precondition_floor(shared: &Path, box_root: &Path, operation: &str) -> ReachFloor {
         let reach = Arc::new(crate::test_support::with_operator_home(shared, || {
-            Reach::over_box(shared, Some(shared), Some(shared), box_root, &[])
+            Reach::over_box(shared, Some(shared), Some(shared), box_root, &[], &[])
                 .expect("the reachable set is usable")
         }));
         let policy = Arc::new(open_policy(vec![Policy {
@@ -1444,8 +1448,15 @@ mod tests {
         std::fs::create_dir_all(box_root.join("bin")).expect("the box directory's bin");
         std::fs::write(box_root.join("bin/tool"), "#!/bin/sh\n").expect("a planted candidate");
         let reach = Arc::new(crate::test_support::with_operator_home(&shared, || {
-            Reach::over_box(&shared, Some(&shared), Some(&workspace), &box_root, &[])
-                .expect("the reachable set is usable")
+            Reach::over_box(
+                &shared,
+                Some(&shared),
+                Some(&workspace),
+                &box_root,
+                &[],
+                &[],
+            )
+            .expect("the reachable set is usable")
         }));
         let permit = format!(
             r#"@id("workspace") permit(principal, action == Box::Action::"fs:read", resource)
@@ -1512,6 +1523,7 @@ mod tests {
                 Some(&workspace),
                 &box_root,
                 &sources,
+                &[],
             )
             .expect("the reachable set is usable")
         }));
@@ -1537,6 +1549,7 @@ mod tests {
                 },
             ),
             (directory.as_str(), box_shell::FsOperation::RemoveDir),
+            (policy.as_str(), box_shell::FsOperation::SetTimes),
             (
                 policy.as_str(),
                 box_shell::FsOperation::WriteContent {

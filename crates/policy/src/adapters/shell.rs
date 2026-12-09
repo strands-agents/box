@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::io;
-use std::io::Write as _;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -193,6 +192,9 @@ fn fs_operation(operation: KernelFsOperation) -> FsOperation {
         KernelFsOperation::RemoveDir => FsOperation::RemoveDir,
         KernelFsOperation::CreateDir => FsOperation::CreateDir,
         KernelFsOperation::SetPermissions { .. } => FsOperation::SetPermissions,
+        // A time change is decided as a write, so a rule that permits writing a file permits
+        // touching it, and the authored vocabulary has no separate operation for it.
+        KernelFsOperation::SetTimes => FsOperation::WriteContent,
         KernelFsOperation::ChangeDir => FsOperation::ChangeDir,
         KernelFsOperation::ReadLink => FsOperation::ReadLink,
         _ => FsOperation::Other,
@@ -427,7 +429,7 @@ impl EffectInterceptor for ShellPolicyInterceptor {
                         .map_err(|decision| denied(&decision))
                 };
                 // Stop at the first refusal. Each recorded outcome keeps its own leg's token.
-                authorize(&Request::Fs {
+                let source_move_id = authorize(&Request::Fs {
                     path: &source,
                     operation: pair_operation,
                 })?;
@@ -450,6 +452,7 @@ impl EffectInterceptor for ShellPolicyInterceptor {
                 })?;
                 return Ok(self.permit(Admitted::FilesystemPair {
                     request_id,
+                    source_move_id,
                     source_read_id,
                     removal_id,
                     source_read_path: matches!(operation, FsPairOperation::Rename { .. })
@@ -519,9 +522,11 @@ enum Admitted {
         path: String,
         operation: FsOperation,
     },
-    /// One filesystem pair whose rename source also needs a read response in history.
+    /// One filesystem pair whose rename source also owes its read outcome, and its move outcome
+    /// when the rename fails.
     FilesystemPair {
         request_id: RequestId,
+        source_move_id: RequestId,
         source_read_id: RequestId,
         removal_id: Option<RequestId>,
         source_read_path: Option<String>,
@@ -694,6 +699,7 @@ impl PolicyEffectPermit {
             } => self.record_fs_outcome(&request_id, &path, operation, result),
             Admitted::FilesystemPair {
                 request_id,
+                source_move_id,
                 source_read_id,
                 removal_id,
                 source_read_path,
@@ -702,7 +708,6 @@ impl PolicyEffectPermit {
                 operation,
             } => source_read_path
                 .as_ref()
-                .filter(|_| result.response_result().is_some())
                 .map_or(Ok(()), |source_read_path| {
                     self.record_fs_outcome(
                         &source_read_id,
@@ -710,6 +715,17 @@ impl PolicyEffectPermit {
                         FsOperation::ReadContent,
                         result,
                     )
+                })
+                // **A failed rename records `::error` against the source's move as well.** A
+                // completed rename reports one move, on the destination, so the source move
+                // stays request-only on success, as in the native broker.
+                .and_then(|()| {
+                    source_read_path
+                        .as_ref()
+                        .filter(|_| result.response_result().is_none())
+                        .map_or(Ok(()), |source_path| {
+                            self.record_fs_outcome(&source_move_id, source_path, operation, result)
+                        })
                 })
                 .and_then(|()| {
                     destination_removal
@@ -725,10 +741,7 @@ impl PolicyEffectPermit {
         };
 
         if recorded.is_err() {
-            let _ = writeln!(
-                io::stderr().lock(),
-                "strands-box: warning: policy outcome recording was not confirmed"
-            );
+            diagnostics::diag!(P0301, "policy outcome recording was not confirmed");
         }
         Ok(())
     }
@@ -878,6 +891,61 @@ mod tests {
             events[4..].iter().all(|event| id(event) != id(&events[0])),
             "the source mutation remains request-only"
         );
+    }
+
+    /// A failed rename records `::error` against the source's read and move legs as well as the
+    /// destination's, and a completed rename leaves the source move request-only, so a tripwire
+    /// counting failed probes of a source sees an `mv` and a count of moves sees one.
+    #[tokio::test]
+    async fn a_failed_rename_records_its_errors_against_the_source_and_a_completed_one_does_not() {
+        use crate::adapters::correlation_tests::events;
+        for (result, kind) in [
+            (EffectResult::Completed, "response"),
+            (EffectResult::Failed(io::ErrorKind::NotFound), "error"),
+        ] {
+            let fixture = interceptor(
+                r#"
+                permit(principal, action == Box::Action::"fs:read", resource);
+                permit(principal, action == Box::Action::"fs:move", resource);
+            "#,
+            );
+            let path = fixture._history.path().join("dogwood.redb");
+            let permit = fixture
+                .intercept(&EffectAttempt::FilesystemPair {
+                    from: "/work/source",
+                    to: "/work/target",
+                    operation: FsPairOperation::Rename {
+                        destination_exists: false,
+                        destination_is_dir: false,
+                    },
+                })
+                .await
+                .expect("all three rename legs admitted");
+            permit
+                .record_outcome(EffectOutcome::Kernel(result))
+                .await
+                .expect("rename records");
+            drop(fixture.interceptor);
+            let outcomes: Vec<(String, String, String)> = events(&path)
+                .into_iter()
+                .filter(|event| event.kind() != "request")
+                .map(|event| {
+                    let path = match event.field_path(&["input".to_string(), "path".to_string()]) {
+                        Some(dogwood_language::Value::String(path)) => path.to_string(),
+                        other => panic!("an outcome names its path: {other:?}"),
+                    };
+                    (event.kind().to_string(), event.action().to_string(), path)
+                })
+                .collect();
+            let expected =
+                |action: &str, path: &str| (kind.to_string(), action.to_string(), path.to_string());
+            let mut want = vec![expected("fs:read", "/work/source")];
+            if kind == "error" {
+                want.push(expected("fs:move", "/work/source"));
+            }
+            want.push(expected("fs:move", "/work/target"));
+            assert_eq!(outcomes, want, "{result:?}");
+        }
     }
 
     /// **A home-relative `program_path` rule decides a spawn under the home**, so `shell:spawn`
@@ -2037,11 +2105,12 @@ mod tests {
         ));
         let warnings: Vec<&str> = stderr
             .lines()
-            .filter(|line| line.contains("strands-box: warning"))
+            // The adapters' only warning; every other policy line is the engine's own.
+            .filter(|line| line.contains("policy outcome recording was not confirmed"))
             .collect();
         assert_eq!(
             warnings,
-            vec!["strands-box: warning: policy outcome recording was not confirmed"],
+            vec!["policy: warning[P0301]: policy outcome recording was not confirmed"],
             "{stderr}"
         );
         assert!(!stderr.contains("printf"), "{stderr}");

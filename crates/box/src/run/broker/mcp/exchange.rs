@@ -23,7 +23,7 @@ use super::server::{
     MCP_BROKER_IO_TIMEOUT, MCP_DISCOVERY_RESPONSE_TIMEOUT, RunningMcpServer, read_server_frame,
     validate_initialize_result,
 };
-use crate::run::telemetry::{DecisionRecorder, EffectiveDecision};
+use crate::run::telemetry::{DecisionRecorder, EffectiveDecision, McpToolCallRecord};
 
 mod protocol_2026_07_28;
 
@@ -105,6 +105,8 @@ struct RecordedCall {
     tool: Option<String>,
     prompt: Option<String>,
     uri: Option<String>,
+    /// The call's tool-call record, which this call's reply ends.
+    tool_call: Option<McpToolCallRecord>,
 }
 
 /// A client's `tools/list` awaiting the server's reply.
@@ -599,6 +601,25 @@ fn parse_client_frame(frame: &str) -> io::Result<Value> {
     Ok(request)
 }
 
+/// Record an `mcp-frame` deny for a client frame the broker refuses before the policy decides.
+fn record_frame_deny(exchange: &Exchange<'_>, reason: &str) {
+    exchange
+        .connection
+        .recorder
+        .record(EffectiveDecision::enforcement_deny(
+            r#"Box::Action::"mcp:call""#,
+            exchange.running.server(),
+            "mcp-frame",
+            reason,
+        ));
+}
+
+/// Record a client frame the broker refuses before the policy decides, and return the refusal.
+fn refuse_frame(exchange: &Exchange<'_>, refusal: io::Error) -> io::Error {
+    record_frame_deny(exchange, &refusal.to_string());
+    refusal
+}
+
 async fn handle_client_frame(
     frame: String,
     exchange: &mut Exchange<'_>,
@@ -611,15 +632,7 @@ async fn handle_client_frame(
             if let Err(refusal) = egress_gateway::refuse_duplicate_mcp_keys(frame.trim().as_bytes())
             {
                 let reason = refusal.to_string();
-                exchange
-                    .connection
-                    .recorder
-                    .record(EffectiveDecision::enforcement_deny(
-                        r#"Box::Action::"mcp:call""#,
-                        exchange.running.server(),
-                        "mcp-frame",
-                        &reason,
-                    ));
+                record_frame_deny(exchange, &reason);
                 emit_request_error(
                     exchange.frames,
                     exchange.program,
@@ -636,7 +649,8 @@ async fn handle_client_frame(
                 .map_or(frame, |canonical| {
                     String::from_utf8_lossy(&canonical).into_owned()
                 });
-            let request = parse_client_frame(&text)?;
+            let request =
+                parse_client_frame(&text).map_err(|refusal| refuse_frame(exchange, refusal))?;
             // A request that also answers would cross as an undecided method and skip the reply's
             // decision. A modern request with an id meets the same refusal in its own parser.
             if exchange.connection.phase != McpConnectionPhase::PerRequestMetadata
@@ -645,15 +659,7 @@ async fn handle_client_frame(
             {
                 let reason =
                     "an MCP client frame cannot carry both 'method' and 'result' or 'error'";
-                exchange
-                    .connection
-                    .recorder
-                    .record(EffectiveDecision::enforcement_deny(
-                        r#"Box::Action::"mcp:call""#,
-                        exchange.running.server(),
-                        "mcp-frame",
-                        reason,
-                    ));
+                record_frame_deny(exchange, reason);
                 emit_request_error(
                     exchange.frames,
                     exchange.program,
@@ -667,8 +673,9 @@ async fn handle_client_frame(
             }
             let Some(method) = request.get("method").and_then(Value::as_str) else {
                 if exchange.connection.phase == McpConnectionPhase::PerRequestMetadata {
-                    return Err(invalid_data(
-                        "modern MCP clients cannot send JSON-RPC responses",
+                    return Err(refuse_frame(
+                        exchange,
+                        invalid_data("modern MCP clients cannot send JSON-RPC responses"),
                     ));
                 }
                 return handle_client_response(&text, &request, exchange, policy, governed).await;
@@ -690,12 +697,14 @@ async fn handle_client_frame(
             }
             if method == "tools/list" {
                 if exchange.connection.phase != McpConnectionPhase::Active {
+                    let reason = "tools/list requires an initialized MCP connection";
+                    record_frame_deny(exchange, reason);
                     emit_request_error(
                         exchange.frames,
                         exchange.program,
                         request.get("id"),
                         -32600,
-                        "tools/list requires an initialized MCP connection",
+                        reason,
                         None,
                     )
                     .await?;
@@ -720,7 +729,8 @@ async fn handle_client_response(
         .get("id")
         .filter(|_| request.get("result").is_some() || request.get("error").is_some())
         .map(id_key)
-        .transpose()?
+        .transpose()
+        .map_err(|refusal| refuse_frame(exchange, refusal))?
         .and_then(|key| {
             exchange
                 .connection
@@ -729,8 +739,12 @@ async fn handle_client_response(
                 .map(|method| (key, method))
         });
     let Some((_, method)) = answers else {
-        return Err(invalid_data(
-            "a client-sent JSON-RPC response that answers no request the server sent is refused",
+        return Err(refuse_frame(
+            exchange,
+            invalid_data(
+                "a client-sent JSON-RPC response that answers no request the server sent is \
+                 refused",
+            ),
         ));
     };
     if method == "ping" {
@@ -789,6 +803,7 @@ enum ClientRequestAdmission {
         Box<EffectiveDecision>,
         Option<RequestId>,
         Option<PendingToolResponse>,
+        Option<Box<McpToolCallRecord>>,
     ),
     Refused,
 }
@@ -807,31 +822,51 @@ async fn admit_client_request(
         &Principal::agent(),
         exchange.running.server(),
         frame,
+        recorder,
     )? {
         McpRequestAdmission::Undecided => Ok(ClientRequestAdmission::Undecided),
-        McpRequestAdmission::Allowed(decision, request_id, tool_response) => Ok(
-            ClientRequestAdmission::Permit(Box::new(decision), Some(request_id), tool_response),
-        ),
-        McpRequestAdmission::PolicyPending(decision, _) if pending_is_bootstrap => {
+        McpRequestAdmission::Allowed(decision, request_id, tool_response, tool_call) => {
+            Ok(ClientRequestAdmission::Permit(
+                Box::new(decision),
+                Some(request_id),
+                tool_response,
+                tool_call.map(Box::new),
+            ))
+        }
+        McpRequestAdmission::PolicyPending(decision, _, tool_call) if pending_is_bootstrap => {
             Ok(ClientRequestAdmission::Permit(
                 Box::new(decision.into_enforcement_permit("policy-pending-bootstrap")),
                 None,
                 None,
+                tool_call.map(Box::new),
             ))
         }
-        McpRequestAdmission::PolicyPending(decision, refusal)
-        | McpRequestAdmission::Denied {
-            decision, refusal, ..
-        } => {
-            recorder.record(decision);
-            match policy_denial_response(frame, &refusal.to_string()) {
-                Some(response) => {
-                    emit_text(exchange.frames, exchange.program, response.as_bytes(), None).await?;
-                    Ok(ClientRequestAdmission::Refused)
-                }
-                None => Err(refusal),
+        McpRequestAdmission::PolicyPending(decision, refusal, tool_call) => {
+            if let Some(record) = tool_call {
+                record.refused();
             }
+            refuse_client_request(frame, exchange, decision, refusal).await
         }
+        McpRequestAdmission::Denied { decision, refusal } => {
+            refuse_client_request(frame, exchange, decision, refusal).await
+        }
+    }
+}
+
+/// Record a refused client request and answer it with the refusal.
+async fn refuse_client_request(
+    frame: &str,
+    exchange: &Exchange<'_>,
+    decision: EffectiveDecision,
+    refusal: io::Error,
+) -> io::Result<ClientRequestAdmission> {
+    exchange.connection.recorder.record(decision);
+    match policy_denial_response(frame, &refusal.to_string()) {
+        Some(response) => {
+            emit_text(exchange.frames, exchange.program, response.as_bytes(), None).await?;
+            Ok(ClientRequestAdmission::Refused)
+        }
+        None => Err(refusal),
     }
 }
 
@@ -840,15 +875,9 @@ async fn refuse_reused_id(
     exchange: &Exchange<'_>,
     id: Option<&Value>,
 ) -> io::Result<ProgramAction> {
-    emit_request_error(
-        exchange.frames,
-        exchange.program,
-        id,
-        -32600,
-        "the MCP client reused an in-flight request id",
-        None,
-    )
-    .await?;
+    let reason = "the MCP client reused an in-flight request id";
+    record_frame_deny(exchange, reason);
+    emit_request_error(exchange.frames, exchange.program, id, -32600, reason, None).await?;
     Ok(ProgramAction::Continue)
 }
 
@@ -860,19 +889,22 @@ async fn handle_tools_list(
     policy: &PolicyEngine,
     governed: &GovernedBox,
 ) -> io::Result<ProgramAction> {
-    let (key, id) = require_request_id(request)?;
+    let (key, id) =
+        require_request_id(request).map_err(|refusal| refuse_frame(exchange, refusal))?;
     if exchange.connection.in_flight.contains(&key) {
         return refuse_reused_id(exchange, Some(&id)).await;
     }
     let cursor = match list_cursor(request) {
         Ok(cursor) => cursor,
         Err(error) => {
+            let reason = error.to_string();
+            record_frame_deny(exchange, &reason);
             emit_request_error(
                 exchange.frames,
                 exchange.program,
                 Some(&id),
                 -32602,
-                &error.to_string(),
+                &reason,
                 None,
             )
             .await?;
@@ -921,18 +953,21 @@ async fn handle_request(
         if exchange.connection.phase != McpConnectionPhase::AwaitingInitialize
             || exchange.connection.initialize_id.is_some()
         {
+            let reason = "initialize is not valid in this connection phase";
+            record_frame_deny(exchange, reason);
             emit_request_error(
                 exchange.frames,
                 exchange.program,
                 request.get("id"),
                 -32600,
-                "initialize is not valid in this connection phase",
+                reason,
                 None,
             )
             .await?;
             return Ok(ProgramAction::Continue);
         }
-        let (key, _) = require_request_id(request)?;
+        let (key, _) =
+            require_request_id(request).map_err(|refusal| refuse_frame(exchange, refusal))?;
         if !exchange.connection.in_flight.insert(key.clone()) {
             return refuse_reused_id(exchange, request.get("id")).await;
         }
@@ -943,8 +978,9 @@ async fn handle_request(
 
     if method == "notifications/initialized" && request.get("id").is_none() {
         if exchange.connection.phase != McpConnectionPhase::AwaitingInitialized {
-            return Err(invalid_data(
-                "notifications/initialized arrived before initialize completed",
+            return Err(refuse_frame(
+                exchange,
+                invalid_data("notifications/initialized arrived before initialize completed"),
             ));
         }
         exchange.running.forward(frame).await?;
@@ -952,7 +988,8 @@ async fn handle_request(
         return Ok(ProgramAction::Continue);
     }
 
-    let request_id = optional_request_id(request)?;
+    let request_id =
+        optional_request_id(request).map_err(|refusal| refuse_frame(exchange, refusal))?;
     if let Some((key, id)) = &request_id
         && exchange.connection.in_flight.contains(key)
     {
@@ -987,7 +1024,7 @@ async fn handle_request(
             .await?;
             return Ok(ProgramAction::Continue);
         }
-        Err(error) => return Err(error),
+        Err(refusal) => return Err(refuse_frame(exchange, refusal)),
     };
     if method == "tools/call" {
         let tool = target
@@ -1002,6 +1039,18 @@ async fn handle_request(
                 policy::CatalogRefusal::NotListed => refusal.to_string(),
                 _ => policy::CatalogRefusal::NotAccepted.to_string(),
             };
+            // A call the catalog refuses still states its arguments, as one policy refuses does,
+            // and never ran, so it records no completion.
+            if let Some(record) = target.as_ref().and_then(|target| {
+                exchange.connection.recorder.mcp_tool_called(
+                    exchange.running.server(),
+                    tool,
+                    &target.arguments,
+                    telemetry::Correlation::from_mcp(frame),
+                )
+            }) {
+                record.refused();
+            }
             exchange
                 .connection
                 .recorder
@@ -1023,21 +1072,25 @@ async fn handle_request(
             return Ok(ProgramAction::Continue);
         }
     }
-    let policy_request_id =
+    let mut policy_request_id =
         match admit_client_request(frame, exchange, policy, governed, false).await? {
             ClientRequestAdmission::Undecided => None,
-            ClientRequestAdmission::Permit(decision, request_id, tool_response) => {
+            ClientRequestAdmission::Permit(decision, request_id, tool_response, tool_call) => {
                 let request_id = request_id.ok_or_else(|| {
                     io::Error::other("permitted MCP request has no committed request token")
                 })?;
                 exchange.connection.recorder.record(*decision);
-                Some((request_id, tool_response))
+                Some((request_id, tool_response, tool_call))
             }
             ClientRequestAdmission::Refused => return Ok(ProgramAction::Continue),
         };
     if !protocol_2026_07_28::admit_input_answers(input_methods, request, exchange, policy, governed)
         .await?
     {
+        // The input answers were refused, so the call is never forwarded and never ran.
+        if let Some((_, _, Some(record))) = policy_request_id {
+            record.refused();
+        }
         return Ok(ProgramAction::Continue);
     }
     if let Some((key, _)) = request_id {
@@ -1051,15 +1104,20 @@ async fn handle_request(
                 RecordedCall {
                     request_id: policy_request_id
                         .as_ref()
-                        .map(|(id, _)| id.clone())
+                        .map(|(id, ..)| id.clone())
                         .ok_or_else(|| {
                             io::Error::other("recorded MCP call has no committed request token")
                         })?,
-                    tool_response: policy_request_id.and_then(|(_, tool_response)| tool_response),
                     method: target.method().to_string(),
                     tool: target.tool().map(str::to_string),
                     prompt: target.prompt().map(str::to_string),
                     uri: target.uri().map(str::to_string),
+                    tool_call: policy_request_id
+                        .as_mut()
+                        .and_then(|(_, _, tool_call)| tool_call.take())
+                        .map(|record| *record),
+                    tool_response: policy_request_id
+                        .and_then(|(_, tool_response, _)| tool_response),
                 },
             );
         }
@@ -1211,8 +1269,23 @@ fn record_response_leg(
         },
         _ => Ok(()),
     };
+    // Every tool call states how it ended, whether or not a rule named the tool, so a reader
+    // learns the answer the agent got and not only that the call was permitted.
+    if let Some(record) = call.tool_call {
+        let (reply, output) = match end {
+            CallEnd::Reply(frame) => (
+                McpReply::of_reply(frame),
+                frame.pointer("/result/structuredContent"),
+            ),
+            CallEnd::Ended(reply) => (reply, None),
+        };
+        record.completed(reply, output);
+    }
     coarse.and(tool).map_err(|error| {
-        eprintln!("[broker] failed to record mcp:call response leg: {error}");
+        ::diagnostics::diag!(
+            P0301,
+            "[broker] failed to record mcp:call response leg: {error}"
+        );
         io::Error::other(format!("failed to record MCP response: {error}"))
     })
 }
@@ -1249,7 +1322,10 @@ async fn forward_list_reply(
         }
         Err(failure) => failure,
     };
-    eprintln!("strands-box: warning: MCP server {server:?} catalog capture failed: {failure}");
+    ::diagnostics::diag!(
+        B0401,
+        "MCP server {server:?} catalog capture failed: {failure}"
+    );
     let release = exchange.registry.delivery();
     emit_list_failure(exchange, &server, failure, &list.id, release).await
 }
@@ -1652,6 +1728,70 @@ done"#
     }
 
     #[test]
+    fn a_tool_whose_schema_does_not_generate_is_refused_and_the_rest_of_the_server_works() {
+        let (runtime, local) = local_runtime();
+        runtime.block_on(local.run_until(async {
+            let fixture = fixture(PERMIT_ALL_MCP);
+            let log = tempfile::NamedTempFile::new().expect("frame log");
+            let (mut program, mut output) = exchange(
+                listing_server(
+                    log.path(),
+                    r##"[{"name":"Search","inputSchema":{"type":"object","properties":{"value":{"type":"string"}}}},{"name":"create_account","inputSchema":{"type":"object","properties":{"account":{"$ref":"#/$defs/create-account"}},"$defs":{"create-account":{"type":"object"}}}}]"##,
+                    ":",
+                ),
+                &fixture,
+            )
+            .await;
+            initialize(&program, &mut output).await;
+            send(
+                &program,
+                json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+            )
+            .await;
+            let reply = next_output(&mut output).await;
+            assert_eq!(reply["id"], 2);
+            assert_eq!(
+                reply["result"]["tools"].as_array().map(Vec::len),
+                Some(2),
+                "the list reaches the client as the server sent it: {reply}"
+            );
+            assert_eq!(
+                fixture.registry.require_listed("issues-mcp", "Search"),
+                Ok(())
+            );
+            assert_eq!(
+                fixture
+                    .registry
+                    .require_listed("issues-mcp", "create_account"),
+                Err(policy::CatalogRefusal::NotListed)
+            );
+            assert!(fixture.registry.admit_open("issues-mcp").is_ok());
+
+            send(
+                &program,
+                json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                    "params": {"name": "create_account", "arguments": {}}}),
+            )
+            .await;
+            let refusal = next_output(&mut output).await;
+            assert_eq!(refusal["id"], 3);
+            assert!(
+                refusal["error"]["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("not in the accepted MCP catalog")),
+                "{refusal}"
+            );
+            assert!(
+                !read_log(log.path())
+                    .iter()
+                    .any(|frame| frame["method"] == "tools/call"),
+                "the refused call never reaches the server"
+            );
+            program.stop_and_wait().await.expect("stop the exchange");
+        }));
+    }
+
+    #[test]
     fn a_list_the_server_never_answers_fails_discovery_at_its_deadline() {
         let (runtime, local) = local_runtime();
         runtime.block_on(local.run_until(async {
@@ -1953,6 +2093,189 @@ done"#
                     "{name}: at most one reply reaches the server"
                 );
             }
+        }));
+    }
+
+    #[test]
+    fn each_frame_refused_before_the_policy_decides_records_one_mcp_frame_deny() {
+        let (runtime, local) = local_runtime();
+        runtime.block_on(local.run_until(async {
+            let mut failures = Vec::new();
+            for (name, initialized, frame, refusal) in [
+                (
+                    "not JSON",
+                    true,
+                    r#"{"jsonrpc":"2.0","id":3,"method":"tools/call""#,
+                    "invalid MCP client frame",
+                ),
+                (
+                    "not an object",
+                    true,
+                    r#"[{"jsonrpc":"2.0","id":3,"method":"ping"}]"#,
+                    "must be an object",
+                ),
+                (
+                    "not JSON-RPC 2.0",
+                    true,
+                    r#"{"jsonrpc":"1.0","id":3,"method":"ping"}"#,
+                    "must declare JSON-RPC 2.0",
+                ),
+                (
+                    "unsolicited reply",
+                    true,
+                    r#"{"jsonrpc":"2.0","id":"never-asked","result":{}}"#,
+                    "answers no request the server sent",
+                ),
+                (
+                    "reply with an object id",
+                    true,
+                    r#"{"jsonrpc":"2.0","id":{"key":1},"result":{}}"#,
+                    "must be a string or number",
+                ),
+                (
+                    "request with an object id",
+                    true,
+                    r#"{"jsonrpc":"2.0","id":{"key":1},"method":"tools/call","params":{"name":"Search","arguments":{}}}"#,
+                    "must be a string or number",
+                ),
+                (
+                    "list with no id",
+                    true,
+                    r#"{"jsonrpc":"2.0","method":"tools/list","params":{}}"#,
+                    "has no id",
+                ),
+                (
+                    "initialize with no id",
+                    false,
+                    r#"{"jsonrpc":"2.0","method":"initialize","params":{}}"#,
+                    "has no id",
+                ),
+                (
+                    "initialized twice",
+                    true,
+                    r#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{"again":true}}"#,
+                    "arrived before initialize completed",
+                ),
+                (
+                    "tool call naming no tool",
+                    true,
+                    r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"arguments":{}}}"#,
+                    "naming no item",
+                ),
+                (
+                    "prompt get naming no prompt",
+                    true,
+                    r#"{"jsonrpc":"2.0","id":3,"method":"prompts/get","params":{"name":""}}"#,
+                    "naming no item",
+                ),
+            ] {
+                let fixture = fixture(PERMIT_ALL_MCP);
+                let log = tempfile::NamedTempFile::new().expect("frame log");
+                let (mut program, mut output, recorder) =
+                    recorded_exchange(listing_server(log.path(), SEARCH_TOOLS, ":"), &fixture)
+                        .await;
+                if initialized {
+                    initialize(&program, &mut output).await;
+                }
+                let _ = program.input(format!("{frame}\n").into_bytes()).await;
+                let outcome = tokio::time::timeout(TEST_WAIT_TIMEOUT, program.join())
+                    .await
+                    .unwrap_or_else(|_| panic!("{name}: the exchange must stop"));
+                let recorded = recorder
+                    .recorded()
+                    .iter()
+                    .map(|decision| {
+                        let (action, resource, rule, verdict, _) = decision.parts();
+                        format!("{action} {resource} {rule:?} {verdict:?}")
+                    })
+                    .collect::<Vec<_>>();
+                let stopped = outcome
+                    .as_ref()
+                    .is_err_and(|error| error.to_string().contains(refusal));
+                let expected =
+                    [r#"Box::Action::"mcp:call" issues-mcp Enforcement("mcp-frame") Deny"#
+                        .to_string()];
+                if !stopped || recorded != expected || forwarded(log.path(), frame) {
+                    failures.push(format!("{name}: outcome {outcome:?}, recorded {recorded:?}"));
+                }
+            }
+            assert!(failures.is_empty(), "{failures:#?}");
+        }));
+    }
+
+    #[test]
+    fn each_refusal_that_keeps_the_exchange_open_records_one_mcp_frame_deny() {
+        let (runtime, local) = local_runtime();
+        runtime.block_on(local.run_until(async {
+            let mut failures = Vec::new();
+            for (name, initialized, setup, frame, code) in [
+                (
+                    "tools/list before initialized",
+                    false,
+                    None,
+                    r#"{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}"#,
+                    -32600,
+                ),
+                (
+                    "initialize in the wrong phase",
+                    true,
+                    None,
+                    r#"{"jsonrpc":"2.0","id":4,"method":"initialize","params":{"again":true}}"#,
+                    -32600,
+                ),
+                (
+                    "invalid tools/list cursor",
+                    true,
+                    None,
+                    r#"{"jsonrpc":"2.0","id":5,"method":"tools/list","params":{"cursor":7}}"#,
+                    -32602,
+                ),
+                (
+                    "reused in-flight id",
+                    true,
+                    Some(r#"{"jsonrpc":"2.0","id":6,"method":"ping","params":{}}"#),
+                    r#"{"jsonrpc":"2.0","id":6,"method":"ping","params":{"again":true}}"#,
+                    -32600,
+                ),
+            ] {
+                let fixture = fixture(PERMIT_ALL_MCP);
+                let log = tempfile::NamedTempFile::new().expect("frame log");
+                let (mut program, mut output, recorder) =
+                    recorded_exchange(listing_server(log.path(), SEARCH_TOOLS, ":"), &fixture)
+                        .await;
+                if initialized {
+                    initialize(&program, &mut output).await;
+                }
+                if let Some(setup) = setup {
+                    let _ = program.input(format!("{setup}\n").into_bytes()).await;
+                    let _ = wait_for_logged(log.path(), |logged| logged["id"] == 6).await;
+                }
+                let _ = program.input(format!("{frame}\n").into_bytes()).await;
+                let answer = next_output(&mut output).await;
+                let recorded = recorder
+                    .recorded()
+                    .iter()
+                    .map(|decision| {
+                        let (action, resource, rule, verdict, _) = decision.parts();
+                        format!("{action} {resource} {rule:?} {verdict:?}")
+                    })
+                    .collect::<Vec<_>>();
+                let expected = [
+                    r#"Box::Action::"mcp:call" issues-mcp Enforcement("mcp-frame") Deny"#
+                        .to_string(),
+                ];
+                if answer["error"]["code"] != code
+                    || recorded != expected
+                    || forwarded(log.path(), frame)
+                {
+                    failures.push(format!("{name}: answer {answer}, recorded {recorded:?}"));
+                }
+                program
+                    .stop_and_wait()
+                    .await
+                    .expect("the exchange stays open");
+            }
+            assert!(failures.is_empty(), "{failures:#?}");
         }));
     }
 

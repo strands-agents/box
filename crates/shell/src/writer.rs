@@ -127,7 +127,7 @@ impl Drop for Writes {
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for error in failures.drain(..) {
-            eprintln!("strands-box: {error}");
+            diagnostics::diag!(P0301, "{error}");
         }
     }
 }

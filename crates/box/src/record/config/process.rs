@@ -5,8 +5,9 @@
 //! | `command` | the executable and its fixed leading arguments |
 //! | `workspace` | the initial working directory; grants nothing |
 //! | `env` | the literal environment, with no host inheritance |
-//! | `filesystem` | the eight path lists the process's own syscalls reach |
+//! | `filesystem` | the permission lists and incoming mount declarations |
 //! | `grammar` | the tool grammar a `[tool.<name>]` carries, behind `tool-grammars` |
+//! | `mach` | the macOS Mach services a tool or stdio MCP server may register and look up |
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
@@ -22,7 +23,9 @@ use super::grammar::GrammarTable;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ProcessSpec {
-    /// Permit macOS FSEvents, including possible disclosure of denied names and event metadata.
+    /// Permit macOS FSEvents, including possible disclosure of denied names, event metadata, the
+    /// host-wide event count, and each volume's history identifier. A root process can also delete
+    /// any volume's event history.
     #[serde(
         default,
         rename = "file-watching",
@@ -58,6 +61,11 @@ pub(crate) struct ProcessSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) network: Option<NetworkConfig>,
 
+    /// The macOS Mach services a leaf may register and look up, from `[tool.<name>.mach]` or
+    /// `[mcp.<name>.mach]`. `[agent]` refuses it, and Linux ignores it.
+    #[serde(default, skip_serializing_if = "MachTable::is_empty")]
+    pub(crate) mach: MachTable,
+
     /// The tool grammar of a `[tool.<name>]`. Every other table refuses it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) grammar: Option<GrammarTable>,
@@ -66,11 +74,7 @@ pub(crate) struct ProcessSpec {
     pub(crate) ingress: Vec<super::ingress::Ingress>,
 }
 
-#[cfg(all(
-    target_os = "linux",
-    feature = "native-filesystem-policy",
-    box_native_adapter_tests
-))]
+#[cfg(all(target_os = "linux", feature = "native-filesystem-policy",))]
 pub(crate) fn uses_native_filesystem<'a>(
     processes: impl IntoIterator<Item = &'a ProcessSpec>,
     default: bool,
@@ -80,10 +84,12 @@ pub(crate) fn uses_native_filesystem<'a>(
         .any(|spec| spec.native_filesystem_policy.unwrap_or(default))
 }
 
-/// The eight path lists. A directory entry is recursive, and a file entry is exact.
+/// The nine permission lists and the separately declared incoming mount paths.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Filesystem {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) receive_mounts: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) read: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -100,9 +106,11 @@ pub(crate) struct Filesystem {
     pub(crate) exec: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) deny: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) deny_write: Vec<PathBuf>,
 }
 
-/// Which of the eight lists an entry came from.
+/// Which of the nine lists an entry came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Grant {
     Read,
@@ -113,11 +121,12 @@ pub(crate) enum Grant {
     Metadata,
     Exec,
     Deny,
+    DenyWrite,
 }
 
 impl Grant {
     /// Every list, in the order the contract states them.
-    pub(crate) const ALL: [Grant; 8] = [
+    pub(crate) const ALL: [Grant; 9] = [
         Grant::Read,
         Grant::Write,
         Grant::ReadFile,
@@ -126,6 +135,7 @@ impl Grant {
         Grant::Metadata,
         Grant::Exec,
         Grant::Deny,
+        Grant::DenyWrite,
     ];
 
     /// The `box.toml` key.
@@ -139,6 +149,7 @@ impl Grant {
             Grant::Metadata => "metadata",
             Grant::Exec => "exec",
             Grant::Deny => "deny",
+            Grant::DenyWrite => "deny_write",
         }
     }
 
@@ -150,7 +161,7 @@ impl Grant {
 
 impl Filesystem {
     pub(crate) fn is_empty(&self) -> bool {
-        Grant::ALL.iter().all(|kind| self.list(*kind).is_empty())
+        self.receive_mounts.is_empty() && Grant::ALL.iter().all(|kind| self.list(*kind).is_empty())
     }
 
     /// One list, by kind.
@@ -164,6 +175,7 @@ impl Filesystem {
             Grant::Metadata => &self.metadata,
             Grant::Exec => &self.exec,
             Grant::Deny => &self.deny,
+            Grant::DenyWrite => &self.deny_write,
         }
     }
 
@@ -174,6 +186,37 @@ impl Filesystem {
                 .iter()
                 .map(move |path| (kind, path.as_path()))
         })
+    }
+}
+
+/// `[tool.<name>.mach]` and `[mcp.<name>.mach]`: Mach service names, each exact or a prefix with a
+/// trailing `*`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MachTable {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) register: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) lookup: Vec<String>,
+}
+
+impl MachTable {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.register.is_empty() && self.lookup.is_empty()
+    }
+
+    /// Add each name to `containment`, refusing any containment refuses.
+    pub(crate) fn grant(
+        &self,
+        mut containment: containment::ContainmentConfig,
+    ) -> Result<containment::ContainmentConfig, containment::ContainmentError> {
+        for name in &self.register {
+            containment = containment.allow_mach_register(name)?;
+        }
+        for name in &self.lookup {
+            containment = containment.allow_mach_lookup(name)?;
+        }
+        Ok(containment)
     }
 }
 
@@ -304,6 +347,16 @@ impl ProcessSpec {
                     .into(),
             ));
         }
+        if table == "[agent]" && !self.mach.is_empty() {
+            return Err(refuse(
+                "`mach` is refused on `[agent]`: only a `[tool.<name>]` or a stdio \
+                 `[mcp.<name>]` takes Mach service grants"
+                    .into(),
+            ));
+        }
+        if let Err(error) = self.mach.grant(containment::ContainmentConfig::new()) {
+            return Err(refuse(format!("`mach`: {error}")));
+        }
         if self.grammar.is_some() && !table.starts_with("[tool.") {
             return Err(refuse(format!(
                 "`grammar` is refused on `{table}`: a tool grammar describes a program the hosted \
@@ -353,6 +406,7 @@ impl ProcessSpec {
                 return Err(refuse(refusal_reason(kind, name, value)));
             }
         }
+        super::mounts::validate_paths(&self.filesystem.receive_mounts, table)?;
         for kind in Grant::ALL {
             let mut seen = BTreeSet::new();
             for entry in self.filesystem.list(kind) {
@@ -384,7 +438,7 @@ impl ProcessSpec {
     pub(crate) fn credential_store_entries(&self, operator_home: &Path) -> Vec<(Grant, String)> {
         self.filesystem
             .entries()
-            .filter(|(kind, _)| !matches!(kind, Grant::Deny))
+            .filter(|(kind, _)| !matches!(kind, Grant::Deny | Grant::DenyWrite))
             .filter_map(|(kind, entry)| {
                 let spelling = entry.display().to_string();
                 let relative = match spelling.strip_prefix("~/") {
@@ -406,8 +460,11 @@ impl ProcessSpec {
 
 /// Refuse a spelling no list may carry: empty, patterned, relative, or naming a box's own authority.
 fn validate_spelling(kind: Grant, entry: &Path) -> Result<(), String> {
+    validate_path_spelling(kind.key(), entry)
+}
+
+pub(super) fn validate_path_spelling(key: &str, entry: &Path) -> Result<(), String> {
     let spelling = entry.display().to_string();
-    let key = kind.key();
     if spelling.is_empty()
         || spelling.chars().any(char::is_control)
         || spelling
@@ -564,6 +621,41 @@ mod tests {
             "no network table stays on the gateway"
         );
         assert_eq!(absent.network, None);
+    }
+
+    #[test]
+    fn the_agent_refuses_a_mach_table_and_a_leaf_refuses_an_apple_name() {
+        let spec = |mach: &str| -> ProcessSpec {
+            toml::from_str(&format!("command = [\"x\"]\n[mach]\n{mach}")).expect("parses")
+        };
+        let granted = spec("lookup = [\"org.chromium.*\"]");
+        granted
+            .validate("[tool.x]")
+            .expect("a leaf takes a mach table");
+        granted
+            .validate("[mcp.x]")
+            .expect("an MCP leaf takes a mach table");
+        let refused = granted
+            .validate("[agent]")
+            .expect_err("the agent refuses it");
+        assert!(
+            refused
+                .to_string()
+                .contains("`mach` is refused on `[agent]`"),
+            "{refused}"
+        );
+        for entry in ["*", "org.*", "com.apple.pasteboard.1", "com.apple.*"] {
+            for key in ["register", "lookup"] {
+                let error = spec(&format!("{key} = [\"{entry}\"]"))
+                    .validate("[tool.x]")
+                    .expect_err("containment's refusal reaches box.toml");
+                assert!(error.to_string().contains(entry), "{error}");
+            }
+        }
+        assert!(
+            toml::from_str::<ProcessSpec>("command = [\"x\"]\n[mach]\nsend = [\"a.b\"]").is_err(),
+            "an unknown mach key is refused"
+        );
     }
 
     #[test]

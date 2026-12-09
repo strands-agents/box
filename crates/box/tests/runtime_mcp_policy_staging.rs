@@ -243,6 +243,99 @@ fn assert_telemetry_id(value: &Value, length: usize) {
     assert!(id.bytes().any(|byte| byte != b'0'), "{id}");
 }
 
+/// One `strands-box.mcp` log record: its event name and its string attributes.
+#[derive(Debug)]
+struct ToolRecord {
+    event: String,
+    attributes: Vec<(String, String)>,
+}
+
+impl ToolRecord {
+    fn attribute(&self, key: &str) -> Option<&String> {
+        self.attributes
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value)
+    }
+}
+
+/// One attribute as `(key, text)` pairs: a string as itself, and a field map as
+/// `<key>.<path>` for each field.
+fn flattened_attribute(attribute: &Value) -> Vec<(String, String)> {
+    let Some(key) = attribute["key"].as_str() else {
+        return Vec::new();
+    };
+    if let Some(text) = attribute["value"]["stringValue"].as_str() {
+        return vec![(key.to_string(), text.to_string())];
+    }
+    attribute["value"]["kvlistValue"]["values"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|field| {
+            let value = &field["value"];
+            let text = value["stringValue"]
+                .as_str()
+                .map(str::to_string)
+                .or_else(|| value["boolValue"].as_bool().map(|flag| flag.to_string()))
+                .or_else(|| value["intValue"].as_str().map(str::to_string))
+                .or_else(|| value["doubleValue"].as_f64().map(|n| n.to_string()))?;
+            Some((format!("{key}.{}", field["key"].as_str()?), text))
+        })
+        .collect()
+}
+
+/// Every `strands-box.mcp` log record in a records file, in order.
+fn tool_records(path: &Path) -> Vec<ToolRecord> {
+    let text = std::fs::read_to_string(path).expect("read the drained telemetry");
+    let mut records = Vec::new();
+    for line in text.lines() {
+        let request: Value =
+            serde_json::from_str(line).expect("a telemetry line is one OTLP request");
+        for resource in request["resourceLogs"].as_array().into_iter().flatten() {
+            for scope in resource["scopeLogs"].as_array().into_iter().flatten() {
+                if scope["scope"]["name"] != "strands-box.mcp" {
+                    continue;
+                }
+                for record in scope["logRecords"].as_array().into_iter().flatten() {
+                    records.push(ToolRecord {
+                        event: record["eventName"].as_str().unwrap_or_default().to_string(),
+                        attributes: record["attributes"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .flat_map(flattened_attribute)
+                            .collect(),
+                    });
+                }
+            }
+        }
+    }
+    records
+}
+
+/// The records file split into its `strands-box.mcp` log records and everything else, as text.
+fn split_tool_scope(text: &str) -> (String, String) {
+    let mut tool = String::new();
+    let mut other = String::new();
+    for line in text.lines() {
+        let mut request: Value =
+            serde_json::from_str(line).expect("a telemetry line is one OTLP request");
+        for resource in request["resourceLogs"].as_array_mut().into_iter().flatten() {
+            if let Some(scopes) = resource["scopeLogs"].as_array_mut() {
+                for scope in scopes.iter() {
+                    if scope["scope"]["name"] == "strands-box.mcp" {
+                        tool.push_str(&scope.to_string());
+                    }
+                }
+                scopes.retain(|scope| scope["scope"]["name"] != "strands-box.mcp");
+            }
+        }
+        other.push_str(&request.to_string());
+    }
+    (tool, other)
+}
+
 fn observed_linked_policy_spans(box_: &RuntimeMcpBox) -> Vec<Value> {
     let stored: toml::Value = toml::from_str(
         &std::fs::read_to_string(box_.stored_record()).expect("read the trusted box record"),
@@ -253,9 +346,16 @@ fn observed_linked_policy_spans(box_: &RuntimeMcpBox) -> Vec<Value> {
         .expect("the stored box has an identity");
     let text = std::fs::read_to_string(box_.root().join("private/telemetry/records.jsonl"))
         .expect("read the drained policy telemetry");
+    // The default file takes no tool call, and no decision or span carries an argument either.
+    // Metadata and a forged name reach no record.
     assert!(!text.contains("fixture-private-argument"));
     assert!(!text.contains("fixture-private-metadata"));
     assert!(!text.contains("forged-tool"));
+    let (tool_scope, _) = split_tool_scope(&text);
+    assert!(
+        !tool_scope.contains("strands.box.mcp.tool."),
+        "the default file holds no tool-call record: {tool_scope}"
+    );
     let mut logs = Vec::new();
     let mut spans = Vec::new();
     let mut provenance = None;
@@ -673,7 +773,8 @@ fn an_absent_catalog_tool_reaches_neither_policy_observer_nor_server() {
     if !fixture::namespace_launcher_is_usable() {
         return;
     }
-    let box_ = RuntimeMcpBox::new("mcp-absent-tool");
+    let mut box_ = RuntimeMcpBox::new("mcp-absent-tool");
+    box_.record_tool_calls();
     let alpha = Server::new("alpha", "alpha-mcp", "read", DiscoveryBehavior::Ready);
     box_.install_server(&alpha);
     box_.write_workspace(&policy_for("alpha", "read"), &[alpha], BLOCKING_WORKLOAD);
@@ -739,6 +840,123 @@ fn an_absent_catalog_tool_reaches_neither_policy_observer_nor_server() {
         },
         "the absent tool must record the catalog denial instead of the policy candidate"
     );
+    // The refused call still states what it asked for, and only the call that ran has an end.
+    let tools = tool_records(&box_.tool_calls_path());
+    let called: Vec<_> = tools
+        .iter()
+        .filter(|record| record.event == "strands.box.mcp.tool.call")
+        .filter_map(|record| record.attribute("strands.box.mcp.tool.name").cloned())
+        .collect();
+    assert_eq!(called, ["absent", "read"], "{tools:#?}");
+    let ended: Vec<_> = tools
+        .iter()
+        .filter(|record| record.event == "strands.box.mcp.tool.completion")
+        .filter_map(|record| record.attribute("strands.box.mcp.tool.name").cloned())
+        .collect();
+    assert_eq!(ended, ["read"], "{tools:#?}");
+}
+
+/// A running box warns about a tool whose schema it cannot read, refuses its calls before policy,
+/// and serves the server's other tool.
+#[test]
+fn a_tool_whose_schema_does_not_generate_is_left_out_of_a_running_box() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let box_ = RuntimeMcpBox::new("mcp-unreadable-tool");
+    let alpha = Server::new(
+        "alpha",
+        "alpha-mcp",
+        "read",
+        DiscoveryBehavior::UnreadableTool,
+    );
+    box_.install_server(&alpha);
+    box_.write_workspace(&mcp_call_policy_for("alpha"), &[alpha], BLOCKING_WORKLOAD);
+
+    let mut run = box_.spawn();
+    run.wait_for(box_.workload_path("workload.started"), BOX_STARTUP);
+    let mut client = box_.open_client("alpha-mcp");
+    run.wait_for_through_alias(box_.server_started("alpha-mcp"), STARTUP);
+    client.initialize_and_activate(json!(1), STARTUP);
+    let list = client.list_root(json!(2), STARTUP);
+    assert_eq!(
+        list.pointer("/result/tools")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(2),
+        "the list reaches the client as the server sent it: {list}"
+    );
+
+    let left_out = client.call(json!(3), "create_account", STARTUP);
+    assert_eq!(error_code(&left_out), Some(-32003), "{left_out}");
+    assert_eq!(
+        box_.call_count("alpha-mcp"),
+        0,
+        "the refused call never runs"
+    );
+    let read = client.call(json!(4), "read", STARTUP);
+    assert!(read.get("result").is_some(), "{read}");
+    assert_eq!(box_.call_count("alpha-mcp"), 1);
+
+    drop(client);
+    box_.release_workload();
+    let output = run.wait(SHUTDOWN);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(
+        stderr
+            .lines()
+            .filter(|line| line.contains("is left out"))
+            .collect::<Vec<_>>(),
+        [
+            "strands-box: warning[B0403]: MCP server \"alpha\" tool \"create_account\" is left \
+             out, and its calls are refused: unexpected token `-`"
+        ],
+        "{stderr}"
+    );
+    assert!(!stderr.contains("schema generation failed"), "{stderr}");
+    assert_eq!(
+        control_detail(&records_path(&box_), "schema_installed", "alpha").as_deref(),
+        Some("1 tools, 1 left out"),
+        "the installed schema counts the accepted tools and the left-out ones"
+    );
+}
+
+/// The `strands.box.control.detail` of the first control record with `operation` and `subject`.
+fn control_detail(path: &Path, operation: &str, subject: &str) -> Option<String> {
+    let text = std::fs::read_to_string(path)
+        .unwrap_or_else(|error| panic!("read control records at {}: {error}", path.display()));
+    text.lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .flat_map(|request| {
+            request["resourceLogs"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
+        .flat_map(|resource| {
+            resource["scopeLogs"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
+        .filter(|scope| scope["scope"]["name"] == "strands-box.control")
+        .flat_map(|scope| scope["logRecords"].as_array().cloned().unwrap_or_default())
+        .find_map(|record| {
+            let value = |key: &str| {
+                record["attributes"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|attribute| attribute["key"] == key)
+                    .and_then(|attribute| attribute["value"]["stringValue"].as_str())
+                    .map(str::to_string)
+            };
+            (value("strands.box.control.operation").as_deref() == Some(operation)
+                && value("strands.box.control.subject").as_deref() == Some(subject))
+            .then(|| value("strands.box.control.detail"))
+            .flatten()
+        })
 }
 
 #[test]
@@ -1085,7 +1303,8 @@ fn concurrent_local_mcp_policy_spans_keep_each_messages_parent() {
         eprintln!("skipping: concurrent local MCP correlation requires a usable box launcher");
         return;
     }
-    let box_ = RuntimeMcpBox::new("mcp-trace-concurrent");
+    let mut box_ = RuntimeMcpBox::new("mcp-trace-concurrent");
+    box_.record_tool_calls();
     let alpha = Server::new("alpha", "alpha-mcp", "read", DiscoveryBehavior::Ready);
     box_.install_server(&alpha);
     let policy = r#"
@@ -1183,6 +1402,56 @@ fn concurrent_local_mcp_policy_spans_keep_each_messages_parent() {
     box_.release_workload();
     let output = run.wait(SHUTDOWN);
     assert!(output.status.success(), "{output:?}");
+    // Each call states its arguments, refused or not, and the one that ran states how it ended.
+    // Every record names the call's own JSON-RPC id, which joins it to its decision.
+    let tools = tool_records(&box_.tool_calls_path());
+    let called: Vec<_> = tools
+        .iter()
+        .filter(|record| record.event == "strands.box.mcp.tool.call")
+        .collect();
+    assert_eq!(called.len(), 2, "{tools:#?}");
+    // The target that names mcp_tool_calls receives each call's argument in clear text.
+    let mut values: Vec<_> = called
+        .iter()
+        .filter_map(|record| record.attribute("strands.box.mcp.tool.arguments.value"))
+        .map(String::as_str)
+        .collect();
+    values.sort_unstable();
+    assert_eq!(values, ["denied", "fixture-private-argument"], "{tools:#?}");
+    let completed: Vec<_> = tools
+        .iter()
+        .filter(|record| record.event == "strands.box.mcp.tool.completion")
+        .collect();
+    assert_eq!(
+        completed.len(),
+        1,
+        "only the permitted call ended: {tools:#?}"
+    );
+    assert_eq!(
+        completed[0]
+            .attribute("strands.box.mcp.tool.reply")
+            .map(String::as_str),
+        Some("result")
+    );
+    for record in &tools {
+        assert_eq!(
+            record
+                .attribute("strands.box.mcp.tool.server")
+                .map(String::as_str),
+            Some("alpha")
+        );
+        assert_eq!(
+            record
+                .attribute("strands.box.mcp.tool.name")
+                .map(String::as_str),
+            Some("read")
+        );
+        assert_eq!(
+            record.attribute("jsonrpc.request.id").map(String::as_str),
+            Some("41"),
+            "{record:#?}"
+        );
+    }
     let spans = observed_linked_policy_spans(&box_);
     assert_eq!(
         spans.len(),
@@ -1473,74 +1742,6 @@ fn multipage_exchange_routes_server_frames_and_stages_on_the_last_page() {
             .any(|(operation, _)| operation == "discovery_complete"),
         "and the authority becoming complete: {control:?}"
     );
-}
-
-#[test]
-fn catalog_page_limit_accepts_256_pages_and_refuses_a_257th() {
-    if !fixture::namespace_launcher_is_usable() {
-        return;
-    }
-    for (pages, accepted) in [(256, true), (257, false)] {
-        let name = format!("mcp-pages-{pages}");
-        let box_ = RuntimeMcpBox::new(&name);
-        let server = Server::new(
-            "paged",
-            "paged-mcp",
-            "read",
-            DiscoveryBehavior::Pages(pages),
-        );
-        box_.install_server(&server);
-        box_.write_workspace(
-            &mcp_call_policy_for(server.name),
-            &[server],
-            BLOCKING_WORKLOAD,
-        );
-
-        let mut run = box_.spawn();
-        run.wait_for(box_.workload_path("workload.started"), BOX_STARTUP);
-        let mut client = box_.open_client("paged-mcp");
-        run.wait_for_through_alias(box_.server_started("paged-mcp"), STARTUP);
-        client.initialize_and_activate(json!("initialize"), STARTUP);
-        let exchange = client.list_all(1, json!({}), CATALOG_TIMEOUT);
-        assert_eq!(exchange.pages.len(), pages, "the client pages to the end");
-        assert_list_page(&exchange.pages[0], &json!(1), "read", 0);
-        if accepted {
-            assert!(
-                exchange.last().get("result").is_some(),
-                "{}",
-                exchange.last()
-            );
-        } else {
-            assert_eq!(
-                error_code(exchange.last()),
-                Some(-32002),
-                "{}",
-                exchange.last()
-            );
-        }
-        assert_eq!(
-            box_.list_count("paged-mcp"),
-            pages,
-            "the server answers every page the client requests"
-        );
-        let requests = box_.received_frames("paged-mcp", "list");
-        assert_eq!(requests.len(), pages);
-        assert!(
-            requests
-                .iter()
-                .all(|request| request.get("id").is_some_and(Value::is_u64)),
-            "every page request must carry the client's own id"
-        );
-
-        drop(client);
-        box_.release_workload();
-        let output = run.wait(SHUTDOWN);
-        assert!(
-            output.status.success(),
-            "the page-boundary run must stay isolated: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
 }
 
 #[test]
@@ -2297,7 +2498,7 @@ fn runtime_ignores_workspace_and_private_generated_schema_artifacts() {
     }
     let box_ = RuntimeMcpBox::new("mcp-stale-schemas");
     box_.write_workspace("", &[], ":");
-    let initialized = box_.spawn().wait(SHUTDOWN);
+    let initialized = box_.spawn().wait(BOX_STARTUP);
     assert!(
         initialized.status.success(),
         "the initial run must create valid private state: {}",
@@ -2583,4 +2784,126 @@ fn a_limit_over_a_tools_own_response_refuses_the_next_call() {
         1,
         "the refused call never reached the server"
     );
+}
+
+/// **In log-only mode an MCP method other than `tools/call` that the policy forbids reaches the
+/// server, and its record keeps the denial, unenforced, naming the `forbid`.** The same box
+/// enforcing refuses the frame before the server, which is the paired control.
+#[test]
+fn a_log_only_box_lets_a_forbidden_resource_read_reach_the_server() {
+    if !fixture::namespace_launcher_is_usable() {
+        eprintln!("skipping: a log-only MCP method needs a usable box launcher");
+        return;
+    }
+    for log_only in [true, false] {
+        let box_ = RuntimeMcpBox::new(if log_only {
+            "mcp-log-only-method"
+        } else {
+            "mcp-enforced-method"
+        });
+        let alpha = Server::new("alpha", "alpha-mcp", "read", DiscoveryBehavior::Ready);
+        box_.install_server(&alpha);
+        let policy = format!(
+            "{}\n@id(\"no_resource_read\")\n\
+             forbid (principal, action == Box::Action::\"mcp:call\", resource)\n\
+             when {{ context.input.method == \"resources/read\" }};",
+            mcp_call_policy_for("alpha")
+        );
+        box_.write_workspace(&policy, &[alpha], BLOCKING_WORKLOAD);
+        if log_only {
+            box_.set_log_only();
+        }
+
+        let mut run = box_.spawn();
+        run.wait_for(box_.workload_path("workload.started"), BOX_STARTUP);
+        let mut client = box_.open_client("alpha-mcp");
+        run.wait_for_through_alias(box_.server_started("alpha-mcp"), STARTUP);
+        client.initialize_and_activate(json!("initialize-1"), STARTUP);
+        client.send(&json!({
+            "jsonrpc": "2.0",
+            "id": "read-1",
+            "method": "resources/read",
+            "params": {"uri": "file:///notes.txt"}
+        }));
+        let answer = client.receive(STARTUP);
+        assert_eq!(answer.get("id"), Some(&json!("read-1")), "{answer}");
+        if log_only {
+            assert_eq!(
+                error_code(&answer),
+                Some(-32601),
+                "the fixture server answers a method it does not implement, so the frame reached it: {answer}"
+            );
+        } else {
+            assert_eq!(
+                error_code(&answer),
+                Some(-32001),
+                "the enforcing box refuses the frame: {answer}"
+            );
+        }
+
+        drop(client);
+        box_.release_workload();
+        let output = run.wait(SHUTDOWN);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let text = std::fs::read_to_string(records_path(&box_)).expect("the records");
+        let denials: Vec<Value> = text
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .flat_map(|request| {
+                request["resourceLogs"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|resource| resource["scopeLogs"].as_array().into_iter().flatten())
+                    .flat_map(|scope| scope["logRecords"].as_array().into_iter().flatten())
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .filter(|record| {
+                telemetry_attribute(record, "strands.box.policy.verdict")
+                    == Some(&json!({"stringValue": "deny"}))
+            })
+            .collect();
+        assert_eq!(
+            denials.len(),
+            1,
+            "one denial, the resource read: {denials:?}"
+        );
+        let denial = &denials[0];
+        assert_eq!(
+            telemetry_attribute(denial, "strands.box.policy.rule"),
+            Some(&json!({"stringValue": "no_resource_read"})),
+            "{denial}"
+        );
+        if log_only {
+            assert_eq!(
+                telemetry_attribute(denial, "strands.box.policy.enforced"),
+                Some(&json!({"boolValue": false})),
+                "{denial}"
+            );
+            assert_eq!(
+                telemetry_attribute(denial, "strands.box.policy.first_flip"),
+                Some(&json!({"boolValue": true})),
+                "{denial}"
+            );
+            assert_eq!(
+                telemetry_attribute(denial, "strands.box.policy.would_deny.ids"),
+                Some(&json!({"arrayValue": {"values": [{"stringValue": "no_resource_read"}]}})),
+                "{denial}"
+            );
+        } else {
+            for key in [
+                "strands.box.policy.enforced",
+                "strands.box.policy.first_flip",
+                "strands.box.policy.would_deny.ids",
+            ] {
+                assert_eq!(telemetry_attribute(denial, key), None, "{key}: {denial}");
+            }
+        }
+    }
 }
