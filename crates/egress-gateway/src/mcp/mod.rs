@@ -5,6 +5,7 @@
 //! | [`McpTarget`] | the decided method and the item it names, or `None` for a frame that asks nothing |
 //! | [`mcp_denial_response`] | the JSON-RPC error a refused request receives |
 //! | [`canonicalize_mcp_frame`] | the `resources/read` frame the server receives, with its canonical URI |
+//! | [`canonicalize_resource_uri`] | the canonical URI itself, which a policy literal must spell to match |
 //! | [`refuse_duplicate_mcp_keys`] | the refusal of a frame that repeats a key inside one object |
 
 mod duplicate;
@@ -14,6 +15,7 @@ use std::io;
 
 use serde_json::Value;
 
+pub use uri::canonicalize_resource_uri;
 #[cfg(all(test, feature = "tls-intercept"))]
 pub(crate) use uri::generated_spellings;
 #[cfg(feature = "tls-intercept")]
