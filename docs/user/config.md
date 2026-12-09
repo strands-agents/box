@@ -1661,6 +1661,8 @@ reports the same refusal until the file is fixed.
 A stored record whose version is not the one this build writes is refused by its version. Remove
 that box's `box_dir`, and the next `run` writes a new record into a fresh one.
 
+A stored record can also hold an entry that this build refuses, such as a filesystem entry that starts with `~//` in a box that an earlier build made. Box reads the stored record before it writes a new one from the changed configuration, so a correction of `box.toml` does not start that box. The refusal names the stored record: `This table is in the stored box record <box_dir>/private/box.toml`. Remove that box's `box_dir`, or select an empty one. Either way, the box starts with no policy history.
+
 ## See also
 
 - [`getting-started.md`](./getting-started.md): the tutorial that builds the example box on this
