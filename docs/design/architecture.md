@@ -297,6 +297,8 @@ interpreters are part of the code the operator must trust.
    here, after the collector records it. Box also
    [rejects rules it can prove will never match](decisions.md#a-rule-that-cannot-fire-is-refused-at-load-and-an-uncertain-one-warns).
    It warns when it finds a rule that may never match but cannot prove it.
+   When the agent has a different home directory from the operator, Box names each registered tool
+   and local server that uses the operator’s home by default. Each warning shows how to keep that home.
    Box then binds each experimental tool grammar to the program file of each `[tool]` it covers,
    using the file identity opened by the run. It declares each stdio `[mcp.<name>]` program.
    For each `[tool]` or stdio `[mcp.<name>]` entry covered by a grammar, Box prints a line on stderr.

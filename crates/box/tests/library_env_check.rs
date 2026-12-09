@@ -32,6 +32,18 @@ fn load_refusal(table: &str, name: &str, value: &str) -> Option<String> {
         .map(|failed| failed.to_string())
 }
 
+#[test]
+fn the_operator_home_selector_is_available_only_to_local_tools_and_servers() {
+    use strands_box::check_local_tool_env;
+    assert!(check_workload_env("HOME", "~").is_err());
+    assert!(check_local_tool_env("HOME", "~").is_ok());
+    assert!(load_refusal("agent", "HOME", "~").is_some());
+    assert!(load_refusal("server", "HOME", "~").is_none());
+    for (name, value) in [("HOME", "~/profile"), ("TMPDIR", "~"), ("PWD", "~")] {
+        assert!(check_local_tool_env(name, value).is_err());
+    }
+}
+
 const SET_BY_BOX: [&str; 11] = [
     "HTTPS_PROXY",
     "http_proxy",

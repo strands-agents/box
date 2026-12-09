@@ -179,7 +179,10 @@ pub(crate) fn refused_name(name: &str) -> Option<EnvRefusal> {
 }
 
 /// Why a process table's `env` refuses `value` for the name `name`.
-pub(crate) fn refused_value(name: &str, value: &str) -> Option<EnvRefusal> {
+pub(crate) fn refused_value(name: &str, value: &str, local_tool: bool) -> Option<EnvRefusal> {
+    if local_tool && name == "HOME" && value == "~" {
+        return None;
+    }
     (matches!(name, "HOME" | "TMPDIR") && !Path::new(value).is_absolute())
         .then_some(EnvRefusal::NotAbsolute)
 }

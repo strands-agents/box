@@ -457,12 +457,8 @@ impl RunContract {
         // Every spec's declared home, before anything starts: the box directory holds no home, and a
         // home inside it would be state one box's own interpreters could name.
         for (table, spec) in file.declared_specs() {
-            if let Some(home) = spec.env.get("HOME") {
-                crate::record::layout::refuse_home_in_box_state(
-                    Path::new(home),
-                    &box_directory,
-                    &table,
-                )?;
+            if let process::Home::Directory(path) = spec.home() {
+                crate::record::layout::refuse_home_in_box_state(path, &box_directory, &table)?;
             }
         }
         Ok(Self {
@@ -867,6 +863,8 @@ const SECRET_TYPE_RECORD_VERSION: u32 = 43;
 /// The record version of a record whose process declares a `mach` table, so an older build refuses
 /// the box rather than resuming it with those Mach services refused.
 const MACH_RECORD_VERSION: u32 = 44;
+/// The first version that recognizes an explicit operator-home selector on a local tool or server.
+const OPERATOR_HOME_RECORD_VERSION: u32 = 45;
 
 /// Experimental mechanisms require explicit operator selection.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -936,7 +934,12 @@ fn record_version<'a>(
     secret_type: bool,
 ) -> u32 {
     let ingress = agent.is_some_and(|agent| !agent.ingress.is_empty());
-    if specs.clone().any(|spec| !spec.mach.is_empty()) {
+    if specs
+        .clone()
+        .any(|spec| spec.home() == process::Home::Operator)
+    {
+        OPERATOR_HOME_RECORD_VERSION
+    } else if specs.clone().any(|spec| !spec.mach.is_empty()) {
         MACH_RECORD_VERSION
     } else if secret_type {
         SECRET_TYPE_RECORD_VERSION
@@ -1291,6 +1294,7 @@ impl Record {
             MOUNTS_RECORD_VERSION,
             SECRET_TYPE_RECORD_VERSION,
             MACH_RECORD_VERSION,
+            OPERATOR_HOME_RECORD_VERSION,
         ]
         .contains(&stamped.version)
         {
@@ -3243,6 +3247,51 @@ native-filesystem-policy = false
         assert!(error.to_string().contains("deny-write"), "{error}");
     }
 
+    /// Only local tools and servers accept the exact operator-home selector in a versioned record.
+    #[test]
+    fn operator_home_selectors_are_versioned_and_scoped_to_leaves() {
+        let parse = |body: &str| {
+            ConfigFile::parse(
+                &format!("name = \"test\"\nbox_dir = \"/state\"\n{body}"),
+                Path::new("box.toml"),
+            )
+        };
+        for (table, transport) in [("tool.check", ""), ("mcp.check", "type = \"stdio\"\n")] {
+            let body = format!("[{table}]\n{transport}command = [\"check\"]\nenv.HOME = \"~\"\n");
+            for env in ["", "env.HOME = \"/work/profile\"\n"] {
+                assert_eq!(
+                    pinned_record(&format!(
+                        "[{table}]\n{transport}command = [\"check\"]\n{env}"
+                    ))
+                    .version,
+                    RECORD_VERSION
+                );
+            }
+            let mut record = pinned_record(&body);
+            assert_eq!(record.version, OPERATOR_HOME_RECORD_VERSION);
+            assert_eq!(parsed_record(&record.to_toml().unwrap()).unwrap(), record);
+            record.version = MACH_RECORD_VERSION;
+            assert!(matches!(
+                parsed_record(&record.to_toml().unwrap()),
+                Err(ConfigError::RecordVersion {
+                    expected: OPERATOR_HOME_RECORD_VERSION,
+                    ..
+                })
+            ));
+            for invalid in ["~/other", "relative", "~other"] {
+                assert!(parse(&body.replace("\"~\"", &format!("{invalid:?}"))).is_err());
+            }
+        }
+        let agent = "[agent]\ncommand = [\"agent\"]\nenv.HOME = \"~\"\n";
+        assert!(
+            parse(agent)
+                .unwrap_err()
+                .to_string()
+                .contains("must be an absolute path")
+        );
+        assert!(parse("[tool.check]\ncommand = [\"check\"]\nenv.TMPDIR = \"~\"\n").is_err());
+    }
+
     /// A stored `deny_write` list, on the agent or a tool, takes its record version, so an older
     /// build refuses the box.
     #[test]
@@ -3782,7 +3831,7 @@ env = {}
     /// A foreign version refuses, and the refusal names BOTH versions.
     #[test]
     fn a_record_from_another_format_is_refused() {
-        for found in [RECORD_VERSION - 1, MACH_RECORD_VERSION + 1] {
+        for found in [RECORD_VERSION - 1, OPERATOR_HOME_RECORD_VERSION + 1] {
             let text = format!("version = {found}\n");
 
             let error = parsed_record(&text).expect_err("a foreign version must be refused");

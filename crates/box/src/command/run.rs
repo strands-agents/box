@@ -110,6 +110,39 @@ impl LockedRun {
     }
 }
 
+/// Warn about local tools that would switch profiles if they inherit the agent's home.
+fn write_home_warnings(
+    record: &Record,
+    agent_home: &Path,
+    operator_home: &Path,
+    mut output: impl std::io::Write,
+) -> std::io::Result<()> {
+    use crate::record::layout::disk_identity;
+
+    if agent_home == operator_home
+        || disk_identity(operator_home).is_some_and(|id| disk_identity(agent_home) == Some(id))
+    {
+        return Ok(());
+    }
+    let tools = record.tool.iter().map(|(name, spec)| ("tool", name, spec));
+    let servers = record
+        .contained_mcp
+        .iter()
+        .map(|(name, server)| ("mcp", name, &server.spec));
+    for (kind, name, spec) in tools.chain(servers) {
+        if spec.home() == crate::record::config::process::Home::Default {
+            let name = crate::record::config::grammar::key_segment(name);
+            ::diagnostics::diag!(
+                into output,
+                B0216,
+                "[{kind}.{name}] uses the operator's HOME {}. If the default changes to the agent's HOME {}, set env.HOME = \"~\" in [{kind}.{name}] to keep the operator's profile.",
+                operator_home.display().to_string().escape_debug(), agent_home.display().to_string().escape_debug()
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Every credential store a process names exactly, announced before anything runs.
 fn write_credential_stores(
     record: &Record,
@@ -527,6 +560,13 @@ async fn hosted(
         .clone()
         .ok_or(ConfigError::EmptyWorkload)?;
     let home = agent_home(&agent)?;
+    write_home_warnings(
+        &locked.record,
+        &home,
+        &crate::record::layout::operator_home_directory()?,
+        ::diagnostics::stderr().lock(),
+    )
+    .map_err(|source| ConfigError::Disclosure { source })?;
     let commands = Arc::new(ConfiguredCommands::load(&locked.record)?);
     let policy = Arc::new(HostedBox::bind_tool_grammars(
         policy,
@@ -914,6 +954,54 @@ mod tests {
             "strands-box: note[B0202]: [tool.aws-suite]: exposes ~/.aws (read)\n\
              strands-box: note[B0202]: [tool.aws-suite]: exposes ~/.aws/sso/cache (write)\n"
         );
+    }
+
+    /// The migration warning names both directories and only those tools and servers that would switch.
+    #[test]
+    fn home_warnings_name_only_processes_using_the_default() {
+        use crate::record::config::process::ContainedMcp;
+        let plain = spec("tool", &[], &[]);
+        let mut selected = plain.clone();
+        selected.env.insert("HOME".into(), "~".into());
+        let mut record = record_with(
+            None,
+            BTreeMap::from([
+                ("plain".into(), plain.clone()),
+                ("explicit".into(), selected),
+            ]),
+        );
+        record
+            .contained_mcp
+            .insert("local".into(), ContainedMcp { spec: plain });
+        let operator = Path::new("/home/operator");
+        let mut out = Vec::new();
+        write_home_warnings(&record, operator, operator, &mut out).unwrap();
+        assert!(out.is_empty());
+        let temp = tempfile::tempdir().unwrap();
+        let alias = temp.path().join("operator-alias");
+        std::os::unix::fs::symlink(temp.path(), &alias).unwrap();
+        write_home_warnings(&record, &alias, temp.path(), &mut out).unwrap();
+        assert!(out.is_empty());
+        write_home_warnings(
+            &record,
+            Path::new("/work/profile\nextra"),
+            operator,
+            &mut out,
+        )
+        .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let lines = text.lines().collect::<Vec<_>>();
+        assert_eq!(lines.len(), 2);
+        for (line, table) in lines.iter().zip(["[tool.plain]", "[mcp.local]"]) {
+            for expected in [
+                table,
+                "agent's HOME /work/profile\\nextra",
+                "operator's HOME /home/operator",
+                "env.HOME = \"~\"",
+            ] {
+                assert!(line.contains(expected), "{line}");
+            }
+        }
     }
 
     /// Only a log-only box is disclosed, and the line names what the trial exposes.

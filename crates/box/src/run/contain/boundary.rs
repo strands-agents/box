@@ -18,7 +18,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::error::{BoxError, ConfigError, TrampolineError};
 use crate::record::config::filesystem::{self, DirectGrant, DirectReach, FilesystemContext};
-use crate::record::config::process::{MachTable, ProcessSpec};
+use crate::record::config::process::{Home, MachTable, ProcessSpec};
 use crate::record::config::{AuthoritySource, ProcessTables, Record};
 use crate::record::layout::{BoxRoot, disk_identity, lies_within, respelled_under};
 use crate::run::contain::executable;
@@ -407,11 +407,13 @@ impl Boundary {
         let table = launch.table;
 
         let operator_home = crate::record::layout::operator_home_directory()?;
-        let declared_home = spec.env.get("HOME").map(PathBuf::from);
-        if let Some(declared) = &declared_home {
-            crate::record::layout::refuse_home_in_box_state(declared, layout.root(), table)?;
-        }
-        let home = declared_home.unwrap_or_else(|| operator_home.clone());
+        let home = match spec.home() {
+            Home::Directory(path) => {
+                crate::record::layout::refuse_home_in_box_state(path, layout.root(), table)?;
+                path.to_path_buf()
+            }
+            Home::Operator | Home::Default => operator_home.clone(),
+        };
         let declared_search_path: OsString = spec.search_path();
         let mediated = launch.runtime_reach == RuntimeReach::Agent;
         // Only the agent is reached from outside.
@@ -1725,14 +1727,15 @@ pub(crate) mod environment {
         // Phantoms first, so the spec and then Core win any collision.
         environment.extend(inputs.phantoms.iter().cloned());
 
-        // `HOME` defaults to the operator's, beneath the spec's own value.
-        environment.insert("HOME".to_string(), utf8(inputs.home, "HOME")?);
         environment.extend(
             inputs
                 .declared
                 .iter()
                 .map(|(name, value)| (name.clone(), value.clone())),
         );
+
+        // The selected directory replaces the literal operator-home selector.
+        environment.insert("HOME".to_string(), utf8(inputs.home, "HOME")?);
 
         // Core's own names, last.
         if let Route::Gateway { .. } = inputs.route {
@@ -4830,6 +4833,40 @@ mod tests {
             assert!(
                 profile.contains("(allow file-read-metadata (literal \"/tmp\"))"),
                 "{table} renders metadata on the /tmp link: {profile}"
+            );
+        }
+    }
+
+    /// The operator-home selector changes only the environment spelling, even when the box lives under HOME.
+    #[test]
+    fn operator_home_selector_preserves_leaf_environment_and_grants() {
+        let mut fixture = Fixture::new();
+        let mut agent = fixture.spec();
+        agent
+            .env
+            .insert("HOME".into(), fixture.path("project").display().to_string());
+        fixture.record.agent = Some(agent);
+        for table in ["[tool.check]", "[mcp.check]"] {
+            let mut spec = fixture.spec();
+            let baseline = fixture.translate_with_reach(&spec, table, RuntimeReach::Leaf);
+            spec.env.insert("HOME".into(), "~".into());
+            let explicit = fixture.translate_with_reach(&spec, table, RuntimeReach::Leaf);
+            assert_eq!(
+                environment_of(&explicit)["HOME"],
+                fixture.operator.path().to_str().unwrap()
+            );
+            assert_eq!(environment_of(&explicit), environment_of(&baseline));
+            assert_eq!(
+                explicit.containment_config_text(),
+                baseline.containment_config_text()
+            );
+            let separate = fixture.path("vendor");
+            spec.env
+                .insert("HOME".into(), separate.display().to_string());
+            let absolute = fixture.translate_with_reach(&spec, table, RuntimeReach::Leaf);
+            assert_eq!(
+                environment_of(&absolute)["HOME"],
+                separate.to_str().unwrap()
             );
         }
     }

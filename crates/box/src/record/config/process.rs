@@ -259,7 +259,24 @@ pub(crate) struct ContainedMcp {
     pub(crate) spec: ProcessSpec,
 }
 
+/// The source of a process table's `HOME`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Home<'a> {
+    Default,
+    Operator,
+    Directory(&'a Path),
+}
+
 impl ProcessSpec {
+    /// Interpret the declared `HOME` without resolving it against the current operator.
+    pub(crate) fn home(&self) -> Home<'_> {
+        match self.env.get("HOME").map(String::as_str) {
+            None => Home::Default,
+            Some("~") => Home::Operator,
+            Some(value) => Home::Directory(Path::new(value)),
+        }
+    }
+
     /// Refuse a `grammar` while `[experimental-features] tool-grammars` is off.
     pub(crate) fn validate_grammar_selection(
         &self,
@@ -401,8 +418,9 @@ impl ProcessSpec {
                 return Err(refuse(refusal_reason(kind, name, "")));
             }
         }
+        let local_tool = table.starts_with("[tool.") || table.starts_with("[mcp.");
         for (name, value) in &self.env {
-            if let Some(kind) = refused_value(name, value) {
+            if let Some(kind) = refused_value(name, value, local_tool) {
                 return Err(refuse(refusal_reason(kind, name, value)));
             }
         }

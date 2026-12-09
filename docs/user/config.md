@@ -356,7 +356,7 @@ Both tables hold one process, in one shape:
 |---|---|---|
 | `command` | string array | The first entry is the program; the rest are its fixed leading arguments. Arguments passed to `run` come after them. |
 | `workspace` | string | The process's initial working directory. The box enters it; a `filesystem` list grants reach to it. |
-| `env` | table | The literal environment. `HOME` and `PATH` default to the operator's own; every other variable is present only when `env` names it. |
+| `env` | table | The process environment. `HOME` and `PATH` default to the operator's own. See [Home selection for local tools](#home-selection-for-local-tools). |
 | `[<table>.filesystem]` | table | The path lists the process's own system calls reach. Eight for `[agent]`; six for a `[tool.<name>]`, which has no `metadata` or `exec` list. |
 | `native-filesystem-policy` | boolean | Optional override of the global experimental setting for this process and its descendants. See [workload selection](native-filesystem-policy.md#select-workloads). |
 | `file-watching` | boolean | `false` by default. On macOS, permit FSEvents for this process and its descendants, with the [limitations](#file-watching). Linux ignores this setting. |
@@ -411,9 +411,11 @@ Changing `env.PATH` in `box.toml` does not change this protection.
   `bash`, `sh`, `python3`, and `python` aliases run in Box and do not read them, so a shell or
   Python option variable reaches a real interpreter that the table runs or spawns, and not an
   alias call.
-- **`HOME`:** an absolute path. It stays the operator's own home unless `[agent] env.HOME` names
-  another directory; the example names `strands-home`, so the CLI reads its settings and writes its
-  sessions there. A home inside `box_dir` is refused with ``` `env.HOME` is <path>, which lies in
+- **`HOME`:** the directory the process uses for its profile. The agent defaults to the operator's
+  home. In the example, `[agent] env.HOME` names `strands-home`, so the agent reads its settings and
+  writes its sessions there. A local tool or server can select the operator's home with `"~"`, even
+  when that directory contains `box_dir`. Box checks an explicit absolute path against `box_dir`.
+  An absolute home inside `box_dir` is refused with ``` `env.HOME` is <path>, which lies in
   trusted Box state. The box directory holds `bin`, `run`, `trust`, and `private`, and none of them
   is a home. Name a directory outside it, or omit `env.HOME` for the operator's own home```, and a
   home that encloses `box_dir` is refused with ``` `env.HOME` is <path>, which encloses the box
@@ -483,6 +485,23 @@ A record with any selected process requires version 35.
 For rollback, remove the key from every process table, then follow the
 [rollback steps](native-filesystem-policy.md#stored-configuration-and-rollback).
 Older builds do not recognize the key, even when its value is `false`.
+
+### Home selection for local tools
+
+When the operator sets `env.HOME` under `[agent]`, the agent and Strands Shell use that directory.
+A registered tool or local server with no `env.HOME` uses the operator's home during `box run`.
+If those directories differ, Box reports both paths and names each tool or local server that relies
+on the default. To keep the operator's profile explicitly, set `env.HOME = "~"` under `[tool.<name>]`
+or a local `[mcp.<name>]`. Box passes the directory named by the Box process's `HOME` to that program.
+To use a different directory, set an absolute path. File access still requires the program's own
+grants. A configuration that uses the selector writes [record version 45](native-filesystem-policy.md#stored-configuration-and-rollback).
+
+For example, an operator who runs Box with `HOME=/home/alex` and sets the agent's home to
+`/work/agent` sees this warning for a registered tool named `git`:
+
+```text
+strands-box: warning[B0216]: [tool.git] uses the operator's HOME /home/alex. If the default changes to the agent's HOME /work/agent, set env.HOME = "~" in [tool.git] to keep the operator's profile.
+```
 
 ### Mach services
 
@@ -1495,7 +1514,7 @@ read = ["~/.local/share/uv/tools/mcp-server-fetch", "~/.local/share/uv/python"]
 | `type` | string | `stdio` or `http`. |
 | `command` | string array | For `stdio`: a bare program name or absolute executable path, followed by its arguments. The executable's filename names the alias in the box's `bin/`. The harness runs that alias with the arguments. Two tables can share an alias when their arguments distinguish them. See [executable paths](mcp.md#select-an-executable-by-path). |
 | `workspace` | string | For `stdio`: the server's initial working directory. It grants nothing. |
-| `env` | table | For `stdio`: the literal environment the server receives. `HOME` and `PATH` default to the operator's own, as for `[agent]`. |
+| `env` | table | For `stdio`: the environment the server receives. `HOME` and `PATH` default to the operator's own. See [Home selection for local tools](#home-selection-for-local-tools). |
 | `filesystem` | table | For `stdio`: the six lists the server's own syscalls reach, the same six a `[tool.<name>.filesystem]` takes; a `metadata` or `exec` list is refused by name. An absent table grants nothing, so the server's sandbox has the runtime minimum and the reach that [a local MCP server's sandbox](../design/containment.md#local-mcp-servers) states. |
 | `argument_wildcards` | bool | For `stdio`: `false` by default. `true` lets this server's whole-argument `*` entries match and forward caller-supplied values. See [argument wildcards](mcp.md#argument-wildcards). |
 | `network.contain_egress` | bool | For `stdio`: `true` by default. `false` gives this one server direct network access, with no gateway, no policy decision per request, and no credential injection. |

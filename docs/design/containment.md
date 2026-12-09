@@ -139,9 +139,10 @@ the same four plus `network`. One translator turns each of them into a set of sa
   variables. `HOME` is the operator's own home unless `env.HOME` names another directory, and a home
   grants nothing either. See [`HOME` is the operator's own
   home](decisions.md#home-is-the-operators-and-the-workspace-is-entered). [`env`](../user/config.md)
-  refuses four kinds of entry. A library caller can check one entry with `check_workload_env(name,
-  value)`. It uses the same checks as `box.toml` loading, except that it cannot reject a `HOME` in
-  or above `box_dir` without knowing `box_dir`. The error's `kind()` returns an `EnvRefusal`.
+  refuses four kinds of entry. For processes using the gateway, a library caller can check an agent entry with
+  `check_workload_env(name, value)` and a registered tool or local server entry with
+  `check_local_tool_env(name, value)`. Only the local tool and server tables accept `HOME="~"`.
+  Box checks absolute home paths against `box_dir` when it loads the configuration. The error's `kind()` returns an `EnvRefusal`.
   `InvalidName` means the name is invalid. `SetByBox` identifies a name Box supplies. `LoadsCode`
   identifies a dynamic-loader variable whose name starts with `LD_` or `DYLD_`. Box rejects
   both families, so `LD_BIND_NOW` gets `LoadsCode` even though that variable need not load code. `NotAbsolute` identifies a relative `HOME` or `TMPDIR`. Callers can use these kinds to drop

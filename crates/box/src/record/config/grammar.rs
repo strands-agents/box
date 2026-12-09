@@ -69,7 +69,7 @@ pub(crate) fn tool_grammars(
 }
 
 /// One TOML key, bare when TOML reads it bare and quoted otherwise.
-fn key_segment(label: &str) -> String {
+pub(crate) fn key_segment(label: &str) -> String {
     if label
         .chars()
         .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-'))

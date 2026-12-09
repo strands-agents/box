@@ -210,16 +210,26 @@ pub enum GrantRefusal {
     Other,
 }
 
-/// Check one `env` entry of `[agent]`, a `[tool.<name>]`, or a stdio `[mcp.<name>]` with the checks
-/// that need no other key; a box also refuses an `env.HOME` in or above `box_dir`.
+/// Check one gateway-routed `[agent]` environment entry without the box directory or other settings.
+/// For a registered tool or a local server, use [`check_local_tool_env`].
 pub fn check_workload_env(name: &str, value: &str) -> Result<(), EnvRefused> {
+    check_process_env(name, value, false)
+}
+
+/// Check one gateway-routed `[tool.<name>]` or stdio `[mcp.<name>]` environment entry.
+/// These processes also accept `HOME="~"` to select the operator's home.
+pub fn check_local_tool_env(name: &str, value: &str) -> Result<(), EnvRefused> {
+    check_process_env(name, value, true)
+}
+
+fn check_process_env(name: &str, value: &str, local_tool: bool) -> Result<(), EnvRefused> {
     let refused = |kind| EnvRefused {
         kind,
         reason: record::config::env::refusal_reason(kind, name, value),
     };
     match record::config::env::refused_name(name) {
         Some(kind) => Err(refused(kind)),
-        None => record::config::env::refused_value(name, value)
+        None => record::config::env::refused_value(name, value, local_tool)
             .map_or(Ok(()), |kind| Err(refused(kind))),
     }
 }

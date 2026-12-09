@@ -147,6 +147,60 @@ fn linux_read_grant(entry: &Path) -> String {
     }
 }
 
+/// Startup names each local process that would switch profiles and gives its valid TOML table.
+#[test]
+fn startup_home_warnings_identify_only_processes_that_would_switch_profiles() {
+    if !namespace_launcher_is_usable() {
+        return;
+    }
+    let fixture = ContractFixture::new();
+    let agent_home = fixture.workspace_text();
+    let operator_home = fixture.home.path().display();
+    fixture.write_document(
+        Some("permit(principal, action, resource);"),
+        no_op_program(),
+        &format!("env.HOME = {agent_home:?}"),
+        &format!(
+            r#"
+[tool."git.v2"]
+command = ["/bin/echo"]
+[tool.pinned]
+command = ["/bin/sh"]
+env.HOME = "~"
+[mcp.local]
+type = "stdio"
+command = ["/bin/echo", "local"]
+[mcp.absolute]
+type = "stdio"
+command = ["/bin/echo", "absolute"]
+env.HOME = {agent_home:?}
+"#
+        ),
+    );
+    let output = fixture.run(&fixture.config, &[]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let warnings: Vec<_> = stderr
+        .lines()
+        .filter(|line| line.contains("B0216"))
+        .collect();
+    assert_eq!(warnings.len(), 2, "{stderr}");
+    for (line, table) in warnings.iter().zip([r#"[tool."git.v2"]"#, "[mcp.local]"]) {
+        assert!(
+            line.contains(&format!(
+                "{table} uses the operator's HOME {operator_home}."
+            )),
+            "{line}"
+        );
+        assert!(
+            line.contains(&format!(
+                "agent's HOME {agent_home}, set env.HOME = \"~\" in {table}"
+            )),
+            "{line}"
+        );
+    }
+}
+
 /// **A box survives its first use, and a later run recovers from a partial private record.**
 ///
 /// The interrupted shapes are a `private/` left at each mode an earlier build wrote, holding a

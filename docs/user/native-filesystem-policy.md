@@ -266,6 +266,8 @@ does not enable mount forwarding. This build rejects nonempty arrays in Linux ru
 and any `receive_mounts` key in macOS run configurations before creating Box state.
 A `secret.type` key on a route or a remote MCP server requires record version 43.
 A [`mach`](config.md#mach-services) table on any tool or local MCP server requires record version 44.
+A [tool or local server that selects `env.HOME = "~"`](config.md#home-selection-for-local-tools) requires record version 45.
+Before returning to an older binary, remove the selector and write a compatible record using the steps below.
 When a configuration selects more than one of these features, it uses the highest required version
 and retains every selection. Older binaries refuse unsupported versions.
 

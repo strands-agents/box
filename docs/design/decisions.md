@@ -412,8 +412,10 @@ a per-box home because it required a copy of the harness's configuration and one
 box. The configuration file also could not show all the resulting reach. `[agent] workspace` names
 the initial working directory. Box renders one entry-only cell for it, so `chdir` succeeds and
 relative paths resolve. The workload's own reads and writes remain refused, as
-`the_workspace_is_enterable_and_unreadable_until_listed` checks. A stdio MCP server also receives
-the operator's home, because it runs as the operator and looks for its session there.
+`the_workspace_is_enterable_and_unreadable_until_listed` checks. During a run, a registered tool or local MCP server receives the operator's home by default.
+An operator can select this same directory explicitly with `env.HOME = "~"` on that process.
+An absolute override selects a different settings directory. Each process still needs its own
+filesystem grants.
 
 <a id="direct-filesystem-reach-is-declared-and-disclosed"></a>
 ### Direct filesystem reach is declared in the configuration and disclosed at startup
