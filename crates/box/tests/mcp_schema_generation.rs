@@ -12,6 +12,14 @@ fn box_binary() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_strands-box"))
 }
 
+/// Box validates each filesystem grant against the path the kernel sees. On macOS `/var` is a link.
+fn schema_fixture_root() -> tempfile::TempDir {
+    let parent = Path::new("/var/tmp")
+        .canonicalize()
+        .expect("resolve the fixture root");
+    tempfile::tempdir_in(parent).expect("create the fixture directory")
+}
+
 fn install_script(path: &Path, script: &str) {
     std::fs::write(path, script).expect("write the fake MCP server");
     #[cfg(unix)]
@@ -462,8 +470,8 @@ fn generate_schema_refuses_a_positional_output_directory() {
 
 #[test]
 fn generate_schema_uses_the_selected_config_outside_the_operator_home() {
-    let home = tempfile::tempdir_in("/var/tmp").expect("an operator home");
-    let root = tempfile::tempdir_in("/var/tmp").expect("an external configuration tree");
+    let home = schema_fixture_root();
+    let root = schema_fixture_root();
     let working = root.path().join("caller/deep");
     let ambient = root.path().join("caller/.strands-box");
     let config = root.path().join("chosen.toml");
@@ -525,8 +533,8 @@ fn generate_schema_uses_the_selected_config_outside_the_operator_home() {
 
 #[test]
 fn generate_schema_leaves_out_a_tool_whose_schema_does_not_generate() {
-    let home = tempfile::tempdir_in("/var/tmp").expect("an operator home");
-    let root = tempfile::tempdir_in("/var/tmp").expect("a configuration tree");
+    let home = schema_fixture_root();
+    let root = schema_fixture_root();
     let bin = root.path().join("bin");
     std::fs::create_dir(&bin).expect("create the server directory");
     let config = root.path().join("box.toml");
@@ -589,7 +597,7 @@ fn generate_schema_leaves_out_a_tool_whose_schema_does_not_generate() {
 
 #[test]
 fn generate_schema_uses_an_absolute_command_instead_of_a_path_decoy() {
-    let home = tempfile::tempdir_in("/var/tmp").expect("an operator home");
+    let home = schema_fixture_root();
     let workspace = home.path().join("workspace");
     let selected = home.path().join("selected tools");
     let decoy = home.path().join("bin");
@@ -768,7 +776,7 @@ fn generate_schema_refuses_a_file_as_the_output_directory() {
 
 #[test]
 fn generate_schema_writes_the_engine_composition_from_a_nested_directory() {
-    let home = tempfile::tempdir_in("/var/tmp").expect("an operator home");
+    let home = schema_fixture_root();
     let workspace = home.path().join("work/service");
     let nested = workspace.join("src/deep");
     let config = workspace.join(".strands-box");
@@ -1451,7 +1459,7 @@ fn a_remote_mcp_failure_keeps_existing_schema_artifacts() {
 
 #[test]
 fn top_level_type_names_are_readable_and_scoped_per_server() {
-    let home = tempfile::tempdir_in("/var/tmp").expect("an operator home");
+    let home = schema_fixture_root();
     let workspace = home.path().join("work/service");
     let config = workspace.join(".strands-box");
     let directory = workspace.join("schemas");
@@ -1525,7 +1533,7 @@ fn top_level_type_names_are_readable_and_scoped_per_server() {
 #[test]
 fn duplicate_tool_names_are_refused_before_schema_install() {
     for across_pages in [false, true] {
-        let home = tempfile::tempdir_in("/var/tmp").expect("an operator home");
+        let home = schema_fixture_root();
         let workspace = home.path().join("work/service");
         let config = workspace.join(".strands-box");
         let directory = workspace.join("schemas");
@@ -1581,7 +1589,7 @@ fn duplicate_tool_names_are_refused_before_schema_install() {
 #[cfg(unix)]
 #[test]
 fn colliding_server_namespaces_are_refused_before_schema_install() {
-    let home = tempfile::tempdir_in("/var/tmp").expect("an operator home");
+    let home = schema_fixture_root();
     let workspace = home.path().join("work/service");
     let config = workspace.join(".strands-box");
     let directory = workspace.join("schemas");
@@ -1657,7 +1665,7 @@ fn colliding_server_namespaces_are_refused_before_schema_install() {
 
 #[test]
 fn input_local_type_shadows_the_same_named_server_type() {
-    let home = tempfile::tempdir_in("/var/tmp").expect("an operator home");
+    let home = schema_fixture_root();
     let workspace = home.path().join("work/service");
     let config = workspace.join(".strands-box");
     let directory = workspace.join("schemas");
@@ -1739,7 +1747,7 @@ fn input_local_type_shadows_the_same_named_server_type() {
 
 #[test]
 fn paginated_tools_and_a_server_ping_complete_one_schema() {
-    let home = tempfile::tempdir_in("/var/tmp").expect("an operator home");
+    let home = schema_fixture_root();
     let workspace = home.path().join("work/service");
     let config = workspace.join(".strands-box");
     let directory = workspace.join("schemas");
@@ -1904,7 +1912,7 @@ fn unrepresentable_home_and_workspace_paths_refuse_offline_launch() {
 
 #[test]
 fn an_incompatible_initialize_result_is_refused_before_tools_list() {
-    let home = tempfile::tempdir_in("/var/tmp").expect("an operator home");
+    let home = schema_fixture_root();
     let workspace = home.path().join("work/service");
     let config = workspace.join(".strands-box");
     let directory = workspace.join("schemas");
@@ -1957,7 +1965,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2099-01-01",
 
 #[test]
 fn a_server_without_the_tools_capability_is_refused_before_tools_list() {
-    let home = tempfile::tempdir_in("/var/tmp").expect("an operator home");
+    let home = schema_fixture_root();
     let workspace = home.path().join("work/service");
     let config = workspace.join(".strands-box");
     let directory = workspace.join("schemas");
@@ -2076,8 +2084,8 @@ fn npx_lists_a_cached_version_offline_and_preserves_schemas_with_an_empty_cache(
         eprintln!("skipping: install Node.js and its bundled npx to test offline npm discovery");
         return;
     };
-    let fixture = tempfile::tempdir_in("/var/tmp").unwrap();
-    let root = fixture.path().canonicalize().unwrap();
+    let fixture = schema_fixture_root();
+    let root = fixture.path();
     let workspace = root.join("work");
     let home = root.join("home");
     let package = root.join("package");
@@ -2113,7 +2121,7 @@ require('node:readline').createInterface({{input:process.stdin}}).on('line', lin
     );
     let tar = Command::new("tar")
         .args(["-czf", "-", "package"])
-        .current_dir(&root)
+        .current_dir(root)
         .output()
         .unwrap();
     assert!(
@@ -2266,8 +2274,8 @@ read_file = [{env:?}, {node:?}, {shell:?}]
 #[cfg(unix)]
 #[test]
 fn offline_retry_uses_the_same_profile_without_network_or_gateway() {
-    let scratch = tempfile::tempdir_in("/var/tmp").unwrap();
-    let root = scratch.path().canonicalize().unwrap();
+    let scratch = schema_fixture_root();
+    let root = scratch.path();
     let operator = root.join("operator");
     let home = root.join("profile");
     let workspace = root.join("project");
@@ -2369,14 +2377,14 @@ write_file = [{trace:?}]
 #[cfg(unix)]
 #[test]
 fn an_offline_server_cannot_write_either_schema_before_discovery_succeeds() {
-    let scratch = tempfile::tempdir_in("/var/tmp").unwrap();
-    let root = scratch.path().canonicalize().unwrap();
+    let scratch = schema_fixture_root();
+    let root = scratch.path();
     let workspace = root.join("workspace");
     std::fs::create_dir(&workspace).unwrap();
     let directory = root.join("output");
     let previous = install_existing_artifacts(&directory);
     let server = root.join("fixture-server");
-    install_failing_server(&root, "fixture-server");
+    install_failing_server(root, "fixture-server");
     let config = workspace.join("box.toml");
     for schema in [&previous.0, &previous.1] {
         std::fs::write(
@@ -2400,7 +2408,7 @@ write_file=[{schema:?}]
             .arg(&config)
             .arg("--output-dir")
             .arg(&directory)
-            .env("HOME", &root)
+            .env("HOME", root)
             .current_dir(&workspace)
             .output()
             .unwrap();
@@ -2411,56 +2419,83 @@ write_file=[{schema:?}]
     }
 }
 
-#[cfg(all(unix, feature = "native-filesystem-policy"))]
+#[cfg(unix)]
 #[test]
-fn offline_listing_refuses_a_server_that_requires_native_filesystem_policy() {
-    let scratch = tempfile::tempdir_in("/var/tmp").unwrap();
-    let root = scratch.path().canonicalize().unwrap();
+fn offline_listing_inherits_native_filesystem_policy_unless_the_server_opts_out() {
+    let scratch = schema_fixture_root();
+    let root = scratch.path();
     let workspace = root.join("workspace");
     std::fs::create_dir(&workspace).unwrap();
     let previous = install_existing_artifacts(&workspace.join("schemas"));
     let server = root.join("catalog-server");
-    install_failing_server(&root, "catalog-server");
-    std::fs::write(
-        workspace.join("box.toml"),
-        format!(
-            r#"name="offline"
+    install_server(root, "catalog-server", "catalog_tool", "value");
+    let config = workspace.join("box.toml");
+    let list = |selection: &str| {
+        std::fs::write(
+            &config,
+            format!(
+                r#"name="offline"
 box_dir="/nonexistent/schema-generation"
 [experimental-features]
 native-filesystem-policy=true
 [mcp.catalog]
 type="stdio"
 command=[{server:?}]
-native-filesystem-policy=true
+{selection}
 "#
-        ),
-    )
-    .unwrap();
-    let output = Command::new(box_binary())
-        .args([
-            "policy",
-            "generate-schema",
-            "--config",
-            "box.toml",
-            "--output-dir",
-            "schemas",
-        ])
-        .env("HOME", &root)
-        .current_dir(&workspace)
-        .output()
+            ),
+        )
         .unwrap();
+        allow_server_fixture(&config, &workspace, "catalog", Some("catalog-server"), None);
+        Command::new(box_binary())
+            .args([
+                "policy",
+                "generate-schema",
+                "--config",
+                "box.toml",
+                "--output-dir",
+                "schemas",
+            ])
+            .env("HOME", root)
+            .current_dir(&workspace)
+            .output()
+            .unwrap()
+    };
+    let output = list("");
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("offline discovery cannot attach") && stderr.contains("catalog"),
-        "{stderr}"
-    );
     assert_existing_artifacts(&previous);
+    if cfg!(all(
+        feature = "native-filesystem-policy",
+        any(
+            target_os = "macos",
+            all(target_os = "linux", target_arch = "aarch64")
+        )
+    )) {
+        assert!(
+            stderr.contains("offline discovery cannot attach") && stderr.contains("catalog"),
+            "{stderr}"
+        );
+        let opted_out = list("native-filesystem-policy=false");
+        assert!(
+            opted_out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&opted_out.stderr)
+        );
+        let actions = std::fs::read_to_string(previous.0).unwrap();
+        assert!(actions.contains(r#"action "catalog_tool""#), "{actions}");
+    } else {
+        // Builds without a native backend reject the global setting before preparing any server.
+        assert!(
+            stderr.contains("experimental feature `native-filesystem-policy` requires a supported"),
+            "{stderr}"
+        );
+    }
 }
 
 #[test]
 fn one_server_failure_leaves_every_existing_schema_unchanged() {
-    let home = tempfile::tempdir_in("/var/tmp").expect("an operator home");
+    let home = schema_fixture_root();
     let workspace = home.path().join("work/service");
     let config = workspace.join(".strands-box");
     let directory = workspace.join("schemas");

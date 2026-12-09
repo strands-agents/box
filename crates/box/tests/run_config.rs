@@ -217,9 +217,16 @@ zsh -c 'printf "shell=%s\n" "$HOME"; git config --global --get fixture.profile |
         let agent_env = agent_home
             .map(|p| format!("env.HOME = {p:?}"))
             .unwrap_or_default();
+        // Xcode Git also checks its system gitconfig. This fixture grants only the user profiles.
         fixture.write_document(
-            Some("permit(principal, action, resource);"), "/bin/bash", &agent_env,
-            &format!("[agent.filesystem]\nread_file = {profiles:?}\n[tool.git]\ncommand = [{git:?}]\n{tool_env}\n[tool.git.filesystem]\nread_file = {profiles:?}\n{opt_in}"),
+            Some("permit(principal, action, resource);"),
+            "/bin/bash",
+            &agent_env,
+            &format!(
+                "[agent.filesystem]\nread_file = {profiles:?}\n\
+                 [tool.git]\ncommand = [{git:?}]\nenv.GIT_CONFIG_NOSYSTEM = \"1\"\n{tool_env}\n\
+                 [tool.git.filesystem]\nread_file = {profiles:?}\n{opt_in}"
+            ),
         );
         let output = fixture.run(&fixture.config, &["-c", workload]);
         let reported = text(&output);

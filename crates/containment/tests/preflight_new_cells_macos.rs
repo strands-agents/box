@@ -265,6 +265,50 @@ fn all_three_cells_compose_in_one_profile() {
     assert_eq!(output.status.code(), Some(0), "{text}");
 }
 
+/// An offline workload starts with its file grants intact and cannot contact a listening host port.
+#[test]
+fn an_offline_workload_can_read_its_settings_but_cannot_use_tcp() {
+    let fixture = Fixture::new();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a listening host port");
+    let server = listener.local_addr().expect("the host address");
+    let bind_port = free_port();
+    let bind_address = format!("127.0.0.1:{bind_port}");
+    // Local server discovery grants runtime services and execution across authorized toolchains.
+    let config = probe_runs(fixture.baseline())
+        .allow_runtime_services()
+        .allow_broad_exec();
+    let online = config
+        .clone()
+        .set_network(
+            Network::localhost()
+                .connect(server.port())
+                .listen(bind_port),
+        )
+        .expect("allow the tested endpoints");
+    let output = fixture.self_contained(
+        &online,
+        &[
+            format!("expect-ok:connect:{server}"),
+            format!("expect-ok:listen:{bind_address}"),
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        report("online control", &output)
+    );
+    let offline = config.set_network(Network::Blocked).expect("block TCP");
+    let output = fixture.self_contained(
+        &offline,
+        &[
+            format!("expect-ok:read:{}", s(&fixture.work.join("readable.txt"))),
+            format!("expect-deny:connect:{server}"),
+            format!("expect-deny:listen:{bind_address}"),
+        ],
+    );
+    assert!(output.status.success(), "{}", report("offline", &output));
+}
+
 /// The kernel admits a listen on the granted port and refuses one on any other port.
 #[test]
 fn a_listen_port_is_the_only_port_the_workload_can_listen_on() {

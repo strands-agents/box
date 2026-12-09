@@ -196,18 +196,6 @@ fn require_expressible(config: &ContainmentConfig) -> Result<()> {
             "configuration outside the fixed macOS Agent profile",
         ));
     }
-    match config.network() {
-        // Localhost, with or without inbound ports, or AllowAll (operator-declared native egress,
-        // contain_egress = false).
-        Network::Localhost { .. } => {}
-        Network::AllowAll => {}
-        _ => {
-            return Err(unsupported(
-                "network access other than localhost ports or native (allow-all) egress",
-            ));
-        }
-    }
-
     // Grouping is validation only. The renderer walks the grants themselves.
     let grouped = group_by_path(config)?;
     let with = |operation: Operation, scope: Scope| -> Vec<&PathGrant> {
@@ -932,6 +920,7 @@ pub(crate) fn render_profile_with_streams(
                     ));
             }
         }
+        // The base (deny network*) rule applies. Only explicit pathname socket grants remain.
         Network::Blocked => {}
     }
 

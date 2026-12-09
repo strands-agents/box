@@ -1365,6 +1365,7 @@ fn network_allows(rules: &str) -> Vec<(String, String)> {
 #[test]
 fn every_network_allow_names_a_granted_target() {
     for (network, direct) in [
+        (Network::Blocked, vec![]),
         (
             Network::localhost().connect(43123),
             vec!["(remote tcp \"localhost:43123\")"],
@@ -1387,7 +1388,8 @@ fn every_network_allow_names_a_granted_target() {
             .expect("socket grant")
             .set_network(network.clone())
             .expect("the network shape is accepted")
-            .allow_runtime_services();
+            .allow_runtime_services()
+            .allow_broad_exec();
         let profile = generate_seatbelt_profile(&config).expect("the profile renders");
 
         let write_root = format!("(subpath \"{}\")", home.display());

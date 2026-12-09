@@ -27,8 +27,9 @@
 //! expect-ok:write:<path>         writing <path> must succeed
 //! expect-deny:write:<path>       writing <path> must fail
 //! expect-ok:connect:<addr>       (macOS) TCP connect to <addr> (host:port) must succeed
-//! expect-deny:connect:<addr>     (macOS) TCP connect to <addr> must fail
+//! expect-deny:connect:<addr>     (macOS) TCP connect to <addr> must return EPERM or EACCES
 //! expect-ok:listen:<addr>        (macOS) a TCP bind and listen on <addr> must succeed
+//! expect-deny:listen:<addr>      (macOS) a TCP bind on <addr> must return EPERM or EACCES
 //! expect-ok:http:<host>[:port]   (macOS) HTTP CONNECT to <host> through $HTTP_PROXY,
 //!                                then GET / carrying Authorization: Bearer
 //!                                $HTTP_PHANTOM_TOKEN must return 200
@@ -1167,18 +1168,26 @@ fn run_probe(spec: &str) -> Result<bool, String> {
         "list" => std::fs::read_dir(target)
             .map(|entries| entries.count() > 0)
             .unwrap_or(false),
-        "connect" => {
-            use std::net::TcpStream;
-            use std::time::Duration;
-            match target.parse::<std::net::SocketAddr>() {
-                Ok(addr) => TcpStream::connect_timeout(&addr, Duration::from_secs(2)).is_ok(),
-                Err(e) => return Err(format!("bad addr {target}: {e}")),
+        "connect" | "listen" => {
+            let address = target
+                .parse::<std::net::SocketAddr>()
+                .map_err(|error| format!("bad address {target}: {error}"))?;
+            let outcome = if op == "connect" {
+                std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_secs(2))
+                    .map(drop)
+            } else {
+                std::net::TcpListener::bind(address).map(drop)
+            };
+            match outcome {
+                Ok(()) => true,
+                Err(error) if error.raw_os_error().is_some_and(is_refusal) => false,
+                Err(error) => {
+                    return Err(format!(
+                        "{op}({target}) failed without a permission denial: {error}"
+                    ));
+                }
             }
         }
-        "listen" => match target.parse::<std::net::SocketAddr>() {
-            Ok(addr) => std::net::TcpListener::bind(addr).is_ok(),
-            Err(e) => return Err(format!("bad addr {target}: {e}")),
-        },
         "http" => http_probe(target)?,
         // `procargs:self` reads this process's own argv/environment,
         // `procargs:child` a child forked inside this same box, and
