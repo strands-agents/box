@@ -168,7 +168,7 @@ is what you intended.
 | `B0214` | warning | A credsd route names no secret.type, so it signs with AWS credentials. | Set `secret.type = "aws"`, or `"token"` for a token. A later release requires the key. See [credential sources](egress.md#credential-sources). |
 | `B0215` | note | A process may register or look up these macOS Mach services, with no policy decision over their messages, and a name it registers is unavailable to host programs. | Check each name. Remove an entry from the `mach` table if the process does not register or look up that service, and keep `register` entries narrow. See [Mach services](config.md#mach-services). |
 | `B0216` | warning | The tool uses the operator's home by default and would switch profiles if it inherited the agent's configured home. | Set `env.HOME = "~"` on that tool or local server to keep using the operator's home. See [Home selection for local tools](config.md#home-selection-for-local-tools). |
-| `B0217` | note | The agent and the named local programs share read-only settings in the reported directory. | Give each program a separate writable directory for session data. See [Home selection for local tools](config.md#home-selection-for-local-tools). |
+| `B0217` | note | Box protects this shared settings directory against writes by programs in the box. | Give each program a separate writable directory for session data. See [Home selection for local tools](config.md#home-selection-for-local-tools). |
 
 <a id="b03"></a>
 
