@@ -391,7 +391,9 @@ The inert-rule check sorts each rule into one of three classes:
 
 - Box refuses rules it can prove are inert. These include undeclared actions or fields,
   `context.input.ip` under a network action, and path or host literals that cannot match any
-  reported path or destination host. It also refuses address literals that cannot match a pinned
+  reported path or destination host. Under `mcp:call` it refuses a `uri` literal that is not the
+  [normalized resource URI](mcp.md#policy-levels) a decision reads. It also refuses address
+  literals that cannot match a pinned
   destination or belong to the other address family, and `ip6` patterns with a dotted quad outside
   the `::ffff:` form. Two rules cannot share an `@id`. A cap written as a `permit` beside an
   unconditional `permit` for the same action is also refused, because it cannot narrow that permit.
@@ -407,9 +409,13 @@ The inert-rule check sorts each rule into one of three classes:
   [the operator home](../user/policy.md#a-literal-that-nothing-can-match).
   The check reads a literal through a record or a set around both operands, and through
   `contains`, `containsAny`, and `containsAll`. It also refuses, as an unsupported clause, a rule
-  that reads a `context.input` path, program, or host attribute where it cannot read the
-  comparison, so such a read never loads as a rule that decides nothing. A literal in a temporal
-  pattern is not judged, and loads unchanged.
+  that reads a `context.input` path, program, host, or resource `uri` attribute where it cannot read
+  the comparison, so such a read never loads as a rule that decides nothing. A literal in a temporal
+  pattern is not judged, and loads unchanged. A `uri` pattern is judged only by its leading text up
+  to the last `/` before the first wildcard, and only when Box can normalize that text, so a pattern
+  that is inert in a later segment loads. The one refusal of text Box cannot normalize is a space, a
+  control character, or a backslash in a pattern whose text before the first wildcard names the
+  scheme, which no completion removes.
 
   The `ip` refusal is a check of Box's own, ahead of strict validation, and prevents a rule from
   loading without effect. `net:connect` carries `ip4` and `ip6` and no `ip`, so `context.input has
