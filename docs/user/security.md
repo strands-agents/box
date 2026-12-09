@@ -138,8 +138,9 @@ records why, the item links it.
   before the call changes**, even a comment. A rule that writes its `when temporal` clause inline
   keeps its count until that clause changes. Every rule in this guide is written inline. See
   [residual risk](../design/policy.md#residual-risk).
-- **Monty resolves the agent's home before it checks file rules.** If the agent's configured
-  home is a symlink, Python scripts can name files through either the link or its target.
+- **Monty resolves the agent's home before it checks file rules.** When a script names a file
+  under a linked agent home, policy sees the home directory Box resolved at startup.
+  To use the target name directly, the script needs a [hosted filesystem root](config.md#hosted-filesystem-roots) that covers it.
   For any other symlink in the path, policy and the decision log use the name the script supplied.
   Monty then refuses the file operation. Use that link's target directly. See
   [how Box decides a file operation](../design/monty.md#how-box-decides-a-file-operation).

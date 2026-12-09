@@ -814,9 +814,10 @@ if `/data` is a symbolic link to `/mnt/storage`, the native mount selection may 
 but hosted commands must use `/mnt/storage`. A policy rule for `/data/*` does not restrict
 `/mnt/storage/*`.
 
-If the agent's configured home is a symbolic link, Shell commands and Python scripts can use
-either name for that directory. Box checks file rules against the home it resolved at startup.
-For files under the operator's home, `~/<relative path>` is the name policy sees.
+If the agent's configured home is a symbolic link, use the configured name in Shell commands
+and Python scripts. Box checks file rules against the home it resolved at startup. The target
+name can reach the same host files only if a hosted root also covers that name, such as the
+operator's home or the workspace. For files under the operator's home, policy sees `~/<relative path>`.
 
 Assume the agent selects `/mnt/storage`, the mounted filesystem contains `input.txt`, and policy
 permits the commands and reads. Inside the agent, run these commands from its workspace to read
