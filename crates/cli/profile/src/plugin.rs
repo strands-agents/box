@@ -1117,6 +1117,41 @@ pub(crate) fn refuse_pack_references(
     Ok(())
 }
 
+/// Each reference that `egress`, `mcp`, and `telemetry` name in the scheme of a secret source, by
+/// scheme, as `(the reference, its name)`. The name is the text after `://` without a `#FIELD` at
+/// its end, which is what Box Core writes in place of `{ref}` in the source's `command`. Box Core
+/// reads the reference of a route or an MCP server as written, white space at its end included,
+/// and the reference of a telemetry target without the white space at its ends, so the name is
+/// taken the same way. Keep this in step with Box Core's `split_reference` and
+/// `telemetry_secret_uri`, which Box Core does not export.
+pub(crate) fn reference_names(
+    egress: &toml::Table,
+    mcp: &toml::Table,
+    telemetry: &toml::Table,
+) -> BTreeMap<String, Vec<(String, String)>> {
+    let table = toml::Table::from_iter(
+        [("egress", egress), ("mcp", mcp), ("telemetry", telemetry)]
+            .map(|(section, entries)| (section.to_string(), toml::Value::Table(entries.clone()))),
+    );
+    let mut found: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    for (at, _, reference) in references(&table) {
+        let reference = if at.first().is_some_and(|section| section == "telemetry") {
+            reference.trim()
+        } else {
+            reference.as_str()
+        };
+        let Some((scheme, rest)) = reference.split_once("://") else {
+            continue;
+        };
+        let name = rest.split_once('#').map_or(rest, |(name, _)| name);
+        let names = found.entry(scheme.to_string()).or_default();
+        if !names.iter().any(|(_, held)| held == name) {
+            names.push((reference.to_string(), name.to_string()));
+        }
+    }
+    found
+}
+
 /// Each credential reference in `table`, as `(its key path, its key as written, the reference)`:
 /// the `secret` of each egress route, MCP server, and telemetry target, and the `auth` of each
 /// backend of a route.
