@@ -2173,7 +2173,7 @@ fn no_declared_servers_write_both_canonical_artifacts_and_keep_legacy_files() {
 fn npx_lists_a_cached_version_offline_and_preserves_schemas_with_an_empty_cache() {
     use base64::Engine as _;
     use sha2::{Digest as _, Sha512};
-    use std::io::{BufRead as _, Write as _};
+    use std::io::{BufRead as _, Read as _, Write as _};
 
     // Match the npm/Node installation on PATH; hosted macOS uses the Node 22 distribution.
     let installed = |name: &str| {
@@ -2208,6 +2208,12 @@ fn npx_lists_a_cached_version_offline_and_preserves_schemas_with_an_empty_cache(
         &empty,
     ] {
         std::fs::create_dir(directory).unwrap();
+    }
+    // npm opens the user and global configuration separately, before it initializes its log.
+    let user_config = server_workspace.join("user.npmrc");
+    let global_config = server_workspace.join("global.npmrc");
+    for config in [&user_config, &global_config] {
+        std::fs::write(config, []).unwrap();
     }
     let name = "box-schema-fixture";
     let version = "1.0.0";
@@ -2286,7 +2292,8 @@ require('node:readline').createInterface({{input:process.stdin}}).on('line', lin
         .env("npm_config_registry", &registry)
         .env("npm_config_cache", &trusted)
         .env("npm_config_fetch_retries", "0")
-        .env("npm_config_userconfig", "/dev/null")
+        .env("npm_config_userconfig", &user_config)
+        .env("npm_config_globalconfig", &global_config)
         .env("npm_config_audit", "false")
         .env("npm_config_update_notifier", "false")
         .current_dir(&workspace)
@@ -2317,7 +2324,23 @@ require('node:readline').createInterface({{input:process.stdin}}).on('line', lin
     let npm = npx.parent().unwrap().parent().unwrap();
     let shell = std::fs::canonicalize("/bin/bash").unwrap();
     let env = std::fs::canonicalize("/usr/bin/env").unwrap();
-    let list = |cache: &Path| {
+    let diagnostic = server_workspace.join("report-npx-error");
+    install_script(
+        &diagnostic,
+        r#"#!/bin/bash
+exec 2>>"$npm_config_cache/fixture-stderr"
+printf 'Starting npx\n' >&2
+"$@"
+status=$?
+printf 'npx exited with status %s\n' "$status" >&2
+exit "$status"
+"#,
+    );
+    let list = |cache: &Path, trace: bool| {
+        let mut command = vec![npx.to_str().unwrap(), "--yes", &package_spec];
+        if trace {
+            command.insert(0, diagnostic.to_str().unwrap());
+        }
         std::fs::write(
             workspace.join("box.toml"),
             format!(
@@ -2325,12 +2348,16 @@ require('node:readline').createInterface({{input:process.stdin}}).on('line', lin
 box_dir = {state:?}
 [mcp.cached]
 type = "stdio"
-command = [{npx:?}, "--yes", {package_spec:?}]
+command = {command:?}
 workspace = {server_workspace:?}
 env.PATH = {search_path:?}
+# Both Node processes use an empty OpenSSL configuration in this offline fixture.
+env.OPENSSL_CONF = "/dev/null"
 env.npm_config_registry = {registry:?}
 env.npm_config_cache = {cache:?}
 env.npm_config_offline = "true"
+env.npm_config_userconfig = {user_config:?}
+env.npm_config_globalconfig = {global_config:?}
 env.npm_config_script_shell = {shell:?}
 [mcp.cached.filesystem]
 read = [{npm:?}, {cache:?}, {server_workspace:?}]
@@ -2355,29 +2382,31 @@ read_file = [{env:?}, {node:?}, {shell:?}]
             .output()
             .unwrap()
     };
-    let listed = list(&warm);
-    if !listed.status.success() {
-        let logs = std::fs::read_dir(warm.join("_logs"))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|log| std::fs::read_to_string(log.path()).ok())
-            .flat_map(|text| {
-                text.lines()
-                    .filter(|line| line.contains("error"))
-                    .map(str::to_owned)
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>();
-        panic!(
-            "{}\nnpm fixture errors: {logs:?}",
-            String::from_utf8_lossy(&listed.stderr)
-        );
-    }
+    // Run the real npx command first. Only retry with stderr captured when an assertion fails.
+    let report = |cache: &Path| {
+        let retried = list(cache, true);
+        let mut bytes = Vec::new();
+        if let Ok(file) = std::fs::File::open(cache.join("fixture-stderr")) {
+            file.take(4096).read_to_end(&mut bytes).unwrap();
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        format!(
+            "diagnostic listing status: {}; fixture stderr: {:?}",
+            retried.status,
+            text.replace(root.to_str().unwrap(), "<fixture>")
+        )
+    };
+    let listed = list(&warm, false);
+    assert!(
+        listed.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&listed.stderr),
+        report(&warm)
+    );
     let actions = std::fs::read(&paths.0).unwrap();
     let events = std::fs::read(&paths.1).unwrap();
     assert!(String::from_utf8_lossy(&actions).contains(r#"action "cached_profile_tool""#));
-    let refused = list(&empty);
+    let refused = list(&empty, false);
     assert!(!refused.status.success());
     let error = String::from_utf8_lossy(&refused.stderr);
     assert!(
@@ -2386,14 +2415,15 @@ read_file = [{env:?}, {node:?}, {shell:?}]
     );
     assert!(!error.contains("did not complete within"), "{error}");
     let cache_miss = std::fs::read_dir(empty.join("_logs"))
-        .expect("npm wrote a log for the empty cache")
-        .any(|log| {
-            let text = std::fs::read_to_string(log.unwrap().path()).unwrap();
-            text.contains("ENOTCACHED") && text.contains(name)
-        });
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|log| std::fs::read_to_string(log.path()).ok())
+        .any(|text| text.contains("ENOTCACHED") && text.contains(name));
     assert!(
         cache_miss,
-        "npm must report that the requested package is absent from the cache"
+        "npm must report that the requested package is absent from the cache\n{}",
+        report(&empty)
     );
     assert_eq!(std::fs::read(&paths.0).unwrap(), actions);
     assert_eq!(std::fs::read(&paths.1).unwrap(), events);
