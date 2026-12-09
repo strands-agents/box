@@ -1387,6 +1387,26 @@ pub(crate) fn detect(
         if argument && let Some(fields) = import.value.as_object_mut() {
             fields.remove("args");
         }
+        let settings: Vec<String> = import
+            .value
+            .as_object()
+            .map(|fields| held_settings(fields, &*sources, context.credentials))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(field, ..)| field)
+            .collect();
+        // An entry cannot lose its `url`, and an entry that is no table has no field to lose, so
+        // each stays out as a whole.
+        if settings.iter().any(|field| field == "url")
+            || bare_credential(&import.value, &*sources, context.credentials)
+        {
+            continue;
+        }
+        if let Some(fields) = import.value.as_object_mut() {
+            for field in &settings {
+                fields.remove(field);
+            }
+        }
         if (holds || program.is_some())
             && let Some(fields) = import.value.as_object_mut()
         {
@@ -1656,6 +1676,10 @@ fn convert(
         Some(Value::Bool(true)) => return Err("is turned off (disabled = true)".into()),
         Some(_) => return Err("`disabled` is not true or false".into()),
     }
+    // Before each check that names a value in its reason, such as the one of `type`.
+    if let Some(reason) = holds_setting(fields, &*sources, context.credentials) {
+        return Err(reason);
+    }
     let transport = transport_of(fields)?;
     if let Some(syntax) = syntax
         && let Some(reason) = unread(fields, roles, syntax)
@@ -1714,6 +1738,16 @@ fn convert(
             return Err(format!(
                 "takes its key from {}, which {source}, so the box sends its value to no host",
                 key.variable
+            ));
+        }
+        let value = sources.env(&key.variable).unwrap_or_default();
+        let named = std::iter::once((key.variable.as_str(), value.as_str()));
+        if let Some((name, variable, source)) =
+            held_credential(named, &*sources, context.credentials)
+        {
+            return Err(format!(
+                "takes its key from {name}, and {name} holds the value of {variable}, which \
+                 {source}, so the box sends its value to no host"
             ));
         }
     }
@@ -2353,9 +2387,36 @@ fn sets_credential(fields: &Map<String, Value>, credentials: &Credentials) -> Op
     })
 }
 
+/// `text` with each `%XX` escape replaced by its byte, as a URL carries a character such as `/` or
+/// `+`. An escape that is not two hex digits stays as written, so a stray `%` hides no value after
+/// it.
+fn percent_unescaped(text: &str) -> String {
+    let mut bytes = Vec::with_capacity(text.len());
+    let mut rest = text.as_bytes();
+    while let Some((&byte, after)) = rest.split_first() {
+        let escape = (byte == b'%')
+            .then(|| after.get(..2))
+            .flatten()
+            .filter(|digits| digits.iter().all(u8::is_ascii_hexdigit))
+            .and_then(|digits| std::str::from_utf8(digits).ok())
+            .and_then(|digits| u8::from_str_radix(digits, 16).ok());
+        match escape {
+            Some(unescaped) => {
+                bytes.push(unescaped);
+                rest = &after[2..];
+            }
+            None => {
+                bytes.push(byte);
+                rest = after;
+            }
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 /// The first `(name, value)` of `env` whose value holds the operator's non-blank value of a
 /// variable that a `pass-secret-env` entry covers, a prefix entry included, as `(name, the
-/// variable, its source)`.
+/// variable, its source)`. A value holds it as written or in percent-encoded form.
 fn held_credential<'a>(
     env: impl Iterator<Item = (&'a str, &'a str)> + Clone,
     sources: &impl Sources,
@@ -2374,9 +2435,10 @@ fn held_credential<'a>(
         if value.trim().is_empty() {
             return None;
         }
-        let (name, _) = env
-            .clone()
-            .find(|(_, held)| held.contains(value.as_str()))?;
+        let (name, _) = env.clone().find(|(_, held)| {
+            held.contains(value.as_str())
+                || (held.contains('%') && percent_unescaped(held).contains(value.as_str()))
+        })?;
         Some((name, variable, source))
     })
 }
@@ -2436,6 +2498,95 @@ fn imports_credential(
     transport_of(fields) == Ok("stdio")
         && (held_credential(values, sources, credentials).is_some()
             || sets_credential(fields, credentials).is_some())
+}
+
+/// Each string in `value`, at any depth, and each key of a table in it, with the key of the table
+/// entry that holds it, if one does.
+fn texts<'a>(value: &'a Value, key: Option<&'a str>, found: &mut Vec<(Option<&'a str>, &'a str)>) {
+    match value {
+        Value::String(text) => found.push((key, text)),
+        Value::Array(items) => items.iter().for_each(|item| texts(item, key, found)),
+        Value::Object(entries) => {
+            for (inner, entry) in entries {
+                found.push((key, inner));
+                texts(entry, Some(inner), found);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether `value`, which is no table, holds the operator's value of a variable that a secret
+/// source passes to its program, so the import cannot remove a field of it.
+fn bare_credential(value: &Value, sources: &impl Sources, credentials: &Credentials) -> bool {
+    if value.is_object() {
+        return false;
+    }
+    let mut found = Vec::new();
+    texts(value, None, &mut found);
+    held_credential(
+        found.iter().map(|(_, text)| ("", *text)),
+        sources,
+        credentials,
+    )
+    .is_some()
+}
+
+/// Each setting of the server `fields`, which is not a stdio server, that holds, as written, the
+/// operator's value of a variable that a secret source passes to its program, a prefix entry
+/// included, as `(the field, its place in a message, the variable, its source)`. The name of a
+/// field counts as a part of the field, and the place of a field whose name holds such a value is
+/// `field name`, so no place holds the value.
+fn held_settings(
+    fields: &Map<String, Value>,
+    sources: &impl Sources,
+    credentials: &Credentials,
+) -> Vec<(String, String, String, String)> {
+    if transport_of(fields) == Ok("stdio") {
+        return Vec::new();
+    }
+    fields
+        .iter()
+        .filter_map(|(field, value)| {
+            let holds = |name: &str| {
+                held_credential(std::iter::once(("", name)), sources, credentials).is_some()
+            };
+            let mut found = vec![(None, field.as_str())];
+            texts(value, None, &mut found);
+            let places: Vec<(String, &str)> = found
+                .into_iter()
+                .map(|(key, text)| {
+                    // A field name or a key that holds the value is not named.
+                    let place = match key.filter(|key| !holds(key)) {
+                        _ if holds(field) => "field name".to_string(),
+                        Some(key) => format!("{field} {key}"),
+                        None => field.clone(),
+                    };
+                    (place, text)
+                })
+                .collect();
+            let named = places.iter().map(|(place, text)| (place.as_str(), *text));
+            let (place, variable, source) = held_credential(named, sources, credentials)?;
+            Some((field.clone(), place.to_string(), variable, source))
+        })
+        .collect()
+}
+
+/// Why a remote server cannot come in, when one of its settings, as written, such as a header or
+/// its `url`, holds the operator's value of a variable that a secret source passes to its
+/// program. The reason names the setting, and never its value.
+fn holds_setting(
+    fields: &Map<String, Value>,
+    sources: &impl Sources,
+    credentials: &Credentials,
+) -> Option<String> {
+    let (_, place, variable, source) = held_settings(fields, sources, credentials)
+        .into_iter()
+        .next()?;
+    Some(format!(
+        "its {place} holds the value of {variable}, which {source}, so the box sends its value \
+         to no host"
+    ))
 }
 
 fn stdio(
@@ -6094,6 +6245,7 @@ mod tests {
                 "arg-mixed": {"command": "tool", "args": ["--arg-mixed", "--as", "ops_real:${OP_ACCOUNT}"], "env": {"LEVEL": "info"}},
                 "arg-off": {"command": "tool", "args": ["--arg-off", "Bearer ops_real"], "enabled": false},
                 "arg-plain": {"command": "tool", "args": ["--arg-plain", "", "ops_other"]},
+                "arg-encoded": {"command": "tool", "args": ["--arg-encoded", "--url=https://x.example.com/?k=ops%5Freal"]},
                 "remote": {"url": "https://vault.example.com", "headers": {"X-Key": "${OP_SERVICE_ACCOUNT_TOKEN}"}}
             }}"#,
         );
@@ -6177,6 +6329,7 @@ mod tests {
                 vault_source(variable)
             )
         };
+        let arg_encoded = argument(2, "OP_SERVICE_ACCOUNT_TOKEN");
         let (arg_mixed, arg_pasted, arg_session) = (
             argument(3, "OP_SERVICE_ACCOUNT_TOKEN"),
             argument(2, "OP_SERVICE_ACCOUNT_TOKEN"),
@@ -6195,6 +6348,7 @@ mod tests {
             reasons(&servers),
             vec![
                 ("alias", alias.as_str()),
+                ("arg-encoded", arg_encoded.as_str()),
                 ("arg-mixed", arg_mixed.as_str()),
                 ("arg-off", other("arg-off")),
                 ("arg-pasted", arg_pasted.as_str()),
@@ -6246,7 +6400,8 @@ mod tests {
                 "arg-session",
                 "arg-mixed",
                 "arg-off",
-                "arg-plain"
+                "arg-plain",
+                "arg-encoded"
             ]
             .map(|name| imported[name].clone()),
             [
@@ -6261,10 +6416,251 @@ mod tests {
                 serde_json::json!({"command": "tool", "env": {"LEVEL": "info"}}),
                 serde_json::json!({"command": "tool", "enabled": false}),
                 serde_json::json!({"command": "tool", "args": ["--arg-plain", "", "ops_other"]}),
+                serde_json::json!({"command": "tool"}),
             ],
             "the agent's copy of a server that writes the value of a credential keeps no `env`, \
              and of one that writes it in an argument no `args`, whatever skips it, and a \
              reference to another variable stays"
+        );
+    }
+
+    /// Only `%` and two hex digits make an escape, so a `%` before a sign or at the end of the
+    /// text stays as written and hides no value after it.
+    #[test]
+    fn a_percent_escape_is_two_hex_digits() {
+        assert_eq!(percent_unescaped("100%+a%2Fb%2fc%"), "100%+a/b/c%");
+        assert_eq!(percent_unescaped("%zz%4"), "%zz%4");
+        assert_eq!(percent_unescaped("p%C3%A4ss"), "päss");
+    }
+
+    /// A remote server whose settings hold, as written, the operator's value of a variable that a
+    /// secret source passes to its program is left out, and the agent's copy of it loses each
+    /// setting that holds the value, in its name, a string, or a key at any depth, or the whole
+    /// server when its `url` holds it, as written or in percent-encoded form. No reason names the
+    /// value. A remote server that takes its key from another variable with that value is left
+    /// out too.
+    #[test]
+    fn a_remote_server_that_holds_the_value_of_a_vault_credential_is_skipped() {
+        let mut host = Host::new();
+        host.set = vec![
+            ("OP_SERVICE_ACCOUNT_TOKEN", "ops_real"),
+            ("OP_SESSION_my", "session_real"),
+            ("MY_OP", "Bearer ops_real"),
+            ("OTHER_KEY", "ops_other"),
+            ("OP_CONNECT_TOKEN", ""),
+        ];
+        host.credentials = vault_credentials();
+        let claude = host.file(
+            ".claude.json",
+            r#"{"s": {
+                "header": {"url": "https://header.example.com", "headers": {"X-Team": "docs", "Authorization": "Bearer ops_real"}},
+                "url": {"type": "http", "url": "https://url.example.com/mcp?key=session_real"},
+                "path": {"url": "https://path.example.com/session_real/mcp", "headers": {"X-Team": "docs"}},
+                "alias": {"url": "https://alias.example.com", "headers": {"X-Key": "${MY_OP}"}},
+                "alias-query": {"url": "https://query.example.com/mcp?key=${MY_OP}"},
+                "off": {"url": "https://off.example.com", "enabled": false, "headers": {"X-Key": "ops_real"}},
+                "sse": {"type": "sse", "url": "https://sse.example.com", "headers": {"X-Key": "ops_real"}},
+                "other-field": {"url": "https://field.example.com", "oauth": {"clientSecret": "ops_real"}, "note": ["keep"]},
+                "two-fields": {"url": "https://two.example.com", "headers": {"X-Key": "session_real"}, "oauth": {"clientSecret": "ops_real"}},
+                "array": {"url": "https://array.example.com", "tags": ["x", {"deep": ["ops_real"]}]},
+                "type": {"type": "ops_real", "url": "https://type.example.com"},
+                "key": {"url": "https://key.example.com", "meta": {"session_real": "ops_real"}},
+                "key-only": {"url": "https://keyonly.example.com", "meta": {"ops_real": "x"}},
+                "top-key": {"url": "https://topkey.example.com", "ops_real": "x"},
+                "top-both": {"url": "https://topboth.example.com", "session_real": {"k": "ops_real"}},
+                "disabled": {"url": "https://disabled.example.com/ops_real", "disabled": true},
+                "encoded-url": {"url": "https://enc.example.com/mcp?pct=100%&key=ops%5freal"},
+                "encoded-header": {"url": "https://ench.example.com", "headers": {"X-Callback": "https://cb.example.com/?t=session%5Freal"}},
+                "encoded-other": {"url": "https://enco.example.com/mcp?pct=100%&key=ops%5Fother"},
+                "bare": "session_real",
+                "plain": {"url": "https://plain.example.com", "headers": {"X-Key": "ops_other"}},
+                "other-key": {"url": "https://other.example.com", "headers": {"X-Key": "${OTHER_KEY}"}}
+            }}"#,
+        );
+        let codex = host.file(
+            ".codex/config.toml",
+            r#"
+            [mcp_servers.static]
+            url = "https://static.example.com"
+            http_headers = { Authorization = "Bearer ops_real" }
+
+            [mcp_servers.bearer-alias]
+            url = "https://bearer.example.com"
+            bearer_token_env_var = "MY_OP"
+
+            [mcp_servers.header-alias]
+            url = "https://named.example.com"
+            env_http_headers = { X-Key = "MY_OP" }
+            "#,
+        );
+        let mut codex_row = with_roles(
+            row(&codex, &["mcp_servers"]),
+            &[
+                ("bearer_token_env_var", "bearer-variable"),
+                ("env_http_headers", "header-variables"),
+            ],
+        );
+        codex_row.env_var_syntax = None;
+        let mut claude_row = with_roles(
+            row(&claude, &["s"]),
+            &[
+                ("command", "references"),
+                ("args", "references"),
+                ("env", "references"),
+                ("headers", "header-references"),
+            ],
+        );
+        claude_row.target = Some(Target {
+            path: host.home().join(".strands/box/storage/claude.json"),
+            kind: Format::Json,
+            key: vec!["s".into()],
+        });
+        let mut mcp = toml::Table::new();
+        let servers = host.detect(&[claude_row, codex_row], &mut mcp);
+        let held = |place: &str, variable: &str| {
+            format!(
+                "its {place} holds the value of {variable}, which {} passes to its program as a \
+                 credential, so the box sends its value to no host",
+                vault_source(variable)
+            )
+        };
+        let alias = "takes its key from MY_OP, and MY_OP holds the value of \
+                     OP_SERVICE_ACCOUNT_TOKEN, which the plugin @box/1password passes to its \
+                     program as a credential, so the box sends its value to no host";
+        assert_eq!(
+            reasons(&servers),
+            vec![
+                ("alias", alias),
+                ("alias-query", alias),
+                (
+                    "array",
+                    held("tags deep", "OP_SERVICE_ACCOUNT_TOKEN").as_str()
+                ),
+                ("bare", "is not a table"),
+                ("bearer-alias", alias),
+                ("disabled", "is turned off (disabled = true)"),
+                (
+                    "encoded-header",
+                    held("headers X-Callback", "OP_SESSION_my").as_str()
+                ),
+                (
+                    "encoded-url",
+                    held("url", "OP_SERVICE_ACCOUNT_TOKEN").as_str()
+                ),
+                (
+                    "header",
+                    held("headers Authorization", "OP_SERVICE_ACCOUNT_TOKEN").as_str()
+                ),
+                ("header-alias", alias),
+                ("key", held("meta", "OP_SERVICE_ACCOUNT_TOKEN").as_str()),
+                (
+                    "key-only",
+                    held("meta", "OP_SERVICE_ACCOUNT_TOKEN").as_str()
+                ),
+                ("off", "is turned off (enabled = false)"),
+                (
+                    "other-field",
+                    held("oauth clientSecret", "OP_SERVICE_ACCOUNT_TOKEN").as_str()
+                ),
+                ("path", held("url", "OP_SESSION_my").as_str()),
+                (
+                    "sse",
+                    held("headers X-Key", "OP_SERVICE_ACCOUNT_TOKEN").as_str()
+                ),
+                (
+                    "static",
+                    held("http_headers Authorization", "OP_SERVICE_ACCOUNT_TOKEN").as_str()
+                ),
+                (
+                    "top-both",
+                    held("field name", "OP_SERVICE_ACCOUNT_TOKEN").as_str()
+                ),
+                (
+                    "top-key",
+                    held("field name", "OP_SERVICE_ACCOUNT_TOKEN").as_str()
+                ),
+                (
+                    "two-fields",
+                    held("headers X-Key", "OP_SESSION_my").as_str()
+                ),
+                ("type", held("type", "OP_SERVICE_ACCOUNT_TOKEN").as_str()),
+                ("url", held("url", "OP_SESSION_my").as_str()),
+            ]
+        );
+        assert_eq!(
+            mcp.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["encoded-other", "other-key", "plain"],
+            "a header with another key, pasted or in a variable, comes in, and so does a URL \
+             with another key in percent-encoded form"
+        );
+        assert_eq!(
+            mcp["other-key"]["secret"]["ref"].as_str(),
+            Some("env://OTHER_KEY")
+        );
+        let imported = &servers.configs[0].servers;
+        assert_eq!(
+            imported.keys().map(String::as_str).collect::<Vec<_>>(),
+            [
+                "alias",
+                "alias-query",
+                "array",
+                "encoded-header",
+                "encoded-other",
+                "header",
+                "key",
+                "key-only",
+                "off",
+                "other-field",
+                "other-key",
+                "plain",
+                "sse",
+                "top-both",
+                "top-key",
+                "two-fields",
+                "type"
+            ],
+            "the agent's copy holds no server whose `url` holds the value of a credential, and \
+             no entry that is no table and holds it"
+        );
+        assert_eq!(
+            [
+                "header",
+                "off",
+                "sse",
+                "other-field",
+                "two-fields",
+                "array",
+                "type",
+                "key",
+                "key-only",
+                "top-key",
+                "top-both",
+                "encoded-header",
+                "encoded-other",
+                "alias",
+                "plain"
+            ]
+            .map(|name| imported[name].clone()),
+            [
+                serde_json::json!({"url": "https://header.example.com"}),
+                serde_json::json!({"url": "https://off.example.com", "enabled": false}),
+                serde_json::json!({"type": "sse", "url": "https://sse.example.com"}),
+                serde_json::json!({"url": "https://field.example.com", "note": ["keep"]}),
+                serde_json::json!({"url": "https://two.example.com"}),
+                serde_json::json!({"url": "https://array.example.com"}),
+                serde_json::json!({"url": "https://type.example.com"}),
+                serde_json::json!({"url": "https://key.example.com"}),
+                serde_json::json!({"url": "https://keyonly.example.com"}),
+                serde_json::json!({"url": "https://topkey.example.com"}),
+                serde_json::json!({"url": "https://topboth.example.com"}),
+                serde_json::json!({"url": "https://ench.example.com"}),
+                serde_json::json!({"url": "https://enco.example.com/mcp?pct=100%&key=ops%5Fother"}),
+                serde_json::json!({"url": "https://alias.example.com", "headers": {"X-Key": "${MY_OP}"}}),
+                serde_json::json!({"url": "https://plain.example.com", "headers": {"X-Key": "ops_other"}}),
+            ],
+            "the agent's copy of a remote server loses each setting that holds the value of a \
+             credential, whatever skips the server, and keeps a reference to another variable \
+             and another key"
         );
     }
 
