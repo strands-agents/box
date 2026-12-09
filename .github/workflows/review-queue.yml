@@ -7,6 +7,7 @@ on:
       - scripts/deliver_review_queue.sh
       - scripts/collect_review_queue.py
       - scripts/review_readiness.py
+      - scripts/review_publication.py
       - scripts/test_collect_review_queue.py
       - .github/strands/pr-risk.*
       - .github/workflows/auto-strands-review.yml
