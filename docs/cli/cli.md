@@ -548,6 +548,9 @@ once for a draft, in the last day before `box` deletes it.
 Nothing is sent until you run `box feedback send` and answer yes.
 [Feedback reports](../../FEEDBACK.md) says what a report holds and what `box` adds to it.
 
+To report a problem or an idea yourself, open an
+[issue](https://github.com/strands-agents/box/issues/new/choose).
+
 ```sh
 box feedback
 ```

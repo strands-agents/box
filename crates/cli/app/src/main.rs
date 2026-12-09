@@ -101,6 +101,7 @@ Examples:
     /// Review the reports your agent drafted about trouble with Box, and send the ones you approve.
     #[command(
         after_help = "Nothing leaves this machine until you run box feedback send and answer yes.
+To report a problem or an idea yourself, open an issue: https://github.com/strands-agents/box/issues/new/choose
 
 Examples:
   box feedback             List the drafts that are waiting, by the run they came from
