@@ -9,6 +9,9 @@ on:
       - scripts/review_readiness.py
       - scripts/review_publication.py
       - scripts/test_collect_review_queue.py
+      - .github/workflows/maintainer-writes.yml
+      - scripts/apply_maintainer_request.py
+      - scripts/test_apply_maintainer_request.py
       - .github/strands/pr-risk.*
       - .github/workflows/auto-strands-review.yml
       - scripts/test_pr_risk.cjs
@@ -38,6 +41,9 @@ jobs:
         run: node --test scripts/test_pr_risk.cjs
       - name: Test review queue collection
         run: python3 -m unittest discover -s scripts -p test_collect_review_queue.py
+      - name: Test maintainer requests
+        working-directory: scripts
+        run: python3 -m unittest test_apply_maintainer_request
       - name: Preview ready pull requests
         env:
           GH_TOKEN: ${{ github.token }}
@@ -59,3 +65,17 @@ jobs:
     secrets:
       role: ${{ secrets.BOX_REVIEW_ROLE_ARN }}
       publisher: ${{ secrets.BOX_REVIEW_PUBLISHER_ARN }}
+
+  maintainer-writes:
+    if: >-
+      github.repository == 'strands-agents/box' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
+      vars.BOX_WRITE_ENABLED == 'true'
+    permissions:
+      contents: read
+      issues: write
+      id-token: write
+    uses: ./.github/workflows/maintainer-writes.yml
+    secrets:
+      role: ${{ secrets.BOX_WRITE_ROLE }}
+      broker: ${{ secrets.BOX_WRITE_BROKER }}

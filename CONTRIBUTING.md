@@ -155,6 +155,8 @@ To block one discussion without submitting a formal **Request changes** review, 
 
 To run the same preview locally, sign in to the GitHub CLI with read access to this repository and run `python3 scripts/collect_review_queue.py /tmp/box-review-queue.json`.
 
+The preview also tests the job that applies maintainer requests to label issues or comment on pull requests. Each public comment starts with the requesting maintainer's verified GitHub username, followed by their message from Slack. Run `python3 -m unittest test_apply_maintainer_request` from `scripts/` to test it locally. These tests use simulated GitHub responses.
+
 ## Reporting a problem
 
 Open an issue on this repository. For a suspected security problem, read
