@@ -84,10 +84,10 @@ A rule spells an operation with the action's own prefix, as `Box::FsReadOperatio
 A value outside the action's set refuses to load. A value with another action's prefix loads, and
 the rule matches no request. Use the prefix from the action's row in the table.
 
-What `path` holds depends on the caller. From Strands Shell, `path` is the target with every
-symlink resolved. From Monty, `path` has `.` and `..` resolved and keeps a symlink as the script
-spelled it. Monty decides a path that goes through a symlink on that spelling and then refuses it,
-whatever the verdict.
+Strands Shell resolves symlinks before it reports the target in `path`. Monty, the hosted Python
+interpreter, removes `.` and `..` from the path. If the agent's configured home is a symlink,
+Monty uses the home directory Box resolved at startup. For other symlinks, policy sees the name
+the script used, and Monty refuses the file operation even if the rule permits it.
 
 A rename is three or four decisions: `fs:read` and `fs:move` on the source, `fs:move` on the
 destination, and `fs:delete` on the destination when it exists (`remove_dir` for a directory,
