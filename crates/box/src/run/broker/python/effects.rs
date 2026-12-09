@@ -41,8 +41,8 @@ impl<'p> MontyPep<'p> {
         ScriptRefusal,
     > {
         let mut judged = RenameDestination::Unbound;
-        let (source, destination, permit) = self.policy.admit_rename(call, |destination| {
-            judged = match reach.approve_mutation(destination, dst_spelled) {
+        let (source, destination, permit) = self.policy.admit_rename(call, |_| {
+            judged = match reach.approve_mutation(&named_path(reach, dst_spelled), dst_spelled) {
                 Ok(approved) => RenameDestination::bound_at(&approved),
                 // The floor refuses this destination after admission, so nothing is read there.
                 Err(_) => RenameDestination::Unbound,
@@ -59,8 +59,7 @@ pub(super) fn admit_and_perform(
     mut call: OsFunctionCall,
     reach: &Reach,
 ) -> Result<ExtFunctionResult, MontyException> {
-    // The spelling the script used, kept before anything rewrites it. Every refusal below
-    // names this rather than the path the box derived from it, because telling a caller about
+    // Keep the script's spelling for error messages and reach checks.
     let spelled = call
         .fs_primary_path()
         .map(str::to_string)
@@ -74,8 +73,7 @@ pub(super) fn admit_and_perform(
         None
     };
 
-    // The script's working directory, applied **before** admission so policy judges the path
-    // the effect will touch. Monty has no working directory of its own, and the script
+    // Monty has no working directory of its own. Resolve relative paths before admission.
     let authored = call.clone();
     root_paths(&mut call, reach);
     let subject = monty_decision_subject(&call, &interceptor.policy);
@@ -120,7 +118,7 @@ pub(super) fn admit_and_perform(
         }
     };
 
-    let Some(admitted) = permit.path() else {
+    if permit.path().is_none() {
         // No path, no filesystem effect: `os.urandom` is answered from the host's entropy, and a
         // clock read, which the VM answers itself under the default `OsPolicy`, from the system
         // clock in UTC; any other no-path call fails closed.
@@ -148,14 +146,14 @@ pub(super) fn admit_and_perform(
         };
         record(permit, FsResult::Completed);
         return Ok(ExtFunctionResult::Return(answer));
-    };
+    }
 
-    // The path policy judged must be the path the effect uses. `ScriptPolicyInterceptor`
-    // resolves **lexically** and never touches the filesystem; its own docs say symlink
+    // Check the script's path against its allowed roots before accessing the host file.
+    let named = named_path(reach, &spelled);
     let approved = match if mutates_authority(&call) {
-        reach.approve_mutation(admitted, &spelled)
+        reach.approve_mutation(&named, &spelled)
     } else {
-        reach.approve(admitted, &spelled)
+        reach.approve(&named, &spelled)
     } {
         Ok(approved) => approved,
         Err(refused) => {
@@ -320,10 +318,17 @@ fn respell(
     }
 }
 
-/// Rewrite every path this call carries as an absolute name.
+/// Resolve an authored path in the interpreter namespace before translating the home mount.
+fn named_path(reach: &Reach, spelled: &str) -> std::path::PathBuf {
+    let absolute = reach.absolute(spelled);
+    strands_shell::vfs::normalize(absolute.to_str().expect("UTF-8 interpreter path")).into()
+}
+
+/// Give policy the startup identity for each named path in the call.
 fn root_paths(call: &mut OsFunctionCall, reach: &Reach) {
     let rooted = |path: &MontyPath| {
-        MontyPath::new(reach.absolute(path.as_str()).to_string_lossy().into_owned())
+        let named = named_path(reach, path.as_str());
+        MontyPath::new(reach.host_identity(&named).to_string_lossy().into_owned())
     };
     match call {
         OsFunctionCall::Exists(path)
@@ -684,7 +689,7 @@ fn perform_rename(
         }
     };
 
-    let approved_src = match reach.approve_mutation(source.as_path(), src_spelled) {
+    let approved_src = match reach.approve_mutation(&named_path(reach, src_spelled), src_spelled) {
         Ok(approved) => approved,
         Err(refused) => {
             interceptor
@@ -704,7 +709,7 @@ fn perform_rename(
             ));
         }
     };
-    let approved_dst = match reach.approve_mutation(destination.as_path(), dst_spelled) {
+    let approved_dst = match reach.approve_mutation(&named_path(reach, dst_spelled), dst_spelled) {
         Ok(approved) => approved,
         Err(refused) => {
             interceptor
@@ -809,6 +814,49 @@ mod tests {
             .canonicalize()
             .expect("the root resolves")
             .join("home")
+    }
+
+    #[test]
+    fn monty_uses_the_recorded_home_for_relative_and_absolute_names() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().canonicalize().unwrap();
+        let home = root.join("actual");
+        let visible = root.join("visible");
+        std::fs::create_dir(&home).unwrap();
+        std::os::unix::fs::symlink(&home, &visible).unwrap();
+        std::fs::write(home.join("notes"), "sample").unwrap();
+        let reach = Reach::over(&visible, Some(&home), None).unwrap();
+        let policy = open_policy(vec![Policy {
+            origin: PathBuf::from("fixture.dw"),
+            text: r#"permit(principal, action == Box::Action::"fs:read", resource)
+                     when { context.input.path == "~/notes" };
+                     permit(principal, action == Box::Action::"fs:move", resource)
+                     when { context.input.path == "~/notes" || context.input.path == "~/archive" };"#
+                .into(),
+        }]);
+        let mut pep = interceptor(&policy);
+        pep.policy = pep.policy.reporting_under(&home);
+        for path in [
+            PathBuf::from("notes"),
+            visible.join("notes"),
+            home.join("notes"),
+        ] {
+            let call = OsFunctionCall::ReadText(MontyPath::new(path.to_str().unwrap().to_owned()));
+            let value = admit_and_perform(&pep, call, &reach).expect("the policy permits notes");
+            assert!(matches!(returned(value), Ok(MontyNode::String(text)) if text == "sample"));
+        }
+
+        let rename = OsFunctionCall::Rename(RenameCallArgs {
+            src: MontyPath::new("notes".to_owned()),
+            dst: MontyPath::new(visible.join("archive").to_str().unwrap().to_owned()),
+        });
+        let value = admit_and_perform(&pep, rename, &reach).expect("the policy permits the move");
+        assert!(matches!(returned(value), Ok(MontyNode::None)));
+        assert!(!home.join("notes").exists());
+        assert_eq!(
+            std::fs::read_to_string(home.join("archive")).unwrap(),
+            "sample"
+        );
     }
 
     /// A relative spelling means the same file it means in the Shell.
