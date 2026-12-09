@@ -9,7 +9,7 @@ Replace each bracketed answer and write the explanation after the period.
 Keep this opening to one to four sentences. Delete optional or unused bullets throughout. -->
 - **Type of change: [Answer]**. <!-- Documentation, Bug fix (correctness), New feature, etc. -->
 - **User impact: [Answer]**. <!-- Who is affected? What happens today, and what changes for them? -->
-- **Author-determined risk level: [Level]**. <!-- Use the criteria in .github/strands/pr-risk.md to choose low, medium, or high. Explain why. -->
+- **Author-determined risk level: [Level]**. <!-- Use .github/strands/pr-risk.md to choose low, medium, or high. Name who could be affected and what could go wrong. -->
 <!-- Add a visible bullet when the change has a material cost or risk:
 - **Trade-off: [Answer]**. State the benefit, who pays the cost, and any workaround.
 A short code or configuration example can follow the point it illustrates. -->
@@ -23,7 +23,7 @@ A short code or configuration example can follow the point it illustrates. -->
 <summary>Design and implementation details</summary>
 
 - **Rationale: [Answer]**. <!-- Explain the choice and link to the relevant code or design decision. -->
-- **Risk: [Answer]**. <!-- Give the impact (low, medium, high) and likelihood for the same outcome. Explain the estimate. -->
+- **Likelihood: [Answer]**. <!-- Explain what would cause the outcome named in the summary and whether reverting the change would restore normal behavior. -->
 - **Implementation: [Answer]**. <!-- Describe the operation before and after. Add a labeled point for any compatibility or dependency change. -->
 - **Related work: [Answer]**. <!-- Link relevant issues, earlier decisions, or deferred work. -->
 
