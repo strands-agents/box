@@ -1078,7 +1078,8 @@ impl HostedBox {
                 Arc::clone(&policy),
                 Arc::clone(&recorder),
                 root.name(),
-                &crate::record::layout::operator_home_directory()?,
+                root.operator_home()
+                    .expect("the box records its operator home"),
                 coordinator_fatal_sender.clone(),
                 #[cfg(all(target_os = "linux", feature = "native-filesystem-policy"))]
                 entry_guard,
