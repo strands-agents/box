@@ -39,14 +39,14 @@ class TestGitHubWrites(unittest.TestCase):
         self.assertEqual(api.call_args_list, reads + [call('/issues/23/labels', {'labels': ['Needs/Docs']})] + reads)
 
     def test_failed_finish_retries_without_duplicating_comment(self):
-        request = dict(self.request, action='comment', value='Please review the docs.')
-        retry = dict(request, lease='c' * 32)
+        request = dict(self.request, action='comment', requester_login='verified-dev', value='Please ask @another-dev.')
+        retry = dict(request, lease='c' * 32, requester_login='renamed-dev')
         foreign = {'user': {'login': 'someone-else'}, 'body': self.marker}
         other_request = {'user': {'login': 'github-actions[bot]'}, 'body': self.marker.replace('a' * 64, 'd' * 64)}
         prior = [foreign, other_request, {'user': None, 'body': self.marker}]
-        body = request['value'] + '\n\n' + self.marker
+        body = 'Requested by @verified-dev via Slack.\n\nPlease ask @another-dev.\n\n' + self.marker
         existing = {'user': {'login': 'github-actions[bot]'}, 'body': body}
-        api = Mock(side_effect=[{'pull_request': {}}, prior, {}, {'pull_request': {}}, [foreign] * 100, [existing]])
+        api = Mock(side_effect=[{'pull_request': {}}, prior, {}, {'pull_request': {}}, [foreign] * 100, [existing], {}])
         broker = Mock(side_effect=[{'request': request}, RuntimeError('completion failed'),
                                    {'request': retry}, {'ok': True}, {'request': None}])
         with patch.object(worker, 'github', api), patch.object(worker, 'broker', broker):
@@ -60,13 +60,25 @@ class TestGitHubWrites(unittest.TestCase):
         claim = call({'op': 'claim'})
         self.assertEqual(broker.call_args_list, [claim, call(finish), claim, call(dict(finish, lease=retry['lease'])), claim])
 
+    def test_comment_without_usable_attribution_stays_queued(self):
+        for login in (None, '', 42, 'name\nanother', 'team/name', '@someone', 'a' * 40):
+            request = dict(self.request, action='comment')
+            if login is not None:
+                request['requester_login'] = login
+            with self.subTest(login=login), patch.object(worker, 'github') as api, \
+                    patch.object(worker, 'broker', return_value={'request': request}) as broker:
+                with self.assertRaisesRegex(RuntimeError, 'valid GitHub login'):
+                    worker.main()
+                api.assert_not_called()
+                broker.assert_called_once_with({'op': 'claim'})
+
     def test_invalid_targets_and_arguments(self):
         for values, item in [({'action': 'comment'}, {}), ({}, {'pull_request': {}}),
                              ({'value': 'x' * 51}, {}), ({'value': 'a\nb'}, {}),
                              ({'action': 'comment', 'value': 'x' * 4001}, {'pull_request': {}})]:
             with self.subTest(values=values):
                 api = Mock(return_value=item)
-                self.assertEqual(worker.apply(dict(self.request, **values), api), 'invalid')
+                self.assertEqual(worker.apply(dict(self.request, requester_login='verified-dev', **values), api), 'invalid')
                 self.assertEqual(api.call_args_list, [call('/issues/23')])
         for values in [{'action': 'merge'}, {'number': 0}, {'number': 10**9}, {'number': True},
                        {'number': None}, {'value': ' '}, {'value': None}]:

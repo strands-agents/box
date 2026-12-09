@@ -35,6 +35,11 @@ def apply(request, api):
         return 'invalid'
     if not isinstance(value, str) or not value.strip():
         return 'invalid'
+    if action == 'comment':
+        login = request.get('requester_login')
+        if not isinstance(login, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,38}', login):
+            # Keep the request retryable if the broker cannot supply attribution.
+            raise RuntimeError('The broker returned a comment without a valid GitHub login')
     path = f'/issues/{number}'
     item = api(path)
     if action == 'label':
@@ -56,7 +61,7 @@ def apply(request, api):
             if len(comments) < 100:
                 break
             page += 1
-        api(path + '/comments', {'body': f'{value}\n\n{marker}'})
+        api(path + '/comments', {'body': f'Requested by @{login} via Slack.\n\n{value}\n\n{marker}'})
     return 'applied'
 
 
