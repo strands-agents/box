@@ -1,16 +1,14 @@
 """Collect a read-only snapshot of open Box pull requests for a review report."""
 
 import argparse
-from datetime import datetime, timedelta
 from functools import lru_cache
-import re
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 from pathlib import Path
-import subprocess
 import time
 
+from review_publication import gh, publication_evidence
 from review_readiness import automated, review_evidence
 
 
@@ -48,10 +46,6 @@ HISTORY = """query($number: Int!) { repository(owner:"strands-agents", name:"box
     }
   }
 }}"""
-
-
-def gh(*args, check=True):
-    return subprocess.run(["gh", *args], capture_output=True, text=True, timeout=60, check=check)
 
 
 def open_requests():
@@ -163,53 +157,9 @@ def complete_reviews(history):
                 '{pageInfo{hasNextPage endCursor} nodes{author{login __typename} body}}')
 
 
-def parser_review_head(log, number):
-    """Read the pinned input for a successful reviewer setup on this PR."""
-    timestamp = r'^\d{4}-\d\d-\d\dT[\d:.]+Z '
-    groups = re.findall(timestamp + r'##\[group\]Run strands-agents/devtools/strands-command/actions/'
-                        r'strands-input-parser@[^\n]+\n(.*?)' + timestamp + r'##\[endgroup\]$', log, re.M | re.S)
-    if len(groups) != 1:
-        return None
-    heads = re.findall(timestamp + r'  head_sha: ([0-9a-f]{40})$', groups[0], re.M)
-    targets = re.findall(timestamp + r'Building prompts - mode: ([\w-]+), issue: (\d+), is PR: (\w+)$', log, re.M)
-    if len(heads) == 1 and targets == [('reviewer', str(number), 'true')]:
-        return heads[0]
-    return None
-
-
 @lru_cache(maxsize=256)
 def published_review_head(url, timestamp):
-    # Attribute the exact publication and the reviewed revision to the same run.
-    target = re.fullmatch(r'https://github\.com/' + re.escape(REPO) +
-                          r'/pull/(\d+)#(?:issuecomment-|pullrequestreview-)\d+', url)
-    if not target:
-        return None
-    when = datetime.fromisoformat(timestamp.replace('Z', '+00:00'))
-    since = (when - timedelta(hours=2)).strftime('%Y-%m-%dT%H:%M:%SZ')
-    runs = gh('api', f'repos/{REPO}/actions/workflows/strands-command.yml/runs', '--paginate', '--slurp',
-              '-X', 'GET', '-f', 'branch=main', '-f', f'created={since}..{timestamp}', '-F', 'per_page=100')
-    for page in json.loads(runs.stdout):
-        for run in page['workflow_runs']:
-            if run['updated_at'] < timestamp and run['status'] == 'completed':
-                continue
-            jobs = gh('api', f'repos/{REPO}/actions/runs/{run["id"]}/jobs?filter=all', '--paginate', '--slurp')
-            run_jobs = [job for batch in json.loads(jobs.stdout) for job in batch['jobs']]
-            for job in run_jobs:
-                if job['name'] != 'finalize' or not job['started_at'] or not job['completed_at']:
-                    continue
-                if job['started_at'] <= timestamp <= job['completed_at']:
-                    logs = gh('api', '--allow-escape-sequences', f'repos/{REPO}/actions/jobs/{job["id"]}/logs', check=False)
-                    if logs.returncode == 0 and any(re.fullmatch(
-                        r'\S+ INFO \| write_executor \| Function output: [^\r\n]*: ' + re.escape(url), line)
-                        for line in logs.stdout.splitlines()):
-                        for setup in run_jobs:
-                            if (setup['name'] == 'setup-and-process' and setup['conclusion'] == 'success'
-                                    and setup['run_attempt'] == job['run_attempt']):
-                                source = gh('api', '--allow-escape-sequences',
-                                            f'repos/{REPO}/actions/jobs/{setup["id"]}/logs', check=False)
-                                if source.returncode == 0:
-                                    return parser_review_head(source.stdout, target[1])
-    return None
+    return publication_evidence(url, timestamp, gh)
 
 
 def verified_action_head(event):
