@@ -139,9 +139,9 @@ the same four plus `network`. One translator turns each of them into a set of sa
   variables. By default, local programs receive the operator’s home. With `inherit-agent-home`
   enabled, tools and local servers receive the agent’s home unless their own table overrides it.
   Selecting a home grants no access. See [home selection](../user/config.md#home-selection-for-local-tools). [`env`](../user/config.md)
-  refuses four kinds of entry. For processes using the gateway, a library caller can check an agent entry with
-  `check_workload_env(name, value)` and a registered tool or local server entry with
-  `check_local_tool_env(name, value)`. Only the local tool and server tables accept `HOME="~"`.
+  refuses four kinds of entry. For gateway-routed processes, `check_workload_env(name, value)` checks the rules
+  shared by all process tables. When it loads the configuration, Box also accepts `HOME="~"` on a
+  registered tool or local server to select the operator’s home.
   Box checks absolute home paths against `box_dir` when it loads the configuration. The error's `kind()` returns an `EnvRefusal`.
   `InvalidName` means the name is invalid. `SetByBox` identifies a name Box supplies. `LoadsCode`
   identifies a dynamic-loader variable whose name starts with `LD_` or `DYLD_`. Box rejects

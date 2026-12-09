@@ -210,26 +210,17 @@ pub enum GrantRefusal {
     Other,
 }
 
-/// Check one gateway-routed `[agent]` environment entry without the box directory or other settings.
-/// For a registered tool or a local server, use [`check_local_tool_env`].
+/// Check a gateway-routed process environment entry using the rules common to all process tables.
+/// When loading `box.toml`, a tool or local server also accepts `HOME="~"` to select the operator's
+/// home. The configuration loader checks absolute home paths against `box_dir`.
 pub fn check_workload_env(name: &str, value: &str) -> Result<(), EnvRefused> {
-    check_process_env(name, value, false)
-}
-
-/// Check one gateway-routed `[tool.<name>]` or stdio `[mcp.<name>]` environment entry.
-/// These processes also accept `HOME="~"` to select the operator's home.
-pub fn check_local_tool_env(name: &str, value: &str) -> Result<(), EnvRefused> {
-    check_process_env(name, value, true)
-}
-
-fn check_process_env(name: &str, value: &str, local_tool: bool) -> Result<(), EnvRefused> {
     let refused = |kind| EnvRefused {
         kind,
         reason: record::config::env::refusal_reason(kind, name, value),
     };
     match record::config::env::refused_name(name) {
         Some(kind) => Err(refused(kind)),
-        None => record::config::env::refused_value(name, value, local_tool)
+        None => record::config::env::refused_value(name, value, false)
             .map_or(Ok(()), |kind| Err(refused(kind))),
     }
 }

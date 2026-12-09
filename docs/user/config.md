@@ -493,7 +493,9 @@ Older builds do not recognize the key, even when its value is `false`.
 
 The agent and Strands Shell use the home set by `[agent] env.HOME`. By default, registered tools
 and local servers look for settings in the home of the process that started Box. If these homes
-differ, startup warning `B0216` names each program that uses the operator’s profile.
+differ, startup warning `B0216` names each local program that gets the operator’s `HOME` by default.
+The program decides which settings it reads. For example, the bundled Git pack disables Git’s global
+configuration even when Git receives the operator’s home.
 
 To use the agent’s profile for local programs, add the following settings to `box.toml`. If the Box
 CLI generates that file, edit [the source profile](../cli/profiles-reference.md#home-directories-for-local-tools) instead.

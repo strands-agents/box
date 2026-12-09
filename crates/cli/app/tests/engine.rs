@@ -2157,6 +2157,55 @@ fn the_base_name_is_not_a_profile() {
 }
 
 #[test]
+fn a_profile_home_override_clears_the_warning_on_the_next_cli_run() {
+    let scene = Scene::new();
+    let profile = r#"
+[storage]
+directories = ["home"]
+[agent]
+command = ["/bin/bash", "--noprofile", "--norc"]
+env.HOME = "${{ storage.home }}"
+[tool.git]
+command = ["/usr/bin/git"]
+"#;
+    for (setting, warns) in [("", true), (r#"env.HOME = "~""#, false)] {
+        scene.profile(
+            "custom-home",
+            &format!("{profile}{setting}\n"),
+            PROBE_POLICY,
+        );
+        let before = scene.runs();
+        let run = scene
+            .command(&scene.workspace(), "custom-home", &["-c", "true"])
+            .output()
+            .expect("run the saved profile");
+        succeeded(&run);
+        let config: toml::Table =
+            std::fs::read_to_string(new_run(&before, &scene.runs()).join("box.toml"))
+                .expect("generated configuration")
+                .parse()
+                .expect("valid TOML");
+        let home = config["tool"]["git"]
+            .get("env")
+            .and_then(|env| env.get("HOME"))
+            .and_then(toml::Value::as_str);
+        assert_eq!(home, if warns { None } else { Some("~") });
+        let log = stderr(&run);
+        let warnings: Vec<_> = log
+            .lines()
+            .filter(|line| line.contains("warning[B0216]"))
+            .collect();
+        assert_eq!(warnings.len(), usize::from(warns), "{log}");
+        if let Some(warning) = warnings.first() {
+            assert!(
+                warning.contains("[tool.git]") && warning.contains("edit profile.toml"),
+                "{warning}"
+            );
+        }
+    }
+}
+
+#[test]
 fn the_agent_writes_its_own_storage_and_no_other_part_of_the_box_home() {
     let scene = Scene::new();
     scene.profile(

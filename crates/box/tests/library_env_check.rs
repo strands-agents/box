@@ -15,6 +15,7 @@ fn load_refusal(table: &str, name: &str, value: &str) -> Option<String> {
     let config = directory.path().join("box.toml");
     let body = match table {
         "agent" => "[agent]\ncommand = [\"/bin/sh\"]\n[agent.env]\n".to_string(),
+        "tool" => "[tool.example]\ncommand = [\"tool\"]\n[tool.example.env]\n".to_string(),
         _ => format!(
             "[mcp.{table}]\ntype = \"stdio\"\ncommand = [\"mcp-server\"]\n[mcp.{table}.env]\n"
         ),
@@ -34,13 +35,15 @@ fn load_refusal(table: &str, name: &str, value: &str) -> Option<String> {
 
 #[test]
 fn the_operator_home_selector_is_available_only_to_local_tools_and_servers() {
-    use strands_box::check_local_tool_env;
     assert!(check_workload_env("HOME", "~").is_err());
-    assert!(check_local_tool_env("HOME", "~").is_ok());
     assert!(load_refusal("agent", "HOME", "~").is_some());
-    assert!(load_refusal("server", "HOME", "~").is_none());
-    for (name, value) in [("HOME", "~/profile"), ("TMPDIR", "~"), ("PWD", "~")] {
-        assert!(check_local_tool_env(name, value).is_err());
+    for table in ["tool", "server"] {
+        assert!(load_refusal(table, "HOME", "~").is_none(), "{table}");
+        for (name, value) in [("HOME", "~/profile"), ("TMPDIR", "~"), ("PWD", "~")] {
+            let reason = check_workload_env(name, value).unwrap_err().to_string();
+            let error = load_refusal(table, name, value).expect("the loader refuses the value");
+            assert!(error.contains(&reason), "{table}: {name}={value}: {error}");
+        }
     }
 }
 
