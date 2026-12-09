@@ -15,7 +15,10 @@ name: CI
 #   shared  The workspace files both parts build from. Runs everything.
 #   other   A path that no filter and no skip-list entry names. Runs everything.
 #
-# Every other event (push, workflow_dispatch) runs every job.
+# Every other event (push, merge_group, workflow_dispatch) runs every job. A merge queue runs the full
+# suite, the CLI launch checks and the macOS jobs included, before each merge: a pull request's
+# filters can skip a check that the merged commit then fails, and the filters cannot diff a merge
+# group.
 
 on:
   pull_request:
@@ -23,8 +26,11 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
+  merge_group:
+    types: [checks_requested]
   workflow_dispatch:
 
+# A merge group has no pull request number, so each merge-group run gets its own group.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -313,8 +319,9 @@ jobs:
     with:
       ref: ${{ github.sha }}
 
-  # The one check the main branch ruleset requires. A draft skips the macOS jobs and the
-  # containment suites, so it never passes.
+  # The one check the main branch ruleset requires, so it must report on a merge-group commit too.
+  # A draft skips the macOS jobs and the containment suites, so it never passes. A merge group is
+  # never a draft.
   ci-gate:
     name: CI Gate
     if: always()
