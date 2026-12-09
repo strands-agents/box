@@ -33,14 +33,15 @@ We accept code written by AI. So, we created an AI usage policy that explains ho
 Please read before contributing: [Strands AI usage policy](https://github.com/strands-agents/harness-sdk/blob/main/team/AI_USAGE_POLICY.md): 
 
 - **You own every line.** Review and understand the whole change before you open the pull
-  request, and be ready to explain why it works. The pull request template asks you to
-  confirm this.
+  request, and be ready to explain why it works.
 - **Speak for yourself.** Write the description in your own words. 
 - **Start small.** If you are a new contributor, start small. Open an issue that explains
   the problem in your own words, then send one focused pull request. Please don't blast us
   with dozens of PRs at once. 
 
 ## Before you open a pull request
+
+Use the [pull request template](.github/pull_request_template.md).
 
 Prepare the dependency cache with `cargo fetch --locked` before running tests through
 `just` or Cargo. Repeat this step after `Cargo.lock` changes or cached dependencies
@@ -93,25 +94,17 @@ Notes on the test suites:
 
 ### History persistence
 
-Continuous integration tests both history persistence modes on Linux x86-64, Linux ARM64,
-and macOS. Default builds test batched crash recovery and verify that the idle timer saves
-history before shutdown. The separate `--no-default-features` build also checks that recovery
-retains every returned permit after the process is killed. Both modes refuse new requests
-after the kill. These jobs run independently of the all-feature build.
+Box batches history in every build. The default and `--no-default-features` commands
+currently select the same features. Continuous integration checks crash recovery,
+idle writes, and clean shutdown on Linux x86-64, Linux ARM64, and macOS.
 
-Run the default checks locally with:
+To run the history checks locally:
 
 ```sh
 cargo build --locked -p strands-box -p strands-box-containment --bins
 cargo test --locked -p strands-box --test box_killed_run -- --show-output
-cargo test --locked -p strands-box --lib run::hosted::tests::hosted_idle_timer_flushes_pending_history_without_shutdown -- --exact --show-output
-```
-
-Run the per-event crash-recovery check with batching disabled in both commands:
-
-```sh
-cargo build --locked -p strands-box -p strands-box-containment --bins --no-default-features
-cargo test --locked -p strands-box --no-default-features --test box_killed_run -- --show-output
+cargo test --locked -p strands-box --lib run::hosted::tests::hosted_ -- --show-output
+cargo test --locked -p strands-box-policy --test idle_history_flush
 ```
 
 On Linux, follow the namespace and launcher-image setup in the
@@ -151,6 +144,16 @@ needs one of them to move, say so in the pull request and name what breaks.
 The box CLI under `crates/cli/` is not frozen.
 [crates/cli/AGENTS.md](crates/cli/AGENTS.md#the-cli-is-not-interface-frozen) states what it
 must not break.
+
+## Preview the review queue
+
+Strandly explains the risk of a pull request in its review summary using the [repository risk criteria](.github/strands/pr-risk.md). The workflow applies `risk:low`, `risk:medium`, or `risk:high` from the assessment for the current commit. The publisher checks the review workflow’s log for the posted summary and the commit it reviewed. A missing or unverified rating leaves the commit unlabeled.
+
+The `Review queue` workflow lists pull requests that need human review. A pull request is ready when Strandly approves its current commit, required checks pass, GitHub finds no merge conflicts, and no human reviewer has an active change request or an unresolved blocking discussion. The snapshot lists other open pull requests with a reason and omits pull requests that already have the required human approval.
+
+To block one discussion without submitting a formal **Request changes** review, start an inline comment with `Blocking:`, `Blocker:`, or `[blocking]`. You can also use the repository review format, such as `**Important** (blocking):`, with any of its three severity levels. Resolve the discussion when the author addresses it. Ordinary comments can remain open.
+
+To run the same preview locally, sign in to the GitHub CLI with read access to this repository and run `python3 scripts/collect_review_queue.py /tmp/box-review-queue.json`.
 
 ## Reporting a problem
 

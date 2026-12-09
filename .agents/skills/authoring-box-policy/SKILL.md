@@ -79,7 +79,7 @@ The actions are a closed set. A policy names one; it cannot add one. The last co
 | Action | `context.input` fields |
 |---|---|
 | `fs:read` / `fs:write` / `fs:delete` / `fs:move` / `fs:other` | `path: String`, `operation: Fs<Kind>Operation` |
-| `net:connect` | `host: String`, `ip4?: String`, `ip6?: String`, `port: Long`. `ip4` is the dotted quad, present for an IPv4 destination and for an IPv6 one carrying an IPv4 address; `ip6` is the compressed lowercase wire form, absent for an IPv4 destination. Guard each separately |
+| `net:connect` | `host: String`, `ip4?: String`, `ip6?: String`, `port: Long`. `ip4` is the dotted quad, present for an IPv4 destination and for an IPv6 one carrying an IPv4 address; `ip6` is the compressed lowercase wire form, absent for an IPv4 destination. Guard each separately. Every connect records a `::response`; its `connected: Bool` is on `output`, false only for a connect that definitely failed, matched as `::response{ output.connected: true }` in a temporal predicate |
 | `http:request` | `host`, `port`, `method`, `path` (a **URL** path), `body_bytes: Long`, `intercepted: Bool`; the reply's `status: Long` is on `output`, matched as `::response{ output.status: 500 }` in a temporal predicate |
 | `websocket:connect` | the `http:request` fields without `body_bytes`; the reply's `status: Long` is on `output`, 101 when the server answered 101, even if the gateway refused that reply. A permit on `http:request` doesn't admit a WebSocket, and a `forbid` on `http:request` doesn't stop one |
 | `shell:exec` | `command`, `program`, `arg1?`, `arg2?`, `arg_count: Long`, `cwd`; the exit `status: Long` is on `output`, matched as `::response{ output.status: 0 }` in a temporal predicate (a signal reports 128 plus its number, a permitted binary that cannot start reports 126, a command with no reported status reports -1, and a background `&` command records its status when it ends) |
@@ -156,7 +156,10 @@ Match the provider to the box's configured endpoint. See the three agent example
    subtree — a subtree needs two clauses (the directory and its contents; see Common shapes). Prefer
    `~`-relative paths so the file is portable. For a host, get the exact hostname and port. Spell
    the hostname in lowercase, without a trailing dot, and in punycode for an internationalized
-   domain, because the load refuses every other spelling.
+   domain, because the load refuses every other spelling. For an MCP resource, spell the `uri` in
+   its normalized form, such as `file:///data/notes.txt`. The load refuses another spelling of a
+   whole `uri` literal. It checks a `like` pattern only in the text before its first `*`, up to the
+   last `/`, and checks no temporal pattern, so a clean load does not prove those match.
 5. **Temporal specifics** (if history is involved) — the highest-value disambiguations:
    - **"happened at least once recently"** → `formerly within W`.
    - **"the immediately preceding event"** → `previous within W`.
@@ -172,7 +175,8 @@ Match the provider to the box's configured endpoint. See the three agent example
    - **Counting/summing** → `count`/`sum` (no `min`/`max`/`avg`). Confirm the threshold and operator.
    - **Key on `::response`, never `::request`.** A `::request` event exists even for a denied
      attempt, so a step-up keyed on `::request` is defeated by asking and being refused. A
-     `::response` exists only for an effect that happened.
+     `::response` exists only for an effect that happened, except that a `net:connect`
+     response also records a failed connect; require `output.connected: true` for an open socket.
 6. **Edge cases the prose glosses over.** An absent optional field (`has` guard)? Inclusive boundary
    (windows are closed)? Surface these and pick a defensible default, stating it.
 

@@ -269,6 +269,7 @@ fn streamed_http_and_mcp_history_waits_for_upstream_termination() {
                 path,
                 body_bytes: 0,
                 intercepted: true,
+                mcp_source: None,
                 websocket: false,
                 mcp: None,
             })
@@ -486,4 +487,146 @@ fn a_cleartext_cap_counts_plain_http_responses_through_the_real_proxy() {
     // The cap governs cleartext only: a later TLS exchange is still allowed.
     assert_eq!(tls_request(), 200, "the cleartext cap does not refuse TLS");
     assert_eq!(upstream.request_count(), 2);
+}
+
+/// Loopback ports that nothing listens on: each was bound, read, and released.
+fn closed_ports<const N: usize>() -> [u16; N] {
+    let listeners: [std::net::TcpListener; N] = std::array::from_fn(|_| {
+        std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port")
+    });
+    listeners.map(|listener| listener.local_addr().expect("its address").port())
+}
+
+/// The status the proxy answers a `CONNECT host:port` with.
+fn connect_status(handle: &MitmHandle, host: &str, port: u16) -> u16 {
+    let reply = WorkloadClient::connect_raw(proxy_port(handle)).raw_connect(host, port);
+    reply
+        .split_whitespace()
+        .nth(1)
+        .and_then(|status| status.parse().ok())
+        .unwrap_or_else(|| panic!("the proxy answers the CONNECT with a status: {reply:?}"))
+}
+
+/// Three connects an hour, counted on the `::response` leg.
+const CONNECT_CAP_POLICY: &str = r#"
+permit(principal == Box::Agent::"self", action == Box::Action::"net:connect", resource);
+@id("connect-cap")
+forbid(principal == Box::Agent::"self", action == Box::Action::"net:connect", resource)
+when temporal {
+  exists (total: Long). (
+    (count for (t: Timepoint). where (
+      formerly within 3600s (
+        Box::Action::"net:connect"::response{ input.host: _ } && tp(t)
+      )
+    )) == total && total >= 3
+  )
+};
+"#;
+
+/// A workload that probes a port nothing listens on spends a connect cap through the real proxy.
+///
+/// Each dial is refused by the peer, so the proxy answers 502 and the workload learns the port is
+/// closed. The fourth probe and every later one is refused with 403 before any dial, because the
+/// three failed dials are in history as `net:connect::response`.
+#[test]
+fn a_connect_cap_refuses_a_workload_that_probes_a_closed_port_through_the_real_proxy() {
+    let host = "probe.closed.test";
+    let [closed_port] = closed_ports();
+
+    let policy = Arc::new(
+        support::open_policy(vec![Policy {
+            origin: PathBuf::from("connect-cap.dw"),
+            text: CONNECT_CAP_POLICY.to_string(),
+        }])
+        .expect("the connect cap loads"),
+    );
+    let interceptor = EgressPolicyInterceptor::into_handle(
+        Arc::clone(&policy),
+        Principal::agent(),
+        GovernedBox::assigned("test-box"),
+    );
+    let config = MitmConfig {
+        dns_overrides: vec![(host.to_string(), "127.0.0.1".parse().unwrap())],
+        ..MitmConfig::default()
+    };
+    let handle = MitmInterceptor::start(config, CapabilitySet::default(), interceptor)
+        .expect("proxy starts");
+
+    // 24 probes, not 4: the cap is an hour's window, so a long run must stay refused rather than
+    // sawtooth back to a dial.
+    let statuses: Vec<u16> = (0..24)
+        .map(|_| connect_status(&handle, host, closed_port))
+        .collect();
+
+    let mut expected = vec![502, 502, 502];
+    expected.resize(24, 403);
+    assert_eq!(
+        statuses, expected,
+        "three failed dials spend a cap of three, and every later probe is refused before a dial"
+    );
+}
+
+/// The outcome of a dial the proxy makes reaches a rule as `output.connected`.
+///
+/// A probe on one guarded port is refused only after a dial that failed, and a probe on the other
+/// only after a dial that opened, so a rule can tell the two apart on what the gateway recorded.
+#[test]
+fn a_dial_through_the_real_proxy_records_whether_the_socket_opened() {
+    let host = "probe.outcome.test";
+    let upstream = TlsUpstream::start(host);
+    let [closed_port, after_failed, after_opened] = closed_ports();
+
+    let policy = Arc::new(
+        support::open_policy(vec![Policy {
+            origin: PathBuf::from("connect-outcome.dw"),
+            text: format!(
+                r#"
+permit(principal == Box::Agent::"self", action == Box::Action::"net:connect", resource);
+@id("after-a-failed-connect")
+forbid(principal == Box::Agent::"self", action == Box::Action::"net:connect", resource)
+when {{ context.input.port == {after_failed} }}
+when temporal {{
+    formerly within 3600s ( Box::Action::"net:connect"::response{{ output.connected: false }} )
+}};
+@id("after-an-opened-connect")
+forbid(principal == Box::Agent::"self", action == Box::Action::"net:connect", resource)
+when {{ context.input.port == {after_opened} }}
+when temporal {{
+    formerly within 3600s ( Box::Action::"net:connect"::response{{ output.connected: true }} )
+}};
+"#
+            ),
+        }])
+        .expect("the outcome probes load"),
+    );
+    let interceptor = EgressPolicyInterceptor::into_handle(
+        Arc::clone(&policy),
+        Principal::agent(),
+        GovernedBox::assigned("test-box"),
+    );
+    let config = MitmConfig {
+        dns_overrides: vec![(host.to_string(), "127.0.0.1".parse().unwrap())],
+        ..MitmConfig::default()
+    };
+    let handle = MitmInterceptor::start(config, CapabilitySet::default(), interceptor)
+        .expect("proxy starts");
+
+    assert_eq!(connect_status(&handle, host, closed_port), 502);
+    assert_eq!(
+        connect_status(&handle, host, after_failed),
+        403,
+        "a refused dial must record `output.connected: false`"
+    );
+    assert_eq!(
+        connect_status(&handle, host, after_opened),
+        502,
+        "a refused dial must not record `output.connected: true`"
+    );
+
+    assert_eq!(connect_status(&handle, host, upstream.port()), 200);
+    assert_eq!(
+        connect_status(&handle, host, after_opened),
+        403,
+        "a dial that opened must record `output.connected: true`"
+    );
 }

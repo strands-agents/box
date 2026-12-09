@@ -75,6 +75,8 @@ const MCP_ERROR: &str = "@id(\"mcp_error\") forbid (principal, action == Box::Ac
 
 const TOOL_ERROR: &str = "@id(\"tool_error\") forbid (principal, action == Box::Action::\"shell:exec\", resource) when temporal { formerly within 60s ( alpha::Action::\"read\"::error{} ) };\n";
 
+const CONNECT_ERROR: &str = "@id(\"connect_error\") forbid (principal, action == Box::Action::\"net:connect\", resource) when temporal { formerly within 60s ( Box::Action::\"net:connect\"::error{ input.host: _ } ) };\n";
+
 const TYPED: &str =
     "@id(\"tool\") permit (principal, action == alpha::Action::\"read\", resource);\n";
 
@@ -174,6 +176,7 @@ fn a_check_refuses_exactly_what_open_refuses() {
         SPELLING,
         ACROSS_FAMILIES,
         MCP_ERROR,
+        CONNECT_ERROR,
         TYPED,
         "",
     ] {
@@ -201,6 +204,7 @@ fn a_staged_check_refuses_exactly_what_open_staged_refuses() {
         ACROSS_A_TOOL_TEMPORAL,
         MCP_ERROR,
         TOOL_ERROR,
+        CONNECT_ERROR,
         TYPED,
     ] {
         let with_tool = format!("{text}\n{TYPED}");
@@ -351,4 +355,32 @@ fn a_rule_on_an_mcp_error_is_refused_by_check_open_and_staged_check() {
         assert!(!check_staged(text).errors().is_empty(), "{text}");
         assert!(!open_staged(text), "{text}");
     }
+}
+
+/// Box records a failed connect as a `::response`, so a rule on its `::error` would load and never
+/// fire.
+#[test]
+fn a_rule_on_a_connect_error_is_refused_by_check_open_and_staged_check() {
+    let complete = check(CONNECT_ERROR);
+    assert!(
+        complete
+            .errors()
+            .iter()
+            .any(|finding| finding.message().contains("rule @id(\"connect_error\")")),
+        "{:?}",
+        complete.errors()
+    );
+    let refusal = support::open_policy(vec![source(CONNECT_ERROR)])
+        .expect_err("a rule on a connect `::error` is refused at open")
+        .to_string();
+    assert!(
+        refusal.contains("output.connected: false"),
+        "the refusal must name the predicate that reads a failed connect: {refusal}"
+    );
+    assert!(!check_staged(CONNECT_ERROR).errors().is_empty());
+    assert!(!open_staged(CONNECT_ERROR));
+    assert!(
+        PolicyEngine::validate_staged(&[source(CONNECT_ERROR)]).is_err(),
+        "the check `run` makes before a server reports its tools refuses it too"
+    );
 }

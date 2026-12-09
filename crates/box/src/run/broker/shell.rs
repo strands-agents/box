@@ -470,13 +470,10 @@ fn fs_action(operation: FsOperation) -> &'static str {
 }
 
 fn reported_path(path: &str, home: Option<&Path>) -> String {
-    let Some(home) = home else {
-        return path.to_string();
-    };
-    match Path::new(path).strip_prefix(home) {
-        Ok(relative) if relative.as_os_str().is_empty() => "~".to_string(),
-        Ok(relative) => format!("~/{}", relative.display()),
-        Err(_) => path.to_string(),
+    // The policy crate spells the path, so the record names what the rule saw.
+    match home {
+        Some(home) => policy::reported_under(Path::new(path), home),
+        None => path.to_string(),
     }
 }
 

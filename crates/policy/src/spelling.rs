@@ -1,30 +1,44 @@
-//! Load-time judgement of the path, program, host, and address literals a rule compares.
+//! Load-time judgement of the path, program, host, address, and resource uri literals a rule compares.
 
+use std::collections::{BTreeSet, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use cedar_policy::{ActionConstraint, EntityUid, Policy, PolicySet};
-use egress_gateway::{is_bindable_host, normalize_host};
+use egress_gateway::{canonicalize_resource_uri, is_bindable_host, normalize_host};
 use serde_json::Value;
 
 use crate::PolicyError;
 use crate::check::{Refused, RuleRef};
+use crate::path::{FIRMLINK_ALIAS, home_names_with};
 use crate::schema::action::FS_OTHER;
-use crate::schema::attr::{CWD, HOST, IP4, IP6, PATH, PROGRAM, PROGRAM_PATH, REMOVED_IP};
+use crate::schema::attr::{CWD, HOST, IP4, IP6, PATH, PROGRAM, PROGRAM_PATH, REMOVED_IP, URI};
 
 const BOX_ACTION_TYPE: &str = "Box::Action";
 
 /// The operator a policy loads for.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Operator {
     home: Option<PathBuf>,
+    /// Whether the macOS data-volume firmlink names the home too. Fixed by the platform; a field
+    /// only so a test can judge both arms on one host.
+    firmlink_alias: bool,
+}
+
+impl Default for Operator {
+    fn default() -> Self {
+        Self::unanchored()
+    }
 }
 
 impl Operator {
     /// An operator with no stated home, so no literal is judged against one.
     #[must_use]
     pub fn unanchored() -> Self {
-        Self { home: None }
+        Self {
+            home: None,
+            firmlink_alias: FIRMLINK_ALIAS,
+        }
     }
 
     /// State the home a rule's path literal is spelled `~/…` under.
@@ -34,12 +48,32 @@ impl Operator {
         self
     }
 
-    /// Every spelling of the home a literal is judged against: as stated, and canonical.
+    /// State whether the data-volume firmlink names the home, whatever the platform.
+    #[cfg(test)]
+    fn with_firmlink_alias(mut self, firmlink_alias: bool) -> Self {
+        self.firmlink_alias = firmlink_alias;
+        self
+    }
+
+    /// Every spelling of the home a literal is judged against: as stated, as canonical, and, on
+    /// macOS, each of those through the `/System/Volumes/Data` firmlink.
     fn homes(&self) -> Vec<String> {
+        self.homes_through(self.firmlink_alias)
+    }
+
+    /// The homes a pattern above the home is judged against: as stated and as canonical, never
+    /// through the firmlink. A literal that spells the firmlink form is refused on its own, so the
+    /// alias adds nothing here, and it would make `/System/*` look like a pattern that reaches the
+    /// home.
+    fn homes_for_patterns(&self) -> Vec<String> {
+        self.homes_through(false)
+    }
+
+    fn homes_through(&self, firmlink_alias: bool) -> Vec<String> {
         let Some(home) = &self.home else {
             return Vec::new();
         };
-        let mut homes = Vec::new();
+        let mut homes: Vec<String> = Vec::new();
         for candidate in [Some(home.clone()), home.canonicalize().ok()]
             .into_iter()
             .flatten()
@@ -49,8 +83,13 @@ impl Operator {
             };
             let trimmed = text.trim_end_matches('/');
             let spelling = if trimmed.is_empty() { "/" } else { trimmed };
-            if !homes.iter().any(|known| known == spelling) {
-                homes.push(spelling.to_string());
+            for name in home_names_with(Path::new(spelling), firmlink_alias) {
+                let Some(name) = name.to_str() else {
+                    continue;
+                };
+                if !homes.iter().any(|known| known == name) {
+                    homes.push(name.to_string());
+                }
             }
         }
         homes
@@ -69,6 +108,19 @@ pub enum PolicyWarning {
         attribute: String,
         /// The pattern as written.
         pattern: String,
+    },
+    /// A `like` pattern starts with `/` and can match the operator home only in its absolute
+    /// spelling, which a decision never reports, so the rule may leave the home out.
+    PatternAboveHome {
+        /// The rule, by `@id` when it has one.
+        rule: String,
+        /// The attribute the rule compares.
+        attribute: String,
+        /// The pattern as written.
+        pattern: String,
+        /// The home-relative patterns that compare what the pattern reaches under the home, such as
+        /// `~/.ssh/*` and `~/*/.ssh/*` for `/*/.ssh/*`. Empty when the pattern reaches the whole home, which `~` and `~/*` cover.
+        counterparts: Vec<String>,
     },
     /// A `program` literal holds a path separator, so it matches only that spelling of the first word.
     ProgramSpelledAsPath {
@@ -91,6 +143,7 @@ impl PolicyWarning {
             Self::HomeAfterWildcard { .. } => diagnostics::Code::P0101,
             Self::ProgramSpelledAsPath { .. } => diagnostics::Code::P0102,
             Self::InertTemporalPermit { .. } => diagnostics::Code::P0103,
+            Self::PatternAboveHome { .. } => diagnostics::Code::P0104,
         }
     }
 }
@@ -108,6 +161,42 @@ impl std::fmt::Display for PolicyWarning {
                  names the operator home after a wildcard; a path under the operator home is \
                  spelled ~/…, so the pattern may match nothing"
             ),
+            Self::PatternAboveHome {
+                rule,
+                attribute,
+                pattern,
+                counterparts,
+            } => {
+                write!(
+                    formatter,
+                    "{rule} compares context.input.{attribute} with the pattern \"{pattern}\", which \
+                     can match the operator home only in its absolute spelling; a path under the \
+                     operator home is spelled ~/…, so the pattern may leave the home out. "
+                )?;
+                if counterparts.is_empty() {
+                    write!(
+                        formatter,
+                        "To cover the home, also compare with \"~\" and like \"~/*\" in the same rule"
+                    )
+                } else {
+                    let forms: Vec<String> = counterparts
+                        .iter()
+                        .map(|counterpart| {
+                            if counterpart == "~" {
+                                format!("\"{counterpart}\"")
+                            } else {
+                                format!("like \"{counterpart}\"")
+                            }
+                        })
+                        .collect();
+                    write!(
+                        formatter,
+                        "To cover what the pattern reaches under the home, also compare with {} in \
+                         the same rule",
+                        forms.join(" and ")
+                    )
+                }
+            }
             Self::ProgramSpelledAsPath { rule, literal } => write!(
                 formatter,
                 "{rule} compares context.input.program with \"{literal}\", which matches only a \
@@ -120,10 +209,28 @@ impl std::fmt::Display for PolicyWarning {
 }
 
 /// One literal a rule compares an input attribute with.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum Comparison {
     Equals(String),
     Like(Vec<PatternElement>),
+}
+
+impl Comparison {
+    /// Whether the literal is `~` or starts the home-relative spelling, `~/…`.
+    fn names_operator_home(&self) -> bool {
+        match self {
+            Self::Equals(literal) => is_home_relative(literal),
+            Self::Like(elements) => matches!(
+                elements.first(),
+                Some(PatternElement::Literal(first)) if is_home_relative(first)
+            ),
+        }
+    }
+}
+
+/// Whether a literal is `~` or begins `~/`.
+fn is_home_relative(literal: &str) -> bool {
+    literal == "~" || literal.starts_with("~/")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,6 +243,9 @@ enum Finding {
     Sound,
     Inert(String),
     Uncertain(String),
+    /// The pattern as written, and the home-relative forms (`~` and the rest of the pattern after
+    /// the home) that compare what the pattern reaches under the home.
+    AboveHome(String, Vec<Vec<Option<char>>>),
     ProgramPath(String),
 }
 
@@ -155,6 +265,7 @@ pub(crate) fn judge_naming(
     rule_of: &dyn Fn(&str) -> Option<RuleRef>,
 ) -> Result<Vec<PolicyWarning>, Refused> {
     let homes = operator.homes();
+    let pattern_homes = operator.homes_for_patterns();
     let mut warnings = Vec::new();
     for policy in policies.policies() {
         let Some(scope) = Scope::of(policy) else {
@@ -164,15 +275,30 @@ pub(crate) fn judge_naming(
         let est = policy.to_json().map_err(|error| {
             PolicyError::Schema(format!("{rule} cannot be inspected at load: {error}"))
         })?;
-        let mut comparisons = Vec::new();
-        collect(&est["conditions"], &mut comparisons);
-        for (attribute, comparison) in comparisons {
+        let mut found = Collected::default();
+        collect(&est["conditions"], &mut found);
+        let names_home: Vec<(String, Comparison)> = found
+            .comparisons
+            .iter()
+            .filter(|(_, comparison)| comparison.names_operator_home())
+            .cloned()
+            .collect();
+        let mut unless = Collected::default();
+        for condition in est["conditions"].as_array().into_iter().flatten() {
+            if condition["kind"] == "unless" {
+                collect(&condition["body"], &mut unless);
+            }
+        }
+        let excluded = unless.comparisons;
+        for (attribute, comparison) in found.comparisons {
             let Some(checks) = scope.checks(&attribute) else {
                 continue;
             };
             let finding = match comparison {
                 Comparison::Equals(literal) => judge_literal(&attribute, &literal, &homes, checks),
-                Comparison::Like(elements) => judge_pattern(&attribute, &elements, &homes, checks),
+                Comparison::Like(elements) => {
+                    judge_pattern(&attribute, &elements, &homes, &pattern_homes, checks)
+                }
             };
             match finding {
                 Finding::Sound => {}
@@ -189,6 +315,18 @@ pub(crate) fn judge_naming(
                     attribute,
                     pattern,
                 }),
+                Finding::AboveHome(pattern, counterparts) => {
+                    // A rule that also covers the home, or leaves it out on purpose, has already
+                    // said how it treats the home.
+                    if !covers_home(&attribute, &names_home, &excluded, &counterparts) {
+                        warnings.push(PolicyWarning::PatternAboveHome {
+                            rule: rule.clone(),
+                            attribute,
+                            pattern,
+                            counterparts: spelled(&counterparts),
+                        });
+                    }
+                }
                 Finding::ProgramPath(literal) => {
                     warnings.push(PolicyWarning::ProgramSpelledAsPath {
                         rule: rule.clone(),
@@ -196,6 +334,19 @@ pub(crate) fn judge_naming(
                     });
                 }
             }
+        }
+        if let Some(attribute) = unjudged_read(&scope, &est["conditions"], &found.judged) {
+            let text = format!(
+                "{rule} reads context.input.{attribute} in a condition whose spelling cannot be \
+                 judged, so a literal no decision can equal would load unnoticed; compare it \
+                 with a string literal using ==, !=, or like, or a set of literals using \
+                 .contains, .containsAny, or .containsAll"
+            );
+            let rules = rule_of(policy.id().as_ref()).into_iter().collect();
+            return Err(Refused::new(
+                PolicyError::UnsupportedClause(text.clone()),
+                vec![crate::check::Finding::new(text).with_rules(rules)],
+            ));
         }
     }
     Ok(warnings)
@@ -392,6 +543,7 @@ enum Scope {
     Filesystem,
     Shell,
     Network,
+    Mcp,
 }
 
 /// Which judgements apply to one attribute under one scope.
@@ -430,6 +582,8 @@ impl Scope {
         } else if id.starts_with("net:") || id.starts_with("http:") || id.starts_with("websocket:")
         {
             Some(Self::Network)
+        } else if id.starts_with("mcp:") {
+            Some(Self::Mcp)
         } else {
             None
         }
@@ -440,7 +594,7 @@ impl Scope {
             (Self::Filesystem, PATH) | (Self::Shell, PROGRAM | PROGRAM_PATH | CWD) => {
                 Some(Checks { path: true })
             }
-            (Self::Network, HOST | IP4 | IP6) => Some(Checks { path: false }),
+            (Self::Network, HOST | IP4 | IP6) | (Self::Mcp, URI) => Some(Checks { path: false }),
             _ => None,
         }
     }
@@ -452,6 +606,9 @@ fn judge_literal(attribute: &str, literal: &str, homes: &[String], checks: Check
     }
     if attribute == IP4 || attribute == IP6 {
         return judge_address(attribute, &format!("\"{literal}\""), literal);
+    }
+    if attribute == URI {
+        return judge_uri_literal(&format!("\"{literal}\""), literal, str::to_string);
     }
     if attribute == PROGRAM {
         return if literal.contains('/') {
@@ -495,6 +652,7 @@ fn judge_pattern(
     attribute: &str,
     elements: &[PatternElement],
     homes: &[String],
+    pattern_homes: &[String],
     checks: Checks,
 ) -> Finding {
     let pattern = render(elements);
@@ -508,6 +666,9 @@ fn judge_pattern(
             }
             _ => judge_address_pattern(attribute, elements, &pattern),
         };
+    }
+    if attribute == URI {
+        return judge_uri_pattern(elements, &pattern);
     }
     if attribute == PROGRAM {
         let names_a_path = elements
@@ -568,6 +729,16 @@ fn judge_pattern(
              is spelled without a trailing slash; write \"{corrected}\""
         ));
     }
+    // Every refusal runs before this warning, so a rule that is provably inert never loads.
+    if checks.path
+        && let Some(PatternElement::Literal(first)) = elements.first()
+        && first.starts_with('/')
+        && pattern_homes
+            .iter()
+            .any(|home| home != "/" && reaches_under(elements, home))
+    {
+        return Finding::AboveHome(pattern, home_counterparts(elements, pattern_homes));
+    }
     let names_home = |element: &PatternElement| matches!(element, PatternElement::Literal(text) if homes.iter().any(|home| home != "/" && contains_home_component(text, home)));
     if elements.iter().skip(1).any(names_home) {
         return Finding::Uncertain(pattern);
@@ -593,6 +764,87 @@ fn judge_host_literal(literal: &str) -> Finding {
         ));
     }
     Finding::Sound
+}
+
+/// A resource uri literal a decision can bind, which it can only when the literal is its own
+/// [`canonicalize_resource_uri`] form; `spelled` writes that form as the comparison spells a literal.
+fn judge_uri_literal(subject: &str, literal: &str, spelled: fn(&str) -> String) -> Finding {
+    match canonicalize_resource_uri(literal) {
+        Ok(canonical) if canonical == literal => Finding::Sound,
+        Ok(canonical) => Finding::Inert(format!(
+            "compares context.input.{URI} with {subject}, and a decision reads a resource uri in \
+             its canonical spelling; write \"{}\"",
+            spelled(&canonical)
+        )),
+        Err(reason) => Finding::Inert(format!(
+            "compares context.input.{URI} with {subject}, which no resource read can equal: \
+             {reason}"
+        )),
+    }
+}
+
+/// A literal run as a `like` pattern spells it, with each `*` escaped.
+fn pattern_literal(text: &str) -> String {
+    render(&[PatternElement::Literal(text.to_string())])
+}
+
+/// A uri pattern some canonical uri can match, judged by the leading literal up to its last `/`.
+fn judge_uri_pattern(elements: &[PatternElement], pattern: &str) -> Finding {
+    let [PatternElement::Literal(first), rest @ ..] = elements else {
+        return Finding::Sound;
+    };
+    if rest.is_empty() {
+        return judge_uri_literal(
+            &format!("the pattern \"{pattern}\""),
+            first,
+            pattern_literal,
+        );
+    }
+    // The gateway reads no uri that holds a space, a control character, or a backslash, and it
+    // checks that first. Every literal run stays in every uri the pattern could match, and the
+    // first run fixes the scheme once it holds the `:`, so no wildcard completes such a pattern.
+    let later = rest.iter().filter_map(|element| match element {
+        PatternElement::Literal(text) if first.contains(':') => Some(format!("{first}{text}")),
+        _ => None,
+    });
+    for probe in std::iter::once(first.clone()).chain(later) {
+        if probe.contains(|ch: char| ch <= ' ' || ch == '\\')
+            && let Err(reason) = canonicalize_resource_uri(&probe)
+        {
+            return Finding::Inert(format!(
+                "compares context.input.{URI} with the pattern \"{pattern}\", which no resource \
+                 read can match: {reason}"
+            ));
+        }
+    }
+    let Some(cut) = first.rfind('/') else {
+        return Finding::Sound;
+    };
+    let (leading, tail) = first.split_at(cut + 1);
+    // A cut the gateway cannot read proves nothing: the wildcard may complete what the cut removed.
+    match canonicalize_resource_uri(leading) {
+        Ok(canonical) if !canonical.starts_with(leading) => {
+            let reason = format!(
+                "compares context.input.{URI} with the pattern \"{pattern}\", and a decision reads \
+                 a resource uri in its canonical spelling, which never starts \"{leading}\""
+            );
+            // The pattern to write must reach what the rule as written names. A dropped fragment
+            // would widen it, and a wildcard that may still complete the authority would be
+            // narrowed to the local one.
+            let faithful =
+                !leading.contains('#') && !leading.ends_with(":/") && !leading.ends_with("://");
+            Finding::Inert(if faithful {
+                format!(
+                    "{reason}; write \"{}{}\"",
+                    pattern_literal(&format!("{canonical}{tail}")),
+                    render(rest)
+                )
+            } else {
+                reason
+            })
+        }
+        _ => Finding::Sound,
+    }
 }
 
 /// An address literal a pinned destination can equal under `attribute`, which it can only when
@@ -931,6 +1183,168 @@ fn home_relative(literal: &str, home: &str, keep_trailing_slash: bool) -> String
     }
 }
 
+/// One token for each character of a pattern, and `None` for a wildcard.
+fn tokens_of(elements: &[PatternElement]) -> Vec<Option<char>> {
+    elements
+        .iter()
+        .flat_map(|element| match element {
+            PatternElement::Wildcard => vec![None],
+            PatternElement::Literal(text) => text.chars().map(Some).collect(),
+        })
+        .collect()
+}
+
+/// The home-relative forms of a `/`-rooted pattern: one for each place the pattern can be when it
+/// has matched a whole home, written as the pattern's remainder under `~`.
+///
+/// A state at a `/` token gives `~/` and what follows it, so `/*/.ssh/*` gives `~/.ssh/*`. A state
+/// at a wildcard, which the pattern's wildcard ran past the end of the home to reach, gives `~/*`
+/// and what follows it, so `/*.pem` gives `~/*.pem`. That holds when a `/` follows the wildcard
+/// too: `*` matches across `/`, so `/*/.ssh/*` also reaches `~/project/.ssh/id`, and it gives
+/// `~/*/.ssh/*` beside `~/.ssh/*`. A state at the end of the
+/// pattern gives `~`. The pattern's own wildcards are kept, so a counterpart never widens the rule
+/// past what the pattern reaches, and none starts with a wildcard.
+fn home_counterparts(elements: &[PatternElement], homes: &[String]) -> Vec<Vec<Option<char>>> {
+    let tokens = tokens_of(elements);
+    let mut counterparts: Vec<Vec<Option<char>>> = Vec::new();
+    for home in homes.iter().filter(|home| home.as_str() != "/") {
+        for index in home_states(&tokens, home) {
+            let counterpart = match tokens.get(index) {
+                None => vec![Some('~')],
+                Some(Some('/')) => {
+                    let mut form = vec![Some('~'), Some('/')];
+                    form.extend_from_slice(&tokens[index + 1..]);
+                    form
+                }
+                Some(None) => {
+                    let mut form = vec![Some('~'), Some('/'), None];
+                    form.extend_from_slice(&tokens[index + 1..]);
+                    form
+                }
+                Some(_) => continue,
+            };
+            if !counterparts.contains(&counterpart) {
+                counterparts.push(counterpart);
+            }
+        }
+    }
+    let whole = vec![Some('~'), Some('/'), None];
+    // A pattern that reaches the home itself and everything under it is told to compare with the
+    // whole home, which is what those two forms are together.
+    if counterparts.contains(&vec![Some('~')]) && counterparts.contains(&whole) {
+        counterparts.clear();
+    }
+    counterparts
+}
+
+/// The patterns `counterparts` write, each once, as a `like` pattern spells them.
+fn spelled(counterparts: &[Vec<Option<char>>]) -> Vec<String> {
+    let mut forms: Vec<String> = Vec::new();
+    for counterpart in counterparts {
+        let form: String = counterpart
+            .iter()
+            .map(|token| match token {
+                None => "*".to_string(),
+                Some('*') => "\\*".to_string(),
+                Some('\\') => "\\\\".to_string(),
+                Some('"') => "\\\"".to_string(),
+                Some(character) => character.to_string(),
+            })
+            .collect();
+        if !forms.contains(&form) {
+            forms.push(form);
+        }
+    }
+    forms
+}
+
+/// Whether the rule's other comparisons of `attribute` reach what a pattern above the home reaches
+/// under it, or leave the home out on purpose in an `unless` clause.
+///
+/// What covers the home: `like "~*"`; `like "~/*"` with `== "~"` beside it; or every one of the
+/// `counterparts`, the message asks for all of them. A partial comparison such as
+/// `like "~/project/*"` or `== "~"` alone covers no more than it names. What leaves the home out on purpose: `like "~*"` or `like "~/*"` in an
+/// `unless` clause.
+fn covers_home(
+    attribute: &str,
+    names_home: &[(String, Comparison)],
+    excluded: &[(String, Comparison)],
+    counterparts: &[Vec<Option<char>>],
+) -> bool {
+    let tilde = vec![Some('~')];
+    let tilde_any = vec![Some('~'), None];
+    let tilde_slash_any = vec![Some('~'), Some('/'), None];
+    let patterns = |comparisons: &[(String, Comparison)]| -> Vec<Vec<Option<char>>> {
+        comparisons
+            .iter()
+            .filter(|(name, _)| name == attribute)
+            .filter_map(|(_, comparison)| match comparison {
+                Comparison::Like(elements) => Some(tokens_of(elements)),
+                Comparison::Equals(_) => None,
+            })
+            .collect()
+    };
+    let likes = patterns(names_home);
+    let names_the_home_itself = likes.contains(&tilde)
+        || names_home.iter().any(|(name, comparison)| {
+            name == attribute && matches!(comparison, Comparison::Equals(literal) if literal == "~")
+        });
+    likes.contains(&tilde_any)
+        || (likes.contains(&tilde_slash_any) && names_the_home_itself)
+        || (!counterparts.is_empty()
+            && counterparts.iter().all(|counterpart| {
+                (*counterpart == tilde && names_the_home_itself) || likes.contains(counterpart)
+            }))
+        || patterns(excluded)
+            .iter()
+            .any(|like| *like == tilde_any || *like == tilde_slash_any)
+}
+
+/// Whether `elements` match some path that is `home` or sits under it, in its absolute spelling.
+fn reaches_under(elements: &[PatternElement], home: &str) -> bool {
+    !home_states(&tokens_of(elements), home).is_empty()
+}
+
+/// Where the pattern can stand, as an index into `tokens`, once it has matched all of `home`, and
+/// what it has left matches what follows a path under the home: nothing, or a separator and
+/// anything after it. Empty when the pattern reaches no path that is `home` or sits under it.
+///
+/// The pattern is run over the characters of `home`.
+fn home_states(tokens: &[Option<char>], home: &str) -> BTreeSet<usize> {
+    // A wildcard may match nothing, so a state at one is also a state past it.
+    let widen = |states: &mut BTreeSet<usize>| {
+        let mut pending: Vec<usize> = states.iter().copied().collect();
+        while let Some(index) = pending.pop() {
+            if tokens.get(index) == Some(&None) && states.insert(index + 1) {
+                pending.push(index + 1);
+            }
+        }
+    };
+    let mut states = BTreeSet::from([0]);
+    widen(&mut states);
+    for character in home.chars() {
+        let mut next = BTreeSet::new();
+        for &index in &states {
+            match tokens.get(index) {
+                Some(None) => {
+                    next.insert(index);
+                }
+                Some(Some(literal)) if *literal == character => {
+                    next.insert(index + 1);
+                }
+                _ => {}
+            }
+        }
+        widen(&mut next);
+        if next.is_empty() {
+            return next;
+        }
+        states = next;
+    }
+    states.retain(|&index| matches!(tokens.get(index), None | Some(None | Some('/'))));
+    states
+}
+
 /// Whether a path literal starts where every reported path starts: at `/`, or at the operator home.
 fn is_anchored(literal: &str) -> bool {
     literal.starts_with('/') || literal == "~" || literal.starts_with("~/")
@@ -1057,32 +1471,47 @@ pub(crate) fn rule_name(policy: &Policy) -> String {
     }
 }
 
+/// What [`collect`] read out of one rule's conditions.
+#[derive(Default)]
+struct Collected {
+    comparisons: Vec<(String, Comparison)>,
+    /// The reads of a checked attribute that a recognised shape accounts for, by node address.
+    judged: HashSet<*const Value>,
+}
+
 /// Every comparison of `context.input.<attribute>` with a literal, anywhere in `node`.
-fn collect(node: &Value, out: &mut Vec<(String, Comparison)>) {
+///
+/// A record or a set around both operands is the comparison it wraps: records compare field by
+/// field, and a set holds the attribute when any of its members equals the literal. `contains`,
+/// `containsAny`, and `containsAll` compare each member of the set they are called on with each
+/// member they are given.
+fn collect(node: &Value, out: &mut Collected) {
     match node {
         Value::Array(items) => items.iter().for_each(|item| collect(item, out)),
         Value::Object(fields) => {
             if let Some(operands) = fields.get("==") {
-                for (side, other) in [("left", "right"), ("right", "left")] {
-                    if let Some(attribute) = input_attribute(&operands[side])
-                        && let Some(literal) = string_value(&operands[other])
-                    {
-                        out.push((attribute, Comparison::Equals(literal)));
-                    }
-                }
+                compare(&operands["left"], &operands["right"], out);
             }
             if let Some(operands) = fields.get("like")
                 && let Some(attribute) = input_attribute(&operands["left"])
                 && let Some(elements) = pattern_elements(&operands["pattern"])
             {
-                out.push((attribute, Comparison::Like(elements)));
+                out.judged.insert(std::ptr::from_ref(&operands["left"]));
+                out.comparisons
+                    .push((attribute, Comparison::Like(elements)));
             }
-            if let Some(operands) = fields.get("contains")
-                && let Some(attribute) = input_attribute(&operands["right"])
-                && let Some(Value::Array(members)) = operands["left"].get("Set")
-            {
-                for literal in members.iter().filter_map(string_value) {
-                    out.push((attribute.clone(), Comparison::Equals(literal)));
+            if let Some(operands) = fields.get("contains") {
+                for member in set_members(&operands["left"]) {
+                    compare(member, &operands["right"], out);
+                }
+            }
+            for method in ["containsAny", "containsAll"] {
+                if let Some(operands) = fields.get(method) {
+                    for member in set_members(&operands["left"]) {
+                        for other in set_members(&operands["right"]) {
+                            compare(member, other, out);
+                        }
+                    }
                 }
             }
             fields.values().for_each(|value| collect(value, out));
@@ -1091,11 +1520,67 @@ fn collect(node: &Value, out: &mut Vec<(String, Comparison)>) {
     }
 }
 
-/// The checked attribute when `node` reads a path, program, host, or address under `context.input`.
+/// Collect what equating `left` with `right` compares, looking through matching records and sets.
+fn compare(left: &Value, right: &Value, out: &mut Collected) {
+    for (side, other) in [(left, right), (right, left)] {
+        if let Some(attribute) = input_attribute(side)
+            && let Some(literal) = string_value(other)
+        {
+            out.judged.insert(std::ptr::from_ref(side));
+            out.comparisons
+                .push((attribute, Comparison::Equals(literal)));
+        }
+    }
+    if let (Some(Value::Object(left_fields)), Some(Value::Object(right_fields))) =
+        (left.get("Record"), right.get("Record"))
+    {
+        for (name, left_value) in left_fields {
+            if let Some(right_value) = right_fields.get(name) {
+                compare(left_value, right_value, out);
+            }
+        }
+    }
+    for left_member in set_members(left) {
+        for right_member in set_members(right) {
+            compare(left_member, right_member, out);
+        }
+    }
+}
+
+/// The members of a set literal, or none for any other expression.
+fn set_members(node: &Value) -> &[Value] {
+    node.get("Set")
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice)
+}
+
+/// The first checked attribute `scope` judges that `node` reads where no recognised shape accounts
+/// for the read, or `None` when every read is accounted for.
+fn unjudged_read(scope: &Scope, node: &Value, judged: &HashSet<*const Value>) -> Option<String> {
+    match node {
+        Value::Array(items) => items
+            .iter()
+            .find_map(|item| unjudged_read(scope, item, judged)),
+        Value::Object(fields) => {
+            if let Some(attribute) = input_attribute(node) {
+                return (scope.checks(&attribute).is_some()
+                    && !judged.contains(&std::ptr::from_ref(node)))
+                .then_some(attribute);
+            }
+            fields
+                .values()
+                .find_map(|value| unjudged_read(scope, value, judged))
+        }
+        _ => None,
+    }
+}
+
+/// The checked attribute when `node` reads a path, program, host, address, or resource uri under
+/// `context.input`.
 fn input_attribute(node: &Value) -> Option<String> {
     let access = node.get(".")?;
     let attribute = access.get("attr")?.as_str()?;
-    if ![PATH, PROGRAM_PATH, PROGRAM, CWD, HOST, IP4, IP6].contains(&attribute) {
+    if ![PATH, PROGRAM_PATH, PROGRAM, CWD, HOST, IP4, IP6, URI].contains(&attribute) {
         return None;
     }
     is_context_input(access.get("left")?).then(|| attribute.to_string())
@@ -2220,6 +2705,1132 @@ mod tests {
                 .unwrap_err()
                 .to_string();
             assert!(error.contains("a host is never empty"), "{source}: {error}");
+        }
+    }
+
+    /// The operator on macOS, where the firmlink names the home. Stated, so the macOS arm is
+    /// judged on every host.
+    fn anchored_on_macos() -> Operator {
+        anchored().with_firmlink_alias(true)
+    }
+
+    /// The macOS firmlink names the same file as the path without it, so a literal spelled through
+    /// it is the home-relative path it names; a sibling or another path on the data volume is not.
+    #[test]
+    fn the_firmlink_spelling_of_the_home_is_refused_with_the_home_relative_form() {
+        for (comparison, written) in [
+            (
+                r#"context.input.path == "/System/Volumes/Data/Users/me/.ssh/id""#,
+                "~/.ssh/id",
+            ),
+            (
+                r#"context.input.path == "/System/Volumes/Data/Users/me""#,
+                "~",
+            ),
+            (
+                r#"context.input.path == "/System/Volumes/Data/Users/me/./x""#,
+                "~/x",
+            ),
+            (
+                r#"context.input.path == "/System/Volumes/Data/Users//me/x""#,
+                "~/x",
+            ),
+            (
+                r#"context.input.path like "/System/Volumes/Data/Users/me/.ssh/*""#,
+                "~/.ssh/*",
+            ),
+            (
+                r#"context.input.path like "/System/Volumes/Data/Users/me/*""#,
+                "~/*",
+            ),
+            (
+                r#"["~/ok", "/System/Volumes/Data/Users/me/x"].contains(context.input.path)"#,
+                "~/x",
+            ),
+        ] {
+            let policies = parsed(&format!(
+                r#"forbid(principal, action == Box::Action::"fs:read", resource)
+                when {{ {comparison} }};"#
+            ));
+            let error = judge(&policies, &anchored_on_macos())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(&format!("write \"{written}\"")),
+                "{comparison}: {error}"
+            );
+        }
+
+        for (action, comparison) in [
+            (
+                "shell:spawn",
+                r#"context.input.cwd == "/System/Volumes/Data/Users/me/project""#,
+            ),
+            (
+                "shell:exec",
+                r#"context.input.program_path == "/System/Volumes/Data/Users/me/bin/tool""#,
+            ),
+        ] {
+            let policies = parsed(&format!(
+                r#"forbid(principal, action == Box::Action::"{action}", resource)
+                when {{ {comparison} }};"#
+            ));
+            let error = judge(&policies, &anchored_on_macos())
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("write \"~/"), "{comparison}: {error}");
+        }
+    }
+
+    /// A sibling of the home is not the home under either name.
+    #[test]
+    fn a_sibling_of_the_home_loads_under_the_firmlink_spelling() {
+        for comparison in [
+            r#"context.input.path == "/System/Volumes/Data/Users/meow/x""#,
+            r#"context.input.path == "/System/Volumes/Data/opt/x""#,
+            r#"context.input.path == "/System/Volumes/Data""#,
+            r#"context.input.path like "/System/Volumes/Data/Users/meow/*""#,
+            r#"context.input.path like "/System/Volumes/Data/opt/*""#,
+            r#"context.input.path like "/System/Volumes/Data*""#,
+        ] {
+            let policies = parsed(&format!(
+                r#"forbid(principal, action == Box::Action::"fs:read", resource)
+                when {{ {comparison} }};"#
+            ));
+            assert!(
+                judge(&policies, &anchored_on_macos()).is_ok(),
+                "{comparison}"
+            );
+        }
+    }
+
+    /// The shapes that wrap the attribute or the literal reach the same judgement as a bare `==`.
+    #[test]
+    fn a_wrapped_comparison_and_each_set_method_judge_the_literal() {
+        for condition in [
+            r#"{p: context.input.path} == {p: "/Users/me/x"}"#,
+            r#"{p: "/Users/me/x"} == {p: context.input.path}"#,
+            r#"{p: context.input.path, q: 1} == {p: "/Users/me/x", q: 1}"#,
+            r#"{outer: {p: context.input.path}} == {outer: {p: "/Users/me/x"}}"#,
+            r#"[context.input.path] == ["/Users/me/x"]"#,
+            r#"["/Users/me/x"] == [context.input.path]"#,
+            r#"[context.input.path, "~/y"] == ["~/y", "/Users/me/x"]"#,
+            r#"[{p: context.input.path}] == [{p: "/Users/me/x"}]"#,
+            r#"[context.input.path].contains("/Users/me/x")"#,
+            r#"[context.input.path].containsAny(["/Users/me/x"])"#,
+            r#"[context.input.path].containsAny(["~/y", "/Users/me/x"])"#,
+            r#"["/Users/me/x"].containsAny([context.input.path])"#,
+            r#"[context.input.path].containsAll(["/Users/me/x"])"#,
+            r#"["/Users/me/x"].containsAll([context.input.path])"#,
+            r#"["/Users/me/x", "~/y"].contains(context.input.path)"#,
+        ] {
+            let policies = parsed(&format!(
+                r#"forbid(principal, action == Box::Action::"fs:read", resource)
+                when {{ {condition} }};"#
+            ));
+            let error = judge(&policies, &anchored()).unwrap_err().to_string();
+            assert!(error.contains("write \"~/x\""), "{condition}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_wrapped_comparison_of_a_sound_literal_loads() {
+        for condition in [
+            r#"{p: context.input.path} == {p: "~/x"}"#,
+            r#"[context.input.path] == ["/etc/hosts"]"#,
+            r#"[context.input.path].contains("~/x")"#,
+            r#"[context.input.path].containsAny(["~/x", "/etc/hosts"])"#,
+            r#"["~/x"].containsAll([context.input.path])"#,
+            // Neither side names the attribute, so no literal is compared with a reported path.
+            r#"{p: "/Users/me/x"} == {p: "/Users/me/x"}"#,
+        ] {
+            let policies = parsed(&format!(
+                r#"forbid(principal, action == Box::Action::"fs:read", resource)
+                when {{ {condition} }};"#
+            ));
+            assert!(
+                judge(&policies, &anchored()).is_ok(),
+                "{condition} compares a spelling a decision reads"
+            );
+        }
+    }
+
+    /// Off macOS `/System/Volumes/Data/…` is an ordinary directory beside the home, not the home,
+    /// so a literal spelled through it is not refused and `~/…` never stands for it.
+    #[test]
+    fn off_macos_the_firmlink_spelling_is_not_the_home() {
+        let off = anchored().with_firmlink_alias(false);
+        for comparison in [
+            r#"context.input.path == "/System/Volumes/Data/Users/me/.ssh/id""#,
+            r#"context.input.path == "/System/Volumes/Data/Users/me""#,
+            r#"context.input.path like "/System/Volumes/Data/Users/me/*""#,
+        ] {
+            let policies = parsed(&format!(
+                r#"forbid(principal, action == Box::Action::"fs:read", resource)
+                when {{ {comparison} }};"#
+            ));
+            assert!(judge(&policies, &off).is_ok(), "{comparison}");
+        }
+        assert_eq!(off.homes(), vec!["/Users/me".to_string()]);
+    }
+
+    #[test]
+    fn the_homes_a_literal_is_judged_against_hold_the_firmlink_spelling_once() {
+        let homes = anchored_on_macos().homes();
+        assert_eq!(
+            homes,
+            vec![
+                "/Users/me".to_string(),
+                "/System/Volumes/Data/Users/me".to_string()
+            ]
+        );
+        let root = Operator::unanchored()
+            .anchored_at("/")
+            .with_firmlink_alias(true)
+            .homes();
+        assert_eq!(root, vec!["/".to_string()]);
+        let already = Operator::unanchored()
+            .anchored_at("/System/Volumes/Data/Users/me")
+            .with_firmlink_alias(true)
+            .homes();
+        assert_eq!(already, vec!["/System/Volumes/Data/Users/me".to_string()]);
+        let lookalike = Operator::unanchored()
+            .anchored_at("/System/Volumes/DataX/me")
+            .with_firmlink_alias(true)
+            .homes();
+        assert_eq!(lookalike.len(), 2, "{lookalike:?}");
+    }
+
+    /// A rule that reads a judged attribute in a shape the judge does not model is refused, so a
+    /// shape added to the language later is a startup refusal and not a silent dead rule.
+    #[test]
+    fn a_read_of_a_path_attribute_in_a_shape_the_judge_cannot_read_is_refused() {
+        for condition in [
+            r#"context.input.path == (if context.input has operation then "/Users/me/x" else "~/y")"#,
+            r#"context.input.path == context.input.path"#,
+            r#"[context.input.path, context.input.path].contains(context.input.path)"#,
+            r#"[context.input.path] == [context.input.path]"#,
+        ] {
+            let policies = parsed(&format!(
+                r#"@id("opaque")
+                forbid(principal, action == Box::Action::"fs:read", resource)
+                when {{ {condition} }};"#
+            ));
+            let error = judge(&policies, &anchored()).unwrap_err().to_string();
+            assert!(
+                error.contains("rule @id(\"opaque\") reads context.input.path"),
+                "{condition}: {error}"
+            );
+            assert!(error.contains("cannot be judged"), "{condition}: {error}");
+        }
+    }
+
+    /// The fail-closed refusal names the shapes the judge reads, so the operator can respell.
+    #[test]
+    fn the_fail_closed_refusal_names_the_attribute_the_rule_reads() {
+        let policies = parsed(
+            r#"permit(principal, action == Box::Action::"shell:spawn", resource)
+            when { context.input.program_path == context.input.program };"#,
+        );
+        let error = judge(&policies, &anchored()).unwrap_err().to_string();
+        assert!(
+            error.contains("reads context.input.program_path"),
+            "{error}"
+        );
+    }
+
+    /// Every use of an attribute the judge accounts for, or that decides nothing about a spelling,
+    /// still loads.
+    #[test]
+    fn a_read_the_judge_accounts_for_or_cannot_misjudge_loads() {
+        for condition in [
+            r#"context.input has path && context.input.path == "~/x""#,
+            r#"!(context.input.path == "~/x")"#,
+            r#"context.input.path like "~/*" && !(context.input.path like "~/.ssh/*")"#,
+            r#"context.input.path == "~/x" || context.input.path == "~/y""#,
+            r#"if context.input.operation == Box::FsReadOperation::"read_content" then context.input.path like "~/*" else false"#,
+            r#"context.input.operation == Box::FsReadOperation::"read_content""#,
+        ] {
+            let policies = parsed(&format!(
+                r#"forbid(principal, action == Box::Action::"fs:read", resource)
+                when {{ {condition} }};"#
+            ));
+            assert!(
+                judge(&policies, &anchored()).is_ok(),
+                "{condition} must load"
+            );
+        }
+    }
+
+    /// The attribute of another family is not judged, so a read of it is not an unjudged read.
+    #[test]
+    fn a_network_rule_reading_a_url_path_is_not_an_unjudged_read() {
+        let policies = parsed(
+            r#"permit(principal, action == Box::Action::"http:request", resource)
+            when { context.input.path == context.input.method };"#,
+        );
+        assert!(judge(&policies, &anchored()).is_ok());
+    }
+
+    /// A pattern rooted above the home matches the absolute spelling of a path under it, and a
+    /// decision reports that path `~/…`, so the rule may leave the home out. That is a warning,
+    /// for a permit as for a forbid, because the rule still matches the paths outside the home.
+    #[test]
+    fn a_pattern_rooted_at_an_ancestor_of_the_home_loads_with_a_warning() {
+        for pattern in [
+            "/*",
+            "/Users/*",
+            "/Users/m*",
+            "/Us*",
+            "/*/.ssh/*",
+            "/Users/*/.ssh/*",
+            "/*e",
+            "/*/me/*",
+            "/Users*",
+            "/*/*",
+            "/*.env",
+            "/Users/*.env",
+            "/Users/*/me2",
+        ] {
+            for effect in ["forbid", "permit"] {
+                let policies = parsed(&format!(
+                    r#"@id("deny_homes")
+                    {effect}(principal, action == Box::Action::"fs:read", resource)
+                    when {{ context.input.path like "{pattern}" }};"#
+                ));
+                let warnings = judge(&policies, &anchored())
+                    .unwrap_or_else(|error| panic!("{effect} {pattern} must load: {error}"));
+                let [warning] = warnings.as_slice() else {
+                    panic!("{effect} {pattern}: expected one warning, got {warnings:?}");
+                };
+                assert!(
+                    matches!(warning, PolicyWarning::PatternAboveHome { rule, attribute, pattern: written, .. }
+                        if rule == "rule @id(\"deny_homes\")" && attribute == "path" && written == pattern),
+                    "{effect} {pattern}: {warning:?}"
+                );
+                assert_eq!(warning.code(), diagnostics::Code::P0104);
+                let text = warning.to_string();
+                assert!(
+                    text.contains("only in its absolute spelling"),
+                    "{effect} {pattern}: {text}"
+                );
+            }
+        }
+    }
+
+    /// The advice never suggests a leading wildcard, which would widen a permit to the home.
+    #[test]
+    fn the_warning_for_a_pattern_above_the_home_never_suggests_a_leading_wildcard() {
+        let policies = parsed(
+            r#"permit(principal, action == Box::Action::"fs:read", resource)
+            when { context.input.path like "/*" };"#,
+        );
+        let text = judge(&policies, &anchored()).unwrap()[0].to_string();
+        assert!(!text.contains("start the pattern"), "{text}");
+        assert!(!text.contains("wildcard"), "{text}");
+        assert!(text.contains("\"~\"") && text.contains("\"~/*\""), "{text}");
+    }
+
+    /// A rule that also compares the attribute with the home has said how it treats the home.
+    #[test]
+    fn a_rule_that_also_names_the_home_has_no_warning() {
+        for condition in [
+            r#"context.input.path like "/Users/*" || context.input.path == "~" || context.input.path like "~/*""#,
+            r#"context.input.path like "/Users/*" || context.input.path like "~*""#,
+        ] {
+            let policies = parsed(&format!(
+                r#"forbid(principal, action == Box::Action::"fs:read", resource)
+                when {{ {condition} }};"#
+            ));
+            assert_eq!(
+                judge(&policies, &anchored()).unwrap(),
+                vec![],
+                "{condition}"
+            );
+        }
+        let other_attribute = parsed(
+            r#"forbid(principal, action == Box::Action::"shell:spawn", resource)
+            when { context.input.cwd like "/Users/*" || context.input.program_path like "~/*" };"#,
+        );
+        assert_eq!(judge(&other_attribute, &anchored()).unwrap().len(), 1);
+    }
+
+    /// Every refusal runs before the warning, so a pattern no reported path can match never loads,
+    /// whatever else the rule compares.
+    #[test]
+    fn a_trailing_slash_pattern_above_the_home_is_still_refused() {
+        for pattern in ["/*/.ssh/", "/Users/*/", "/*/"] {
+            for effect in ["forbid", "permit"] {
+                for alongside in [
+                    "",
+                    r#" || context.input.path like "~/*""#,
+                    r#" || context.input.path == "~" || context.input.path like "~/*""#,
+                    r#" || context.input.path like "~*""#,
+                ] {
+                    let policies = parsed(&format!(
+                        r#"{effect}(principal, action == Box::Action::"fs:read", resource)
+                        when {{ context.input.path like "{pattern}"{alongside} }};"#
+                    ));
+                    let error = judge(&policies, &anchored())
+                        .expect_err(&format!("{effect} {pattern}{alongside} must be refused"))
+                        .to_string();
+                    assert!(
+                        error.contains("without a trailing slash"),
+                        "{effect} {pattern}{alongside}: {error}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Only a comparison that reaches what the pattern reaches under the home clears the warning.
+    #[test]
+    fn a_comparison_that_covers_only_part_of_the_home_does_not_clear_the_warning() {
+        for condition in [
+            r#"context.input.path like "/*/.ssh/*" || context.input.path like "~/project/*""#,
+            r#"context.input.path like "/*/.ssh/*" || context.input.path == "~""#,
+            r#"context.input.path like "/*/.ssh/*" || context.input.path like "~/.ssh/x""#,
+            r#"context.input.path like "/*/.ssh/*" || context.input.path like "~/*""#,
+            r#"context.input.path like "/*/.ssh/*" || context.input.path like "~/.gnupg/*""#,
+            r#"context.input.path like "/*/.ssh/*" || context.input.path like "~/.ssh/*""#,
+            r#"context.input.path like "/*/.ssh/*" || context.input.path like "~/*/.ssh/*""#,
+            r#"context.input.path like "/Users/*" || context.input.path == "~""#,
+        ] {
+            let policies = parsed(&format!(
+                r#"forbid(principal, action == Box::Action::"fs:read", resource)
+                when {{ {condition} }};"#
+            ));
+            let warnings = judge(&policies, &anchored()).unwrap();
+            let [PolicyWarning::PatternAboveHome { .. }] = warnings.as_slice() else {
+                panic!("{condition}: expected the warning, got {warnings:?}");
+            };
+        }
+        let other_attribute = parsed(
+            r#"forbid(principal, action == Box::Action::"shell:spawn", resource)
+            when { context.input.cwd like "/*/.ssh/*" || context.input.program_path like "~*" };"#,
+        );
+        assert_eq!(judge(&other_attribute, &anchored()).unwrap().len(), 1);
+    }
+
+    /// A comparison clears the warning when it reaches the home the pattern reaches, and a rule
+    /// that leaves the home out in an `unless` clause has said so on purpose.
+    #[test]
+    fn a_comparison_that_reaches_what_the_pattern_reaches_clears_the_warning() {
+        for condition in [
+            r#"when { context.input.path like "/*/.ssh/*" || context.input.path like "~*" }"#,
+            r#"when { context.input.path like "/*" || context.input.path == "~" || context.input.path like "~/*" }"#,
+            r#"when { context.input.path like "/*/.ssh/*" || context.input.path == "~" || context.input.path like "~/*" }"#,
+            r#"when { context.input.path like "/*/.ssh/*" || context.input.path like "~/.ssh/*" || context.input.path like "~/*/.ssh/*" }"#,
+            r#"when { context.input.path like "/Users/*/.ssh/*" || context.input.path like "~/.ssh/*" || context.input.path like "~/*/.ssh/*" }"#,
+            r#"when { context.input.path like "/Users/*/.ssh/*" || context.input.path like "~/.ssh/*" || context.input.path like "~/*/.ssh/*" || context.input.path like "~/project/*" }"#,
+            r#"when { context.input.path like "/*" } unless { context.input.path == "~" || context.input.path like "~/*" }"#,
+            r#"when { context.input.path like "/*" } unless { context.input.path like "~/*" }"#,
+            r#"when { context.input.path like "/Users/*" } unless { context.input.path like "~*" }"#,
+        ] {
+            for effect in ["forbid", "permit"] {
+                let policies = parsed(&format!(
+                    r#"{effect}(principal, action == Box::Action::"fs:read", resource)
+                    {condition};"#
+                ));
+                assert_eq!(
+                    judge(&policies, &anchored()).unwrap(),
+                    vec![],
+                    "{effect} {condition}"
+                );
+            }
+        }
+        let leaves_part_out = parsed(
+            r#"permit(principal, action == Box::Action::"fs:read", resource)
+            when { context.input.path like "/*" }
+            unless { context.input.path like "~/project/*" };"#,
+        );
+        assert_eq!(judge(&leaves_part_out, &anchored()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_pattern_that_cannot_reach_the_home_loads() {
+        for pattern in [
+            "/",
+            "/Users",
+            "/Users/m",
+            "/etc/*",
+            "/opt/*",
+            "/Usersx/*",
+            "/Users/meow/*",
+            "/Users/mo*",
+            "/Users/me2*",
+            "*",
+            "*/.ssh/*",
+            "*/Users/*",
+            "~/*",
+            "~*",
+        ] {
+            let policies = parsed(&format!(
+                r#"forbid(principal, action == Box::Action::"fs:read", resource)
+                when {{ context.input.path like "{pattern}" }};"#
+            ));
+            let warnings = judge(&policies, &anchored())
+                .unwrap_or_else(|error| panic!("{pattern} must load: {error}"));
+            assert!(
+                !warnings
+                    .iter()
+                    .any(|warning| matches!(warning, PolicyWarning::PatternAboveHome { .. })),
+                "{pattern}: {warnings:?}"
+            );
+        }
+    }
+
+    /// With no stated home there is nothing to be an ancestor of.
+    #[test]
+    fn an_unanchored_operator_has_no_ancestor_to_judge() {
+        let policies = parsed(
+            r#"forbid(principal, action == Box::Action::"fs:read", resource)
+            when { context.input.path like "/*" || context.input.path like "/Users/*" };"#,
+        );
+        assert_eq!(judge(&policies, &Operator::unanchored()).unwrap(), vec![]);
+    }
+
+    /// With the home at the root every absolute pattern is under it already, and says so.
+    #[test]
+    fn a_home_at_the_root_is_refused_as_a_path_under_it_and_not_as_an_ancestor() {
+        let policies = parsed(
+            r#"forbid(principal, action == Box::Action::"fs:read", resource)
+            when { context.input.path like "/*" };"#,
+        );
+        let error = judge(&policies, &Operator::unanchored().anchored_at("/"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("a path under the operator home is spelled ~/…"),
+            "{error}"
+        );
+        assert!(!error.contains("only in its absolute spelling"), "{error}");
+    }
+
+    /// The ancestor is judged in every path attribute a pattern can name, and in no other.
+    #[test]
+    fn an_ancestor_pattern_warns_for_a_working_directory_and_a_program_path() {
+        for (action, comparison) in [
+            ("shell:exec", r#"context.input.cwd like "/Users/*""#),
+            ("shell:spawn", r#"context.input.cwd like "/*""#),
+            (
+                "shell:spawn",
+                r#"context.input.program_path like "/Users/*""#,
+            ),
+        ] {
+            let policies = parsed(&format!(
+                r#"forbid(principal, action == Box::Action::"{action}", resource)
+                when {{ {comparison} }};"#
+            ));
+            let warnings = judge(&policies, &anchored()).unwrap();
+            assert!(
+                matches!(
+                    warnings.as_slice(),
+                    [PolicyWarning::PatternAboveHome { .. }]
+                ),
+                "{comparison}: {warnings:?}"
+            );
+        }
+
+        let url = parsed(
+            r#"permit(principal, action == Box::Action::"http:request", resource)
+            when { context.input.path like "/*" || context.input.path like "/Users/*" };"#,
+        );
+        assert_eq!(
+            judge(&url, &anchored()).unwrap(),
+            vec![],
+            "a URL path is not a file path"
+        );
+
+        let program = parsed(
+            r#"permit(principal, action == Box::Action::"shell:spawn", resource)
+            when { context.input.program like "g*" || context.input.program like "/usr/*" };"#,
+        );
+        let warnings = judge(&program, &anchored()).expect("a program name is not a file path");
+        assert!(
+            warnings
+                .iter()
+                .all(|warning| matches!(warning, PolicyWarning::ProgramSpelledAsPath { .. })),
+            "{warnings:?}"
+        );
+    }
+    fn above_home_warning(effect: &str, condition: &str) -> PolicyWarning {
+        let policies = parsed(&format!(
+            r#"{effect}(principal, action == Box::Action::"fs:read", resource)
+            when {{ {condition} }};"#
+        ));
+        let mut warnings = judge(&policies, &anchored())
+            .unwrap_or_else(|error| panic!("{effect} {condition} must load: {error}"));
+        assert_eq!(warnings.len(), 1, "{effect} {condition}: {warnings:?}");
+        warnings.remove(0)
+    }
+
+    /// The advice names the home-relative form of what the pattern reaches, so following it keeps
+    /// the scope the operator chose: a rule over `/Users/*/project/*` is not widened to `~/notes`.
+    #[test]
+    fn the_warning_suggests_the_narrowest_home_relative_pattern() {
+        for (pattern, counterparts) in [
+            ("/Users/*/project/*", vec!["~/*/project/*", "~/project/*"]),
+            ("/*/.ssh/*", vec!["~/*/.ssh/*", "~/.ssh/*"]),
+            ("/Users/*/.ssh/*", vec!["~/*/.ssh/*", "~/.ssh/*"]),
+            ("/*/me/*", vec!["~/*/me/*", "~/me/*", "~/*"]),
+            ("/*/*/x", vec!["~/*/*/x", "~/*/x", "~/x"]),
+        ] {
+            for effect in ["forbid", "permit"] {
+                let warning =
+                    above_home_warning(effect, &format!(r#"context.input.path like "{pattern}""#));
+                let PolicyWarning::PatternAboveHome {
+                    counterparts: suggested,
+                    ..
+                } = &warning
+                else {
+                    panic!("{effect} {pattern}: {warning:?}");
+                };
+                assert_eq!(suggested, &counterparts, "{effect} {pattern}");
+                let text = warning.to_string();
+                for counterpart in &counterparts {
+                    assert!(
+                        text.contains(&format!("like \"{counterpart}\"")),
+                        "{effect} {pattern}: {text}"
+                    );
+                }
+                assert!(
+                    !text.contains("\"~\" and"),
+                    "{effect} {pattern} must not suggest the whole home: {text}"
+                );
+            }
+        }
+        let alice = above_home_warning("permit", r#"context.input.path like "/Users/*/project/*""#)
+            .to_string();
+        assert!(
+            alice.ends_with(
+                "To cover what the pattern reaches under the home, also compare with like \
+             \"~/*/project/*\" and like \"~/project/*\" in the same rule"
+            ),
+            "{alice}"
+        );
+        let ssh =
+            above_home_warning("forbid", r#"context.input.path like "/*/.ssh/*""#).to_string();
+        assert!(ssh.contains("like \"~/.ssh/*\""), "{ssh}");
+        assert!(ssh.contains("like \"~/*/.ssh/*\""), "{ssh}");
+    }
+
+    /// A pattern that reaches the whole home is told to compare with the whole home.
+    #[test]
+    fn the_warning_suggests_the_whole_home_when_the_pattern_reaches_all_of_it() {
+        for pattern in ["/*", "/Users/*", "/Users/m*", "/Us*"] {
+            for effect in ["forbid", "permit"] {
+                let warning =
+                    above_home_warning(effect, &format!(r#"context.input.path like "{pattern}""#));
+                assert!(
+                    matches!(&warning, PolicyWarning::PatternAboveHome { counterparts, .. }
+                        if counterparts.is_empty()),
+                    "{effect} {pattern}: {warning:?}"
+                );
+                assert!(
+                    warning.to_string().ends_with(
+                        "To cover the home, also compare with \"~\" and like \"~/*\" in the same rule"
+                    ),
+                    "{effect} {pattern}: {warning}"
+                );
+            }
+        }
+    }
+
+    /// Adding the suggested comparison is enough: the warning is gone.
+    #[test]
+    fn adding_the_suggested_comparison_clears_the_warning() {
+        for pattern in [
+            "/Users/*/project/*",
+            "/*/.ssh/*",
+            "/*/*/x",
+            "/*",
+            "/Users/*",
+            "/*.pem",
+            "/*secret*",
+            "/*/me",
+        ] {
+            for effect in ["forbid", "permit"] {
+                let warning =
+                    above_home_warning(effect, &format!(r#"context.input.path like "{pattern}""#));
+                let PolicyWarning::PatternAboveHome { counterparts, .. } = &warning else {
+                    panic!("{effect} {pattern}: {warning:?}");
+                };
+                let suggested: Vec<String> = if counterparts.is_empty() {
+                    vec![
+                        r#"context.input.path == "~""#.to_string(),
+                        r#"context.input.path like "~/*""#.to_string(),
+                    ]
+                } else {
+                    counterparts
+                        .iter()
+                        .map(|counterpart| {
+                            if counterpart == "~" {
+                                r#"context.input.path == "~""#.to_string()
+                            } else {
+                                format!(r#"context.input.path like "{counterpart}""#)
+                            }
+                        })
+                        .collect()
+                };
+                let condition = format!(
+                    r#"context.input.path like "{pattern}" || {}"#,
+                    suggested.join(" || ")
+                );
+                let policies = parsed(&format!(
+                    r#"{effect}(principal, action == Box::Action::"fs:read", resource)
+                    when {{ {condition} }};"#
+                ));
+                assert_eq!(
+                    judge(&policies, &anchored()).unwrap(),
+                    vec![],
+                    "{effect} {condition}"
+                );
+            }
+        }
+    }
+
+    /// A wildcard that runs past the end of the home is not a `/` the advice can split at, and the
+    /// advice still names the narrow form, never the whole home.
+    #[test]
+    fn a_wildcard_that_runs_past_the_home_is_spelled_under_the_home() {
+        for (pattern, counterparts) in [
+            ("/*.pem", vec!["~/*.pem"]),
+            ("/*secret*", vec!["~/*secret*"]),
+            ("/*/me", vec!["~/*/me", "~/me", "~"]),
+        ] {
+            for effect in ["forbid", "permit"] {
+                let warning =
+                    above_home_warning(effect, &format!(r#"context.input.path like "{pattern}""#));
+                let PolicyWarning::PatternAboveHome {
+                    counterparts: suggested,
+                    ..
+                } = &warning
+                else {
+                    panic!("{effect} {pattern}: {warning:?}");
+                };
+                assert_eq!(suggested, &counterparts, "{effect} {pattern}");
+                let text = warning.to_string();
+                assert!(
+                    !text.contains("like \"~/*\""),
+                    "{effect} {pattern} must not suggest the whole home: {text}"
+                );
+                assert!(
+                    counterparts
+                        .iter()
+                        .all(|counterpart| text.contains(&format!("\"{counterpart}\""))),
+                    "{effect} {pattern}: {text}"
+                );
+            }
+        }
+        for condition in [
+            r#"context.input.path like "/*.pem" || context.input.path like "~/*.pem""#,
+            r#"context.input.path like "/*secret*" || context.input.path like "~/*secret*""#,
+        ] {
+            let policies = parsed(&format!(
+                r#"permit(principal, action == Box::Action::"fs:read", resource)
+                when {{ {condition} }};"#
+            ));
+            assert_eq!(
+                judge(&policies, &anchored()).unwrap(),
+                vec![],
+                "{condition}"
+            );
+        }
+        let pem = above_home_warning("permit", r#"context.input.path like "/*.pem""#).to_string();
+        assert!(
+            pem.ends_with(
+                "To cover what the pattern reaches under the home, also compare with like \
+                 \"~/*.pem\" in the same rule"
+            ),
+            "{pem}"
+        );
+    }
+
+    /// Every counterpart the message names is needed: one of two leaves part of the home out.
+    #[test]
+    fn a_comparison_beside_the_pattern_must_cover_every_suggested_counterpart() {
+        let loads = |condition: &str| {
+            let policies = parsed(&format!(
+                r#"permit(principal, action == Box::Action::"fs:read", resource)
+                when {{ {condition} }};"#
+            ));
+            judge(&policies, &anchored()).unwrap()
+        };
+        for condition in [
+            r#"context.input.path like "/*/*/x" || context.input.path like "~/x""#,
+            r#"context.input.path like "/*/*/x" || context.input.path like "~/*/x""#,
+            r#"context.input.path like "/*/.ssh/*" || context.input.path like "~/.ssh/*""#,
+            r#"context.input.path like "/*/.ssh/*" || context.input.path like "~/*/.ssh/*""#,
+        ] {
+            assert!(
+                matches!(
+                    loads(condition).as_slice(),
+                    [PolicyWarning::PatternAboveHome { .. }]
+                ),
+                "{condition}"
+            );
+        }
+        let both = r#"context.input.path like "/*/*/x" || context.input.path like "~/x" || context.input.path like "~/*/x" || context.input.path like "~/*/*/x""#;
+        assert_eq!(loads(both), vec![], "{both}");
+        let ssh_both = r#"context.input.path like "/*/.ssh/*" || context.input.path like "~/.ssh/*" || context.input.path like "~/*/.ssh/*""#;
+        assert_eq!(loads(ssh_both), vec![], "{ssh_both}");
+    }
+
+    /// `/*/*` reaches the home itself (`/Users/me`) as well as everything under it, so `~/*` alone
+    /// leaves `~` out and keeps the warning; `~` beside it covers the pattern.
+    #[test]
+    fn a_pattern_that_can_end_at_the_home_needs_the_home_itself() {
+        let loads = |condition: &str| {
+            let policies = parsed(&format!(
+                r#"forbid(principal, action == Box::Action::"fs:read", resource)
+                when {{ {condition} }};"#
+            ));
+            judge(&policies, &anchored()).unwrap()
+        };
+        let only_children = r#"context.input.path like "/*/*" || context.input.path like "~/*""#;
+        assert!(
+            matches!(
+                loads(only_children).as_slice(),
+                [PolicyWarning::PatternAboveHome { .. }]
+            ),
+            "{only_children}"
+        );
+        let with_home = r#"context.input.path like "/*/*" || context.input.path == "~" || context.input.path like "~/*""#;
+        assert_eq!(loads(with_home), vec![], "{with_home}");
+    }
+
+    /// A wildcard runs across `/`, so `/*/.ssh/*` and `/Users/*/project/*` reach a directory of
+    /// that name one level down as well, and each form is needed to guard it.
+    #[test]
+    fn a_wildcard_before_a_slash_also_reaches_the_directory_one_level_down() {
+        for (pattern, counterparts, deeper) in [
+            (
+                "/*/.ssh/*",
+                vec!["~/*/.ssh/*", "~/.ssh/*"],
+                "~/project/.ssh/id",
+            ),
+            (
+                "/Users/*/project/*",
+                vec!["~/*/project/*", "~/project/*"],
+                "~/a/project/x",
+            ),
+        ] {
+            let warning =
+                above_home_warning("forbid", &format!(r#"context.input.path like "{pattern}""#));
+            let PolicyWarning::PatternAboveHome {
+                counterparts: suggested,
+                ..
+            } = &warning
+            else {
+                panic!("{pattern}: {warning:?}");
+            };
+            assert_eq!(suggested, &counterparts, "{pattern}");
+            for only in &counterparts {
+                let condition = format!(
+                    r#"context.input.path like "{pattern}" || context.input.path like "{only}""#
+                );
+                let policies = parsed(&format!(
+                    r#"forbid(principal, action == Box::Action::"fs:read", resource)
+                    when {{ {condition} }};"#
+                ));
+                assert!(
+                    matches!(
+                        judge(&policies, &anchored()).unwrap().as_slice(),
+                        [PolicyWarning::PatternAboveHome { .. }]
+                    ),
+                    "{condition} leaves {deeper} or the shallow form unguarded"
+                );
+            }
+            let condition = format!(
+                r#"context.input.path like "{pattern}" || context.input.path like "{}" || context.input.path like "{}""#,
+                counterparts[0], counterparts[1]
+            );
+            let policies = parsed(&format!(
+                r#"forbid(principal, action == Box::Action::"fs:read", resource)
+                when {{ {condition} }};"#
+            ));
+            assert_eq!(
+                judge(&policies, &anchored()).unwrap(),
+                vec![],
+                "{condition}"
+            );
+        }
+    }
+
+    /// The firmlink names the home too, but a pattern is judged against the stated and canonical
+    /// homes only: a literal that spells the firmlink form is refused on its own, and running the
+    /// pattern over the alias would make a rule about system files suggest the whole home.
+    #[test]
+    fn a_pattern_is_not_judged_against_the_firmlink_home() {
+        let load = |pattern: &str, operator: &Operator| {
+            let policies = parsed(&format!(
+                r#"permit(principal, action == Box::Action::"fs:read", resource)
+                when {{ context.input.path like "{pattern}" }};"#
+            ));
+            judge(&policies, operator).unwrap()
+        };
+        for pattern in ["/System/*", "/System/Library/*", "/System/*.pem"] {
+            assert_eq!(
+                load(pattern, &anchored_on_macos()),
+                vec![],
+                "{pattern} reaches no home but through the firmlink"
+            );
+            assert_eq!(load(pattern, &anchored()), vec![], "{pattern} off macOS");
+        }
+        let warnings = load("/*.pem", &anchored_on_macos());
+        let [PolicyWarning::PatternAboveHome { counterparts, .. }] = warnings.as_slice() else {
+            panic!("{warnings:?}");
+        };
+        assert_eq!(
+            counterparts,
+            &vec!["~/*.pem".to_string()],
+            "the stated home still warns on macOS, with the same advice"
+        );
+    }
+
+    const SECRET_URI: &str = "file:///data/secret.txt";
+
+    fn uri_rule(operator: &str, literal: &str) -> PolicySet {
+        parsed(&format!(
+            r#"@id("no_secret")
+            forbid(principal, action == Box::Action::"mcp:call", resource)
+            when {{ context.input has uri && context.input.uri {operator} "{literal}" }};"#
+        ))
+    }
+
+    /// A decision binds the canonical resource URI only, so each other spelling of it is refused.
+    #[test]
+    fn a_non_canonical_uri_literal_is_refused_with_its_canonical_spelling() {
+        for (literal, canonical) in [
+            ("file:/data/secret.txt", SECRET_URI),
+            ("FILE:///data/secret.txt", SECRET_URI),
+            ("file://localhost/data/secret.txt", SECRET_URI),
+            ("file:///data/./secret.txt", SECRET_URI),
+            ("file:///data/%73ecret.txt", SECRET_URI),
+            ("file:///data/secret.txt#top", SECRET_URI),
+            ("https://example.com:443/docs", "https://example.com/docs"),
+            ("https://Example.com/docs", "https://example.com/docs"),
+        ] {
+            let error = judge(&uri_rule("==", literal), &Operator::unanchored())
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("rule @id(\"no_secret\")"), "{error}");
+            assert!(error.contains(&format!("write \"{canonical}\"")), "{error}");
+        }
+    }
+
+    /// A scheme the gateway leaves alone and a literal with no scheme bind as they are written.
+    #[test]
+    fn a_uri_literal_a_decision_can_bind_is_sound() {
+        for literal in [
+            SECRET_URI,
+            "https://example.com/docs?page=2",
+            "notes://Team/Page",
+            "secret.txt",
+        ] {
+            let loaded = judge(&uri_rule("==", literal), &Operator::unanchored());
+            assert!(loaded.is_ok(), "{literal:?}: {loaded:?}");
+        }
+    }
+
+    /// The gateway refuses a read of each of these, so no decision binds one and none is respelled.
+    #[test]
+    fn a_uri_literal_the_gateway_refuses_to_read_is_refused() {
+        for literal in [
+            "file:///data/secret.txt?raw",
+            "file:data/secret.txt",
+            "http:/data/secret.txt",
+            "file:///data%2Fsecret.txt",
+        ] {
+            let error = judge(&uri_rule("==", literal), &Operator::unanchored())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("no resource read can equal"),
+                "{literal:?}: {error}"
+            );
+            assert!(!error.contains("write \""), "{literal:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_uri_pattern_is_refused_when_no_canonical_uri_starts_with_its_leading_literal() {
+        for (pattern, corrected) in [
+            ("file:/data/*", "file:///data/*"),
+            ("FILE:///data/*", "file:///data/*"),
+            ("file://localhost/data/*.txt", "file:///data/*.txt"),
+            ("file:///data/../etc/*", "file:///etc/*"),
+            ("https://Example.com/docs/*", "https://example.com/docs/*"),
+            ("FILE:///*", "file:///*"),
+            ("file:/data/secret.txt", SECRET_URI),
+        ] {
+            let error = judge(&uri_rule("like", pattern), &Operator::unanchored())
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("rule @id(\"no_secret\")"), "{error}");
+            assert!(error.contains(&format!("write \"{corrected}\"")), "{error}");
+        }
+    }
+
+    /// The pattern a refusal names reaches what the rule as written names: a dropped fragment would
+    /// widen it and a wildcard that may still complete the authority would be narrowed to the local
+    /// one, so neither refusal names a pattern to write.
+    #[test]
+    fn a_uri_pattern_refusal_names_no_pattern_wider_or_narrower_than_the_one_written() {
+        for pattern in [
+            "https://example.com/docs#top/*",
+            "https://example.com/docs/#top/more*",
+            "FILE:/*",
+            "FILE://*",
+        ] {
+            let error = judge(&uri_rule("like", pattern), &Operator::unanchored())
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("never starts \""), "{pattern:?}: {error}");
+            assert!(!error.contains("write \""), "{pattern:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn an_escaped_star_stays_escaped_in_the_uri_pattern_a_refusal_names() {
+        for (pattern, corrected) in [
+            (r"FILE:///data/a\*b/*", r"file:///data/a\*b/*"),
+            (r"FILE:///data/a\*b", r"file:///data/a\*b"),
+        ] {
+            let error = judge(&uri_rule("like", pattern), &Operator::unanchored())
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(&format!("write \"{corrected}\"")), "{error}");
+        }
+    }
+
+    /// The text before the first wildcard stays in every uri a pattern could match, so a character
+    /// the gateway reads in no uri makes the pattern one that no read can match.
+    #[test]
+    fn a_uri_pattern_holding_a_character_the_gateway_reads_in_no_uri_is_refused() {
+        for pattern in [
+            "file:///data/my notes/*",
+            "file:///data/my notes*",
+            "file:my notes*",
+            r"https://example.com/a\\b/*",
+            "file://*/data/my notes/secret.txt",
+            "file:///data/*/my notes/*",
+        ] {
+            let error = judge(&uri_rule("like", pattern), &Operator::unanchored())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("no resource read can match"),
+                "{pattern:?}: {error}"
+            );
+            assert!(!error.contains("write \""), "{pattern:?}: {error}");
+        }
+    }
+
+    /// A pattern is refused only on proof, so one whose leading literal a canonical URI can start
+    /// with, or whose cut the gateway cannot read, loads.
+    #[test]
+    fn a_uri_pattern_a_canonical_uri_can_match_is_sound() {
+        for pattern in [
+            "file:///etc/*",
+            "file:/*",
+            "file://*",
+            "file:*",
+            "http://example.com*",
+            "https://example.com:80*",
+            "https://example.com/docs/*",
+            "file:///data/.*",
+            "*secret*",
+            "*/../*",
+            "file:///data/my%20notes/*",
+            "notes://Team/my notes/*",
+            "notes://*/my notes/*",
+            "fi*le:///my notes/*",
+            "my notes/*",
+            "*my notes*",
+        ] {
+            let loaded = judge(&uri_rule("like", pattern), &Operator::unanchored());
+            assert!(loaded.is_ok(), "{pattern:?}: {loaded:?}");
+        }
+    }
+
+    /// The uri arm reaches the reversed-operand and set-membership shapes, not only a plain `==`.
+    #[test]
+    fn a_reversed_operand_and_a_set_membership_judge_the_uri() {
+        let reversed = parsed(
+            r#"forbid(principal, action == Box::Action::"mcp:call", resource)
+            when { "file:/data/secret.txt" == context.input.uri };"#,
+        );
+        assert!(judge(&reversed, &Operator::unanchored()).is_err());
+
+        let set = parsed(
+            r#"forbid(principal, action == Box::Action::"mcp:call", resource)
+            when { ["file:///data/a.txt", "file:/data/b.txt"].contains(context.input.uri) };"#,
+        );
+        assert!(judge(&set, &Operator::unanchored()).is_err());
+    }
+
+    /// Only a resource read carries a canonical uri, so a tool argument named `uri` is not judged.
+    #[test]
+    fn a_uri_literal_under_a_tool_action_is_a_tool_argument_and_loads() {
+        let tool = parsed(
+            r#"forbid(principal, action == alpha::Action::"fetch", resource)
+            when { context.input.uri == "file:/data/secret.txt" };"#,
+        );
+        assert!(judge(&tool, &Operator::unanchored()).is_ok());
+    }
+
+    #[test]
+    fn a_read_of_the_uri_in_a_shape_the_judge_cannot_read_is_refused() {
+        let unreadable = parsed(
+            r#"forbid(principal, action == Box::Action::"mcp:call", resource)
+            when { context.input.uri == context.input.server };"#,
+        );
+        let error = judge(&unreadable, &Operator::unanchored())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("context.input.uri"), "{error}");
+        assert!(error.contains("cannot be judged"), "{error}");
+
+        let other_attributes = parsed(
+            r#"forbid(principal, action == Box::Action::"mcp:call", resource)
+            when { context.input has uri && context.input.server == context.input.method };"#,
+        );
+        assert!(judge(&other_attributes, &Operator::unanchored()).is_ok());
+    }
+
+    /// The judge refuses on proof only, so a canonical uri loads as a literal and as every pattern
+    /// that keeps a prefix of it.
+    #[test]
+    fn no_uri_a_decision_binds_is_refused_as_a_literal_or_as_a_prefix_pattern() {
+        for raw in [
+            "file:/data/secret.txt",
+            "FILE://LOCALHOST/a/b/../c/",
+            "file:///",
+            "file:////etc//passwd",
+            "file:///data/a%20b/c.txt",
+            "https://Example.COM:443/Docs/%7Euser/?q=a/b#frag",
+            "https://example.com/a?",
+            "http://example.com",
+            "http://[::1]:8080/x/./y",
+            "http://127.0.0.1:80/a%2Fb/c",
+            "notes://Team/Page",
+            "urn:isbn:0451450523",
+            "/data/secret.txt",
+            "secret.txt",
+        ] {
+            let canonical = canonicalize_resource_uri(raw).expect("a uri the gateway reads");
+            let literal = judge(&uri_rule("==", &canonical), &Operator::unanchored());
+            assert!(literal.is_ok(), "{canonical:?}: {literal:?}");
+            for (cut, _) in canonical.char_indices().skip(1) {
+                let pattern = format!("{}*", &canonical[..cut]);
+                let loaded = judge(&uri_rule("like", &pattern), &Operator::unanchored());
+                assert!(
+                    loaded.is_ok(),
+                    "{pattern:?} matches {canonical:?}: {loaded:?}"
+                );
+            }
         }
     }
 }

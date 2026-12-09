@@ -119,7 +119,7 @@ operation the command makes, on the resolved path. See [the Shell asks policy at
 levels](decisions.md#the-shell-checks-policy-at-two-levels).
 
 Each decision changes history. The engine appends the request before evaluating the rules.
-Default builds batch persistence, so a returned verdict does not mean its event has reached disk.
+Box batches history writes, so a verdict can return before its event reaches disk.
 After the operation runs, the caller records how it ended. Only these trusted callers write
 history, and the workload never does. See [only trusted
 enforcement points submit history](decisions.md#only-trusted-enforcement-points-submit-history).
@@ -132,8 +132,9 @@ context](decisions.md#temporal-rules-ride-the-closed-context). For each action, 
 three kinds of event:
 
 - `::request` for every recorded attempt, whether it was allowed or denied.
-- `::response` for an operation that happened, or may have happened.
-- `::error` for an operation that definitely didn't happen.
+- `::response` for an operation that happened, or may have happened, and for every connect,
+  including one that failed.
+- `::error` for any other operation that definitely didn't happen.
 
 An MCP call records only `::response`, both as `mcp:call` and, for a `tools/call` a per-tool action
 decided, as that tool's action with the request's `input`, after
@@ -211,9 +212,10 @@ Each caller fills in the outcome from what it saw. A filesystem response carries
 `completed`, `descriptor_issued`, or `indeterminate`, so a rule that counts certain completions can
 leave the other two out. A shell response carries the command's exit status as `output.status`, and
 a command that a signal killed records 128 plus the signal number, so a rule can require a passing
-test before it permits a commit. A connect that definitely failed is a `::error`, and one that may
-have opened a socket is a `::response`, so a rule can count failed connects, and a cap on connects
-still counts the uncertain ones.
+test before it permits a commit. A connect response carries `output.connected`, which is false
+only for a connect that definitely failed. A refused connect still tells the workload that the port
+is closed, so it is a `::response` and a cap on connects counts it, and a rule that needs an open
+socket requires `output.connected: true`.
 
 For an HTTP request, the gateway records accepted request bytes and any received status when the
 upstream response completes, fails, or reaches its deadline. HTTP MCP calls record their outcome at
@@ -299,25 +301,19 @@ satisfied again. Box does not erase or convert the old directory's history. See
 [start with fresh history](../user/policy.md#start-with-fresh-history-after-a-dogwood-upgrade).
 
 *Figure: the Box policy adapter uses Dogwood 1.1.2 in a new box directory. The old history stays
-with the old directory. Box batches history by default.*
+with the old directory. Box batches history writes.*
 
-![Before the upgrade, the Box policy adapter uses dogwood-language and dogwood-local-engine 1.0.0. After the upgrade, it uses both packages at 1.1.2 and dogwood-language depends on dogwood-syntax 1.1.2. The new box directory starts with fresh history; the old history remains separate. Cedar and redb versions remain fixed. Box batches history by default.](images/dogwood-upgrade.png)
+![Before the upgrade, the Box policy adapter uses dogwood-language and dogwood-local-engine 1.0.0. After the upgrade, it uses both packages at 1.1.2 and dogwood-language depends on dogwood-syntax 1.1.2. The new box directory starts with fresh history; the old history remains separate. Cedar and redb versions remain fixed. Box batches history writes.](images/dogwood-upgrade.png)
 
 [Editable figure](images/dogwood-upgrade.drawio)
 
 <a id="experimental-periodic-persistence"></a>
-### Periodic persistence by default
+<a id="periodic-persistence-by-default"></a>
+### Periodic persistence
 
-Default Box builds enable the `experimental-idle-flush` Cargo feature, select periodic
-persistence, and start a separate timer for pending history. The engine checks thresholds
-of 1,000 events or one second when an event arrives. A build with `--no-default-features`
-retains per-event persistence. Both modes use the pinned public Dogwood 1.1.2 packages.
-The [operator guide](../user/policy.md#history-persistence-and-process-crashes) gives the build selection.
-
-A process crash before a successful flush can lose recent requests and outcomes.
-After restart, a history rule can therefore see fewer events and admit additional
-requests under a count-based limit. The timer flushes while Box is idle, but its
-one-second interval is a polling cadence, not a maximum persistence delay.
+Hosted Box selects periodic persistence and owns the timer that saves idle history.
+The [operator guide](../user/policy.md#history-persistence-and-process-crashes) describes
+the flush thresholds, the crash-recovery window, and migration from per-event builds.
 
 After successful startup, explicit hosted shutdown stops and joins event producers before stopping the timer and
 flushing the remaining history. A recorded timer failure stops the workload, and a final
@@ -328,10 +324,10 @@ describes explicit timer shutdown, counters, and errors. The
 [hosted integration](../../crates/box/README.md#experimental-history-timer) describes producer
 shutdown and failure reporting.
 
-![Box's default history timer periodically flushes history. Explicit shutdown stops and joins producers, stops the timer, then performs a final flush.](images/dogwood-idle-history-flush.png)
+![Box's history timer periodically flushes history. Explicit shutdown stops and joins producers, stops the timer, then performs a final flush.](images/dogwood-idle-history-flush.png)
 
-The timer interval is a polling cadence. A process crash can lose unflushed history.
-Shutdown can wait for an upstream request or callback; the timer interval does not bound this wait.
+The figure uses the former name “Experimental idle flush” for the timer that now runs in every Box build.
+Shutdown can wait for an upstream request or callback beyond the timer interval.
 
 ## What refuses to load
 
@@ -349,14 +345,14 @@ MCP tool's action or the actions of two servers, whether or not it reads the inp
 of mixed types, so the rule would stay pending until discovery finishes and then be dropped, and its
 other arms would go unenforced. It also
 refuses a temporal predicate on `mcp:call::error` or a per-tool `::error`, because an MCP call records only
-`::response`.
+`::response`, and one on `net:connect::error`, because a connect records only `::response`.
 
 The `run` verb validates the policy before it writes any box state. A box with no local MCP server
 validates against the complete action schema. Passing this check confirms the policy text;
 opening or recovering saved history can still prevent startup.
 
 A box with a local MCP server can finish the check only after the server reports its tools. Up
-front, `run` checks syntax, macro expansion, provider use, MCP `::error` predicates, and the action
+front, `run` checks syntax, macro expansion, provider use, MCP and connect `::error` predicates, and the action
 family of each rule that reads `context.input`. The per-tool actions don't exist until a server
 reports its tools, so `run` stages each server's schema as it arrives and validates the whole policy
 once more when every server has reported. Until then a tool call for that server is denied without
@@ -397,7 +393,9 @@ The inert-rule check sorts each rule into one of three classes:
 
 - Box refuses rules it can prove are inert. These include undeclared actions or fields,
   `context.input.ip` under a network action, and path or host literals that cannot match any
-  reported path or destination host. It also refuses address literals that cannot match a pinned
+  reported path or destination host. Under `mcp:call` it refuses a `uri` literal that is not the
+  [normalized resource URI](mcp.md#policy-levels) a decision reads. It also refuses address
+  literals that cannot match a pinned
   destination or belong to the other address family, and `ip6` patterns with a dotted quad outside
   the `::ffff:` form. Two rules cannot share an `@id`. A cap written as a `permit` beside an
   unconditional `permit` for the same action is also refused, because it cannot narrow that permit.
@@ -408,13 +406,31 @@ The inert-rule check sorts each rule into one of three classes:
   make it match.
   The path checks include `cwd` on `shell:exec` and `shell:spawn`: an absolute literal below the
   operator's home must use `~/…` instead.
+  The home is judged under each name it has: as stated and as canonical. The macOS
+  `/System/Volumes/Data` firmlink adds a name on macOS only; see
+  [the operator home](../user/policy.md#a-literal-that-nothing-can-match).
+  The check reads a literal through a record or a set around both operands, and through
+  `contains`, `containsAny`, and `containsAll`. It also refuses, as an unsupported clause, a rule
+  that reads a `context.input` path, program, host, or resource `uri` attribute where it cannot read
+  the comparison, so such a read never loads as a rule that decides nothing. A literal in a temporal
+  pattern is not judged, and loads unchanged. A `uri` pattern is judged only by its leading text up
+  to the last `/` before the first wildcard, and only when Box can normalize that text, so a pattern
+  that is inert in a later segment loads. The one refusal of text Box cannot normalize is a space, a
+  control character, or a backslash in a pattern whose text before the first wildcard names the
+  scheme, which no completion removes.
 
   The `ip` refusal is a check of Box's own, ahead of strict validation, and prevents a rule from
   loading without effect. `net:connect` carries `ip4` and `ip6` and no `ip`, so `context.input has
   ip` is statically false; the validator then never typechecks the comparison behind that guard, and
   the rule would load and enforce nothing. The refusal names both replacements.
 - Box warns when a rule may be inert, such as a `program` literal written as a path, or a cap beside
-  a conditional `permit`.
+  a conditional `permit`. A `like` pattern that starts with `/` and can match the home or a path
+  under it, such as `/*` or `/home/*`, also warns, for a `permit` as for a `forbid`. It holds only in
+  the absolute spelling and a decision reports the home as `~/…`, but it still matches paths
+  outside the home, so it is not provably inert. The warning runs after every refusal, so a pattern
+  that is provably inert, such as one ending in `/`, is still refused. A rule that covers every home-relative form the pattern reaches, or leaves the home out in an
+  `unless` clause, does not warn. The exact forms are listed once, in
+  [the user page](../user/policy.md#a-literal-that-nothing-can-match).
 - The validator accepts two forms it cannot prove inert: a comparison between different enum types
   and a `has`-guarded read of `context.output` outside a `when temporal` clause.
 

@@ -84,9 +84,23 @@ impl ApprovedPath {
     /// Crate-private for the same reason [`ApprovedPath::interpreter_resolved`] is: a public mint
     /// would let a caller choose what a rule sees, which is the whole authority this type carries.
     pub(crate) fn under_home(path: impl Into<PathBuf>, home: Option<&Path>) -> Self {
+        Self::under_home_with(path, home, FIRMLINK_ALIAS)
+    }
+
+    /// [`ApprovedPath::under_home`] with the platform decision stated, so a test can exercise
+    /// both arms on one host.
+    pub(crate) fn under_home_with(
+        path: impl Into<PathBuf>,
+        home: Option<&Path>,
+        firmlink_alias: bool,
+    ) -> Self {
         let path = path.into();
         let reported = home.and_then(|home| {
-            let relative = path.strip_prefix(home).ok()?;
+            // On macOS a path reached through the data-volume firmlink names the home too, so
+            // try every name the load judge reads the home by.
+            let relative = home_names_with(home, firmlink_alias)
+                .iter()
+                .find_map(|name| path.strip_prefix(name).ok())?;
             // The home itself reports as `~`, and anything under it as `~/<relative>`. An empty
             // relative component would render `~/`, which is the same directory spelled worse.
             Some(if relative.as_os_str().is_empty() {
@@ -97,6 +111,44 @@ impl ApprovedPath {
         });
         Self { path, reported }
     }
+}
+
+/// The prefix macOS gives a path on the data volume, which names the same file as the path alone.
+///
+/// Only on macOS. On any other platform `/System/Volumes/Data/…` is an ordinary, separate
+/// directory, so treating it as the home would report two different files as one `~/…` path.
+pub(crate) const DATA_VOLUME_FIRMLINK: &str = "/System/Volumes/Data";
+
+/// Whether this platform has the data-volume firmlink. The one place that decides it.
+pub(crate) const FIRMLINK_ALIAS: bool = cfg!(target_os = "macos");
+
+/// How a decision spells `path` when it lies under `home`: `~`, or `~/<relative>`.
+///
+/// For callers outside this crate that report a path next to a decision, so the record names the
+/// path the rule saw. A path not under `home` keeps its host spelling.
+#[must_use]
+pub fn reported_under(path: &Path, home: &Path) -> String {
+    ApprovedPath::under_home(path, Some(home))
+        .reported()
+        .into_owned()
+}
+
+/// Every name `home` goes by when `firmlink_alias` is set: as stated, and on macOS through the data-volume
+/// firmlink.
+///
+/// **One list, read by two places.** The load judge refuses a rule literal spelled as any of
+/// these, and [`ApprovedPath::under_home`] reports a path under any of them as `~/…`. If the two
+/// read different lists, the judge tells an operator to write `~/…` for a path the resolver still
+/// reports by its host spelling, and the rule it asked for never fires.
+///
+/// The platform decision is stated by the caller, which passes [`FIRMLINK_ALIAS`] outside tests.
+pub(crate) fn home_names_with(home: &Path, firmlink_alias: bool) -> Vec<PathBuf> {
+    let mut names = vec![home.to_path_buf()];
+    if firmlink_alias && home != Path::new("/") && !home.starts_with(DATA_VOLUME_FIRMLINK) {
+        let relative = home.strip_prefix("/").unwrap_or(home);
+        names.push(Path::new(DATA_VOLUME_FIRMLINK).join(relative));
+    }
+    names
 }
 
 /// Why a [`PathResolver`] refused a path.
@@ -356,6 +408,85 @@ pub(crate) fn normalize_virtual(path: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A path reached through the macOS firmlink is under the home too, so it reports as `~/…`
+    /// whichever root it was reached through.
+    #[test]
+    fn a_path_through_the_firmlink_reports_home_relative() {
+        let home = Some(Path::new("/Users/me"));
+        let approved = ApprovedPath::under_home_with(
+            "/System/Volumes/Data/Users/me/proj/secrets.env",
+            home,
+            true,
+        );
+        assert_eq!(approved.reported(), "~/proj/secrets.env");
+        assert_eq!(
+            approved.as_path(),
+            Path::new("/System/Volumes/Data/Users/me/proj/secrets.env"),
+            "the effect still acts on the path the approval carries"
+        );
+
+        let plain = PathResolver::over([PathBuf::from("/Users/me")])
+            .unwrap()
+            .reporting_under("/Users/me")
+            .approve_virtual(Path::new("/Users/me/proj/secrets.env"))
+            .unwrap();
+        assert_eq!(plain.reported(), "~/proj/secrets.env");
+
+        let sibling =
+            ApprovedPath::under_home_with("/System/Volumes/Data/Users/meow/x", home, true);
+        assert_eq!(sibling.reported(), "/System/Volumes/Data/Users/meow/x");
+    }
+
+    /// Off macOS `/System/Volumes/Data/…` is a separate directory, so a path under it keeps its
+    /// full spelling and cannot be mistaken for the same `~/…` file as the real home.
+    #[test]
+    fn off_macos_a_path_through_the_data_volume_keeps_its_host_spelling() {
+        let home = Some(Path::new("/Users/me"));
+        let through = ApprovedPath::under_home_with("/System/Volumes/Data/Users/me/x", home, false);
+        assert_eq!(through.reported(), "/System/Volumes/Data/Users/me/x");
+        let real = ApprovedPath::under_home_with("/Users/me/x", home, false);
+        assert_eq!(real.reported(), "~/x");
+        assert_eq!(
+            home_names_with(Path::new("/Users/me"), false),
+            vec![PathBuf::from("/Users/me")]
+        );
+    }
+
+    #[test]
+    fn the_platform_decides_the_firmlink_alias_once() {
+        assert_eq!(FIRMLINK_ALIAS, cfg!(target_os = "macos"));
+        assert_eq!(
+            reported_under(
+                Path::new("/System/Volumes/Data/Users/me/x"),
+                Path::new("/Users/me")
+            ),
+            if FIRMLINK_ALIAS {
+                "~/x"
+            } else {
+                "/System/Volumes/Data/Users/me/x"
+            }
+        );
+    }
+
+    #[test]
+    fn the_names_of_a_home_hold_the_firmlink_spelling_once() {
+        assert_eq!(
+            home_names_with(Path::new("/Users/me"), true),
+            vec![
+                PathBuf::from("/Users/me"),
+                PathBuf::from("/System/Volumes/Data/Users/me")
+            ]
+        );
+        assert_eq!(
+            home_names_with(Path::new("/"), true),
+            vec![PathBuf::from("/")]
+        );
+        assert_eq!(
+            home_names_with(Path::new("/System/Volumes/Data/Users/me"), true),
+            vec![PathBuf::from("/System/Volumes/Data/Users/me")]
+        );
+    }
 
     #[test]
     fn entry_approval_does_not_follow_a_leaf_link_or_accept_an_aliased_parent() {

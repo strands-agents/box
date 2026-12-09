@@ -84,20 +84,61 @@ The keys:
 | `name` | The name in the policy namespace, so `name = "git"` gives `Tool::git::Action::"push"`. |
 | `program` | The program name the grammar reads, which is the name the agent types. When it isn't the last part of `command[0]` in its own `[tool]`, `program` on `PATH` must reach the same file as `command[0]`. |
 | `effects` | Each effect a command can have, with a one-line description. |
-| `global.options` | Options that come before the action's words. Only an action whose `usage` has `[global options]` accepts them. An option with `anywhere = true` can also come between and after the words. An action can give such an option its own effects: declare an option with the same name, `flag`, `value`, and `repeated` in `shell.<action>.options`, and set `overrides = true` on it. It then takes the place of the global one for that action, wherever the line gives it. |
+| `global.options` | Options that come before the action's words. Only an action whose `usage` has `[global options]` accepts them. An option with `anywhere = true` can also come between and after the words. An action can give such an option its own effects: declare an option with the same name, `flag`, `value`, and `repeated` in `shell.<action>.options`, and set `overrides = true` on it. It then takes the place of the global one for that action, wherever the line gives it. It keeps the global option's `unmodeled` `when` entries, which match with the global option's `case`. |
 | `shell.<action>` | One action, such as `shell.push`. |
-| `shell.<action>.usage` | The action's command line. Each `<name>` is an operand, and `<name>...` takes more than one word. A command word, such as `push`, `payment_intents`, `emptyTrash`, or `+send`, holds ASCII letters, digits, `-`, and `_`, starts with a letter or a digit, has a lowercase letter if it has any letter, and can have one `+` in front. An all-uppercase word such as `FILE` is refused, because help text spells an operand that way: write it as `<file>`. It matches only that exact spelling, so `emptytrash` doesn't match `emptyTrash`. A `usage` or an alias whose first command word starts with `+` is refused when any `usage` in the grammar has `[+<toolchain>]`, a selector such as cargo's `+stable`, because the parser reads that word as the selector. `[+<name>]` directly after the program reads a word such as `+beta`, as in `cargo +beta build`, into the field `name` without its `+`. |
+| `shell.<action>.usage` | The action's command line. Each `<name>` is an operand, and `<name>...` takes more than one word. A command word, such as `push`, `payment_intents`, `emptyTrash`, or `+send`, holds ASCII letters, digits, `-`, and `_`, starts with a letter or a digit, has a lowercase letter if it has any letter, and can have one `+` in front. An all-uppercase word such as `FILE` is refused, because help text spells an operand that way: write it as `<file>`. It matches only that exact spelling, so `emptytrash` doesn't match `emptyTrash`. A `usage` or an alias whose first command word starts with `+` is refused when any `usage` in the grammar has `[+<toolchain>]`, a selector such as cargo's `+stable`, because the parser reads that word as the selector. `[+<name>]` directly after the program reads a word such as `+beta`, as in `cargo +beta build`, into the field `name` without its `+`. A usage with no command word, such as `vercel [global options] [options] [<path>]`, is the action for the program alone, and a grammar has at most one. That action takes every global option among its own options. Its first operand must read as a path: it starts with `.` or holds a `/`. Any other first operand makes the line `unmodeled`, so a typo or a subcommand the grammar doesn't model never reads as this action. Write `vercel ./site`, not `vercel site`. |
 | `shell.<action>.adds` | The effects that every spelling of the action has. |
 | `shell.<action>.options` | The options the action accepts, each with its `flag` spellings. An option with no `value` is a flag. |
 | `shell.<action>.operands` | Effects for an operand that `usage` names, and for its `[+<name>]` word. `like` is a pattern: `like = "+*"` matches a refspec that starts with `+`. A pattern for a `[+<name>]` word leaves out the `+`, so `like = "nightly*"` matches `+nightly-2026-01-01`, and a pattern that starts with `+` is refused. |
+| `shell.<action>.options_first` | When `true`, options stop at the first operand, so every word after it is an operand, even one that starts with `-`. Use it for a command such as `git config <name> <value>`, where `git config user.name --global` sets the value `--global`. The usage can't have a `--`, and the action can't take `[global options]` that hold an `anywhere` option, or any global option when its usage has no command word. |
 
 An option or an operand adds effects with `adds`, and takes them away with `removes`.
 [A pattern decides when an effect applies](#a-pattern-decides-when-an-effect-applies) lists the
 pattern keys.
 
+An option's `value` says which words it takes. Pick the one that matches how the program's own
+parser reads the option, because a line the two read differently can have the wrong effects:
+
+| `value` | What the option takes | Its field |
+|---|---|---|
+| absent | Nothing. `--x=v` is `unmodeled`. | Bool |
+| `"boolean"` | Nothing, or `true` or `false`: in the next word, or attached as `--x=false`. | Bool |
+| `"required"` | The next word, whatever it is, or an attached `--x=v` or `-xv`. | String |
+| `"optional"` | Only an attached `--x=v` or `-xv`. Otherwise its value is `""`. | String |
+| `"optional-next"` | An attached value, or the next word unless that word looks like an option, such as `-x`, `--x`, or `--`. Otherwise `""`. | String |
+| `"many"` | Each next word up to one that looks like an option, and at least one. | Set of String |
+
+A `repeated` option records a Set of String.
+
+Use `"boolean"` for a flag that also takes a following `true` or `false`, as npm and the Supabase CLI
+read their flags. `npm publish --dry-run false` publishes, so with `"boolean"` its `dry_run` field is
+`false`, and the flag's `adds` and `removes` don't apply. A following word that another parser
+reads as a boolean, such as `yes`, `no`, `on`, `off`, `y`, `n`, `t`, `f`, `1`, `0`, or `False`, makes the line `unmodeled`,
+and so does a flag given as both true and false. A flag that never takes a following word, as with Go
+programs that use pflag, has no `value`, so `--x=false` is `unmodeled`.
+
+Use `"optional-next"` for an option whose value is optional and that takes the next word when it
+isn't an option, as clap, commander, and argparse `nargs="?"` read them.
+`cargo install --bin --root /r foo` then gives `--bin` the value `""`, and `--root` its value `/r`.
+
+A `when` entry with `unmodeled = true` makes the whole command line `unmodeled` when a value is
+like its patterns. Use it where the program reads a word another way than the grammar does. npm
+reads `npm publish --dry-run false` as a real publish, because `false` is the value of
+`--dry-run`, and the grammar reads `false` as the package. This entry makes that line `unmodeled`,
+so the default-deny decides it and no rule has to forbid it:
+
+```toml
+operands.package_spec = { when = [{ like = ["true", "false"], unmodeled = true }] }
+```
+
+The entry applies before any `removes`, so a dry-run flag elsewhere on the line doesn't keep it
+modeled. An entry with `unmodeled = true` needs a `like` or `not_like` pattern, and can't also have `adds` or
+`removes`.
+
 A command line that matches no `usage` is the action `unmodeled`. So is one with an option that its
-action doesn't declare. [A command the grammar can't read](#a-command-the-grammar-cant-read-is-unmodeled)
-says how policy decides it.
+action doesn't declare, and one with a value that an `unmodeled` `when` entry matches.
+[A command the grammar can't read](#a-command-the-grammar-cant-read-is-unmodeled) says how policy
+decides it.
 
 `name` and `program` are separate. `program` is what the agent types, and it decides which
 `[tool]` tables the grammar covers. `name` is what your rules spell. Two grammars can't share a
@@ -235,7 +276,8 @@ it enters history as its grammar action.
 ### A command the grammar can't read is `unmodeled`
 
 When no `usage` matches a command, such as `git frobnicate`, or a command has an option the grammar
-doesn't declare, such as `--delete` in `git push --delete origin main`, Box decides it as
+doesn't declare, such as `--delete` in `git push --delete origin main`, or a value matches an
+[`unmodeled` `when` entry](#step-2-add-a-grammar-to-the-tool), Box decides it as
 `Tool::git::Action::"unmodeled"`. `unmodeled` isn't in the `"*"` group, so the permit over `"*"`
 doesn't allow it. With no rule that names it, it's denied:
 

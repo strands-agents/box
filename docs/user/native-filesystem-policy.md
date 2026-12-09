@@ -54,8 +54,14 @@ Use the restricted capability set below to avoid retaining `CAP_SYS_ADMIN` after
 Missing capabilities or kernel support stop launch.
 For a command-line run, Box does not load these checks if every workload opts out.
 A library caller can create its configuration in `RunOptions::on_ready`.
-For that callback path, Box prepares available checks before runtime startup and reads configuration after the callback.
+Before runtime startup, Box reads an existing configuration to determine whether it needs these checks.
+An existing configuration that disables native policy avoids loading them.
+If the configuration is missing or cannot be parsed, Box prepares available checks so the callback can create or repair it.
+Box reads and validates the configuration again after the callback; the earlier read does not authorize the workload.
+If the callback changes an existing configuration from native policy off to on, Box refuses startup.
+Enable native policy before calling `run` in that case, because Box cannot load checks after dropping its loader capabilities.
 It discards unused checks when the resulting configuration opts out.
+Box still drops inherited loader capabilities when native policy is off.
 An opted-out run does not require these capabilities.
 These requirements apply to native interception; they do not change the prerequisites for ordinary Linux containment.
 
@@ -226,7 +232,7 @@ Policies that select directory opens by operation must use `enumerate` on both L
 When `[limits]` has no explicit settings, `monty` is `true`, `file-attributes` is `false`, MCP argument wildcards
 are disabled, MCP executable names are bare, the agent declares no `[[agent.ingress]]`,
 no egress destination has a backend, `[gateway] upgrade_http` is empty, the box ID is `box-` and 16 hexadecimal digits,
-every process leaves `file-watching` disabled, and each telemetry target uses only the settings
+every process leaves `file-watching` disabled and declares no `mach` table, and each telemetry target uses only the settings
 an earlier build reads,
 configurations without process overrides retain version 21 when disabled and version 22 when enabled.
 These versions also require every process's `receive_mounts` array to be empty or omitted.
@@ -259,13 +265,14 @@ when any such array is nonempty; empty or omitted arrays do not require it. Reco
 does not enable mount forwarding. This build rejects nonempty arrays in Linux run configurations
 and any `receive_mounts` key in macOS run configurations before creating Box state.
 A `secret.type` key on a route or a remote MCP server requires record version 43.
+A [`mach`](config.md#mach-services) table on any tool or local MCP server requires record version 44.
 When a configuration selects more than one of these features, it uses the highest required version
 and retains every selection. Older binaries refuse unsupported versions.
 
 To disable the experiment, change the global setting to `false`.
 Set `monty` to `true` before returning to a binary that supports only version 21.
 Remove all process overrides and `[limits]` settings, give each stdio MCP server its own
-program, set `file-attributes` to `false`, remove `file-watching` from every process, remove
+program, set `file-attributes` to `false`, remove `file-watching` and `mach` from every process, remove
 `[gateway] upgrade_http`, and give each telemetry target only `env://` or `secret://` bearer
 settings before returning to a binary that supports only version 21.
 If MCP argument wildcards are enabled, replace the stars with concrete arguments and disable

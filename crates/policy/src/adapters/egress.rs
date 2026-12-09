@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use egress_gateway::{
     EffectAttempt as EgressEffectAttempt, EffectInterceptor as EgressEffectInterceptor,
     EffectOutcome as EgressEffectOutcome, EffectPermit as EgressEffectPermit, McpFrame,
-    McpListReply, ReplyObserver as EgressReplyObserver,
+    McpListReply, McpSource, ReplyObserver as EgressReplyObserver,
 };
 
 use crate::GovernedBox;
@@ -104,7 +104,11 @@ impl EgressPolicyInterceptor {
 
     /// The two MCP gates on an allowed `http:request`: `mcp:call` identity, then the per-tool typed
     /// refinement. A non-MCP request carries no frame and passes.
-    fn mcp_gates(&self, mcp: &Option<McpFrame<'_>>) -> Result<McpGrant, String> {
+    fn mcp_gates(
+        &self,
+        mcp: &Option<McpFrame<'_>>,
+        source: Option<McpSource<'_>>,
+    ) -> Result<McpGrant, String> {
         let Some(frame) = mcp else {
             return Ok((None, None));
         };
@@ -119,7 +123,11 @@ impl EgressPolicyInterceptor {
                 if let McpFrame::List { server, method } = *frame
                     && method == "tools/list"
                 {
-                    self.catalogs.list_denied(server);
+                    if let Some(source) = source {
+                        self.catalogs.remote_list_denied(server, source);
+                    } else {
+                        self.catalogs.list_denied(server);
+                    }
                     self.report_if_remote_finished();
                 }
                 return Err(format!(
@@ -139,7 +147,6 @@ impl EgressPolicyInterceptor {
             arguments,
         } = *frame
         {
-            self.require_accepted_tool(server, tool)?;
             let identity = crate::schema::ActionIdentity::mcp_tool(server, tool);
             let action = identity.observer_action();
             // The raw `params.arguments` JSON, typed against the tool's generated schema. A parse
@@ -151,14 +158,51 @@ impl EgressPolicyInterceptor {
                         diagnostic_context(&action)
                     )
                 })?;
-            let (decision, tool_response) = self.policy.refine_tool_call(
-                &self.governed,
-                &self.principal,
-                server,
-                tool,
-                &arguments,
-            );
-            if let decision @ Decision::Deny { .. } = decision {
+            let (decision, tool_response) = match source {
+                Some(source) => match self.catalogs.refine_remote_tool_call(
+                    &self.governed,
+                    &self.principal,
+                    server,
+                    source,
+                    tool,
+                    &arguments,
+                ) {
+                    Ok(decision) => decision,
+                    Err(CatalogRefusal::Undeclared) => self.policy.refine_tool_call(
+                        &self.governed,
+                        &self.principal,
+                        server,
+                        tool,
+                        &arguments,
+                    ),
+                    Err(refusal) => {
+                        let hint = if refusal == CatalogRefusal::NotAccepted {
+                            ". Refresh the tool list with tools/list at the same address, using the current session ID if present. Fetch every page. Retry once only if the tool still accepts these inputs."
+                        } else {
+                            ""
+                        };
+                        return Err(format!(
+                            "mcp-catalog (server {:?} tool {:?}): {refusal}{hint}",
+                            diagnostic_context(server),
+                            diagnostic_context(tool),
+                        ));
+                    }
+                },
+                None => {
+                    if self.catalogs.state(server).is_some() {
+                        return Err("mcp-catalog: the remote catalog source is missing".to_string());
+                    }
+                    self.require_accepted_tool(server, tool)?;
+                    self.policy.refine_tool_call(
+                        &self.governed,
+                        &self.principal,
+                        server,
+                        tool,
+                        &arguments,
+                    )
+                }
+            };
+            if let Decision::Deny { .. } = decision {
                 return Err(format!(
                     "per-tool gate ({}): {decision}",
                     diagnostic_context(&action)
@@ -176,7 +220,8 @@ impl EgressEffectInterceptor for EgressPolicyInterceptor {
         effect: &EgressEffectAttempt<'_>,
     ) -> io::Result<Box<dyn EgressEffectPermit>> {
         let decision = match effect {
-            // Name resolution records a request only; each address has its own connect attempt.
+            // Name resolution records a request, and a response only when the lookup fails; each
+            // address has its own connect attempt.
             EgressEffectAttempt::Resolve { host, port } => match self.policy.admit(
                 &self.governed,
                 &self.principal,
@@ -217,6 +262,7 @@ impl EgressEffectInterceptor for EgressPolicyInterceptor {
                 body_bytes,
                 intercepted,
                 mcp,
+                mcp_source,
                 websocket,
             } => {
                 // HTTP and MCP decisions are separate requests, even in one gateway exchange.
@@ -239,7 +285,7 @@ impl EgressEffectInterceptor for EgressPolicyInterceptor {
                     format!("{action} gate: {reason}")
                 })
                 .and_then(|request_id| {
-                    self.mcp_gates(mcp)
+                    self.mcp_gates(mcp, *mcp_source)
                         .map(|mcp_grant| (Some(request_id), mcp_grant))
                 })
             }
@@ -275,21 +321,23 @@ impl EgressPolicyInterceptor {
     /// Observe one `tools/list` reply, and stage the catalog once its last page arrives
     /// (docs/design/decisions.md#remote-tool-schemas-are-discovered-at-runtime-in-memory).
     fn observe_list_reply(&self, server: &str, reply: McpListReply<'_>) -> io::Result<()> {
-        let connection = reply.session.unwrap_or_default();
+        let source = McpSource {
+            endpoint: reply.endpoint,
+            session: reply.session,
+        };
         let message = std::str::from_utf8(reply.body)
             .ok()
-            .and_then(tools_list_json)
-            .and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok());
+            .and_then(|body| tools_list_json(body, reply.request_id));
         let Some(message) = message else {
             self.catalogs
-                .list_failed(server, connection, DiscoveryFailure::CatalogCapture);
+                .remote_list_failed(server, source, DiscoveryFailure::CatalogCapture);
             return Err(io::Error::other(format!(
                 "no tools/list JSON in the {server:?} response"
             )));
         };
         let page = self
             .catalogs
-            .observe_page(server, connection, reply.cursor, &message, reply.body.len())
+            .observe_remote_page(server, source, reply.cursor, &message, reply.body.len())
             .map_err(|failure| {
                 io::Error::other(format!("{server:?} tools/list failed during {failure}"))
             })?;
@@ -308,43 +356,68 @@ impl EgressPolicyInterceptor {
     }
 }
 
-/// The tools/list JSON from a captured response body. A plain-JSON body is returned as-is; an MCP
-/// Streamable-HTTP body is Server-Sent Events, so the `data:` payload carrying `result.tools` is
-/// unwrapped. Returns `None` when no such payload is present.
-fn tools_list_json(body: &str) -> Option<String> {
+/// The one catalog response whose identifier matches the intercepted list request.
+fn tools_list_json(body: &str, request_id: &str) -> Option<serde_json::Value> {
+    let expected: serde_json::Value = serde_json::from_str(request_id).ok()?;
     if body.trim_start().starts_with('{') {
-        return Some(body.to_string());
+        return tools_list_event(body, &expected).ok().flatten();
     }
-    // Walk the SSE stream: `data:` lines within one event join with `\n`, and a blank line ends the
-    // event. Pick the first event whose JSON is a JSON-RPC message carrying `result.tools`.
     let mut data = String::new();
-    for line in body.lines() {
+    let mut response = None;
+    let stream = body
+        .strip_prefix('\u{feff}')
+        .unwrap_or(body)
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    for line in stream.split_terminator('\n') {
         if let Some(rest) = line.strip_prefix("data:") {
             if !data.is_empty() {
                 data.push('\n');
             }
             data.push_str(rest.strip_prefix(' ').unwrap_or(rest));
-        } else if line.trim().is_empty() {
-            if let Some(found) = tools_list_event(&data) {
-                return Some(found);
+        } else if line.is_empty() {
+            if let Some(found) = tools_list_event(&data, &expected).ok()? {
+                if response.is_some() {
+                    return None;
+                }
+                response = Some(found);
             }
             data.clear();
         }
     }
-    tools_list_event(&data)
+    response
 }
 
-/// One SSE event's data, when it is a JSON-RPC message carrying `result.tools`.
-fn tools_list_event(data: &str) -> Option<String> {
+fn tools_list_event(
+    data: &str,
+    expected: &serde_json::Value,
+) -> Result<Option<serde_json::Value>, ()> {
     if data.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let value: serde_json::Value = serde_json::from_str(data).ok()?;
-    value
-        .get("result")
-        .and_then(|result| result.get("tools"))
-        .is_some()
-        .then(|| data.to_string())
+    egress_gateway::refuse_duplicate_mcp_keys(data.as_bytes()).map_err(|_| ())?;
+    let value: serde_json::Value = serde_json::from_str(data).map_err(|_| ())?;
+    let object = value.as_object().ok_or(())?;
+    if object.contains_key("method") {
+        return if object.contains_key("result") || object.contains_key("error") {
+            Err(())
+        } else {
+            Ok(None)
+        };
+    }
+    if object.get("id") != Some(expected) {
+        return Ok(None);
+    }
+    if object.get("jsonrpc").and_then(serde_json::Value::as_str) != Some("2.0")
+        || object.contains_key("error")
+        || !object
+            .get("result")
+            .and_then(|result| result.get("tools"))
+            .is_some_and(serde_json::Value::is_array)
+    {
+        return Err(());
+    }
+    Ok(Some(value))
 }
 
 /// What the permit must remember to build a history event.
@@ -360,6 +433,9 @@ struct McpCallIdentity {
 }
 
 enum AttemptIdentity {
+    /// The host decision before DNS. It records only a failed lookup; each address's own connect
+    /// records the socket.
+    Resolve { host: String, port: u16 },
     Connect {
         host: String,
         port: u16,
@@ -385,6 +461,10 @@ enum AttemptIdentity {
 impl AttemptIdentity {
     fn capture(effect: &EgressEffectAttempt<'_>) -> Self {
         match effect {
+            EgressEffectAttempt::Resolve { host, port } => Self::Resolve {
+                host: (*host).to_string(),
+                port: *port,
+            },
             EgressEffectAttempt::Connect {
                 host,
                 port,
@@ -724,6 +804,17 @@ impl LocalPolicyEffectPermit {
         };
         let delivery = delivery_of(outcome);
         let recorded = match (&self.attempt, delivery) {
+            // A permitted host that failed to resolve is a connect that did not open.
+            (AttemptIdentity::Resolve { host, port }, _)
+                if matches!(outcome, EgressEffectOutcome::ConnectFailed(_)) =>
+            {
+                self.policy.record(
+                    &self.governed,
+                    &self.principal,
+                    request_id,
+                    &Outcome::Unresolved { host, port: *port },
+                )
+            }
             (
                 AttemptIdentity::Connect {
                     host,
@@ -740,8 +831,8 @@ impl LocalPolicyEffectPermit {
                     port: *port,
                     address: *address,
                     // False only for a connect that definitely failed. An
-                    // indeterminate outcome may have opened the socket, so it stays
-                    // a `response` and a rule capping connects still counts it.
+                    // indeterminate outcome may have opened the socket, so a rule
+                    // that counts opened sockets still counts it.
                     connected: !matches!(outcome, EgressEffectOutcome::ConnectFailed(_)),
                 },
             ),
@@ -974,6 +1065,8 @@ mod tests {
 
     fn root_reply(body: &[u8]) -> McpListReply<'_> {
         McpListReply {
+            endpoint: [1; 32],
+            request_id: "1",
             session: None,
             cursor: None,
             body,
@@ -982,6 +1075,8 @@ mod tests {
 
     fn page_reply<'a>(cursor: &'a str, body: &'a [u8]) -> McpListReply<'a> {
         McpListReply {
+            endpoint: [1; 32],
+            request_id: "1",
             session: None,
             cursor: Some(cursor),
             body,
@@ -1056,7 +1151,7 @@ mod tests {
     }
 
     /// The demo server's `tools/list`, which generates the typed `demo::Action::"add"` action.
-    const DEMO_TOOLS: &str = r#"{"result":{"tools":[
+    const DEMO_TOOLS: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[
       {"name":"add","description":"add","inputSchema":{"type":"object",
         "properties":{"a":{"type":"integer"},"b":{"type":"integer"}},"required":["a","b"]}}
     ]}}"#;
@@ -1082,6 +1177,10 @@ mod tests {
             path: "/mcp",
             body_bytes: 32,
             intercepted: false,
+            mcp_source: Some(McpSource {
+                endpoint: [1; 32],
+                session: None,
+            }),
             websocket: false,
             mcp: Some(McpFrame::List { server, method }),
         }
@@ -1100,6 +1199,10 @@ mod tests {
             path: "/mcp",
             body_bytes: 64,
             intercepted: false,
+            mcp_source: Some(McpSource {
+                endpoint: [1; 32],
+                session: None,
+            }),
             websocket: false,
             mcp: Some(McpFrame::ToolCall {
                 server,
@@ -1478,7 +1581,7 @@ mod tests {
             vec!["demo".to_string()]
         );
 
-        let renamed = r#"{"result":{"tools":[{"name":"add","inputSchema":{"type":"object",
+        let renamed = r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"add","inputSchema":{"type":"object",
           "properties":{"x":{"type":"integer"},"y":{"type":"integer"}},"required":["x","y"]}}]}}"#;
         let refused = interceptor
             .stage_mcp_catalog("demo", root_reply(renamed.as_bytes()))
@@ -1551,7 +1654,7 @@ mod tests {
     /// `data:` payload is unwrapped before generation, so staging an SSE body flips readiness too.
     #[test]
     fn staging_an_sse_framed_catalog_succeeds() {
-        let sse = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[\
+        let sse = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[\
             {\"name\":\"add\",\"inputSchema\":{\"type\":\"object\",\
             \"properties\":{\"a\":{\"type\":\"integer\"},\"b\":{\"type\":\"integer\"}},\
             \"required\":[\"a\",\"b\"]}}]}}\n\n";
@@ -1573,12 +1676,12 @@ mod tests {
     #[test]
     fn a_paginated_catalog_stages_only_on_the_final_page() {
         // Page one: a `search` tool and a `nextCursor`. Nothing about `add` yet.
-        const PAGE_ONE: &str = r#"{"result":{"tools":[
+        const PAGE_ONE: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[
             {"name":"search","inputSchema":{"type":"object",
               "properties":{"q":{"type":"string"}}}}
         ],"nextCursor":"page-2"}}"#;
         // Page two: the `add` tool and no cursor, so the merged catalog is complete.
-        const PAGE_TWO: &str = r#"{"result":{"tools":[
+        const PAGE_TWO: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[
             {"name":"add","description":"add","inputSchema":{"type":"object",
               "properties":{"a":{"type":"integer"},"b":{"type":"integer"}},"required":["a","b"]}}
         ]}}"#;
@@ -2179,7 +2282,7 @@ mod tests {
 
     #[test]
     fn a_fresh_tools_list_replaces_the_accepted_names() {
-        const ECHO_ONLY: &str = r#"{"result":{"tools":[
+        const ECHO_ONLY: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[
             {"name":"echo","inputSchema":{"type":"object",
               "properties":{"text":{"type":"string"}}}}
         ]}}"#;
@@ -2209,7 +2312,10 @@ mod tests {
             .expect("the demo catalog stages");
         assert!(
             fixture
-                .stage_mcp_catalog("demo", root_reply(br#"{"result":{"tools":"not a list"}}"#))
+                .stage_mcp_catalog(
+                    "demo",
+                    root_reply(br#"{"jsonrpc":"2.0","id":1,"result":{"tools":"not a list"}}"#)
+                )
                 .is_err()
         );
         let reason = refusal(
@@ -2232,20 +2338,39 @@ mod tests {
 
     #[test]
     fn tools_list_json_unwraps_plain_json_and_sse() {
-        // Plain JSON passes through.
-        assert!(tools_list_json(r#"{"result":{"tools":[]}}"#).is_some());
-        // SSE with a `result.tools` event is unwrapped to its data payload.
-        let sse = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"result\":{\"tools\":[]}}\n\n";
-        assert_eq!(
-            tools_list_json(sse).as_deref(),
-            Some(r#"{"jsonrpc":"2.0","result":{"tools":[]}}"#)
-        );
-        // An SSE stream with no tools/list event yields nothing.
-        assert!(tools_list_json("event: ping\ndata: {\"jsonrpc\":\"2.0\"}\n\n").is_none());
+        let body = r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}"#;
+        let expected = serde_json::from_str::<serde_json::Value>(body).unwrap();
+        assert_eq!(tools_list_json(body, "1"), Some(expected.clone()));
+        let sse = format!("event: message\ndata: {body}\n\n");
+        assert_eq!(tools_list_json(&sse, "1"), Some(expected));
+        assert!(tools_list_json("event: ping\ndata: {}\n\n", "1").is_none());
     }
 
-    /// The bootstrap keys on `PolicyPending`, not on a frame being a list: a Ready authority that
-    /// does not permit the host denies a `tools/list` (a `NoMatch`) rather than bootstrapping it.
+    #[test]
+    fn a_catalog_reply_must_match_the_request_and_be_a_response() {
+        let body = serde_json::json!({"jsonrpc":"2.0","id":1,"result":{"tools":[]}});
+        for field in ["method", "error"] {
+            let mut invalid = body.clone();
+            invalid[field] = serde_json::Value::Null;
+            assert!(tools_list_json(&invalid.to_string(), "1").is_none());
+        }
+        assert!(tools_list_json(&body.to_string(), "2").is_none());
+        assert!(tools_list_json(&body.to_string(), "\"1\"").is_none());
+        let mut invalid = body.clone();
+        invalid["jsonrpc"] = serde_json::json!("1.0");
+        assert!(tools_list_json(&invalid.to_string(), "1").is_none());
+        let unrelated = serde_json::json!({"jsonrpc":"2.0","id":2,"result":{"tools":[]}});
+        let events = format!("data: {unrelated}\n\ndata: {body}\n\n");
+        assert_eq!(tools_list_json(&events, "1"), Some(body.clone()));
+        let duplicate = format!("data: {body}\n\ndata: {body}\n\n");
+        assert!(tools_list_json(&duplicate, "1").is_none());
+        let error = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"failed"}}"#;
+        let conflict = format!("data: {error}\n\ndata: {body}\n\n");
+        assert!(tools_list_json(&conflict, "1").is_none());
+        let repeated_id = r#"{"jsonrpc":"2.0","id":2,"id":1,"result":{"tools":[]}}"#;
+        assert!(tools_list_json(repeated_id, "1").is_none());
+    }
+
     #[test]
     fn a_ready_no_match_is_not_bootstrapped() {
         let fixture = interceptor(
@@ -2317,6 +2442,102 @@ mod tests {
         );
     }
 
+    /// A permitted name that fails to resolve records its connect as a `response` against the host
+    /// decision's request, with the host and port, no address, and `output.connected` false, so a
+    /// rule reads it as a connect that did not open.
+    #[test]
+    fn a_failed_resolution_records_a_connect_response_with_no_address() {
+        use crate::adapters::correlation_tests::{assert_pair, events};
+        let fixture =
+            interceptor(r#"permit(principal, action == Box::Action::"net:connect", resource);"#);
+        let path = fixture._history.path().join("dogwood.redb");
+        fixture
+            .intercept(&resolve_attempt("api.github.com"))
+            .expect("the host is permitted")
+            .record_outcome(EgressEffectOutcome::ConnectFailed(io::ErrorKind::NotFound))
+            .expect("the failed lookup records");
+        drop(fixture.interceptor);
+        let events = events(&path);
+        assert_eq!(
+            events.len(),
+            2,
+            "the host request and its response: {events:?}"
+        );
+        assert_pair(&events[0], &events[1]);
+        assert_eq!(events[1].action(), "net:connect");
+        assert_eq!(events[1].kind(), "response");
+        assert_eq!(
+            events[1].field_path(&["output".to_string(), "connected".to_string()]),
+            Some(&dogwood_language::Value::Bool(false)),
+            "no socket opened"
+        );
+        let field = |name: &str| events[1].field_path(&["input".to_string(), name.to_string()]);
+        assert_eq!(
+            field("host"),
+            Some(&dogwood_language::Value::String(
+                "api.github.com".to_string()
+            ))
+        );
+        assert_eq!(field("port"), Some(&dogwood_language::Value::Int(443)));
+        assert_eq!(field("ip4"), None, "no address was resolved");
+        assert_eq!(field("ip6"), None, "no address was resolved");
+    }
+
+    /// A history rule on a connect that did not open sees a failed lookup.
+    #[test]
+    fn a_rule_on_a_failed_connect_sees_a_failed_lookup() {
+        let fixture = interceptor(
+            r#"permit(principal, action == Box::Action::"net:connect", resource);
+               forbid(principal, action == Box::Action::"net:connect", resource)
+               when { context.input.port == 9443 }
+               when temporal {
+                   formerly within 3600s (
+                       Box::Action::"net:connect"::response{
+                           input.host: "api.github.com", output.connected: false
+                       }
+                   )
+               };"#,
+        );
+        let probe = EgressEffectAttempt::Resolve {
+            host: "api.github.com",
+            port: 9443,
+        };
+        assert!(
+            fixture.intercept(&probe).is_ok(),
+            "no connect has failed yet"
+        );
+        fixture
+            .intercept(&resolve_attempt("api.github.com"))
+            .expect("the host is permitted")
+            .record_outcome(EgressEffectOutcome::ConnectFailed(io::ErrorKind::NotFound))
+            .expect("the failed lookup records");
+        assert!(
+            fixture.intercept(&probe).is_err(),
+            "the failed lookup is a connect that did not open, which the rule reads"
+        );
+    }
+
+    /// A host decision records only a failed lookup: the address's own connect records the open
+    /// socket, so any other outcome on the host decision adds no event.
+    #[test]
+    fn a_resolution_records_no_outcome_but_a_failed_lookup() {
+        use crate::adapters::correlation_tests::events;
+        let fixture =
+            interceptor(r#"permit(principal, action == Box::Action::"net:connect", resource);"#);
+        let path = fixture._history.path().join("dogwood.redb");
+        fixture
+            .intercept(&resolve_attempt("api.github.com"))
+            .expect("the host is permitted")
+            .record_outcome(EgressEffectOutcome::Connected(
+                "203.0.113.7:443".parse().unwrap(),
+            ))
+            .expect("the outcome is accepted");
+        drop(fixture.interceptor);
+        let events = events(&path);
+        assert_eq!(events.len(), 1, "only the host request: {events:?}");
+        assert_eq!(events[0].kind(), "request");
+    }
+
     fn connect_attempt(address: SocketAddr) -> EgressEffectAttempt<'static> {
         EgressEffectAttempt::Connect {
             host: "api.github.com",
@@ -2362,6 +2583,7 @@ mod tests {
                 path: "/v1/messages",
                 body_bytes: 42,
                 intercepted: true,
+                mcp_source: None,
                 websocket: false,
                 mcp: None,
             })
@@ -2392,6 +2614,7 @@ mod tests {
             path: "/",
             body_bytes: 0,
             intercepted: true,
+            mcp_source: None,
             websocket: false,
             mcp: None,
         };
@@ -2483,6 +2706,7 @@ mod tests {
             path: "/",
             body_bytes: 0,
             intercepted: true,
+            mcp_source: None,
             websocket: false,
             mcp: None,
         };
@@ -2552,6 +2776,7 @@ mod tests {
             path: "/",
             body_bytes: 0,
             intercepted: true,
+            mcp_source: None,
             websocket: false,
             mcp: None,
         };
@@ -2679,6 +2904,7 @@ mod tests {
             path: "/v1/messages",
             body_bytes,
             intercepted: true,
+            mcp_source: None,
             websocket: false,
             mcp: None,
         };
@@ -2711,6 +2937,7 @@ mod tests {
             path: "/v1/messages",
             body_bytes: 0,
             intercepted,
+            mcp_source: None,
             websocket: false,
             mcp: None,
         };
@@ -2751,6 +2978,7 @@ mod tests {
             path: "/v1/messages",
             body_bytes: 0,
             intercepted,
+            mcp_source: None,
             websocket: false,
             mcp: None,
         };
@@ -2778,5 +3006,882 @@ mod tests {
             tls.intercept(&request(true)).is_err(),
             "a TLS-intercepted response records intercepted: true, which arms the forbid"
         );
+    }
+    fn source_call(
+        source: McpSource<'static>,
+        arguments: &'static str,
+    ) -> EgressEffectAttempt<'static> {
+        let mut call = mcp_call_attempt("demo", "echo", arguments);
+        if let EgressEffectAttempt::HttpRequest { mcp_source, .. } = &mut call {
+            *mcp_source = Some(source);
+        }
+        call
+    }
+
+    fn source_catalog(kind: &str) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "jsonrpc":"2.0", "id":1, "result":{"tools":[{
+                "name":"echo", "inputSchema":{"type":"object",
+                "properties":{"value":{"type":kind}}, "required":["value"]}
+            }]}
+        }))
+        .unwrap()
+    }
+
+    fn stage_source(
+        fixture: &InterceptorFixture,
+        source: McpSource<'_>,
+        body: &[u8],
+    ) -> io::Result<()> {
+        fixture.stage_mcp_catalog(
+            "demo",
+            McpListReply {
+                endpoint: source.endpoint,
+                session: source.session,
+                request_id: "1",
+                cursor: None,
+                body,
+            },
+        )
+    }
+
+    #[test]
+    fn remote_list_hint_applies_only_when_the_current_session_needs_discovery() {
+        let policy = format!(
+            r#"{DEMO_PERMITS}
+            forbid(principal, action == demo::Action::"echo", resource)
+            when {{ context.input has value && context.input.value == "blocked" }};"#
+        );
+        let fixture = tracked_interceptor(&policy);
+        let session = |id| McpSource {
+            endpoint: [1; 32],
+            session: Some(id),
+        };
+        let refusal = |call: &EgressEffectAttempt<'_>| {
+            let error = fixture.intercept(call).err().expect("Box refused the call");
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            error.to_string()
+        };
+        let catalog = source_catalog("string");
+        stage_source(&fixture, session("first"), &catalog).unwrap();
+        let call = source_call(session("second"), r#"{"value":"hello"}"#);
+        let missing = refusal(&call);
+        let hint = "Refresh the tool list";
+        for required in [
+            hint,
+            "tools/list",
+            "same address",
+            "current session ID if present",
+            "every page",
+            "Retry once only if the tool still accepts these inputs",
+        ] {
+            assert!(missing.contains(required), "{missing}");
+        }
+
+        stage_source(&fixture, session("second"), &catalog).unwrap();
+        fixture
+            .intercept(&call)
+            .expect("the same call succeeds after listing")
+            .mark_indeterminate();
+        let forbidden = refusal(&source_call(session("second"), r#"{"value":"blocked"}"#));
+        assert!(
+            forbidden.contains("per-tool gate") && !forbidden.contains(hint),
+            "{forbidden}"
+        );
+
+        let mut unlisted_call = mcp_call_attempt("demo", "add", r#"{"a":1,"b":2}"#);
+        if let EgressEffectAttempt::HttpRequest { mcp_source, .. } = &mut unlisted_call {
+            *mcp_source = Some(session("second"));
+        }
+        let unlisted = refusal(&unlisted_call);
+        assert!(
+            unlisted.contains("not in the accepted MCP catalog") && !unlisted.contains(hint),
+            "{unlisted}"
+        );
+    }
+
+    #[test]
+    fn remote_catalog_cache_reuses_slots_and_requires_evicted_sources_to_list_again() {
+        let fixture = tracked_interceptor(DEMO_PERMITS);
+        let catalog = source_catalog("string");
+        let source = |number| McpSource {
+            endpoint: [number; 32],
+            session: Some("session"),
+        };
+        for number in 0..64 {
+            stage_source(&fixture, source(number), &catalog).unwrap();
+            fixture
+                .intercept(&source_call(source(number), r#"{"value":"hello"}"#))
+                .unwrap()
+                .record_outcome(EgressEffectOutcome::Completed(4))
+                .unwrap();
+        }
+        fixture
+            .intercept(&source_call(source(0), r#"{"value":"hello"}"#))
+            .expect("using the oldest source keeps it in the cache")
+            .record_outcome(EgressEffectOutcome::Completed(4))
+            .unwrap();
+        stage_source(&fixture, source(64), &catalog)
+            .expect("a new source can replace the least recently used catalog");
+        assert!(
+            fixture
+                .intercept(&source_call(source(1), r#"{"value":"hello"}"#))
+                .is_err(),
+            "an evicted source cannot borrow a retained source's catalog"
+        );
+        for number in [0, 64] {
+            fixture
+                .intercept(&source_call(source(number), r#"{"value":"hello"}"#))
+                .expect("the recently used and newly discovered sources remain usable")
+                .record_outcome(EgressEffectOutcome::Completed(4))
+                .unwrap();
+        }
+        stage_source(&fixture, source(1), &catalog).unwrap();
+        fixture
+            .intercept(&source_call(source(1), r#"{"value":"hello"}"#))
+            .expect("an evicted source recovers by listing its tools again")
+            .record_outcome(EgressEffectOutcome::Completed(4))
+            .unwrap();
+    }
+
+    #[test]
+    fn malformed_new_remote_catalogs_do_not_exhaust_source_slots() {
+        let fixture = tracked_interceptor(DEMO_PERMITS);
+        for number in 0..80 {
+            let source = McpSource {
+                endpoint: [number; 32],
+                session: None,
+            };
+            assert!(stage_source(&fixture, source, b"malformed catalog").is_err());
+        }
+        let source = McpSource {
+            endpoint: [80; 32],
+            session: None,
+        };
+        stage_source(&fixture, source, &source_catalog("string"))
+            .expect("failed first lists leave room for a valid source");
+        fixture
+            .intercept(&source_call(source, r#"{"value":"hello"}"#))
+            .unwrap()
+            .record_outcome(EgressEffectOutcome::Completed(4))
+            .unwrap();
+    }
+
+    #[test]
+    fn remote_catalog_switching_does_not_write_schema_changes() {
+        let run = |alternate: bool| {
+            let fixture = tracked_interceptor(DEMO_PERMITS);
+            let first = McpSource {
+                endpoint: [1; 32],
+                session: None,
+            };
+            let second = McpSource {
+                endpoint: [2; 32],
+                session: None,
+            };
+            stage_source(&fixture, first, &source_catalog("string")).unwrap();
+            stage_source(&fixture, second, &source_catalog("integer")).unwrap();
+            for index in 0..8 {
+                let call = if alternate && index % 2 == 0 {
+                    source_call(first, r#"{"value":"hello"}"#)
+                } else {
+                    source_call(second, r#"{"value":7}"#)
+                };
+                fixture
+                    .intercept(&call)
+                    .expect("each valid source call is admitted")
+                    .record_outcome(EgressEffectOutcome::Completed(4))
+                    .expect("each admitted call records its response");
+            }
+            let InterceptorFixture {
+                interceptor,
+                _history: history,
+            } = fixture;
+            drop(interceptor);
+            let log = dogwood_local_engine::DurableLog::open(history.path().join("dogwood.redb"))
+                .unwrap();
+            let mut schema_changes = 0;
+            let mut tool_requests = 0;
+            let mut tool_replies = 0;
+            log.scan_from(0, |_, bytes| {
+                match dogwood_local_engine::Record::decode(bytes).unwrap() {
+                    dogwood_local_engine::Record::SetActionSchema { .. }
+                    | dogwood_local_engine::Record::AppendActionSchema { .. } => {
+                        schema_changes += 1;
+                    }
+                    dogwood_local_engine::Record::Event(event) if event.action() == "echo" => {
+                        match event.kind() {
+                            "request" => tool_requests += 1,
+                            "response" => tool_replies += 1,
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            })
+            .unwrap();
+            assert_eq!(tool_requests, 8, "all typed requests actually ran");
+            assert_eq!(
+                tool_replies, 8,
+                "all typed responses reached shared history"
+            );
+            schema_changes
+        };
+        let repeated_source = run(false);
+        let alternating_sources = run(true);
+        assert_eq!(
+            alternating_sources, repeated_source,
+            "selecting an unchanged catalog must not append durable schema records"
+        );
+    }
+
+    #[test]
+    fn remote_catalogs_keep_disjoint_tool_sets_callable() {
+        let fixture = tracked_interceptor(DEMO_PERMITS);
+        let first = McpSource {
+            endpoint: [1; 32],
+            session: None,
+        };
+        let second = McpSource {
+            endpoint: [2; 32],
+            session: None,
+        };
+        stage_source(&fixture, first, &source_catalog("string")).unwrap();
+        stage_source(&fixture, second, DEMO_TOOLS.as_bytes()).unwrap();
+        let call = |source, tool, arguments| {
+            let mut call = mcp_call_attempt("demo", tool, arguments);
+            if let EgressEffectAttempt::HttpRequest { mcp_source, .. } = &mut call {
+                *mcp_source = Some(source);
+            }
+            call
+        };
+        for _ in 0..3 {
+            for request in [
+                call(first, "echo", r#"{"value":"hello"}"#),
+                call(second, "add", r#"{"a":1,"b":2}"#),
+            ] {
+                fixture
+                    .intercept(&request)
+                    .expect("each source can call its own declared tool")
+                    .record_outcome(EgressEffectOutcome::Completed(4))
+                    .unwrap();
+            }
+            assert!(
+                fixture
+                    .intercept(&call(first, "add", r#"{"a":1,"b":2}"#))
+                    .is_err()
+            );
+            assert!(
+                fixture
+                    .intercept(&call(second, "echo", r#"{"value":"hello"}"#))
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn an_evicted_remote_catalog_keeps_its_pending_reply_and_shared_history() {
+        let policy = format!(
+            r#"{DEMO_PERMITS}
+            forbid(principal, action == demo::Action::"echo", resource)
+            when temporal {{ formerly within 3600s (demo::Action::"echo"::response{{
+                input.value: _, output.reply: "result", output.structured.accepted: true
+            }}) }};"#
+        );
+        let fixture = tracked_interceptor(&policy);
+        let source = |number| McpSource {
+            endpoint: [number; 32],
+            session: None,
+        };
+        let catalog = |kind: &str| {
+            let mut response: serde_json::Value =
+                serde_json::from_slice(&source_catalog(kind)).unwrap();
+            response["result"]["tools"][0]["outputSchema"] = serde_json::json!({
+                "type":"object", "properties":{
+                    "accepted":{"type":"boolean"}, "token":{"type":kind}
+                }, "required":["accepted","token"]
+            });
+            serde_json::to_vec(&response).unwrap()
+        };
+        stage_source(&fixture, source(0), &catalog("string")).unwrap();
+        let mut pending = fixture
+            .intercept(&source_call(source(0), r#"{"value":"hello"}"#))
+            .unwrap();
+        let reply = pending.reply_observer(Some("1")).unwrap();
+        pending.record_outcome(REPLIED).unwrap();
+        for number in 1..=64 {
+            stage_source(&fixture, source(number), &catalog("integer")).unwrap();
+        }
+        assert!(
+            fixture
+                .intercept(&source_call(source(0), r#"{"value":"hello"}"#))
+                .is_err(),
+            "eviction requires rediscovery even while an earlier reply is pending"
+        );
+        fixture
+            .intercept(&source_call(source(64), r#"{"value":7}"#))
+            .expect("another source is allowed before the delayed reply arms the rule")
+            .record_outcome(EgressEffectOutcome::Completed(4))
+            .unwrap();
+        reply.finished(
+            br#"{"jsonrpc":"2.0","id":1,"result":{
+            "content":[],"structuredContent":{"accepted":true,"token":"first-source"}}}"#,
+        );
+        assert!(
+            fixture
+                .intercept(&source_call(source(64), r#"{"value":7}"#))
+                .is_err(),
+            "the evicted source's delayed reply still arms the shared rule"
+        );
+        stage_source(&fixture, source(0), &catalog("string")).unwrap();
+        assert!(
+            fixture
+                .intercept(&source_call(source(0), r#"{"value":"hello"}"#))
+                .is_err(),
+            "rediscovery does not reset the shared rule's history"
+        );
+        let InterceptorFixture {
+            interceptor,
+            _history: history,
+        } = fixture;
+        drop(interceptor);
+        let log =
+            dogwood_local_engine::DurableLog::open(history.path().join("dogwood.redb")).unwrap();
+        let mut preserved = 0;
+        log.scan_from(0, |_, bytes| {
+            if let dogwood_local_engine::Record::Event(event) =
+                dogwood_local_engine::Record::decode(bytes).unwrap()
+                && event.action() == "echo"
+                && event.kind() == "response"
+                && format!("{:?}", event.field_path(&["input".into(), "value".into()]))
+                    == "Some(String(\"hello\"))"
+            {
+                assert_eq!(
+                    format!(
+                        "{:?}",
+                        event.field_path(&[
+                            "output".into(),
+                            "structured".into(),
+                            "accepted".into()
+                        ])
+                    ),
+                    "Some(Bool(true))"
+                );
+                preserved += 1;
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            preserved, 1,
+            "the original typed reply is recorded exactly once"
+        );
+    }
+
+    #[test]
+    fn remote_catalogs_keep_argument_types_separate_by_address_and_session() {
+        let first = McpSource {
+            endpoint: [1; 32],
+            session: Some("one"),
+        };
+        for second in [
+            McpSource {
+                endpoint: [2; 32],
+                session: Some("one"),
+            },
+            McpSource {
+                endpoint: [1; 32],
+                session: Some("two"),
+            },
+        ] {
+            let fixture = tracked_interceptor(DEMO_PERMITS);
+            stage_source(&fixture, first, &source_catalog("string")).unwrap();
+            stage_source(&fixture, second, &source_catalog("integer")).unwrap();
+            for _ in 0..3 {
+                assert!(
+                    fixture
+                        .intercept(&source_call(first, r#"{"value":"hello"}"#))
+                        .is_ok()
+                );
+                assert!(
+                    fixture
+                        .intercept(&source_call(first, r#"{"value":7}"#))
+                        .is_err()
+                );
+                assert!(
+                    fixture
+                        .intercept(&source_call(second, r#"{"value":7}"#))
+                        .is_ok()
+                );
+                assert!(
+                    fixture
+                        .intercept(&source_call(second, r#"{"value":"hello"}"#))
+                        .is_err()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_delayed_remote_reply_uses_its_request_source_output_schema() {
+        let first = McpSource {
+            endpoint: [1; 32],
+            session: Some("one"),
+        };
+        let second = McpSource {
+            endpoint: [2; 32],
+            session: Some("two"),
+        };
+        let catalog = |kind: &str| {
+            let mut response: serde_json::Value =
+                serde_json::from_slice(&source_catalog(kind)).unwrap();
+            response["result"]["tools"][0]["outputSchema"] = serde_json::json!({
+                "type":"object", "properties":{
+                    "accepted":{"type":"boolean"}, "token":{"type":kind}
+                }, "required":["accepted","token"]
+            });
+            serde_json::to_vec(&response).unwrap()
+        };
+        let source = format!(
+            r#"{DEMO_PERMITS}
+            forbid(principal, action == demo::Action::"echo", resource)
+            when temporal {{ formerly within 3600s (demo::Action::"echo"::response{{
+                input.value: _, output.reply: "result", output.structured.accepted: true
+            }}) }};"#
+        );
+        for (token, should_block) in [
+            (serde_json::json!("first-source"), true),
+            (serde_json::json!(7), false),
+        ] {
+            let fixture = tracked_interceptor(&source);
+            stage_source(&fixture, first, &catalog("string")).unwrap();
+            stage_source(&fixture, second, &catalog("integer")).unwrap();
+
+            let mut first_permit = fixture
+                .intercept(&source_call(first, r#"{"value":"hello"}"#))
+                .expect("the first source call is admitted");
+            let first_reply = first_permit.reply_observer(Some("1")).unwrap();
+            first_permit.record_outcome(REPLIED).unwrap();
+
+            let mut second_permit = fixture
+                .intercept(&source_call(second, r#"{"value":7}"#))
+                .expect("the second source selects its incompatible input and output schema");
+            let second_reply = second_permit.reply_observer(Some("2")).unwrap();
+            second_permit.record_outcome(REPLIED).unwrap();
+            second_reply.finished(
+                br#"{"jsonrpc":"2.0","id":2,"result":{
+                "content":[],"structuredContent":{"accepted":false,"token":7}}}"#,
+            );
+
+            first_reply.finished(
+                &serde_json::to_vec(&serde_json::json!({
+                    "jsonrpc":"2.0", "id":1, "result":{
+                        "content":[], "structuredContent":{"accepted":true,"token":token}
+                    }
+                }))
+                .unwrap(),
+            );
+            for (source, arguments) in [(second, r#"{"value":7}"#), (first, r#"{"value":"hello"}"#)]
+            {
+                match fixture.intercept(&source_call(source, arguments)) {
+                    Ok(permit) => {
+                        assert!(
+                            !should_block,
+                            "the delayed first-source output must arm the shared temporal forbid"
+                        );
+                        permit.mark_indeterminate();
+                    }
+                    Err(error) => assert!(
+                        should_block,
+                        "a value valid only for the other source must not arm the forbid: {error}"
+                    ),
+                }
+            }
+
+            let InterceptorFixture {
+                interceptor,
+                _history: history,
+            } = fixture;
+            drop(interceptor);
+            let log = dogwood_local_engine::DurableLog::open(history.path().join("dogwood.redb"))
+                .expect("the shared history opens after the interceptor closes");
+            let mut replies = Vec::new();
+            log.scan_from(0, |_, bytes| {
+                if let dogwood_local_engine::Record::Event(event) =
+                    dogwood_local_engine::Record::decode(bytes).unwrap()
+                    && event.action() == "echo"
+                    && event.kind() == "response"
+                {
+                    replies.push((
+                        format!("{:?}", event.field_path(&["input".into(), "value".into()])),
+                        format!(
+                            "{:?}",
+                            event.field_path(&[
+                                "output".into(),
+                                "structured".into(),
+                                "accepted".into()
+                            ])
+                        ),
+                    ));
+                }
+            })
+            .unwrap();
+            assert_eq!(
+                replies[0],
+                ("Some(Int(7))".into(), "Some(Bool(false))".into())
+            );
+            assert_eq!(replies[1].0, "Some(String(\"hello\"))");
+            assert_eq!(
+                replies[1].1,
+                if should_block {
+                    "Some(Bool(true))"
+                } else {
+                    "None"
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn remote_union_arguments_keep_their_source_shape_on_delayed_responses() {
+        let first = McpSource {
+            endpoint: [1; 32],
+            session: Some("one"),
+        };
+        let second = McpSource {
+            endpoint: [2; 32],
+            session: Some("two"),
+        };
+        let catalog = |members: serde_json::Value| {
+            let mut response: serde_json::Value =
+                serde_json::from_slice(&source_catalog("string")).unwrap();
+            response["result"]["tools"][0]["inputSchema"]["properties"]["value"] =
+                serde_json::json!({"anyOf":members});
+            serde_json::to_vec(&response).unwrap()
+        };
+        let fixture = tracked_interceptor(DEMO_PERMITS);
+        stage_source(
+            &fixture,
+            first,
+            &catalog(serde_json::json!([
+                {"type":"integer"}, {"type":"string"}
+            ])),
+        )
+        .unwrap();
+        stage_source(
+            &fixture,
+            second,
+            &catalog(serde_json::json!([
+                {"type":"string"}, {"type":"integer"}
+            ])),
+        )
+        .unwrap();
+        let first_permit = fixture
+            .intercept(&source_call(first, r#"{"value":7}"#))
+            .unwrap();
+        let second_permit = fixture
+            .intercept(&source_call(second, r#"{"value":7}"#))
+            .unwrap();
+        first_permit.record_outcome(REPLIED).unwrap();
+        second_permit.record_outcome(REPLIED).unwrap();
+        assert!(
+            fixture
+                .intercept(&source_call(first, r#"{"value":{"typeChoice0":7}}"#))
+                .is_err()
+        );
+        let InterceptorFixture {
+            interceptor,
+            _history: history,
+        } = fixture;
+        drop(interceptor);
+        let log =
+            dogwood_local_engine::DurableLog::open(history.path().join("dogwood.redb")).unwrap();
+        let mut inputs = Vec::new();
+        log.scan_from(0, |_, bytes| {
+            if let dogwood_local_engine::Record::Event(event) =
+                dogwood_local_engine::Record::decode(bytes).unwrap()
+                && event.action() == "echo"
+                && event.kind() == "response"
+            {
+                inputs.push((
+                    format!(
+                        "{:?}",
+                        event.field_path(&["input".into(), "value".into(), "typeChoice0".into()])
+                    ),
+                    format!(
+                        "{:?}",
+                        event.field_path(&["input".into(), "value".into(), "typeChoice1".into()])
+                    ),
+                ));
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            inputs,
+            vec![
+                ("Some(Int(7))".into(), "None".into()),
+                ("None".into(), "Some(Int(7))".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn remote_catalog_failure_and_refresh_affect_only_their_own_source() {
+        let first = McpSource {
+            endpoint: [1; 32],
+            session: None,
+        };
+        let second = McpSource {
+            endpoint: [2; 32],
+            session: None,
+        };
+        let fixture = tracked_interceptor(DEMO_PERMITS);
+        stage_source(&fixture, first, &source_catalog("string")).unwrap();
+        assert!(
+            fixture
+                .intercept(&source_call(second, r#"{"value":"hello"}"#))
+                .is_err()
+        );
+        stage_source(&fixture, second, &source_catalog("integer")).unwrap();
+        assert!(stage_source(&fixture, second, b"invalid response").is_err());
+        assert!(
+            fixture
+                .intercept(&source_call(first, r#"{"value":"hello"}"#))
+                .is_ok()
+        );
+        assert!(
+            fixture
+                .intercept(&source_call(second, r#"{"value":7}"#))
+                .is_err()
+        );
+        stage_source(&fixture, second, &source_catalog("string")).unwrap();
+        assert!(
+            fixture
+                .intercept(&source_call(second, r#"{"value":"hello"}"#))
+                .is_ok()
+        );
+        assert!(
+            fixture
+                .intercept(&source_call(first, r#"{"value":"hello"}"#))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn remote_catalog_call_without_source_is_refused() {
+        let (_, catalogs, fixture, _history) = tracked_demo(DEMO_PERMITS);
+        let source = McpSource {
+            endpoint: [1; 32],
+            session: None,
+        };
+        let response = serde_json::from_slice(&source_catalog("string")).unwrap();
+        let ListPage::Complete(catalog) = catalogs
+            .observe_page("demo", "legacy", None, &response, 100)
+            .unwrap()
+        else {
+            panic!("declared catalog is complete");
+        };
+        catalogs.stage(catalog).unwrap();
+        let mut call = source_call(source, r#"{"value":"hello"}"#);
+        if let EgressEffectAttempt::HttpRequest { mcp_source, .. } = &mut call {
+            *mcp_source = None;
+        }
+        assert!(fixture.intercept(&call).is_err());
+    }
+
+    #[test]
+    fn remote_catalog_pages_cannot_continue_another_address_or_session() {
+        let fixture = tracked_interceptor(DEMO_PERMITS);
+        let first = McpSource {
+            endpoint: [1; 32],
+            session: Some("one"),
+        };
+        let mut page: serde_json::Value =
+            serde_json::from_slice(&source_catalog("string")).unwrap();
+        page["result"]["nextCursor"] = serde_json::json!("next");
+        stage_source(&fixture, first, &serde_json::to_vec(&page).unwrap()).unwrap();
+        let last = br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}"#;
+        for other in [
+            McpSource {
+                endpoint: [2; 32],
+                session: Some("one"),
+            },
+            McpSource {
+                endpoint: [1; 32],
+                session: Some("two"),
+            },
+        ] {
+            fixture
+                .stage_mcp_catalog(
+                    "demo",
+                    McpListReply {
+                        endpoint: other.endpoint,
+                        session: other.session,
+                        request_id: "1",
+                        cursor: Some("next"),
+                        body: last,
+                    },
+                )
+                .unwrap();
+            assert!(
+                fixture
+                    .intercept(&source_call(other, r#"{"value":"hello"}"#))
+                    .is_err()
+            );
+        }
+        fixture
+            .stage_mcp_catalog(
+                "demo",
+                McpListReply {
+                    endpoint: first.endpoint,
+                    session: first.session,
+                    request_id: "1",
+                    cursor: Some("next"),
+                    body: last,
+                },
+            )
+            .unwrap();
+        assert!(
+            fixture
+                .intercept(&source_call(first, r#"{"value":"hello"}"#))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn remote_catalog_switching_preserves_the_shared_call_budget() {
+        let source = format!(
+            r#"{DEMO_PERMITS}
+            forbid(principal, action == Box::Action::"mcp:call", resource)
+            when {{ context.input.server == "demo" && context.input.method == "tools/call" }}
+            when temporal {{
+              exists (n: Long). (
+                (count for (t: Timepoint). where (
+                  formerly within 3600s (
+                    Box::Action::"mcp:call"::response{{ input.server: "demo" }} && tp(t)
+                  )
+                )) == n && n >= 2
+              )
+            }};"#
+        );
+        let fixture = tracked_interceptor(&source);
+        let first = McpSource {
+            endpoint: [1; 32],
+            session: None,
+        };
+        let second = McpSource {
+            endpoint: [2; 32],
+            session: None,
+        };
+        stage_source(&fixture, first, &source_catalog("string")).unwrap();
+        stage_source(&fixture, second, &source_catalog("integer")).unwrap();
+        for call in [
+            source_call(first, r#"{"value":"hello"}"#),
+            source_call(second, r#"{"value":7}"#),
+        ] {
+            fixture
+                .intercept(&call)
+                .unwrap()
+                .record_outcome(EgressEffectOutcome::Completed(4))
+                .unwrap();
+        }
+        assert!(
+            fixture
+                .intercept(&source_call(first, r#"{"value":"hello"}"#))
+                .is_err()
+        );
+        assert!(
+            fixture
+                .intercept(&source_call(second, r#"{"value":7}"#))
+                .is_err()
+        );
+        let InterceptorFixture {
+            interceptor,
+            _history,
+        } = fixture;
+        drop(interceptor);
+        let policy = Arc::new(
+            PolicyEngine::open_staged(
+                &crate::Operator::unanchored(),
+                vec![Policy {
+                    origin: PathBuf::from("adapter-test.cedar"),
+                    text: source,
+                }],
+                &_history.path().join("dogwood.redb"),
+            )
+            .unwrap(),
+        );
+        let catalogs = demo_catalogs(&policy);
+        let interceptor = EgressPolicyInterceptor::into_handle_with_discovery(
+            policy,
+            Principal::agent(),
+            GovernedBox::assigned("test-box"),
+            vec![("mcp-fixture.demo".to_string(), "demo".to_string())],
+            catalogs,
+            Arc::new(|| {}),
+        );
+        let fixture = InterceptorFixture {
+            interceptor,
+            _history,
+        };
+        stage_source(&fixture, first, &source_catalog("string")).unwrap();
+        stage_source(&fixture, second, &source_catalog("integer")).unwrap();
+        assert!(
+            fixture
+                .intercept(&source_call(first, r#"{"value":"hello"}"#))
+                .is_err()
+        );
+        assert!(
+            fixture
+                .intercept(&source_call(second, r#"{"value":7}"#))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn concurrent_remote_calls_keep_their_own_argument_types() {
+        let fixture = tracked_interceptor(DEMO_PERMITS);
+        let first = McpSource {
+            endpoint: [1; 32],
+            session: None,
+        };
+        let second = McpSource {
+            endpoint: [2; 32],
+            session: None,
+        };
+        stage_source(&fixture, first, &source_catalog("string")).unwrap();
+        stage_source(&fixture, second, &source_catalog("integer")).unwrap();
+        std::thread::scope(|threads| {
+            for (source, arguments) in [(first, r#"{"value":"hello"}"#), (second, r#"{"value":7}"#)]
+            {
+                let fixture = &fixture;
+                threads.spawn(move || {
+                    for _ in 0..8 {
+                        fixture
+                            .intercept(&source_call(source, arguments))
+                            .unwrap()
+                            .record_outcome(EgressEffectOutcome::Completed(4))
+                            .unwrap();
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn catalog_events_require_a_real_terminator_and_accept_sse_line_endings() {
+        let body = r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}"#;
+        let expected: serde_json::Value = serde_json::from_str(body).unwrap();
+        for suffix in ["", "\n", "\r", "\r\n"] {
+            assert!(tools_list_json(&format!("data: {body}{suffix}"), "1").is_none());
+        }
+        let notice = r#"{"jsonrpc":"2.0","method":"notifications/message"}"#;
+        for newline in ["\n", "\r", "\r\n"] {
+            let stream = format!("data: {notice}{newline}{newline}data: {body}{newline}{newline}");
+            assert_eq!(tools_list_json(&stream, "1"), Some(expected.clone()));
+            assert_eq!(
+                tools_list_json(&format!("\u{feff}{stream}"), "1"),
+                Some(expected.clone())
+            );
+        }
     }
 }
