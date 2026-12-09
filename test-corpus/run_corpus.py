@@ -748,6 +748,8 @@ MANAGED_SETTINGS = {
     "claude": ["/Library/Application Support/ClaudeCode", "/etc/claude-code",
                "/Library/Managed Preferences/com.anthropic.claudecode.plist"],
     "codex": ["/etc/codex/requirements.toml", "/etc/codex/managed_config.toml"],
+    "kiro": ["/etc/kiro/managed-settings.json",
+             "/Library/Application Support/Kiro/managed-settings.json"],
 }
 
 def feature_model_key(check, token, kiro):
