@@ -20,13 +20,13 @@ forbid (principal, action == Box::Action::"http:request", resource)
 when temporal {
   formerly within 3600s ( Box::Action::"fs:read"::request{ input.path: "~/work/secret.txt", input.operation: Box::FsReadOperation::"read_content" } )
 };
-// --- vmfs-native-grants.sh: the grants beside the workspace ---
+// --- boxfs-native-grants.sh: the grants beside the workspace ---
 @id("grant_ro")
 permit (principal, action == Box::Action::"fs:read", resource)
-when { context.input.path == "~/vmfs-ro" || context.input.path like "~/vmfs-ro/*" };
+when { context.input.path == "~/boxfs-ro" || context.input.path like "~/boxfs-ro/*" };
 @id("grant_rw")
 permit (principal, action in [Box::Action::"fs:read", Box::Action::"fs:write", Box::Action::"fs:delete", Box::Action::"fs:move", Box::Action::"fs:other"], resource)
-when { context.input.path == "~/vmfs-rw" || context.input.path like "~/vmfs-rw/*" };
+when { context.input.path == "~/boxfs-rw" || context.input.path like "~/boxfs-rw/*" };
 @id("agent_scratch")
 permit (principal, action in [Box::Action::"fs:read", Box::Action::"fs:write", Box::Action::"fs:delete", Box::Action::"fs:move", Box::Action::"fs:other"], resource)
 when { context.input.path == "~/.box-claude" || context.input.path like "~/.box-claude/*" };

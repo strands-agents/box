@@ -112,7 +112,7 @@ On the test host, with the setup in `REPORT-oci-image.md`:
 
 - **Userland exec remains.** The agent can still run a program's bytes in its own address space: a
   static binary loaded from a memfd, or a loader in anonymous JIT memory (Claude Code is a Bun
-  binary with a JIT). Such code runs with the agent's authority only (vmfs-mediated files, the
+  binary with a JIT). Such code runs with the agent's authority only (boxfs-mediated files, the
   gateway, no vsock) but isn't decided by `shell:spawn`. Refusing `memfd_create` in seccomp would
   close the easy variant; whether Claude Code needs it is untested.
 - **No Landlock in this guest kernel,** so the allowlist is per file through bind mounts and the

@@ -2,7 +2,7 @@
 //!
 //! | Piece | Role |
 //! |---|---|
-//! | [`start_from_environment`] | Listens where `STRANDS_BOX_VMFS` says, one thread per connection |
+//! | [`start_from_environment`] | Listens where `STRANDS_BOX_BOXFS` says, one thread per connection |
 //! | [`Exports`] | The roots served, from the agent's grants, and what each path may reach |
 //! | `serve` | Reads one VM's frames as they arrive and answers them on a bounded worker pool |
 //! | [`fs::PolicyFs`] | The inode table; asks policy for every effect, then acts on the held fd |
@@ -17,7 +17,7 @@
 //! The tag is the VMM's, so Box echoes it and never interprets it. Every request gets one reply
 //! frame, empty when FUSE expects no reply, in whatever order requests finish.
 
-// PROTOTYPE: vmfs reports to stderr instead of through telemetry.
+// PROTOTYPE: boxfs reports to stderr instead of through telemetry.
 #![allow(clippy::print_stderr)]
 
 mod exports;
@@ -52,25 +52,25 @@ enum Listen {
     Unix(PathBuf),
 }
 
-/// Start the server when `STRANDS_BOX_VMFS` is `vsock:<port>[:<manifest>]` or
+/// Start the server when `STRANDS_BOX_BOXFS` is `vsock:<port>[:<manifest>]` or
 /// `unix:<path>[:<manifest>]`; the manifest file tells the agent VM what to mount where.
 pub(crate) fn start_from_environment(
     spec: Arc<ShellSpec>,
     exports: Arc<Exports>,
 ) -> io::Result<()> {
-    let Ok(value) = std::env::var("STRANDS_BOX_VMFS") else {
+    let Ok(value) = std::env::var("STRANDS_BOX_BOXFS") else {
         return Ok(());
     };
     let (listen, manifest) = parse(&value)?;
     for (path, why) in &exports.skipped {
-        eprintln!("strands-box: [vmfs] not serving {path}: {why}");
+        eprintln!("strands-box: [boxfs] not serving {path}: {why}");
     }
     if exports.roots.is_empty() {
         return Err(io::Error::new(io::ErrorKind::NotFound, "no grant to serve"));
     }
     for root in &exports.roots {
         eprintln!(
-            "strands-box: [vmfs] serving {} ({})",
+            "strands-box: [boxfs] serving {} ({})",
             root.mount,
             if root.dir { "tree" } else { "file" }
         );
@@ -83,9 +83,9 @@ pub(crate) fn start_from_environment(
     }
     let listener = bind(&listen)?;
     std::thread::Builder::new()
-        .name("vmfs-listen".into())
+        .name("boxfs-listen".into())
         .spawn(move || accept_loop(listener, spec, exports))?;
-    eprintln!("strands-box: [vmfs] serving the agent VM on {value}");
+    eprintln!("strands-box: [boxfs] serving the agent VM on {value}");
     Ok(())
 }
 
@@ -94,7 +94,7 @@ fn parse(value: &str) -> io::Result<(Listen, Option<PathBuf>)> {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
-                "STRANDS_BOX_VMFS must be vsock:<port>[:<manifest>] or unix:<path>[:<manifest>], not {value:?}"
+                "STRANDS_BOX_BOXFS must be vsock:<port>[:<manifest>] or unix:<path>[:<manifest>], not {value:?}"
             ),
         )
     };
@@ -155,21 +155,21 @@ fn accept_loop(listener: OwnedFd, spec: Arc<ShellSpec>, exports: Arc<Exports>) {
         let accepted = match accept(listener.as_raw_fd()) {
             Ok(accepted) => accepted,
             Err(error) => {
-                eprintln!("strands-box: [vmfs] accept failed: {error}");
+                eprintln!("strands-box: [boxfs] accept failed: {error}");
                 return;
             }
         };
         let spec = Arc::clone(&spec);
         let exports = Arc::clone(&exports);
         let spawned = std::thread::Builder::new()
-            .name("vmfs-session".into())
+            .name("boxfs-session".into())
             .spawn(move || {
                 if let Err(error) = serve_session(accepted, &spec, exports) {
-                    eprintln!("strands-box: [vmfs] session ended: {error}");
+                    eprintln!("strands-box: [boxfs] session ended: {error}");
                 }
             });
         if let Err(error) = spawned {
-            eprintln!("strands-box: [vmfs] could not start a session: {error}");
+            eprintln!("strands-box: [boxfs] could not start a session: {error}");
         }
     }
 }
@@ -205,7 +205,7 @@ fn accept(listener: RawFd) -> io::Result<OwnedFd> {
                 || peer.svm_cid != VMADDR_CID_HOST
             {
                 eprintln!(
-                    "strands-box: [vmfs] refused a connection from CID {}",
+                    "strands-box: [boxfs] refused a connection from CID {}",
                     peer.svm_cid
                 );
                 continue;
@@ -220,14 +220,14 @@ fn serve_session(connection: OwnedFd, spec: &ShellSpec, exports: Arc<Exports>) -
     // Several workers decide at once, so the runtime that drives each decision is shared.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
-        .thread_name("vmfs-policy")
+        .thread_name("boxfs-policy")
         .enable_all()
         .build()?;
     let policy_fs = fs::PolicyFs::open(exports, spec, runtime)?;
     let policy_nanos = Arc::clone(&policy_fs.policy_nanos);
     let settle_nanos = Arc::clone(&policy_fs.settle_nanos);
     let admit_cpu_nanos = Arc::clone(&policy_fs.admit_cpu_nanos);
-    let trace = std::env::var_os("VMFS_TRACE").map(|_| {
+    let trace = std::env::var_os("BOXFS_TRACE").map(|_| {
         Arc::new(Mutex::new(Trace {
             policy_nanos: Some(Arc::clone(&policy_nanos)),
             ..Trace::default()
@@ -235,7 +235,7 @@ fn serve_session(connection: OwnedFd, spec: &ShellSpec, exports: Arc<Exports>) -
     });
     let limits = Limits::from_environment();
     eprintln!(
-        "strands-box: [vmfs] session: {} workers, at most {} requests in flight",
+        "strands-box: [boxfs] session: {} workers, at most {} requests in flight",
         limits.workers, limits.in_flight
     );
     let served = serve(
@@ -247,11 +247,11 @@ fn serve_session(connection: OwnedFd, spec: &ShellSpec, exports: Arc<Exports>) -
     if let Some(trace) = trace {
         trace.lock().expect("never poisoned").print();
         eprintln!(
-            "strands-box: [vmfs] outcome recording: {} us in total",
+            "strands-box: [boxfs] outcome recording: {} us in total",
             settle_nanos.load(Ordering::Relaxed) / 1000
         );
         eprintln!(
-            "strands-box: [vmfs] admit on-CPU (all workers): {} us in total; wall {} us",
+            "strands-box: [boxfs] admit on-CPU (all workers): {} us in total; wall {} us",
             admit_cpu_nanos.load(Ordering::Relaxed) / 1000,
             (policy_nanos.load(Ordering::Relaxed) - settle_nanos.load(Ordering::Relaxed)) / 1000
         );
@@ -268,9 +268,9 @@ const FUSE_BATCH_FORGET: u32 = 42;
 /// How many requests one session serves at once.
 #[derive(Clone, Copy)]
 struct Limits {
-    /// Threads that serve requests (`VMFS_WORKERS`, default 8).
+    /// Threads that serve requests (`BOXFS_WORKERS`, default 8).
     workers: usize,
-    /// Requests read and not yet answered (`VMFS_IN_FLIGHT`, default 64); past it the session
+    /// Requests read and not yet answered (`BOXFS_IN_FLIGHT`, default 64); past it the session
     /// stops reading, so a VMM that never reads replies stalls only itself.
     in_flight: usize,
 }
@@ -284,10 +284,10 @@ impl Limits {
                 .filter(|&n: &usize| n > 0)
                 .unwrap_or(default)
         };
-        let workers = read("VMFS_WORKERS", 8);
+        let workers = read("BOXFS_WORKERS", 8);
         Self {
             workers,
-            in_flight: read("VMFS_IN_FLIGHT", 64).max(workers),
+            in_flight: read("BOXFS_IN_FLIGHT", 64).max(workers),
         }
     }
 }
@@ -341,7 +341,7 @@ impl<F: FileSystem + Sync> Session<F> {
     /// End the session: the reader's next read fails, and so does every later reply.
     fn fail(&self, why: &str) {
         if !self.failed.swap(true, Ordering::SeqCst) {
-            eprintln!("strands-box: [vmfs] ending the session: {why}");
+            eprintln!("strands-box: [boxfs] ending the session: {why}");
             // SAFETY: shutting down a socket this session owns; the descriptor stays open.
             unsafe { libc::shutdown(self.control.as_raw_fd(), libc::SHUT_RDWR) };
         }
@@ -400,7 +400,7 @@ impl Scratch {
                     .map_err(|error| io::Error::other(error.to_string()))?;
             if let Err(error) = server.handle_message(reader, Writer::FuseDev(writer), None, None) {
                 // No reply was written; the guest sees EIO for a request that expected one.
-                eprintln!("strands-box: [vmfs] request failed: {error}");
+                eprintln!("strands-box: [boxfs] request failed: {error}");
             }
             collected(&self.replies, &mut self.out)?
         };
@@ -469,7 +469,7 @@ where
         let mut scratch = Scratch::new()?;
         workers.push(
             std::thread::Builder::new()
-                .name("vmfs-worker".into())
+                .name("boxfs-worker".into())
                 .spawn(move || {
                     loop {
                         let job = queue.lock().expect("never poisoned").recv();
@@ -547,7 +547,7 @@ fn read_frames<F: FileSystem + Sync>(
 
 fn memfd() -> io::Result<OwnedFd> {
     // SAFETY: `memfd_create` with a static name and no flags beyond close-on-exec.
-    let fd = unsafe { libc::memfd_create(c"vmfs-reply".as_ptr(), libc::MFD_CLOEXEC) };
+    let fd = unsafe { libc::memfd_create(c"boxfs-reply".as_ptr(), libc::MFD_CLOEXEC) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -601,7 +601,7 @@ fn collected(fd: &OwnedFd, out: &mut Vec<u8>) -> io::Result<usize> {
     Ok(len)
 }
 
-/// Per-opcode request counts and times, for `VMFS_TRACE`.
+/// Per-opcode request counts and times, for `BOXFS_TRACE`.
 #[derive(Default)]
 struct Trace {
     by_opcode: std::collections::BTreeMap<u32, (u64, u64, u64)>,
@@ -626,7 +626,7 @@ impl Trace {
     fn print(&self) {
         for (opcode, (count, total, policy)) in &self.by_opcode {
             eprintln!(
-                "strands-box: [vmfs] opcode {opcode:>2}: {count:>6} requests, {:>6} us served, {:>6} us of it policy",
+                "strands-box: [boxfs] opcode {opcode:>2}: {count:>6} requests, {:>6} us served, {:>6} us of it policy",
                 total / count / 1000,
                 policy / count / 1000,
             );

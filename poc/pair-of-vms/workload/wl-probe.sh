@@ -1,5 +1,5 @@
 #!/usr/bin/bash
-# Agent VM: direct probes of the vmfs mount, by programs that do not go through the bash alias.
+# Agent VM: direct probes of the boxfs mount, by programs that do not go through the bash alias.
 W=/home/box/work; O=/out; TIMEFORMAT='time %R s'
 /poc/probe $W/probe 2>&1 | tee $O/probe.txt
 cd $W/semver

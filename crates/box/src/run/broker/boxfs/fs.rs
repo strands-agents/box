@@ -6,7 +6,7 @@
 //! effect is refused before policy sees it ([`Exports`]).
 //!
 //! The [`InodeTable`] resolves each inode the guest names to a descriptor whose identity matches
-//! its lookup, keeping at most `VMFS_DIR_FDS` directory descriptors (default 1024) open. A request
+//! its lookup, keeping at most `BOXFS_DIR_FDS` directory descriptors (default 1024) open. A request
 //! names an inode, not a path, so the path policy decides on is the kernel's current name for that
 //! descriptor (`/proc/self/fd`). The effect then acts on that descriptor, never on the path.
 //!
@@ -53,14 +53,14 @@ use crate::run::telemetry::{DecisionRecorder, EffectiveDecision};
 use inode_table::{InodeTable, SyntheticChild};
 
 /// The gate this server's policy decisions are recorded under.
-const GATE: &str = "vmfs-policy";
+const GATE: &str = "boxfs-policy";
 /// The FUSE root inode, a synthetic directory.
 const ROOT: u64 = 1;
 /// How long the guest may cache a synthetic directory, which never changes during a session.
 const SYNTHETIC_TTL: Duration = Duration::from_secs(3600);
 /// `__FMODE_EXEC`, which the kernel sets on an open for `execve`.
 const FMODE_EXEC: i32 = 0x20;
-/// How many directory descriptors stay open when `VMFS_DIR_FDS` does not say.
+/// How many directory descriptors stay open when `BOXFS_DIR_FDS` does not say.
 const DEFAULT_DIR_FDS: usize = 1024;
 
 mod inode_table;
@@ -117,9 +117,9 @@ pub(super) struct PolicyFs {
     recorder: Arc<DecisionRecorder>,
     home: Option<String>,
     runtime: tokio::runtime::Runtime,
-    /// How long the guest may cache a decided entry or its attributes (`VMFS_TTL_MS`, default 0).
+    /// How long the guest may cache a decided entry or its attributes (`BOXFS_TTL_MS`, default 0).
     ttl: Duration,
-    /// Nanoseconds spent deciding and settling, for `VMFS_TRACE`.
+    /// Nanoseconds spent deciding and settling, for `BOXFS_TRACE`.
     pub(super) policy_nanos: Arc<std::sync::atomic::AtomicU64>,
     /// The part of `policy_nanos` spent recording outcomes.
     pub(super) settle_nanos: Arc<std::sync::atomic::AtomicU64>,
@@ -134,7 +134,7 @@ impl PolicyFs {
         spec: &ShellSpec,
         runtime: tokio::runtime::Runtime,
     ) -> io::Result<Self> {
-        let dir_limit = std::env::var("VMFS_DIR_FDS")
+        let dir_limit = std::env::var("BOXFS_DIR_FDS")
             .ok()
             .and_then(|n| n.parse().ok())
             .filter(|&n: &usize| n > 0)
@@ -148,7 +148,7 @@ impl PolicyFs {
             home: spec.reach.reported_home().map(str::to_string),
             runtime,
             ttl: Duration::from_millis(
-                std::env::var("VMFS_TTL_MS")
+                std::env::var("BOXFS_TTL_MS")
                     .ok()
                     .and_then(|ms| ms.parse().ok())
                     .unwrap_or(0),
@@ -789,7 +789,7 @@ impl FileSystem for PolicyFs {
             self.recorder.record(EffectiveDecision::enforcement_deny(
                 r#"Box::Action::"fs:other""#,
                 reported_path(&path, self.home.as_deref().map(Path::new)),
-                "vmfs-floor",
+                "boxfs-floor",
                 "hard links are not supported",
             ));
         }
@@ -1199,7 +1199,7 @@ fn os_error(error: io::Error) -> io::Error {
         static WARNED: std::sync::Once = std::sync::Once::new();
         WARNED.call_once(|| {
             eprintln!(
-                "strands-box: [vmfs] out of file descriptors: the server holds one per inode the \
+                "strands-box: [boxfs] out of file descriptors: the server holds one per inode the \
                  agent's kernel knows, so the agent now sees EMFILE; raise RLIMIT_NOFILE's hard limit"
             );
         });
@@ -1236,7 +1236,7 @@ mod tests {
             request_timeout: None,
             reach: Arc::new(Reach::over(&real, None, None).expect("reachable")),
             policy: Arc::new(crate::test_support::open_policy(vec![Policy {
-                origin: "vmfs-test.dw".into(),
+                origin: "boxfs-test.dw".into(),
                 text: "permit(principal, action, resource);".to_string(),
             }])),
             governed: GovernedBox::assigned("codex"),

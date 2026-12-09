@@ -172,7 +172,7 @@
     </g>
     <g data-show="fs tool sym">
       <rect class="box new" x="830" y="170" width="110" height="64" rx="4"></rect>
-      <text class="lbl s" x="844" y="198">vmfs</text><text class="small" x="844" y="218">FUSE → fd</text><text class="newtag" x="934" y="184">new</text>
+      <text class="lbl s" x="844" y="198">boxfs</text><text class="small" x="844" y="218">FUSE → fd</text><text class="newtag" x="934" y="184">new</text>
     </g>
     <!-- TCB VM, bottom right -->
     <g data-show="fs shell tool sym">
@@ -469,10 +469,10 @@
       "~/work is a virtio-fs mount, so the agent's kernel turns open() into FUSE LOOKUP and OPEN requests.",
       "The forwarder in the agent's VMM doesn't decode them. It copies the raw bytes to a Unix socket.",
       "That socket is the TCB VM's vsock port 1028.",
-      "Box's vmfs server accepts only the host's connection (CID 2) and decodes the FUSE request.",
-      "vmfs asks the same policy engine Shell uses: may the agent read ~/work/README.md?",
+      "Box's boxfs server accepts only the host's connection (CID 2) and decodes the FUSE request.",
+      "boxfs asks the same policy engine Shell uses: may the agent read ~/work/README.md?",
       "Allowed, and recorded in the same history as Shell and egress. For ~/work/.env the answer is no, and Claude gets EACCES.",
-      "vmfs reads through the fd it holds for that file, never by path.",
+      "boxfs reads through the fd it holds for that file, never by path.",
       "The reply retraces the path, and Claude gets the contents."
     ], verdict: '<span>file tools work ✓</span> · <span>every effect is a policy decision ✓</span> · <span class="bad">FUSE decoder now inside Box ✗</span>' },
     shell: { caps: [
@@ -494,9 +494,9 @@
       "Shell sends the admitted spawn back down: argv, the environment Box composed, the cwd, the image digest, and the sha256 of /usr/bin/git from the image manifest. The TCB VM has no git of its own. The spawn travels on vsock 1029 to the exec helper in the agent VM.",
       "The helper holds no policy. It refuses unless the VM booted that image and /usr/bin/git still has that sha256, then runs exactly that argv. git runs in the agent VM, from the operator's image.",
       "git writes .git/objects in ~/work. The mount turns each write into a FUSE request, which takes the same path as the file syscall tab.",
-      "vmfs asks policy about each write: may the agent write ~/work/.git/…? One commit made 477 of these decisions.",
+      "boxfs asks policy about each write: may the agent write ~/work/.git/…? One commit made 477 of these decisions.",
       "Allowed by the workspace grant.",
-      "vmfs writes through the fd it holds.",
+      "boxfs writes through the fd it holds.",
       "git exits. The helper sends the status and output back to Shell, and Shell returns them to Claude."
     ], verdict: '<span>git runs in the agent VM ✓</span> · <span>the spawn is decided in the TCB VM ✓</span> · <span>every file write is decided ✓</span> · <span class="bad">the agent can still run git itself, bypassing Shell ✗ (next step: sandbox the agent in its VM)</span>' },
     net: { caps: [
@@ -523,7 +523,7 @@
     sym: { caps: [
       "Claude's Read tool opens node_modules/.bin/jest. npm created it as a link: .bin/jest → ../jest/bin/jest.js.",
       "To walk the path, the agent's kernel first looks up the name jest inside .bin. That FUSE LOOKUP is for the link's own entry.",
-      "vmfs asks about the link itself: may the agent read the metadata of ~/work/node_modules/.bin/jest?",
+      "boxfs asks about the link itself: may the agent read the metadata of ~/work/node_modules/.bin/jest?",
       "Policy allows it, because it's in the workspace.",
       "Then the reach floor, the identity check beneath policy, checks the same path.",
       "The fix: the floor no longer follows the link. It judges the link as its parent's real path plus its own name, and checks identity with lstat.",

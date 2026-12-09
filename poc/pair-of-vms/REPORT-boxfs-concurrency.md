@@ -1,6 +1,6 @@
-# POC: concurrent virtio-fs requests through the forwarder and vmfs
+# POC: concurrent virtio-fs requests through the forwarder and boxfs
 
-**Question.** Concurrent file operations in the agent VM ran one at a time. The libkrun forward backend sent one FUSE request, waited for its reply, then took the next, and vmfs served its one connection on one thread. 8 parallel small-file writers ran at the speed of 1, about 200 create+write+unlink/s. Can requests pipeline end to end, so independent ones are served in parallel, with every security property kept?
+**Question.** Concurrent file operations in the agent VM ran one at a time. The libkrun forward backend sent one FUSE request, waited for its reply, then took the next, and boxfs served its one connection on one thread. 8 parallel small-file writers ran at the speed of 1, about 200 create+write+unlink/s. Can requests pipeline end to end, so independent ones are served in parallel, with every security property kept?
 
 **Answer.** Yes, and it helps, but less than hoped. The pipe is now concurrent end to end, and every functional suite gives the same results as before.
 
@@ -15,7 +15,7 @@ This is prototype code on branch `feature/vmfs-poc`.
 ## Design
 
 ```text
- guest kernel ── one request virtqueue ──► libkrun forward backend ──── Unix socket / vsock ────► vmfs (trusted VM)
+ guest kernel ── one request virtqueue ──► libkrun forward backend ──── Unix socket / vsock ────► boxfs (trusted VM)
                  (up to 1024 chains)        queue worker: pop chain,                               reader thread: frame in,
                  hiprio queue (FORGET)        copy readable part, tag it,                            take an in-flight slot
                                               record writable regions,      ◄── tagged replies ──  8 workers: decode, decide,
@@ -31,10 +31,10 @@ Both directions are little-endian.
 
 | Direction | Header | Body |
 |---|---|---|
-| VMM → vmfs | `u64` tag, `u32` request length, `u32` reply capacity | the request bytes |
-| vmfs → VMM | `u64` tag, `u32` reply length | the reply bytes |
+| VMM → boxfs | `u64` tag, `u32` request length, `u32` reply capacity | the request bytes |
+| boxfs → VMM | `u64` tag, `u32` reply length | the reply bytes |
 
-- **The tag is the VMM's own counter,** never the guest's FUSE `unique`. A guest that repeats or forges uniques can't make one reply complete another request's descriptor chain. vmfs echoes the tag back and never interprets it.
+- **The tag is the VMM's own counter,** never the guest's FUSE `unique`. A guest that repeats or forges uniques can't make one reply complete another request's descriptor chain. boxfs echoes the tag back and never interprets it.
 - **Lengths come from the descriptor chain,** as before, never from the guest's FUSE header.
 - **The VMM still decodes no FUSE.** Every request gets exactly one reply frame, FORGET included, so the VMM needs no table of FUSE opcodes.
 
@@ -54,12 +54,12 @@ Both directions are little-endian.
 - **Multiqueue: skipped.** libkrun advertises `num_request_queues = 1`, and the guest driver uses what the device advertises. The guest kernel (libkrunfw 5.6.2, Linux 6.12.109) can spread several request queues across vCPUs, but only if the device offers them. One queue already carries many in-flight requests from different processes; the old bottleneck was the device answering one at a time. The remaining limits are the guest's directory lock and Box's policy lock, and more queues would change neither.
 - **Checks.** `cargo check` and `cargo clippy -p krun-devices` are clean for `aarch64-apple-darwin` and for Linux. The patch applies cleanly to a pristine 1.19.8 checkout.
 
-### vmfs (`crates/box/src/run/broker/vmfs/mod.rs`, `fs.rs`)
+### boxfs (`crates/box/src/run/broker/boxfs/mod.rs`, `fs.rs`)
 
 **Bounded pipeline**
-- The reader thread takes an in-flight slot before reading each frame (`VMFS_IN_FLIGHT`, default 64) and releases it only after that request's reply is written.
+- The reader thread takes an in-flight slot before reading each frame (`BOXFS_IN_FLIGHT`, default 64) and releases it only after that request's reply is written.
 - Past the bound, the reader stops reading. A client that never reads replies stalls only itself, and Box's memory stays bounded at about 64 request buffers.
-- Requests run on a pool of worker threads (`VMFS_WORKERS`, default 8). Each worker has its own reply buffer, and replies are written whole under one writer lock.
+- Requests run on a pool of worker threads (`BOXFS_WORKERS`, default 8). Each worker has its own reply buffer, and replies are written whole under one writer lock.
 
 **Ordering rules**
 - `INIT` is served on the reader thread, and nothing after it is read until it is answered. Before the first `INIT`, requests are served one at a time, as before.
@@ -74,7 +74,7 @@ Both directions are little-endian.
 - **create.**
   - It passes `O_CREAT` only when the policy decision included creating the file. If a concurrent request removed the name in between, the open fails instead of creating a file no decision covered.
   - `O_EXCL` on an existing name still gives `EEXIST`.
-- **Policy runtime and tracing.** The runtime is now one shared multi-thread Tokio runtime instead of a per-session current-thread one. `VMFS_TRACE` counters are shared, so per-request policy time is approximate under concurrency.
+- **Policy runtime and tracing.** The runtime is now one shared multi-thread Tokio runtime instead of a per-session current-thread one. `BOXFS_TRACE` counters are shared, so per-request policy time is approximate under concurrency.
 
 **Unchanged:** identity checks (`ESTALE`), the reach floor, one policy decision per effect, the refusal of files with more than one link, no-follow symlink handling, grant ceilings, and the synthetic directory tree, which never changes after startup.
 
@@ -106,7 +106,7 @@ Writers are create+write+unlink per second; readers are open+read+close per seco
 | Sequential write | 343 MB/s | 346 MB/s |
 | Sequential read | 888 MB/s | 951 MB/s |
 
-- **Why writers stop at about 500 ops/s.** In the `VMFS_TRACE` table, policy time summed across concurrent workers rose from 785 µs to 7.5 ms per UNLINK, and from 1.8 ms to 13 ms per CREATE. Requests queue on the Dogwood engine lock. Doubling the trusted VM's CPUs barely moved the plateau, so the limit is that lock, not CPU.
+- **Why writers stop at about 500 ops/s.** In the `BOXFS_TRACE` table, policy time summed across concurrent workers rose from 785 µs to 7.5 ms per UNLINK, and from 1.8 ms to 13 ms per CREATE. Requests queue on the Dogwood engine lock. Doubling the trusted VM's CPUs barely moved the plateau, so the limit is that lock, not CPU.
 - **Why writers sharing a directory don't improve.** The guest kernel takes the parent's lock exclusively for create and unlink, so these never reach the device concurrently. That is how FUSE works in the guest, not a property of this pipe.
 - **Why one reader got slower** (799 → 698 files/s): the hand-off latency described below.
 
@@ -114,12 +114,12 @@ Writers are create+write+unlink per second; readers are open+read+close per seco
 
 | Check | Before | After |
 |---|---|---|
-| Hostile client against native Box (`vmfs-native-grants.sh`, `VMFS_DIR_FDS=4`) | 66/66, old client | **78/78**: the 66 checks on the new framing, plus 12 concurrent ones |
-| `vmfs.sh` at TTL 1 s and TTL 0 | baseline | **same results on every line** |
+| Hostile client against native Box (`boxfs-native-grants.sh`, `BOXFS_DIR_FDS=4`) | 66/66, old client | **78/78**: the 66 checks on the new framing, plus 12 concurrent ones |
+| `boxfs.sh` at TTL 1 s and TTL 0 | baseline | **same results on every line** |
 | `coherence.sh` | baseline | **same results on every line** |
-| `vmfs.sh` latency at TTL 1 s: open+read+close / stat | 701 / 25 µs | 825 / 26 µs |
-| `vmfs.sh` latency at TTL 0: open+read+close / stat | 2,435 / 1,304 µs | 2,619 / 1,376 µs |
-| `vmfs.sh` 64 MiB `dd` write | 435 MB/s | 421 MB/s |
+| `boxfs.sh` latency at TTL 1 s: open+read+close / stat | 701 / 25 µs | 825 / 26 µs |
+| `boxfs.sh` latency at TTL 0: open+read+close / stat | 2,435 / 1,304 µs | 2,619 / 1,376 µs |
+| `boxfs.sh` 64 MiB `dd` write | 435 MB/s | 421 MB/s |
 
 The 12 new hostile checks:
 - **Frame bounds:**
@@ -147,8 +147,8 @@ The 3,000-frame random fuzz pass ended no session.
 | `wl-smoke.sh` (OCI agent image, tools in the agent VM) | 11/11 `exit=0` | **11/11 `exit=0`**, 53 s wall |
 | Claude session task | Done | **Done.** Both features added, `cargo test` and `jest` (169/169) pass, both commits made, `COMMIT_EDITMSG` read back through the mount |
 | Turns / wall / cost | 55 / 335 s / $0.84 | 68 / 281 s / $1.03 |
-| Tool errors | 3, all the known heredoc bug | 6: 2 heredoc bug, 2 policy default-deny on Shell writes to `/tmp`, 2 Grep tool not in the session. None from vmfs |
-| vmfs request failures or session errors | 0 | 0 |
+| Tool errors | 3, all the known heredoc bug | 6: 2 heredoc bug, 2 policy default-deny on Shell writes to `/tmp`, 2 Grep tool not in the session. None from boxfs |
+| boxfs request failures or session errors | 0 | 0 |
 | Decisions | 92,333 | 42,253 |
 
 The turn count, cost and decision count are session noise. This session took a different path: it tried Grep, wrote commit messages to `/tmp`, and didn't walk `node_modules`. Wall time fell by 54 s with more turns, but one session each is not a speed measurement.
@@ -177,8 +177,8 @@ cd ~/libkrun && git apply libkrun-forward.patch && make BLK=1 NET=1
 cargo build --release -p strands-box --all-features --bin strands-box
 gcc -O2 -static -o parbench workload/parbench.c   # copy it to the agent rootfs /poc, with wl-parbench.sh
 ~/wl-run.sh new-parbench /poc/wl-parbench.sh      # POLICY_CPUS=8 for the 8-vCPU row
-VMFS=1 VMFS_PLANT=1 VMFS_LOCAL=1 VMFS_STATE=tmpfs VMFS_TTL_MS=1000 ~/pair-run.sh /poc/vmfs.sh   # also TTL 0, and coherence.sh
-~/vmfs-native-grants.sh                           # hostile client against native Box
+BOXFS=1 BOXFS_PLANT=1 BOXFS_LOCAL=1 BOXFS_STATE=tmpfs BOXFS_TTL_MS=1000 ~/pair-run.sh /poc/boxfs.sh   # also TTL 0, and coherence.sh
+~/boxfs-native-grants.sh                           # hostile client against native Box
 ~/oci-wl.sh conc-smoke /usr/bin/bash /poc/wl-smoke.sh; ~/oci-claude.sh conc-claude
 python3 host/claude-summary.py ~/wl-out/conc-claude/claude.jsonl
 ```
@@ -187,10 +187,10 @@ The previous builds are kept on the host as `libkrun.so.1.19.8.prev-e4df463e` an
 
 ## Open gaps
 
-1. **The policy lock is now the ceiling.** Every decision serializes on one Dogwood engine mutex. Lifting the 500 ops/s plateau needs work in Dogwood, such as cheaper or batched history writes, or evaluating outside the lock and only appending under it. Reusing a recent permit in vmfs would also help.
+1. **The policy lock is now the ceiling.** Every decision serializes on one Dogwood engine mutex. Lifting the 500 ops/s plateau needs work in Dogwood, such as cheaper or batched history writes, or evaluating outside the lock and only appending under it. Reusing a recent permit in boxfs would also help.
 2. **Writers sharing one directory stay serialized** by the guest's directory lock. Only spreading the work across directories changes that.
-3. **Single-request latency rose by 60–180 µs.** The cause is the reader-to-worker hand-off in vmfs plus the VMM's hop from reply thread through the eventfd to the queue worker. I did not measure how it splits between the two. Possible fixes are serving directly on the reader thread when the pool is idle, or letting the reply thread complete chains itself with the queue behind a lock.
+3. **Single-request latency rose by 60–180 µs.** The cause is the reader-to-worker hand-off in boxfs plus the VMM's hop from reply thread through the eventfd to the queue worker. I did not measure how it splits between the two. Possible fixes are serving directly on the reader thread when the pool is idle, or letting the reply thread complete chains itself with the queue behind a lock.
 4. **Multiqueue was not tried.** It isn't needed while the limits above stand.
-5. **The FUSE decoder is still inside the trusted process** (`REPORT-vmfs.md` finding 2). It now runs on 8 threads, so a decoder bug could also race.
-6. **vmfs doesn't check that VMM tags are unique,** and doesn't need to. The tag is a 64-bit counter in the VMM, so it is never reused in practice.
+5. **The FUSE decoder is still inside the trusted process** (`REPORT-boxfs.md` finding 2). It now runs on 8 threads, so a decoder bug could also race.
+6. **boxfs doesn't check that VMM tags are unique,** and doesn't need to. The tag is a 64-bit counter in the VMM, so it is never reused in practice.
 7. **Not run:** macOS end to end (only `cargo check` and `clippy` for the darwin target), a long session, and Box restarting mid-session.

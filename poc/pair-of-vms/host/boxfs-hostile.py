@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""POC: speak raw framed FUSE to Box's vmfs server, as a compromised agent kernel could.
+"""POC: speak raw framed FUSE to Box's boxfs server, as a compromised agent kernel could.
 
-Usage: vmfs-hostile.py SOCKET [SERVED_ROOT [DIR_FDS]]
+Usage: boxfs-hostile.py SOCKET [SERVED_ROOT [DIR_FDS]]
 
 The server serves only the agent's grants, at their absolute paths: WS (default /home/box/work) is
 the workspace, which a grant must cover. With RO and RW (the paths of a read-only and a writable
@@ -21,7 +21,7 @@ import os, random, socket, struct, sys
 
 SOCK = sys.argv[1]
 ROOT = sys.argv[2] if len(sys.argv) > 2 else None
-# With DIR_FDS (the server's VMFS_DIR_FDS), it also walks past that many directories to force evictions.
+# With DIR_FDS (the server's BOXFS_DIR_FDS), it also walks past that many directories to force evictions.
 DIR_FDS = int(sys.argv[3]) if len(sys.argv) > 3 else None
 E = {0: "ok", 1: "EPERM", 2: "ENOENT", 9: "EBADF", 13: "EACCES", 21: "EISDIR", 22: "EINVAL",
      20: "ENOTDIR", 38: "ENOSYS", 40: "ELOOP", 116: "ESTALE", 95: "EOPNOTSUPP"}

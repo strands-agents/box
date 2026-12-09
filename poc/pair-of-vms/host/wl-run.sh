@@ -13,7 +13,7 @@ O=~/wl-out/$N; rm -rf $O; mkdir -p $O; [ -n "${WLTASK:-}" ] && cp ${WL_TASK:-$HO
 sudo mkdir -p $PR/poc/wl; sudo cp ${WL_TOML:-$HOME/wl/box.toml} $PR/poc/wl/box.toml; sudo cp ${WL_POLICY:-$HOME/wl/policy.dw} $PR/poc/wl/policy.dw
 [ -n "${WL_MCP:-}" ] && cp $WL_MCP $O/mcp.json
 T0=$(date +%s)
-POLICY_ROOT=$PR AGENT_IMAGE=${AGENT_IMAGE:-} REMOTE_EXEC=${REMOTE_EXEC:-} WL=1 BOXCFG=/poc/wl/box.toml VMFS=1 VMFS_STATE=tmpfs VMFS_TTL_MS=${VMFS_TTL_MS:-1000} OUT=$O POLICY_MEM=${POLICY_MEM:-6144} AGENT_MEM=${AGENT_MEM:-4096} BOXLOG_LINES=60 \
+POLICY_ROOT=$PR AGENT_IMAGE=${AGENT_IMAGE:-} REMOTE_EXEC=${REMOTE_EXEC:-} WL=1 BOXCFG=/poc/wl/box.toml BOXFS=1 BOXFS_STATE=tmpfs BOXFS_TTL_MS=${BOXFS_TTL_MS:-1000} OUT=$O POLICY_MEM=${POLICY_MEM:-6144} AGENT_MEM=${AGENT_MEM:-4096} BOXLOG_LINES=60 \
   ~/pair-run.sh "$@" 2>&1 | tee $O/run.log
 echo "wall $(( $(date +%s) - T0 ))s" | tee -a $O/run.log
 cp /srv/handoff/box.log /srv/handoff/records.jsonl /srv/handoff/fdcount $O/ 2>/dev/null

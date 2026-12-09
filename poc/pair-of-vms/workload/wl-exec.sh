@@ -1,5 +1,5 @@
 #!/usr/bin/bash
-# PROTOTYPE (exec helper): where do Box Shell's tools run, what do their writes cost in vmfs
+# PROTOTYPE (exec helper): where do Box Shell's tools run, what do their writes cost in boxfs
 # decisions, is a denied spawn stopped in the policy VM, and can the agent run or tamper with a
 # tool itself? Each line goes through the bash alias to Box Shell in the policy VM, run as the agent
 # (uid 1000) inside its sandbox. P is a test-only probe added to the sandbox's exec allowlist.

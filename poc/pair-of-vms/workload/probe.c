@@ -1,4 +1,4 @@
-// POC: probe what a program in the agent VM can do on the vmfs mount. Usage: probe DIR
+// POC: probe what a program in the agent VM can do on the boxfs mount. Usage: probe DIR
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>

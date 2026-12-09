@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 use fuse_backend_rs::abi::fuse_abi::stat64;
 
 use super::{ROOT, component, cstring, cvt, errno, fstat, key, openat, served};
-use crate::run::broker::vmfs::exports::Root;
+use crate::run::broker::boxfs::exports::Root;
 
 /// What a name in a synthetic directory is.
 pub(super) enum SyntheticChild {

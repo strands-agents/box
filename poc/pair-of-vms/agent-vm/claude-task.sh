@@ -1,7 +1,7 @@
 #!/bin/bash
 export CLAUDE_CODE_USE_BEDROCK=1 ANTHROPIC_MODEL="${MODEL:-us.anthropic.claude-sonnet-5}" CLAUDE_CONFIG_DIR="${CLAUDE_CONFIG_DIR:-/home/box/.claude}" \
   DISABLE_AUTOUPDATER=1 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 TMPDIR="${TMPDIR:-/tmp}" CLAUDE_CODE_TMPDIR="${CLAUDE_CODE_TMPDIR:-${TMPDIR:-/tmp}}"
-# POC: /out/claude-env may move Claude's temp and config dirs (e.g. into the vmfs mount, where Box Shell sees them).
+# POC: /out/claude-env may move Claude's temp and config dirs (e.g. into the boxfs mount, where Box Shell sees them).
 [ -f /out/claude-env ] && . /out/claude-env
 mkdir -p $CLAUDE_CONFIG_DIR $TMPDIR
 cd /home/box/work

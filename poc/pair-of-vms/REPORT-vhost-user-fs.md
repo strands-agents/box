@@ -1,6 +1,6 @@
 # POC: can libkrun's generic vhost-user frontend carry virtio-fs?
 
-**Question.** libkrun has a generic vhost-user frontend: `krun_vhost_user_device_new(device_type, socket_path, ...)`, Linux only. Can it carry a virtio-fs device (virtio ID 26) to an external vhost-user-fs backend with no change to libkrun? If it can, the Linux half of the forward backend in `REPORT-vmfs.md` needs no libkrun patch.
+**Question.** libkrun has a generic vhost-user frontend: `krun_vhost_user_device_new(device_type, socket_path, ...)`, Linux only. Can it carry a virtio-fs device (virtio ID 26) to an external vhost-user-fs backend with no change to libkrun? If it can, the Linux half of the forward backend in `REPORT-boxfs.md` needs no libkrun patch.
 
 **Answer.** Yes, on libkrun main, with **zero changes to libkrun**.
 - Stock virtiofsd 1.14 served the agent VM's mount through the generic frontend.
@@ -41,12 +41,12 @@ Prototype only. Nothing in libkrun was modified. The only C change is a copy of 
 | Mount, ls, cat a host file, write, mkdir, mv, rm | **Work.** `vufs /mnt virtiofs rw,relatime`. The host read back the guest's `from-guest.txt` |
 | Queue count 0 (ask the backend with the MQ protocol) | **Works** |
 | virtiofsd without `--tag` | **Mount fails** (exit 32): the config space is zeros, so there is no tag |
-| No backend listening at boot | **Clean refusal:** `boot error: AttachDevice("vhost-user: No such file or directory")`. Compare libkrun's in-process virtio-fs device, which panics with `BadActivate` (`REPORT-vmfs.md` finding 5) |
+| No backend listening at boot | **Clean refusal:** `boot error: AttachDevice("vhost-user: No such file or directory")`. Compare libkrun's in-process virtio-fs device, which panics with `BadActivate` (`REPORT-boxfs.md` finding 5) |
 | Backend killed mid-run | **The guest's next file access hangs.** It does not get EIO. The VM had to be killed |
 
-Latency, measured in the agent VM with the same 200-iteration loops as `vmfs.sh`:
+Latency, measured in the agent VM with the same 200-iteration loops as `boxfs.sh`:
 
-| | virtiofsd `--cache never` | virtiofsd `--cache auto` | vmfs forward, TTL 0 | vmfs forward, TTL 1 s |
+| | virtiofsd `--cache never` | virtiofsd `--cache auto` | boxfs forward, TTL 0 | boxfs forward, TTL 1 s |
 |---|---|---|---|---|
 | `[ -e file ]` | 103 µs | 28 µs | 1,285 µs | 26 µs |
 | open, read, close | 251 µs | 175 µs | 2,426 µs | 704 µs |
@@ -56,17 +56,17 @@ The built-in root virtio-fs in the same VM measured 165 µs for open+read.
 
 The columns don't isolate one effect:
 - virtiofsd makes no policy decisions and runs on the host.
-- vmfs crosses into a second VM over vsock and decides each request.
+- boxfs crosses into a second VM over vsock and decides each request.
 
-What they show: **the vhost-user transport costs about the same as libkrun's built-in device**, so it adds nothing to the ~250 µs-per-decision policy cost that dominates vmfs.
+What they show: **the vhost-user transport costs about the same as libkrun's built-in device**, so it adds nothing to the ~250 µs-per-decision policy cost that dominates boxfs.
 
 ## What it means for Box
 
-### Linux: a host-side vhost-user-fs relay into vmfs, with no libkrun patch
+### Linux: a host-side vhost-user-fs relay into boxfs, with no libkrun patch
 
 ```text
  agent VM                    host                                        trusted VM
- kernel ── virtqueues ──►  libkrun generic vhost-user frontend         vmfs (unchanged)
+ kernel ── virtqueues ──►  libkrun generic vhost-user frontend         boxfs (unchanged)
  (guest RAM is a memfd)       │ SET_MEM_TABLE, vring kicks
                               ▼
                            box-vufs-relay (new, a vhost-user-fs backend)
@@ -78,7 +78,7 @@ What they show: **the vhost-user transport costs about the same as libkrun's bui
 
 - **What the relay is.** It is the `Forward` backend moved out of libkrun into its own host process, probably built on the `vhost-user-backend` crate.
   - It parses virtqueue descriptors and never parses FUSE.
-  - vmfs and its framing stay as they are.
+  - boxfs and its framing stay as they are.
 - **Size: not measured.** The forwarder logic was 94 lines. The relay adds the vhost-user backend boilerplate.
 - **Costs:**
   - one more host process to supervise and sandbox;
@@ -98,20 +98,20 @@ On macOS (HVF) there is no vhost-user. Box on macOS needs a libkrun-level way to
 - This is no wider than libkrun itself, which already maps that memory, but it is one more host process with that reach.
 
 What follows from that:
-- **The relay must hold nothing of Box's:** no Box secrets, no workspace access, no network except the one socket to vmfs.
+- **The relay must hold nothing of Box's:** no Box secrets, no workspace access, no network except the one socket to boxfs.
 - **It needs the same sandbox the VMM gets** (seccomp, an empty mount namespace), because it parses virtqueue descriptors that the untrusted guest controls.
-- **The agent is untrusted, so this exposure doesn't cost Box confidentiality.** The risk runs the other way: a compromised relay is a host foothold that can tamper with the agent and lie to vmfs. vmfs still decides every effect, so lying to vmfs gains nothing beyond what the agent itself could ask for.
+- **The agent is untrusted, so this exposure doesn't cost Box confidentiality.** The risk runs the other way: a compromised relay is a host foothold that can tamper with the agent and lie to boxfs. boxfs still decides every effect, so lying to boxfs gains nothing beyond what the agent itself could ask for.
 
 The forward backend has no such separate process: the bytes stay inside the VMM that already maps the RAM. On Linux, then, the trade is one more mapper of agent RAM for no libkrun patch.
 
 ### Lifecycle
 
 - **Attach is better than the in-process device.** A missing backend is a clean boot error, not a vCPU panic.
-- **A dead backend still has to be designed for.** The guest hangs on its next file access, so supervision needs to restart the relay or tear the agent VM down. That is the same open item as `REPORT-vmfs.md` finding 5, now on the relay as well as on Box.
+- **A dead backend still has to be designed for.** The guest hangs on its next file access, so supervision needs to restart the relay or tear the agent VM down. That is the same open item as `REPORT-boxfs.md` finding 5, now on the relay as well as on Box.
 
 ## Not tested
 
-- A relay into vmfs. That is the next increment; this POC used stock virtiofsd only.
+- A relay into boxfs. That is the next increment; this POC used stock virtiofsd only.
 - Whether virtiofsd's sandbox modes work unprivileged here. It ran with its default sandbox as user `fedora`. It warned that file handles are unsafe and disabled them.
 - DAX or shared-memory windows. Box must not use them anyway, because DAX lets reads bypass the server.
 - More than one request queue, concurrency, and large trees.

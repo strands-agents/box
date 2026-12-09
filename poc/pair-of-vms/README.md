@@ -4,17 +4,20 @@ Throwaway prototype material, not product code. The question it answers: can the
 libkrun VM and Box's trusted process in another, with a thin host, while the agent's own file
 syscalls still reach the workspace only through Box's policy?
 
+boxfs was called vmfs until the rename commit, so earlier commits, the reports' commit references,
+and the branch name use `vmfs` paths and `VMFS_*` variables.
+
 | Piece | Where |
 |---|---|
-| vmfs, the FUSE server inside Box, plus the reach floor's no-follow mode for symlinks | `crates/box/src/run/broker/vmfs/`, `reach.rs`, `shell.rs` on this branch |
+| boxfs, the FUSE server inside Box, plus the reach floor's no-follow mode for symlinks | `crates/box/src/run/broker/boxfs/`, `reach.rs`, `shell.rs` on this branch |
 | libkrun's virtio-fs forward backend (`krun_add_virtiofs_forward`) | `libkrun-forward.patch`, against libkrun 1.19.8 |
 | VM launcher, VM init and run scripts | `krun-launch.c`, `host/`, `agent-vm/`, `policy-vm/`, `macos/` |
 | Remote tool exec: Box decides, the agent VM's exec helper runs | `crates/box/src/run/remote_exec.rs`, `exec-helper/` |
 | Agent VM booted from an OCI image; the trusted VM holds no tools | `crates/box/src/run/agent_image.rs`, `crates/shell/src/program.rs` (`bind_programs_to_image`), `host/oci-*.sh`, `host/box-layer.sh`, `host/image-manifest.py`, `agent-vm/image-*.sh`, `workload/image/`, `agent-vm/default-image/` |
 | The agent's sandbox in its VM: an exec allowlist, no direct vsock, a read-only image root, and exec of the verified descriptor | `exec-helper/src/sandbox.rs`, `exec-helper/src/main.rs` (`open_verified`, `command_for`), `agent-vm/image-init.sh` |
-| Test suites | `host/vmfs-hostile.py` (raw FUSE frames), `agent-vm/vmfs.sh`, `agent-vm/coherence.sh`, `workload/` (`wl-sandbox.sh` with `exec-helper/src/bin/sandbox-probe.rs` for the sandbox) |
+| Test suites | `host/boxfs-hostile.py` (raw FUSE frames), `agent-vm/boxfs.sh`, `agent-vm/coherence.sh`, `workload/` (`wl-sandbox.sh` with `exec-helper/src/bin/sandbox-probe.rs` for the sandbox) |
 | The libkrun vhost-user-fs check | `vhost-user-fs/` |
-| Findings | `REPORT.md` (the pair of VMs), `REPORT-vmfs.md`, `REPORT-vmfs-workload.md`, `REPORT-vmfs-macos.md`, `REPORT-vhost-user-fs.md`, `REPORT-exec-helper.md`, `REPORT-oci-image.md`, `REPORT-agent-sandbox.md` |
+| Findings | `REPORT.md` (the pair of VMs), `REPORT-boxfs.md`, `REPORT-boxfs-workload.md`, `REPORT-boxfs-macos.md`, `REPORT-vhost-user-fs.md`, `REPORT-exec-helper.md`, `REPORT-oci-image.md`, `REPORT-agent-sandbox.md` |
 | Step-through diagram | `fs-path.html` |
 
 Notes:
@@ -23,7 +26,7 @@ Notes:
   squashed into one.
 - Run logs, decision logs and agent transcripts are not included, so references to `results/`
   directories point at files that were not published.
-- Box reads `STRANDS_BOX_VMFS` (`vsock:<port>:<root>` or `unix:<path>:<root>`) as a prototype
+- Box reads `STRANDS_BOX_BOXFS` (`vsock:<port>:<root>` or `unix:<path>:<root>`) as a prototype
   switch; there is no `box.toml` surface yet.
 - Box reads `STRANDS_BOX_REMOTE_EXEC` (`vsock:<cid>:<port>` or `unix:<path>`) as a second
   prototype switch: tools Box Shell admits run in the agent VM through `exec-helper/`.

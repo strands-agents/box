@@ -4,7 +4,7 @@
 # No network; only vsock to the trusted VM's endpoints. Args: the agent command, which runs as
 # root and starts the agent itself with "$BOX_SANDBOX -- 1000 1000 PROGRAM ARGS".
 # PROTOTYPE (agent sandbox): the image root is read-only once every mount point exists; writable
-# places are tmpfs or Box's vmfs grants. The agent runs inside `box-exec-helper sandbox`: only
+# places are tmpfs or Box's boxfs grants. The agent runs inside `box-exec-helper sandbox`: only
 # Claude Code and Box's aliases can be executed, and it can't open a vsock socket.
 X=/.box/bin/box-exec-helper
 mkdir -p /run 2>/dev/null; /.box/bin/busybox mount -t tmpfs -o mode=0755 tmpfs /run
@@ -35,16 +35,16 @@ $X relay tcp:127.0.0.1:$OT vsock:2:1026 2>>/tmp/bridge.log &
 mkdir -p /home/box/work
 # The test harness's scripts (not part of the image or of Box's layer), read-only.
 mkdir -p /poc; mount -t virtiofs -o ro poc /poc 2>/dev/null
-if [ -n "${VMFS:-}" ]; then
-  if [ -f /contract/vmfs-exports ] && mkdir -p /.box-fs && mount -t virtiofs vmfs /.box-fs; then
+if [ -n "${BOXFS:-}" ]; then
+  if [ -f /contract/boxfs-exports ] && mkdir -p /.box-fs && mount -t virtiofs boxfs /.box-fs; then
     TAB=$(printf '\t')
     while IFS="$TAB" read -r p kind mode; do
       case "$p" in /*) ;; *) continue ;; esac
       if [ "$kind" = dir ]; then mkdir -p "$p"; else mkdir -p "$(dirname "$p")"; [ -e "$p" ] || touch "$p" 2>/dev/null; fi
       mount --bind "/.box-fs$p" "$p" 2>/dev/null && echo "agent: $p is served by Box ($mode)"
-    done < /contract/vmfs-exports
+    done < /contract/boxfs-exports
   else
-    echo "agent: no vmfs manifest; nothing is mounted"
+    echo "agent: no boxfs manifest; nothing is mounted"
   fi
 fi
 cd /home/box/work

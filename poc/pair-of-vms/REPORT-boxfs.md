@@ -25,10 +25,10 @@ not pushed. Patches are in this directory:
  agent VM                       host (thin)                         trusted VM
  ─────────────────────          ───────────────────────             ───────────────────────────────
  claude: open("README.md")      libkrun (agent's VMM)               strands-box run
-   │ guest kernel               virtio-fs "Forward" backend           vmfs listener, AF_VSOCK 1028,
+   │ guest kernel               virtio-fs "Forward" backend           boxfs listener, AF_VSOCK 1028,
    ▼ FUSE LOOKUP/OPEN/READ ───►  copies bytes, parses nothing  ───►     host CID only
    virtio-fs queue              frame: u32 len, u32 capacity          fuse-backend-rs (decode only)
-                                over /tmp/pair/vmfs.sock ─ vsock ─►   PolicyFs: O_PATH fd per inode
+                                over /tmp/pair/boxfs.sock ─ vsock ─►   PolicyFs: O_PATH fd per inode
                                                                         → ReachFloor → ShellPolicyInterceptor
                                                                         → same PolicyEngine, history,
                                                                           DecisionRecorder
@@ -38,9 +38,9 @@ not pushed. Patches are in this directory:
 | Piece | Size | Choice, and why it is the production shape |
 |---|---|---|
 | libkrun `Forward` backend + `krun_add_virtiofs_forward` | 165 lines (94 new) | The host copies each descriptor chain and parses no FUSE. Frame lengths come from the chain, not from the guest's `fuse_in_header`, so a lying guest can't desync the stream. Every request gets one reply frame, empty for FORGET, so the VMM needs no opcode table. No DAX window, which would let reads bypass the server. `/dev/root` is never forwarded. |
-| Box `vmfs/mod.rs` | 330 lines | Box listens on AF_VSOCK itself, with no socat, and accepts only CID 2 (the host). One thread and one FUSE session per connection. Replies are captured whole through a memfd, because fuse-backend-rs writes each reply with exactly one `write` or `writev`. |
-| Box `vmfs/fs.rs` (`PolicyFs`) | 1,080 lines | The inode table holds one `O_PATH` fd per inode. The path a decision names is the kernel's current name for that fd (`/proc/self/fd`), so renames, including Shell's, are followed. The effect acts on the fd, never on the path. Guest names are single components: no `/`, `.`, `..` or empty names. |
-| `ShellSpec::interceptor(recorder, gate)` | 35 lines changed | The mount and Shell share one stack: `ReachFloor` → `ShellPolicyInterceptor`, the same `Arc<PolicyEngine>`, the same history and the same recorder. Decisions are recorded under gate `vmfs-policy`. |
+| Box `boxfs/mod.rs` | 330 lines | Box listens on AF_VSOCK itself, with no socat, and accepts only CID 2 (the host). One thread and one FUSE session per connection. Replies are captured whole through a memfd, because fuse-backend-rs writes each reply with exactly one `write` or `writev`. |
+| Box `boxfs/fs.rs` (`PolicyFs`) | 1,080 lines | The inode table holds one `O_PATH` fd per inode. The path a decision names is the kernel's current name for that fd (`/proc/self/fd`), so renames, including Shell's, are followed. The effect acts on the fd, never on the path. Guest names are single components: no `/`, `.`, `..` or empty names. |
+| `ShellSpec::interceptor(recorder, gate)` | 35 lines changed | The mount and Shell share one stack: `ReachFloor` → `ShellPolicyInterceptor`, the same `Arc<PolicyEngine>`, the same history and the same recorder. Decisions are recorded under gate `boxfs-policy`. |
 | fuse-backend-rs 0.14 (`fusedev`) | dependency | A maintained FUSE protocol crate (Kata and Nydus). Only its `Server` and ABI are used; its passthrough is not. |
 
 How each request is decided:
@@ -70,7 +70,7 @@ All runs are on `c7g.metal` (the test host), with the scripts in this directory.
 | Write, mkdir, mv, chmod, truncate, rm and rmdir through the mount | **Work** |
 | Write through the mount, read in Box Shell, and the reverse | **Coherent** |
 | `curl` via the gateway, then `cat secret.txt` through the mount, then `curl` again | **404, then 403.** The temporal rule `no_egress_after_secret` fired on a read the agent's kernel made, so the mount, Shell and egress share one history |
-| Hostile client: raw frames (`host/vmfs-hostile.py`), Box native | **27/27.** `..`, `/` in names, nodes never issued, handles never issued, writes through a read-only handle, READDIRPLUS, LINK, MKNOD, RENAME_EXCHANGE, escaping symlinks, FORGET of the root, a lying header length (no reply, so the guest gets EIO), an oversized frame (the session closes). 3,000 random frames ended no session, and a fresh session still serves |
+| Hostile client: raw frames (`host/boxfs-hostile.py`), Box native | **27/27.** `..`, `/` in names, nodes never issued, handles never issued, writes through a read-only handle, READDIRPLUS, LINK, MKNOD, RENAME_EXCHANGE, escaping symlinks, FORGET of the root, a lying header length (no reply, so the guest gets EIO), an oversized frame (the session closes). 3,000 random frames ended no session, and a fresh session still serves |
 
 Latency, measured in the agent VM, 200 iterations:
 
@@ -140,14 +140,14 @@ name. It touches the floor protected by `an_intra_home_symlink_cannot_launder_a_
 here.
 
 **Fix (2026-12-07, commit `ffb6f1d4` on `feature/vmfs-poc`, local, on top of `c5b4541c`).** Done
-as described above. The details and the workload results are in `REPORT-vmfs-workload.md`, "Fix:
+as described above. The details and the workload results are in `REPORT-boxfs-workload.md`, "Fix:
 symlinks judged as entries". In short:
 
 - An effect on an entry (`lstat`, readlink, unlink, rename) approves the canonical parent plus the
   unresolved name. Every floor rule then judges that entry's own identity (`lstat`, not `stat`).
   Reading or writing through a link is unchanged.
-- In vmfs, LOOKUP, GETATTR, READLINK, UNLINK and RENAME now work on links, while OPEN of a link
-  still gives `ELOOP` and walking through an escaping link is refused. `vmfs.sh` at TTL 1 s and 0:
+- In boxfs, LOOKUP, GETATTR, READLINK, UNLINK and RENAME now work on links, while OPEN of a link
+  still gives `ELOOP` and walking through an escaping link is refused. `boxfs.sh` at TTL 1 s and 0:
   only the 3 symlink lines changed, all to allowed. `ln -s /etc/passwd` and
   `ln -s ../../../etc/passwd` are still refused.
 - Hostile client: **63/63**. That's the 53 earlier checks, unchanged, plus 10 new ones. The old
@@ -174,7 +174,7 @@ Box, or a server that can resume a session. libkrun should fail activation witho
   the cost of a copy. Production would upstream a buffer `Writer`.
 - **The guest's uid is ignored.** Every effect runs as Box's uid, and root in the agent VM gets the
   same answers as uid 1000. Policy is the authorizer, so this is consistent.
-- **Configuration.** `STRANDS_BOX_VMFS=vsock:<port>:<root>` is a POC switch Box reads from its own
+- **Configuration.** `STRANDS_BOX_BOXFS=vsock:<port>:<root>` is a POC switch Box reads from its own
   environment. A real version needs a `box.toml` surface, which is a frozen interface, plus the
   workload-contract export from the first report.
 - **Two pre-existing issues hit along the way, not caused by this change:**
@@ -198,13 +198,13 @@ Box, or a server that can resume a session. libkrun should fail activation witho
 
 ```sh
 # On the metal host: libkrun with the patch is built in ~/libkrun; krun-launch links it via rpath.
-VMFS=1 VMFS_PLANT=1 VMFS_LOCAL=1 VMFS_STATE=tmpfs VMFS_TTL_MS=1000 ~/pair-run.sh /poc/vmfs.sh
-TASK="..." VMFS=1 VMFS_LOCAL=1 VMFS_STATE=tmpfs VMFS_TTL_MS=1000 ~/pair-run.sh /poc/claude-task.sh
+BOXFS=1 BOXFS_PLANT=1 BOXFS_LOCAL=1 BOXFS_STATE=tmpfs BOXFS_TTL_MS=1000 ~/pair-run.sh /poc/boxfs.sh
+TASK="..." BOXFS=1 BOXFS_LOCAL=1 BOXFS_STATE=tmpfs BOXFS_TTL_MS=1000 ~/pair-run.sh /poc/claude-task.sh
 python3 /tmp/decisions.py /srv/handoff/records.jsonl        # decision log summary + denials
-VMFS_PERF=1 ...                                             # perf profile of the session thread
+BOXFS_PERF=1 ...                                             # perf profile of the session thread
 # Hostile client against a native box (box_dir on tmpfs; see finding 6):
-STRANDS_BOX_VMFS=unix:/tmp/vmfs-native.sock:$HOME/work ~/run/box-core/box run --config ~/vmfsnat/box.toml &
-python3 ~/vmfs-hostile.py /tmp/vmfs-native.sock
+STRANDS_BOX_BOXFS=unix:/tmp/boxfs-native.sock:$HOME/work ~/run/box-core/box run --config ~/boxfsnat/box.toml &
+python3 ~/boxfs-hostile.py /tmp/boxfs-native.sock
 ```
 
 The resources are unchanged from the first report and still running, with cleanup commands in

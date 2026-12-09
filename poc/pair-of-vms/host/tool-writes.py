@@ -1,4 +1,4 @@
-# Count filesystem decisions on .git/ and cargo target/ paths in a records.jsonl: the writes tools made through vmfs.
+# Count filesystem decisions on .git/ and cargo target/ paths in a records.jsonl: the writes tools made through boxfs.
 import json,sys,collections
 c=collections.Counter()
 for line in open(sys.argv[1]):

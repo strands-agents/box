@@ -3,7 +3,7 @@
 W=/home/box/work; S=/home/box/pair/state; cd $W
 sh=$S/bin/bash
 r() { printf '%-58s ' "$1"; shift; out=$("$@" 2>&1); echo "rc=$? [$out]" | tr '\n' ' '; echo; }
-echo "== Box Shell: mv A B, then a new A (TTL ${VMFS_TTL_MS:-?} ms)"
+echo "== Box Shell: mv A B, then a new A (TTL ${BOXFS_TTL_MS:-?} ms)"
 echo orig-A > A.txt; stat -c %i A.txt > /dev/null; cat A.txt > /dev/null
 $sh -c 'cd ~/work && mv A.txt B.txt && echo new-A > A.txt'
 r "at once: cat A.txt (want new-A)" cat A.txt

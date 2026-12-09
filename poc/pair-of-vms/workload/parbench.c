@@ -1,4 +1,4 @@
-// PROTOTYPE: parallel file benchmarks on the vmfs mount, run in the agent VM.
+// PROTOTYPE: parallel file benchmarks on the boxfs mount, run in the agent VM.
 // Usage: parbench DIR [ITER]
 //   writers: P processes, each ITER x (create, write 1 byte, close, unlink), in one shared
 //            directory and in one directory per process.

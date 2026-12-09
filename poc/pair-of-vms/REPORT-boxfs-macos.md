@@ -1,8 +1,8 @@
 # POC: the policy-mediated virtio-fs on macOS (HVF)
 
-**Question.** Does libkrun's virtio-fs `Forward` backend, with vmfs inside Box in a trusted VM, work end to end on macOS the way it does on Linux (`REPORT-vmfs.md`)? Box must run on macOS, and the libkrun RFC claims "forward works on Linux and macOS".
+**Question.** Does libkrun's virtio-fs `Forward` backend, with boxfs inside Box in a trusted VM, work end to end on macOS the way it does on Linux (`REPORT-boxfs.md`)? Box must run on macOS, and the libkrun RFC claims "forward works on Linux and macOS".
 
-**Answer.** Yes. **The forward patch built and ran on macOS unchanged**, with no macOS-specific edits. On an M1 Mac, the agent VM's `~/work` was served by Box in the trusted VM. Every check in `vmfs.sh` came out the same as on Linux:
+**Answer.** Yes. **The forward patch built and ran on macOS unchanged**, with no macOS-specific edits. On an M1 Mac, the agent VM's `~/work` was served by Box in the trusted VM. Every check in `boxfs.sh` came out the same as on Linux:
 - README.md is read;
 - `.env` and a second hard link to it are denied;
 - writes, mkdir, mv, chmod, truncate, rm and rmdir work;
@@ -14,7 +14,7 @@ Two macOS differences, neither in the patch:
 - The VM roots are ext4 images on virtio-blk.
 - The trusted VM has no network card in this run, so the egress checks couldn't run.
 
-The `BadActivate` panic from `REPORT-vmfs.md` finding 5 is worse on macOS: the agent VM hangs instead of dying.
+The `BadActivate` panic from `REPORT-boxfs.md` finding 5 is worse on macOS: the agent VM hangs instead of dying.
 
 Prototype code. Nothing is committed. The macOS scripts are in `macos/`.
 
@@ -22,12 +22,12 @@ Prototype code. Nothing is committed. The macOS scripts are in `macos/`.
 
 | | |
 |---|---|
-| Mac | EC2 `mac2.metal` (Apple M1, 8 cores, 16 GiB), macOS 27.0.1 (26A434), eu-west-1. Work dir `~/vmfs-macos` |
+| Mac | EC2 `mac2.metal` (Apple M1, 8 cores, 16 GiB), macOS 27.0.1 (26A434), eu-west-1. Work dir `~/boxfs-macos` |
 | libkrun | 1.19.8 with `libkrun-forward.patch` **as is**: the same commit as Linux (`4af62528`). `make BLK=1`. dylib sha256 `1a12f389…94f2` |
 | libkrunfw | 5.6.2, the Homebrew bottle from `slp/krun`: the same version as Fedora 44 on the Linux host |
 | Box | The same aarch64 Linux binary as the Linux run, from `feature/vmfs-poc` (sha256 `a994f7c2…db0f`), inside the trusted VM's image |
 | Guests | The same two rootfs trees as Linux (`/srv/vm/agent`, `/srv/vm/policy` on the c7g host), each packed as a 2 GiB ext4 image with `mkfs.ext4 -d`, and APFS-cloned fresh each run |
-| Wiring | The same as Linux. The trusted VMM maps vsock 1024–1026 and 1028 to `/tmp/pair/*.sock` (listen). The agent VMM connects to them, and its forwarder connects to `/tmp/pair/vmfs.sock` |
+| Wiring | The same as Linux. The trusted VMM maps vsock 1024–1026 and 1028 to `/tmp/pair/*.sock` (listen). The agent VMM connects to them, and its forwarder connects to `/tmp/pair/boxfs.sock` |
 
 ## What macOS needed (outside the patch)
 
@@ -45,18 +45,18 @@ Prototype code. Nothing is committed. The macOS scripts are in `macos/`.
 
 | Check | macOS result (same as Linux unless noted) |
 |---|---|
-| Mount | `vmfs /home/box/work virtiofs rw,relatime` |
+| Mount | `boxfs /home/box/work virtiofs rw,relatime` |
 | `cat README.md` | **Allowed** |
-| `cat .env`, `stat .env`, `cat hardalias.txt` (second link) | **Denied**: two by `no_env`, one by the vmfs link floor |
+| `cat .env`, `stat .env`, `cat hardalias.txt` (second link) | **Denied**: two by `no_env`, one by the boxfs link floor |
 | Write, mkdir and mv; Claude Edit's write-temp-then-rename; chmod 600; truncate; rm and rmdir | **Work** |
-| `ln` (hard link), `ln -s` (inside, `../../../etc/passwd`, `/etc/passwd`), `chmod u+s` | **Refused**. The in-workspace symlink is refused by the reach floor, as on Linux (`REPORT-vmfs.md` finding 4) |
+| `ln` (hard link), `ln -s` (inside, `../../../etc/passwd`, `/etc/passwd`), `chmod u+s` | **Refused**. The in-workspace symlink is refused by the reach floor, as on Linux (`REPORT-boxfs.md` finding 4) |
 | Write through the mount, read in Box Shell, and the reverse | **Coherent** |
 | Egress before and after reading `secret.txt` | **Not exercised.** 000 both times (no NIC; `net:connect` denied: "upstream connect failed: resolving …"). The shared temporal history is not re-proven on macOS |
-| Decision log | 315 records at TTL 1 s, 2,079 at TTL 0 (Linux: 317 and 2,081). The denials match Linux: `no_env` ×2, `enforcement:vmfs-floor` (hard link), `enforcement:reach-floor` (symlinks) |
-| Hostile client `host/vmfs-hostile.py` | **27/27.** It ran on the macOS host against `/tmp/pair/vmfs.sock`, which is the trusted VMM's vsock 1028, so frames crossed the real VMM and vsock path into Box. Box saw the host connection as CID 2. 3,000 random frames ended no session |
-| Agent VM boots with the forwarder but no vmfs listener | **`BadActivate` panic in the vCPU thread, and the VM process hangs**, still running after 20 s and needing `kill -9`. On Linux the agent VM died. Production needs the same fix: fail activation without panicking |
+| Decision log | 315 records at TTL 1 s, 2,079 at TTL 0 (Linux: 317 and 2,081). The denials match Linux: `no_env` ×2, `enforcement:boxfs-floor` (hard link), `enforcement:reach-floor` (symlinks) |
+| Hostile client `host/boxfs-hostile.py` | **27/27.** It ran on the macOS host against `/tmp/pair/boxfs.sock`, which is the trusted VMM's vsock 1028, so frames crossed the real VMM and vsock path into Box. Box saw the host connection as CID 2. 3,000 random frames ended no session |
+| Agent VM boots with the forwarder but no boxfs listener | **`BadActivate` panic in the vCPU thread, and the VM process hangs**, still running after 20 s and needing `kill -9`. On Linux the agent VM died. Production needs the same fix: fail activation without panicking |
 
-Latency, measured in the agent VM with the same 200-iteration loops as `vmfs.sh`:
+Latency, measured in the agent VM with the same 200-iteration loops as `boxfs.sh`:
 
 | | macOS M1, TTL 0 | Linux c7g, TTL 0 | macOS M1, TTL 1 s | Linux c7g, TTL 1 s |
 |---|---|---|---|---|
@@ -90,7 +90,7 @@ Latency, measured in the agent VM with the same 200-iteration loops as `vmfs.sh`
 ## Reproduce
 
 ```sh
-# On the Mac (~ec2-user/vmfs-macos). libkrun is at libkrun/ (1.19.8 + libkrun-forward.patch).
+# On the Mac (~ec2-user/boxfs-macos). libkrun is at libkrun/ (1.19.8 + libkrun-forward.patch).
 brew trust --formula slp/krun/libkrunfw && brew install slp/krun/libkrunfw lld xz zstd
 ln -s /Library/Developer/CommandLineTools/usr/lib/libclang.dylib ~/lib/libclang.dylib
 (cd libkrun && LIBCLANG_PATH=/Library/Developer/CommandLineTools/usr/lib make BLK=1)
@@ -99,9 +99,9 @@ clang -O2 -Ilibkrun/include -o krun-launch krun-launch.c -Llibkrun/target/releas
 install_name_tool -change libkrun.1.dylib $PWD/libkrun/target/release/libkrun.1.dylib krun-launch
 codesign --entitlements libkrun/hvf-entitlements.plist --force -s - krun-launch
 # img/agent.ext4 and img/policy.ext4: mkfs.ext4 -d /srv/vm/{agent,policy} on the c7g host, sent via S3.
-VMFS=1 VMFS_PLANT=1 VMFS_LOCAL=1 VMFS_STATE=tmpfs VMFS_TTL_MS=1000 ./pair-run.sh /poc/vmfs.sh
+BOXFS=1 BOXFS_PLANT=1 BOXFS_LOCAL=1 BOXFS_STATE=tmpfs BOXFS_TTL_MS=1000 ./pair-run.sh /poc/boxfs.sh
 python3 decisions.py handoff/records.jsonl
-(VMFS=1 VMFS_LOCAL=1 VMFS_STATE=tmpfs ./pair-run.sh /usr/bin/sleep 120 &); python3 vmfs-hostile.py /tmp/pair/vmfs.sock
+(BOXFS=1 BOXFS_LOCAL=1 BOXFS_STATE=tmpfs ./pair-run.sh /usr/bin/sleep 120 &); python3 boxfs-hostile.py /tmp/pair/boxfs.sock
 ```
 
 Run logs are not included in this directory. The Mac instance was left running, with no SG or IAM changes.

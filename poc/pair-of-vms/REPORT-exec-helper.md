@@ -8,7 +8,7 @@ its environment in the trusted VM. Box then sends the spawn to a small exec help
 The helper checks the program's sha256 against the file Box bound, runs it, and returns status,
 stdout and stderr. The workload smoke passes, and so does a full Claude session.
 
-The tools' workspace writes now reach the workspace through vmfs, so each `git commit` object and
+The tools' workspace writes now reach the workspace through boxfs, so each `git commit` object and
 each cargo build artefact is a policy decision. Natively a tool runs against the kernel and makes
 none.
 
@@ -25,7 +25,7 @@ That comparison isn't fair yet: the remote tool runs with no sandbox at all.
 | Workload | `workload/box.toml`, `policy.dw`, `whereami`, `wl-exec.sh`, `wl-env.sh`, `host/tool-writes.py` | `[tool.whereami]` (same script in both VMs; only `/etc/box-vm-role` differs), a `no_git_push` forbid on `shell:spawn` (`program_path == "/usr/bin/git"` and `arg1 == "push"`), probes, and a counter of decisions on `.git/` and `target/` |
 | Agent VM rootfs | the test host | The same package versions as the trusted VM: cargo and rust 1.100.0, gcc 16.2.1, binutils 2.46.1, nodejs22-npm 10.9.8. git, cargo, rustc, rustdoc, node-22, `npm-cli.js`, `npx-cli.js`, bash and whereami hash the same in both VMs |
 
-The cwd Box sends, such as `/home/box/work/semver`, is the same path in the agent VM, because vmfs
+The cwd Box sends, such as `/home/box/work/semver`, is the same path in the agent VM, because boxfs
 mounts each grant at its absolute path. The trust bundle and the proxy and OTLP ports also match.
 
 ## Results
@@ -36,7 +36,7 @@ mounts each grant at its absolute path. The trust bundle and the proxy and OTLP 
 | `cargo test -p strands-box --all-features --no-fail-fast` | 2,038 passed, 0 failed, 7 ignored, no `skipping:` lines. No test takes the remote path |
 | Smoke, remote | All 11 steps exit 0: git, node, npm, `cargo build`, jest (167 passed), `cargo test`. 55 s, against 35 s local; the agent VM's cargo cache started cold |
 | Where it ran | `whereami` through Box Shell printed `vm=agent uid=0` remote and `vm=policy` local. The helper logged every spawn from `cid=2` |
-| Tool writes go through vmfs | `git add` plus `git commit`: 477 decisions on `.git/` remote, 0 local. Whole smoke: about 28,900 filesystem decisions remote, 16 local |
+| Tool writes go through boxfs | `git add` plus `git commit`: 477 decisions on `.git/` remote, 0 local. Whole smoke: about 28,900 filesystem decisions remote, 16 local |
 | Deny | `git push origin HEAD` denied in the trusted VM by `no_git_push`, exit 126. The helper log has 0 `push` requests. The next `git log` ran normally. `git -C semver push` (`arg1 = -C`) would not match this rule |
 | Hash mismatch | The agent (uid 1000) edited its copy of `whereami`. The helper refused it: `sha256 mismatch`, exit 126. Run directly by the agent, the tampered copy ran |
 | Cancellation | Killing the Box Shell client stopped a remote 30 s `node` within 12 ms |
@@ -44,14 +44,14 @@ mounts each grant at its absolute path. The trust bundle and the proxy and OTLP 
 
 ### Claude session
 
-| | `grants1` (REPORT-vmfs-workload.md) | `rexec-claude` |
+| | `grants1` (REPORT-boxfs-workload.md) | `rexec-claude` |
 |---|---|---|
 | Task | Done | Done: both features, jest (169) and cargo tests passing, both commits |
 | Wall / turns / cost | 252 s, 58 turns, $0.92 | 273 s, 42 turns, $0.63 |
 | Bash errors | 3 exit 1s (heredoc bug) | 0. The heredoc bug still emptied both commit messages; git exited 0 and Claude amended both. The glob bug hit twice |
 | Spawns through the helper | — | 17, all status 0 |
 | Decisions | 8,087 | 90,352: 63,360 `fs:read` on `ms/node_modules` (jest), about 18,000 on `semver/target`, about 2,400 on `.git` |
-| Denials | — | 272 hard links refused by the vmfs floor in `target` and `.git`; git and cargo fall back. No tool failed |
+| Denials | — | 272 hard links refused by the boxfs floor in `target` and `.git`; git and cargo fall back. No tool failed |
 | Box fds, peak | 143 | 914 |
 
 No outcome regressions. Wall time is about 8% longer, which fits tools' file I/O now paying
@@ -84,9 +84,9 @@ cross the host socket in clear; the host is trusted here.
    bypassing Box Shell and `shell:spawn`. That is the next increment.
 2. **Tools aren't sandboxed in the agent VM.** They run as root with no `[tool.*.filesystem]`
    grants or containment profile; `egress:native` tools have no path; a workspace git hook runs as
-   root. Their workspace effects are decided through vmfs instead of one `shell:spawn` verdict
+   root. Their workspace effects are decided through boxfs instead of one `shell:spawn` verdict
    covering the process tree, so policy must permit tool writes.
-3. **Root and a uid workaround.** vmfs reports files as uid 1000, so a non-root tool uid can't
+3. **Root and a uid workaround.** boxfs reports files as uid 1000, so a non-root tool uid can't
    write the workspace. The helper sets `SUDO_UID=1000` to get past git's "dubious ownership".
    npm lifecycle scripts as root weren't exercised. A sandboxed tool uid with an id-mapped mount is
    the cleaner shape.
@@ -97,7 +97,7 @@ cross the host socket in clear; the host is trusted here.
    anything as root in the agent VM.
 6. **Two installs to keep in step.** A version skew fails closed but breaks the tool. `CARGO_HOME`
    and the npm cache live unmediated in the agent VM (root-only `0700`).
-7. **Policy cost moves to vmfs**: jest alone made 63k read decisions.
+7. **Policy cost moves to boxfs**: jest alone made 63k read decisions.
 8. **Not moved:** stdio MCP servers and Monty still run in the trusted VM. Output is captured, not
    streamed (1 GiB cap per stream).
 

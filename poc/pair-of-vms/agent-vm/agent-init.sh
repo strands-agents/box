@@ -17,16 +17,16 @@ if [ -n "${SFTP_WORK:-}" ]; then
   sshfs -o directport=7000,allow_other,${SSHFS_OPTS:-cache=no} 127.0.0.1:/home/box/work /home/box/work && echo "agent: workspace is SFTP-over-vsock from the policy VM"
 fi
 mkdir -p /home/box/work
-if [ -n "${VMFS:-}" ]; then
+if [ -n "${BOXFS:-}" ]; then
   # One device holds every served root at its own absolute path; the manifest says which and how.
-  if [ -f /contract/vmfs-exports ] && mkdir -p /.box/fs && mount -t virtiofs vmfs /.box/fs; then
+  if [ -f /contract/boxfs-exports ] && mkdir -p /.box/fs && mount -t virtiofs boxfs /.box/fs; then
     while IFS="$(printf '\t')" read -r p kind mode; do
       case "$p" in /*) ;; *) continue ;; esac
       if [ "$kind" = dir ]; then mkdir -p "$p"; else mkdir -p "$(dirname "$p")"; [ -e "$p" ] || : > "$p"; fi
       mount --bind "/.box/fs$p" "$p" && echo "agent: $p is served by Box ($mode)"
-    done < /contract/vmfs-exports
+    done < /contract/boxfs-exports
   else
-    echo "agent: no vmfs manifest; nothing is mounted"
+    echo "agent: no boxfs manifest; nothing is mounted"
   fi
 fi
 mount -t virtiofs work /home/box/work 2>/dev/null && echo "agent: workspace is a shared host dir"; chown 1000:1000 /home/box/work; cd /home/box/work

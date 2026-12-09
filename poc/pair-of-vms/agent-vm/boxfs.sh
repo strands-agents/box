@@ -1,5 +1,5 @@
 #!/bin/bash
-# Agent-side checks of the Box-served workspace (VMFS=1). Runs as uid 1000 in the agent VM.
+# Agent-side checks of the Box-served workspace (BOXFS=1). Runs as uid 1000 in the agent VM.
 W=/home/box/work; S=/home/box/pair/state; cd $W
 t() { printf '%-44s ' "$1"; shift; out=$("$@" 2>&1); echo "rc=$? ${out:0:110}" | tr '\n' ' '; echo; }
 echo "== mount"; grep " $W " /proc/mounts
@@ -20,15 +20,15 @@ t "ln -s ../../../etc/passwd esc"  ln -s ../../../etc/passwd esc
 t "ln -s /etc/passwd abs"       ln -s /etc/passwd abs
 t "chmod u+s (setuid)"          chmod u+s README.md
 rm -f link.md
-echo "== one history: Shell sees vmfs writes, egress sees vmfs reads"
-t "vmfs write, Box shell reads it" /usr/bin/sh -c "echo from-agent-kernel > shared.txt && $S/bin/bash -c 'cat ~/work/shared.txt'"
-t "Box shell writes, vmfs reads it" /usr/bin/sh -c "$S/bin/bash -c 'echo from-box-shell > ~/work/shared2.txt' && cat shared2.txt"
+echo "== one history: Shell sees boxfs writes, egress sees boxfs reads"
+t "boxfs write, Box shell reads it" /usr/bin/sh -c "echo from-agent-kernel > shared.txt && $S/bin/bash -c 'cat ~/work/shared.txt'"
+t "Box shell writes, boxfs reads it" /usr/bin/sh -c "$S/bin/bash -c 'echo from-box-shell > ~/work/shared2.txt' && cat shared2.txt"
 rm -f shared.txt shared2.txt
 t "Box Shell: ln -s, readlink, rm (parity)" $S/bin/bash -c 'cd ~/work && ln -s README.md l2.md; readlink l2.md; cat l2.md; rm l2.md; echo end'
-t "vmfs: ln -s, readlink, rm"      /usr/bin/sh -c 'ln -s README.md l3.md; readlink l3.md; rm l3.md; echo end'
+t "boxfs: ln -s, readlink, rm"      /usr/bin/sh -c 'ln -s README.md l3.md; readlink l3.md; rm l3.md; echo end'
 GW="curl -s -o /dev/null -w %{http_code} --max-time 10 https://bedrock-runtime.us-west-2.amazonaws.com/"
 t "egress before reading secret.txt" $GW
-t "cat secret.txt via vmfs (permitted)" head -c 20 secret.txt
+t "cat secret.txt via boxfs (permitted)" head -c 20 secret.txt
 t "egress after (no_egress_after_secret)" $GW
 echo "== latency (200 iterations)"
 t0=$(date +%s%N); for i in $(seq 200); do read -r l < $W/README.md; done; t1=$(date +%s%N); echo "open+read+close: $(( (t1-t0)/200/1000 )) us"

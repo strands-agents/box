@@ -25,6 +25,8 @@
 //! effect, because a Monty VM is built per Call and has no standing configuration to verify.
 
 pub(crate) mod aliases;
+#[cfg(target_os = "linux")]
+mod boxfs;
 pub(crate) mod complete;
 mod held;
 pub(crate) mod host;
@@ -36,8 +38,6 @@ pub(crate) mod protocol;
 pub(crate) mod python;
 pub(crate) mod reach;
 pub(crate) mod shell;
-#[cfg(target_os = "linux")]
-mod vmfs;
 
 /// A refusal an operator reads, for input a broker module will not serve.
 fn invalid_input(message: impl Into<String>) -> std::io::Error {
