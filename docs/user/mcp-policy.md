@@ -193,8 +193,9 @@ when `box run` starts the server. Box allows 30 seconds for the server to report
    `env.npm_config_cache` to the absolute path of the server’s copy. Set `env.npm_config_registry`
    if the registry differs from npm’s default. Grant read access to npm’s installation, Node.js,
    and the shell npm starts. Give npm a working directory it can read to find its project settings.
-   If the macOS Node.js installation reads an `openssl.cnf` file at startup, include that file
-   in the server’s read grants.
+   On macOS, if `node` and `npx` come from the same versioned Node.js bundle, grant `read` access
+   to that bundle’s `bin` directory. This covers the `node` executable as well. If Node.js reads an
+   `openssl.cnf` file at startup, include that file in the server’s read grants.
    [Script commands on Linux](config.md#script-commands-on-linux)
 4. Run `strands-box policy generate-schema --config my-box/box.toml --output-dir /tmp/schema`.
    An empty cache prevents offline listing. Prepare a fresh copy from the private cache before
