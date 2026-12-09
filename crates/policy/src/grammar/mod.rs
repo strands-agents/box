@@ -109,6 +109,8 @@ pub(crate) enum GrammarRefusal {
         spelling: String,
         other: Box<Place>,
     },
+    #[error("{place}: has a usage with no command word, and so does {other}")]
+    SecondBareAction { place: Place, other: Box<Place> },
     #[error("{place} {fault}")]
     BadUsage { place: Place, fault: UsageFault },
     #[error("{place}: declares `options`, but its usage has no `[options]`")]
@@ -143,6 +145,10 @@ pub(crate) enum GrammarRefusal {
     ReservedAction { place: Place },
     #[error("{place}: field {field:?} has a name that the schema gives every action")]
     ReservedField { place: Place, field: String },
+    #[error(
+        "{place}: a `when` entry with `unmodeled = true` cannot also carry `adds` or `removes`"
+    )]
+    UnmodeledWithEffects { place: Place },
     #[error("{place}: field {field:?} starts with `__`, which Box reserves for Cedar record keys")]
     CedarReservedField { place: Place, field: String },
 }
@@ -254,7 +260,8 @@ impl GrammarRefusal {
             Self::FlagTaken { place, other, .. }
             | Self::SpellingTaken { place, other, .. }
             | Self::PlusBesideToolchain { place, other, .. }
-            | Self::BadOverride { place, other } => {
+            | Self::BadOverride { place, other }
+            | Self::SecondBareAction { place, other } => {
                 place.under(table);
                 other.under(table);
             }
@@ -283,6 +290,7 @@ impl GrammarRefusal {
             | Self::OptionsFirstWithAnywhere { place }
             | Self::FieldTaken { place, .. }
             | Self::ReservedAction { place }
+            | Self::UnmodeledWithEffects { place }
             | Self::ReservedField { place, .. }
             | Self::CedarReservedField { place, .. } => place.under(table),
         }
