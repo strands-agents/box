@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -13,10 +14,19 @@ import tempfile
 import unittest
 
 
-SCRIPT = Path(__file__).resolve().parents[1] / "download.sh"
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = REPO_ROOT / "download.sh"
+INSTALL_SCRIPT = REPO_ROOT / "install.sh"
+MACOS_RELEASE_SCRIPT = REPO_ROOT / "scripts" / "macos-release.py"
 BINARIES = ("box", "strands-box-sock-alias", "strands-box-contain-trampoline")
 TEAM = "94KV3E626L"
 IDENTIFIER = "com.amazon.strands.box"
+MACOS_LAUNCHER = (
+    b"#!/bin/sh\n"
+    b"set -eu\n"
+    b'root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\n'
+    b'exec "$root/Box.app/Contents/MacOS/box" "$@"\n'
+)
 CLIENT = r"""
 import os
 from pathlib import Path
@@ -116,7 +126,7 @@ class DownloaderTests(unittest.TestCase):
         self.tools = self.root / "tools"
         self.tools.mkdir()
         # Use real archive/checksum tools, but prevent access to real HTTP clients.
-        for command in ("sh", "tar", "gzip", "awk", "cat", "mktemp", "mkdir", "rm", "sha256sum", "shasum", "find", "dirname", "mount", "chmod"):
+        for command in ("sh", "tar", "gzip", "awk", "cat", "cmp", "readlink", "mktemp", "mkdir", "rm", "sha256sum", "shasum", "find", "dirname", "mount", "chmod"):
             executable = shutil.which(command)
             if executable:
                 (self.tools / command).symlink_to(executable)
@@ -174,7 +184,8 @@ class DownloaderTests(unittest.TestCase):
                     file("other-executable", data)
                     link(name, "other-executable")
                 else:
-                    file(name, data, (modes or {}).get(name, 0o644 if name in non_executable else 0o755))
+                    top_data = MACOS_LAUNCHER if (mac_bundle and name == "box" and box_program is None) else data
+                    file(name, top_data, (modes or {}).get(name, 0o644 if name in non_executable else 0o755))
                     if mac_bundle and name == "box" and "Box.app/Contents/MacOS/box" not in omit:
                         file("Box.app/Contents/MacOS/box", data,
                              (modes or {}).get("Box.app/Contents/MacOS/box", 0o755))
@@ -368,6 +379,9 @@ exec "$1" "$2"
         self.env.update(TEST_OS="Darwin", TEST_ARCH="arm64")
         result = self.run_script()
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.destination / "box").read_bytes(), MACOS_LAUNCHER)
+        self.assertFalse((self.destination / "box").is_symlink())
+        self.assertIn("fixture v1.2.3 box", result.stdout)
         for name in BINARIES[1:]:
             self.assertTrue((self.destination / name).is_symlink())
             self.assertEqual(os.readlink(self.destination / name), "Box.app/Contents/MacOS/" + name)
@@ -387,19 +401,54 @@ exec "$1" "$2"
             ("strands-box-contain-trampoline", "install"),
         ])
 
-    def test_macos_flat_release_verifies_all_three_binaries(self):
-        self.archive(triple="aarch64-apple-darwin", mac_bundle=False)
-        self.env.update(TEST_OS="Darwin", TEST_ARCH="arm64")
+    def test_macos_legacy_flat_release_refused_by_default_with_override_hint(self):
+        self.archive(version="v0.1.0", triple="aarch64-apple-darwin", mac_bundle=False)
+        self.env.update(TEST_OS="Darwin", TEST_ARCH="arm64", BOX_VERSION="v0.1.0")
+        self.assert_refused("box-v0.1.0-aarch64-apple-darwin.tar.gz predates signed macOS releases; set BOX_ALLOW_UNSIGNED=1 to download it")
+        self.assertEqual(self.checks(), [])
+
+    def test_macos_legacy_flat_release_allowed_with_allow_unsigned(self):
+        self.archive(version="v0.1.0", triple="aarch64-apple-darwin", mac_bundle=False)
+        (self.tools / "codesign").unlink()
+        (self.tools / "spctl").unlink()
+        self.env.update(TEST_OS="Darwin", TEST_ARCH="arm64", BOX_VERSION="v0.1.0", BOX_ALLOW_UNSIGNED="1")
         result = self.run_script()
         self.assertEqual(result.returncode, 0, result.stderr)
-        verified = [c["target"] for c in self.checks() if c["tool"] == "codesign" and c["action"] == "verify"]
-        self.assertEqual(verified, ["box", "strands-box-sock-alias", "strands-box-contain-trampoline"])
-        gatekeeper = [(c["target"], c["type"]) for c in self.checks() if c["tool"] == "spctl"]
-        self.assertEqual(gatekeeper, [
-            ("box", "install"),
-            ("strands-box-sock-alias", "install"),
-            ("strands-box-contain-trampoline", "install"),
-        ])
+        self.assertIn("Allowing unsigned release; Apple signature and Gatekeeper checks are skipped.", result.stderr)
+        self.assertEqual(self.checks(), [])
+        for name in BINARIES:
+            self.assertIn(f"fixture v0.1.0 {name}".encode(), (self.destination / name).read_bytes())
+            self.assertFalse((self.destination / name).is_symlink())
+            self.assertTrue(os.access(self.destination / name, os.X_OK))
+
+    def test_constants_and_launcher_match_install_and_release_scripts(self):
+        download_text = SCRIPT.read_text()
+        install_text = INSTALL_SCRIPT.read_text()
+        release_text = MACOS_RELEASE_SCRIPT.read_text()
+        dl_team = re.search(r"^readonly BOX_TEAM_ID='([^']+)'$", download_text, re.MULTILINE)
+        inst_team = re.search(r"^readonly BOX_TEAM_ID='([^']+)'$", install_text, re.MULTILINE)
+        self.assertIsNotNone(dl_team)
+        self.assertIsNotNone(inst_team)
+        self.assertEqual(dl_team.group(1), inst_team.group(1))
+        self.assertEqual(dl_team.group(1), TEAM)
+
+        dl_id = re.search(r"^readonly BOX_IDENTIFIER='([^']+)'$", download_text, re.MULTILINE)
+        rel_id = re.search(r'^IDENTIFIER = "([^"]+)"$', release_text, re.MULTILINE)
+        self.assertIsNotNone(dl_id)
+        self.assertIsNotNone(rel_id)
+        self.assertEqual(dl_id.group(1), rel_id.group(1))
+        self.assertEqual(dl_id.group(1), IDENTIFIER)
+
+        dl_launcher = re.search(
+            r"<<'BOX_CORE_LAUNCHER'\n(.*?)^BOX_CORE_LAUNCHER$",
+            download_text,
+            re.MULTILINE | re.DOTALL,
+        )
+        rel_launcher = re.search(r"^LAUNCHER = '''(.*?)'''$", release_text, re.MULTILINE | re.DOTALL)
+        self.assertIsNotNone(dl_launcher)
+        self.assertIsNotNone(rel_launcher)
+        self.assertEqual(dl_launcher.group(1).encode(), rel_launcher.group(1).encode())
+        self.assertEqual(dl_launcher.group(1).encode(), MACOS_LAUNCHER)
 
     def test_macos_rejects_bad_signatures_and_gatekeeper_failures_without_touching_destination(self):
         self.archive(triple="aarch64-apple-darwin", mac_bundle=True)
@@ -441,12 +490,14 @@ exec "$1" "$2"
                 self.assert_refused("BOX_ALLOW_UNSIGNED must be 0 or 1")
                 self.assertEqual(self.urls(), [])
 
-    def test_macos_missing_codesign_or_spctl_refuses_before_downloading(self):
+    def test_macos_missing_verification_tools_refuse_before_downloading(self):
         self.archive(triple="aarch64-apple-darwin", mac_bundle=True)
-        for tool in ("codesign", "spctl"):
+        for tool in ("readlink", "cmp", "codesign", "spctl"):
             with self.subTest(tool=tool):
                 path = self.tools / tool
-                backup = path.read_text()
+                is_link = path.is_symlink()
+                target = os.readlink(path) if is_link else None
+                backup = None if is_link else path.read_text()
                 path.unlink()
                 try:
                     self.env.update(TEST_OS="Darwin", TEST_ARCH="arm64")
@@ -454,8 +505,11 @@ exec "$1" "$2"
                     self.assert_refused(f"required command not found: {tool}")
                     self.assertEqual(self.urls(), [])
                 finally:
-                    path.write_text(backup)
-                    path.chmod(0o755)
+                    if is_link:
+                        path.symlink_to(target)
+                    else:
+                        path.write_text(backup)
+                        path.chmod(0o755)
 
     def test_macos_bundle_missing_binary_preserves_destination(self):
         self.archive(triple="aarch64-apple-darwin", mac_bundle=True, omit=("Box.app/Contents/MacOS/box",))
