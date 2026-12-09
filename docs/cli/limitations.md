@@ -84,7 +84,6 @@ after a run:
 | `Makefile`, `build.rs`, `.cargo/config.toml`, other build files | `make`, `cargo build`, and other build tools. |
 | `.envrc` | `direnv`, as soon as you `cd` into the project. |
 | `.vscode/` (`tasks.json`, `settings.json`, `launch.json`) | VS Code. |
-| A project file that an MCP server's `args` name in your agent's MCP settings, and the files its launcher (such as `npx`) reads, such as `package.json` | `strands-box policy generate-schema`, if you run it to write MCP tool rules, because it starts each server outside the box, in the folder you run it from. |
 | A program, its `#!` interpreter, or a file that a [secret source](plugins.md) of one of your profiles names | Box Core, outside the box, when a box with that profile starts in another folder. `box` refuses such a program only in the project of the run, so keep it outside every project. |
 
 After a run, and before you run anything in the project:

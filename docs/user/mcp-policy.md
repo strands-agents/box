@@ -152,23 +152,48 @@ arguments with plain names.
 before writing a policy, or run it again after adding a server.
 
 ```sh
-./box-core/box policy generate-schema --config my-box/box.toml --output-dir /tmp/schema
+strands-box policy generate-schema --config my-box/box.toml --output-dir /tmp/schema
 ```
 
 For a local server, Box uses the command, arguments, working directory, environment, and file grants
 that `box run` uses. If the server reads a profile under its `HOME`, grant it read access to that
 file in `box.toml`. Box blocks network connections during listing and on every retry, even when the
 server can connect directly during a run. Box starts no gateway and supplies no gateway credentials.
-A server that requires native filesystem policy cannot start during offline listing. Remote HTTP
-servers use their configured endpoint and authentication. The local launcher requires its `HOME`,
-working directory, and program search path to use UTF-8.
+A local server cannot use native filesystem policy during offline listing. In `box.toml`,
+`[experimental-features] native-filesystem-policy = true` applies to every local server. If the
+server can run with its ordinary file grants, set `native-filesystem-policy = false` under its
+`[mcp.<name>]` table. This override also applies during `box run`.
 
-Install the local server before generating a schema. For example, `npx -y @playwright/mcp` needs to
-download the package on a machine with an empty cache. If installation changes the launch command,
-update `box.toml`, the agent’s matching launch entry, and any policy rules that name the command.
-Keep the output directory outside the local servers’ write grants. If a server fails, Box reports
-its name and leaves existing schema files in place. A local server
-may list different tools when online. Running the agent does not refresh the saved schema.
+Remote HTTP servers use their configured endpoint and authentication. The local launcher requires
+its `HOME`, working directory, and program search path to use UTF-8. Keep the output directory
+outside the local servers’ write grants. If a server fails, Box reports its name and preserves
+the existing schemas. A server may list different tools online. Starting the agent does not update
+the saved schemas.
+
+#### List a local server installed with `npx`
+
+An npm package in the cache can still trigger a registry check. Put `env.npm_config_offline = "true"`
+in the server’s `[mcp.<name>]` table so npm uses its cache immediately. This setting also applies
+when `box run` starts the server. Box allows 30 seconds for the server to report its tools.
+
+1. Install Node.js and its bundled `npx`. From a fresh directory outside any npm project, run
+   `npx --cache /absolute/path/to/private-cache --yes <package>@<exact-version> --version`.
+   A project that already has the package can satisfy the command without filling the cache.
+   Select the same registry the server will use. This first run needs network access to cache the
+   package, its dependencies, and registry metadata. Use a supported command that exits if the
+   package has no version option.
+2. Copy the private cache to a new directory for the server, outside any shared settings home.
+   Under `[mcp.<name>.filesystem]`, grant the server both `read` and `write` access to its copy.
+   Keep the original private cache outside the server’s grants. The server can change executable
+   files in its copy. Never run host commands from that copy or use it as a host npm cache.
+3. Under `[mcp.<name>]`, set `command = ["npx", "--yes", "<package>@<exact-version>"]` and
+   `env.npm_config_cache` to the absolute path of the server’s copy. Set `env.npm_config_registry`
+   if the registry differs from npm’s default. Grant read access to npm’s installation, Node.js,
+   and the shell npm starts. [Script commands on Linux](config.md#script-commands-on-linux)
+4. Run `strands-box policy generate-schema --config my-box/box.toml --output-dir /tmp/schema`.
+   An empty cache prevents offline listing. Prepare a fresh copy from the private cache before
+   retrying. If the server command or arguments change, update the agent’s matching launch entry
+   and any policy rules that name the old command.
 
 `/tmp/schema/actions.cedarschema` holds one `namespace` per server, one `action` per tool, and the
 arguments of each tool. A JSON `integer` or `number` is a `Long`, and an `enum` is its base type.

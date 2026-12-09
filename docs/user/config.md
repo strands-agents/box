@@ -522,7 +522,8 @@ If the agent has no custom home, it uses the operator’s home. A remote server 
 its own host. For a local server, [schema generation](mcp-policy.md) uses the same home as a live run.
 
 **Prepare a read-only settings directory before enabling inheritance.** Use a small directory of
-trusted settings and configure programs to write sessions and caches elsewhere. With inheritance
+trusted settings and configure programs to write sessions and caches elsewhere. If the feature is off,
+setting the same absolute home on two programs does not enable write protection. With inheritance
 enabled, Box inspects a custom home shared with a local program, including a tool profile inside
 the agent’s home. Box refuses startup if any program has a write grant for the protected files or
 a directory that can replace them. During a run, Box also refuses writes that Shell asks it to

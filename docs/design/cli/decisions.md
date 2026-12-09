@@ -1824,17 +1824,15 @@ including a flag prefix. A literal `${VAR}` can reach the server unchanged.
 `box` guards what `box run` starts or reads
 ([a run refuses write grants over `box`'s trusted directories](#a-run-cannot-write-what-a-later-run-trusts),
 [no file a box can write is an input](#no-file-a-box-can-write-is-an-input)). A host tool that
-later trusts files a box writes gets a warning in `docs/cli/limitations.md`, not a guard in `box`
-for each tool: `git` hooks, `npm`, `.mcp.json`, `direnv`, and Box Core's `strands-box policy
-generate-schema`, which starts stdio servers with concrete arguments from `box.toml` uncontained, in the caller's working
-directory, to list the tools that per-tool policy names. Such a tool reads files in many ways
-`box` cannot see, so one review of the project covers them all and a guard for each does not.
+later trusts files a box writes gets a warning in `docs/cli/limitations.md`. Examples include Git
+hooks, npm scripts, `.mcp.json`, and `direnv`. One review of the project covers the files these
+programs can read when the operator starts them on the host.
 
-**Rejected.** A guard for `generate-schema`, such as a skip of each server whose argument names a
-file a box can write: the command also trusts the working directory, directory arguments, absent
-files, and `HOME`, so the guard covers one path, and it refuses valid servers such as
-`mcp-server-sqlite --db-path ./data.sqlite`. A contained `generate-schema`: it needs the policy it
-helps write, and it is Box Core's to change.
+**Local server discovery.** Box Core applies the local server’s launch configuration during
+[offline tool discovery](../../user/mcp-policy.md#step-3-find-the-tool-and-argument-names).
+The CLI delegates this check to Core. An extra CLI check of file paths in server arguments would
+miss settings read from the working directory or `HOME` and would reject supported relative
+arguments such as `mcp-server-sqlite --db-path ./data.sqlite`.
 
 **Cost.** A host tool run in the project after a run, before review, runs what the box planted.
 

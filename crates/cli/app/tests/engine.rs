@@ -2206,6 +2206,71 @@ command = ["/usr/bin/git"]
 }
 
 #[test]
+fn a_profile_can_share_read_only_settings_and_keep_writable_agent_storage() {
+    let scene = Scene::new();
+    let settings = scene.home().join("box-settings");
+    std::fs::create_dir(&settings).expect("settings outside the workspace and profile storage");
+    std::fs::write(settings.join("color"), "blue\n").expect("an operator preference");
+    let profile = r#"
+[experimental-features]
+inherit-agent-home = true
+[storage]
+directories = ["state"]
+[agent]
+command = ["/bin/bash", "--noprofile", "--norc"]
+env.HOME = "${{ home }}/box-settings"
+env.STATE = "${{ storage.state }}"
+filesystem.read = ["${{ home }}/box-settings"]
+[tool.awk]
+command = ["/usr/bin/awk"]
+filesystem.read = ["${{ home }}/box-settings"]
+"#;
+    let kiro_layout = profile
+        .replace(r#"["state"]"#, r#"["home", "state"]"#)
+        .replace(
+            r#"env.HOME = "${{ home }}/box-settings""#,
+            r#"env.HOME = "${{ storage.home }}""#,
+        );
+    let policy = format!(
+        r#"{PROBE_POLICY}
+permit(principal, action == Box::Action::"shell:spawn", resource)
+when {{ context.input.program == "awk" }};"#
+    );
+    scene.profile("shared", &kiro_layout, &policy);
+    let refused = scene
+        .command(&scene.workspace(), "shared", &["-c", "echo agent-started"])
+        .output()
+        .expect("run a profile with a writable storage home");
+    assert!(!refused.status.success(), "{}", stdout(&refused));
+    assert!(!stdout(&refused).contains("agent-started"));
+    let reason = stderr(&refused);
+    assert!(
+        reason.contains("read-only settings directory") && reason.contains("[tool.awk]"),
+        "{reason}"
+    );
+
+    scene.profile("shared", profile, &policy);
+    let script = r#"set -eu
+read -r color < "$HOME/color"
+printf '%s\n' "$color" > "$STATE/session"
+bash -c "awk 'BEGIN { home = ENVIRON[\"HOME\"]; file = home \"/color\"; if ((getline color < file) != 1) exit 1; print home, color }'"
+"#;
+    let output = scene
+        .command(&scene.workspace(), "shared", &["-c", script])
+        .output()
+        .expect("run a profile with a separate settings directory");
+    succeeded(&output);
+    assert_eq!(
+        stdout(&output).trim(),
+        format!("{} blue", settings.display())
+    );
+    let session = scene
+        .home()
+        .join(".strands/box/storage/shared/default/agent/state/session");
+    assert_eq!(std::fs::read_to_string(session).unwrap(), "blue\n");
+}
+
+#[test]
 fn the_agent_writes_its_own_storage_and_no_other_part_of_the_box_home() {
     let scene = Scene::new();
     scene.profile(

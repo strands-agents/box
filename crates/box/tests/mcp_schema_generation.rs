@@ -2056,6 +2056,215 @@ fn no_declared_servers_write_both_canonical_artifacts_and_keep_legacy_files() {
 
 #[cfg(unix)]
 #[test]
+fn npx_lists_a_cached_version_offline_and_preserves_schemas_with_an_empty_cache() {
+    use base64::Engine as _;
+    use sha2::{Digest as _, Sha512};
+    use std::io::{BufRead as _, Write as _};
+
+    // Match the npm/Node installation on PATH; hosted macOS uses the Node 22 distribution.
+    let installed = |name: &str| {
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|dir| dir.join(name))
+            .find(|candidate| candidate.is_file())
+            .and_then(|path| path.canonicalize().ok())
+    };
+    let (Some(node), Some(npx)) = (installed("node"), installed("npx")) else {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "CI must install Node.js and its bundled npx for offline discovery tests"
+        );
+        eprintln!("skipping: install Node.js and its bundled npx to test offline npm discovery");
+        return;
+    };
+    let fixture = tempfile::tempdir_in("/var/tmp").unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let workspace = root.join("work");
+    let home = root.join("home");
+    let package = root.join("package");
+    let trusted = root.join("trusted-cache");
+    let warm = root.join("server-cache");
+    let empty = root.join("empty-cache");
+    for directory in [&workspace, &home, &package, &trusted, &empty] {
+        std::fs::create_dir(directory).unwrap();
+    }
+    let name = "box-schema-fixture";
+    let version = "1.0.0";
+    let package_spec = format!("{name}@{version}");
+    let mut manifest =
+        json!({"name":name,"version":version,"bin":{"box-schema-fixture":"server.js"}});
+    std::fs::write(package.join("package.json"), manifest.to_string()).unwrap();
+    let tools = tools_response("cached_profile_tool", "value");
+    install_script(
+        &package.join("server.js"),
+        &format!(
+            r#"#!/usr/bin/env node
+if (process.argv.includes('--version')) {{ console.log('1.0.0'); process.exit(0); }}
+require('node:readline').createInterface({{input:process.stdin}}).on('line', line => {{
+  const {{method, id}} = JSON.parse(line);
+  if (id === undefined) return;
+  if (method === 'tools/list') {{ console.log(JSON.stringify({tools})); return; }}
+  const answer = method === 'initialize'
+    ? {{result:{{protocolVersion:'2024-11-05',capabilities:{{tools:{{}}}},serverInfo:{{name:'cached',version:'1'}}}}}}
+    : {{error:{{code:-32601,message:'unsupported method'}}}};
+  console.log(JSON.stringify({{jsonrpc:'2.0', id, ...answer}}));
+}});
+"#
+        ),
+    );
+    let tar = Command::new("tar")
+        .args(["-czf", "-", "package"])
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    assert!(
+        tar.status.success(),
+        "{}",
+        String::from_utf8_lossy(&tar.stderr)
+    );
+    let archive = tar.stdout;
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let registry = format!("http://{address}");
+    let integrity = base64::engine::general_purpose::STANDARD.encode(Sha512::digest(&archive));
+    manifest["dist"] = json!({"tarball":format!("{registry}/fixture.tgz"),"integrity":format!("sha512-{integrity}")});
+    let index = json!({"name":name,"dist-tags":{"latest":version},"versions":{(version):manifest}})
+        .to_string();
+    let registry_thread = std::thread::spawn(move || {
+        for socket in listener.incoming() {
+            let mut socket = socket.unwrap();
+            let mut lines = std::io::BufReader::new(&socket).lines();
+            let Some(Ok(request)) = lines.next() else {
+                break;
+            }; // Closing connection from the test.
+            for line in lines {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            let (content_type, bytes): (_, &[u8]) = match request.split_whitespace().nth(1) {
+                Some("/box-schema-fixture") => ("application/json", index.as_bytes()),
+                Some("/fixture.tgz") => ("application/octet-stream", &archive),
+                _ => panic!("unexpected registry request: {request}"),
+            };
+            write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len()).unwrap();
+            socket.write_all(bytes).unwrap();
+        }
+    });
+    let search_path = std::env::join_paths([
+        node.parent().unwrap(),
+        Path::new("/usr/bin"),
+        Path::new("/bin"),
+    ])
+    .unwrap();
+    let primed = Command::new(&npx)
+        .args(["--yes", &package_spec, "--version"])
+        .env_clear()
+        .env("HOME", &home)
+        .env("PATH", &search_path)
+        .env("npm_config_registry", &registry)
+        .env("npm_config_cache", &trusted)
+        .env("npm_config_fetch_retries", "0")
+        .env("npm_config_userconfig", "/dev/null")
+        .env("npm_config_audit", "false")
+        .env("npm_config_update_notifier", "false")
+        .current_dir(&workspace)
+        .output()
+        .unwrap();
+    drop(std::net::TcpStream::connect(address).unwrap());
+    registry_thread.join().unwrap(); // Neither listing below has a running registry.
+    assert!(
+        primed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&primed.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&primed.stdout).trim(), version);
+
+    let copied = Command::new("cp")
+        .arg("-R")
+        .arg(&trusted)
+        .arg(&warm)
+        .output()
+        .unwrap();
+    assert!(
+        copied.status.success(),
+        "{}",
+        String::from_utf8_lossy(&copied.stderr)
+    );
+    let output_dir = workspace.join("schemas");
+    let paths = artifact_paths(&output_dir);
+    let npm = npx.parent().unwrap().parent().unwrap();
+    let shell = std::fs::canonicalize("/bin/sh").unwrap();
+    let env = std::fs::canonicalize("/usr/bin/env").unwrap();
+    let list = |cache: &Path| {
+        std::fs::write(
+            workspace.join("box.toml"),
+            format!(
+                r#"name = "offline-npx"
+box_dir = {state:?}
+[mcp.cached]
+type = "stdio"
+command = [{npx:?}, "--yes", {package_spec:?}]
+env.PATH = {search_path:?}
+env.npm_config_registry = {registry:?}
+env.npm_config_cache = {cache:?}
+env.npm_config_offline = "true"
+env.npm_config_script_shell = {shell:?}
+[mcp.cached.filesystem]
+read = [{npm:?}, {cache:?}]
+write = [{cache:?}]
+read_file = [{env:?}, {node:?}, {shell:?}]
+"#,
+                state = root.join("state")
+            ),
+        )
+        .unwrap();
+        Command::new(box_binary())
+            .args([
+                "policy",
+                "generate-schema",
+                "--config",
+                "box.toml",
+                "--output-dir",
+                "schemas",
+            ])
+            .env("HOME", &home)
+            .current_dir(&workspace)
+            .output()
+            .unwrap()
+    };
+    let listed = list(&warm);
+    assert!(
+        listed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&listed.stderr)
+    );
+    let actions = std::fs::read(&paths.0).unwrap();
+    let events = std::fs::read(&paths.1).unwrap();
+    assert!(String::from_utf8_lossy(&actions).contains(r#"action "cached_profile_tool""#));
+    let refused = list(&empty);
+    assert!(!refused.status.success());
+    let error = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        error.contains("offline listing") && error.contains("cached"),
+        "{error}"
+    );
+    assert!(!error.contains("did not complete within"), "{error}");
+    let cache_miss = std::fs::read_dir(empty.join("_logs"))
+        .expect("npm wrote a log for the empty cache")
+        .any(|log| {
+            let text = std::fs::read_to_string(log.unwrap().path()).unwrap();
+            text.contains("ENOTCACHED") && text.contains(name)
+        });
+    assert!(
+        cache_miss,
+        "npm must report that the requested package is absent from the cache"
+    );
+    assert_eq!(std::fs::read(&paths.0).unwrap(), actions);
+    assert_eq!(std::fs::read(&paths.1).unwrap(), events);
+}
+
+#[cfg(unix)]
+#[test]
 fn offline_retry_uses_the_same_profile_without_network_or_gateway() {
     let scratch = tempfile::tempdir_in("/var/tmp").unwrap();
     let root = scratch.path().canonicalize().unwrap();

@@ -599,10 +599,41 @@ pack.
 
 ## Home directories for local tools
 
-In `profile.toml`, set `[experimental-features] inherit-agent-home = true` to use the agent's
-home for registered tools and local servers. To keep one tool on the operator's profile,
-set `env.HOME = "~"` in its `[tool.<name>]` or local `[mcp.<name>]` table in `profile.toml`.
-Box writes these settings to `box.toml` each time it starts. See [home directory choices and required permissions](../user/config.md#home-selection-for-local-tools).
+By default, registered tools and local servers use the operator's home to find their settings.
+The bundled `@box/kiro` pack gives Kiro a separate, writable home in `${{ storage.home }}` for
+settings and sessions. Leave `inherit-agent-home` off to keep that layout. To keep a specific
+tool on the operator's home and silence its startup warning, set `env.HOME = "~"` in its
+`[tool.<name>]` or local `[mcp.<name>]` table in `profile.toml`.
+
+To share an agent's settings with its tools, give them a directory they can read and keep
+writable state elsewhere. If you enable inheritance on the unmodified Kiro profile and a tool
+inherits its writable home, Box refuses to start the agent.
+
+For example, create `~/box-settings` outside your project and put a settings file there.
+The following entries in a custom `profile.toml` let Bash and the registered `awk` tool
+read that directory. Bash can write session files under `$STATE`. To call `awk` from Shell,
+the profile's [policy must allow the tool to start](../user/shell.md#shellspawn).
+
+```toml
+[experimental-features]
+inherit-agent-home = true
+
+[storage]
+directories = ["state"]
+
+[agent]
+command = ["/bin/bash", "--noprofile", "--norc"]
+env.HOME = "${{ home }}/box-settings"
+env.STATE = "${{ storage.state }}"
+filesystem.read = ["${{ home }}/box-settings"]
+
+[tool.awk]
+command = ["/usr/bin/awk"]
+filesystem.read = ["${{ home }}/box-settings"]
+```
+
+Box sets `HOME` for `awk` when it launches the tool. Edit `profile.toml` to change the choice.
+The CLI generates `box.toml` on each run. See [home directory choices and required permissions](../user/config.md#home-selection-for-local-tools).
 
 ## Experimental native filesystem policy
 
