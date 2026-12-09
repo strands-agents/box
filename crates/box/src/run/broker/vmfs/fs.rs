@@ -5,11 +5,9 @@
 //! filesystem policy, an effect the grant's mode bounds is a Box policy decision, and any other
 //! effect is refused before policy sees it ([`Exports`]).
 //!
-//! Each inode the guest knows is its parent inode, its name, and its identity. At most
-//! `VMFS_DIR_FDS` directories (default 1024) and the root keep an `O_PATH` descriptor open; any
-//! other inode is opened again from its nearest held ancestor, one name at a time, without
-//! following links, and refused with `ESTALE` unless each identity is the same. A request names an
-//! inode, not a path, so the path policy decides on is the kernel's current name for that
+//! The [`InodeTable`] resolves each inode the guest names to a descriptor whose identity matches
+//! its lookup, keeping at most `VMFS_DIR_FDS` directory descriptors (default 1024) open. A request
+//! names an inode, not a path, so the path policy decides on is the kernel's current name for that
 //! descriptor (`/proc/self/fd`). The effect then acts on that descriptor, never on the path.
 //!
 //! | Request | Decision | Acts on |
@@ -30,7 +28,7 @@
 //! inode checks its identity, so a concurrent rename, forget or eviction costs that request an
 //! `ESTALE`, never an effect on a different inode.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io;
@@ -52,6 +50,7 @@ use fuse_backend_rs::api::filesystem::{
 use super::exports::Exports;
 use crate::run::broker::shell::{ShellSpec, reported_path};
 use crate::run::telemetry::{DecisionRecorder, EffectiveDecision};
+use inode_table::{InodeTable, SyntheticChild};
 
 /// The gate this server's policy decisions are recorded under.
 const GATE: &str = "vmfs-policy";
@@ -64,17 +63,7 @@ const FMODE_EXEC: i32 = 0x20;
 /// How many directory descriptors stay open when `VMFS_DIR_FDS` does not say.
 const DEFAULT_DIR_FDS: usize = 1024;
 
-/// One inode the guest holds a lookup count on, or that a known inode's place runs through.
-struct Node {
-    /// The directory inode its name is under; the root names itself.
-    parent: u64,
-    name: CString,
-    dir: bool,
-    key: (u64, u64),
-    lookups: u64,
-    /// Known inodes whose parent this is; a node stays while any remain.
-    children: u64,
-}
+mod inode_table;
 
 /// One open file or directory.
 enum Opened {
@@ -88,107 +77,42 @@ enum Opened {
     },
 }
 
-struct Table {
-    nodes: HashMap<u64, Node>,
-    by_key: HashMap<(u64, u64), u64>,
-    next_node: u64,
-    handles: HashMap<u64, Arc<Opened>>,
-    next_handle: u64,
-    /// Each served root's descriptor, never evicted.
-    pinned: HashMap<u64, Arc<OwnedFd>>,
-    /// Synthetic directories and the names under each: a synthetic directory or a served root.
-    synthetic: HashMap<u64, Vec<(CString, u64)>>,
-    /// Open directory descriptors and when each was last used.
-    dir_fds: HashMap<u64, (Arc<OwnedFd>, u64)>,
-    /// Least recently used first.
-    lru: BTreeMap<u64, u64>,
-    tick: u64,
-    dir_limit: usize,
+/// The guest's open files and directories, by handle.
+#[derive(Default)]
+struct Handles {
+    open: Mutex<(HashMap<u64, Arc<Opened>>, u64)>,
 }
 
-impl Table {
-    /// The open descriptor for `inode`, marked as just used, when the table holds one.
-    fn held(&mut self, inode: u64) -> Option<Arc<OwnedFd>> {
-        if let Some(fd) = self.pinned.get(&inode) {
-            return Some(Arc::clone(fd));
-        }
-        let (fd, used) = self.dir_fds.get_mut(&inode)?;
-        self.lru.remove(used);
-        self.tick += 1;
-        *used = self.tick;
-        self.lru.insert(self.tick, inode);
-        Some(Arc::clone(fd))
+impl Handles {
+    fn insert(&self, opened: Opened) -> u64 {
+        let mut open = self.open.lock().expect("never poisoned");
+        open.1 += 1;
+        let handle = open.1;
+        open.0.insert(handle, Arc::new(opened));
+        handle
     }
 
-    /// Keep `fd` open for directory `inode`, closing the least recently used one past the limit.
-    fn cache(&mut self, inode: u64, fd: Arc<OwnedFd>) {
-        if self.pinned.contains_key(&inode)
-            || !self.nodes.contains_key(&inode)
-            || self.held(inode).is_some()
-        {
-            return;
-        }
-        self.tick += 1;
-        self.dir_fds.insert(inode, (fd, self.tick));
-        self.lru.insert(self.tick, inode);
-        while self.dir_fds.len() > self.dir_limit {
-            let Some((_, evicted)) = self.lru.pop_first() else {
-                break;
-            };
-            self.dir_fds.remove(&evicted);
-        }
+    fn get(&self, handle: u64) -> io::Result<Arc<Opened>> {
+        let open = self.open.lock().expect("never poisoned");
+        open.0
+            .get(&handle)
+            .cloned()
+            .ok_or_else(|| errno(libc::EBADF))
     }
 
-    /// Record that `inode` is now `name` under `parent`.
-    fn relocate(&mut self, inode: u64, parent: u64, name: &CStr) {
-        if self.pinned.contains_key(&inode) {
-            return;
-        }
-        let Some(node) = self.nodes.get_mut(&inode) else {
-            return;
-        };
-        let old = std::mem::replace(&mut node.parent, parent);
-        node.name = name.to_owned();
-        if old != parent {
-            if let Some(node) = self.nodes.get_mut(&parent) {
-                node.children += 1;
-            }
-            if let Some(node) = self.nodes.get_mut(&old) {
-                node.children = node.children.saturating_sub(1);
-            }
-            self.release(old);
-        }
+    fn remove(&self, handle: u64) {
+        self.open.lock().expect("never poisoned").0.remove(&handle);
     }
 
-    /// Drop `inode`, and then each parent, once nothing holds it.
-    fn release(&mut self, mut inode: u64) {
-        while !self.pinned.contains_key(&inode) {
-            let Some(node) = self.nodes.get(&inode) else {
-                return;
-            };
-            if node.lookups != 0 || node.children != 0 {
-                return;
-            }
-            let (key, parent) = (node.key, node.parent);
-            self.nodes.remove(&inode);
-            if self.by_key.get(&key) == Some(&inode) {
-                self.by_key.remove(&key);
-            }
-            if let Some((_, used)) = self.dir_fds.remove(&inode) {
-                self.lru.remove(&used);
-            }
-            match self.nodes.get_mut(&parent) {
-                Some(node) => node.children = node.children.saturating_sub(1),
-                None => return,
-            }
-            inode = parent;
-        }
+    fn clear(&self) {
+        self.open.lock().expect("never poisoned").0.clear();
     }
 }
 
 pub(super) struct PolicyFs {
     exports: Arc<Exports>,
-    table: Mutex<Table>,
+    inodes: InodeTable,
+    handles: Handles,
     interceptor: Arc<dyn EffectInterceptor>,
     recorder: Arc<DecisionRecorder>,
     home: Option<String>,
@@ -210,99 +134,15 @@ impl PolicyFs {
         spec: &ShellSpec,
         runtime: tokio::runtime::Runtime,
     ) -> io::Result<Self> {
-        let mut table = Table {
-            nodes: HashMap::new(),
-            by_key: HashMap::new(),
-            next_node: ROOT + 1,
-            handles: HashMap::new(),
-            next_handle: 1,
-            pinned: HashMap::new(),
-            synthetic: HashMap::from([(ROOT, Vec::new())]),
-            dir_fds: HashMap::new(),
-            lru: BTreeMap::new(),
-            tick: 0,
-            dir_limit: std::env::var("VMFS_DIR_FDS")
-                .ok()
-                .and_then(|n| n.parse().ok())
-                .filter(|&n: &usize| n > 0)
-                .unwrap_or(DEFAULT_DIR_FDS),
-        };
-        for root in &exports.roots {
-            let c = cstring(root.real.as_bytes())?;
-            let directory = if root.dir { libc::O_DIRECTORY } else { 0 };
-            // SAFETY: opening a path for its identity only.
-            let fd = cvt(unsafe {
-                libc::open(
-                    c.as_ptr(),
-                    libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC | directory,
-                )
-            })?;
-            // SAFETY: `open` returned a fresh descriptor.
-            let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-            let st = served(fstat(fd.as_raw_fd())?)?;
-            // The synthetic directories down to the root's parent, then the root itself.
-            let names: Vec<&str> = root
-                .mount
-                .split('/')
-                .filter(|part| !part.is_empty())
-                .collect();
-            let Some((last, above)) = names.split_last() else {
-                return Err(errno(libc::EINVAL));
-            };
-            let mut parent = ROOT;
-            for name in above {
-                let name = cstring(name.as_bytes())?;
-                let existing = table.synthetic[&parent]
-                    .iter()
-                    .find(|(child, _)| *child == name)
-                    .map(|&(_, inode)| inode);
-                parent = match existing {
-                    Some(inode) if table.synthetic.contains_key(&inode) => inode,
-                    Some(_) => return Err(errno(libc::EEXIST)),
-                    None => {
-                        let inode = table.next_node;
-                        table.next_node += 1;
-                        table.synthetic.insert(inode, Vec::new());
-                        table
-                            .synthetic
-                            .get_mut(&parent)
-                            .expect("present")
-                            .push((name, inode));
-                        inode
-                    }
-                };
-            }
-            let name = cstring(last.as_bytes())?;
-            if table.synthetic[&parent]
-                .iter()
-                .any(|(child, _)| *child == name)
-            {
-                return Err(errno(libc::EEXIST));
-            }
-            let inode = table.next_node;
-            table.next_node += 1;
-            table
-                .synthetic
-                .get_mut(&parent)
-                .expect("present")
-                .push((name.clone(), inode));
-            table.by_key.insert(key(&st), inode);
-            table.nodes.insert(
-                inode,
-                Node {
-                    parent,
-                    name,
-                    dir: root.dir,
-                    key: key(&st),
-                    lookups: 1,
-                    children: 0,
-                },
-            );
-            table.pinned.insert(inode, Arc::new(fd));
-        }
+        let dir_limit = std::env::var("VMFS_DIR_FDS")
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .filter(|&n: &usize| n > 0)
+            .unwrap_or(DEFAULT_DIR_FDS);
         Ok(Self {
+            inodes: InodeTable::new(&exports.roots, dir_limit)?,
             exports,
-            table: Mutex::new(table),
+            handles: Handles::default(),
             interceptor: spec.interceptor(&spec.recorder, GATE),
             recorder: Arc::clone(&spec.recorder),
             home: spec.reach.reported_home().map(str::to_string),
@@ -319,77 +159,8 @@ impl PolicyFs {
         })
     }
 
-    /// A descriptor for `inode`: a held one, or opened again by name from its nearest held
-    /// ancestor, each step checked against the identity the table recorded.
-    fn node(&self, inode: u64) -> io::Result<Arc<OwnedFd>> {
-        // Other workers may change the table between these locks. Each name opened below is
-        // checked against the identity recorded here, and `cache` keeps nothing for a node that
-        // is gone, so a concurrent rename, forget or eviction yields ESTALE, not another inode.
-        let mut chain = Vec::new();
-        let mut base = {
-            let mut table = self
-                .table
-                .lock()
-                .expect("the inode table is never poisoned");
-            // Nothing is made, opened, or changed in a synthetic directory.
-            if table.synthetic.contains_key(&inode) {
-                return Err(errno(libc::EACCES));
-            }
-            let mut current = inode;
-            loop {
-                if let Some(fd) = table.held(current) {
-                    break fd;
-                }
-                // A stale parent record can loop after renames the guest never saw; it looks up again.
-                if chain.len() > table.nodes.len() {
-                    return Err(errno(libc::ESTALE));
-                }
-                let node = table
-                    .nodes
-                    .get(&current)
-                    .ok_or_else(|| errno(libc::ESTALE))?;
-                chain.push((current, node.name.clone(), node.key, node.dir));
-                current = node.parent;
-            }
-        };
-        while let Some((current, name, identity, dir)) = chain.pop() {
-            let directory = if dir { libc::O_DIRECTORY } else { 0 };
-            let fd = openat(
-                base.as_raw_fd(),
-                &name,
-                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC | directory,
-                0,
-            )
-            .map_err(|error| match error.raw_os_error() {
-                Some(libc::ENOENT | libc::ENOTDIR) => errno(libc::ESTALE),
-                _ => error,
-            })?;
-            // Another inode now has the name: the guest's inode is gone, so its kernel looks up again.
-            if key(&fstat(fd.as_raw_fd())?) != identity {
-                return Err(errno(libc::ESTALE));
-            }
-            let fd = Arc::new(fd);
-            if dir {
-                self.table
-                    .lock()
-                    .expect("the inode table is never poisoned")
-                    .cache(current, Arc::clone(&fd));
-            }
-            base = fd;
-        }
-        Ok(base)
-    }
-
     fn handle(&self, handle: u64) -> io::Result<Arc<Opened>> {
-        let table = self
-            .table
-            .lock()
-            .expect("the inode table is never poisoned");
-        table
-            .handles
-            .get(&handle)
-            .cloned()
-            .ok_or_else(|| errno(libc::EBADF))
+        self.handles.get(handle)
     }
 
     /// The current path of a held descriptor, refused once it has left the served root.
@@ -506,55 +277,9 @@ impl PolicyFs {
         result
     }
 
-    /// Enter the inode `fd` names as `name` under `parent`, or count one more lookup of it.
-    fn remember(&self, fd: OwnedFd, st: &stat64, parent: u64, name: &CStr) -> u64 {
-        let dir = st.st_mode & libc::S_IFMT == libc::S_IFDIR;
-        let mut table = self
-            .table
-            .lock()
-            .expect("the inode table is never poisoned");
-        if let Some(&inode) = table.by_key.get(&key(st))
-            && table.pinned.contains_key(&inode)
-        {
-            return inode;
-        }
-        if let Some(&inode) = table.by_key.get(&key(st))
-            && let Some(node) = table.nodes.get_mut(&inode)
-        {
-            node.lookups += 1;
-            // An inode served here has one name; the latest lookup found it there.
-            table.relocate(inode, parent, name);
-            if dir {
-                table.cache(inode, Arc::new(fd));
-            }
-            return inode;
-        }
-        let inode = table.next_node;
-        table.next_node += 1;
-        table.by_key.insert(key(st), inode);
-        table.nodes.insert(
-            inode,
-            Node {
-                parent,
-                name: name.to_owned(),
-                dir,
-                key: key(st),
-                lookups: 1,
-                children: 0,
-            },
-        );
-        if let Some(node) = table.nodes.get_mut(&parent) {
-            node.children += 1;
-        }
-        if dir {
-            table.cache(inode, Arc::new(fd));
-        }
-        inode
-    }
-
     fn entry(&self, fd: OwnedFd, parent: u64, name: &CStr) -> io::Result<Entry> {
         let st = served(fstat(fd.as_raw_fd())?)?;
-        let inode = self.remember(fd, &st, parent, name);
+        let inode = self.inodes.enter(fd, &st, parent, name);
         Ok(Entry {
             inode,
             generation: 0,
@@ -563,17 +288,6 @@ impl PolicyFs {
             attr_timeout: self.ttl,
             entry_timeout: self.ttl,
         })
-    }
-
-    fn open_handle(&self, opened: Opened) -> u64 {
-        let mut table = self
-            .table
-            .lock()
-            .expect("the inode table is never poisoned");
-        let handle = table.next_handle;
-        table.next_handle += 1;
-        table.handles.insert(handle, Arc::new(opened));
-        handle
     }
 
     /// Decide the content access an open asks for; each permit is settled by the caller.
@@ -641,41 +355,23 @@ impl PolicyFs {
 }
 
 impl PolicyFs {
-    fn is_synthetic(&self, inode: u64) -> bool {
-        self.table
-            .lock()
-            .expect("the inode table is never poisoned")
-            .synthetic
-            .contains_key(&inode)
-    }
-
     /// The entry for `name` in synthetic directory `parent`, or `None` when `parent` is real.
     fn synthetic_child(&self, parent: u64, name: &CStr) -> io::Result<Option<io::Result<Entry>>> {
-        let (child, root_fd) = {
-            let table = self
-                .table
-                .lock()
-                .expect("the inode table is never poisoned");
-            let Some(children) = table.synthetic.get(&parent) else {
-                return Ok(None);
-            };
-            component(name)?;
-            let child = children
-                .iter()
-                .find(|(child, _)| child.as_c_str() == name)
-                .map(|&(_, inode)| inode)
-                .ok_or_else(|| errno(libc::ENOENT))?;
-            (child, table.pinned.get(&child).cloned())
+        let Some(child) = self.inodes.synthetic_child(parent, name) else {
+            return Ok(None);
         };
-        let Some(fd) = root_fd else {
-            return Ok(Some(Ok(Entry {
-                inode: child,
-                generation: 0,
-                attr: synthetic_stat(child),
-                attr_flags: 0,
-                attr_timeout: SYNTHETIC_TTL,
-                entry_timeout: SYNTHETIC_TTL,
-            })));
+        let (child, fd) = match child? {
+            SyntheticChild::Dir(child) => {
+                return Ok(Some(Ok(Entry {
+                    inode: child,
+                    generation: 0,
+                    attr: synthetic_stat(child),
+                    attr_flags: 0,
+                    attr_timeout: SYNTHETIC_TTL,
+                    entry_timeout: SYNTHETIC_TTL,
+                })));
+            }
+            SyntheticChild::Root(child, fd) => (child, fd),
         };
         // A served root: its metadata is the first effect on it, gated like any other.
         let path = self.path(&fd)?;
@@ -696,26 +392,6 @@ impl PolicyFs {
                 })
             },
         )))
-    }
-
-    /// The listing of a synthetic directory: only the names that lead to a served root.
-    fn synthetic_entries(&self, inode: u64) -> Option<Vec<(Vec<u8>, u64, u32)>> {
-        let table = self
-            .table
-            .lock()
-            .expect("the inode table is never poisoned");
-        let children = table.synthetic.get(&inode)?;
-        let mut entries = vec![
-            (b".".to_vec(), inode, libc::DT_DIR as u32),
-            (b"..".to_vec(), ROOT, libc::DT_DIR as u32),
-        ];
-        for (name, child) in children {
-            let dir = table.synthetic.contains_key(child)
-                || table.nodes.get(child).is_some_and(|node| node.dir);
-            let kind = if dir { libc::DT_DIR } else { libc::DT_REG };
-            entries.push((name.to_bytes().to_vec(), *child, kind as u32));
-        }
-        Some(entries)
     }
 }
 
@@ -747,31 +423,15 @@ impl FileSystem for PolicyFs {
     }
 
     fn destroy(&self) {
-        let mut table = self
-            .table
-            .lock()
-            .expect("the inode table is never poisoned");
-        table.handles.clear();
-        let pinned: Vec<u64> = table.pinned.keys().copied().collect();
-        table.nodes.retain(|inode, _| pinned.contains(inode));
-        for node in table.nodes.values_mut() {
-            node.children = 0;
-        }
-        let keys: Vec<((u64, u64), u64)> = table
-            .nodes
-            .iter()
-            .map(|(&inode, node)| (node.key, inode))
-            .collect();
-        table.by_key = keys.into_iter().collect();
-        table.dir_fds.clear();
-        table.lru.clear();
+        self.handles.clear();
+        self.inodes.reset();
     }
 
     fn lookup(&self, _ctx: &Context, parent_inode: u64, name: &CStr) -> io::Result<Entry> {
         if let Some(found) = self.synthetic_child(parent_inode, name)? {
             return found;
         }
-        let parent = self.node(parent_inode)?;
+        let parent = self.inodes.resolve(parent_inode)?;
         let path = self.child(&parent, name)?;
         self.decided(
             &path,
@@ -792,21 +452,11 @@ impl FileSystem for PolicyFs {
     }
 
     fn forget(&self, _ctx: &Context, inode: u64, count: u64) {
-        let mut table = self
-            .table
-            .lock()
-            .expect("the inode table is never poisoned");
-        forget_one(&mut table, inode, count);
+        self.inodes.forget(&[(inode, count)]);
     }
 
     fn batch_forget(&self, _ctx: &Context, requests: Vec<(u64, u64)>) {
-        let mut table = self
-            .table
-            .lock()
-            .expect("the inode table is never poisoned");
-        for (inode, count) in requests {
-            forget_one(&mut table, inode, count);
-        }
+        self.inodes.forget(&requests);
     }
 
     fn getattr(
@@ -815,10 +465,10 @@ impl FileSystem for PolicyFs {
         inode: u64,
         _handle: Option<u64>,
     ) -> io::Result<(stat64, Duration)> {
-        if self.is_synthetic(inode) {
+        if self.inodes.is_synthetic(inode) {
             return Ok((synthetic_stat(inode), SYNTHETIC_TTL));
         }
-        let fd = self.node(inode)?;
+        let fd = self.inodes.resolve(inode)?;
         let path = self.path(&fd)?;
         self.decided(
             &path,
@@ -841,7 +491,7 @@ impl FileSystem for PolicyFs {
         if valid.intersects(SetattrValid::UID | SetattrValid::GID) {
             return Err(errno(libc::EPERM));
         }
-        let fd = self.node(inode)?;
+        let fd = self.inodes.resolve(inode)?;
         let path = self.path(&fd)?;
         let proc_path = proc_fd(fd.as_raw_fd());
         if valid.contains(SetattrValid::MODE) {
@@ -942,7 +592,7 @@ impl FileSystem for PolicyFs {
     }
 
     fn readlink(&self, _ctx: &Context, inode: u64) -> io::Result<Vec<u8>> {
-        let fd = self.node(inode)?;
+        let fd = self.inodes.resolve(inode)?;
         let path = self.path(&fd)?;
         self.decided(
             &path,
@@ -975,7 +625,7 @@ impl FileSystem for PolicyFs {
         parent_inode: u64,
         name: &CStr,
     ) -> io::Result<Entry> {
-        let parent = self.node(parent_inode)?;
+        let parent = self.inodes.resolve(parent_inode)?;
         let link_dir = self.path(&parent)?;
         let path = self.child(&parent, name)?;
         let target = linkname.to_str().map_err(|_| errno(libc::EACCES))?;
@@ -1024,7 +674,7 @@ impl FileSystem for PolicyFs {
         mode: u32,
         umask: u32,
     ) -> io::Result<Entry> {
-        let parent = self.node(parent_inode)?;
+        let parent = self.inodes.resolve(parent_inode)?;
         let path = self.child(&parent, name)?;
         self.decided(
             &path,
@@ -1047,7 +697,7 @@ impl FileSystem for PolicyFs {
     }
 
     fn unlink(&self, _ctx: &Context, parent: u64, name: &CStr) -> io::Result<()> {
-        let parent = self.node(parent)?;
+        let parent = self.inodes.resolve(parent)?;
         let path = self.child(&parent, name)?;
         self.decided(
             &path,
@@ -1061,7 +711,7 @@ impl FileSystem for PolicyFs {
     }
 
     fn rmdir(&self, _ctx: &Context, parent: u64, name: &CStr) -> io::Result<()> {
-        let parent = self.node(parent)?;
+        let parent = self.inodes.resolve(parent)?;
         let path = self.child(&parent, name)?;
         self.decided(
             &path,
@@ -1089,8 +739,8 @@ impl FileSystem for PolicyFs {
         if flags & !libc::RENAME_NOREPLACE != 0 {
             return Err(errno(libc::EINVAL));
         }
-        let olddir = self.node(olddir)?;
-        let newdir = self.node(newdir_inode)?;
+        let olddir = self.inodes.resolve(olddir)?;
+        let newdir = self.inodes.resolve(newdir_inode)?;
         let from = self.child(&olddir, oldname)?;
         let to = self.child(&newdir, newname)?;
         let destination = fstatat(newdir.as_raw_fd(), newname).ok();
@@ -1120,13 +770,7 @@ impl FileSystem for PolicyFs {
         if result.is_ok()
             && let Ok(moved) = fstatat(newdir.as_raw_fd(), newname).map(|st| key(&st))
         {
-            let mut table = self
-                .table
-                .lock()
-                .expect("the inode table is never poisoned");
-            if let Some(&inode) = table.by_key.get(&moved) {
-                table.relocate(inode, newdir_inode, newname);
-            }
+            self.inodes.moved(moved, newdir_inode, newname);
         }
         self.settle(permit, &result, EffectResult::Completed);
         result
@@ -1140,7 +784,7 @@ impl FileSystem for PolicyFs {
         newname: &CStr,
     ) -> io::Result<Entry> {
         // A second name for an inode would let a permitted path read what a forbidden one names.
-        let newparent = self.node(newparent)?;
+        let newparent = self.inodes.resolve(newparent)?;
         if let Ok(path) = self.child(&newparent, newname) {
             self.recorder.record(EffectiveDecision::enforcement_deny(
                 r#"Box::Action::"fs:other""#,
@@ -1159,7 +803,7 @@ impl FileSystem for PolicyFs {
         flags: u32,
         _fuse_flags: u32,
     ) -> io::Result<(Option<u64>, OpenOptions, Option<u32>)> {
-        let fd = self.node(inode)?;
+        let fd = self.inodes.resolve(inode)?;
         served(fstat(fd.as_raw_fd())?).and_then(|st| match st.st_mode & libc::S_IFMT {
             libc::S_IFREG => Ok(()),
             libc::S_IFDIR => Err(errno(libc::EISDIR)),
@@ -1170,7 +814,7 @@ impl FileSystem for PolicyFs {
         let permits = self.admit_open(&path, flags, false)?;
         let access = flags & libc::O_ACCMODE;
         let result = reopen(&fd, access | (flags & reopened_flags())).map(|file| {
-            self.open_handle(Opened::File {
+            self.handles.insert(Opened::File {
                 file: Mutex::new(file),
                 read: access != libc::O_WRONLY,
                 write: access != libc::O_RDONLY,
@@ -1187,7 +831,7 @@ impl FileSystem for PolicyFs {
         name: &CStr,
         args: CreateIn,
     ) -> io::Result<(Entry, Option<u64>, OpenOptions, Option<u32>)> {
-        let parent = self.node(parent_inode)?;
+        let parent = self.inodes.resolve(parent_inode)?;
         let path = self.child(&parent, name)?;
         let flags = args.flags as i32;
         let exists = fstatat(parent.as_raw_fd(), name).is_ok();
@@ -1215,7 +859,7 @@ impl FileSystem for PolicyFs {
             // The node's identity is the opened inode itself, never a second lookup of the name.
             let node = reopen_path(file.as_raw_fd())?;
             let entry = self.entry(node, parent_inode, name)?;
-            let handle = self.open_handle(Opened::File {
+            let handle = self.handles.insert(Opened::File {
                 file: Mutex::new(file),
                 read: access != libc::O_WRONLY,
                 write: access != libc::O_RDONLY,
@@ -1328,27 +972,12 @@ impl FileSystem for PolicyFs {
         _flock_release: bool,
         _lock_owner: Option<u64>,
     ) -> io::Result<()> {
-        let mut table = self
-            .table
-            .lock()
-            .expect("the inode table is never poisoned");
-        table.handles.remove(&handle);
+        self.handles.remove(handle);
         Ok(())
     }
 
     fn statfs(&self, _ctx: &Context, _inode: u64) -> io::Result<statvfs64> {
-        let root = {
-            let table = self
-                .table
-                .lock()
-                .expect("the inode table is never poisoned");
-            table
-                .pinned
-                .values()
-                .next()
-                .cloned()
-                .ok_or_else(|| errno(libc::ENOENT))?
-        };
+        let root = self.inodes.any_root().ok_or_else(|| errno(libc::ENOENT))?;
         let mut st = std::mem::MaybeUninit::<statvfs64>::zeroed();
         // SAFETY: `fstatvfs64` fills the zeroed struct.
         cvt(unsafe { libc::fstatvfs64(root.as_raw_fd(), st.as_mut_ptr()) })?;
@@ -1362,13 +991,13 @@ impl FileSystem for PolicyFs {
         inode: u64,
         _flags: u32,
     ) -> io::Result<(Option<u64>, OpenOptions)> {
-        if let Some(entries) = self.synthetic_entries(inode) {
+        if let Some(entries) = self.inodes.synthetic_entries(inode) {
             return Ok((
-                Some(self.open_handle(Opened::Dir { entries })),
+                Some(self.handles.insert(Opened::Dir { entries })),
                 OpenOptions::empty(),
             ));
         }
-        let fd = self.node(inode)?;
+        let fd = self.inodes.resolve(inode)?;
         let path = self.path(&fd)?;
         let entries = self.decided(
             &path,
@@ -1408,7 +1037,7 @@ impl FileSystem for PolicyFs {
             },
         )?;
         Ok((
-            Some(self.open_handle(Opened::Dir { entries })),
+            Some(self.handles.insert(Opened::Dir { entries })),
             OpenOptions::empty(),
         ))
     }
@@ -1451,24 +1080,9 @@ impl FileSystem for PolicyFs {
     }
 
     fn releasedir(&self, _ctx: &Context, _inode: u64, _flags: u32, handle: u64) -> io::Result<()> {
-        let mut table = self
-            .table
-            .lock()
-            .expect("the inode table is never poisoned");
-        table.handles.remove(&handle);
+        self.handles.remove(handle);
         Ok(())
     }
-}
-
-fn forget_one(table: &mut Table, inode: u64, count: u64) {
-    if table.pinned.contains_key(&inode) {
-        return;
-    }
-    let Some(node) = table.nodes.get_mut(&inode) else {
-        return;
-    };
-    node.lookups = node.lookups.saturating_sub(count);
-    table.release(inode);
 }
 
 /// One path component the guest named, refused when it could leave its parent.
@@ -1653,15 +1267,16 @@ mod tests {
             .build()
             .expect("runtime");
         let fs = PolicyFs::open(exports, &spec, runtime).expect("serves");
-        let root = *fs
-            .table
-            .lock()
-            .unwrap()
-            .pinned
-            .keys()
-            .next()
-            .expect("one root");
         let real = real.display().to_string();
+        // The served root, looked up through the synthetic directories above it.
+        let ctx = Context::new();
+        let mut root = ROOT;
+        for part in real.split('/').filter(|part| !part.is_empty()) {
+            root = fs
+                .lookup(&ctx, root, &name(part))
+                .expect("on the mount path")
+                .inode;
+        }
         (dir, real, fs, root)
     }
 
@@ -1669,52 +1284,24 @@ mod tests {
         CString::new(s).unwrap()
     }
 
-    /// The nodes the table holds besides the served roots.
-    fn unpinned(fs: &PolicyFs) -> usize {
-        let table = fs.table.lock().unwrap();
-        table
-            .nodes
-            .keys()
-            .filter(|inode| !table.pinned.contains_key(inode))
-            .count()
-    }
-
     #[test]
-    fn a_request_keeps_its_descriptor_when_its_inode_is_forgotten() {
+    fn destroy_closes_every_handle_and_forgets_every_inode_but_the_roots() {
         let (_dir, real, fs, root) = served_dir();
         std::fs::create_dir(format!("{real}/d")).unwrap();
-        std::fs::write(format!("{real}/d/f"), "x").unwrap();
         let ctx = Context::new();
         let d = fs.lookup(&ctx, root, &name("d")).unwrap().inode;
-        // A request on `d` took its descriptor; then the guest forgets `d`.
-        let held = fs.node(d).unwrap();
-        fs.forget(&ctx, d, 1);
-        assert_eq!(unpinned(&fs), 0, "the forgotten node is gone");
-        assert!(
-            fstat(held.as_raw_fd()).is_ok(),
-            "the in-flight request's descriptor still works"
-        );
-        // That request now enters a child under the forgotten parent.
-        let child = openat(
-            held.as_raw_fd(),
-            &name("f"),
-            libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0,
-        )
-        .unwrap();
-        let f = fs.entry(child, d, &name("f")).unwrap().inode;
-        // Neither inode can be reached again: no walk runs through a forgotten parent.
-        assert_eq!(fs.node(d).unwrap_err().raw_os_error(), Some(libc::ESTALE));
-        assert_eq!(fs.node(f).unwrap_err().raw_os_error(), Some(libc::ESTALE));
+        let (Some(handle), _) = fs.opendir(&ctx, d, 0).unwrap() else {
+            panic!("a handle");
+        };
+        fs.destroy();
+        let listed = fs.readdir(&ctx, d, handle, 4096, 0, &mut |_| Ok(1));
+        assert_eq!(listed.unwrap_err().raw_os_error(), Some(libc::EBADF));
         assert_eq!(
-            fs.lookup(&ctx, d, &name("f")).unwrap_err().raw_os_error(),
+            fs.getattr(&ctx, d, None).unwrap_err().raw_os_error(),
             Some(libc::ESTALE)
         );
-        fs.forget(&ctx, f, 1);
-        assert_eq!(unpinned(&fs), 0);
-        // A forgotten directory is never cached again by a walk that started before the forget.
-        fs.table.lock().unwrap().cache(d, held);
-        assert!(fs.table.lock().unwrap().dir_fds.is_empty());
+        assert!(fs.getattr(&ctx, root, None).is_ok());
+        assert_eq!(fs.inodes.audit(), (0, 0));
     }
 
     #[test]
@@ -1787,27 +1374,9 @@ mod tests {
         for thread in threads {
             assert_eq!(thread.join().unwrap(), Vec::<i32>::new());
         }
-        // Every lookup was forgotten, so only the served root is left, with nothing pointing at
-        // a node the table no longer holds.
-        let table = fs.table.lock().unwrap();
-        assert_eq!(
-            table.nodes.len(),
-            table.pinned.len(),
-            "no node outlives its lookups"
-        );
-        assert!(
-            table
-                .by_key
-                .values()
-                .all(|inode| table.nodes.contains_key(inode))
-        );
-        assert!(
-            table
-                .dir_fds
-                .keys()
-                .all(|inode| table.nodes.contains_key(inode))
-        );
-        assert_eq!(table.lru.len(), table.dir_fds.len());
+        // Every lookup was forgotten, so only the served root is left, and the table agrees with
+        // itself.
+        assert_eq!(fs.inodes.audit().0, 0, "no node outlives its lookups");
         // Every file still exists exactly once.
         let count = |sub: &str| std::fs::read_dir(format!("{real}/{sub}")).unwrap().count();
         assert_eq!(count("a") + count("b"), 16);
