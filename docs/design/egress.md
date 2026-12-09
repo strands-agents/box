@@ -99,7 +99,10 @@ flowchart TD
    there, so the gateway never looks up a refused host.
 2. The gateway resolves the host once and pins the addresses it gets. It connects only to those
    addresses, so a DNS answer that changes later can't redirect the connection. An empty answer or a
-   resolver error fails the request.
+   resolver error fails the request with a 502. Policy permitted the host, so the failure is the
+   outcome of that permit: the history gets a `net:connect` response with no address and
+   `output.connected` false, and the decision record stays the permit, as for an address that
+   refuses the dial.
 3. Before it dials each pinned address, in order, the gateway decides `net:connect` again, with the
    address. A deny stops the request. The first permitted address that answers is the one the
    gateway uses, and it decides no later address.

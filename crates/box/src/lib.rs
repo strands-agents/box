@@ -55,7 +55,8 @@ pub struct RunOptions<'a> {
     pub events: Option<RunEventSender>,
 }
 
-/// Run the existing Box command with a configuration.
+/// Run the existing Box command with a configuration; the run raises the soft open-file limit of
+/// the calling process as far as the system allows and does not put it back.
 pub fn run(config: PathBuf, workload: Vec<OsString>, options: RunOptions<'_>) -> ExitCode {
     if let Some(found) = options.box_id.as_deref()
         && !record::config::valid_box_identity(found)

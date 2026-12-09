@@ -525,7 +525,8 @@ impl Boundary {
         let mut containment = ContainmentConfig::new().set_network(network)?;
         // A leaf may run a bundled JS/Node runtime that touches host services at
         // startup — `getifaddrs` (net.* sysctls + a routing socket) and `getpwuid` (identity
-        // resolution) — dying with no diagnostic without them. Grant those to a leaf.
+        // resolution) — dying with no diagnostic without them. On macOS the same grant also covers
+        // the two host sysctls Chromium reads at startup. Grant those to a leaf.
         if launch.runtime_reach == RuntimeReach::Leaf {
             containment = containment.allow_runtime_services();
         }

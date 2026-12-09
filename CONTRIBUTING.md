@@ -147,7 +147,11 @@ must not break.
 
 ## Preview the review queue
 
-The `Review queue` workflow checks open pull requests for a pending human review, a mergeable revision, and passing required checks. Changes to the collector or its workflows run a read-only preview. The preview logs ready pull request numbers. It does not send the report to an external service.
+Strandly explains the risk of a pull request in its review summary using the [repository risk criteria](.github/strands/pr-risk.md). The workflow applies `risk:low`, `risk:medium`, or `risk:high` from the assessment for the current commit. The publisher checks the review workflow’s log for the posted summary and the commit it reviewed. A missing or unverified rating leaves the commit unlabeled.
+
+The `Review queue` workflow lists pull requests that need human review. A pull request is ready when Strandly approves its current commit, required checks pass, GitHub finds no merge conflicts, and no human reviewer has an active change request or an unresolved blocking discussion. The snapshot lists other open pull requests with a reason and omits pull requests that already have the required human approval.
+
+To block one discussion without submitting a formal **Request changes** review, start an inline comment with `Blocking:`, `Blocker:`, or `[blocking]`. You can also use the repository review format, such as `**Important** (blocking):`, with any of its three severity levels. Resolve the discussion when the author addresses it. Ordinary comments can remain open.
 
 To run the same preview locally, sign in to the GitHub CLI with read access to this repository and run `python3 scripts/collect_review_queue.py /tmp/box-review-queue.json`.
 

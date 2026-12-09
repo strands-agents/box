@@ -99,6 +99,17 @@ each difference is one change to that sandbox's Seatbelt profile:
 | Loads what it builds | An `(allow file-map-executable ...)` over that sandbox's own writable grants, after the write cell's deny. |
 | Sees what exists across the home | `(allow file-test-existence ...)` and `(allow file-read-metadata ...)` over the operator home, then denies of both over the box directory and the credential stores. |
 | Reads startup network settings | `(allow sysctl-read (sysctl-name-prefix "net."))` and `(allow system-socket (socket-domain AF_ROUTE))`. |
+| Reads Chromium's startup host facts | `(allow sysctl-read (sysctl-name "kern.osproductversion") (sysctl-name "hw.memsize"))`. |
+
+Chromium's browser process stops at startup without the last row. It reads the macOS version and
+the physical memory size, and stops when either read fails. Both are public facts about the host.
+Chromium also publishes a Mach rendezvous service that its child processes look up. No profile
+grants that by default: the tool or MCP server that runs Chromium names its prefix in its
+[`mach` table](containment.md#mach-services-on-macos), and the docs there state what a register
+grant reaches. Playwright's headless shell was measured on macOS 27.0.1.
+`only_a_leaf_with_runtime_services_reads_chromiums_startup_sysctls`,
+`a_leaf_reads_chromiums_startup_sysctls_and_the_agent_does_not`, and
+`a_leaf_without_a_mach_table_publishes_no_chromium_name` hold the rules.
 
 Both profiles carry
 `(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo"))`, the account lookup a workload can need at startup.

@@ -155,7 +155,8 @@ are a small set, not one per cell.
   `secret.placement = "basic_auth"`, and the box adds `GIT_GITHUB` (`x-access-token:<token>`) to
   every request to `github.com`. A clone or fetch then reads the repository, and a push stops at
   GitHub's own 403. A cell that names a variable in `env_vars` is SKIP when it is unset, because the
-  box refuses a route whose variable is unset, and the runner hides each value in the cell's log.
+  box refuses a route whose variable is unset. Before it exits, the runner masks each value in every
+  file of its output folder and on the console (`test-corpus/scrub.py`).
 
 Three Box Core gaps stop or mislead several scripted cells. Each cell's `expect` records its
 result, and its `note` names the gap it hits.
