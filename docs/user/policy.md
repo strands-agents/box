@@ -219,7 +219,8 @@ when temporal {
   count. Pending exchanges do not count yet, so several requests can pass before earlier exchanges
   end. Those requests can make the total exceed the limit.
 - The `when` clause scopes the `forbid` to the one host, so a request to any other host is
-  unaffected. The same shape on `net:connect` limits connections rather than requests.
+  unaffected. The same shape on `net:connect` limits connections rather than requests. A
+  connect that failed counts too, so the limit holds against an agent that probes closed ports.
 - The agent receives a `403` whose body names the rule, as `[policy: github_rate_limit]`, and its
   description. [How a denial reads](#how-a-denial-reads) shows the form.
 
@@ -715,6 +716,18 @@ when temporal { formerly within 1h ( Box::Action::"mcp:call"::error{ input.serve
 
 ```text
 policy uses an unsupported clause: the forbid rule with no @id (rule 1): a temporal predicate names Box::Action::"mcp:call"::error; Box records every MCP outcome as `::response`, so the predicate cannot match; name `::response` instead
+```
+
+A connect always records `::response` as well, with `output.connected` set to `false` when the
+connect failed. A predicate on `net:connect::error` can't match:
+
+```text
+forbid (principal, action == Box::Action::"net:connect", resource)
+when temporal { formerly within 1h ( Box::Action::"net:connect"::error{ input.host: _ } ) };
+```
+
+```text
+policy uses an unsupported clause: the forbid rule with no @id (rule 1): a temporal predicate names Box::Action::"net:connect"::error; Box records every connect outcome as `::response`, so the predicate cannot match; name `::response{ output.connected: false }` for a connect that failed
 ```
 
 ### A literal that nothing can match
