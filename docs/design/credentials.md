@@ -172,10 +172,10 @@ Before either read, the credential preflight lists the caller's credentials once
 each named one exists with the kind its routes name. A telemetry target always signs, so it needs a
 `session_credentials` credential. A route with no `secret.type` warns with `B0214`.
 
-Three limits stay, each with a follow-up. `policy generate-schema` cannot read a credsd secret,
+Two limits stay, each with a follow-up. `policy generate-schema` cannot read a credsd secret,
 because its backend has no credsd source, so it refuses that server by name. A token route with no
 placeholder logs an advisory line on each request, as an `env://` route with `inject = "always"`
-does. With `basic_auth`, response redaction matches only the whole `user:password` credential.
+does.
 
 A credsd plugin, a `[secret-source]` table that runs `creds get`, could later replace the built-in
 token reader. Today a plugin reads text once, can't say which kind of credential it returned, and
@@ -245,8 +245,11 @@ flowchart TD
    request goes out only if policy permits it.
 5. The gateway refuses a compressed response to a credentialed request, because it can't scan one.
    For an `env://` route, it replaces each copy of the real secret in the headers and the body with
-   `[REDACTED]`. It scans body chunks before delivery, retaining a trailing window bounded by the
-   credential length across chunks.
+   `[REDACTED]`. With `basic_auth`, the secret reaches the server in more than one form, so the
+   gateway replaces three: the whole `user:password` pair, the base64 value it sent in
+   `Authorization: Basic`, and the password alone. A credsd token route is scanned the same way.
+   It scans body chunks before delivery, retaining a trailing window bounded by the credential
+   length across chunks.
 
 A refusal is an HTTP 403 with the header `x-strands-box-egress: refused`, and a body that says why.
 See [the error table](../user/egress.md#errors-and-exit-codes).

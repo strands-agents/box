@@ -69,7 +69,7 @@ signed route the call is accepted and changes nothing, because there is no injec
 |---|---|
 | `attach_with_redactor(req)` | The request edits and the optional response scrubber for this exchange. Returns `Ok(None)` if no route matches. |
 | `attach_for(req)` | The request edits alone. Refuses routes with rotating tokens. |
-| `redact_leaks(res)` | Edits for literal echoes of a fixed secret in a complete response. |
+| `redact_leaks(res)` | Edits for echoes of a fixed secret in a complete response. |
 | `response_redactor(destination)` | An owned scrubber for a fixed secret in a streamed response. |
 
 Use `attach_with_redactor` for expiring tokens. Keep the returned scrubber with the request
@@ -77,12 +77,14 @@ until its response completes. Looking up the destination again cannot identify w
 an earlier request sent. Neither destination-based response method handles rotating tokens.
 
 `ResponseRedactor` keeps credential material private and replaces exact secret occurrences with
-`[REDACTED]`. Use `redact_header()` for each header value and `push()` for each body chunk. Each
-`push()` returns bytes ready for delivery and retains a trailing window of up to one less than the
-credential's byte length, including any possible secret prefix. At clean completion, call `finish()`
-to release the tail; on failure, drop the scrubber. Matches can cross chunk boundaries. A small event
-can wait for more bytes or clean completion. Retained state depends on the credential size, not the
-total response size.
+`[REDACTED]`. Both response scrubs search for the literal secret. Under `InjectMode::BasicAuth`
+they then search for the base64 value sent in `Authorization: Basic`, and last for the password
+after the first `:`. Use `redact_header()` for each header value and `push()` for each body chunk.
+Each `push()` returns bytes ready for delivery and retains a trailing window of up to one less than
+the byte length of each form it searches for, including any possible secret prefix. At clean
+completion, call `finish()` to release the tail; on failure, drop the scrubber. Matches can cross
+chunk boundaries. A small event can wait for more bytes or clean completion. Retained state depends
+on the credential size, not the total response size.
 
 Both request methods select the binding, check the phantom and sign AWS requests. They refuse
 ambiguous opaque bindings, missing or incorrect phantoms on strict routes, and signed requests
