@@ -70,10 +70,13 @@ fi
 
 if ! git "${copy[@]}" push -q --atomic "$copy_url" "${refspecs[@]}" 2> "$work/push.err"; then
   cat "$work/push.err" >&2
-  if [[ $credential == GITHUB_TOKEN ]] && grep -qi 'workflow' "$work/push.err"; then
+  if [[ $credential == GITHUB_TOKEN ]] &&
+    grep -qi 'refusing to allow a GitHub App to create or update workflow' "$work/push.err"; then
     fail "$UPSTREAM_SYNC_SOURCE changed workflow files since the last sync, and GITHUB_TOKEN cannot push those. Add an UPSTREAM_SYNC_TOKEN secret with Contents and Workflows write on this repository."
   elif grep -qiE 'GH013|rule violation|protected branch' "$work/push.err"; then
-    fail "A ruleset or branch protection refused the push. Let the owner of $credential bypass it for main."
+    [[ $credential == GITHUB_TOKEN ]] &&
+      fail "A ruleset or branch protection refused the push. Add an UPSTREAM_SYNC_TOKEN secret whose owner can bypass it for main."
+    fail "A ruleset or branch protection refused the push. Let the owner of UPSTREAM_SYNC_TOKEN bypass it for main."
   fi
   fail "The push with $credential was refused."
 fi

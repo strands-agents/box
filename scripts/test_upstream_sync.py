@@ -18,12 +18,14 @@ def git(*args, cwd=None, env=None):
 
 
 class UpstreamSyncTest(unittest.TestCase):
+    copy_name = COPY
+
     def setUp(self):
         self.tmp = TemporaryDirectory()
         root = Path(self.tmp.name)
         self.server = root / 'server'
         self.source = self.server / f'{SOURCE}.git'
-        self.copy = self.server / f'{COPY}.git'
+        self.copy = self.server / f'{self.copy_name}.git'
         for bare in (self.source, self.copy):
             bare.mkdir(parents=True)
             git('init', '-q', '--bare', '-b', 'main', str(bare))
@@ -65,7 +67,7 @@ class UpstreamSyncTest(unittest.TestCase):
             'HOME': self.tmp.name,
             'GIT_CONFIG_NOSYSTEM': '1',
             'GITHUB_SERVER_URL': f'file://{self.server}',
-            'GITHUB_REPOSITORY': COPY,
+            'GITHUB_REPOSITORY': self.copy_name,
             'GITHUB_TOKEN': 'github-token',
             'UPSTREAM_SYNC_SOURCE': source,
         }
@@ -145,7 +147,7 @@ class UpstreamSyncTest(unittest.TestCase):
         self.assertEqual(self.copy_ref('main'), old)
 
     def test_refuses_to_sync_a_repository_with_itself(self):
-        result = self.run_sync(source=COPY.upper())
+        result = self.run_sync(source=self.copy_name.upper())
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('names this repository', result.stdout)
         self.assertEqual(self.copy_ref('main'), '')
@@ -174,7 +176,8 @@ class UpstreamSyncTest(unittest.TestCase):
         self.reject_pushes('GH013: Repository rule violations found for refs/heads/main.')
         result = self.run_sync()
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn('bypass it for main', result.stdout)
+        self.assertIn('Add an UPSTREAM_SYNC_TOKEN secret whose owner can bypass it', result.stdout)
+        self.assertNotIn('changed workflow files', result.stdout)
 
     def test_ruleset_refusal_with_a_token_names_that_token(self):
         self.reject_pushes('GH013: Repository rule violations found for refs/heads/main.')
@@ -216,6 +219,12 @@ class UpstreamSyncTest(unittest.TestCase):
         shutil.rmtree(self.copy)
         self.copy.mkdir(parents=True)
         git('init', '-q', '--bare', '-b', 'main', str(self.copy))
+
+
+class WorkflowNamedCopyTest(UpstreamSyncTest):
+    """A copy whose name contains "workflow" must not read every refusal as a workflow-file refusal."""
+
+    copy_name = 'someone/box-workflows'
 
 
 if __name__ == '__main__':
