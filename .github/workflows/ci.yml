@@ -112,6 +112,7 @@ jobs:
               - 'scripts/smoke_telemetry.py'
               - 'scripts/test_distribution.py'
               - 'scripts/test_macos_package.py'
+              - 'scripts/test_macos_release_cli.py'
             shared:
               - '.cargo/**'
               - 'Cargo.toml'

@@ -40,11 +40,13 @@ Apple, attaches the accepted notarization ticket, and records the final checksum
 
 A separate macOS runner validates the ticket, checks Gatekeeper's install decision, installs the
 package, and compares the installed files with the signed archive. It runs the installed CLI to
-create a profile and start a sandbox. A signed dry run retains the installer in `cli-release-bundle`.
+create a profile and start a sandbox. A signed dry run retains the installer as a downloadable
+workflow artifact for 30 days. Signing approval allows this download before publication approval.
 Publication includes it alongside the archives in `SHA256SUMS.txt` and the release attestations.
 
 To qualify offline installation under a specific Jamf policy, use a fresh Apple silicon Mac with
-that policy. On a second machine, download the installer and `SHA256SUMS.txt` from the same release.
+that policy. On a second machine, download the installer and `SHA256SUMS.txt` from the same
+release, or take both from the signed dry run's `box-release-bundle` artifact.
 Transfer them to the test Mac and preserve the download's quarantine attribute. Disconnect the Mac
 before its first assessment, install, or launch of this version. In the download directory, set
 `tag` to the release tag and run:
@@ -217,8 +219,8 @@ shares Box Core's identity.
 ## What a signed run does
 
 1. `Release Box` runs Box Core's tests (`rust-test-lint.yml`) and the CLI's tests
-   (`cli-test.yml`) on the release commit. `CLI release`, and so its `sign-macos`, starts only
-   after both pass.
+   (`cli-test.yml`) on the release commit. The installer tools and their upgrade tests come from
+   the commit that started the workflow. Signing starts after both test workflows pass.
 2. `build` compiles the three programs for `aarch64-apple-darwin` and packs them with `resources/`
    and `release.json`. It packs with `COPYFILE_DISABLE=1`, so macOS `tar` adds no `._` file for an
    extended attribute. `build` has no AWS credentials.

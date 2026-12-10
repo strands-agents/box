@@ -163,8 +163,9 @@ deploy the package through Jamf. The installer carries Apple's notarization tick
 check it offline. Your organization's software policy still applies.
 
 Run `/Library/Strands/Box/cli/box --version` to check the installed version. To use `box` by name,
-add `/Library/Strands/Box/cli` to your `PATH`. Deploy the next release's installer to the same Mac
-to upgrade. The package keeps user profiles in place.
+add `/Library/Strands/Box/cli` to your `PATH`. The installer leaves the command selected by Homebrew
+or `install.sh` in place. Deploy the next release's installer to upgrade. The `cli` link selects
+the new release's files. Profiles and run records stay in each user's home directory.
 
 ## Install with Homebrew
 
@@ -238,7 +239,8 @@ this terminal, so add `target/debug` to your `PATH` in your shell's startup file
 ## Uninstall
 
 For a managed `.pkg` installation, remove the Jamf deployment policy first if it reinstalls Box.
-As an administrator, remove `/Library/Strands/Box/cli` and run
+As an administrator, remove the `/Library/Strands/Box/cli` link and the package trees in
+`/Library/Strands/Box/cli-versions`. Run
 `sudo pkgutil --forget org.strandsagents.box.cli` to remove the installation receipt.
 Remove the directory from your `PATH` if you added it. Users keep their profiles and run records.
 

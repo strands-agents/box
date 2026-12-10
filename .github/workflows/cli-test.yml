@@ -2,8 +2,8 @@ name: "CLI: Test"
 
 # The CLI's test jobs: build, test, and lint on Linux, every macOS check in one job (the corpus's
 # launch checks included), and the macOS package. A reusable workflow (`workflow_call`): ci.yml calls
-# it, and the release workflow calls it to gate a release. Every job tests `ref`, or the commit that
-# triggered the caller (`github.sha`) when `ref` is empty.
+# it, and the release workflow calls it to gate a release. Product tests use `ref`, which defaults
+# to the triggering commit (`github.sha`). Installer tooling and its tests use `github.sha`.
 #
 # `suite` picks what runs:
 #   all     every job below.
@@ -263,7 +263,6 @@ jobs:
         run: |
           sh -n install.sh scripts/package_macos.sh
           python3 scripts/test_distribution.py
-          python3 scripts/test_macos_release_cli.py MacOSReleaseTests.test_installer_preserves_version_location_and_payload
 
       # Lint runs after the checks, so a lint failure does not skip them. Format runs on Linux only.
       - name: Clippy
@@ -396,6 +395,21 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
+      - name: Checkout installer tools from the workflow revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: scripts
+          persist-credentials: false
+
+      - name: Test managed installer upgrades
+        env:
+          BOX_TEST_INSTALLER_UPGRADE: "1"
+        run: |
+          python3 scripts/test_macos_release_cli.py \
+            MacOSReleaseTests.test_installer_preserves_version_location_and_payload \
+            MacOSReleaseTests.test_installer_upgrade_selects_only_the_new_payload
 
       - name: Download unsigned package
         uses: actions/download-artifact@v4

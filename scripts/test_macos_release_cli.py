@@ -515,8 +515,43 @@ class MacOSReleaseTests(unittest.TestCase):
         subprocess.run(["pkgutil", "--expand-full", installer, expanded], check=True)
         info = ElementTree.parse(expanded / "PackageInfo").getroot()
         self.assertEqual([info.get(key) for key in ("identifier", "version", "install-location")],
-                         ["org.strandsagents.box.cli", version, "/Library/Strands/Box/cli"])
-        subprocess.run(["diff", "-qr", stage, expanded / "Payload"], check=True)
+                         ["org.strandsagents.box.cli", version, "/Library/Strands/Box"])
+        active = expanded / "Payload/cli"
+        self.assertRegex(os.readlink(active), rf"^cli-versions/{re.escape(version)}-[0-9a-f]{{32}}$")
+        subprocess.run(["diff", "-qr", stage, active], check=True)
+
+    @unittest.skipUnless(sys.platform == "darwin" and os.environ.get("BOX_TEST_INSTALLER_UPGRADE") == "1",
+                         "requires a disposable macOS runner with passwordless sudo")
+    def test_installer_upgrade_selects_only_the_new_payload(self):
+        stage = self.root / "package"
+        active = Path("/Library/Strands/Box/cli")
+        self.assertFalse(os.path.lexists(active), f"existing managed installation at {active}")
+        stale = Path("resources/packs/removed/pack.toml")
+        (stage / stale).parent.mkdir(parents=True)
+        (stage / stale).write_text("retired pack\n")
+        program = stage / "box"
+        profiles = Path.home() / ".strands/box/profiles"
+        profiles.mkdir(parents=True, exist_ok=True)
+        profile_dir = tempfile.TemporaryDirectory(dir=profiles)
+        self.addCleanup(profile_dir.cleanup)
+        profile = Path(profile_dir.name) / "profile.toml"
+        profile.write_text("# Existing user profile\n")
+        previous_tree = None
+        for index, version in enumerate(("1.0.0", "2.0.0", "2.0.0")):
+            program.write_text(f"build {index}\n")
+            installer = self.root / f"build-{index}.pkg"
+            release.build_installer(stage, version, installer)
+            subprocess.run(["sudo", "-n", "/usr/sbin/installer", "-pkg", installer, "-target", "/"], check=True)
+            tree = active.readlink()
+            self.assertNotEqual(tree, previous_tree)
+            previous_tree = tree
+            subprocess.run(["diff", "-qr", stage, active], check=True)
+            self.assertEqual(profile.read_text(), "# Existing user profile\n")
+            if index == 0:
+                (stage / stale).unlink()
+                (stage / "second-build-only").write_text("retired on rebuild\n")
+            elif index == 1:
+                (stage / "second-build-only").unlink()
 
     def test_installer_requires_a_valid_staple_and_gatekeeper_approval(self):
         package = self.root / "signed.pkg"

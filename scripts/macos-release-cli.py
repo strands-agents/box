@@ -29,7 +29,7 @@ IDENTIFIERS = {
     "strands-box-contain-trampoline": APPLICATION,
 }
 BINARIES = tuple(IDENTIFIERS)
-INSTALL_LOCATION = "/Library/Strands/Box/cli"
+INSTALL_LOCATION = "/Library/Strands/Box"
 INSTALLER_ID = "org.strandsagents.box.cli"
 SIGNED = "EXECUTABLES_TO_SIGN"
 OBJECT_PREFIX = "box-release/boxy"
@@ -535,9 +535,16 @@ def stage_package(signed, kept, destination):
 
 def build_installer(package, version, output):
     require(re.fullmatch(VERSION, version), "Invalid installer version")
-    subprocess.run(["pkgbuild", "--root", str(package), "--install-location", INSTALL_LOCATION,
-                    "--identifier", INSTALLER_ID, "--version", version,
-                    "--ownership", "recommended", str(output)], check=True)
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        # Installer overlays directories during upgrades. Give each build its own tree,
+        # including when a signed dry run rebuilds the same release version.
+        tree = Path("cli-versions") / f"{version}-{uuid.uuid4().hex}"
+        shutil.copytree(package, root / tree)
+        (root / "cli").symlink_to(tree)
+        subprocess.run(["pkgbuild", "--root", str(root), "--install-location", INSTALL_LOCATION,
+                        "--identifier", INSTALLER_ID, "--version", version,
+                        "--ownership", "recommended", str(output)], check=True)
 
 
 def verify_installer_signature(installer, team):
