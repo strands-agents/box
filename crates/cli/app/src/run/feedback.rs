@@ -167,10 +167,23 @@ impl Launcher {
                     _ => byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase(),
                 })
         };
-        if let Ok(saved) = std::fs::read_to_string(&path)
-            && is_id(saved.trim())
-        {
-            return Ok(saved.trim().to_owned());
+        let saved = || {
+            let saved = std::fs::read_to_string(&path).ok()?;
+            is_id(saved.trim()).then(|| saved.trim().to_owned())
+        };
+        if let Some(saved) = saved() {
+            return Ok(saved);
+        }
+        create_real_directory(
+            &folder,
+            super::box_home_base(&self.host.home, &self.host.box_home),
+        )?;
+        // Each `box` that finds no whole ID waits here, so one of them makes it and the rest read it.
+        let held = std::fs::File::open(&folder)
+            .and_then(|held| held.lock().map(|()| held))
+            .map_err(|source| io_error("lock", &folder, source))?;
+        if let Some(saved) = saved() {
+            return Ok(saved);
         }
         let mut bytes = [0_u8; 16];
         let random = Path::new("/dev/urandom");
@@ -189,10 +202,6 @@ impl Launcher {
             &hex[16..20],
             &hex[20..]
         );
-        create_real_directory(
-            &folder,
-            super::box_home_base(&self.host.home, &self.host.box_home),
-        )?;
         let _ = std::fs::remove_file(&path);
         std::fs::OpenOptions::new()
             .write(true)
@@ -201,6 +210,7 @@ impl Launcher {
             .open(&path)
             .and_then(|mut file| file.write_all(format!("{id}\n").as_bytes()))
             .map_err(|source| io_error("write", &path, source))?;
+        drop(held);
         Ok(id)
     }
 

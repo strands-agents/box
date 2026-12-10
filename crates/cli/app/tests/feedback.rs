@@ -265,6 +265,40 @@ fn the_list_numbers_drafts_oldest_first_and_show_prints_what_would_be_sent() {
 }
 
 #[test]
+fn commands_that_start_together_on_a_new_installation_report_one_feedback_id() {
+    // The first commands of an installation race to make the ID, so several rounds start a dozen.
+    for round in 0..10 {
+        let home = Home::with(&["first"]);
+        let children: Vec<_> = (0..12)
+            .map(|_| {
+                home.command(&["show", "1"])
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        let mut ids: Vec<String> = children
+            .into_iter()
+            .map(|child| {
+                let (ok, shown, error) = output(child.wait_with_output().unwrap());
+                assert!(ok, "round {round}: {error}");
+                let body: Value = serde_json::from_str(printed_body(&shown)).unwrap();
+                body["resource"]["service.instance.id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        let saved = home.drafts().with_file_name("id");
+        ids.push(std::fs::read_to_string(saved).unwrap().trim().to_owned());
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), 1, "round {round}: {ids:?}");
+    }
+}
+
+#[test]
 fn the_list_groups_drafts_by_run_and_every_command_uses_its_numbers() {
     let home = Home::with(&["first", "second", "third"]);
     // The first and third drafts are from one run, and the second is from a later one.
