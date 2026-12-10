@@ -1,0 +1,225 @@
+# POC: every HTTP(S) client in the agent VM works, and the gateway mediates each one
+
+Part 2 of [REPORT-egress-broker.md](REPORT-egress-broker.md). Part 1 gave programs that ignore the
+proxy variables a way out through the gateway. Its open gaps are treated here as blockers for
+HTTP(S).
+
+**Question.** Can every HTTP and HTTPS client in the agent VM work, with the gateway mediating
+each request (policy, credentials, decision log)? Clients that pin certificates are exempt. Raw
+non-HTTP TCP, such as ssh, may pass unmediated when policy allows the destination.
+
+**Answer.** Yes, for every client run except busybox's built-in TLS. Each client ran from an empty
+environment, with no proxy variables and no CA variables, as a tool:
+
+- curl, GNU wget (wget2), Python `requests` and `urllib`, Node `fetch` and `https.get`;
+- a static Go `net/http` binary, Java's `HttpClient`;
+- `git clone` over HTTPS, `pip install`, `npm install`;
+- the fetch MCP server with its default SSRF guard.
+
+Each request is an `http:request` decision with its hostname and path in Box's decision log.
+Plain `http://` is mediated per request as well. ssh to github.com:22 passes as raw TCP on a
+`net:connect` decision. Denied destinations reset the connection in 20 to 40 ms.
+
+Five changes got there:
+
+- **Real DNS.** Names now resolve in the trusted VM. The agent VM's resolver forwards each query
+  and returns the real answer, so there are no synthetic addresses.
+- **Naming.** The broker names each connection from the program's first bytes: the TLS SNI, else
+  the HTTP `Host`, else the name the resolver answered, else the IP.
+- **The gateway.** It serves a CONNECT tunnel by what the tunnel carries: TLS, plaintext HTTP/1,
+  or raw bytes. This is the one Box change.
+- **Trust.** Box's CA joins p11-kit's anchors and Java's trust store, on top of part 1's bundles.
+- **The helper.** It answers `getpeername` with the address the program connected to, and can run
+  tools as their own non-root uid.
+
+busybox `wget https://` still fails, for a reason outside Box. Its stall had a cause the gateway
+could fix: busybox reads one handshake message per TLS record. With that fixed, busybox's
+AES-GCM records fail the MAC check at the server. They fail against OpenSSL too, and rustls
+offers busybox no other cipher.
+
+## What changed
+
+| Piece | Where | What it does |
+|---|---|---|
+| DNS endpoint | `policy-vm/policy-init.sh`, `host/pair-run.sh` | vsock port 1030 in the trusted VM, bridged by `socat` to that VM's resolver as DNS over TCP. Resolution happens there, never in the agent VM |
+| Resolver | `netbroker.rs` (`answer_query`, `forward`) | 127.0.0.53 forwards each standard query, one length-prefixed query per vsock stream. It returns the reply verbatim and maps each A and AAAA address in it to the queried name. A reply whose ID doesn't match → SERVFAIL. A UDP reply over 512 bytes (or the query's EDNS size) gets the TC bit, so the client retries over TCP. `localhost` is answered locally |
+| Connect | `on_connect`, `connect_to_relay`, `tunnel` | Every outside TCP connect returns 0 at once: the socket connects to a one-shot loopback relay (`::1` for a v6-only socket). A thread then peeks up to 16 KiB for 300 ms. The tunnel's name is the ClientHello's SNI, else the request's `Host`, else the resolver's name for the address (`dns`), else the IP literal. The broker sends `CONNECT name:port`, then the peeked bytes. A refusal or a failure resets the program's connection (`SO_LINGER` 0) |
+| `getpeername` | `on_getpeername` (filter: notify) | On a relayed socket, writes the program's own copy of the address it connected to, with the length rules of the call. Other sockets continue |
+| Gateway tunnel | `crates/egress-gateway/src/proxy/server.rs` (`serve_tunnel`, `sniff`, `classify_tunnel`, `Replay`) | After the CONNECT ack the gateway reads the first bytes, or notices that the upstream spoke first. TLS (`0x16`) takes today's MITM path. An HTTP/1 request line, any method, is mediated per request: `l7::forward_tunneled_plain` binds `Host` to the CONNECT authority (port 80 when omitted), then runs the plain-HTTP legs (policy, credentials, decision log). HTTP/2 prior knowledge is refused. Anything else, a server that speaks first, or an empty first read is relayed raw, with an audit record. A partial request line at the deadline goes to the HTTP parser, never raw |
+| TLS records | `server.rs` (`OneMessagePerRecord`) | Splits each plaintext handshake record the gateway sends into one record per handshake message, until the first record of another type |
+| Trust stores | `agent-vm/image-init.sh`, `host/pair-run.sh` | Added to part 1's PEM bundles: a copy of the p11-kit anchors directory with Box's CA, bound over `/etc/pki/ca-trust/source/anchors` (GnuTLS and NSS); a PKCS12 store holding Box's CA alone, bound over each JDK `cacerts`. The PKCS12 store's certificate bag is unencrypted, because the JDK opens it with no password. The host builds the store with `openssl pkcs12 -jdktrust`; Box would write it beside `cert.pem` |
+| Tool uid | `exec-helper/src/main.rs` (`--tool-uid`, `become_tool_user`), `image-init.sh` (`TOOL_UID`) | After the broker filter goes in, the tool's process becomes uid N, sets `no_new_privs`, and keeps `CAP_CHOWN`, `CAP_DAC_OVERRIDE` and `CAP_FOWNER` as ambient capabilities and nothing else. The helper adds `safe.directory=*` through `GIT_CONFIG_*`. The init adds a passwd entry and gives the tool caches to that uid. Opt-in (`TOOL_UID=1001`) |
+| Image | `workload/image/Dockerfile` | Adds Java 25 (headless), GNU wget (wget2), openssh-clients and python3-requests |
+| Tests | `workload/net-matrix.sh` (run as a bash tool), `workload/net/` (Go, Java, Node and Python clients), `wl-net.sh`, `policy-net.dw`, `box-net.toml`; probe `tcp`/`connbench`/`httpbench` send a `HEAD`; the race probe reads the kernel's peer from `/proc/net/tcp` | The matrix below. `box-mcp-private.toml` is gone: the default guard works |
+
+Box's gateway crate passes its gates: build, test and clippy `--all-targets` with
+`--all-features`, fmt, the `--no-default-features` build, and rustdoc with `-D warnings`. The
+`--no-default-features` build still has its two existing `PROXY_FAILURE_VALUE` warnings, in
+files this change doesn't touch. There are 15 new tests:
+
+- in `server.rs`: tunnel classification, partial request lines, `Replay`, server-first and
+  deadline sniffs, and three record-split cases;
+- in `effect_interception.rs`: mediated plaintext, a policy denial, an unbound `Host`, raw relays
+  (client-first and server-first), and HTTP/2 refused;
+- in `l7.rs`: binding a tunneled plaintext `Host` to port 80.
+
+`end_to_end.rs`'s plaintext test is rewritten. It used to require a plaintext tunnel to fail, and
+now requires the request to complete only through per-request mediation, with an unbound `Host`
+refused. The helper is clean with 0 warnings (native: build, test, clippy, fmt), and it has 17
+tests.
+
+## Results
+
+Runs `n2d` (tools as root) and `n2d-uid` (`TOOL_UID=1001`) on the test host. Each client ran
+under `env -i PATH=/usr/bin:/bin HOME=…` inside one bash tool, so the broker was its only way out.
+The two runs had the same outcomes.
+
+### The matrix
+
+| Client | https://… | http://… | In Box's decision log (`http:request`, with host and path) |
+|---|---|---|---|
+| curl | 200 | 200 | yes |
+| GNU wget (wget2, GnuTLS) | exit 0 | exit 0 | yes |
+| busybox wget (built-in TLS) | **fails**: bad record MAC (below) | 200 | http: yes |
+| Python `requests` (session ignoring the environment) | 200; its CA path is the system bundle | — | yes |
+| Python `urllib` (no proxy handler) | 200 | — | yes |
+| Node 22 `fetch` and `https.get` | 200, 200 | — | yes |
+| Go `net/http`, static, `Proxy: nil` | 200; the issuer is Box's CA | 200 | yes |
+| Java 25 `HttpClient`, `NO_PROXY` | 200 | 200 | yes |
+| `git clone --depth 1` (github.com) | exit 0 | — | `info/refs`, `git-upload-pack` |
+| `pip install six` (pypi.org, files.pythonhosted.org) | exit 0 | — | `simple/six/`, the wheel |
+| `npm install is-number` (registry.npmjs.org) | exit 0 | — | the packument, the tarball |
+| fetch MCP server, default guard (`wl-mcp.sh`) | example.com fetched; example.org refused | — | yes |
+
+| Raw TCP, not mediated | Result | Named by |
+|---|---|---|
+| `ssh -T git@github.com` | `Permission denied (publickey)`: the SSH handshake completed | `dns` (the client sends its banner first) |
+| bash `/dev/tcp/github.com/22`, which reads only | the server's banner | `dns`, after 300 ms with no bytes; the gateway saw the upstream speak first |
+
+| Refused | Result |
+|---|---|
+| curl `https://example.org/`, `http://example.org/`, `https://93.184.215.14/`, IMDS | connection reset, 23–40 ms; `net:connect` deny in the log |
+| Go and Node to example.org; ssh to example.org:22 | reset (Go 22 ms) |
+| As the agent: the same set, plus `[2606:4700::1111]:443`, mapped IMDS, port 8443 | reset; the sandbox probe saw ECONNRESET 1–11 ms after connect |
+
+**Naming worked as designed.** The broker named every connection in the runs:
+
+- TLS connections by SNI;
+- HTTP by `Host`;
+- ssh and the bare reader by the resolver's name;
+- the agent's IP literals by IP.
+
+The decision log of `n2c` holds, for example:
+
+- 1,218 `net:connect example.com:443` and 306 `example.com:80`;
+- `github.com:443` and `:22`, `pypi.org`, `files.pythonhosted.org`, `registry.npmjs.org`;
+- `http:request` for every path above.
+
+**getpeername.** Python's socket reports `('2606:4700:10::6814:179a', 443)`, with
+`sockname ('::ffff:127.0.0.1', …)`. curl's `remote_ip` is the real address.
+
+**Tools as uid 1001.** The matrix passed unchanged. Its tools ran as `uid=1001(boxtool)`, with
+`CapEff` and `CapAmb` `0xb`. As root, the same tool had `CapEff 0x1ffffffffff`. In the uid 1001 run
+the helper-pid probe failed to find the helper (a `comm` typo, now fixed, not re-run). So the
+claim that the tool can't signal or trace the helper rests on uid semantics, not a run: a uid
+without `CAP_KILL` or `CAP_SYS_PTRACE` can do neither to a root process.
+
+### busybox `wget https://`: two causes
+
+1. **The stall (fixed).** busybox's TLS reads one handshake message per TLS record. rustls packs
+   the TLS 1.2 server flight (ServerHello, Certificate, ServerKeyExchange, ServerHelloDone) into
+   one record. busybox parsed the ServerHello and waited for a record that never came.
+   `OneMessagePerRecord` splits the flight. After that change busybox gets through the handshake
+   in 73 ms, where before it timed out at 15 s.
+2. **Bad record MAC (not fixable in the gateway).** busybox offers CBC suites and one AEAD,
+   `ECDHE-ECDSA-AES128-GCM-SHA256`. rustls implements no CBC, so it picks GCM, and the gateway's
+   alert follows. On the host, the same busybox (1.38.0) against `openssl s_server`:
+   - default ciphers (OpenSSL picks CBC): works;
+   - forced to that GCM suite: fails with `TLS error from peer (alert code 20): bad MAC`.
+
+   So busybox's GCM is broken here, independent of Box. busybox works for `http://`, and with
+   OpenSSL's CBC.
+
+### Latency
+
+| Path | mean | p50 | p99 |
+|---|---|---|---|
+| connect + `HEAD http://example.com/` through the broker (sandbox), 100 runs | 19.0 ms | 18.2 ms | 78 ms |
+| the same request through the proxy port (absolute form), sandbox / no filter | 20.0 / 18.4 ms | 17.6 / 17.6 ms | 209 / 90 ms |
+| `CONNECT example.com:443` through the proxy port, 300 runs | 7.37 ms | 7.28 ms | 11.5 ms |
+| loopback connect, broker / no filter | 168 µs / — | 156 µs / 6 µs | 378 µs / 43 µs |
+
+A broker connection to a TLS or HTTP server costs what the proxy path costs. The peek adds no
+wait for a client that sends first. A program whose server speaks first waits 300 ms at the
+broker before its tunnel opens.
+
+### Bypass probes (uid 1000 in the sandbox)
+
+| Probe | Result |
+|---|---|
+| 300 connects flipping between 1.1.1.1:443 and the proxy port | 142 through a broker relay, 133 to the loopback address, 25 ECONNREFUSED, **0 to any outside address**. The kernel's peer is read from `/proc/net/tcp`, because `getpeername` is now the broker's answer. Torn addresses (1.1.1.1:<proxy port>) were named by IP and denied at the gateway |
+| 300 `sendto`s flipping between 8.8.8.8:53 and a loopback receiver | 145 EACCES, 155 sent, 124 received, `InAddrErrors`/`OutNoRoutes` 0. The same pattern as part 1 |
+| Socket options, raw and packet sockets, Fast Open, vsock, `io_uring` | refused, unchanged |
+
+### Regressions
+
+| Run | Result |
+|---|---|
+| `wl-sandbox.sh` (`nb2-probe`) | the same outcomes as `nb-probe`, line for line, apart from the image digest and two new init lines (the trust stores) |
+| `wl-smoke.sh` (`nb2-smoke`) | 11/11, jest 167, 53 s |
+| `wl-mcp.sh` with the default `box-image.toml` (`nb2-mcp`) | example.com fetched, raw too; example.org refused ("connection issue"). The default guard passes, because example.com now resolves to its public addresses |
+| Claude session (`nb2-claude`) | box exit 0, 39 turns, $0.59, 186 s; both edits committed, jest 169. 127 `net:connect` and 127 `http:request` permits, one `net:connect` deny (`bedrock.us-west-2.amazonaws.com:443`, no permit), no broker refusals. Its 5 tool errors are shell quoting and a missing Glob tool, none network |
+| `wl-smoke.sh` with `TOOL_UID=1001` (`nb2-smoke-uid`) | 11/11, jest 167 |
+
+## Reproduce
+
+On the test host, with part 1's setup:
+
+1. Rebuild Box from this branch and install it in the trusted rootfs.
+2. Rebuild the image:
+   `host/oci-rootfs.sh localhost/box-workload:poc ~/wl/box-image.toml workload workload/image/Dockerfile`.
+3. Build the helper (musl). Then run `host/box-layer.sh`, and `host/oci-poc-share.sh`, which
+   builds `gofetch` when Go is installed. Copy `box-net.toml` and `policy-net.dw` to `~/wl/`, and
+   `pair-run.sh` to `~`.
+4. `IMAGE_MANIFEST_FOR=~/wl/box-net.toml WL_TOML=~/wl/box-net.toml WL_POLICY=~/wl/policy-net.dw
+   oci-wl.sh n2d /usr/bin/bash /poc/wl-net.sh`. Add `TOOL_UID=1001` for non-root tools.
+5. Regressions as in part 1, without `box-mcp-private.toml`.
+
+## Open gaps
+
+- **DNS is a channel past policy.** The trusted VM resolves every name the agent VM asks for. A
+  workload can carry data out in query labels, which the gateway's decide-before-resolve rule
+  exists to prevent. The fix is for Box to serve the endpoint and decide each name with the
+  gateway's `Resolve` effect before resolving it. Not built.
+- **A raw relay rests on `net:connect` alone.** A host permitted for HTTP with path rules can
+  also be reached raw, with no `http:request`, if its server speaks first. Today's HTTPS servers
+  don't, but a hostile permitted host can. Production needs its own decision for a raw tunnel
+  (a separate action, or `http_visibility: false` honored by policy). The gateway's
+  `decisions.md` entry says Box has no opaque tunnel; this prototype adds one, so that entry would
+  need re-deciding.
+- **busybox `wget https://`** fails on its own AES-GCM (above). A client offering only CBC
+  suites can't reach the gateway at all, because rustls has none.
+- **Denials surface late.** A denied connect succeeds, then resets on first I/O. Programs report
+  "connection reset", not "permission denied". The broker can't know the name before the program
+  sends, so it can't refuse at `connect`.
+- **Server-first protocols wait 300 ms** at the broker, then the gateway waits for the first byte
+  from either side. A client-first protocol that sends after 300 ms is named by the resolver's map
+  or by IP, never by SNI.
+- **The resolver's map is a hint, not authority.** Shared CDN addresses map to whichever name was
+  asked last. That only matters for connections with no SNI and no `Host`; those are raw TCP, and
+  the gateway decides and dials the name, not the address.
+- **Tools as their own uid are opt-in.** The matrix and `wl-smoke.sh` pass with `TOOL_UID=1001`.
+  In `n2e-uid`, `kill -0` on the exec helper and a read of its `/proc/<pid>/environ` are both
+  refused; in `n2e`, as root, both are allowed. The environ read fails despite
+  `CAP_DAC_OVERRIDE`, because `/proc/<pid>/environ` checks ptrace access, not file modes.
+  `CAP_DAC_OVERRIDE` still lets a tool write root-owned files in the VM, such as the trust copies
+  in `/run/box/ca`. Those only affect programs in the VM, since the gateway verifies upstream
+  certificates itself.
+- **Trust stores are distro-specific.** The paths are Fedora's and Debian's: PEM bundles,
+  OpenSSL's default file, p11-kit anchors, and the JDK `cacerts`. Java trusts only Box's CA, which
+  is enough because every TLS connection ends at the gateway. Not run: Alpine, or a JDK outside
+  `/usr/lib/jvm`.
+- **Not run:** WebSocket over plaintext in a tunnel (refused, untested); `getpeername` before the
+  relay connects; a Postgres client to a real server; the musl build of the helper's clippy and
+  tests (only its release build); and a certificate-pinning client.
+- **The init still writes mount points into the unpacked image root** (part 1).

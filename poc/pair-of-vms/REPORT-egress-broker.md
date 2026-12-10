@@ -1,5 +1,8 @@
 # POC: programs that ignore the proxy variables still leave only through Box's gateway
 
+[Part 2](REPORT-egress-broker-2.md) closes this report's HTTP(S) gaps: real DNS, plain HTTP, busybox's
+stall, trust stores, `getpeername`, and tools as their own uid.
+
 **Question.** The agent VM has no NIC. A program that ignores `HTTPS_PROXY` gets "network
 unreachable". Can such programs, and the agent itself, reach the network while every connection
 still goes through Box's egress gateway and its policy? Does traffic that uses the proxy keep
