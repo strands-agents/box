@@ -290,9 +290,11 @@ also refuses a grant on the system manager's sockets, `/run/systemd/private` and
 `/run/dbus/system_bus_socket`. A grant on another program's socket, such as Docker's, lets the
 workload ask that program to start processes outside the cap.
 
-In a container, leave both keys unset and cap the container instead, with its platform's own limits,
-such as a pod's `resources.limits` or the container runtime's memory and process limits. A container
-usually mounts the cgroup file system read-only, so a box with a cap refuses to start there.
+In a container, leave both keys unset and cap the container instead, with its platform's own limits.
+On Kubernetes, `resources.limits.memory` on the pod caps memory, and the kubelet's `podPidsLimit`
+caps processes for every pod on the node, because a pod can't set its own process limit. With Docker
+or Podman, use `--memory` and `--pids-limit`. A container usually mounts the cgroup file system
+read-only, so a box with a cap refuses to start there.
 
 On macOS, either key refuses the box at load, because macOS can't cap a whole process tree. A box
 that sets either key stores its record at version 45, and an older build refuses it.
