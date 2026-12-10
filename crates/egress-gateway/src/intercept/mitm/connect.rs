@@ -4,6 +4,8 @@ use std::net::IpAddr;
 
 use crate::capability::{is_bindable_host, normalize_host};
 
+use super::SharedState;
+
 /// A parsed CONNECT request: the target `host` and `port`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ConnectRequest {
@@ -157,23 +159,25 @@ impl Uninvited {
 /// The proof that a caller passed the caller check, which only [`check_caller`] makes.
 pub(crate) struct Invited(());
 
-/// The proof that a caller that presents `observed` in `Proxy-Authorization` passes, or why the
-/// gateway challenges it.
+/// The proof that a caller that presents `observed` in `Proxy-Authorization` passes the caller
+/// check of `state`'s own configuration, or why the gateway challenges it.
 pub(crate) fn check_caller(
-    expected: Option<&str>,
+    state: &SharedState,
     observed: Option<&str>,
 ) -> Result<Invited, Uninvited> {
-    let Some(expected) = expected else {
-        return Ok(Invited(()));
-    };
-    let Some(observed) = observed else {
-        return Err(Uninvited::NoCredentials);
-    };
-    if same_bytes(presented_credentials(observed), expected) {
-        Ok(Invited(()))
-    } else {
-        Err(Uninvited::OtherCredentials)
+    match uninvited(state.config.expected_token.as_deref(), observed) {
+        None => Ok(Invited(())),
+        Some(refusal) => Err(refusal),
     }
+}
+
+/// Why a caller that presents `observed` does not pass with `expected`, or `None` when it passes.
+fn uninvited(expected: Option<&str>, observed: Option<&str>) -> Option<Uninvited> {
+    let expected = expected?;
+    let Some(observed) = observed else {
+        return Some(Uninvited::NoCredentials);
+    };
+    (!same_bytes(presented_credentials(observed), expected)).then_some(Uninvited::OtherCredentials)
 }
 
 /// Why no caller could present `expected` and pass, or why any caller would, or `None` for a token
@@ -422,9 +426,7 @@ mod tests {
         ];
         let decided: Vec<_> = cases
             .iter()
-            .map(|&(expected, observed, _)| {
-                (expected, observed, check_caller(expected, observed).err())
-            })
+            .map(|&(expected, observed, _)| (expected, observed, uninvited(expected, observed)))
             .collect();
         assert_eq!(decided, cases);
 
@@ -473,9 +475,9 @@ mod tests {
             );
             // A token with no fault is one that a caller can present and pass with.
             if fault.is_none() {
-                assert_eq!(check_caller(Some(expected), Some(expected)).err(), None);
+                assert_eq!(uninvited(Some(expected), Some(expected)), None);
                 let with_scheme = format!("Basic {expected}");
-                assert_eq!(check_caller(Some(expected), Some(&with_scheme)).err(), None);
+                assert_eq!(uninvited(Some(expected), Some(&with_scheme)), None);
             }
         }
     }

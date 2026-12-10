@@ -78,7 +78,7 @@ async fn first_request(
         .headers()
         .get(PROXY_AUTHORIZATION)
         .map(|value| value.to_str().map_or("", str::trim));
-    let caller = connect::check_caller(state.config.expected_token.as_deref(), presented);
+    let caller = connect::check_caller(state, presented);
     if request.method() == Method::CONNECT {
         let Some((host, port)) = request
             .uri()

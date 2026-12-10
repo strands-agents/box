@@ -710,9 +710,10 @@ mod tests {
         }
     }
 
-    /// The proof of a caller check with no expected token, for a test that dials directly.
-    fn invited() -> Invited {
-        crate::intercept::mitm::connect::check_caller(None, None).expect("no token is expected")
+    /// The proof of `shared`'s own caller check, which expects no token, for a test that dials
+    /// directly.
+    fn invited(shared: &SharedState) -> Invited {
+        crate::intercept::mitm::connect::check_caller(shared, None).expect("no token is expected")
     }
 
     /// A resolver answer of two addresses, one the authority permits and one it refuses, against
@@ -1029,7 +1030,7 @@ mod tests {
             &shared,
             &connect_to("api.github.com", 443),
             &correlation,
-            invited(),
+            invited(&shared),
         )
         .ok()
         .expect("the backend address connects");
@@ -1084,7 +1085,7 @@ mod tests {
             &shared,
             &connect_to("api.github.com", 443),
             &RequestId::new("t"),
-            invited(),
+            invited(&shared),
         );
         assert!(
             matches!(result, Err(OpenUpstreamError::Denied(_))),
@@ -1118,7 +1119,7 @@ mod tests {
             &shared,
             &connect_to("api.github.com", 443),
             &RequestId::new("t"),
-            invited(),
+            invited(&shared),
         );
         assert!(
             matches!(result, Err(OpenUpstreamError::Failed)),
@@ -1165,7 +1166,7 @@ mod tests {
             &shared,
             &connect_to("no-such-host.invalid", 443),
             &RequestId::new("t"),
-            invited(),
+            invited(&shared),
         );
 
         assert!(
@@ -1215,7 +1216,7 @@ mod tests {
             &shared,
             &connect_to("api.github.com", 8443),
             &RequestId::new("t"),
-            invited(),
+            invited(&shared),
         );
         assert!(
             matches!(result, Err(OpenUpstreamError::Denied(_))),
@@ -1251,7 +1252,7 @@ mod tests {
                 &shared,
                 &connect_to("api.github.com", 443),
                 &RequestId::new("t"),
-                invited(),
+                invited(&shared),
             );
             assert!(
                 matches!(result, Err(OpenUpstreamError::Denied(_))),
@@ -1286,7 +1287,7 @@ mod tests {
             &shared,
             &connect_to(&ip.to_string(), port),
             &correlation,
-            invited(),
+            invited(&shared),
         )
         .ok()
         .expect("the destination connects directly");
