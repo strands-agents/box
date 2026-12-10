@@ -679,13 +679,17 @@ impl Launcher {
     }
 
     /// The folder an agent drafts its reports in: `box-feedback` in the temporary folder that the
-    /// run's `box.toml` at `config` gives the agent, when that folder is in the profile's storage.
+    /// run's `box.toml` at `config` gives the agent, when that folder is in the storage of the
+    /// profile that the run's folder records.
     fn feedback_inbox(&self, config: &Path) -> Option<PathBuf> {
+        let record = std::fs::read_to_string(config.with_file_name(super::PROFILE_RECORD)).ok()?;
+        let profile = super::profile_of(&record)?;
         let config: toml::Value = toml::from_str(&std::fs::read_to_string(config).ok()?).ok()?;
         let temporary = Path::new(config.get("agent")?.get("env")?.get("TMPDIR")?.as_str()?);
         // The real path is judged and then used, so `..` or a link in the spelling changes nothing.
         let temporary = std::fs::canonicalize(temporary).ok()?;
-        let storage = std::fs::canonicalize(self.host.box_home.join("storage")).ok()?;
+        // Storage holds every profile's folder, and another profile's reports are not this run's.
+        let storage = std::fs::canonicalize(self.storage_folder(profile)).ok()?;
         temporary
             .starts_with(storage)
             .then(|| temporary.join("box-feedback"))

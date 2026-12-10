@@ -35,11 +35,12 @@ use its file tool.
 ## What `box run` does with the folder
 
 `feedback_inbox` reads the agent's `TMPDIR` from the run's `box.toml`, and `feedback_notice` runs
-when the run ends, whatever its exit status. Only a `TMPDIR` whose real path is in the profile's
-storage counts, and that real path is the one opened, so `..` or a link in the spelling changes
-nothing. A
-profile can point `TMPDIR` at the project, and a project can hold a folder named `box-feedback`
-that `box` must not empty.
+when the run ends, whatever its exit status. Only a `TMPDIR` whose real path is in the storage of
+the run's own profile counts, and that real path is the one opened, so `..` or a link in the
+spelling changes nothing. The profile is the one in the `profile-name` record beside the run's
+`box.toml`. A
+profile can point `TMPDIR` at the project or at another profile's storage, and a project can hold
+a folder named `box-feedback` that `box` must not empty.
 
 The agent owns the folder, so `ingest` in `strands-box-cli-feedback` trusts nothing in it. It opens
 the folder without following a link and leaves a folder that is a link alone: an agent could

@@ -1493,6 +1493,41 @@ fn a_temporary_folder_spelled_out_of_storage_is_not_the_agents_inbox() {
 }
 
 #[test]
+fn a_temporary_folder_in_another_profiles_storage_is_not_the_agents_inbox() {
+    let scene = Scene::new();
+    let inbox = feedback_probe(&scene);
+    std::fs::write(inbox.join("report.json"), FEEDBACK_REPORT).expect("a file");
+    // A second profile, with storage of its own, names the first profile's temporary folder.
+    let text = PROBE.replace(
+        r#"env.TMPDIR = "${{ workspace }}""#,
+        &format!(
+            r#"env.TMPDIR = "{}""#,
+            inbox.parent().expect("a folder").display()
+        ),
+    );
+    scene.profile(
+        "sibling",
+        &format!("{text}\n[storage]\ndirectories = [\"tmp\"]\n"),
+        PROBE_POLICY,
+    );
+    let output = scene
+        .command(&scene.workspace(), "sibling", &["-c", "true"])
+        .output()
+        .expect("box runs");
+    succeeded(&output);
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("feedback"));
+    assert!(
+        scene.home().join(".strands/box/storage/sibling").is_dir(),
+        "the second profile has storage"
+    );
+    assert!(
+        inbox.join("report.json").is_file(),
+        "the other profile's report stays"
+    );
+    assert!(feedback_drafts(&scene).is_empty(), "nothing was copied");
+}
+
+#[test]
 fn a_feedback_folder_in_the_project_is_not_the_agents_inbox() {
     let scene = Scene::new();
     // The probe's temporary folder is its workspace. A project can hold a folder of this name.
