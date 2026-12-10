@@ -645,7 +645,7 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/signing-venv"
           "$RUNNER_TEMP/signing-venv/bin/pip" install boto3==1.42.61 requests==2.32.5
       - name: Obtain temporary signing credentials
-        uses: aws-actions/configure-aws-credentials@cabfdba3510de1431bac9dba27511d97497fc100 # v5
+        uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5
         with:
           role-to-assume: ${{ vars.CD_SIGNER_CALLER_ROLE }}
           aws-region: ${{ vars.CD_SIGNER_REGION }}
