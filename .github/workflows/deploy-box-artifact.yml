@@ -377,7 +377,7 @@ jobs:
         run: rustup target add ${{ matrix.target.triple }}
 
       - name: Install cargo-edit
-        uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
           tool: cargo-edit
 
@@ -1153,7 +1153,7 @@ jobs:
           fi
 
       - name: Publish release
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           tag_name: ${{ needs.scan.outputs.new_tag }}
           name: ${{ needs.scan.outputs.new_tag }}
