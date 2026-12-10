@@ -72,7 +72,7 @@ An unknown key at any level is a load error.
 
 ## Keys
 
-The file carries fourteen keys. `name` and `box_dir` are required.
+The file carries fifteen keys. `name` and `box_dir` are required.
 
 | Key | Type | Meaning |
 |---|---|---|
@@ -90,8 +90,9 @@ The file carries fourteen keys. `name` and `box_dir` are required.
 | `[limits]` | table | Execution limits for Strands Shell. |
 | `monty` | boolean | Whether a bare `python3` or `python` in the Shell runs Monty, Box's built-in Python subset. `true` by default. With `false`, both names resolve like any other program: a `[tool.python3]` or `[tool.python]`, else the host's `PATH`. |
 | `[gateway]` | table | Settings for every request through the egress gateway: `upgrade_http`, the hosts whose plain `http://` on port 80 the gateway sends as `https://` on port 443. See [`[gateway]`](#gateway). |
+| `[protected]` | table | Host paths that a later run trusts, which nothing in this box may change. See [`[protected]`](#protected). |
 
-The example uses five of the fourteen: `name`, `box_dir`, `policy`, `[agent]`, and one
+The example uses five of the fifteen: `name`, `box_dir`, `policy`, `[agent]`, and one
 `[egress.<name>]` table. It declares no tool, no MCP server, and no telemetry target.
 
 `name` and `box_dir` are the two required keys. `name` labels the box in its record and its
@@ -150,7 +151,8 @@ Inspect these paths for access to other boxes' files.
 The output reports the granted access and does not remove another box's files from it.
 The workload starts without waiting for you to approve that output.
 
-Restrict file operations through Strands Shell and Monty separately with [policy `forbid` rules](policy.md#common-rules).
+Restrict file operations through Strands Shell and Monty separately with [policy `forbid` rules](policy.md#common-rules),
+or name the other box's configuration and policy in [`[protected]`](#protected), which also holds in log-only mode.
 Protect each other box's `box_dir` and the directories that hold its configuration and policy.
 Cover each directory and its descendants for [`fs:read`, `fs:write`, `fs:delete`, and `fs:move`](policy/actions.md#filesystem).
 Also forbid `fs:move` on enclosing directories that could relocate these protected paths.
@@ -257,6 +259,46 @@ upgraded request on port 443, as it decides HTTPS to that host, and a credential
 it. A box that sets the list stores its record at version 32, and an older build refuses it.
 [Upgrade plain HTTP to HTTPS](egress.md#upgrade-plain-http-to-https) describes the behaviour and
 its limits.
+
+## `[protected]`
+
+`[protected]` names host paths that a later run trusts, such as the profiles and policies that a
+launcher compiles into the next box. Nothing in this box can change them:
+
+- Strands Shell and Monty can't write, delete, move, or link a protected path, or a folder above
+  one, whatever the policy says. This holds in [log-only mode](policy.md#log-only-mode) too, so a
+  trial can't rewrite the policy that a later enforcing run loads.
+- The agent, a tool, and a local MCP server get no `write` grant that encloses a protected path or
+  lies inside one. Startup refuses such a grant.
+
+Reading a protected path is still up to the policy and the filesystem lists.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `paths` | string array | empty | Each protected file or directory. An absolute path in its canonical spelling, with no link in it. A path that doesn't exist yet is protected too, so nothing can create it. |
+| `except` | string array | empty | Each directory strictly inside a `paths` entry that stays changeable, such as an agent's own state. A `write` grant inside one is allowed. |
+
+```toml
+[protected]
+paths  = ["/home/me/.local/state/launcher", "/home/me/.local/bin"]
+except = ["/home/me/.local/state/launcher/storage/claude"]
+```
+
+An exception is matched by its spelling. If the workload replaces an excepted directory with a link
+to a protected one, a change through the link is still refused.
+
+A file with a second hard link outside the protected paths can still be changed through that link,
+unless the file itself is a `paths` entry. Keep protected files free of extra hard links.
+
+Startup refuses each of these with `invalid Box configuration: [protected] <reason>`:
+
+- an entry that is relative, `/`, or spelled with `.`, `..`, `//`, or a trailing `/`
+- an `except` entry that isn't strictly inside a `paths` entry
+- an entry whose existing part isn't its canonical spelling, such as one through a link
+
+A Shell or Monty request that would change a protected path fails with ``<path>: is or holds a path
+that `[protected]` names, which no policy may change``. A box that names a protected path stores its
+record at version 45, and an older build refuses it.
 
 ## `monty`
 
@@ -932,6 +974,7 @@ happen after the box directory is created and before the workload starts.
 | A grant wholly inside a `deny` entry or the directory that holds `box.toml` and `policy.dw` | `<path> is at or inside <path>, which no grant reaches. The grant would render and reach nothing, so it is refused rather than left enforcing nothing` |
 | A writable grant that reaches the policy file without subtracting it | ``` `write` reaches this box's policy file, <path>. A grant may enclose it only when it is subtracted, and nothing subtracts it here``` |
 | A writable grant that reaches a file or directory that `SSL_CERT_FILE` or `SSL_CERT_DIR` names for `box run` | ``` `write` reaches <path>, which `SSL_CERT_FILE` or `SSL_CERT_DIR` names, and the egress gateway trusts every root certificate there. Remove the write, subtract the path with `deny`, or run without that variable``` See [networks that re-sign TLS](./egress.md#networks-that-re-sign-tls). |
+| A writable grant that encloses a [`[protected]`](#protected) path, or lies inside one outside every `except` entry | ``` `write` reaches <path>, which `[protected]` keeps any process of this box from changing. Remove the write, subtract the path with `deny`, or name the granted directory in `[protected] except` ``` |
 | A writable grant at or above a directory on the operator's `PATH` | `<path> is at or above <path>, which is on the search path this box resolves a bare-name MCP program against` (excerpt). Keep the directory and its parents outside write grants. |
 | A writable grant can change an installed Box program, a hard-link name, or an enclosing directory | `this write grant can change trusted Box executable <path> or its path. Keep the Box installation outside every process's write grants` |
 | A system directory or a credential store the box always refuses | `<path> is refused beneath every grant: <reason>` |

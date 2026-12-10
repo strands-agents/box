@@ -68,6 +68,7 @@ impl Fixture {
                 policy: None,
                 authority_directories: Vec::new(),
                 upstream_trust: Vec::new(),
+                protected: &crate::record::config::protected::UNPROTECTED,
                 program_search_directories: Vec::new(),
                 source_paths: &[],
             },

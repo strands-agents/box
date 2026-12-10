@@ -498,7 +498,9 @@ Some denials still block in log-only mode, so a missing or broken policy doesn't
 - a policy that isn't installed yet (`policy_pending`);
 - a rule that fails to evaluate (`internal_fault`);
 - an MCP tool whose rule can never validate;
-- the reachable-paths floor, the sandbox, and credential isolation, which aren't policy.
+- the reachable-paths floor, the sandbox, and credential isolation, which aren't policy;
+- a change to a [`[protected]`](config.md#protected) path, so a trial can't rewrite what a later
+  enforcing run loads.
 
 An action log-only mode lets through really happens, so history records its real outcome. A later
 rule that depends on it, such as "allow `git push` only after `npm test` passed", sees what actually

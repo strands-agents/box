@@ -527,6 +527,7 @@ async fn hosted(
         .clone()
         .ok_or(ConfigError::EmptyWorkload)?;
     let home = agent_home(&agent)?;
+    locked.record.protected.check_host()?;
     let commands = Arc::new(ConfiguredCommands::load(&locked.record)?);
     let policy = Arc::new(HostedBox::bind_tool_grammars(
         policy,
@@ -873,6 +874,7 @@ mod tests {
             contained_mcp: BTreeMap::new(),
             telemetry: BTreeMap::new(),
             secret_source: Default::default(),
+            protected: Default::default(),
         }
     }
 

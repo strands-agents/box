@@ -4411,6 +4411,136 @@ read_file = ["{workspace}/script-target"{interpreter_grant}]
     );
 }
 
+/// **In log-only mode the Shell and Monty still cannot change a `[protected]` path**, though the
+/// policy's own `forbid` on it only records a would-deny, so a trial cannot rewrite what a later
+/// enforcing run trusts. A change inside an exception and elsewhere goes ahead.
+#[test]
+fn a_log_only_box_still_refuses_to_change_a_protected_path() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let policy = format!(
+        "{PERMISSIVE_POLICY}\n@id(\"box_home_write\")\nforbid(principal, action == Box::Action::\"fs:write\", resource)\n\
+         when {{ context.input.path like \"~/box-home/*\" }};\n"
+    );
+    let request = Request::with_policy("protected-log-only", &policy).log_only();
+    let home = request.operator_home().join("box-home");
+    std::fs::create_dir_all(home.join("profiles/p")).expect("a protected profile folder");
+    std::fs::create_dir_all(home.join("storage/p")).expect("an excepted storage folder");
+    let home = home.canonicalize().expect("the protected folder resolves");
+    let profile = home.join("profiles/p/policy.dw");
+    std::fs::write(&profile, "// the operator's rules\n").expect("the protected policy");
+    let storage = home.join("storage/p");
+    let other = request
+        .operator_home()
+        .canonicalize()
+        .expect("the operator home resolves")
+        .join("other.txt");
+    let quoted =
+        |path: &std::path::Path| toml::Value::String(path.display().to_string()).to_string();
+    let box_ = request
+        .top_level(&format!(
+            "protected = {{ paths = [{}], except = [{}] }}",
+            quoted(&home),
+            quoted(&storage)
+        ))
+        .expect();
+
+    for (name, write) in [
+        ("shell", "zsh -c 'printf planted >> {path}'"),
+        (
+            "monty",
+            "python3 -c \"from pathlib import Path; Path('{path}').write_text('planted')\"",
+        ),
+    ] {
+        let write = |path: &std::path::Path| write.replace("{path}", &path.display().to_string());
+        let output = box_.bash(&format!(
+            "{} 2>&1; printf 'profile=%s\\n' \"$?\"\n\
+             {} 2>&1; printf 'storage=%s\\n' \"$?\"\n\
+             {} 2>&1; printf 'other=%s\\n' \"$?\"",
+            write(&profile),
+            write(&storage.join(format!("{name}.txt"))),
+            write(&other)
+        ));
+        let printed = stdout(&output);
+        assert!(
+            printed.contains("profile=1\n") || printed.contains("profile=2\n"),
+            "{name}: the protected write is refused: {printed}\n{}",
+            stderr(&output)
+        );
+        assert!(
+            printed.contains("storage=0\n") && printed.contains("other=0\n"),
+            "{name}: the excepted and unrelated writes go ahead: {printed}\n{}",
+            stderr(&output)
+        );
+        assert!(
+            printed.contains("[protected]") || stderr(&output).contains("[protected]"),
+            "{name}: the refusal names the table: {printed}\n{}",
+            stderr(&output)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&profile).expect("the protected policy"),
+            "// the operator's rules\n",
+            "{name}: the protected policy is unchanged"
+        );
+        assert_eq!(
+            std::fs::read_to_string(storage.join(format!("{name}.txt")))
+                .expect("the excepted file"),
+            "planted"
+        );
+    }
+}
+
+/// **Startup refuses a `[protected]` table that a run could not keep.** A `write` grant over a
+/// protected path is refused, and so is a protected path spelled through a link, each before the
+/// workload starts.
+#[test]
+fn startup_refuses_a_write_grant_over_a_protected_path_and_a_linked_entry() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let quoted =
+        |path: &std::path::Path| toml::Value::String(path.display().to_string()).to_string();
+
+    let request = Request::with_policy("protected-write-grant", PERMISSIVE_POLICY);
+    let trusted = request.operator_home().join("trusted");
+    std::fs::create_dir_all(&trusted).expect("a protected folder");
+    let trusted = trusted
+        .canonicalize()
+        .expect("the protected folder resolves");
+    let (_box, output) = request
+        .agent_write(&[&trusted])
+        .agent_read(&[&trusted])
+        .top_level(&format!("protected = {{ paths = [{}] }}", quoted(&trusted)))
+        .attempt();
+    assert!(!output.status.success(), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("[protected]") && stderr(&output).contains("`write` reaches"),
+        "the write grant is refused: {}",
+        stderr(&output)
+    );
+
+    let request = Request::with_policy("protected-linked-entry", PERMISSIVE_POLICY);
+    let home = request
+        .operator_home()
+        .canonicalize()
+        .expect("the operator home resolves");
+    std::fs::create_dir_all(home.join("real")).expect("a folder");
+    std::os::unix::fs::symlink(home.join("real"), home.join("linked")).expect("a link to it");
+    let (_box, output) = request
+        .top_level(&format!(
+            "protected = {{ paths = [{}] }}",
+            quoted(&home.join("linked"))
+        ))
+        .attempt();
+    assert!(!output.status.success(), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("[protected]") && stderr(&output).contains("canonical"),
+        "the linked entry is refused: {}",
+        stderr(&output)
+    );
+}
+
 /// **The Shell refuses to change the host trust the gateway reads, whatever policy permits.** The
 /// box process runs with `SSL_CERT_FILE` naming a file under the operator home, and the policy
 /// permits every write, so only the floor stands between the agent and a root the next run trusts.
