@@ -100,9 +100,10 @@ fn title(report: &Value) -> String {
     plain(report, "title", 80).replace('\n', " ")
 }
 
-/// The box ID of the run that queued `draft`, or nothing when the draft records none.
-fn run_of(draft: &Draft) -> &str {
-    text(&draft.value["run"], "box_id")
+/// The run that queued `draft`: its profile, project, and box ID, which `box run --box-id` can use
+/// again in another project, or null when the draft records none.
+fn run_of(draft: &Draft) -> &Value {
+    &draft.value["run"]
 }
 
 /// The line above one run's drafts in the list: the run's profile, project, and box ID, and how
@@ -222,10 +223,7 @@ impl Launcher {
         }
         let mut waiting = drafts(&queue).map_err(|source| io_error("read", &queue, source))?;
         // One run's drafts stay together, and the runs keep the order of their first drafts.
-        let runs: Vec<String> = waiting
-            .iter()
-            .map(|draft| run_of(draft).to_owned())
-            .collect();
+        let runs: Vec<Value> = waiting.iter().map(|draft| run_of(draft).clone()).collect();
         waiting.sort_by_key(|draft| runs.iter().position(|run| run == run_of(draft)));
         Ok(waiting)
     }

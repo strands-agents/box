@@ -113,6 +113,8 @@ report.
 the order of their first drafts. A line above each run has its profile, project folder, and box
 ID, and how long ago the agent wrote its first draft. The numbers run through the whole list, and `show`, `edit`,
 `discard`, and `send` use the same order. A draft with no `run` has only that time above it.
+Drafts are of one run when their whole `run` is the same. `box run --box-id` can use a box again
+in another project, so the box ID alone would put that project's drafts under the first one's line.
 
 ## What is sent
 

@@ -370,6 +370,31 @@ fn the_list_groups_drafts_by_run_and_every_command_uses_its_numbers() {
 }
 
 #[test]
+fn runs_that_reuse_a_box_id_in_different_projects_are_listed_apart() {
+    let home = Home::with(&["first", "second", "third"]);
+    // `box run --box-id` reuses a box, and the second run here was in another project.
+    for (number, project) in [(1, "~/shop"), (2, "~/api"), (3, "~/shop")] {
+        let mut draft = home.read(number);
+        draft["run"] = json!({"box_id": "b-aaaa", "profile": "claude", "project": project});
+        std::fs::write(home.draft(number), draft.to_string()).unwrap();
+    }
+    let (ok, list, error) = home.run(&["list"]);
+    assert!(ok, "{error}");
+    let rows: Vec<&str> = list.lines().collect();
+    assert!(rows[0].starts_with("claude · ~/shop · b-aaaa · "), "{list}");
+    assert!(
+        rows[1].ends_with("first") && rows[2].ends_with("third"),
+        "{list}"
+    );
+    assert_eq!(rows[3], "", "{list}");
+    assert!(rows[4].starts_with("claude · ~/api · b-aaaa · "), "{list}");
+    assert!(
+        rows[5].starts_with("  3  ") && rows[5].ends_with("second"),
+        "{list}"
+    );
+}
+
+#[test]
 fn an_edit_is_kept_only_when_it_passes_the_limits() {
     let home = Home::with(&["npm fails"]);
     let edit = |editor: &str| {
