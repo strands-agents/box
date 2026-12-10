@@ -1576,7 +1576,10 @@ fn refuse_unknown_annotations(
                 parsed_rule_name(&source, id.as_deref()),
                 index.saturating_add(1)
             );
-            let help = format!("did you mean `@{known}`?");
+            let help = format!(
+                "did you mean `@{known}`? Box reads only `@id` and `@description`; keep any \
+                 other note as a `//` comment"
+            );
             reasons.push(format!("{message}; {help}"));
             findings.push(
                 Finding::new(message)

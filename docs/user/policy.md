@@ -1133,11 +1133,13 @@ when { context.input.path == "~/project/package.json" };
 ```
 
 ```text
-policy uses an unknown annotation: rule @id("no_new_dependencies") (rule 1) carries the unknown annotation `@reason`; did you mean `@description`?
+policy uses an unknown annotation: rule @id("no_new_dependencies") (rule 1) carries the unknown annotation `@reason`; did you mean `@description`? Box reads only `@id` and `@description`; keep any other note as a `//` comment
 ```
 
 The refusal suggests `@id` for a name that starts with `id`, such as `@ID`, and `@description` for
-every other name.
+every other name. A note that is not the denial message, such as `@owner("team-a")` or a bare
+`@reviewed`, belongs in a `//` comment: renamed to `@description` on a `forbid`, it becomes the text
+the agent reads on a denial.
 
 ### A rule that names only the reserved action
 

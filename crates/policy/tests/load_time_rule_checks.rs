@@ -218,7 +218,8 @@ fn an_unknown_annotation_is_refused_and_the_refusal_names_it_its_rule_and_a_know
     assert_eq!(
         reason,
         "rule @id(\"no_new_dependencies\") (rule 2) carries the unknown annotation `@reason`; \
-         did you mean `@description`?"
+         did you mean `@description`? Box reads only `@id` and `@description`; keep any other \
+         note as a `//` comment"
     );
     assert_eq!(
         unknown_annotation_refusal(open(UNKNOWN_ANNOTATION).map(|_| ())),
@@ -227,7 +228,8 @@ fn an_unknown_annotation_is_refused_and_the_refusal_names_it_its_rule_and_a_know
     assert_eq!(
         PolicyError::UnknownAnnotation(reason.clone()).to_string(),
         "policy uses an unknown annotation: rule @id(\"no_new_dependencies\") (rule 2) carries \
-         the unknown annotation `@reason`; did you mean `@description`?"
+         the unknown annotation `@reason`; did you mean `@description`? Box reads only `@id` \
+         and `@description`; keep any other note as a `//` comment"
     );
 
     let check = PolicyEngine::check(&Operator::unanchored(), &[source(UNKNOWN_ANNOTATION)], true);
@@ -254,8 +256,10 @@ fn an_unknown_annotation_is_refused_and_the_refusal_names_it_its_rule_and_a_know
     assert_eq!(
         every_one,
         "the permit rule with no @id (rule 1) carries the unknown annotation `@ID`; did you \
-         mean `@id`?; the permit rule with no @id (rule 1) carries the unknown annotation \
-         `@reviewed`; did you mean `@description`?"
+         mean `@id`? Box reads only `@id` and `@description`; keep any other note as a `//` \
+         comment; the permit rule with no @id (rule 1) carries the unknown annotation \
+         `@reviewed`; did you mean `@description`? Box reads only `@id` and `@description`; \
+         keep any other note as a `//` comment"
     );
 }
 
@@ -281,7 +285,8 @@ fn every_staged_load_path_refuses_an_unknown_annotation_on_a_rule_that_waits_for
         @id("alpha_read") @reason("Reads need review")
         forbid(principal, action == alpha::Action::"read", resource);"#;
     let expected = "rule @id(\"alpha_read\") (rule 2) carries the unknown annotation `@reason`; \
-                    did you mean `@description`?";
+                    did you mean `@description`? Box reads only `@id` and `@description`; keep \
+                    any other note as a `//` comment";
     assert_eq!(
         unknown_annotation_refusal(PolicyEngine::validate_staged(&[source(waiting)])),
         expected
