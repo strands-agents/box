@@ -510,7 +510,8 @@ impl Launcher {
         let response = client
             .user_agent(format!("box/{}", crate::telemetry::VERSION))
             .timeout(Duration::from_secs(10))
-            .connect_timeout(Duration::from_secs(10))
+            // Shorter than the whole wait, so a connection that never opens ends as not sent.
+            .connect_timeout(Duration::from_secs(5))
             // A report is posted once: a second attempt could store it twice.
             .retry(reqwest::retry::never())
             // The operator approved one address, so a redirect is an answer, never a second request.
@@ -523,7 +524,18 @@ impl Launcher {
                     .body(body.text.clone())
                     .send()
             })
-            .map_err(|error| kept(error.without_url().to_string()))?;
+            .map_err(|error| {
+                // Without a connection the report went nowhere. After one, the service may hold
+                // the report even though its answer never came.
+                if error.is_builder() || error.is_connect() {
+                    kept(error.without_url().to_string())
+                } else {
+                    failed(format!(
+                        "delivery is unconfirmed: {}; the draft is kept, and sending it again may create a duplicate",
+                        error.without_url()
+                    ))
+                }
+            })?;
         let status = response.status();
         let answer: Value = response.json().unwrap_or_default();
         if status != reqwest::StatusCode::ACCEPTED {

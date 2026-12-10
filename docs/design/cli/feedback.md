@@ -143,7 +143,10 @@ prints the status and the service's `error`. The address has no default in this 
 loopback IP address such as `127.0.0.1` for a local receiver, and refuses one that holds a user name or
 password. A name such as `localhost` is refused, as telemetry refuses it: both ask
 `is_loopback_http` in `crates/cli/telemetry/src/delivery.rs`. `box` follows no redirect: the operator approved one address,
-so a redirect is an answer and the draft stays, and it tries the request once. A plain `http`
+so a redirect is an answer and the draft stays, and it tries the request once. It waits 5 seconds
+for a connection and 10 seconds for the whole request. A request that
+fails before it has a connection was not sent. One that fails after that may have reached the
+service, so `box` says that delivery is unconfirmed and that sending again may create a duplicate. A plain `http`
 address is on this machine, so `box` uses no proxy for it. The request's `User-Agent` is `box/` and the version in `service.version`.
 
 `box feedback edit` starts the operator's editor with `sh -c`, outside `Host::command`, because an

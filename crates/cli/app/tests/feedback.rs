@@ -136,7 +136,8 @@ fn receiver(status: u16, answer: &'static str) -> (String, mpsc::Receiver<String
     receiver_with(status, answer, "")
 }
 
-/// [`receiver`], with `headers` (each ending in a line break) added to its answer.
+/// [`receiver`], with `headers` (each ending in a line break) added to its answer. A `status` of 0
+/// takes the request and closes the connection without an answer.
 fn receiver_with(
     status: u16,
     answer: &'static str,
@@ -173,12 +174,14 @@ fn receiver_with(
                 break body.to_owned();
             }
         };
-        write!(
-            stream,
-            "HTTP/1.1 {status} X\r\n{headers}content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}",
-            answer.len()
-        )
-        .unwrap();
+        if status > 0 {
+            write!(
+                stream,
+                "HTTP/1.1 {status} X\r\n{headers}content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}",
+                answer.len()
+            )
+            .unwrap();
+        }
         sent.send(body).unwrap();
     });
     (endpoint, bodies)
@@ -661,6 +664,60 @@ fn a_refused_report_stays_in_the_queue_and_names_the_reason() {
     assert!(error.contains("the draft is kept"), "{error}");
     assert!(home.draft(1).exists());
     assert!(!home.drafts().with_file_name("sent").exists());
+}
+
+#[test]
+fn a_report_the_service_took_without_answering_is_unconfirmed_and_never_called_not_sent() {
+    let home = Home::with(&["first"]);
+    // The words of an error can be on two lines.
+    let plain = |error: String| error.split_whitespace().collect::<Vec<_>>().join(" ");
+    let (endpoint, bodies) = receiver(0, "");
+    let (ok, said, error) = home.send("1", Some(&endpoint), "y\n");
+    let error = plain(error);
+    assert!(!ok, "{said}");
+    let received = bodies
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .unwrap();
+    assert_eq!(received, printed_body(&said), "the service has the report");
+    assert!(
+        error.contains("delivery is unconfirmed")
+            && error.contains("sending it again may create a duplicate"),
+        "{error}"
+    );
+    assert!(!error.contains("not sent"), "{error}");
+    assert!(home.draft(1).exists(), "the draft is kept");
+
+    // Nothing listens at this address, so the report went nowhere.
+    let closed = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let endpoint = format!("http://{}/box/feedback", closed.local_addr().unwrap());
+    drop(closed);
+    let (ok, _, error) = home.send("1", Some(&endpoint), "y\n");
+    let error = plain(error);
+    assert!(!ok && error.contains("the report was not sent"), "{error}");
+    assert!(!error.contains("duplicate"), "{error}");
+    assert!(home.draft(1).exists());
+}
+
+// Linux drops a connection request to a listener whose queue is full; other systems may answer it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_connection_that_never_opens_is_called_not_sent() {
+    let home = Home::with(&["first"]);
+    // A listener that takes no connection, with connections waiting until it holds no more.
+    let full = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = full.local_addr().unwrap();
+    let mut waiting = Vec::new();
+    let short = std::time::Duration::from_millis(500);
+    while let Ok(stream) = std::net::TcpStream::connect_timeout(&address, short) {
+        waiting.push(stream);
+        assert!(waiting.len() < 5000, "the listener kept taking connections");
+    }
+    let endpoint = format!("http://{address}/box/feedback");
+    let (ok, _, error) = home.send("1", Some(&endpoint), "y\n");
+    let error = error.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(!ok && error.contains("the report was not sent"), "{error}");
+    assert!(!error.contains("duplicate"), "{error}");
+    assert!(home.draft(1).exists());
 }
 
 #[test]
