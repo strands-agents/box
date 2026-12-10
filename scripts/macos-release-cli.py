@@ -536,11 +536,17 @@ def stage_package(signed, kept, destination):
 def build_installer(package, version, output):
     require(re.fullmatch(VERSION, version), "Invalid installer version")
     with tempfile.TemporaryDirectory() as directory:
-        root = Path(directory)
+        root = Path(directory) / "payload"
         # Installer overlays directories during upgrades. Give each build its own tree,
         # including when a signed dry run rebuilds the same release version.
         tree = Path("cli-versions") / f"{version}-{uuid.uuid4().hex}"
         shutil.copytree(package, root / tree)
+        # Installer preserves directory modes. All users must be able to traverse
+        # the payload, even when the signing process has a private umask.
+        root.chmod(0o755)
+        for path in root.rglob("*"):
+            if path.is_dir():
+                path.chmod(0o755)
         (root / "cli").symlink_to(tree)
         subprocess.run(["pkgbuild", "--root", str(root), "--install-location", INSTALL_LOCATION,
                         "--identifier", INSTALLER_ID, "--version", version,

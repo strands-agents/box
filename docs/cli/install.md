@@ -166,6 +166,8 @@ Run `/Library/Strands/Box/cli/box --version` to check the installed version. To 
 add `/Library/Strands/Box/cli` to your `PATH`. The installer leaves the command selected by Homebrew
 or `install.sh` in place. Deploy the next release's installer to upgrade. The `cli` link selects
 the new release's files. Profiles and run records stay in each user's home directory.
+To reclaim disk space, remove inactive directories under `/Library/Strands/Box/cli-versions`
+after users have stopped Box. Keep the directory selected by `readlink /Library/Strands/Box/cli`.
 
 ## Install with Homebrew
 

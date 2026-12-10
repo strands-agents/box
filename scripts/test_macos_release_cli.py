@@ -502,6 +502,27 @@ class MacOSReleaseTests(unittest.TestCase):
         for name, data in BUILD_FILES.items():
             self.assertEqual((package / name).read_bytes(), data)
 
+    def test_installer_stages_public_directories_inside_a_private_workspace(self):
+        stage = self.root / "stage"
+        nested = stage / "resources/packs"
+        nested.mkdir(parents=True)
+        nested.chmod(0o700)
+
+        def inspect(command, *, check):
+            root = Path(command[command.index("--root") + 1])
+            self.assertEqual(stat.S_IMODE(root.parent.stat().st_mode), 0o700)
+            paths = [root, root / "cli-versions", (root / "cli").resolve(), root / "cli/resources/packs"]
+            for path in paths:
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o755, path)
+
+        previous_umask = os.umask(0o077)
+        try:
+            with patch.object(subprocess, "run", side_effect=inspect):
+                release.build_installer(stage, "1.0.0", self.root / "installer.pkg")
+        finally:
+            os.umask(previous_umask)
+        self.assertEqual(stat.S_IMODE(nested.stat().st_mode), 0o700)
+
     @unittest.skipUnless(sys.platform == "darwin", "pkgbuild requires macOS")
     def test_installer_preserves_version_location_and_payload(self):
         from xml.etree import ElementTree
@@ -542,6 +563,8 @@ class MacOSReleaseTests(unittest.TestCase):
             installer = self.root / f"build-{index}.pkg"
             release.build_installer(stage, version, installer)
             subprocess.run(["sudo", "-n", "/usr/sbin/installer", "-pkg", installer, "-target", "/"], check=True)
+            self.assertEqual(active.parent.stat().st_uid, 0)
+            self.assertEqual(stat.S_IMODE(active.parent.stat().st_mode), 0o755)
             tree = active.readlink()
             self.assertNotEqual(tree, previous_tree)
             previous_tree = tree

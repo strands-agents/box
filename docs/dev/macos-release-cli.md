@@ -38,6 +38,11 @@ the Box team to use a Developer ID Installer certificate. The workflow checks th
 and compares the package contents before and after signing. It submits the signed installer to
 Apple, attaches the accepted notarization ticket, and records the final checksum.
 
+Before building a signed installer, configure the release-owner reviewer on `macos-signing` as
+described in [Configure access](macos-release.md#configure-access). The installer build checks
+that the environment has at least one required reviewer. The repository administrator selects
+the release owner. Both products use this environment when signing from `main`.
+
 A separate macOS runner validates the ticket, checks Gatekeeper's install decision, installs the
 package, and compares the installed files with the signed archive. It runs the installed CLI to
 create a profile and start a sandbox. A signed dry run retains the installer as a downloadable
