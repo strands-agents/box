@@ -130,8 +130,9 @@ attributes, with OpenTelemetry's names where it has one. A report from another S
 can then use the same shape with its own `service.name`. The body is plain JSON and not the
 OpenTelemetry wire format, so the service needs no collector.
 
-The body is at most 8192 bytes, and `box` refuses a larger one before it asks. The bytes that
-`box` prints are the bytes that it posts.
+The body is at most 8192 bytes, and `send` refuses a larger one before it asks. `show` prints the
+fields of such a draft and the size of its body, so that the operator can read what to shorten.
+The bytes that `box` prints are the bytes that it posts.
 
 ## The service
 

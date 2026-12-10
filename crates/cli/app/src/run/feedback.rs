@@ -286,13 +286,19 @@ impl Launcher {
             "attributes": attributes,
         });
         let text = serde_json::to_string_pretty(&value).expect("a JSON value prints");
-        if text.len() > BODY_CAP {
+        Ok(Body { value, text })
+    }
+
+    /// [`Self::feedback_body`], refused when it is over the size the service takes.
+    fn feedback_sendable(&self, draft: &Value) -> Result<Body, Error> {
+        let body = self.feedback_body(draft)?;
+        if body.text.len() > BODY_CAP {
             return Err(failed(format!(
                 "this report is {} bytes and the limit is {BODY_CAP}; shorten it with box feedback edit",
-                text.len()
+                body.text.len()
             )));
         }
-        Ok(Body { value, text })
+        Ok(body)
     }
 
     /// Run `box feedback`: list the waiting drafts, or show, edit, discard, or send one.
@@ -382,6 +388,14 @@ impl Launcher {
             return say(output, &shown);
         }
         let body = self.feedback_body(&draft.value)?;
+        // The operator reads the draft to shorten it, so only `send` refuses one over the limit.
+        if body.text.len() > BODY_CAP {
+            shown.push_str(&format!(
+                "\nThis report is {} bytes and the limit is {BODY_CAP}. Shorten it with box feedback edit {number}, or discard it.\n",
+                body.text.len()
+            ));
+            return say(output, &shown);
+        }
         shown.push_str(&format!(
             "\nbox feedback send {number} would send exactly this, after asking you:\n{}\n",
             body.text
@@ -559,7 +573,7 @@ impl Launcher {
     ) -> Result<(), Error> {
         let endpoint = self.feedback_endpoint(interactive)?;
         let (draft, _) = self.feedback_draft(number)?;
-        let body = self.feedback_body(&draft.value)?;
+        let body = self.feedback_sendable(&draft.value)?;
         say(output, &format!("{}\n", body.text))?;
         if !answer_yes(&format!("Send this report to {endpoint}?"), input, output)? {
             return say(output, "Not sent. The draft is kept.\n");
@@ -585,7 +599,7 @@ impl Launcher {
                 output,
                 &format!("\nDraft {} of {}\n", index + 1, waiting.len()),
             )?;
-            let body = match self.feedback_body(&draft.value) {
+            let body = match self.feedback_sendable(&draft.value) {
                 Ok(body) => body,
                 Err(problem) => {
                     say(output, &format!("{problem}\nKept.\n"))?;

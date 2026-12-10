@@ -575,7 +575,7 @@ box feedback [list | show <number> | edit <number> | discard <number> [--no-ask]
 | Command | What it does |
 | --- | --- |
 | `list` | List the drafts that are waiting, by the run they came from. `box feedback` alone does the same. |
-| `show <number>` | Print one draft, then exactly what `send` would send. |
+| `show <number>` | Print one draft, then exactly what `send` would send. For a draft that `send` would refuse, it prints the draft and the reason. |
 | `edit <number>` | Open the draft in `$VISUAL`, or else `$EDITOR`. A change is kept only when it passes the report's limits; otherwise `box` names the field and leaves the draft as it was. `box` also saves nothing when the draft was discarded, sent, or changed while the editor was open, and says so. |
 | `discard <number>` | Name the draft's title, ask, and delete the draft on a yes. `--no-ask` deletes it without the question; without a terminal, `discard` needs it. |
 | `send <number>` | Print exactly what will be sent, ask, and send it on a yes. Its input and its output must both be a terminal. |
@@ -603,7 +603,8 @@ the ID the service gave it. When it refuses the report or can't be reached, `box
 draft, and exits with `1`. If the service took the report and the draft can't be moved, `box`
 says that the report was sent and gives its ID; discard that draft, so that you don't send it
 twice. `send` with no number stops there, and keeps the drafts it had not yet
-shown. A report over 8192 bytes is not sent: shorten it with `edit`.
+shown. A report over 8192 bytes is not sent: `show` prints the draft and its size, so shorten it
+with `edit`.
 
 ## box telemetry
 

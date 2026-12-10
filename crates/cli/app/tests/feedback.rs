@@ -899,7 +899,7 @@ fn a_repeated_report_shows_its_count_and_sends_it() {
 }
 
 #[test]
-fn a_report_over_the_size_the_service_takes_is_refused_before_the_question() {
+fn a_report_over_the_size_the_service_takes_is_shown_and_refused_before_the_question() {
     let home = Home::with(&["big"]);
     let mut draft = home.read(1);
     // Every field at its character limit, in characters of four bytes each.
@@ -913,12 +913,36 @@ fn a_report_over_the_size_the_service_takes_is_refused_before_the_question() {
         draft["report"][name] = "\u{1f600}".repeat(limit).into();
     }
     std::fs::write(home.draft(1), draft.to_string()).unwrap();
+    // The operator has to read the draft to shorten it, so `show` prints it with its size.
+    let (ok, shown, error) = home.run(&["show", "1"]);
+    assert!(ok, "{error}");
+    assert!(
+        shown.contains("\ntitle:\n  big\n") && shown.contains(&"\u{1f600}".repeat(600)),
+        "{shown}"
+    );
+    let size = shown
+        .split(" bytes and the limit is 8192")
+        .next()
+        .and_then(|before| before.rsplit(' ').next())
+        .and_then(|size| size.parse::<usize>().ok());
+    assert!(size.is_some_and(|size| size > 8192), "{shown}");
+    assert!(!shown.contains("would send exactly this"), "{shown}");
     let (ok, said, error) = home.send("1", Some("http://127.0.0.1:9/box/feedback"), "y\n");
     assert!(!ok && error.contains("the limit is 8192"), "{error}");
     assert!(
         !said.contains("Send this report"),
         "refused before the question: {said}"
     );
+    // `send` with no number refuses it the same way, and keeps it.
+    let mut each = home.command(&["send"]);
+    each.env("BOX_FEEDBACK_ENDPOINT", "http://127.0.0.1:9/box/feedback");
+    let (ok, said, error) = on_terminal(each, "y\n");
+    assert!(ok, "{error}");
+    assert!(
+        said.contains("the limit is 8192") && said.ends_with("Sent 0, discarded 0, kept 1.\n"),
+        "{said}"
+    );
+    assert!(!said.contains("Send this report"), "{said}");
     assert!(home.draft(1).exists());
 }
 
