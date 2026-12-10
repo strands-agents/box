@@ -17,13 +17,13 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::Sleep;
 use tokio_rustls::TlsAcceptor;
 
-use crate::audit::RequestId;
+use crate::audit::{Decision as AuditDecision, RequestId};
 use crate::client::http::{ResponseCompletion, ResponseProgress, ResponseState};
 use crate::error::{ProxyError, Result};
 use crate::intercept::mitm::body::ResponseBody;
-use crate::intercept::mitm::connect::{self, ConnectRequest};
+use crate::intercept::mitm::connect::{self, ConnectRequest, Invited, Uninvited};
 use crate::intercept::mitm::l7::{self, WorkloadResponse};
-use crate::intercept::mitm::listener::open_governed_upstream;
+use crate::intercept::mitm::listener::{emit_connect_decision, open_governed_upstream};
 use crate::intercept::mitm::{BackendDial, SharedState, http1, tls};
 use crate::proxy::websocket::{self, Handshake};
 use crate::transport::socket::{self, Counted, HeadCopy, MAX_HEAD_BYTES, Socket, WriteCount};
@@ -72,11 +72,13 @@ async fn first_request(
     completion: &ResponseCompletion,
 ) -> Result<WorkloadResponse> {
     // Read before `read_request` strips this hop-by-hop header.
-    let token = request
+    // A value that is not text reads as empty, which no expected token is, so it counts as
+    // credentials that are not this box's.
+    let presented = request
         .headers()
         .get(PROXY_AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .map(|value| value.trim().to_string());
+        .map(|value| value.to_str().map_or("", str::trim));
+    let caller = connect::check_caller(state.config.expected_token.as_deref(), presented);
     if request.method() == Method::CONNECT {
         let Some((host, port)) = request
             .uri()
@@ -86,10 +88,13 @@ async fn first_request(
             return Ok(WorkloadResponse::bare(400));
         };
         let connect = ConnectRequest { host, port };
+        let invited = match caller {
+            Ok(invited) => invited,
+            Err(uninvited) => return Ok(challenge(state, &connect, uninvited)),
+        };
         let correlation = RequestId::unique();
         // Open the upstream before the CONNECT ack, so a denial opens no socket.
-        let (upstream, backend) = match admit(state, &connect, token.as_deref(), &correlation, None)
-        {
+        let (upstream, backend) = match admit(state, &connect, &correlation, None, invited) {
             Ok(opened) => opened,
             Err(refusal) => return Ok(*refusal),
         };
@@ -108,6 +113,18 @@ async fn first_request(
     if connect_only {
         return Ok(WorkloadResponse::bare(400));
     }
+    let invited = match caller {
+        Ok(invited) => invited,
+        Err(uninvited) => {
+            // Answered on the request line alone: a refused caller's body is never read.
+            let Some((host, port, _)) = connect::parse_absolute_target(&request.uri().to_string())
+            else {
+                return Ok(WorkloadResponse::bare(400));
+            };
+            let (connect, _) = connect::plain_destination(&state.config.upgrade_http, host, port);
+            return Ok(challenge(state, &connect, uninvited));
+        }
+    };
 
     // A plain `http://` request: the same decisions, with no TLS and no CONNECT ack.
     let handshake =
@@ -127,8 +144,7 @@ async fn first_request(
     let refused = refused
         .as_ref()
         .map(|(method, path)| (method.as_str(), path.as_str()));
-    let (upstream, backend) = match admit(state, &connect, token.as_deref(), &correlation, refused)
-    {
+    let (upstream, backend) = match admit(state, &connect, &correlation, refused, invited) {
         Ok(opened) => opened,
         Err(refusal) => return Ok(*refusal),
     };
@@ -167,18 +183,32 @@ fn answered(
     })
 }
 
-/// The token check, then the connect decisions and the pinned upstream socket. The optional
-/// [`BackendDial`] names the backend the upstream leg must present when the destination re-routes.
+/// The challenge that answers `caller`, with a record on `connect` for a caller that presented
+/// credentials of its own.
+fn challenge(state: &SharedState, connect: &ConnectRequest, caller: Uninvited) -> WorkloadResponse {
+    if let Some(reason) = caller.recorded_reason() {
+        // A fresh id: the record holds no trace field that the refused caller sent.
+        emit_connect_decision(
+            state,
+            connect,
+            AuditDecision::Deny,
+            reason,
+            RequestId::unique(),
+        );
+    }
+    WorkloadResponse::proxy_authentication_required()
+}
+
+/// The connect decisions, then the pinned upstream socket, for a caller that passed the caller
+/// check. The optional [`BackendDial`] names the backend the upstream leg must present when the
+/// destination re-routes.
 fn admit(
     state: &SharedState,
     connect: &ConnectRequest,
-    token: Option<&str>,
     correlation: &RequestId,
     plain_handshake: Option<(&str, &str)>,
+    invited: Invited,
 ) -> std::result::Result<(TcpStream, Option<BackendDial>), Box<WorkloadResponse>> {
-    if !connect::token_ok(state.config.expected_token.as_deref(), token) {
-        return Err(Box::new(WorkloadResponse::bare(407)));
-    }
     if let Some(request) = plain_handshake {
         return Err(Box::new(l7::deny(
             state,
@@ -189,7 +219,8 @@ fn admit(
             WorkloadResponse::refusal(403, b"WebSocket requires TLS"),
         )));
     }
-    open_governed_upstream(state, connect, correlation).map_err(|error| Box::new(error.response()))
+    open_governed_upstream(state, connect, correlation, invited)
+        .map_err(|error| Box::new(error.response()))
 }
 
 /// Terminate the workload's TLS in the tunnel, and serve its request.

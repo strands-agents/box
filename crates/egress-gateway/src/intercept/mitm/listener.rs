@@ -9,7 +9,7 @@ use crate::audit::RequestId;
 
 use super::BackendDial;
 use super::SharedState;
-use super::connect::ConnectRequest;
+use super::connect::{ConnectRequest, Invited};
 use super::l7::{self, WorkloadResponse};
 use super::resolve::PinnedDestination;
 use crate::audit::Decision as AuditDecision;
@@ -185,6 +185,8 @@ pub(crate) fn open_governed_upstream(
     state: &SharedState,
     connect: &ConnectRequest,
     correlation: &RequestId,
+    // Every dial comes through here, so a path that dials with no caller check does not compile.
+    _invited: Invited,
 ) -> std::result::Result<(TcpStream, Option<BackendDial>), OpenUpstreamError> {
     // Policy decides the host before it is resolved, so a denied destination sends no DNS query: a
     // workload cannot carry data out in the labels of a name the gateway looks up and then refuses.
@@ -398,7 +400,7 @@ fn open_upstream(
 }
 
 /// Emit the connection decision for `connect`: no method, and the all-paths `/`.
-fn emit_connect_decision(
+pub(crate) fn emit_connect_decision(
     state: &SharedState,
     connect: &ConnectRequest,
     decision: AuditDecision,
@@ -706,6 +708,11 @@ mod tests {
             host: host.to_string(),
             port,
         }
+    }
+
+    /// The proof of a caller check with no expected token, for a test that dials directly.
+    fn invited() -> Invited {
+        crate::intercept::mitm::connect::check_caller(None, None).expect("no token is expected")
     }
 
     /// A resolver answer of two addresses, one the authority permits and one it refuses, against
@@ -1018,10 +1025,14 @@ mod tests {
         let shared = state_with_backends(policy.clone(), vec![(pattern, dial)]);
 
         let correlation = RequestId::new("test");
-        let (upstream, backend_leg) =
-            open_governed_upstream(&shared, &connect_to("api.github.com", 443), &correlation)
-                .ok()
-                .expect("the backend address connects");
+        let (upstream, backend_leg) = open_governed_upstream(
+            &shared,
+            &connect_to("api.github.com", 443),
+            &correlation,
+            invited(),
+        )
+        .ok()
+        .expect("the backend address connects");
 
         // The dial landed on the backend recorder, not the original destination.
         assert_eq!(
@@ -1073,6 +1084,7 @@ mod tests {
             &shared,
             &connect_to("api.github.com", 443),
             &RequestId::new("t"),
+            invited(),
         );
         assert!(
             matches!(result, Err(OpenUpstreamError::Denied(_))),
@@ -1106,6 +1118,7 @@ mod tests {
             &shared,
             &connect_to("api.github.com", 443),
             &RequestId::new("t"),
+            invited(),
         );
         assert!(
             matches!(result, Err(OpenUpstreamError::Failed)),
@@ -1152,6 +1165,7 @@ mod tests {
             &shared,
             &connect_to("no-such-host.invalid", 443),
             &RequestId::new("t"),
+            invited(),
         );
 
         assert!(
@@ -1201,6 +1215,7 @@ mod tests {
             &shared,
             &connect_to("api.github.com", 8443),
             &RequestId::new("t"),
+            invited(),
         );
         assert!(
             matches!(result, Err(OpenUpstreamError::Denied(_))),
@@ -1236,6 +1251,7 @@ mod tests {
                 &shared,
                 &connect_to("api.github.com", 443),
                 &RequestId::new("t"),
+                invited(),
             );
             assert!(
                 matches!(result, Err(OpenUpstreamError::Denied(_))),
@@ -1266,10 +1282,14 @@ mod tests {
         let shared = state(policy);
         let correlation = RequestId::new("test");
         // A literal-IP destination resolves to itself, so no DNS and no network.
-        let (upstream, backend_leg) =
-            open_governed_upstream(&shared, &connect_to(&ip.to_string(), port), &correlation)
-                .ok()
-                .expect("the destination connects directly");
+        let (upstream, backend_leg) = open_governed_upstream(
+            &shared,
+            &connect_to(&ip.to_string(), port),
+            &correlation,
+            invited(),
+        )
+        .ok()
+        .expect("the destination connects directly");
         assert!(backend_leg.is_none(), "no backend means no re-route leg");
         drop(upstream);
     }

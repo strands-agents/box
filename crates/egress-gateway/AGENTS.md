@@ -9,8 +9,15 @@ The root freeze covers this facade.
 - Decide the host before DNS, then each pinned address before dialing. The decided address must be
   the dialed address. Policy owns metadata-address rules; the gateway's own-listener refusal is a
   separate, exact deny-only guard, not a destination list to grow.
-- Bind intercepted HTTP authority to the admitted CONNECT destination. The CONNECT phantom check
-  is best-effort because SDKs omit it; the kernel's proxy routing supplies the boundary.
+- Bind intercepted HTTP authority to the admitted CONNECT destination.
+- Keep the caller check strict when `expected_token` is set: a caller that omits
+  `Proxy-Authorization` gets the `407` challenge. Decide it on the request line and that header
+  alone, before `read_request` and before any effect. Otherwise a refused caller makes the gateway
+  buffer a body. Record only a caller that presented other credentials, under a fresh `RequestId`.
+  A record for a caller with none shows a denial for each `git` command that succeeds, because
+  `git` sends its credentials after the challenge. A reused `RequestId` puts trace fields of the
+  caller's choice into a record of the box. The check is a deny-only floor: it never allows, and it
+  does not replace the network confinement of the workload.
 - Keep the `host.box.internal` spelling aligned with Box. Its loopback plaintext credential
   exception requires exact routes and no backend; it does not generalize to arbitrary HTTP hosts.
 - Log the pre-mutation `workload_path`, never the credential-bearing rewritten target. Attempts
