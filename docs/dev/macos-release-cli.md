@@ -30,6 +30,31 @@ The CLI's signing job runs only from `main` of `strands-agents/box`, after a rev
 `macos-signing` request. Box Core's signing job asks for its own approval in the same run.
 A dry run that does not sign inspects the unsigned archive.
 
+## Test the 0.4.0 installer offline
+
+Run the [installer trial](../../.github/workflows/cli-installer-trial.yml) from `main`
+to package the published Apple silicon CLI, its helpers, and its resources. Configure a
+release owner as a required reviewer of `macos-signing`, as described in
+[Configure access](macos-release.md#configure-access). After approval, the job
+requests a Developer ID Installer signature, submits the signed package to Apple,
+and attaches Apple's notarization ticket. A successful run saves the installer and
+its checksum in the `box-cli-0.4.0-stapled` workflow artifact for seven days.
+
+To test offline verification, transfer the extracted artifact to a fresh, managed
+Apple silicon test Mac. Disconnect the Mac from the network before its first
+assessment of this installer. From the directory containing the `.pkg` file, run:
+
+```sh
+shasum -a 256 -c SHA256SUMS
+pkgutil --check-signature strands-box-cli-0.4.0-arm64.pkg
+spctl --assess --type install --verbose=2 strands-box-cli-0.4.0-arm64.pkg
+```
+
+Record the exit status and output of each check. If the package passes but the
+reported failure occurs during installation or first launch, reproduce that step
+separately on the test Mac. The package installs its files in `/usr/local/lib/strands-box`
+and creates `/usr/local/bin/box`.
+
 ## Build experimental native filesystem policy packages
 
 Set `native_filesystem_policy=true` in `Release Box` with `dry_run=true` to compile native
