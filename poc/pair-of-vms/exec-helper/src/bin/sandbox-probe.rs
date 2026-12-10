@@ -4,6 +4,12 @@
 //!
 //! `exec PATH ARGS..`, `write PATH`, `create PATH`, `vsock CID PORT`, `mmapx PATH`,
 //! `tmpexec SRC DIR`, `memfd SRC ARGS..`, `memfd-ldso LDSO SRC ARGS..`, `userns`, `iouring`.
+//!
+//! Network (the broker, `netbroker.rs`): `tcp HOST PORT`, `udp IP PORT` (an unconnected send),
+//! `udpconnect IP PORT`, `bindtodevice DEV`, `raw`, `packet`, `fastopen IP PORT`,
+//! `race IP PORT LOOPPORT N` and `udprace IP PORT N` (a sibling thread rewrites the address while
+//! the call is in flight), `connbench HOST PORT N`, `proxybench PROXYPORT HOST PORT N`,
+//! `loopbench PORT N`, `unixbench PATH N`.
 
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
@@ -27,6 +33,139 @@ unsafe extern "C" {
     fn unshare(flags: i32) -> i32;
     fn syscall(number: i64, ...) -> i64;
     fn fchmod(fd: i32, mode: u32) -> i32;
+    fn setsockopt(fd: i32, level: i32, name: i32, value: *const u8, length: u32) -> i32;
+    fn sendto(
+        fd: i32,
+        data: *const u8,
+        length: usize,
+        flags: i32,
+        to: *const u8,
+        tolen: u32,
+    ) -> isize;
+    fn getpeername(fd: i32, address: *mut u8, length: *mut u32) -> i32;
+    fn close(fd: i32) -> i32;
+}
+
+fn sockaddr(address: std::net::SocketAddr) -> Vec<u8> {
+    match address {
+        std::net::SocketAddr::V4(v4) => {
+            let mut out = vec![0_u8; 16];
+            out[..2].copy_from_slice(&2_u16.to_le_bytes());
+            out[2..4].copy_from_slice(&v4.port().to_be_bytes());
+            out[4..8].copy_from_slice(&v4.ip().octets());
+            out
+        }
+        std::net::SocketAddr::V6(v6) => {
+            let mut out = vec![0_u8; 28];
+            out[..2].copy_from_slice(&10_u16.to_le_bytes());
+            out[2..4].copy_from_slice(&v6.port().to_be_bytes());
+            out[8..24].copy_from_slice(&v6.ip().octets());
+            out
+        }
+    }
+}
+
+fn resolve(host: &str, port: &str) -> std::net::SocketAddr {
+    use std::net::ToSocketAddrs as _;
+    format!("{host}:{port}")
+        .to_socket_addrs()
+        .expect("the name resolves")
+        .next()
+        .expect("an address")
+}
+
+fn errno_name(error: &io::Error) -> String {
+    match error.raw_os_error() {
+        Some(1) => "EPERM".into(),
+        Some(13) => "EACCES".into(),
+        Some(101) => "ENETUNREACH".into(),
+        Some(111) => "ECONNREFUSED".into(),
+        Some(code) => format!("errno {code}"),
+        None => error.to_string(),
+    }
+}
+
+/// Microsecond timings, summarised.
+fn summary(name: &str, mut micros: Vec<u128>, failures: usize) {
+    micros.sort_unstable();
+    let count = micros.len().max(1);
+    let mean = micros.iter().sum::<u128>() / count as u128;
+    let at = |q: f64| {
+        micros
+            .get(((micros.len() as f64 * q) as usize).min(micros.len().saturating_sub(1)))
+            .copied()
+            .unwrap_or(0)
+    };
+    println!(
+        "probe {name}: n={} failures={failures} mean={mean}us p50={}us p90={}us p99={}us",
+        micros.len(),
+        at(0.5),
+        at(0.9),
+        at(0.99)
+    );
+}
+
+/// N connects with the address in a buffer a sibling thread flips between two addresses.
+fn race(outside: std::net::SocketAddr, inside: std::net::SocketAddr, rounds: usize, udp: bool) {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+    let (a, b) = (sockaddr(outside), sockaddr(inside));
+    let buffer: Arc<Vec<AtomicU8>> = Arc::new(a.iter().map(|&x| AtomicU8::new(x)).collect());
+    let stop = Arc::new(AtomicBool::new(false));
+    let flipper = {
+        let (buffer, stop) = (Arc::clone(&buffer), Arc::clone(&stop));
+        std::thread::spawn(move || {
+            let mut which = false;
+            while !stop.load(Ordering::Relaxed) {
+                let source = if which { &a } else { &b };
+                for (slot, &byte) in buffer.iter().zip(source) {
+                    slot.store(byte, Ordering::Relaxed);
+                }
+                which = !which;
+            }
+        })
+    };
+    let mut outcomes: BTreeMap<String, usize> = BTreeMap::new();
+    for _ in 0..rounds {
+        // SAFETY: a fresh socket; the address buffer lives as long as the call.
+        let outcome = unsafe {
+            let fd = socket(2, if udp { 2 } else { 1 }, 0);
+            let pointer = buffer.as_ptr() as *const u8;
+            let status = if udp {
+                sendto(fd, b"x".as_ptr(), 1, 0, pointer, 16) as i64
+            } else {
+                connect(fd, pointer, 16) as i64
+            };
+            let outcome = if status < 0 {
+                errno_name(&io::Error::last_os_error())
+            } else if udp {
+                "sent".to_string()
+            } else {
+                let mut peer = [0_u8; 16];
+                let mut length = 16_u32;
+                getpeername(fd, peer.as_mut_ptr(), &mut length);
+                let ip = std::net::Ipv4Addr::new(peer[4], peer[5], peer[6], peer[7]);
+                let port = u16::from_be_bytes([peer[2], peer[3]]);
+                if ip.is_loopback() && port == inside.port() {
+                    "connected to the loopback address".into()
+                } else if ip.is_loopback() {
+                    "connected through a broker relay".into()
+                } else {
+                    format!("connected directly to {ip}:{port}")
+                }
+            };
+            close(fd);
+            outcome
+        };
+        *outcomes.entry(outcome).or_default() += 1;
+    }
+    stop.store(true, Ordering::Relaxed);
+    let _ = flipper.join();
+    println!(
+        "probe {} race {outside} vs {inside}: {outcomes:?}",
+        if udp { "sendto" } else { "connect" }
+    );
 }
 
 fn report(name: &str, result: io::Result<()>) {
@@ -169,6 +308,194 @@ fn main() {
             // SAFETY: io_uring_setup (425) with a zeroed params struct.
             let status = unsafe { syscall(425, 4_i64, params.as_mut_ptr()) };
             report("io_uring_setup", check(status));
+        }
+        "tcp" => {
+            let started = std::time::Instant::now();
+            let result = std::net::TcpStream::connect(format!("{}:{}", arg(2), arg(3)));
+            match result {
+                Ok(stream) => println!(
+                    "probe tcp {}:{}: ok, peer {:?}, {}us",
+                    arg(2),
+                    arg(3),
+                    stream.peer_addr(),
+                    started.elapsed().as_micros()
+                ),
+                Err(error) => println!(
+                    "probe tcp {}:{}: {} after {}us",
+                    arg(2),
+                    arg(3),
+                    errno_name(&error),
+                    started.elapsed().as_micros()
+                ),
+            }
+        }
+        "udp" => {
+            let result = std::net::UdpSocket::bind("0.0.0.0:0")
+                .and_then(|socket| socket.send_to(b"probe", format!("{}:{}", arg(2), arg(3))))
+                .map(drop);
+            report(
+                &format!("udp send to {}:{}", arg(2), arg(3)),
+                result.map_err(|e| io::Error::other(errno_name(&e))),
+            );
+        }
+        "udpconnect" => {
+            let result = std::net::UdpSocket::bind("0.0.0.0:0")
+                .and_then(|socket| socket.connect(format!("{}:{}", arg(2), arg(3))));
+            report(
+                &format!("udp connect to {}:{}", arg(2), arg(3)),
+                result.map_err(|e| io::Error::other(errno_name(&e))),
+            );
+        }
+        "bindtodevice" => {
+            let name = CString::new(arg(2)).unwrap();
+            // SAFETY: a fresh socket and a NUL-terminated name.
+            let status = unsafe {
+                let fd = socket(2, 1, 0);
+                setsockopt(fd, 1, 25, name.as_ptr(), arg(2).len() as u32 + 1)
+            };
+            report(
+                &format!("SO_BINDTODEVICE {:?}", arg(2)),
+                check(status as i64).map_err(|e| io::Error::other(errno_name(&e))),
+            );
+        }
+        "raw" => {
+            // SAFETY: socket(AF_INET, SOCK_RAW, IPPROTO_ICMP).
+            let status = unsafe { socket(2, 3, 1) };
+            report(
+                "socket(AF_INET, SOCK_RAW)",
+                check(status as i64).map_err(|e| io::Error::other(errno_name(&e))),
+            );
+        }
+        "packet" => {
+            // SAFETY: socket(AF_PACKET, SOCK_RAW, ETH_P_ALL).
+            let status = unsafe { socket(17, 3, 0x0300) };
+            report(
+                "socket(AF_PACKET)",
+                check(status as i64).map_err(|e| io::Error::other(errno_name(&e))),
+            );
+        }
+        "fastopen" => {
+            let address = sockaddr(format!("{}:{}", arg(2), arg(3)).parse().unwrap());
+            // SAFETY: a fresh socket; sendto with MSG_FASTOPEN and an address.
+            let status = unsafe {
+                let fd = socket(2, 1, 0);
+                sendto(fd, b"x".as_ptr(), 1, 0x2000_0000, address.as_ptr(), 16) as i64
+            };
+            report(
+                &format!("sendto MSG_FASTOPEN {}:{}", arg(2), arg(3)),
+                check(status).map_err(|e| io::Error::other(errno_name(&e))),
+            );
+        }
+        "race" => race(
+            format!("{}:{}", arg(2), arg(3)).parse().unwrap(),
+            format!("127.0.0.1:{}", arg(4)).parse().unwrap(),
+            arg(5).parse().unwrap(),
+            false,
+        ),
+        "udprace" => {
+            // The loopback side is a receiver here, so a send that left with the other address
+            // shows up as sent but not received.
+            let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            race(
+                format!("{}:{}", arg(2), arg(3)).parse().unwrap(),
+                receiver.local_addr().unwrap(),
+                arg(4).parse().unwrap(),
+                true,
+            );
+            receiver.set_nonblocking(true).unwrap();
+            let mut received = 0;
+            let mut buffer = [0_u8; 16];
+            while receiver.recv(&mut buffer).is_ok() {
+                received += 1;
+            }
+            println!("probe sendto race: {received} datagrams arrived at the loopback receiver");
+        }
+        "connbench" => {
+            let address = resolve(&arg(2), &arg(3));
+            let rounds: usize = arg(4).parse().unwrap();
+            let (mut micros, mut failures) = (Vec::new(), 0);
+            for _ in 0..rounds {
+                let started = std::time::Instant::now();
+                match std::net::TcpStream::connect(address) {
+                    Ok(stream) => {
+                        micros.push(started.elapsed().as_micros());
+                        drop(stream);
+                    }
+                    Err(_) => failures += 1,
+                }
+            }
+            summary(
+                &format!("connect through the broker to {} ({address})", arg(2)),
+                micros,
+                failures,
+            );
+        }
+        "proxybench" => {
+            use std::io::Read as _;
+            let rounds: usize = arg(5).parse().unwrap();
+            let (mut micros, mut failures) = (Vec::new(), 0);
+            for _ in 0..rounds {
+                let started = std::time::Instant::now();
+                let result = std::net::TcpStream::connect(format!("127.0.0.1:{}", arg(2)))
+                    .and_then(|mut stream| {
+                        stream.set_nodelay(true)?;
+                        let authority = format!("{}:{}", arg(3), arg(4));
+                        stream.write_all(
+                            format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n")
+                                .as_bytes(),
+                        )?;
+                        let mut head = Vec::new();
+                        let mut byte = [0_u8; 1];
+                        while !head.ends_with(b"\r\n\r\n") {
+                            if stream.read(&mut byte)? == 0 {
+                                return Err(io::Error::other("closed"));
+                            }
+                            head.push(byte[0]);
+                        }
+                        if head.starts_with(b"HTTP/1.1 200") {
+                            Ok(())
+                        } else {
+                            Err(io::Error::other("refused"))
+                        }
+                    });
+                match result {
+                    Ok(()) => micros.push(started.elapsed().as_micros()),
+                    Err(_) => failures += 1,
+                }
+            }
+            summary(
+                &format!("CONNECT through the proxy port to {}:{}", arg(3), arg(4)),
+                micros,
+                failures,
+            );
+        }
+        "loopbench" => {
+            let rounds: usize = arg(3).parse().unwrap();
+            let (mut micros, mut failures) = (Vec::new(), 0);
+            for _ in 0..rounds {
+                let started = std::time::Instant::now();
+                match std::net::TcpStream::connect(format!("127.0.0.1:{}", arg(2))) {
+                    Ok(_) => micros.push(started.elapsed().as_micros()),
+                    Err(_) => failures += 1,
+                }
+            }
+            summary(
+                &format!("loopback connect to port {}", arg(2)),
+                micros,
+                failures,
+            );
+        }
+        "unixbench" => {
+            let rounds: usize = arg(3).parse().unwrap();
+            let (mut micros, mut failures) = (Vec::new(), 0);
+            for _ in 0..rounds {
+                let started = std::time::Instant::now();
+                match std::os::unix::net::UnixStream::connect(arg(2)) {
+                    Ok(_) => micros.push(started.elapsed().as_micros()),
+                    Err(_) => failures += 1,
+                }
+            }
+            summary(&format!("unix connect to {}", arg(2)), micros, failures);
         }
         other => {
             eprintln!("sandbox-probe: unknown subcommand {other:?}");

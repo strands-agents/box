@@ -11,6 +11,7 @@
 //! | `user.max_user_namespaces=0`, `vm.memfd_noexec=2` | no user namespace to mount an exec-capable tmpfs in; no executable memfd |
 //! | `setgroups`/`setgid`/`setuid`, `no_new_privs` | the agent holds no capability, so it can't mount or remount |
 //! | seccomp | `socket(AF_VSOCK)` fails EACCES and `io_uring_setup` EPERM (a ring could open a socket past the filter) |
+//! | `--net-broker PATH` | the seccomp filter is the network broker's instead (see `netbroker.rs`), and its listener goes to the broker at PATH before PROGRAM runs |
 
 use std::ffi::CString;
 use std::fs::File;
@@ -323,10 +324,12 @@ fn seccomp_program() -> Vec<SockFilter> {
     ]
 }
 
-/// `sandbox [--quiet] [--exec PATH]... -- UID GID PROGRAM ARGS...`: apply the allowlist and exec PROGRAM.
+/// `sandbox [--quiet] [--net-broker PATH] [--exec PATH]... -- UID GID PROGRAM ARGS...`: apply the
+/// allowlist and exec PROGRAM.
 pub fn run(argv: &[String]) -> ! {
     let mut allowed: Vec<PathBuf> = Vec::new();
     let mut quiet = false;
+    let mut broker: Option<String> = None;
     let mut rest = argv.iter();
     loop {
         match rest.next().map(String::as_str) {
@@ -339,6 +342,13 @@ pub fn run(argv: &[String]) -> ! {
                 }
             }
             Some("--quiet") => quiet = true,
+            Some("--net-broker") => {
+                broker = Some(
+                    rest.next()
+                        .unwrap_or_else(|| fail("--net-broker needs a path"))
+                        .clone(),
+                )
+            }
             Some("--") => break,
             other => fail(format!(
                 "unexpected {other:?}; usage: sandbox [--exec PATH]... -- UID GID PROGRAM ARGS..."
@@ -414,18 +424,29 @@ pub fn run(argv: &[String]) -> ! {
         )
         .unwrap_or_else(|error| fail(format!("exec {}: {error}", path.display())));
     }
+    // Connected as root: the broker's socket is root-only, and it checks the peer is root.
+    let channel = broker.as_ref().map(|path| {
+        std::os::unix::net::UnixStream::connect(path)
+            .unwrap_or_else(|error| fail(format!("the network broker at {path}: {error}")))
+    });
     if !quiet {
         eprintln!(
-            "exec-helper sandbox: {} mounts noexec; exec-capable: {}; seccomp: AF_VSOCK, io_uring refused",
+            "exec-helper sandbox: {} mounts noexec; exec-capable: {}; seccomp: {}",
             points.len(),
             capable
                 .iter()
                 .map(|path| path.display().to_string())
                 .collect::<Vec<_>>()
-                .join(" ")
+                .join(" "),
+            if channel.is_some() {
+                "network broker (INET through the gateway), AF_VSOCK, io_uring refused"
+            } else {
+                "AF_VSOCK, io_uring refused"
+            }
         );
     }
     let filter = seccomp_program();
+    let broker_filter = crate::netbroker::program();
     let fprog = SockFprog {
         len: filter.len() as u16,
         filter: filter.as_ptr(),
@@ -441,7 +462,17 @@ pub fn run(argv: &[String]) -> ! {
         if prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
             fail(format!("no_new_privs: {}", io::Error::last_os_error()));
         }
-        if prctl(
+        if let Some(channel) = &channel {
+            use std::os::fd::AsRawFd as _;
+            let errno =
+                crate::netbroker::install_and_hand_over(&broker_filter, channel.as_raw_fd());
+            if errno != 0 {
+                fail(format!(
+                    "the network broker's filter: {}",
+                    io::Error::from_raw_os_error(errno)
+                ));
+            }
+        } else if prctl(
             PR_SET_SECCOMP,
             SECCOMP_MODE_FILTER,
             &fprog as *const SockFprog as u64,
@@ -452,6 +483,7 @@ pub fn run(argv: &[String]) -> ! {
             fail(format!("seccomp: {}", io::Error::last_os_error()));
         }
     }
+    drop(channel);
     let error = Command::new(program.as_str())
         .args(args.iter().map(|a| a.as_str()))
         .exec();

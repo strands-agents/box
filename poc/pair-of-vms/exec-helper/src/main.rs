@@ -6,8 +6,10 @@
 //!
 //! Usage:
 //! - `exec-helper (--vsock PORT | --unix PATH) [--allow-cid CID] [--log FILE] [--sudo-uid UID]
-//!   [--image FILE]`: serve run (`BXE2`) and stream (`BXS2`) requests. With `--image`, a request
-//!   must name the image digest that FILE holds.
+//!   [--image FILE] [--net-broker PATH]`: serve run (`BXE2`) and stream (`BXS2`) requests. With
+//!   `--image`, a request must name the image digest that FILE holds. With `--net-broker`, the
+//!   helper is also the VM's network broker (`netbroker.rs`): every program it spawns runs under
+//!   the broker's filter, and `sandbox --net-broker PATH` hands it the agent's.
 //! - `exec-helper attach`: in the trusted VM, turn the stream connection Box hands over as fd 3 back
 //!   into plain stdin and stdout, and exit with the program's status.
 //! - `exec-helper relay LISTEN CONNECT`: a byte relay, in place of socat. LISTEN is
@@ -25,6 +27,7 @@
 //! Built static (`--target aarch64-unknown-linux-musl`), so it runs in any agent image.
 //! Wire format: see `crates/box/src/run/remote_exec.rs`.
 
+mod netbroker;
 mod sandbox;
 
 use std::collections::HashMap;
@@ -418,6 +421,8 @@ struct Config {
     image: Option<String>,
     log: Option<Mutex<File>>,
     sudo_uid: Option<String>,
+    /// Whether spawned programs run under the network broker's filter.
+    net_broker: bool,
 }
 
 fn log(config: &Config, line: &str) {
@@ -466,8 +471,11 @@ fn serve(stream: UnixStream, peer: String, config: &'static Config) -> io::Resul
             started,
         );
     }
-    let mut command = command_for(&request, config, &mut program);
+    let channel = broker_channel(config, &request);
+    let mut command = command_for(&request, config, &mut program, channel.as_ref());
     let spawned = command.spawn();
+    drop(command);
+    drop(channel);
     drop(program);
     let mut child = match spawned {
         Ok(child) => child,
@@ -562,7 +570,26 @@ fn frame(stream: &mut impl Write, kind: u8, bytes: &[u8]) -> io::Result<()> {
 
 /// The tool's process: stdio, cwd and process group from std, then an exec of `program`'s
 /// descriptor with exactly the request's argv and environment.
-fn command_for(request: &Request, config: &Config, program: &mut File) -> Command {
+/// With the network broker on, the channel a spawned program hands its filter's listener over.
+fn broker_channel(config: &'static Config, request: &Request) -> Option<OwnedFd> {
+    if !config.net_broker {
+        return None;
+    }
+    match netbroker::channel_for_spawn(config, request.identity.clone()) {
+        Ok(channel) => Some(channel),
+        Err(error) => {
+            log(config, &format!("NET no channel for a spawn: {error}"));
+            None
+        }
+    }
+}
+
+fn command_for(
+    request: &Request,
+    config: &Config,
+    program: &mut File,
+    broker: Option<&OwnedFd>,
+) -> Command {
     let mut environment: Vec<String> = request
         .environment
         .iter()
@@ -582,6 +609,11 @@ fn command_for(request: &Request, config: &Config, program: &mut File) -> Comman
     let image = ExecImage::new(&argv, &environment);
     let fd = program.as_raw_fd();
     let script = sandbox::is_script(program);
+    // With the broker on and no channel, the filter still goes in, and the hand-over fails the
+    // spawn: a program never runs outside the broker.
+    let broker = config
+        .net_broker
+        .then(|| (netbroker::program(), broker.map_or(-1, |fd| fd.as_raw_fd())));
     let mut command = Command::new(&request.executable);
     command
         .current_dir(&request.working_directory)
@@ -596,6 +628,12 @@ fn command_for(request: &Request, config: &Config, program: &mut File) -> Comman
             let image = &image;
             if script && fcntl(fd, F_SETFD, 0) != 0 {
                 return Err(io::Error::last_os_error());
+            }
+            if let Some((filter, channel)) = &broker {
+                let errno = netbroker::install_and_hand_over(filter, *channel);
+                if errno != 0 {
+                    return Err(io::Error::from_raw_os_error(errno));
+                }
             }
             syscall(
                 SYS_EXECVEAT,
@@ -622,7 +660,9 @@ fn serve_stream(
     config: &'static Config,
     started: Instant,
 ) -> io::Result<()> {
-    let spawned = command_for(&request, config, program).spawn();
+    let channel = broker_channel(config, &request);
+    let spawned = command_for(&request, config, program, channel.as_ref()).spawn();
+    drop(channel);
     let mut child = match spawned {
         Ok(child) => child,
         Err(error) => {
@@ -912,7 +952,9 @@ fn main() {
         image: None,
         log: None,
         sudo_uid: None,
+        net_broker: false,
     };
+    let mut broker_path = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().expect("a flag needs a value");
@@ -929,6 +971,10 @@ fn main() {
                 config.log = Some(Mutex::new(file));
             }
             "--sudo-uid" => config.sudo_uid = Some(value()),
+            "--net-broker" => {
+                broker_path = Some(value());
+                config.net_broker = true;
+            }
             "--image" => {
                 let digest = std::fs::read_to_string(value()).expect("the image file reads");
                 config.image = Some(digest.trim().to_string());
@@ -937,6 +983,9 @@ fn main() {
         }
     }
     let config: &'static Config = Box::leak(Box::new(config));
+    if let Some(path) = &broker_path {
+        netbroker::start(path, config).expect("the network broker starts");
+    }
     let accept: Box<dyn FnMut() -> io::Result<(UnixStream, String)>> = match (vsock_port, unix_path)
     {
         (Some(port), None) => {
@@ -1041,6 +1090,7 @@ mod tests {
             image: None,
             log: None,
             sudo_uid: None,
+            net_broker: false,
         }
     }
 
@@ -1054,7 +1104,7 @@ mod tests {
     fn run_verified(request: &Request, swap: impl FnOnce()) -> String {
         let mut program = open_verified(request, &config()).unwrap();
         swap();
-        let output = command_for(request, &config(), &mut program)
+        let output = command_for(request, &config(), &mut program, None)
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
