@@ -174,7 +174,9 @@ allowance itself, decided by `net:connect`.
    | upstream `master` (1.39.0.git), and the two commits around `tls_aes: use bytes for AES state` | page fetched | page fetched |
 
    Through the gateway, upstream `master` saved example.com's page in 108 ms. The Fedora binary,
-   in the same run, got the bad MAC. The cause is something in Fedora's package build, not
+   in the same run, got the bad MAC. With no gateway at all, straight from the host to
+   example.com, www.google.com and github.com, the Fedora binary gets the same `bad MAC` from each
+   server, and upstream `master` saves each page. So it is a broken client build. The cause is something in Fedora's package build, not
    upstream busybox and not the gateway; the build flags and the one TLS config difference don't
    reproduce it. Not bisected further. busybox works for `http://` with any build.
 
@@ -203,11 +205,14 @@ broker before its tunnel opens.
 
 | Run | Result |
 |---|---|
-| `wl-sandbox.sh` (`nb2-probe`) | the same outcomes as `nb-probe`, line for line, apart from the image digest and two new init lines (the trust stores) |
-| `wl-smoke.sh` (`nb2-smoke`) | 11/11, jest 167, 53 s |
-| `wl-mcp.sh` with the default `box-image.toml` (`nb2-mcp`) | example.com fetched, raw too; example.org refused ("connection issue"). The default guard passes, because example.com now resolves to its public addresses |
-| Claude session (`nb2-claude`) | box exit 0, 39 turns, $0.59, 186 s; both edits committed, jest 169. 127 `net:connect` and 127 `http:request` permits, one `net:connect` deny (`bedrock.us-west-2.amazonaws.com:443`, no permit; see below), no broker refusals. Its 5 tool errors are shell quoting and a missing Glob tool, none network |
-| `wl-smoke.sh` with `TOOL_UID=1001` (`nb2-smoke-uid`) | 11/11, jest 167 |
+| `wl-sandbox.sh` (`nb3-probe`) | the same outcomes as `nb2-probe`, line for line, apart from ports and the box name |
+| `wl-smoke.sh` (`nb3-smoke`) | 11/11, jest 167, 52 s |
+| `wl-smoke.sh` with `TOOL_UID=1001` (`nb3-smoke-uid`) | 11/11, jest 167, 52 s |
+| `wl-mcp.sh` with the default `box-image.toml` (`nb3-mcp`) | example.com fetched, raw too; example.org refused ("connection issue"). The default guard passes, because example.com now resolves to its public addresses |
+| Claude session (`nb3-claude`) | box exit 0, 50 turns, $1.09, 254 s; both edits committed, jest passes. 159 `net:connect` and 159 `http:request` permits, the one `net:connect` deny to `bedrock.us-west-2.amazonaws.com:443` (see below), no broker refusals. Its 4 tool errors are `git commit -m` quoting and a missing Glob tool, none network |
+
+These ran on the commits that close the raw-relay bypass. The `nb2-*` runs before them had the
+same outcomes.
 
 **The one deny in the Claude session** is Claude Code's own request to the Bedrock control plane,
 `bedrock.us-west-2.amazonaws.com`. Its model calls go to `bedrock-runtime`, which the policy
