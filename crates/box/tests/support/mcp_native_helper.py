@@ -1,4 +1,5 @@
 """A stdio server that loads a selected native module and starts a helper."""
+import base64
 import importlib.util
 import json
 import os
@@ -58,9 +59,11 @@ def check_child(settings, host):
         assert host, "helper reached host loopback"
     if not host:
         proxy = urlsplit(os.environ["HTTPS_PROXY"])
+        credentials = base64.b64encode(f"{proxy.username}:{proxy.password}".encode())
         with socket.create_connection((proxy.hostname, proxy.port), timeout=5) as stream:
             stream.sendall(b"CONNECT helper-proof.invalid:443 HTTP/1.1\r\n"
-                           b"Host: helper-proof.invalid:443\r\n\r\n")
+                           b"Host: helper-proof.invalid:443\r\n"
+                           b"Proxy-Authorization: Basic " + credentials + b"\r\n\r\n")
             response = stream.makefile("rb").readline(4096)
         assert response.split()[1] == b"403", response
     return {"extension": settings["extension"], "sqlite_result": 42,

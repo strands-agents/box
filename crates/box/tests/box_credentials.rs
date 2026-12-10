@@ -2219,6 +2219,85 @@ fn a_writable_grant_over_host_trust_is_refused() {
     assert_refused(&box_, &output, &["SSL_CERT_FILE", "agent-home"]);
 }
 
+/// The gateway serves only a caller that presents this run's token, whatever the route.
+///
+/// An `inject = "always"` route attaches its secret with no placeholder, so the token is the only
+/// proof that a request comes from the box. The probe is the workload, so its requests without the
+/// box's proxy credentials stand for a process outside the box that found the gateway's port. The
+/// request with no credentials is also what a client such as `git` sends before the challenge, so
+/// it leaves no record. The request with other credentials leaves the one denial.
+#[test]
+fn a_caller_without_the_runs_token_is_challenged_and_other_credentials_are_recorded() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let upstream = RecordingUpstream::start();
+    let authority = format!("localhost:{}", upstream.port);
+    let box_ = box_with_credentials(
+        "caller-token",
+        &permit_egress_to("localhost", upstream.port),
+        &format!("{}secret.inject = \"always\"\n", target(&authority)),
+    );
+
+    let output = box_.run(&[
+        env!("CARGO_BIN_EXE_box-egress-probe"),
+        "caller-check",
+        &authority,
+    ]);
+
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "without_credentials: status=407 challenge=Basic realm=\"strands-box\"\n\
+         with_other_credentials: status=407 challenge=Basic realm=\"strands-box\"\n\
+         with_credentials: status=200 challenge=none\n",
+        "{output:?}"
+    );
+    let records = std::fs::read_to_string(box_.root().join("private/telemetry/records.jsonl"))
+        .expect("the box's decision records");
+    assert_eq!(
+        denied_decisions(&records),
+        [[
+            "net:connect".to_string(),
+            authority,
+            "the caller presented proxy credentials that are not this box's, and the gateway \
+             serves only the processes of its own box"
+                .to_string(),
+        ]],
+        "the caller with other credentials leaves the one denial: {records}"
+    );
+}
+
+/// Each deny decision in `records`: its action, resource, and reason.
+fn denied_decisions(records: &str) -> Vec<[String; 3]> {
+    let mut denied = Vec::new();
+    for line in records.lines() {
+        let batch: Value = serde_json::from_str(line).expect("OTLP batch");
+        for resource in batch["resourceLogs"].as_array().into_iter().flatten() {
+            for scope in resource["scopeLogs"].as_array().into_iter().flatten() {
+                for record in scope["logRecords"].as_array().into_iter().flatten() {
+                    let attribute = |name: &str| {
+                        record["attributes"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .find(|attribute| attribute["key"] == name)
+                            .and_then(|attribute| attribute["value"]["stringValue"].as_str())
+                            .unwrap_or_default()
+                            .to_string()
+                    };
+                    if attribute("strands.box.policy.verdict") == "deny" {
+                        denied.push(
+                            ["action", "resource", "reason"]
+                                .map(|name| attribute(&format!("strands.box.policy.{name}"))),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    denied
+}
+
 /// The workload's own environment holds a phantom of the minted form, never the secret.
 ///
 /// The companion to the swap test: that one proves the upstream got the real secret,
@@ -2450,10 +2529,11 @@ impl LoopbackService {
 /// gateway with Bash's own socket, carrying the phantom, and prints the status line.
 fn plain_get_to_host_loopback(port: u16) -> String {
     format!(
-        r#"proxy=${{HTTP_PROXY#http://}}; proxy=${{proxy%/}}
-exec 3<>"/dev/tcp/${{proxy%:*}}/${{proxy##*:}}"
-printf 'GET http://host.box.internal:{port}/v1/models HTTP/1.1\r\nHost: host.box.internal:{port}\r\nAuthorization: Bearer %s\r\nConnection: close\r\n\r\n' "${SECRET_VARIABLE}" >&3
-IFS= read -r status <&3; printf 'status=%s\n' "${{status%$'\r'}}""#
+        r#"{gateway_client}
+exec 3<>"/dev/tcp/$gateway_host/$gateway_port"
+printf 'GET http://host.box.internal:{port}/v1/models HTTP/1.1\r\nHost: host.box.internal:{port}\r\n%sAuthorization: Bearer %s\r\nConnection: close\r\n\r\n' "$proxy_authorization" "${SECRET_VARIABLE}" >&3
+IFS= read -r status <&3; printf 'status=%s\n' "${{status%$'\r'}}""#,
+        gateway_client = fixture::BASH_GATEWAY_CLIENT
     )
 }
 

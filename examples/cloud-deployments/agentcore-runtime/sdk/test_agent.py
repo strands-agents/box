@@ -62,6 +62,15 @@ class ToolsTest(unittest.TestCase):
         self.connection.response.header = None
         self.assertFalse(json.loads(self.tools.dispatch_replacement())["box_refused"])
 
+    def test_proxy_credentials_are_presented(self):
+        for proxy, expected in (("http://box:token@127.0.0.1:4567", "Basic Ym94OnRva2Vu"),
+                                ("http://127.0.0.1:4567", None)):
+            connection = Connection("127.0.0.1", 4567, 15)
+            tools = agent.ShipmentTools("http://127.0.0.1:8910", proxy, lambda *args, **kwargs: connection)
+            tools.read_order()
+            self.assertEqual(connection.destination[:2], ("127.0.0.1", 4567))
+            self.assertEqual(connection.sent[1]["headers"].get("Proxy-Authorization"), expected)
+
     def test_reject_nonlocal_service(self):
         with self.assertRaises(ValueError):
             agent.ShipmentTools("http://example.com:80", "http://127.0.0.1:4567")

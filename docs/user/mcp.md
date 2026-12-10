@@ -168,6 +168,10 @@ The same rule applies when executable paths have the same filename. Two installa
 `bin/npx` when their arguments distinguish them. Different executable paths alone do not distinguish
 the commands the harness sends.
 
+The Playwright entry shows how the commands match. To load a page, its browser also needs the box's
+proxy URL from the server: see
+[clients that ignore the proxy credentials](egress.md#clients-that-ignore-the-proxy-credentials).
+
 If no declared command matches, the alias runs the next ordinary program on the agent's `PATH`.
 When `PATH` is absent or empty, the alias searches `/usr/bin:/bin` instead of the working directory.
 It skips Box's alias directory and retains the agent's existing sandbox grants and environment.

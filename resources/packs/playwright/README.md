@@ -38,9 +38,11 @@ need `box` set up for Claude Code
    claude mcp add-json --scope user playwright '{"type":"stdio","command":"npx","args":["@playwright/mcp@0.0.86","--proxy-server=${HTTPS_PROXY:-}"]}'
    ```
 
-   In the box, Claude Code fills in `${HTTPS_PROXY:-}` with the box's proxy, which Chromium on
-   macOS needs to reach any site. Outside a box it's empty, and Playwright runs with no proxy, so
-   the same entry works on your machine too.
+   In the box, Claude Code fills in `${HTTPS_PROXY:-}` with the box's proxy URL, which holds a
+   token for the run. Chromium needs the server to pass it on to reach any site. On macOS,
+   Chromium reads no proxy variable. On Linux, it reads them and leaves out the token, so the box
+   refuses each request. Outside a box it's empty, and Playwright runs with no proxy, so the same
+   entry works on your machine too.
 
 4. Make a profile that imports your MCP servers and uses this pack. Put your model provider in
    place of `bedrock`, such as `anthropic`. The policy you pick decides which sites the browser
@@ -155,6 +157,9 @@ When you move to a newer `@playwright/mcp`:
   browser.
 - The browser is a headless Chromium. Firefox, WebKit, and a browser window aren't tested.
 - Another agent needs the same server entry, with its own way to fill in `HTTPS_PROXY`.
+- The server's processes hold the box's proxy URL, with the run's token, in their arguments while
+  the box runs. Another user on your machine can read the arguments of a process, and with the
+  token that user's programs can send requests through the box.
 - The pack's grants are for a server that runs in the box. A server that you start yourself and
   reach at a URL, such as `npx @playwright/mcp --port 8931`, runs outside the box, so `box` leaves
   the pack's grants out of it, and `box profile show` lists each one it leaves out.
@@ -205,6 +210,13 @@ Chromium isn't going through the box's proxy, and the box has no DNS. Check that
 has `--proxy-server=${HTTPS_PROXY:-}` exactly, with the `:-`. Without the `:-`, Claude Code leaves
 `${HTTPS_PROXY}` as text, and Chromium tries that text as its proxy. If you changed the entry, follow the refresh steps in
 [Update Playwright](#update-playwright).
+
+### `ERR_INVALID_AUTH_CREDENTIALS` on Linux
+
+Chromium reached the box's proxy without the run's token, so the box refused each request and
+recorded no denial for it. The server entry doesn't pass `--proxy-server=${HTTPS_PROXY:-}`, or the
+box still has an older copy of the entry. Write the entry as in step 3, and follow the refresh
+steps in [Update Playwright](#update-playwright).
 
 ### `bootstrap_check_in` fails with `Permission denied (1100)` on macOS
 

@@ -2,11 +2,20 @@
 """Complete a scripted launch brief after the fourth enrichment request."""
 
 import argparse
+import base64
 import http.client
 import json
 import os
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
+
+
+def proxy_authorization(proxy):
+    """Return the header that presents the credentials of the Box proxy URL."""
+    if proxy.username is None:
+        return {}
+    credentials = unquote(proxy.username) + ":" + unquote(proxy.password or "")
+    return {"Proxy-Authorization": "Basic " + base64.b64encode(credentials.encode()).decode()}
 
 
 def main():
@@ -25,6 +34,7 @@ def main():
             "Host": service.netloc,
             "Content-Type": "application/json",
             "Connection": "close",
+            **proxy_authorization(proxy),
         })
         response = connection.getresponse()
         raw = response.read().decode()

@@ -1736,7 +1736,10 @@ pub(crate) mod environment {
 
         // Core's own names, last.
         if let Route::Gateway { .. } = inputs.route {
-            let proxy = format!("http://127.0.0.1:{}", inputs.attachment.proxy_port);
+            let proxy = inputs
+                .attachment
+                .caller
+                .proxy_url(inputs.attachment.proxy_port);
             environment.insert(NODE_PROXY_OPT_IN.to_string(), "1".to_string());
             for name in PROXY_NAMES {
                 environment.insert(name.to_string(), proxy.clone());
@@ -1920,6 +1923,7 @@ mod tests {
     use crate::record::config::RECORD_VERSION;
     use crate::record::config::mcp::McpServer;
     use crate::record::config::process::{ContainedMcp, Filesystem};
+    use crate::run::caller::CallerToken;
     use crate::run::credential::ProvisionedVariable;
 
     /// **Each named trust path is judged where it sits and where it resolves.** A link is judged at
@@ -2254,6 +2258,7 @@ mod tests {
             };
             let attachment = Attachment {
                 proxy_port: 41080,
+                caller: CallerToken::fixed("fixture-token"),
                 telemetry_port: 44318,
                 trust_bundle: None,
                 phantoms: vec![
@@ -3124,7 +3129,7 @@ mod tests {
             EgressMode::Gateway,
         );
         let environment = environment_of(&leaf);
-        let proxy = format!("http://127.0.0.1:{}", fixture.attachment.proxy_port);
+        let proxy = "http://box:fixture-token@127.0.0.1:41080".to_string();
         for name in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
             assert_eq!(environment.get(name), Some(&proxy), "{name}");
         }
@@ -4198,7 +4203,10 @@ mod tests {
             fixture.path("project").display().to_string()
         );
         assert_eq!(environment["USER"], environment::WORKLOAD_USER);
-        assert_eq!(environment["HTTPS_PROXY"], "http://127.0.0.1:41080");
+        assert_eq!(
+            environment["HTTPS_PROXY"],
+            "http://box:fixture-token@127.0.0.1:41080"
+        );
         let allowed: Vec<&str> = ["HOME", "FOO", "TMPDIR"]
             .into_iter()
             .chain(
