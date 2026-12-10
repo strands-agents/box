@@ -146,7 +146,10 @@ so a redirect is an answer and the draft stays, and it tries the request once. A
 address is on this machine, so `box` uses no proxy for it. The request's `User-Agent` is `box/` and the version in `service.version`.
 
 `box feedback edit` starts the operator's editor with `sh -c`, outside `Host::command`, because an
-editor needs the terminal.
+editor needs the terminal. When the editor ends, `box` reads the draft again and saves the edit
+only when the draft is still the one that it opened. Another terminal can discard or send the
+draft in that time, and a run can count a repeat on it, so a save would bring back a draft the
+operator removed or drop the count.
 
 ## Tests
 

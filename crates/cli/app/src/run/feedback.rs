@@ -431,6 +431,21 @@ impl Launcher {
         if value == draft.value {
             return say(output, "No change.\n");
         }
+        // Another terminal, or a run as it ends, can remove or rewrite the draft while the editor
+        // is open, and saving would bring back a discarded draft or drop a counted repeat.
+        let current = std::fs::read(&draft.path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+        if current.as_ref() != Some(&draft.value) {
+            let what = if current.is_some() {
+                "changed"
+            } else {
+                "was removed"
+            };
+            return Err(failed(format!(
+                "draft {number} {what} while the editor was open, so the edit is not saved"
+            )));
+        }
         replace(&draft.path, &value).map_err(|source| io_error("write", &draft.path, source))?;
         say(output, &format!("Saved draft {number}.\n"))
     }

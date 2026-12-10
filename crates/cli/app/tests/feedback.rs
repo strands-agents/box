@@ -378,6 +378,55 @@ fn an_edit_is_kept_only_when_it_passes_the_limits() {
 }
 
 #[test]
+fn an_edit_is_not_saved_when_the_draft_was_discarded_or_changed_while_the_editor_was_open() {
+    let home = Home::with(&["npm fails", "curl fails"]);
+    let edit = |meanwhile: &str| {
+        // The editor changes the page after `meanwhile` ran, as another terminal would.
+        let editor = format!(r#"sh -c '{meanwhile}; perl -pi -e s/npm/pnpm/ "$1"' sh"#);
+        output(
+            home.command(&["edit", "1"])
+                .env("EDITOR", editor)
+                .output()
+                .unwrap(),
+        )
+    };
+
+    // A run counts a repeat on the draft, which rewrites it.
+    let mut counted = home.read(1);
+    counted["seen"] = 2.into();
+    std::fs::write(home.draft(2).with_extension("new"), counted.to_string()).unwrap();
+    let rewrite = format!(
+        "mv {} {}",
+        home.draft(2).with_extension("new").display(),
+        home.draft(1).display()
+    );
+    let (ok, said, error) = edit(&rewrite);
+    assert!(!ok, "{said}");
+    assert!(
+        error.contains("changed while the editor was open"),
+        "{error}"
+    );
+    assert_eq!(home.read(1), counted, "the newer draft is kept as it is");
+
+    let discard = format!(
+        "{} feedback discard 1 --no-ask >/dev/null",
+        env!("CARGO_BIN_EXE_box")
+    );
+    let (ok, said, error) = edit(&discard);
+    assert!(!ok, "{said}");
+    assert!(
+        error.contains("removed while the editor was open"),
+        "{error}"
+    );
+    assert!(!home.draft(1).exists(), "the discarded draft stays gone");
+    let (_, list, _) = home.run(&["list"]);
+    assert!(
+        list.contains("curl fails") && !list.contains("npm"),
+        "{list}"
+    );
+}
+
+#[test]
 fn discard_asks_first_and_deletes_only_the_named_draft() {
     let home = Home::with(&["first", "second", "third"]);
     // Nothing can answer, so nothing goes.
