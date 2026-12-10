@@ -18,7 +18,7 @@ import tempfile
 import textwrap
 import types
 import unittest
-from unittest.mock import call, patch
+from unittest.mock import Mock, call, patch
 import zipfile
 
 spec = importlib.util.spec_from_file_location(
@@ -32,6 +32,7 @@ WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/deploy-box-a
 CLI_WORKFLOW = WORKFLOW.with_name("cli-release.yml")
 TEAM = "ABCDE12345"
 KEY = "-----BEGIN PRIVATE KEY-----\nMIGT\n-----END PRIVATE KEY-----\n"
+INSTALLER_SUBMISSION = "178eeaf4-4684-407b-87f5-492f9c59350b"
 SUBMISSION = "2efe2717-52ef-43a5-96dc-0797e4ca1041"
 # The files the release build packs beside the programs. Signing must keep them unchanged.
 BUILD_FILES = {
@@ -501,7 +502,94 @@ class MacOSReleaseTests(unittest.TestCase):
         for name, data in BUILD_FILES.items():
             self.assertEqual((package / name).read_bytes(), data)
 
-    def run_release(self, refused=False, missing=None):
+    @unittest.skipUnless(sys.platform == "darwin", "pkgbuild requires macOS")
+    def test_installer_preserves_version_location_and_payload(self):
+        from xml.etree import ElementTree
+        programs, kept, stage = (self.root / name for name in ("programs", "kept", "stage"))
+        release.unpack_build(self.build(), programs, kept)
+        release.stage_package(programs, kept, stage)
+        version = "2.3.4-preview.5"
+        installer = self.root / "release.pkg"
+        release.build_installer(stage, version, installer)
+        expanded = self.root / "expanded"
+        subprocess.run(["pkgutil", "--expand-full", installer, expanded], check=True)
+        info = ElementTree.parse(expanded / "PackageInfo").getroot()
+        self.assertEqual([info.get(key) for key in ("identifier", "version", "install-location")],
+                         ["org.strandsagents.box.cli", version, "/Library/Strands/Box/cli"])
+        subprocess.run(["diff", "-qr", stage, expanded / "Payload"], check=True)
+
+    def test_installer_requires_a_valid_staple_and_gatekeeper_approval(self):
+        package = self.root / "signed.pkg"
+        commands = [["xcrun", "stapler", "staple", str(package)],
+                    ["xcrun", "stapler", "validate", str(package)],
+                    ["spctl", "--assess", "--type", "install", str(package)]]
+        for failure in (None, 1, 2):
+            with self.subTest(failure=failure):
+                def run(command, **options):
+                    if failure is not None and command == commands[failure]:
+                        self.assertTrue(options["check"])
+                        raise subprocess.CalledProcessError(1, command)
+                    return subprocess.CompletedProcess(command, 0)
+                with patch.object(release.subprocess, "run", side_effect=run) as runner:
+                    if failure is None:
+                        release.staple_installer(package)
+                    else:
+                        with self.assertRaises(subprocess.CalledProcessError):
+                            release.staple_installer(package)
+                    self.assertEqual([c.args[0] for c in runner.call_args_list],
+                                     commands if failure is None else commands[:failure + 1])
+
+    def test_installer_requires_the_release_teams_installer_certificate(self):
+        for cert, team, expected in (("Installer", TEAM, True), ("Application", TEAM, False),
+                                     ("Installer", "OTHER12345", False)):
+            with self.subTest(cert=cert, team=team):
+                chain = f"    1. Developer ID {cert}: Example ({team})\n    2. Developer ID Installer: Example ({TEAM})"
+                with patch.object(release.subprocess, "check_output", return_value=chain):
+                    if expected:
+                        release.verify_installer_signature(self.root / "box.pkg", TEAM)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "signing identity"):
+                            release.verify_installer_signature(self.root / "box.pkg", TEAM)
+
+    def test_installer_signing_rejects_changes_to_the_package(self):
+        signer = Mock(team=TEAM)
+        pkg = self.root / "box.pkg"
+        def build(package, version, path):
+            self.assertEqual(version, "0.6.0-preview.3")
+            path.write_bytes(b"original")
+        def sign(unsigned, manifest, work, phase):
+            self.assertEqual(manifest["outputs"], [{"label": "macos", "path": pkg.name}])
+            self.assertEqual(manifest["app"]["signing_requirements"], {
+                "team_id": TEAM, "certificate_type": "developerIDInstallerDistribution"})
+            pkg.write_bytes(contents)
+            return self.root
+        def expand(command, **options):
+            if command[:2] == ["pkgutil", "--expand"]:
+                destination = Path(command[3])
+                destination.mkdir()
+                (destination / "Payload").write_bytes(Path(command[2]).read_bytes())
+            else:
+                return original_run(command, **options, capture_output=True)
+        original_run = subprocess.run
+        signer.sign.side_effect = sign
+        for case, team, contents, error in (
+            ("accepted", TEAM, b"original", None),
+            ("wrong team", "OTHER12345", b"original", ValueError),
+            ("modified payload", TEAM, b"changed", subprocess.CalledProcessError),
+        ):
+            work = self.root / case
+            work.mkdir()
+            chain = f"1. Developer ID Installer: Example ({team})"
+            with self.subTest(case=case), patch.object(release, "build_installer", side_effect=build), \
+                    patch.object(release.subprocess, "check_output", return_value=chain), \
+                    patch.object(release.subprocess, "run", side_effect=expand):
+                if error:
+                    with self.assertRaises(error):
+                        release.sign_installer(signer, self.root, "0.6.0-preview.3", work, pkg)
+                else:
+                    self.assertEqual(release.sign_installer(signer, self.root, "0.6.0-preview.3", work, pkg), pkg)
+
+    def run_release(self, refused=False, missing=None, installer=False, reject_staple=False):
         signed, created = [], []
 
         class Signer:
@@ -538,7 +626,20 @@ class MacOSReleaseTests(unittest.TestCase):
             source_sha="a" * 40, notary_secret=None, notary_keychain_profile="local")
         history = subprocess.CompletedProcess(
             [], int(refused), "", "Error: HTTP status code: 401" if refused else "")
+        installer_source = self.root / "signed.pkg"
+        if installer:
+            self.args.installer_output = self.root / "dist/box.pkg"
+            installer_source.write_bytes(b"signed")
+        def staple(path):
+            self.assertIn(("notarize installer", path.resolve()), self.checks)
+            self.assertEqual(path, installer_source)
+            if reject_staple:
+                raise ValueError("Ticket validation failed")
+            path.write_bytes(b"stapled")
         with patch.object(release, "Signer", Signer), \
+                patch.object(release, "sign_installer", return_value=installer_source) as sign_pkg, \
+                patch.object(release, "notarize_file", side_effect=check("notarize installer", INSTALLER_SUBMISSION)), \
+                patch.object(release, "staple_installer", side_effect=staple), \
                 patch.object(release, "notarytool", return_value=history) as tool, \
                 patch.object(release, "verify", side_effect=check("verify")), \
                 patch.object(release, "notarize", side_effect=check("notarize", SUBMISSION)), \
@@ -546,6 +647,23 @@ class MacOSReleaseTests(unittest.TestCase):
                 patch.object(release.subprocess, "run", side_effect=run):
             self.tool = tool
             release.release(self.args)
+            if installer:
+                sign_pkg.assert_called_once_with(created[0], self.args.work / "package", self.args.version,
+                                                 self.args.work, self.args.installer_output)
+
+    def test_release_publishes_only_the_stapled_bytes(self):
+        self.run_release(installer=True)
+        self.assertIn(("notarize installer", self.root / "signed.pkg"), self.checks)
+        self.assertEqual(self.args.installer_output.read_bytes(), b"stapled")
+        receipt = json.loads((self.root / "work/receipt.json").read_text())
+        self.assertEqual(receipt["installer_sha256"], release.digest(self.args.installer_output))
+        self.assertEqual(receipt["installer_notarization_id"], INSTALLER_SUBMISSION)
+
+    def test_failed_stapling_prevents_release_outputs(self):
+        with self.assertRaisesRegex(ValueError, "Ticket validation failed"):
+            self.run_release(installer=True, reject_staple=True)
+        self.assertFalse(self.args.installer_output.exists())
+        self.assertFalse(self.args.output.exists())
 
     def test_release_signs_notarizes_and_records_the_package(self):
         self.run_release()
@@ -1263,7 +1381,7 @@ class WorkflowGateTests(unittest.TestCase):
         check = workflow_command("Assert the expected tarballs, each carrying box")
         # download-artifact puts one matched artifact straight into assets/, and several into folders.
         for layout in (name, f"cli-{tag}-aarch64-apple-darwin/{name}"):
-            for case in ("signed", "wrong hash", "no hash", "unsigned dry run"):
+            for case in ("signed", "wrong hash", "no hash", "wrong installer", "missing installer", "unsigned dry run"):
                 with self.subTest(
                     layout=layout, case=case
                 ), tempfile.TemporaryDirectory() as directory:
@@ -1281,18 +1399,31 @@ class WorkflowGateTests(unittest.TestCase):
                             member = tarfile.TarInfo("./box")
                             member.size = len(kind)
                             output.addfile(member, io.BytesIO(kind.encode()))
+                    installer = name.removesuffix(".tar.gz") + ".pkg"
+                    pkg = root / "signed" / installer
+                    pkg.write_bytes(b"stapled installer")
+                    pkg_hash = release.digest(pkg)
+                    if case == "wrong installer":
+                        pkg.write_bytes(b"other installer")
+                    if case == "missing installer":
+                        pkg.unlink()
                     recorded = {"signed": release.digest(paths["signed"]),
+                                "wrong installer": release.digest(paths["signed"]),
+                                "missing installer": release.digest(paths["signed"]),
                                 "wrong hash": release.digest(paths["unsigned"])}.get(case, "")
                     environment = {**os.environ, "NEW_TAG": tag, "SIGNED_SHA256": recorded,
+                                   "INSTALLER_SHA256": pkg_hash,
+                                   "INCLUDE_INSTALLER": str(case != "unsigned dry run").lower(),
                                    "LINUX_PREVIEW": "false", "PUBLISH_LINUX_X86": "false",
                                    "SIGNED": "false" if case == "unsigned dry run" else "true"}
                     result = subprocess.run(["bash", "-c", collect], cwd=root, env=environment,
                                             capture_output=True, text=True)
-                    if case in ("wrong hash", "no hash"):
+                    if case in ("wrong hash", "no hash", "wrong installer", "missing installer"):
                         self.assertNotEqual(result.returncode, 0, result.stdout)
                         self.assertFalse((root / "release" / name).exists())
                         continue
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual((root / "release" / installer).is_file(), case == "signed")
                     published = paths["unsigned" if case == "unsigned dry run" else "signed"]
                     self.assertEqual((root / "release" / name).read_bytes(), published.read_bytes())
                     result = subprocess.run(["bash", "-c", check], cwd=root, env=environment,
@@ -1340,7 +1471,7 @@ class WorkflowGateTests(unittest.TestCase):
         for name in [job for job in workflow_jobs() if job != "sign-macos"]:
             with self.subTest(job=name):
                 job = workflow_job(name)
-                self.assertNotRegex(job, r"macos-signing(?![-\w])")
+                self.assertNotRegex(job, r"(?m)^ *(?:environment|name): macos-signing\s*$")
                 for text in ("id-token", "configure-aws-credentials", "CD_SIGNER_CALLER_ROLE",
                              "NOTARY_CREDENTIAL_SECRET"):
                     if name in ("cli", "attest") and text == "id-token":
@@ -1380,7 +1511,7 @@ class WorkflowGateTests(unittest.TestCase):
     def test_the_package_check_reads_the_packs_and_runs_a_box_with_the_signed_box(self):
         command = workflow_command("Verify the package and run a box with it")
         self.assertIn('scripts/macos-release-cli.py verify --package "$package"', command)
-        self.assertIn('"$package/box" --version | grep -F "$VERSION"', command)
+        self.assertIn('"$package/box" --version | grep -Fx "box $VERSION"', command)
         self.assertIn('cp -R test-corpus/profiles/probe "$home/.strands/box/profiles/probe"', command)
         self.assertTrue((WORKFLOW.parents[2] / "test-corpus/profiles/probe/profile.toml").is_file())
         self.assertIn('"$package/box" profile create claude --with bedrock --policy open', command)
@@ -1397,6 +1528,64 @@ class WorkflowGateTests(unittest.TestCase):
         check = workflow_job("verify-macos")
         self.assertIn("    needs: sign-macos\n", check)
         self.assertIn("      CD_SIGNER_TEAM_ID: ${{ needs.sign-macos.outputs.team_id }}\n", check)
+
+    def test_installer_gates_use_the_signed_standard_build(self):
+        for name in ("Collect the CLI tarballs", "Assert the expected tarballs, each carrying box"):
+            self.assertIn("INCLUDE_INSTALLER: ${{ inputs.sign && !inputs.native_filesystem_policy }}",
+                          workflow_step("bundle", name))
+        for name in ("Collect tarballs and compute SHA256SUMS.txt", "Assert the expected tarballs, each carrying box"):
+            self.assertIn("INCLUDE_INSTALLER: ${{ needs.cli.outputs.signed == 'true' && !inputs.native_filesystem_policy }}",
+                          workflow_step("inspect", name))
+        install = workflow_step("verify-macos", "Install the stapled package on a clean runner")
+        self.assertIn("INSTALLER_SHA256: ${{ needs.sign-macos.outputs.installer_sha256 }}", install)
+        self.assertIn('"$INSTALLER_SHA256" "$installer" | shasum -a 256 -c -', install)
+
+    def test_installer_smoke_runs_the_installed_binary(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            installed = root / "managed-cli"
+            installed.mkdir()
+            marker = root / "launches"
+            binary = installed / "box"
+            binary.write_text(f"""#!/bin/sh
+printf '%s %s\\n' "$0" "$1" >> '{marker}'
+case "$1" in
+  --version) echo 'box 2.3.4';;
+  profile) mkdir -p "$HOME/.strands/box/profiles/claude"; touch "$HOME/.strands/box/profiles/claude/profile.toml";;
+  run) echo signed > proof.txt;;
+  *) exit 1;;
+esac
+""")
+            binary.chmod(0o755)
+            (root / "signed").mkdir()
+            with tarfile.open(root / "signed/box-cli-v2.3.4-aarch64-apple-darwin.tar.gz", "w:gz") as archive:
+                archive.add(binary, arcname="box")
+            (root / "test-corpus/profiles/probe").mkdir(parents=True)
+            (root / "scripts").mkdir()
+            (root / "scripts/macos-release-cli.py").write_text("# Signature verification has its own tests.\n")
+            probe = workflow_command("Verify the package and run a box with it")
+            probe = probe.replace("/Library/Strands/Box/cli", str(installed))
+            env = dict(os.environ, RUNNER_TEMP=directory, VERSION="2.3.4", NEW_TAG="v2.3.4",
+                       NATIVE_FILESYSTEM_POLICY="false", BOX_TEST_INSTALLATION_ID="")
+            result = subprocess.run(["bash", "-c", probe], cwd=root, env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(marker.read_text().splitlines(), [f"{binary} {verb}" for verb in ("--version", "profile", "run")])
+
+    def test_installer_approval_preflight_requires_a_configured_reviewer(self):
+        step = workflow_step("build", "Check approval settings for installer signing")
+        self.assertIn("inputs.sign && !inputs.native_filesystem_policy", step)
+        command = workflow_command("Check approval settings for installer signing")
+        with tempfile.TemporaryDirectory() as directory:
+            curl = Path(directory) / "curl"
+            curl.write_text('#!/bin/sh\nprintf "%s\\n" "$RESPONSE"\nexit "$STATUS"\n')
+            curl.chmod(0o755)
+            for reviewers, status, expected in (([1], 0, True), ([], 0, False), ([], 22, False)):
+                response = {"protection_rules": [{"type": "required_reviewers", "reviewers": reviewers}]}
+                env = dict(os.environ, PATH=f"{directory}:{os.environ['PATH']}", RESPONSE=json.dumps(response),
+                           STATUS=str(status), GITHUB_API_URL="https://example.invalid", GITHUB_REPOSITORY="example/box")
+                with self.subTest(reviewers=reviewers, status=status):
+                    result = subprocess.run(["bash", "-eo", "pipefail", "-c", command], env=env, capture_output=True)
+                    self.assertEqual(result.returncode == 0, expected)
 
     def test_the_signing_jobs_have_time_for_the_script_waits(self):
         def limit(name):

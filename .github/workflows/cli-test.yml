@@ -263,6 +263,7 @@ jobs:
         run: |
           sh -n install.sh scripts/package_macos.sh
           python3 scripts/test_distribution.py
+          python3 scripts/test_macos_release_cli.py MacOSReleaseTests.test_installer_preserves_version_location_and_payload
 
       # Lint runs after the checks, so a lint failure does not skip them. Format runs on Linux only.
       - name: Clippy

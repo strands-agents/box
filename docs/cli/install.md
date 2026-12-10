@@ -155,6 +155,17 @@ curl -fsSL https://raw.githubusercontent.com/strands-agents/box/main/install.sh 
 This leaves your shell's startup files alone, so put `~/.local/bin` on your `PATH` in your own
 setup.
 
+## Install on managed Macs
+
+For releases that include an Apple silicon installer, download `box-cli-<tag>-aarch64-apple-darwin.pkg`
+from the [Box release](https://github.com/strands-agents/box/releases). Open it in Installer or
+deploy the package through Jamf. The installer carries Apple's notarization ticket so macOS can
+check it offline. Your organization's software policy still applies.
+
+Run `/Library/Strands/Box/cli/box --version` to check the installed version. To use `box` by name,
+add `/Library/Strands/Box/cli` to your `PATH`. Deploy the next release's installer to the same Mac
+to upgrade. The package keeps user profiles in place.
+
 ## Install with Homebrew
 
 On macOS and Linux, install `box` from the
@@ -226,7 +237,12 @@ this terminal, so add `target/debug` to your `PATH` in your shell's startup file
 
 ## Uninstall
 
-Remove the releases and the link:
+For a managed `.pkg` installation, remove the Jamf deployment policy first if it reinstalls Box.
+As an administrator, remove `/Library/Strands/Box/cli` and run
+`sudo pkgutil --forget org.strandsagents.box.cli` to remove the installation receipt.
+Remove the directory from your `PATH` if you added it. Users keep their profiles and run records.
+
+For an `install.sh` installation, remove its releases and link:
 
 ```sh
 rm -rf ~/.strands/box/packages
