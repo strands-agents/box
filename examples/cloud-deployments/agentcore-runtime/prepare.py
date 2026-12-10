@@ -11,7 +11,7 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parent
-BOX_REVISION = "b4e3d3999d0df8d3b916dfc081868c451b7bbfe9"
+BOX_REVISION = "be2b33dd6e0d7b536657e4bb2bec282357a1e4b0"
 BINARIES = {"strands-box": "box", "strands-box-contain-trampoline": "strands-box-contain-trampoline",
             "strands-box-sock-alias": "strands-box-sock-alias"}
 
