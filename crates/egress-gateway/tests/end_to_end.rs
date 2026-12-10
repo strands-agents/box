@@ -117,15 +117,14 @@ fn adapter_starts_and_surfaces_handle_wiring() {
     handle.shutdown();
 }
 
-/// Every connection is terminated and inspected, so a **plaintext** upstream is no
-/// longer reachable: the CONNECT is acked, the client's next bytes are treated as a TLS ClientHello,
-/// and a plaintext `GET` fails the handshake instead of being spliced through un-inspected.
+/// A **plaintext** upstream is reachable only through per-request mediation: the CONNECT is acked,
+/// the gateway sees a request line instead of a TLS ClientHello, and serves the request on the
+/// plain-HTTP path. `effect_interception.rs` proves the request effect it raises.
 ///
-/// This is the property that replaced the opaque tunnel. A connection whose plaintext the boundary
-/// cannot see could not raise `net:request`/`net:response`, so it would be exempt from two of the
-/// three authorizations.
+/// A connection whose plaintext the boundary cannot see could not raise `net:request`/`net:response`,
+/// so a plaintext request must never be spliced through unparsed.
 #[test]
-fn a_plaintext_upstream_is_no_longer_reachable_un_inspected() {
+fn a_plaintext_upstream_is_reachable_only_through_per_request_mediation() {
     let upstream = spawn_echo_upstream();
     let host = "127.0.0.1";
 
@@ -138,10 +137,8 @@ fn a_plaintext_upstream_is_no_longer_reachable_un_inspected() {
 
     let mut client =
         TcpStream::connect(("127.0.0.1", handle.port().expect("TCP mode has a port"))).unwrap();
-    let connect = format!(
-        "CONNECT {host}:{} HTTP/1.1\r\nHost: {host}\r\n\r\n",
-        upstream.port()
-    );
+    let authority = format!("{host}:{}", upstream.port());
+    let connect = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n");
     client.write_all(connect.as_bytes()).unwrap();
 
     let mut resp = [0u8; 128];
@@ -149,19 +146,32 @@ fn a_plaintext_upstream_is_no_longer_reachable_un_inspected() {
     let head = String::from_utf8_lossy(&resp[..n]);
     assert!(
         head.contains("200 Connection Established"),
-        "the CONNECT is still acked before termination: {head}"
+        "the CONNECT is acked before the tunnel is classified: {head}"
     );
 
-    // The boundary now expects a TLS handshake. A plaintext request cannot be tunneled.
-    client
+    // A request naming another port than the CONNECT authority is refused, not forwarded.
+    let mut refused = TcpStream::connect(("127.0.0.1", handle.port().unwrap())).unwrap();
+    refused.write_all(connect.as_bytes()).unwrap();
+    let _ = refused.read(&mut resp).unwrap();
+    refused
         .write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
         .unwrap();
+    let mut reply = Vec::new();
+    let _ = refused.read_to_end(&mut reply);
+    let reply = String::from_utf8_lossy(&reply);
+    assert!(
+        !reply.contains("200 OK"),
+        "an unbound request must not complete: {reply}"
+    );
+
+    let request = format!("GET / HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n");
+    client.write_all(request.as_bytes()).unwrap();
     let mut reply = Vec::new();
     let _ = client.read_to_end(&mut reply);
     let reply = String::from_utf8_lossy(&reply);
     assert!(
-        !reply.contains("200 OK"),
-        "an un-inspected plaintext exchange must not complete: {reply}"
+        reply.contains("200 OK"),
+        "the mediated request completes: {reply}"
     );
 }
 

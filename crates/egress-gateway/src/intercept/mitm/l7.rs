@@ -549,6 +549,41 @@ async fn run_l7_legs(
     })
 }
 
+/// Forward a plaintext HTTP/1 request carried in an admitted CONNECT tunnel, bound to its authority.
+pub(crate) async fn forward_tunneled_plain(
+    upstream: TcpStream,
+    backend: Option<&BackendDial>,
+    connect: &ConnectRequest,
+    parsed: http1::ParsedRequest,
+    state: &SharedState,
+    correlation: RequestId,
+    completion: &ResponseCompletion,
+) -> Result<WorkloadResponse> {
+    let correlation = correlation.with_headers(&parsed.headers);
+    // The tunnel names its destination once, in CONNECT; the request must name the same one.
+    if let Err(error) =
+        validate_request_binding(connect, &parsed.method, &parsed.target, &parsed.headers)
+    {
+        let refusal = WorkloadResponse::refusal(error.http_status(), b"request authority rejected");
+        let request = (parsed.method.as_str(), parsed.target.as_str());
+        let reason = error.to_string();
+        return Ok(deny(state, connect, request, &reason, correlation, refusal));
+    }
+    let target = parsed.target.clone();
+    forward_plain(
+        upstream,
+        backend,
+        connect,
+        parsed,
+        target,
+        false,
+        state,
+        correlation,
+        completion,
+    )
+    .await
+}
+
 /// Run [`run_l7_legs`] for a plain-HTTP request; `origin_target` is its `/path?query`. When `backend`
 /// re-routes the destination, the upstream leg dials the backend (with TLS when the backend scheme is
 /// `https`), and `run_l7_legs` rewrites `Host` to the backend. `upgraded` marks a request to a host in

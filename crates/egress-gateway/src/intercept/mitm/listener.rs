@@ -267,8 +267,8 @@ pub(crate) fn open_governed_upstream(
     // Authorization is Cedar's, enforced inside `open_upstream` through the `EffectInterceptor` seam
     // (`EffectAttempt::Connect`) before the socket opens — there is no allow/deny authority in this
     // crate. The Connect carries the ORIGINAL host and port; the backend address and port appear only
-    // in the dialled `address`. Every connection is terminated and inspected; see `open_upstream`'s
-    // `http_visibility` for why no route is an opaque tunnel.
+    // in the dialled `address`. What the tunnel carries decides how it is served; see
+    // `open_upstream`'s `http_visibility`.
     let upstream = open_upstream(state, connect, &pinned, correlation)?;
     Ok((upstream, backend))
 }
@@ -309,17 +309,10 @@ fn open_upstream(
             host: &connect.host,
             port: connect.port,
             address,
-            // **Unconditionally true, so TLS termination is never selective.** Every connection is
-            // terminated and inspected; no opaque-tunnel path exists.
-            //
-            // This arrived through three layers — a `SharedState::route_needs_http` that returned
-            // `true` for every route, a `needs_http` local at each caller, and a parameter on this
-            // function. All three are gone. A maintainer reading them went looking for the selective
-            // path they implied, and there was none to find.
-            //
-            // The field stays because `EffectAttempt` is in this crate's frozen `lib.rs` `pub use`
-            // set, and it is an attribute a policy adapter could expose to a rule. Its one production
-            // consumer, `policy`'s egress adapter, discards it today.
+            // True at connect time: the gateway learns what a tunnel carries only after the ack.
+            // TLS is terminated and plaintext HTTP/1 is mediated per request; a tunnel carrying
+            // neither is relayed raw on this decision alone (`serve_tunnel`). The field stays in the
+            // public `EffectAttempt`; `policy`'s egress adapter discards it today.
             http_visibility: true,
         };
         let permit = match state.effect_interceptor.intercept(&attempt) {

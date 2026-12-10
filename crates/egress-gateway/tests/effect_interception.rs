@@ -2602,3 +2602,222 @@ fn a_reply_the_server_holds_open_finishes_once_its_answer_arrives() {
     );
     drop(sender);
 }
+
+/// Start a gateway that records every effect and resolves `host` to loopback.
+fn recording_gateway(host: &str, interceptor: RecordingInterceptor) -> egress_gateway::MitmHandle {
+    MitmInterceptor::start(
+        MitmConfig {
+            dns_overrides: vec![(host.to_string(), "127.0.0.1".parse().unwrap())],
+            ..MitmConfig::default()
+        },
+        no_injection(),
+        Arc::new(interceptor),
+    )
+    .unwrap()
+}
+
+/// Open a CONNECT tunnel to `host:port` through the gateway and return the client socket.
+fn open_tunnel(handle: &egress_gateway::MitmHandle, host: &str, port: u16) -> std::net::TcpStream {
+    use std::io::Write;
+    let mut client = std::net::TcpStream::connect(("127.0.0.1", proxy_port(handle))).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    write!(
+        client,
+        "CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n"
+    )
+    .unwrap();
+    let ack = harness::read_http_head(&mut client);
+    assert!(ack.contains("200 Connection Established"), "{ack}");
+    client
+}
+
+#[test]
+fn a_plaintext_request_in_a_tunnel_is_mediated_per_request() {
+    use std::io::{Read, Write};
+    let host = "tunnel-plain.test";
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let upstream = std::thread::spawn(move || {
+        let (mut tcp, _) = listener.accept().unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let request = harness::read_http_head(&mut tcp);
+        tcp.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .unwrap();
+        request
+    });
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let handle = recording_gateway(host, RecordingInterceptor::allowing(events.clone()));
+    let mut client = open_tunnel(&handle, host, port);
+    write!(
+        client,
+        "GET /tunneled?q=1 HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut reply = String::new();
+    client.read_to_string(&mut reply).unwrap();
+
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    assert!(reply.ends_with("ok"), "{reply}");
+    let request = upstream.join().unwrap();
+    assert!(
+        request.starts_with("GET /tunneled?q=1 HTTP/1.1\r\n"),
+        "{request}"
+    );
+    let events = wait_for_event_count(&events, 7);
+    assert_eq!(
+        event_names(&events)[..5],
+        [
+            "attempt:resolve",
+            "attempt:connect",
+            "outcome:connect",
+            "attempt:request",
+            "attempt:response",
+        ]
+    );
+    assert!(events.iter().any(|event| matches!(
+        event,
+        Event::Attempt(AttemptSnapshot::HttpRequest { host: seen, path, .. })
+            if seen == host && path == "/tunneled"
+    )));
+}
+
+#[test]
+fn a_tunneled_plaintext_request_denied_by_policy_never_reaches_the_upstream() {
+    use std::io::{Read, Write};
+    let host = "tunnel-plain-denied.test";
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let handle = recording_gateway(
+        host,
+        RecordingInterceptor::denying(events.clone(), EffectKind::HttpRequest),
+    );
+    let mut client = open_tunnel(&handle, host, port);
+    let (mut accepted, _) = listener.accept().unwrap();
+    write!(
+        client,
+        "POST /upload HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Length: 4\r\n\r\ndata"
+    )
+    .unwrap();
+    let mut reply = String::new();
+    client.read_to_string(&mut reply).unwrap();
+
+    assert!(reply.starts_with("HTTP/1.1 403"), "{reply}");
+    accepted
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    let mut seen = Vec::new();
+    let _ = accepted.read_to_end(&mut seen);
+    assert!(seen.is_empty(), "the upstream received {seen:?}");
+}
+
+#[test]
+fn a_tunneled_plaintext_request_naming_another_host_is_refused() {
+    use std::io::{Read, Write};
+    let host = "tunnel-plain-bound.test";
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let handle = recording_gateway(host, RecordingInterceptor::allowing(events.clone()));
+    let mut client = open_tunnel(&handle, host, port);
+    write!(
+        client,
+        "GET / HTTP/1.1\r\nHost: elsewhere.test\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut reply = String::new();
+    client.read_to_string(&mut reply).unwrap();
+
+    assert!(reply.starts_with("HTTP/1.1 4"), "{reply}");
+    assert!(
+        !event_names(&events.lock().unwrap()).contains(&"attempt:request"),
+        "a request bound to another authority must raise no request effect"
+    );
+}
+
+#[test]
+fn a_tunnel_carrying_neither_tls_nor_http_is_relayed_raw_on_the_connect_decision() {
+    use std::io::{Read, Write};
+    let host = "tunnel-raw.test";
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let upstream = std::thread::spawn(move || {
+        let (mut tcp, _) = listener.accept().unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut startup = [0u8; 8];
+        tcp.read_exact(&mut startup).unwrap();
+        tcp.write_all(b"N").unwrap();
+        startup
+    });
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let handle = recording_gateway(host, RecordingInterceptor::allowing(events.clone()));
+    let mut client = open_tunnel(&handle, host, port);
+    // A PostgreSQL SSLRequest: a length and a code, no request line.
+    client
+        .write_all(&[0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f])
+        .unwrap();
+    let mut answer = [0u8; 1];
+    client.read_exact(&mut answer).unwrap();
+
+    assert_eq!(&answer, b"N");
+    assert_eq!(
+        upstream.join().unwrap(),
+        [0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f]
+    );
+    assert_eq!(
+        event_names(&events.lock().unwrap()),
+        vec!["attempt:resolve", "attempt:connect", "outcome:connect"]
+    );
+}
+
+#[test]
+fn a_server_that_speaks_first_is_relayed_raw() {
+    use std::io::{Read, Write};
+    let host = "tunnel-banner.test";
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let upstream = std::thread::spawn(move || {
+        let (mut tcp, _) = listener.accept().unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        tcp.write_all(b"SSH-2.0-test\r\n").unwrap();
+        let mut reply = [0u8; 14];
+        tcp.read_exact(&mut reply).unwrap();
+        reply
+    });
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let handle = recording_gateway(host, RecordingInterceptor::allowing(events));
+    let mut client = open_tunnel(&handle, host, port);
+    let mut banner = [0u8; 14];
+    client.read_exact(&mut banner).unwrap();
+    client.write_all(b"SSH-2.0-mine\r\n").unwrap();
+
+    assert_eq!(&banner, b"SSH-2.0-test\r\n");
+    assert_eq!(&upstream.join().unwrap(), b"SSH-2.0-mine\r\n");
+}
+
+#[test]
+fn an_http2_prior_knowledge_tunnel_is_refused_without_reaching_the_upstream() {
+    use std::io::{Read, Write};
+    let host = "tunnel-h2c.test";
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let handle = recording_gateway(host, RecordingInterceptor::allowing(events));
+    let mut client = open_tunnel(&handle, host, port);
+    let (mut accepted, _) = listener.accept().unwrap();
+    client
+        .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+        .unwrap();
+    let mut reply = Vec::new();
+    let _ = client.read_to_end(&mut reply);
+
+    assert!(reply.is_empty(), "{reply:?}");
+    accepted
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    let mut seen = Vec::new();
+    let _ = accepted.read_to_end(&mut seen);
+    assert!(seen.is_empty(), "the upstream received {seen:?}");
+}
