@@ -2,7 +2,7 @@
 
 use zeroize::Zeroizing;
 
-use crate::{Destination, Secret};
+use crate::{Destination, InjectMode, Secret};
 
 /// An outbound request, as much of it as the vault needs to decide what to attach.
 #[derive(Debug, Clone, Copy)]
@@ -190,15 +190,25 @@ pub struct Redactions {
 }
 
 impl Redactions {
-    /// Scan `res` for `secret` and return the redactions needed, or `None` if it did not leak.
-    pub(crate) fn scan(res: &Inbound<'_>, secret: &Secret) -> Option<Self> {
-        let secret = secret.as_str();
-        let body = redact_in_bytes(res.body, secret.as_bytes());
+    /// Scan `res` for each wire form of `secret` under `inject`, returning `None` if none leaked.
+    pub(crate) fn scan(res: &Inbound<'_>, secret: &Secret, inject: &InjectMode) -> Option<Self> {
+        let forms = crate::legs::wire_forms(inject, secret.as_str());
+        // A later form can still sit in an earlier pass's output, so each replaced copy is wiped.
+        let mut body: Option<Zeroizing<Vec<u8>>> = None;
+        for form in &forms {
+            let scanned = body.as_ref().map_or(res.body, |body| body.as_slice());
+            if let Some(redacted) = redact_in_bytes(scanned, form.as_bytes()) {
+                body = Some(Zeroizing::new(redacted));
+            }
+        }
+        let body = body.map(|mut body| std::mem::take(&mut *body));
         let set_headers: Vec<(String, String)> = res
             .headers
             .iter()
-            .filter(|(_, value)| value.contains(secret))
-            .map(|(name, value)| (name.clone(), value.replace(secret, REDACTION)))
+            .filter_map(|(name, value)| {
+                let redacted = redact_in_str(value, forms.iter().map(|form| form.as_str()))?;
+                Some((name.clone(), redacted))
+            })
             .collect();
 
         (body.is_some() || !set_headers.is_empty()).then_some(Self { body, set_headers })
@@ -215,6 +225,24 @@ impl Redactions {
             .iter()
             .map(|(name, value)| (name.as_str(), value.as_str()))
     }
+}
+
+/// Replace each of `forms` in `value`, in order, returning `None` when none appears.
+pub(crate) fn redact_in_str<'a>(
+    value: &str,
+    forms: impl IntoIterator<Item = &'a str>,
+) -> Option<String> {
+    // A later form can still sit in an earlier pass's output, so each replaced copy is wiped.
+    let mut redacted: Option<Zeroizing<String>> = None;
+    for form in forms {
+        let scanned = redacted
+            .as_ref()
+            .map_or(value, |redacted| redacted.as_str());
+        if scanned.contains(form) {
+            redacted = Some(Zeroizing::new(scanned.replace(form, REDACTION)));
+        }
+    }
+    redacted.map(|mut redacted| std::mem::take(&mut *redacted))
 }
 
 /// Replace every occurrence of `needle` in `haystack` with the redaction marker, returning
@@ -286,6 +314,11 @@ mod tests {
             .expect("the scan fixtures are usable values")
     }
 
+    /// A placement whose only wire form is the literal secret.
+    fn bearer() -> InjectMode {
+        InjectMode::header("Bearer {}", None).unwrap()
+    }
+
     /// The secret-bearing accessors vend the wiped wrapper, so the default copy carries the wipe.
     #[test]
     fn the_secret_bearing_accessors_vend_the_wrapper_not_a_bare_str() {
@@ -311,9 +344,12 @@ mod tests {
 
     #[test]
     fn scan_finds_the_secret_in_the_body() {
-        let redactions =
-            Redactions::scan(&inbound(&[], b"{\"echo\":\"sk_live\"}"), &secret("sk_live"))
-                .expect("the secret leaked");
+        let redactions = Redactions::scan(
+            &inbound(&[], b"{\"echo\":\"sk_live\"}"),
+            &secret("sk_live"),
+            &bearer(),
+        )
+        .expect("the secret leaked");
         let body = String::from_utf8(redactions.body().unwrap().to_vec()).unwrap();
         assert!(!body.contains("sk_live"));
         assert!(body.contains("[REDACTED]"));
@@ -322,7 +358,7 @@ mod tests {
     #[test]
     fn scan_finds_the_secret_in_a_header() {
         let headers = vec![("X-Echo".to_string(), "sk_live".to_string())];
-        let redactions = Redactions::scan(&inbound(&headers, b""), &secret("sk_live"))
+        let redactions = Redactions::scan(&inbound(&headers, b""), &secret("sk_live"), &bearer())
             .expect("the secret leaked");
         assert!(redactions.body().is_none());
         let set: Vec<(&str, &str)> = redactions.set_headers().collect();
@@ -331,7 +367,14 @@ mod tests {
 
     #[test]
     fn scan_returns_none_when_nothing_leaked() {
-        assert!(Redactions::scan(&inbound(&[], b"{\"ok\":true}"), &secret("sk_live")).is_none());
+        assert!(
+            Redactions::scan(
+                &inbound(&[], b"{\"ok\":true}"),
+                &secret("sk_live"),
+                &bearer()
+            )
+            .is_none()
+        );
     }
 
     // `scan_refuses_an_empty_secret` was deleted with the guard it pinned. It asserted that an
@@ -343,9 +386,12 @@ mod tests {
     /// Every occurrence is redacted, not only the first.
     #[test]
     fn scan_redacts_every_occurrence() {
-        let redactions =
-            Redactions::scan(&inbound(&[], b"a sk_live b sk_live c"), &secret("sk_live"))
-                .expect("the secret leaked twice");
+        let redactions = Redactions::scan(
+            &inbound(&[], b"a sk_live b sk_live c"),
+            &secret("sk_live"),
+            &bearer(),
+        )
+        .expect("the secret leaked twice");
         let body = String::from_utf8(redactions.body().unwrap().to_vec()).unwrap();
         assert_eq!(body, "a [REDACTED] b [REDACTED] c");
     }

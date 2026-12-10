@@ -82,6 +82,15 @@ when { context.input.host == "api.github.com" };
 | `basic_auth` | `Authorization: Basic <base64 of the credential>`. The credential is `user:password`. | The password, in `Authorization: Basic <base64 of user:placeholder>` |
 | `query_param` | `<param>=<credential>` in the query string | `<param>=<placeholder>` |
 
+With `basic_auth`, the gateway replaces three forms of the credential with `[REDACTED]` in a
+response from the route's destinations: the whole `user:password` text, its base64 value, and the
+password alone. When the password is empty, the gateway replaces the user name alone instead.
+Otherwise it never replaces the user name alone. For an API that takes its key as the user name,
+store the credential as `<key>:` with an empty password when the server accepts one. When it does
+not, use `header` placement only if the API accepts the key in a header of its own. The gateway
+replaces a short or common password wherever it appears in a response. On any other `basic_auth`
+route whose server accepts any password, use a long one that does not occur in ordinary responses.
+
 ## Destinations
 
 Each entry in `destinations` is a host, with an optional port and path.

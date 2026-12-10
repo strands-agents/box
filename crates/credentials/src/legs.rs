@@ -316,6 +316,26 @@ pub(crate) fn attach_secret(inject: &InjectMode, secret: &str, attachment: &mut 
     }
 }
 
+/// List each wire form of `secret` under `inject`, in the order a response scrub scans them.
+pub(crate) fn wire_forms(inject: &InjectMode, secret: &str) -> Vec<Zeroizing<String>> {
+    let mut forms = Vec::with_capacity(3);
+    forms.push(Zeroizing::new(secret.to_owned()));
+    if matches!(inject, InjectMode::BasicAuth) {
+        forms.push(Zeroizing::new(BASE64.encode(secret.as_bytes())));
+        // The password goes last: a short one can sit inside the base64 text, and redacting it
+        // first would break that match and leave the rest of the base64 readable. With an empty
+        // password the user name is the only secret part, so it takes that place. Only this form
+        // can be empty, since `Secret` refuses an empty value, and an empty one is not pushed.
+        if let Some((user, password)) = secret.split_once(':') {
+            let last = if password.is_empty() { user } else { password };
+            if !last.is_empty() {
+                forms.push(Zeroizing::new(last.to_owned()));
+            }
+        }
+    }
+    forms
+}
+
 /// Read the phantom the harness placed at `location`.
 fn observe_phantom(req: &Outbound<'_>, location: &InjectMode) -> Option<Zeroizing<String>> {
     let observed = match location {

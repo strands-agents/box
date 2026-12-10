@@ -1009,6 +1009,193 @@ fn base64_encode(input: &[u8]) -> String {
     out
 }
 
+/// A fake `user:password` credential for the `basic_auth` response-scrub tests.
+const FAKE_PAIR: &str = "fake-user:fake-pass-0123";
+
+/// Echo `echo` from an `env://` route holding `secret`, and return what each response scrub leaves:
+/// the streamed body split inside the echo, a streamed header, the whole body, and its header.
+fn scrubbed_echo(var: &str, secret: &str, inject: InjectMode, echo: &str) -> [String; 4] {
+    set_var(var, secret);
+    let store = Vault::open(VaultConfig::new(Backend::local(), "tenant-a").route(
+        RouteSpec::opaque(
+            DestinationPattern::parse("api.echo.example").unwrap(),
+            Locator::parse_uri(&format!("env://{var}")).unwrap(),
+            inject,
+        ),
+    ))
+    .expect("the route resolves")
+    .into_vault();
+    clear_var(var);
+    let destination = dest("api.echo.example", 443, "/");
+    let text = format!("echo {echo} end");
+
+    let mut redactor = store
+        .response_redactor(destination)
+        .expect("a fixed secret has a streaming scrubber");
+    let streamed_header = redactor
+        .redact_header(&text)
+        .unwrap_or_else(|| text.clone());
+    let (first, second) = text.as_bytes().split_at("echo ".len() + echo.len() / 2);
+    let mut streamed = redactor.push(first);
+    streamed.extend(redactor.push(second));
+    streamed.extend(redactor.finish());
+
+    let headers = [("X-Echo".to_string(), text.clone())];
+    let whole = store.redact_leaks(credentials::Inbound {
+        destination,
+        headers: &headers,
+        body: text.as_bytes(),
+    });
+    let whole_body = whole
+        .as_ref()
+        .and_then(|redactions| redactions.body())
+        .map_or_else(|| text.clone().into_bytes(), <[u8]>::to_vec);
+    let whole_header = whole
+        .as_ref()
+        .and_then(|redactions| redactions.set_headers().next())
+        .map_or_else(|| text.clone(), |(_, value)| value.to_string());
+
+    [
+        String::from_utf8(streamed).unwrap(),
+        streamed_header,
+        String::from_utf8(whole_body).unwrap(),
+        whole_header,
+    ]
+}
+
+/// A `basic_auth` route redacts an echoed `user:password` pair as one marker.
+#[test]
+fn a_basic_auth_env_route_redacts_an_echoed_pair() {
+    let scrubbed = scrubbed_echo(
+        "E2E_BASIC_ECHO_PAIR",
+        FAKE_PAIR,
+        InjectMode::basic_auth(),
+        FAKE_PAIR,
+    );
+    assert_eq!(scrubbed, ["echo [REDACTED] end"; 4]);
+}
+
+/// A `basic_auth` route redacts the password an upstream echoes without its user name.
+#[test]
+fn a_basic_auth_env_route_redacts_an_echoed_password() {
+    let scrubbed = scrubbed_echo(
+        "E2E_BASIC_ECHO_PASSWORD",
+        FAKE_PAIR,
+        InjectMode::basic_auth(),
+        "fake-pass-0123",
+    );
+    assert_eq!(scrubbed, ["echo [REDACTED] end"; 4]);
+}
+
+/// A `basic_auth` password starts after the first colon, so one holding a colon is redacted whole.
+#[test]
+fn a_basic_auth_env_route_redacts_an_echoed_password_that_holds_a_colon() {
+    let scrubbed = scrubbed_echo(
+        "E2E_BASIC_ECHO_COLON_PASSWORD",
+        "fake-user:fake:pass-0123",
+        InjectMode::basic_auth(),
+        "fake:pass-0123",
+    );
+    assert_eq!(scrubbed, ["echo [REDACTED] end"; 4]);
+}
+
+/// A `basic_auth` password of one byte is scanned, so each occurrence of that byte is redacted.
+#[test]
+fn a_basic_auth_env_route_redacts_each_occurrence_of_a_one_byte_password() {
+    // `~` is in neither the user name nor the base64 alphabet, so only the password form matches it.
+    let scrubbed = scrubbed_echo(
+        "E2E_BASIC_ECHO_ONE_BYTE_PASSWORD",
+        "fake-user:~",
+        InjectMode::basic_auth(),
+        "a~b~~c",
+    );
+    assert_eq!(scrubbed, ["echo a[REDACTED]b[REDACTED][REDACTED]c end"; 4]);
+}
+
+/// A `basic_auth` route redacts the base64 value it sent in `Authorization: Basic`.
+#[test]
+fn a_basic_auth_env_route_redacts_an_echoed_base64_value() {
+    let echo = format!("Basic {}", base64_encode(FAKE_PAIR.as_bytes()));
+    let scrubbed = scrubbed_echo(
+        "E2E_BASIC_ECHO_BASE64",
+        FAKE_PAIR,
+        InjectMode::basic_auth(),
+        &echo,
+    );
+    assert_eq!(scrubbed, ["echo Basic [REDACTED] end"; 4]);
+}
+
+/// A `basic_auth` route redacts the user name alone only when the password is empty, and a secret
+/// with no colon or no user name scans nothing but its literal and base64 forms.
+#[test]
+fn a_basic_auth_env_route_redacts_the_user_name_alone_only_when_the_password_is_empty() {
+    // `part` is the user name of the first two secrets, and text the last two never scan for.
+    for (var, secret, part, scrubbed_part) in [
+        (
+            "E2E_BASIC_EMPTY_PASSWORD",
+            "fake-user:",
+            "fake-user",
+            "[REDACTED]",
+        ),
+        ("E2E_BASIC_USER_NAME", FAKE_PAIR, "fake-user", "fake-user"),
+        ("E2E_BASIC_NO_COLON", "fake-no-colon", "fake", "fake"),
+        ("E2E_BASIC_ONLY_COLON", ":", "fake-user", "fake-user"),
+    ] {
+        for (echo, expected) in [
+            (secret.to_string(), "echo [REDACTED] end".to_string()),
+            (
+                base64_encode(secret.as_bytes()),
+                "echo [REDACTED] end".to_string(),
+            ),
+            (part.to_string(), format!("echo {scrubbed_part} end")),
+        ] {
+            let scrubbed = scrubbed_echo(var, secret, InjectMode::basic_auth(), &echo);
+            assert_eq!(scrubbed, [expected.as_str(); 4], "{secret}");
+        }
+    }
+}
+
+/// A `basic_auth` user name is scanned after the base64 form, so one inside it leaves it whole.
+#[test]
+fn a_basic_auth_env_route_scans_the_user_name_after_the_base64_value() {
+    // `j:` encodes to `ajo=`, which holds the user name `j`; the marker and the wrapper do not.
+    let scrubbed = scrubbed_echo(
+        "E2E_BASIC_USER_NAME_IN_BASE64",
+        "j:",
+        InjectMode::basic_auth(),
+        "ajo=",
+    );
+    assert_eq!(scrubbed, ["echo [REDACTED] end"; 4]);
+}
+
+/// Known limit, not a goal: each form is scanned over the previous pass's output, so a password
+/// that overlaps an echoed pair keeps the bytes before the pair.
+#[test]
+fn a_basic_auth_env_route_keeps_part_of_a_password_that_overlaps_an_echoed_pair() {
+    // The pair pass takes `u:abcu`, which breaks the match of the password `abcu` before it.
+    let scrubbed = scrubbed_echo(
+        "E2E_BASIC_ECHO_OVERLAP",
+        "u:abcu",
+        InjectMode::basic_auth(),
+        "abcu:abcu",
+    );
+    assert_eq!(scrubbed, ["echo abc[REDACTED] end"; 4]);
+}
+
+/// A placement other than `basic_auth` scans only the literal secret, even one shaped like a pair.
+#[test]
+fn a_header_env_route_redacts_only_the_literal_secret() {
+    let base64 = base64_encode(FAKE_PAIR.as_bytes());
+    for (echo, expected) in [
+        (FAKE_PAIR, "echo [REDACTED] end".to_string()),
+        ("fake-pass-0123", "echo fake-pass-0123 end".to_string()),
+        (base64.as_str(), format!("echo {base64} end")),
+    ] {
+        let scrubbed = scrubbed_echo("E2E_HEADER_ECHO", FAKE_PAIR, header("Bearer {}"), echo);
+        assert_eq!(scrubbed, [expected.as_str(); 4]);
+    }
+}
+
 /// A workload's own signing headers are stripped before the boundary signs.
 ///
 /// **The one reachable security guard with no coverage.** `STRIP_SIGNING_HEADERS` is
