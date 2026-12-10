@@ -55,4 +55,15 @@ when { context.input.host == "example.org" };
 // --- egress broker additions: curl and python run with the proxy turned off ---
 @id("net_tools")
 permit (principal, action == Box::Action::"shell:spawn", resource)
-when { ["/usr/bin/curl", "/usr/bin/python3.14"].contains(context.input.program_path) };
+when { ["/usr/bin/curl", "/usr/bin/python3.14", "/usr/bin/bash"].contains(context.input.program_path) };
+// --- egress broker, part 2: the client matrix's destinations ---
+@id("matrix_connect")
+permit (principal, action == Box::Action::"net:connect", resource)
+when {
+  (context.input.host == "example.com" && context.input.port == 80) ||
+  (["github.com", "pypi.org", "files.pythonhosted.org", "registry.npmjs.org"].contains(context.input.host) && context.input.port == 443) ||
+  (context.input.host == "github.com" && context.input.port == 22)
+};
+@id("matrix_request")
+permit (principal, action == Box::Action::"http:request", resource)
+when { ["github.com", "pypi.org", "files.pythonhosted.org", "registry.npmjs.org"].contains(context.input.host) };

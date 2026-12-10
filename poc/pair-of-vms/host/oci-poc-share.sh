@@ -8,4 +8,9 @@ cp "$HERE"/agent-vm/*.sh "$HERE"/workload/*.sh "$HERE"/workload/*.py "$HERE"/wor
 # PROTOTYPE (agent sandbox): the test-only escape probe the harness adds to the agent's allowlist.
 PROBE=$HERE/exec-helper/target/aarch64-unknown-linux-musl/release/sandbox-probe
 [ -x "$PROBE" ] && cp "$PROBE" $D/sandbox-probe
-chmod 0755 $D/*
+# PROTOTYPE (egress broker): the network matrix's clients; Go's is built here, static.
+mkdir -p $D/net; cp "$HERE"/workload/net/*.java "$HERE"/workload/net/*.js "$HERE"/workload/net/*.py $D/net/
+if command -v go > /dev/null; then
+  ( cd "$HERE/workload/net" && CGO_ENABLED=0 GOFLAGS=-mod=mod GO111MODULE=off go build -o $D/net/gofetch gofetch.go )
+fi
+chmod -R a+rX $D; chmod 0755 $D/*.sh $D/whereami

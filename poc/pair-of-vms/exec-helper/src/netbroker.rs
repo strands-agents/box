@@ -7,9 +7,10 @@
 //! |---|---|
 //! | seccomp filter ([`program`]) | `socket(AF_INET/AF_INET6)`, `connect`, `sendmsg`, `sendmmsg` and a `sendto` with an address notify the broker; `AF_VSOCK` sockets fail EACCES, other families but `AF_UNIX`/`AF_NETLINK` EAFNOSUPPORT, `io_uring_setup` EPERM; Fast Open and interface-selection socket options EPERM |
 //! | `socket` | The broker creates the socket, binds it to `lo` (`SO_BINDTODEVICE`), and injects it (`SECCOMP_IOCTL_NOTIF_ADDFD` with `SEND`). Only TCP and UDP |
-//! | `connect` | The broker copies the address once, then acts on its copy with a duplicate of the workload's socket (`pidfd_getfd`): loopback is connected as asked; another TCP address is opened by `CONNECT name:port` to the gateway (vsock 2:1025), and on 2xx the socket is connected to a one-shot loopback relay spliced to that tunnel. It never lets the kernel continue an INET connect |
+//! | `connect` | The broker copies the address once, then acts on its copy with a duplicate of the workload's socket (`pidfd_getfd`): loopback is connected as asked; another TCP address is connected to a one-shot loopback relay. The broker peeks the program's first bytes there and opens `CONNECT name:port` to the gateway (vsock 2:1025), naming the TLS SNI, else the HTTP `Host`, else the name the resolver answered for the address, else the address; a refusal resets the connection. It never lets the kernel continue an INET connect |
+//! | `getpeername` | On a relayed socket, the broker writes the address the program connected to |
 //! | sends | On a UDP socket the broker sends each datagram itself from its copy, and one addressed past loopback fails EACCES; other sends continue |
-//! | resolver | 127.0.0.53:53: an A query gets a synthetic address in 198.18.0.0/15 mapped to the name; other types get no data; nothing is resolved here |
+//! | resolver | 127.0.0.53:53 forwards each query over vsock 2:1030 to the trusted VM, which resolves it, and returns the real answer; the broker maps each answered address to the name |
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -24,6 +25,7 @@ use crate::{Config, log};
 // ---- arm64 syscall numbers and constants ----
 const NR_SOCKET: u32 = 198;
 const NR_CONNECT: u32 = 203;
+const NR_GETPEERNAME: u32 = 205;
 const NR_SENDTO: u32 = 206;
 const NR_SETSOCKOPT: u32 = 208;
 const NR_SENDMSG: u32 = 211;
@@ -61,12 +63,18 @@ const EAFNOSUPPORT: i32 = 97;
 const EPROTONOSUPPORT: i32 = 93;
 const ENOTSOCK: i32 = 88;
 const EISCONN: i32 = 106;
-const ECONNREFUSED: i32 = 111;
 const EINPROGRESS: i32 = 115;
 const ETIMEDOUT: i32 = 110;
+const ENOTCONN: i32 = 107;
 
 /// The gateway's vsock endpoint in the trusted VM.
 const GATEWAY: (u32, u32) = (2, 1025);
+/// The trusted VM's DNS endpoint: one length-prefixed query per stream, as DNS over TCP.
+const DNS_UPSTREAM: (u32, u32) = (2, 1030);
+/// How long the broker waits for a program's first bytes before it names the tunnel without them.
+const PEEK: Duration = Duration::from_millis(300);
+/// The most first bytes the broker holds while it looks for a name.
+const MAX_PEEK: usize = 16 * 1024;
 /// The resolver's address; `/etc/resolv.conf` names it.
 pub const RESOLVER: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 53);
 
@@ -168,6 +176,7 @@ pub fn program() -> Vec<SockFilter> {
         Load(0),
         Eq(NR_SOCKET, "socket"),
         Eq(NR_CONNECT, "notify"),
+        Eq(NR_GETPEERNAME, "notify"),
         Eq(NR_SENDTO, "sendto"),
         Eq(NR_SENDMSG, "sendmsg"),
         Eq(NR_SENDMMSG, "sendmmsg"),
@@ -452,6 +461,10 @@ pub fn serve(listener: OwnedFd, who: String, config: &'static Config) {
                     let answer = on_connect(&listener, &notification, config);
                     listener.answer(notification.id, answer);
                 });
+            }
+            NR_GETPEERNAME => {
+                let answer = on_getpeername(&listener, &notification);
+                listener.answer(notification.id, answer);
             }
             NR_SOCKET => {
                 let answer = on_socket(&listener, &notification);
@@ -762,8 +775,6 @@ fn on_connect(listener: &Listener, notification: &Notification, config: &'static
             errno => Answer::Errno(errno),
         };
     }
-    let started = Instant::now();
-    let target = name_for(unmapped(destination.ip()));
     let who = format!("tid={} {}", notification.pid, destination);
     if kind != SOCK_STREAM {
         log(
@@ -775,63 +786,287 @@ fn on_connect(listener: &Listener, notification: &Notification, config: &'static
     if local_or_peer(socket.as_raw_fd(), true).is_some() {
         return Answer::Errno(EISCONN);
     }
-    let Some(host) = target else {
-        log(
-            config,
-            &format!("NET refused {who}: a synthetic address the resolver never handed out"),
-        );
-        return Answer::Errno(ECONNREFUSED);
+    if !listener.valid(notification.id) {
+        return Answer::Errno(EINVAL);
+    }
+    let relay = match connect_to_relay(&socket, domain) {
+        Ok(relay) => relay,
+        Err(errno) => {
+            log(config, &format!("NET failed {who}: relay errno {errno}"));
+            return Answer::Errno(errno);
+        }
+    };
+    let local = local_or_peer(socket.as_raw_fd(), false);
+    if let Some(local) = local {
+        peers().lock().unwrap().insert(local, bytes.clone());
+    }
+    std::thread::spawn(move || {
+        tunnel(relay, destination, &who, config);
+        if let Some(local) = local {
+            peers().lock().unwrap().remove(&local);
+        }
+    });
+    Answer::Value(0)
+}
+
+/// Name the relayed connection from its first bytes, open the gateway tunnel, and splice the two;
+/// a refusal resets the program's connection.
+fn tunnel(relay: TcpStream, destination: SocketAddr, who: &str, config: &'static Config) {
+    let started = Instant::now();
+    let (first, named) = match peek_name(&relay) {
+        Ok(peeked) => peeked,
+        Err(_) => return,
+    };
+    let (host, source) = match named {
+        Some(named) => named,
+        None => match answered_name(unmapped(destination.ip())) {
+            Some(name) => (name, "dns"),
+            None => (unmapped(destination.ip()).to_string(), "ip"),
+        },
     };
     let authority = match host.parse::<Ipv6Addr>() {
         Ok(_) => format!("[{host}]:{}", destination.port()),
         Err(_) => format!("{host}:{}", destination.port()),
     };
-    let (tunnel, leftover, status) = match gateway_connect(&authority) {
+    let refuse = |what: String| {
+        log(config, &what);
+        reset(&relay);
+    };
+    let (gateway, leftover, status) = match gateway_connect(&authority) {
         Ok(opened) => opened,
         Err(error) => {
-            log(
-                config,
-                &format!("NET failed {who} ({authority}): gateway: {error}"),
-            );
-            return Answer::Errno(ECONNREFUSED);
+            return refuse(format!(
+                "NET failed {who} ({authority} by {source}): gateway: {error}"
+            ));
         }
     };
     if !(200..300).contains(&status) {
-        let errno = if matches!(status, 403 | 407) {
-            EACCES
-        } else {
-            ECONNREFUSED
-        };
-        log(
-            config,
-            &format!(
-                "NET denied {who} ({authority}): gateway {status}, errno {errno}, {}us",
-                started.elapsed().as_micros()
-            ),
-        );
-        return Answer::Errno(errno);
+        return refuse(format!(
+            "NET denied {who} ({authority} by {source}): gateway {status}, reset, {}us",
+            started.elapsed().as_micros()
+        ));
     }
+    let written = (&gateway)
+        .write_all(&first)
+        .and_then(|()| (&relay).write_all(&leftover));
+    if let Err(error) = written {
+        return refuse(format!("NET failed {who} ({authority}): {error}"));
+    }
+    log(
+        config,
+        &format!(
+            "NET tunnel {who} ({authority} by {source}): gateway {status}, {} first bytes, {}us",
+            first.len(),
+            started.elapsed().as_micros()
+        ),
+    );
+    crate::splice_both(OwnedFd::from(relay), OwnedFd::from(gateway));
+}
+
+/// Close `stream` with a reset, so the program's next read or write fails ECONNRESET.
+fn reset(stream: &TcpStream) {
+    let linger: [i32; 2] = [1, 0];
+    // SAFETY: a valid descriptor and an 8-byte `struct linger`.
+    unsafe {
+        setsockopt(
+            stream.as_raw_fd(),
+            SOL_SOCKET,
+            13, // SO_LINGER
+            linger.as_ptr() as *const u8,
+            8,
+        );
+    }
+}
+
+/// A tunnel's name, and where it came from.
+type Named = (String, &'static str);
+
+/// Read the program's first bytes for up to [`PEEK`], and the name they carry with where it came
+/// from: the TLS SNI, or the HTTP `Host`.
+fn peek_name(relay: &TcpStream) -> io::Result<(Vec<u8>, Option<Named>)> {
+    let deadline = Instant::now() + PEEK;
+    let mut first = Vec::new();
+    let mut buffer = [0_u8; 4096];
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        relay.set_read_timeout(Some(left))?;
+        match (&*relay).read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => first.extend_from_slice(&buffer[..read]),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                break;
+            }
+            Err(error) => return Err(error),
+        }
+        match first_name(&first) {
+            Peeked::More if first.len() < MAX_PEEK => {}
+            Peeked::Name(name, source) => {
+                relay.set_read_timeout(None)?;
+                return Ok((first, Some((name, source))));
+            }
+            _ => break,
+        }
+    }
+    relay.set_read_timeout(None)?;
+    Ok((first, None))
+}
+
+/// What a program's first bytes say about the name it wants.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Peeked {
+    Name(String, &'static str),
+    More,
+    Nameless,
+}
+
+/// The name in a TLS ClientHello's SNI or an HTTP/1 request's `Host`.
+pub fn first_name(first: &[u8]) -> Peeked {
+    match first.first() {
+        None => Peeked::More,
+        Some(0x16) => client_hello_sni(first),
+        Some(b) if b.is_ascii_uppercase() => http_host(first),
+        Some(_) => Peeked::Nameless,
+    }
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 253
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.' || b == b'_')
+}
+
+fn client_hello_sni(record: &[u8]) -> Peeked {
+    let Some(header) = record.get(..5) else {
+        return Peeked::More;
+    };
+    let length = u16::from_be_bytes([header[3], header[4]]) as usize;
+    let Some(body) = record.get(5..5 + length) else {
+        return Peeked::More;
+    };
+    let parse = || -> Option<String> {
+        let mut at = 0;
+        let take = |at: &mut usize, n: usize| -> Option<&[u8]> {
+            let slice = body.get(*at..*at + n)?;
+            *at += n;
+            Some(slice)
+        };
+        let u8_at = |at: &mut usize| -> Option<usize> { Some(take(at, 1)?[0] as usize) };
+        let u16_at = |at: &mut usize| -> Option<usize> {
+            let b = take(at, 2)?;
+            Some(u16::from_be_bytes([b[0], b[1]]) as usize)
+        };
+        if u8_at(&mut at)? != 1 {
+            return None; // not a ClientHello
+        }
+        take(&mut at, 3 + 2 + 32)?; // length, version, random
+        let session = u8_at(&mut at)?;
+        take(&mut at, session)?;
+        let suites = u16_at(&mut at)?;
+        take(&mut at, suites)?;
+        let compression = u8_at(&mut at)?;
+        take(&mut at, compression)?;
+        let extensions = u16_at(&mut at)?;
+        let end = at + extensions;
+        while at + 4 <= end {
+            let kind = u16_at(&mut at)?;
+            let size = u16_at(&mut at)?;
+            let data = take(&mut at, size)?;
+            if kind == 0 && data.len() >= 5 && data[2] == 0 {
+                let name_length = u16::from_be_bytes([data[3], data[4]]) as usize;
+                let name = std::str::from_utf8(data.get(5..5 + name_length)?).ok()?;
+                return Some(name.trim_end_matches('.').to_ascii_lowercase());
+            }
+        }
+        None
+    };
+    match parse() {
+        Some(name) if valid_name(&name) => Peeked::Name(name, "sni"),
+        _ => Peeked::Nameless,
+    }
+}
+
+fn http_host(first: &[u8]) -> Peeked {
+    let Some(end) = first.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Peeked::More;
+    };
+    let Ok(head) = std::str::from_utf8(&first[..end]) else {
+        return Peeked::Nameless;
+    };
+    let mut lines = head.split("\r\n");
+    let request = lines.next().unwrap_or("");
+    if !request.contains(" HTTP/1.") {
+        return Peeked::Nameless;
+    }
+    for line in lines {
+        let Some((field, value)) = line.split_once(':') else {
+            continue;
+        };
+        if !field.trim().eq_ignore_ascii_case("host") {
+            continue;
+        }
+        let value = value.trim();
+        let host = if let Some(rest) = value.strip_prefix('[') {
+            rest.split(']').next().unwrap_or("")
+        } else {
+            value.rsplit_once(':').map_or(value, |(host, _)| host)
+        };
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        if valid_name(&host) || host.parse::<IpAddr>().is_ok() {
+            return Peeked::Name(host, "host");
+        }
+        return Peeked::Nameless;
+    }
+    Peeked::Nameless
+}
+
+/// The original destination of each relayed socket, by the socket's loopback address.
+fn peers() -> &'static Mutex<HashMap<SocketAddr, Vec<u8>>> {
+    static PEERS: OnceLock<Mutex<HashMap<SocketAddr, Vec<u8>>>> = OnceLock::new();
+    PEERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// `getpeername` on a relayed socket answers the address the program connected to.
+fn on_getpeername(listener: &Listener, notification: &Notification) -> Answer {
+    let [fd, address, length, ..] = notification.args;
+    let Ok(socket) = workload_fd(listener, notification, fd) else {
+        return Answer::Continue;
+    };
+    let Some(local) = local_or_peer(socket.as_raw_fd(), false) else {
+        return Answer::Continue;
+    };
+    if local_or_peer(socket.as_raw_fd(), true).is_none() {
+        return Answer::Errno(ENOTCONN);
+    }
+    let Some(original) = peers().lock().unwrap().get(&local).cloned() else {
+        return Answer::Continue;
+    };
+    let Ok(room) = read_memory(notification.pid, length, 4) else {
+        return Answer::Errno(EFAULT);
+    };
+    let room = u32::from_ne_bytes([room[0], room[1], room[2], room[3]]) as usize;
+    let actual = original.len() as u32;
     if !listener.valid(notification.id) {
         return Answer::Errno(EINVAL);
     }
-    match splice_to_relay(&socket, domain, tunnel, leftover) {
-        Ok(()) => {
-            log(
-                config,
-                &format!(
-                    "NET tunnel {who} ({authority}): gateway {status}, {}us",
-                    started.elapsed().as_micros()
-                ),
-            );
-            Answer::Value(0)
-        }
-        Err(errno) => {
-            log(
-                config,
-                &format!("NET failed {who} ({authority}): relay errno {errno}"),
-            );
-            Answer::Errno(errno)
-        }
+    let copied = write_memory(
+        notification.pid,
+        address,
+        &original[..room.min(original.len())],
+    )
+    .and_then(|()| write_memory(notification.pid, length, &actual.to_ne_bytes()));
+    match copied {
+        Ok(()) => Answer::Value(0),
+        Err(errno) => Answer::Errno(errno),
     }
 }
 
@@ -881,20 +1116,22 @@ pub fn status_code(head: &[u8]) -> Option<u16> {
     parts.next()?.parse().ok()
 }
 
-/// Connect the workload's socket to a one-shot loopback relay, accept exactly that socket, and
-/// splice it to the tunnel.
-fn splice_to_relay(
-    socket: &OwnedFd,
-    domain: i32,
-    tunnel: UnixStream,
-    leftover: Vec<u8>,
-) -> Result<(), i32> {
-    let relay = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|e| errno_of(&e))?;
-    let port = relay.local_addr().map_err(|e| errno_of(&e))?.port();
-    let target = if domain == AF_INET6 {
-        SocketAddr::new(IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()), port)
+/// Connect the workload's socket to a one-shot loopback relay, and accept exactly that socket.
+fn connect_to_relay(socket: &OwnedFd, domain: i32) -> Result<TcpStream, i32> {
+    // A v6-only socket can't reach a v4-mapped address; it gets a relay on ::1.
+    let v6_only = domain == AF_INET6 && socket_int(socket.as_raw_fd(), 41, 26) == Ok(1);
+    let host = if v6_only {
+        IpAddr::V6(Ipv6Addr::LOCALHOST)
     } else {
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    };
+    let relay = TcpListener::bind((host, 0)).map_err(|e| errno_of(&e))?;
+    let port = relay.local_addr().map_err(|e| errno_of(&e))?.port();
+    let target = match host {
+        IpAddr::V4(v4) if domain == AF_INET6 => {
+            SocketAddr::new(IpAddr::V6(v4.to_ipv6_mapped()), port)
+        }
+        host => SocketAddr::new(host, port),
     };
     match connect_now(socket.as_raw_fd(), &encode(target), true) {
         0 => {}
@@ -931,17 +1168,7 @@ fn splice_to_relay(
     };
     accepted.set_nonblocking(false).map_err(|e| errno_of(&e))?;
     let _ = accepted.set_nodelay(true);
-    let mut accepted_writer = accepted.try_clone().map_err(|e| errno_of(&e))?;
-    if !leftover.is_empty() {
-        accepted_writer
-            .write_all(&leftover)
-            .map_err(|e| errno_of(&e))?;
-    }
-    drop(accepted_writer);
-    std::thread::spawn(move || {
-        crate::splice_both(OwnedFd::from(accepted), OwnedFd::from(tunnel));
-    });
-    Ok(())
+    Ok(accepted)
 }
 
 /// One datagram a workload send carries, copied out of its memory.
@@ -1232,133 +1459,192 @@ fn take_listener(
 
 // ---- the resolver ----
 
-struct Names {
-    by_address: HashMap<Ipv4Addr, String>,
-    by_name: HashMap<String, Ipv4Addr>,
-    next: u32,
+/// The most addresses the broker remembers names for; a full map starts over.
+const MAX_ANSWERS: usize = 1 << 16;
+
+/// The name each address was last answered for.
+fn answers() -> &'static Mutex<HashMap<IpAddr, String>> {
+    static ANSWERS: OnceLock<Mutex<HashMap<IpAddr, String>>> = OnceLock::new();
+    ANSWERS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn names() -> &'static Mutex<Names> {
-    static NAMES: OnceLock<Mutex<Names>> = OnceLock::new();
-    NAMES.get_or_init(|| {
-        Mutex::new(Names {
-            by_address: HashMap::new(),
-            by_name: HashMap::new(),
-            next: 1,
-        })
-    })
+/// The name the resolver last answered `ip` for.
+fn answered_name(ip: IpAddr) -> Option<String> {
+    answers().lock().unwrap().get(&ip).cloned()
 }
 
-const SYNTHETIC_BASE: u32 = 0xC612_0000; // 198.18.0.0/15
-const SYNTHETIC_SIZE: u32 = 1 << 17;
-
-pub fn is_synthetic(ip: Ipv4Addr) -> bool {
-    u32::from(ip) & !(SYNTHETIC_SIZE - 1) == SYNTHETIC_BASE
+/// One question: its name, type, class, and where the question section ends.
+pub struct Question {
+    pub name: String,
+    pub qtype: u16,
+    pub end: usize,
 }
 
-/// The synthetic address for `name`, the same one each time.
-pub fn address_for(name: &str) -> Option<Ipv4Addr> {
-    let mut names = names().lock().unwrap();
-    if let Some(address) = names.by_name.get(name) {
-        return Some(*address);
-    }
-    if names.next >= SYNTHETIC_SIZE - 1 {
-        return None;
-    }
-    let address = Ipv4Addr::from(SYNTHETIC_BASE + names.next);
-    names.next += 1;
-    names.by_name.insert(name.to_string(), address);
-    names.by_address.insert(address, name.to_string());
-    Some(address)
-}
-
-/// What the gateway is asked for: the name behind a synthetic address, an IP literal otherwise,
-/// and `None` for a synthetic address never handed out.
-fn name_for(ip: IpAddr) -> Option<String> {
-    match ip {
-        IpAddr::V4(v4) if is_synthetic(v4) => names().lock().unwrap().by_address.get(&v4).cloned(),
-        other => Some(other.to_string()),
-    }
-}
-
-/// The answer to one DNS query, or `None` for a packet to drop.
-pub fn answer_query(query: &[u8]) -> Option<Vec<u8>> {
-    if query.len() < 12 || query[2] & 0x80 != 0 {
-        return None;
-    }
-    let questions = u16::from_be_bytes([query[4], query[5]]);
-    let mut out = query[..2].to_vec();
+/// The single question of a standard query, or the rcode to refuse it with.
+pub fn question(query: &[u8]) -> Result<Question, u8> {
     let opcode = query[2] & 0x78;
-    let recursion = query[2] & 0x01;
-    let refuse = |rcode: u8| {
-        let mut out = query[..2].to_vec();
-        out.extend_from_slice(&[
-            0x80 | opcode | recursion,
-            0x80 | rcode,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-        ]);
-        Some(out)
-    };
+    let questions = u16::from_be_bytes([query[4], query[5]]);
     if opcode != 0 || questions != 1 {
-        return refuse(4); // NOTIMP
+        return Err(4); // NOTIMP
     }
     let mut at = 12;
     let mut labels = Vec::new();
     loop {
-        let length = *query.get(at)? as usize;
+        let length = *query.get(at).ok_or(1_u8)? as usize;
         at += 1;
         if length == 0 {
             break;
         }
         if length > 63 {
-            return refuse(1); // FORMERR: no compression in a question
+            return Err(1); // FORMERR: no compression in a question
         }
-        labels.push(std::str::from_utf8(query.get(at..at + length)?).ok()?);
+        let label = query.get(at..at + length).ok_or(1_u8)?;
+        labels.push(std::str::from_utf8(label).map_err(|_| 1_u8)?);
         at += length;
     }
-    let qtype = u16::from_be_bytes(query.get(at..at + 2)?.try_into().ok()?);
-    let qclass = u16::from_be_bytes(query.get(at + 2..at + 4)?.try_into().ok()?);
-    let question = &query[12..at + 4];
+    let qtype = u16::from_be_bytes(query.get(at..at + 2).ok_or(1_u8)?.try_into().unwrap());
+    query.get(at + 2..at + 4).ok_or(1_u8)?;
     let name = labels.join(".").to_ascii_lowercase();
-    let valid = !name.is_empty()
-        && name.len() <= 253
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.' || b == b'_');
-    if !valid {
-        return refuse(3); // NXDOMAIN
+    if !valid_name(&name) {
+        return Err(3); // NXDOMAIN
     }
-    let address = if qtype == 1 && qclass == 1 {
-        if name == "localhost" {
-            Some(Ipv4Addr::LOCALHOST)
-        } else {
-            match address_for(&name) {
-                Some(address) => Some(address),
-                None => return refuse(2), // SERVFAIL: the pool is spent
+    Ok(Question {
+        name,
+        qtype,
+        end: at + 4,
+    })
+}
+
+/// A reply to `query` with no records: `rcode`, and the truncation bit when `truncated`.
+fn bare_reply(query: &[u8], question_end: usize, rcode: u8, truncated: bool) -> Vec<u8> {
+    let mut out = query[..2].to_vec();
+    let flags = 0x80 | (query[2] & 0x79) | if truncated { 0x02 } else { 0 };
+    out.extend_from_slice(&[flags, 0x80 | rcode]);
+    let questions = u16::from(question_end > 12);
+    out.extend_from_slice(&questions.to_be_bytes());
+    out.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+    out.extend_from_slice(&query[12..question_end]);
+    out
+}
+
+/// The A and AAAA addresses in a DNS response's answer section.
+pub fn answer_addresses(reply: &[u8]) -> Vec<IpAddr> {
+    let mut found = Vec::new();
+    let (Some(head), Ok(asked)) = (reply.get(..12), question(reply)) else {
+        return found;
+    };
+    let answers = u16::from_be_bytes([head[6], head[7]]);
+    let mut at = asked.end;
+    for _ in 0..answers {
+        // A name: labels, or a compression pointer that ends it.
+        loop {
+            let Some(&length) = reply.get(at) else {
+                return found;
+            };
+            if length & 0xC0 == 0xC0 {
+                at += 2;
+                break;
+            }
+            at += 1 + length as usize;
+            if length == 0 {
+                break;
             }
         }
-    } else {
-        None // AAAA and every other type: no data
-    };
-    out.extend_from_slice(&[0x80 | opcode | recursion | 0x04, 0x80]);
-    out.extend_from_slice(&1_u16.to_be_bytes());
-    out.extend_from_slice(&(address.is_some() as u16).to_be_bytes());
-    out.extend_from_slice(&[0, 0, 0, 0]);
-    out.extend_from_slice(question);
-    if let Some(address) = address {
-        out.extend_from_slice(&[0xC0, 0x0C, 0, 1, 0, 1]);
-        out.extend_from_slice(&60_u32.to_be_bytes());
-        out.extend_from_slice(&4_u16.to_be_bytes());
-        out.extend_from_slice(&address.octets());
+        let Some(fixed) = reply.get(at..at + 10) else {
+            return found;
+        };
+        let (kind, size) = (
+            u16::from_be_bytes([fixed[0], fixed[1]]),
+            u16::from_be_bytes([fixed[8], fixed[9]]) as usize,
+        );
+        at += 10;
+        let Some(data) = reply.get(at..at + size) else {
+            return found;
+        };
+        match (kind, size) {
+            (1, 4) => found.push(IpAddr::from(<[u8; 4]>::try_from(data).unwrap())),
+            (28, 16) => found.push(IpAddr::from(<[u8; 16]>::try_from(data).unwrap())),
+            _ => {}
+        }
+        at += size;
     }
-    Some(out)
+    found
+}
+
+/// The largest UDP reply the query's sender accepts: its EDNS size, or 512.
+fn udp_limit(query: &[u8], question_end: usize) -> usize {
+    let additional = u16::from_be_bytes([query[10], query[11]]);
+    // An OPT record right after the question: root name, type 41, class = payload size.
+    if additional > 0
+        && let Some(opt) = query.get(question_end..question_end + 5)
+        && opt[0] == 0
+        && u16::from_be_bytes([opt[1], opt[2]]) == 41
+    {
+        return (u16::from_be_bytes([opt[3], opt[4]]) as usize).max(512);
+    }
+    512
+}
+
+/// Send one query to the trusted VM's resolver and read its reply.
+fn forward(query: &[u8]) -> io::Result<Vec<u8>> {
+    let mut upstream = crate::vsock_connect(DNS_UPSTREAM.0, DNS_UPSTREAM.1)?;
+    upstream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut framed = (query.len() as u16).to_be_bytes().to_vec();
+    framed.extend_from_slice(query);
+    upstream.write_all(&framed)?;
+    let mut length = [0_u8; 2];
+    upstream.read_exact(&mut length)?;
+    let mut reply = vec![0_u8; u16::from_be_bytes(length) as usize];
+    upstream.read_exact(&mut reply)?;
+    Ok(reply)
+}
+
+/// The answer to one DNS query, resolved in the trusted VM, or `None` for a packet to drop.
+/// `udp` caps the reply at what the sender accepts, setting the truncation bit past it.
+pub fn answer_query(query: &[u8], udp: bool) -> Option<Vec<u8>> {
+    answer_with(query, udp, forward)
+}
+
+fn answer_with(
+    query: &[u8],
+    udp: bool,
+    resolve: impl Fn(&[u8]) -> io::Result<Vec<u8>>,
+) -> Option<Vec<u8>> {
+    if query.len() < 12 || query[2] & 0x80 != 0 {
+        return None;
+    }
+    let asked = match question(query) {
+        Ok(asked) => asked,
+        Err(rcode) => return Some(bare_reply(query, 12, rcode, false)),
+    };
+    if asked.name == "localhost" || asked.name.ends_with(".localhost") {
+        let mut out = bare_reply(query, asked.end, 0, false);
+        if asked.qtype == 1 {
+            out[7] = 1;
+            out.extend_from_slice(&[0xC0, 0x0C, 0, 1, 0, 1]);
+            out.extend_from_slice(&60_u32.to_be_bytes());
+            out.extend_from_slice(&4_u16.to_be_bytes());
+            out.extend_from_slice(&Ipv4Addr::LOCALHOST.octets());
+        }
+        return Some(out);
+    }
+    let reply = match resolve(query) {
+        Ok(reply) if reply.len() >= 12 && reply[..2] == query[..2] => reply,
+        _ => return Some(bare_reply(query, asked.end, 2, false)), // SERVFAIL
+    };
+    {
+        let mut answers = answers().lock().unwrap();
+        for address in answer_addresses(&reply) {
+            if answers.len() >= MAX_ANSWERS {
+                answers.clear();
+            }
+            answers.insert(address, asked.name.clone());
+        }
+    }
+    if udp && reply.len() > udp_limit(query, asked.end) {
+        return Some(bare_reply(query, asked.end, reply[3] & 0x0f, true));
+    }
+    Some(reply)
 }
 
 fn start_resolver(config: &'static Config) -> io::Result<()> {
@@ -1370,9 +1656,13 @@ fn start_resolver(config: &'static Config) -> io::Result<()> {
             let Ok((read, peer)) = udp.recv_from(&mut buffer) else {
                 continue;
             };
-            if let Some(reply) = answer_query(&buffer[..read]) {
-                let _ = udp.send_to(&reply, peer);
-            }
+            let query = buffer[..read].to_vec();
+            let udp = udp.try_clone().expect("dup");
+            std::thread::spawn(move || {
+                if let Some(reply) = answer_query(&query, true) {
+                    let _ = udp.send_to(&reply, peer);
+                }
+            });
         }
     });
     std::thread::spawn(move || {
@@ -1397,7 +1687,7 @@ fn serve_dns_tcp(stream: &mut TcpStream) {
         if stream.read_exact(&mut query).is_err() {
             return;
         }
-        let Some(reply) = answer_query(&query) else {
+        let Some(reply) = answer_query(&query, false) else {
             return;
         };
         let mut out = (reply.len() as u16).to_be_bytes().to_vec();
@@ -1424,41 +1714,119 @@ mod tests {
         out
     }
 
-    #[test]
-    fn an_a_query_gets_one_stable_synthetic_address_that_maps_back_to_the_name() {
-        let reply = answer_query(&query("Example.COM", 1)).unwrap();
-        assert_eq!(&reply[..2], &[0x12, 0x34]);
-        assert_eq!(u16::from_be_bytes([reply[6], reply[7]]), 1, "one answer");
-        let ip = Ipv4Addr::from(<[u8; 4]>::try_from(&reply[reply.len() - 4..]).unwrap());
-        assert!(is_synthetic(ip), "{ip}");
-        assert_eq!(name_for(IpAddr::V4(ip)).as_deref(), Some("example.com"));
-        let again = answer_query(&query("example.com", 1)).unwrap();
-        assert_eq!(&again[again.len() - 4..], &ip.octets());
+    /// A reply to `query` with one A record for `ip`, its name compressed to the question.
+    fn reply_with(query: &[u8], ip: [u8; 4]) -> Vec<u8> {
+        let mut out = query.to_vec();
+        out[2] |= 0x80;
+        out[3] = 0x80;
+        out[7] = 1;
+        out.extend_from_slice(&[0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+        out.extend_from_slice(&ip);
+        out
     }
 
     #[test]
-    fn aaaa_and_other_types_get_no_data_and_resolve_nothing() {
-        for qtype in [28, 65, 15] {
-            let reply = answer_query(&query("aaaa-only.example", qtype)).unwrap();
-            assert_eq!(reply[3] & 0x0f, 0, "NOERROR");
-            assert_eq!(u16::from_be_bytes([reply[6], reply[7]]), 0, "no answer");
-        }
-        assert!(
-            !names()
-                .lock()
-                .unwrap()
-                .by_name
-                .contains_key("aaaa-only.example")
-        );
-    }
-
-    #[test]
-    fn a_literal_ip_stays_an_ip_and_an_unissued_synthetic_address_has_no_name() {
+    fn a_query_is_resolved_upstream_and_its_addresses_map_back_to_the_name() {
+        let asked = query("Real.Example.COM", 1);
+        let reply = answer_with(&asked, true, |q| Ok(reply_with(q, [93, 184, 215, 14]))).unwrap();
         assert_eq!(
-            name_for("169.254.169.254".parse().unwrap()).as_deref(),
-            Some("169.254.169.254")
+            reply,
+            reply_with(&asked, [93, 184, 215, 14]),
+            "the real answer, verbatim"
         );
-        assert_eq!(name_for("198.19.255.200".parse().unwrap()), None);
+        assert_eq!(
+            answered_name("93.184.215.14".parse().unwrap()).as_deref(),
+            Some("real.example.com")
+        );
+    }
+
+    #[test]
+    fn a_failed_upstream_is_servfail_and_a_mismatched_id_is_not_trusted() {
+        let asked = query("down.example", 1);
+        let failed = answer_with(&asked, true, |_| Err(io::ErrorKind::TimedOut.into())).unwrap();
+        assert_eq!(failed[3] & 0x0f, 2, "SERVFAIL");
+        let forged = answer_with(&asked, true, |q| {
+            let mut reply = reply_with(q, [10, 0, 0, 1]);
+            reply[0] ^= 0xff;
+            Ok(reply)
+        })
+        .unwrap();
+        assert_eq!(forged[3] & 0x0f, 2, "SERVFAIL");
+        assert_eq!(answered_name("10.0.0.1".parse().unwrap()), None);
+    }
+
+    #[test]
+    fn a_udp_reply_past_512_bytes_is_truncated_and_tcp_gets_it_whole() {
+        let asked = query("big.example", 16);
+        let big = |q: &[u8]| {
+            let mut reply = q.to_vec();
+            reply[2] |= 0x80;
+            reply.resize(900, 0);
+            Ok(reply)
+        };
+        let udp = answer_with(&asked, true, big).unwrap();
+        assert_eq!(udp[2] & 0x02, 0x02, "TC set");
+        assert!(udp.len() <= 512);
+        assert_eq!(answer_with(&asked, false, big).unwrap().len(), 900);
+    }
+
+    #[test]
+    fn localhost_is_answered_here_and_never_forwarded() {
+        let reply = answer_with(&query("localhost", 1), true, |_| panic!("forwarded")).unwrap();
+        assert_eq!(&reply[reply.len() - 4..], &[127, 0, 0, 1]);
+    }
+
+    /// A minimal TLS 1.2 ClientHello naming `name`.
+    fn client_hello(name: &str) -> Vec<u8> {
+        let mut sni = vec![0, 0];
+        let entry_length = (name.len() + 3) as u16;
+        let mut extension = entry_length.to_be_bytes().to_vec();
+        extension.push(0);
+        extension.extend_from_slice(&(name.len() as u16).to_be_bytes());
+        extension.extend_from_slice(name.as_bytes());
+        sni.extend_from_slice(&(extension.len() as u16).to_be_bytes());
+        sni.extend_from_slice(&extension);
+        let mut body = vec![3, 3];
+        body.extend_from_slice(&[7; 32]);
+        body.extend_from_slice(&[0, 0, 2, 0x13, 0x01, 1, 0]);
+        body.extend_from_slice(&(sni.len() as u16).to_be_bytes());
+        body.extend_from_slice(&sni);
+        let mut handshake = vec![1, 0];
+        handshake.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        handshake.extend_from_slice(&body);
+        let mut record = vec![0x16, 3, 1];
+        record.extend_from_slice(&(handshake.len() as u16).to_be_bytes());
+        record.extend_from_slice(&handshake);
+        record
+    }
+
+    #[test]
+    fn the_first_bytes_name_the_tunnel_by_sni_then_host() {
+        let hello = client_hello("API.Example.com");
+        assert_eq!(
+            first_name(&hello),
+            Peeked::Name("api.example.com".into(), "sni")
+        );
+        assert_eq!(
+            first_name(&hello[..hello.len() - 3]),
+            Peeked::More,
+            "a split record"
+        );
+        assert_eq!(
+            first_name(b"GET / HTTP/1.1\r\nhost: Files.Example:8080\r\n\r\n"),
+            Peeked::Name("files.example".into(), "host")
+        );
+        assert_eq!(first_name(b"GET / HTTP/1.1\r\nHost: a"), Peeked::More);
+        assert_eq!(
+            first_name(b"GET / HTTP/1.0\r\n\r\n"),
+            Peeked::Nameless,
+            "no Host"
+        );
+        assert_eq!(
+            first_name(b"\x00\x00\x00\x08\x04\xd2\x16\x2f"),
+            Peeked::Nameless
+        );
+        assert_eq!(first_name(b""), Peeked::More);
     }
 
     #[test]

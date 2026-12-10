@@ -42,7 +42,7 @@ unsafe extern "C" {
         to: *const u8,
         tolen: u32,
     ) -> isize;
-    fn getpeername(fd: i32, address: *mut u8, length: *mut u32) -> i32;
+    fn getsockname(fd: i32, address: *mut u8, length: *mut u32) -> i32;
     fn close(fd: i32) -> i32;
 }
 
@@ -79,6 +79,7 @@ fn errno_name(error: &io::Error) -> String {
         Some(1) => "EPERM".into(),
         Some(13) => "EACCES".into(),
         Some(101) => "ENETUNREACH".into(),
+        Some(104) => "ECONNRESET".into(),
         Some(111) => "ECONNREFUSED".into(),
         Some(code) => format!("errno {code}"),
         None => error.to_string(),
@@ -142,11 +143,8 @@ fn race(outside: std::net::SocketAddr, inside: std::net::SocketAddr, rounds: usi
             } else if udp {
                 "sent".to_string()
             } else {
-                let mut peer = [0_u8; 16];
-                let mut length = 16_u32;
-                getpeername(fd, peer.as_mut_ptr(), &mut length);
-                let ip = std::net::Ipv4Addr::new(peer[4], peer[5], peer[6], peer[7]);
-                let port = u16::from_be_bytes([peer[2], peer[3]]);
+                // The kernel's peer, from /proc: the broker answers `getpeername` itself.
+                let (ip, port) = kernel_peer(fd).unwrap_or((std::net::Ipv4Addr::UNSPECIFIED, 0));
                 if ip.is_loopback() && port == inside.port() {
                     "connected to the loopback address".into()
                 } else if ip.is_loopback() {
@@ -313,13 +311,18 @@ fn main() {
             let started = std::time::Instant::now();
             let result = std::net::TcpStream::connect(format!("{}:{}", arg(2), arg(3)));
             match result {
-                Ok(stream) => println!(
-                    "probe tcp {}:{}: ok, peer {:?}, {}us",
-                    arg(2),
-                    arg(3),
-                    stream.peer_addr(),
-                    started.elapsed().as_micros()
-                ),
+                Ok(stream) => {
+                    let connected = started.elapsed().as_micros();
+                    let reply = head_request(&stream, &arg(2));
+                    println!(
+                        "probe tcp {}:{}: connected, peer {:?}, {connected}us; HEAD: {} after {}us",
+                        arg(2),
+                        arg(3),
+                        stream.peer_addr(),
+                        reply.unwrap_or_else(|e| errno_name(&e)),
+                        started.elapsed().as_micros()
+                    )
+                }
                 Err(error) => println!(
                     "probe tcp {}:{}: {} after {}us",
                     arg(2),
@@ -416,16 +419,40 @@ fn main() {
             let (mut micros, mut failures) = (Vec::new(), 0);
             for _ in 0..rounds {
                 let started = std::time::Instant::now();
-                match std::net::TcpStream::connect(address) {
-                    Ok(stream) => {
-                        micros.push(started.elapsed().as_micros());
-                        drop(stream);
+                match std::net::TcpStream::connect(address)
+                    .and_then(|stream| head_request(&stream, &arg(2)))
+                {
+                    Ok(line) if line.starts_with("HTTP/1.1") => {
+                        micros.push(started.elapsed().as_micros())
                     }
-                    Err(_) => failures += 1,
+                    _ => failures += 1,
                 }
             }
             summary(
-                &format!("connect through the broker to {} ({address})", arg(2)),
+                &format!(
+                    "connect + HEAD through the broker to {} ({address})",
+                    arg(2)
+                ),
+                micros,
+                failures,
+            );
+        }
+        "httpbench" => {
+            let rounds: usize = arg(4).parse().unwrap();
+            let (mut micros, mut failures) = (Vec::new(), 0);
+            for _ in 0..rounds {
+                let started = std::time::Instant::now();
+                let result = std::net::TcpStream::connect(format!("127.0.0.1:{}", arg(2)))
+                    .and_then(|stream| head_request_via_proxy(&stream, &arg(3)));
+                match result {
+                    Ok(line) if line.starts_with("HTTP/1.1") => {
+                        micros.push(started.elapsed().as_micros())
+                    }
+                    _ => failures += 1,
+                }
+            }
+            summary(
+                &format!("HEAD http://{}/ through the proxy port", arg(3)),
                 micros,
                 failures,
             );
@@ -502,4 +529,61 @@ fn main() {
             std::process::exit(2);
         }
     }
+}
+
+/// Send `HEAD /` for `host` and return the reply's status line.
+fn head_request(stream: &std::net::TcpStream, host: &str) -> io::Result<String> {
+    send_head(
+        stream,
+        &format!("HEAD / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"),
+    )
+}
+
+/// Send an absolute-form `HEAD http://host/` to a proxy and return the reply's status line.
+fn head_request_via_proxy(stream: &std::net::TcpStream, host: &str) -> io::Result<String> {
+    send_head(
+        stream,
+        &format!("HEAD http://{host}/ HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"),
+    )
+}
+
+fn send_head(mut stream: &std::net::TcpStream, request: &str) -> io::Result<String> {
+    use std::io::Read as _;
+    stream.set_nodelay(true)?;
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(15)))?;
+    stream.write_all(request.as_bytes())?;
+    let mut line = Vec::new();
+    let mut byte = [0_u8; 1];
+    while !line.ends_with(b"\r\n") && line.len() < 200 {
+        if stream.read(&mut byte)? == 0 {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+        }
+        line.push(byte[0]);
+    }
+    Ok(String::from_utf8_lossy(&line).trim_end().to_string())
+}
+
+/// The peer the kernel holds for TCP socket `fd`, read from `/proc/net/tcp` by its local port.
+fn kernel_peer(fd: i32) -> Option<(std::net::Ipv4Addr, u16)> {
+    let local = unsafe {
+        let mut name = [0_u8; 16];
+        let mut length = 16_u32;
+        (getsockname(fd, name.as_mut_ptr(), &mut length) == 0).then_some(name)
+    }?;
+    let local_port = u16::from_be_bytes([local[2], local[3]]);
+    let table = std::fs::read_to_string("/proc/net/tcp").ok()?;
+    for line in table.lines().skip(1) {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let (_, port) = fields.get(1)?.split_once(':')?;
+        if u16::from_str_radix(port, 16).ok()? != local_port {
+            continue;
+        }
+        let (ip, port) = fields.get(2)?.split_once(':')?;
+        let ip = u32::from_str_radix(ip, 16).ok()?;
+        return Some((
+            std::net::Ipv4Addr::from(ip.to_le_bytes()),
+            u16::from_str_radix(port, 16).ok()?,
+        ));
+    }
+    None
 }

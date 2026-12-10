@@ -1,4 +1,5 @@
-# PROTOTYPE (egress broker): box-image.toml plus curl and python3.14 from the image, for wl-net.sh.
+# PROTOTYPE (egress broker): box-image.toml plus curl, python3.14, and the client matrix (a bash
+# tool) from the image, for wl-net.sh.
 # POC real-workload box, agent VM booted from the workload OCI image (image/Dockerfile): every
 # [tool] and stdio [mcp] program below is a file in that image, named by the image manifest. The
 # trusted VM has no copy of them. Box decides each spawn and each MCP frame in the trusted VM.
@@ -119,4 +120,10 @@ PATH = "/usr/bin:/bin"
 [tool.python314]
 command = ["/usr/bin/python3.14"]
 [tool.python314.env]
+PATH = "/usr/bin:/bin"
+
+# The HTTP(S) client matrix: one bash tool that runs every client under the broker.
+[tool.netmatrix]
+command = ["/usr/bin/bash", "/poc/net-matrix.sh"]
+[tool.netmatrix.env]
 PATH = "/usr/bin:/bin"

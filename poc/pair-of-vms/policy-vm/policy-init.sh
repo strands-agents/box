@@ -37,6 +37,9 @@ B="setpriv --reuid=1000 --regid=1000 --clear-groups"
 $B socat VSOCK-LISTEN:1024,fork,reuseaddr UNIX-CONNECT:$S/run/box.sock 2>>/handoff/bridge.log &
 $B socat VSOCK-LISTEN:1025,fork,reuseaddr TCP4:127.0.0.1:$EG 2>>/handoff/bridge.log &
 $B socat VSOCK-LISTEN:1026,fork,reuseaddr TCP4:127.0.0.1:$OT 2>>/handoff/bridge.log &
+# The agent VM's resolver forwards each query here as DNS over TCP; this VM's resolver answers it.
+NS=$(awk '/^nameserver/{print $2; exit}' /etc/resolv.conf)
+$B socat VSOCK-LISTEN:1030,fork,reuseaddr TCP4:$NS:53 2>>/handoff/bridge.log &
 if [ -e /poc/sftp.on ]; then
   # Mediated-FS experiment: a path-based file protocol (SFTP) served from the policy VM over vsock.
   $B socat VSOCK-LISTEN:1027,fork,reuseaddr EXEC:"/usr/libexec/openssh/sftp-server -e -l INFO" 2>>/handoff/sftp.log &

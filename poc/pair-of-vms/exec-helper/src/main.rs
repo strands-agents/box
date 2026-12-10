@@ -77,6 +77,76 @@ unsafe extern "C" {
     fn setuid(uid: u32) -> i32;
     fn fcntl(fd: i32, command: i32, ...) -> i32;
     fn syscall(number: i64, ...) -> i64;
+    fn prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i32;
+    fn setresuid(real: u32, effective: u32, saved: u32) -> i32;
+    fn setresgid(real: u32, effective: u32, saved: u32) -> i32;
+}
+
+#[cfg(target_arch = "aarch64")]
+const SYS_CAPSET: i64 = 91;
+#[cfg(target_arch = "x86_64")]
+const SYS_CAPSET: i64 = 126;
+
+/// The capabilities a tool keeps as its own user: file access across the workspace's owners
+/// (`CAP_CHOWN`, `CAP_DAC_OVERRIDE`, `CAP_FOWNER`), none over processes.
+const TOOL_CAPS: u32 = (1 << 0) | (1 << 1) | (1 << 3);
+
+/// Become the tools' user with [`TOOL_CAPS`] ambient, after the broker filter is in. A different
+/// uid from root and from the agent: a tool can neither signal nor trace the helper (root), nor
+/// be traced by the agent. Async-signal-safe; 0 or an errno.
+fn become_tool_user(uid: u32) -> i32 {
+    #[repr(C)]
+    struct Header {
+        version: u32,
+        pid: i32,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Data {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+    let header = Header {
+        version: 0x2008_0522,
+        pid: 0,
+    };
+    let data = [
+        Data {
+            effective: TOOL_CAPS,
+            permitted: TOOL_CAPS,
+            inheritable: TOOL_CAPS,
+        },
+        Data {
+            effective: 0,
+            permitted: 0,
+            inheritable: 0,
+        },
+    ];
+    // SAFETY: credential syscalls on this process only, with locals that outlive each call.
+    unsafe {
+        let failed = prctl(8, 1, 0, 0, 0) != 0 // PR_SET_KEEPCAPS
+            || setgroups(0, std::ptr::null()) != 0
+            || setresgid(uid, uid, uid) != 0
+            || setresuid(uid, uid, uid) != 0
+            || syscall(SYS_CAPSET, &header as *const Header, data.as_ptr()) != 0
+            || prctl(38, 1, 0, 0, 0) != 0; // PR_SET_NO_NEW_PRIVS: no setuid way back
+        if failed {
+            return *errno_location();
+        }
+        for cap in [0, 1, 3] {
+            if prctl(47, 2, cap, 0, 0) != 0 {
+                // PR_CAP_AMBIENT_RAISE
+                return *errno_location();
+            }
+        }
+    }
+    0
+}
+
+unsafe extern "C" {
+    #[link_name = "__errno_location"]
+    fn errno_location() -> *mut i32;
 }
 
 const F_SETFD: i32 = 2;
@@ -421,6 +491,8 @@ struct Config {
     image: Option<String>,
     log: Option<Mutex<File>>,
     sudo_uid: Option<String>,
+    /// The uid tools run as, instead of root.
+    tool_uid: Option<u32>,
     /// Whether spawned programs run under the network broker's filter.
     net_broker: bool,
 }
@@ -604,6 +676,20 @@ fn command_for(
     {
         environment.push(format!("SUDO_UID={uid}"));
     }
+    // A tool runs as its own user; git would refuse the workspace's owner without this.
+    if config.tool_uid.is_some()
+        && !request
+            .environment
+            .iter()
+            .any(|(name, _)| name == "GIT_CONFIG_COUNT")
+    {
+        environment.extend([
+            "GIT_CONFIG_COUNT=1".to_string(),
+            "GIT_CONFIG_KEY_0=safe.directory".to_string(),
+            "GIT_CONFIG_VALUE_0=*".to_string(),
+        ]);
+    }
+    let tool_uid = config.tool_uid;
     let mut argv = vec![request.argument_zero.as_str()];
     argv.extend(request.arguments.iter().map(String::as_str));
     let image = ExecImage::new(&argv, &environment);
@@ -631,6 +717,12 @@ fn command_for(
             }
             if let Some((filter, channel)) = &broker {
                 let errno = netbroker::install_and_hand_over(filter, *channel);
+                if errno != 0 {
+                    return Err(io::Error::from_raw_os_error(errno));
+                }
+            }
+            if let Some(uid) = tool_uid {
+                let errno = become_tool_user(uid);
                 if errno != 0 {
                     return Err(io::Error::from_raw_os_error(errno));
                 }
@@ -952,6 +1044,7 @@ fn main() {
         image: None,
         log: None,
         sudo_uid: None,
+        tool_uid: None,
         net_broker: false,
     };
     let mut broker_path = None;
@@ -971,6 +1064,7 @@ fn main() {
                 config.log = Some(Mutex::new(file));
             }
             "--sudo-uid" => config.sudo_uid = Some(value()),
+            "--tool-uid" => config.tool_uid = Some(value().parse().expect("a uid")),
             "--net-broker" => {
                 broker_path = Some(value());
                 config.net_broker = true;
@@ -1090,6 +1184,7 @@ mod tests {
             image: None,
             log: None,
             sudo_uid: None,
+            tool_uid: None,
             net_broker: false,
         }
     }
