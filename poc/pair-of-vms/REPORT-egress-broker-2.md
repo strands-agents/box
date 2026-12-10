@@ -8,13 +8,15 @@ HTTP(S).
 each request (policy, credentials, decision log)? Clients that pin certificates are exempt. Raw
 non-HTTP TCP, such as ssh, may pass unmediated when policy allows the destination.
 
-**Answer.** Yes, for every client run except busybox's built-in TLS. Each client ran from an empty
+**Answer.** Yes, for every client run except Fedora's busybox package with its built-in TLS. Each
+client ran from an empty
 environment, with no proxy variables and no CA variables, as a tool:
 
 - curl, GNU wget (wget2), Python `requests` and `urllib`, Node `fetch` and `https.get`;
 - a static Go `net/http` binary, Java's `HttpClient`;
 - `git clone` over HTTPS, `pip install`, `npm install`;
-- the fetch MCP server with its default SSRF guard.
+- the fetch MCP server with its default SSRF guard;
+- busybox `wget https://` built from upstream source (1.38.0 or current `master`).
 
 Each request is an `http:request` decision with its hostname and path in Box's decision log.
 Plain `http://` is mediated per request as well. ssh to github.com:22 passes as raw TCP on a
@@ -32,10 +34,14 @@ Five changes got there:
 - **The helper.** It answers `getpeername` with the address the program connected to, and can run
   tools as their own non-root uid.
 
-busybox `wget https://` still fails, for a reason outside Box. Its stall had a cause the gateway
-could fix: busybox reads one handshake message per TLS record. With that fixed, busybox's
-AES-GCM records fail the MAC check at the server. They fail against OpenSSL too, and rustls
-offers busybox no other cipher.
+Fedora 44's busybox (`busybox-1.38.0-1.fc44`) still fails `wget https://`, for a reason outside
+Box. Its stall had a cause the gateway could fix: busybox reads one handshake message per TLS
+record. With that fixed, that build's AES-GCM records fail the MAC check at the server, against
+OpenSSL too. busybox built from upstream source works through the gateway.
+
+A workload could also get a raw relay and then speak HTTP or TLS on it. The gateway now
+classifies a tunnel's first bytes whenever they arrive, so HTTP and TLS are mediated or refused,
+never relayed raw.
 
 ## What changed
 
@@ -45,7 +51,7 @@ offers busybox no other cipher.
 | Resolver | `netbroker.rs` (`answer_query`, `forward`) | 127.0.0.53 forwards each standard query, one length-prefixed query per vsock stream. It returns the reply verbatim and maps each A and AAAA address in it to the queried name. A reply whose ID doesn't match → SERVFAIL. A UDP reply over 512 bytes (or the query's EDNS size) gets the TC bit, so the client retries over TCP. `localhost` is answered locally |
 | Connect | `on_connect`, `connect_to_relay`, `tunnel` | Every outside TCP connect returns 0 at once: the socket connects to a one-shot loopback relay (`::1` for a v6-only socket). A thread then peeks up to 16 KiB for 300 ms. The tunnel's name is the ClientHello's SNI, else the request's `Host`, else the resolver's name for the address (`dns`), else the IP literal. The broker sends `CONNECT name:port`, then the peeked bytes. A refusal or a failure resets the program's connection (`SO_LINGER` 0) |
 | `getpeername` | `on_getpeername` (filter: notify) | On a relayed socket, writes the program's own copy of the address it connected to, with the length rules of the call. Other sockets continue |
-| Gateway tunnel | `crates/egress-gateway/src/proxy/server.rs` (`serve_tunnel`, `sniff`, `classify_tunnel`, `Replay`) | After the CONNECT ack the gateway reads the first bytes, or notices that the upstream spoke first. TLS (`0x16`) takes today's MITM path. An HTTP/1 request line, any method, is mediated per request: `l7::forward_tunneled_plain` binds `Host` to the CONNECT authority (port 80 when omitted), then runs the plain-HTTP legs (policy, credentials, decision log). HTTP/2 prior knowledge is refused. Anything else, a server that speaks first, or an empty first read is relayed raw, with an audit record. A partial request line at the deadline goes to the HTTP parser, never raw |
+| Gateway tunnel | `crates/egress-gateway/src/proxy/server.rs` (`serve_tunnel`, `sniff`, `classify_tunnel`, `Replay`) | After the CONNECT ack the gateway reads the first bytes, or notices that the upstream spoke first. TLS (`0x16`) takes today's MITM path. An HTTP/1 request line, any method, is mediated per request: `l7::forward_tunneled_plain` binds `Host` to the CONNECT authority (port 80 when omitted), then runs the plain-HTTP legs (policy, credentials, decision log). HTTP/2 prior knowledge is refused. Anything else, or an empty first read, is relayed raw, with an audit record. A partial request line at the deadline goes to the HTTP parser, never raw. Leading empty lines are skipped, as HTTP/1 servers skip them. When the upstream speaks first, `relay_server_first` relays its bytes while it classifies the workload's first bytes: TLS, HTTP/1 or HTTP/2 there closes the tunnel with a deny record, and only anything else is relayed raw. A tunnel where neither side sends before the read deadline is closed, never relayed |
 | TLS records | `server.rs` (`OneMessagePerRecord`) | Splits each plaintext handshake record the gateway sends into one record per handshake message, until the first record of another type |
 | Trust stores | `agent-vm/image-init.sh`, `host/pair-run.sh` | Added to part 1's PEM bundles: a copy of the p11-kit anchors directory with Box's CA, bound over `/etc/pki/ca-trust/source/anchors` (GnuTLS and NSS); a PKCS12 store holding Box's CA alone, bound over each JDK `cacerts`. The PKCS12 store's certificate bag is unencrypted, because the JDK opens it with no password. The host builds the store with `openssl pkcs12 -jdktrust`; Box would write it beside `cert.pem` |
 | Tool uid | `exec-helper/src/main.rs` (`--tool-uid`, `become_tool_user`), `image-init.sh` (`TOOL_UID`) | After the broker filter goes in, the tool's process becomes uid N, sets `no_new_privs`, and keeps `CAP_CHOWN`, `CAP_DAC_OVERRIDE` and `CAP_FOWNER` as ambient capabilities and nothing else. The helper adds `safe.directory=*` through `GIT_CONFIG_*`. The init adds a passwd entry and gives the tool caches to that uid. Opt-in (`TOOL_UID=1001`) |
@@ -55,18 +61,22 @@ offers busybox no other cipher.
 Box's gateway crate passes its gates: build, test and clippy `--all-targets` with
 `--all-features`, fmt, the `--no-default-features` build, and rustdoc with `-D warnings`. The
 `--no-default-features` build still has its two existing `PROXY_FAILURE_VALUE` warnings, in
-files this change doesn't touch. There are 15 new tests:
+files this change doesn't touch. There are 21 new tests:
 
 - in `server.rs`: tunnel classification, partial request lines, `Replay`, server-first and
   deadline sniffs, and three record-split cases;
 - in `effect_interception.rs`: mediated plaintext, a policy denial, an unbound `Host`, raw relays
   (client-first and server-first), and HTTP/2 refused;
+- for the raw-relay bypass: classification after a server's greeting, leading empty lines, a
+  silent sniff, HTTP and a ClientHello after a greeting (refused, nothing reaches the upstream),
+  a request sent 1 s late on a quiet tunnel (mediated), and a tunnel silent past the read
+  deadline (closed, a late request never reaches the upstream);
 - in `l7.rs`: binding a tunneled plaintext `Host` to port 80.
 
 `end_to_end.rs`'s plaintext test is rewritten. It used to require a plaintext tunnel to fail, and
 now requires the request to complete only through per-request mediation, with an unbound `Host`
-refused. The helper is clean with 0 warnings (native: build, test, clippy, fmt), and it has 17
-tests.
+refused. The helper is clean with 0 warnings (build, test, clippy `--all-targets`, fmt; native
+and musl), and it has 17 tests.
 
 ## Results
 
@@ -80,7 +90,8 @@ The two runs had the same outcomes.
 |---|---|---|---|
 | curl | 200 | 200 | yes |
 | GNU wget (wget2, GnuTLS) | exit 0 | exit 0 | yes |
-| busybox wget (built-in TLS) | **fails**: bad record MAC (below) | 200 | http: yes |
+| busybox wget (built-in TLS), Fedora's `busybox-1.38.0-1.fc44` | **fails**: bad record MAC (below) | 200 | http: yes |
+| busybox wget (built-in TLS), upstream `master` built static (`n3b`) | saved, 108 ms | — | yes |
 | Python `requests` (session ignoring the environment) | 200; its CA path is the system bundle | — | yes |
 | Python `urllib` (no proxy handler) | 200 | — | yes |
 | Node 22 `fetch` and `https.get` | 200, 200 | — | yes |
@@ -119,10 +130,29 @@ The decision log of `n2c` holds, for example:
 `sockname ('::ffff:127.0.0.1', …)`. curl's `remote_ip` is the real address.
 
 **Tools as uid 1001.** The matrix passed unchanged. Its tools ran as `uid=1001(boxtool)`, with
-`CapEff` and `CapAmb` `0xb`. As root, the same tool had `CapEff 0x1ffffffffff`. In the uid 1001 run
-the helper-pid probe failed to find the helper (a `comm` typo, now fixed, not re-run). So the
-claim that the tool can't signal or trace the helper rests on uid semantics, not a run: a uid
-without `CAP_KILL` or `CAP_SYS_PTRACE` can do neither to a root process.
+`CapEff` and `CapAmb` `0xb`. As root, the same tool had `CapEff 0x1ffffffffff`. In `n2e-uid`,
+`kill -0` on the exec helper and a read of its `/proc/<pid>/environ` are refused; in `n2e`, as
+root, both are allowed.
+
+### The raw-relay bypass, closed
+
+Before this change a workload could get a raw relay to a permitted host, then speak HTTP or TLS
+on it unmediated. It had two ways: wait out the gateway's sniff deadline, or reach a server that
+speaks first. Now the gateway classifies the workload's first bytes whenever they arrive, and
+only bytes that are neither TLS nor HTTP are relayed raw. The gateway does this, in the trusted
+VM; the broker's 300 ms wait only picks the name. Run `n3a`, with the rest of the matrix
+unchanged:
+
+| Probe (`workload/net/net-late.py`) | Result | Decision log |
+|---|---|---|
+| connect to example.com:80, wait 1 s, send `GET /late-http` | upstream's reply (404) | `http:request example.com:80/late-http` permit |
+| connect to example.com:443, wait 1 s, TLS handshake, `GET /late-tls` | upstream's reply (404) | `http:request` permit for `/late-tls` |
+| read github.com:22's ssh banner, then send `GET` | closed, no reply | `net:connect github.com:22` deny: "TLS or HTTP sent after the server spoke first cannot be mediated; refused" |
+| read the banner, then a TLS handshake | `UNEXPECTED_EOF` | the same deny |
+
+A raw relay is still opaque after its first bytes. A permitted server that cooperates with the
+workload can carry anything inside a stream that opens as non-HTTP. That is the raw-TCP
+allowance itself, decided by `net:connect`.
 
 ### busybox `wget https://`: two causes
 
@@ -131,14 +161,22 @@ without `CAP_KILL` or `CAP_SYS_PTRACE` can do neither to a root process.
    one record. busybox parsed the ServerHello and waited for a record that never came.
    `OneMessagePerRecord` splits the flight. After that change busybox gets through the handshake
    in 73 ms, where before it timed out at 15 s.
-2. **Bad record MAC (not fixable in the gateway).** busybox offers CBC suites and one AEAD,
-   `ECDHE-ECDSA-AES128-GCM-SHA256`. rustls implements no CBC, so it picks GCM, and the gateway's
-   alert follows. On the host, the same busybox (1.38.0) against `openssl s_server`:
-   - default ciphers (OpenSSL picks CBC): works;
-   - forced to that GCM suite: fails with `TLS error from peer (alert code 20): bad MAC`.
+2. **Bad record MAC: Fedora's build, not busybox or Box.** busybox offers CBC suites and
+   AES-128-GCM. rustls implements no CBC, so it picks GCM. Fedora's `busybox-1.38.0-1.fc44` then
+   sends records the server can't authenticate. Runs on the host, with `PATH=/nonexistent`, so
+   wget uses its own TLS, not `openssl s_client`, against OpenSSL 3.5.9's `s_server -tls1_2`:
 
-   So busybox's GCM is broken here, independent of Box. busybox works for `http://`, and with
-   OpenSSL's CBC.
+   | busybox | `ECDHE-{ECDSA,RSA}-AES128-GCM-SHA256` | `…-AES128-SHA256`, `…-AES128-SHA` (CBC) |
+   |---|---|---|
+   | Fedora's package, 1.38.0 | `TLS error from peer (alert code 20): bad MAC` | page fetched |
+   | 1.38.0 built from the upstream tag, static, `defconfig` | page fetched | page fetched |
+   | the same, with Fedora's `%optflags` (`-O2 -flto`, hardening) and Fedora's `FEATURE_TLS_SHA1=y` | page fetched | — |
+   | upstream `master` (1.39.0.git), and the two commits around `tls_aes: use bytes for AES state` | page fetched | page fetched |
+
+   Through the gateway, upstream `master` saved example.com's page in 108 ms. The Fedora binary,
+   in the same run, got the bad MAC. The cause is something in Fedora's package build, not
+   upstream busybox and not the gateway; the build flags and the one TLS config difference don't
+   reproduce it. Not bisected further. busybox works for `http://` with any build.
 
 ### Latency
 
@@ -168,8 +206,16 @@ broker before its tunnel opens.
 | `wl-sandbox.sh` (`nb2-probe`) | the same outcomes as `nb-probe`, line for line, apart from the image digest and two new init lines (the trust stores) |
 | `wl-smoke.sh` (`nb2-smoke`) | 11/11, jest 167, 53 s |
 | `wl-mcp.sh` with the default `box-image.toml` (`nb2-mcp`) | example.com fetched, raw too; example.org refused ("connection issue"). The default guard passes, because example.com now resolves to its public addresses |
-| Claude session (`nb2-claude`) | box exit 0, 39 turns, $0.59, 186 s; both edits committed, jest 169. 127 `net:connect` and 127 `http:request` permits, one `net:connect` deny (`bedrock.us-west-2.amazonaws.com:443`, no permit), no broker refusals. Its 5 tool errors are shell quoting and a missing Glob tool, none network |
+| Claude session (`nb2-claude`) | box exit 0, 39 turns, $0.59, 186 s; both edits committed, jest 169. 127 `net:connect` and 127 `http:request` permits, one `net:connect` deny (`bedrock.us-west-2.amazonaws.com:443`, no permit; see below), no broker refusals. Its 5 tool errors are shell quoting and a missing Glob tool, none network |
 | `wl-smoke.sh` with `TOOL_UID=1001` (`nb2-smoke-uid`) | 11/11, jest 167 |
+
+**The one deny in the Claude session** is Claude Code's own request to the Bedrock control plane,
+`bedrock.us-west-2.amazonaws.com`. Its model calls go to `bedrock-runtime`, which the policy
+permits; the policy has no permit for the control plane. The request took the proxy path: the
+broker logs every connection it names, and has no line for this one. Every Claude
+session in this POC has the same one deny, including the runs before the broker existed
+(`claude1`, `oci-claude`, `sbx-claude`). It is the policy, not a naming or broker bug; a permit
+for that host would remove it.
 
 ## Reproduce
 
@@ -182,7 +228,9 @@ On the test host, with part 1's setup:
    builds `gofetch` when Go is installed. Copy `box-net.toml` and `policy-net.dw` to `~/wl/`, and
    `pair-run.sh` to `~`.
 4. `IMAGE_MANIFEST_FOR=~/wl/box-net.toml WL_TOML=~/wl/box-net.toml WL_POLICY=~/wl/policy-net.dw
-   oci-wl.sh n2d /usr/bin/bash /poc/wl-net.sh`. Add `TOOL_UID=1001` for non-root tools.
+   oci-wl.sh n2d /usr/bin/bash /poc/wl-net.sh`. Add `TOOL_UID=1001` for non-root tools. For the
+   upstream busybox row, build busybox static from source and set `BUSYBOX_UPSTREAM` to it when
+   running `oci-poc-share.sh`.
 5. Regressions as in part 1, without `box-mcp-private.toml`.
 
 ## Open gaps
@@ -191,19 +239,20 @@ On the test host, with part 1's setup:
   workload can carry data out in query labels, which the gateway's decide-before-resolve rule
   exists to prevent. The fix is for Box to serve the endpoint and decide each name with the
   gateway's `Resolve` effect before resolving it. Not built.
-- **A raw relay rests on `net:connect` alone.** A host permitted for HTTP with path rules can
-  also be reached raw, with no `http:request`, if its server speaks first. Today's HTTPS servers
-  don't, but a hostile permitted host can. Production needs its own decision for a raw tunnel
-  (a separate action, or `http_visibility: false` honored by policy). The gateway's
-  `decisions.md` entry says Box has no opaque tunnel; this prototype adds one, so that entry would
-  need re-deciding.
-- **busybox `wget https://`** fails on its own AES-GCM (above). A client offering only CBC
-  suites can't reach the gateway at all, because rustls has none.
+- **A raw relay rests on `net:connect` alone.** HTTP and TLS can no longer ride one (above). But
+  a stream that opens as non-HTTP, to a permitted host that cooperates, is opaque. Production
+  needs its own decision for a raw tunnel (a separate action, or `http_visibility: false` honored
+  by policy). The gateway's `decisions.md` entry says Box has no opaque tunnel; this prototype
+  adds one, so that entry would need re-deciding.
+- **Fedora's busybox package fails `wget https://`** on its AES-GCM (above); busybox built from
+  upstream works. A client offering only CBC suites can't reach the gateway at all, because
+  rustls has none.
 - **Denials surface late.** A denied connect succeeds, then resets on first I/O. Programs report
   "connection reset", not "permission denied". The broker can't know the name before the program
   sends, so it can't refuse at `connect`.
 - **Server-first protocols wait 300 ms** at the broker, then the gateway waits for the first byte
-  from either side. A client-first protocol that sends after 300 ms is named by the resolver's map
+  from either side. A tunnel where neither side sends for the gateway's read deadline (300 s) is
+  closed. A client-first protocol that sends after 300 ms is named by the resolver's map
   or by IP, never by SNI.
 - **The resolver's map is a hint, not authority.** Shared CDN addresses map to whichever name was
   asked last. That only matters for connections with no SNI and no `Host`; those are raw TCP, and
@@ -220,6 +269,5 @@ On the test host, with part 1's setup:
   is enough because every TLS connection ends at the gateway. Not run: Alpine, or a JDK outside
   `/usr/lib/jvm`.
 - **Not run:** WebSocket over plaintext in a tunnel (refused, untested); `getpeername` before the
-  relay connects; a Postgres client to a real server; the musl build of the helper's clippy and
-  tests (only its release build); and a certificate-pinning client.
+  relay connects; a Postgres client to a real server; and a certificate-pinning client.
 - **The init still writes mount points into the unpacked image root** (part 1).

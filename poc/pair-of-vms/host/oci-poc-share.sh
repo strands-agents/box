@@ -13,4 +13,6 @@ mkdir -p $D/net; cp "$HERE"/workload/net/*.java "$HERE"/workload/net/*.js "$HERE
 if command -v go > /dev/null; then
   ( cd "$HERE/workload/net" && CGO_ENABLED=0 GOFLAGS=-mod=mod GO111MODULE=off go build -o $D/net/gofetch gofetch.go )
 fi
+# A busybox built from upstream source, when BUSYBOX_UPSTREAM names one: its TLS against the gateway.
+[ -x "${BUSYBOX_UPSTREAM:-}" ] && cp "$BUSYBOX_UPSTREAM" $D/net/busybox-upstream
 chmod -R a+rX $D; chmod 0755 $D/*.sh $D/whereami
