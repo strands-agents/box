@@ -217,9 +217,9 @@ fn an_unknown_annotation_is_refused_and_the_refusal_names_it_its_rule_and_a_know
     let reason = unknown_annotation_refusal(validate(UNKNOWN_ANNOTATION));
     assert_eq!(
         reason,
-        "rule @id(\"no_new_dependencies\") (rule 2) carries the unknown annotation `@reason`; \
-         did you mean `@description`? Box reads only `@id` and `@description`; keep any other \
-         note as a `//` comment"
+        "rule @id(\"no_new_dependencies\") (rule 2) carries the unknown annotation `@reason` \
+         (did you mean `@description`?); Box reads only `@id` and `@description`; keep any \
+         other note as a `//` comment"
     );
     assert_eq!(
         unknown_annotation_refusal(open(UNKNOWN_ANNOTATION).map(|_| ())),
@@ -228,7 +228,7 @@ fn an_unknown_annotation_is_refused_and_the_refusal_names_it_its_rule_and_a_know
     assert_eq!(
         PolicyError::UnknownAnnotation(reason.clone()).to_string(),
         "policy uses an unknown annotation: rule @id(\"no_new_dependencies\") (rule 2) carries \
-         the unknown annotation `@reason`; did you mean `@description`? Box reads only `@id` \
+         the unknown annotation `@reason` (did you mean `@description`?); Box reads only `@id` \
          and `@description`; keep any other note as a `//` comment"
     );
 
@@ -237,12 +237,15 @@ fn an_unknown_annotation_is_refused_and_the_refusal_names_it_its_rule_and_a_know
         panic!("expected one finding, got {:?}", check.errors());
     };
     assert_eq!(
-        format!(
-            "{}; {}",
-            finding.message(),
-            finding.help().expect("a known name")
-        ),
-        reason
+        finding.message(),
+        "rule @id(\"no_new_dependencies\") (rule 2) carries the unknown annotation `@reason`"
+    );
+    assert_eq!(
+        finding.help(),
+        Some(
+            "did you mean `@description`? Box reads only `@id` and `@description`; keep any \
+             other note as a `//` comment"
+        )
     );
     let rule = &finding.rules()[0];
     assert_eq!(
@@ -255,10 +258,27 @@ fn an_unknown_annotation_is_refused_and_the_refusal_names_it_its_rule_and_a_know
     ));
     assert_eq!(
         every_one,
-        "the permit rule with no @id (rule 1) carries the unknown annotation `@ID`; did you \
-         mean `@id`? Box reads only `@id` and `@description`; keep any other note as a `//` \
-         comment; the permit rule with no @id (rule 1) carries the unknown annotation \
-         `@reviewed`; did you mean `@description`? Box reads only `@id` and `@description`; \
+        "the permit rule with no @id (rule 1) carries the unknown annotations `@ID` (did you \
+         mean `@id`?) and `@reviewed` (did you mean `@description`?); Box reads only `@id` and \
+         `@description`; keep any other note as a `//` comment"
+    );
+    assert_eq!(
+        unknown_annotation_refusal(validate(
+            r#"@identity("a") @idle_reason("b")
+               permit(principal, action == Box::Action::"fs:read", resource);"#,
+        )),
+        "the permit rule with no @id (rule 1) carries the unknown annotations `@identity` (did \
+         you mean `@description`?) and `@idle_reason` (did you mean `@description`?); Box reads \
+         only `@id` and `@description`; keep any other note as a `//` comment"
+    );
+    assert_eq!(
+        unknown_annotation_refusal(validate(
+            r#"@owner("team-a") permit(principal, action == Box::Action::"fs:read", resource);
+               @id("b") @reviewed forbid(principal, action == Box::Action::"fs:write", resource);"#,
+        )),
+        "the permit rule with no @id (rule 1) carries the unknown annotation `@owner` (did you \
+         mean `@description`?); rule @id(\"b\") (rule 2) carries the unknown annotation \
+         `@reviewed` (did you mean `@description`?); Box reads only `@id` and `@description`; \
          keep any other note as a `//` comment"
     );
 }
@@ -284,9 +304,9 @@ fn every_staged_load_path_refuses_an_unknown_annotation_on_a_rule_that_waits_for
     let waiting = r#"permit(principal, action == Box::Action::"shell:exec", resource);
         @id("alpha_read") @reason("Reads need review")
         forbid(principal, action == alpha::Action::"read", resource);"#;
-    let expected = "rule @id(\"alpha_read\") (rule 2) carries the unknown annotation `@reason`; \
-                    did you mean `@description`? Box reads only `@id` and `@description`; keep \
-                    any other note as a `//` comment";
+    let expected = "rule @id(\"alpha_read\") (rule 2) carries the unknown annotation `@reason` \
+                    (did you mean `@description`?); Box reads only `@id` and `@description`; \
+                    keep any other note as a `//` comment";
     assert_eq!(
         unknown_annotation_refusal(PolicyEngine::validate_staged(&[source(waiting)])),
         expected
@@ -296,12 +316,15 @@ fn every_staged_load_path_refuses_an_unknown_annotation_on_a_rule_that_waits_for
         panic!("expected one finding, got {:?}", check.errors());
     };
     assert_eq!(
-        format!(
-            "{}; {}",
-            finding.message(),
-            finding.help().expect("a known name")
-        ),
-        expected
+        finding.message(),
+        "rule @id(\"alpha_read\") (rule 2) carries the unknown annotation `@reason`"
+    );
+    assert_eq!(
+        finding.help(),
+        Some(
+            "did you mean `@description`? Box reads only `@id` and `@description`; keep any \
+             other note as a `//` comment"
+        )
     );
     let history = tempfile::tempdir().expect("history directory");
     match PolicyEngine::open_staged(

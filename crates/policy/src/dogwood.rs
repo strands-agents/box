@@ -1547,6 +1547,10 @@ fn refuse_providers(
     ))
 }
 
+/// What the refusal of an unknown annotation tells its author to do with any other note.
+const KNOWN_ANNOTATIONS: &str =
+    "Box reads only `@id` and `@description`; keep any other note as a `//` comment";
+
 /// Refuse a bundle in which a rule carries an annotation other than `@id` or `@description`.
 fn refuse_unknown_annotations(
     parsed: &dogwood_language::ParsedPolicySet,
@@ -1558,41 +1562,47 @@ fn refuse_unknown_annotations(
         let index = authored_index(positions, policy.index());
         let source = policy.expanded_source();
         let id = annotated_id(&source);
+        let rule = format!(
+            "{} (rule {})",
+            parsed_rule_name(&source, id.as_deref()),
+            index.saturating_add(1)
+        );
         // The canonical source holds one annotation on each line before the effect.
         let names = source
             .lines()
             .map_while(|line| line.strip_prefix('@'))
             .map(|annotation| annotation.split('(').next().unwrap_or(annotation));
+        let mut unknown: Vec<String> = Vec::new();
         for name in names.filter(|name| !matches!(*name, "id" | "description")) {
-            // `@id` names the rule and `@description` holds its text, so only a name that
-            // starts with `id` is taken for `@id`.
-            let known = if name.to_ascii_lowercase().starts_with("id") {
+            // `@id` names the rule and `@description` holds its text, so only `id` in another
+            // case is taken for `@id`.
+            let known = if name.eq_ignore_ascii_case("id") {
                 "id"
             } else {
                 "description"
             };
-            let message = format!(
-                "{} (rule {}) carries the unknown annotation `@{name}`",
-                parsed_rule_name(&source, id.as_deref()),
-                index.saturating_add(1)
-            );
-            let help = format!(
-                "did you mean `@{known}`? Box reads only `@id` and `@description`; keep any \
-                 other note as a `//` comment"
-            );
-            reasons.push(format!("{message}; {help}"));
+            unknown.push(format!("`@{name}` (did you mean `@{known}`?)"));
             findings.push(
-                Finding::new(message)
-                    .with_help(Some(help))
+                Finding::new(format!("{rule} carries the unknown annotation `@{name}`"))
+                    .with_help(Some(format!(
+                        "did you mean `@{known}`? {KNOWN_ANNOTATIONS}"
+                    )))
                     .with_rules(vec![RuleRef::new(index, id.clone())]),
             );
+        }
+        if !unknown.is_empty() {
+            let plural = if unknown.len() > 1 { "s" } else { "" };
+            reasons.push(format!(
+                "{rule} carries the unknown annotation{plural} {}",
+                unknown.join(" and ")
+            ));
         }
     }
     if findings.is_empty() {
         return Ok(());
     }
     Err(Refused::new(
-        PolicyError::UnknownAnnotation(reasons.join("; ")),
+        PolicyError::UnknownAnnotation(format!("{}; {KNOWN_ANNOTATIONS}", reasons.join("; "))),
         findings,
     ))
 }

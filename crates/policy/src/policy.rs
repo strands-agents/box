@@ -1859,6 +1859,42 @@ forbid(principal, action == issues_mcp::Action::"read", resource);
         );
     }
 
+    /// A reload whose rule carries an unknown annotation is refused, and the previous policy
+    /// keeps serving.
+    #[test]
+    fn a_reload_with_an_unknown_annotation_is_refused_and_leaves_the_previous_policy_in_force() {
+        let history = tempfile::tempdir().expect("history directory");
+        let path = history.path().join("dogwood.redb");
+
+        let working = source(r#"permit(principal, action == Box::Action::"fs:write", resource);"#);
+        let engine = PolicyEngine::open_staged(&Operator::unanchored(), working, &path)
+            .expect("the working policy opens");
+        let target = reload_target();
+        assert!(
+            write_allowed(&engine, &target),
+            "the working policy permits the write"
+        );
+
+        let error = engine
+            .reload(&source(
+                r#"@owner("team-a")
+                   forbid(principal, action == Box::Action::"fs:write", resource);"#,
+            ))
+            .expect_err("a rule with an unknown annotation is refused");
+        assert!(
+            matches!(
+                error,
+                PolicyStagingError::Policy(PolicyError::UnknownAnnotation(_))
+            ),
+            "expected an unknown-annotation refusal, got {error}"
+        );
+
+        assert!(
+            write_allowed(&engine, &target),
+            "the refused reload left the previous policy in force"
+        );
+    }
+
     fn read_tool(engine: &PolicyEngine, server: &str) -> Decision {
         engine
             .refine_tool_call(
