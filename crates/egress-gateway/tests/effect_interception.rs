@@ -2821,3 +2821,125 @@ fn an_http2_prior_knowledge_tunnel_is_refused_without_reaching_the_upstream() {
     let _ = accepted.read_to_end(&mut seen);
     assert!(seen.is_empty(), "the upstream received {seen:?}");
 }
+
+/// Open a tunnel to a server that greets first, answer the greeting with `late`, and return what
+/// the workload and the upstream saw after it.
+fn answer_a_greeting_with(
+    host: &str,
+    late: &'static [u8],
+) -> (Vec<u8>, Vec<u8>, Vec<&'static str>) {
+    use std::io::{Read, Write};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let upstream = std::thread::spawn(move || {
+        let (mut tcp, _) = listener.accept().unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        tcp.write_all(b"220 ready\r\n").unwrap();
+        let mut seen = Vec::new();
+        let _ = tcp.read_to_end(&mut seen);
+        seen
+    });
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let handle = recording_gateway(host, RecordingInterceptor::allowing(events.clone()));
+    let mut client = open_tunnel(&handle, host, port);
+    let mut greeting = [0u8; 11];
+    client.read_exact(&mut greeting).unwrap();
+    assert_eq!(&greeting, b"220 ready\r\n");
+    std::thread::sleep(Duration::from_millis(300));
+    client.write_all(late).unwrap();
+    let mut after = Vec::new();
+    let _ = client.read_to_end(&mut after);
+    let names = event_names(&events.lock().unwrap());
+    (after, upstream.join().unwrap(), names)
+}
+
+#[test]
+fn http_sent_after_a_server_greeting_is_refused_never_relayed_raw() {
+    let (after, upstream, events) = answer_a_greeting_with(
+        "tunnel-greet-http.test",
+        b"GET /secret HTTP/1.1\r\nHost: tunnel-greet-http.test\r\n\r\n",
+    );
+    assert!(after.is_empty(), "{after:?}");
+    assert!(upstream.is_empty(), "the upstream received {upstream:?}");
+    assert!(!events.contains(&"attempt:request"), "{events:?}");
+}
+
+#[test]
+fn a_client_hello_sent_after_a_server_greeting_is_refused_never_relayed_raw() {
+    let (after, upstream, _) = answer_a_greeting_with(
+        "tunnel-greet-tls.test",
+        b"\x16\x03\x01\x00\x05\x01\x00\x00\x01\x00",
+    );
+    assert!(after.is_empty(), "{after:?}");
+    assert!(upstream.is_empty(), "the upstream received {upstream:?}");
+}
+
+#[test]
+fn a_request_sent_late_on_a_quiet_tunnel_is_still_mediated() {
+    use std::io::{Read, Write};
+    let host = "tunnel-late.test";
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let upstream = std::thread::spawn(move || {
+        let (mut tcp, _) = listener.accept().unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let request = harness::read_http_head(&mut tcp);
+        tcp.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .unwrap();
+        request
+    });
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let handle = recording_gateway(host, RecordingInterceptor::allowing(events.clone()));
+    let mut client = open_tunnel(&handle, host, port);
+    std::thread::sleep(Duration::from_secs(1));
+    write!(
+        client,
+        "GET /late HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut reply = String::new();
+    client.read_to_string(&mut reply).unwrap();
+
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    assert!(
+        upstream
+            .join()
+            .unwrap()
+            .starts_with("GET /late HTTP/1.1\r\n")
+    );
+    assert!(event_names(&events.lock().unwrap()).contains(&"attempt:request"));
+}
+
+#[test]
+fn a_tunnel_silent_past_the_read_deadline_closes_instead_of_relaying_raw() {
+    use std::io::{Read, Write};
+    let host = "tunnel-silent.test";
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = MitmInterceptor::start(
+        MitmConfig {
+            dns_overrides: vec![(host.to_string(), "127.0.0.1".parse().unwrap())],
+            upstream_read_deadline: Duration::from_millis(400),
+            ..MitmConfig::default()
+        },
+        no_injection(),
+        Arc::new(RecordingInterceptor::allowing(Arc::new(Mutex::new(
+            Vec::new(),
+        )))),
+    )
+    .unwrap();
+    let mut client = open_tunnel(&handle, host, port);
+    let (mut accepted, _) = listener.accept().unwrap();
+    // Past the sniff's deadline, but inside a raw relay's idle limit had one started there.
+    std::thread::sleep(Duration::from_millis(600));
+    let _ = client.write_all(b"GET / HTTP/1.1\r\nHost: tunnel-silent.test\r\n\r\n");
+    let mut after = Vec::new();
+    let _ = client.read_to_end(&mut after);
+    assert!(after.is_empty(), "{after:?}");
+    accepted
+        .set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    let mut seen = Vec::new();
+    let _ = accepted.read_to_end(&mut seen);
+    assert!(seen.is_empty(), "the upstream received {seen:?}");
+}

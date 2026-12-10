@@ -202,8 +202,12 @@ enum Carried {
     Http,
     /// An HTTP/2 prior-knowledge preface, which the gateway cannot mediate in plaintext.
     Refused,
-    /// Anything else, or a server that speaks first: relayed raw.
+    /// Anything else, or a workload that closed before sending: relayed raw.
     Other,
+    /// The upstream spoke first: relayed raw only if the workload's first bytes are `Other`.
+    ServerFirst,
+    /// Neither side sent a byte before the deadline: closed, never relayed.
+    Silent,
 }
 
 /// The longest request line the sniff reads before it hands the tunnel to the HTTP/1 parser.
@@ -211,7 +215,16 @@ const MAX_SNIFF: usize = 8 * 1024;
 
 /// Classify a tunnel's first bytes, or `None` when more bytes are needed to tell.
 fn classify_tunnel(first: &[u8]) -> Option<Carried> {
-    let &lead = first.first()?;
+    // HTTP/1 servers skip empty lines before a request line, so the sniff does too.
+    let Some(start) = first.iter().position(|&b| b != b'\r' && b != b'\n') else {
+        return if first.len() < MAX_SNIFF {
+            None
+        } else {
+            Some(Carried::Http)
+        };
+    };
+    let first = &first[start..];
+    let lead = first[0];
     if lead == 0x16 {
         return Some(Carried::Tls);
     }
@@ -452,6 +465,119 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for OneMessagePerRecord<T> {
     }
 }
 
+/// Judge first bytes that never classified: none gives `empty`; a partial line goes to HTTP/1.
+fn unfinished(first: &[u8], empty: Carried) -> Carried {
+    // A partial request line is handed to the HTTP/1 parser, never relayed raw.
+    if first.is_empty() {
+        empty
+    } else {
+        Carried::Http
+    }
+}
+
+/// Relay the upstream's bytes while reading the workload's first bytes until they classify.
+async fn classify_after_greeting<R, W, S>(
+    from_client: &mut R,
+    to_client: &mut W,
+    from_server: &mut S,
+    limit: std::time::Duration,
+) -> io::Result<(Vec<u8>, Carried)>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+    S: AsyncRead + Unpin,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut first = Vec::new();
+    let mut chunk = [0u8; 2048];
+    let mut greeting = vec![0u8; 16 * 1024];
+    let mut server_open = true;
+    let mut deadline = tokio::time::Instant::now() + limit;
+    loop {
+        tokio::select! {
+            read = from_client.read(&mut chunk) => {
+                let read = read?;
+                if read == 0 {
+                    return Ok((first.clone(), unfinished(&first, Carried::Other)));
+                }
+                first.extend_from_slice(&chunk[..read]);
+                if let Some(carried) = classify_tunnel(&first) {
+                    return Ok((first, carried));
+                }
+            }
+            read = from_server.read(&mut greeting), if server_open => {
+                let read = read?;
+                if read == 0 {
+                    server_open = false;
+                    to_client.shutdown().await?;
+                } else {
+                    to_client.write_all(&greeting[..read]).await?;
+                    to_client.flush().await?;
+                }
+                if first.is_empty() {
+                    deadline = tokio::time::Instant::now() + limit;
+                }
+            }
+            () = tokio::time::sleep_until(deadline) => {
+                return Ok((first.clone(), unfinished(&first, Carried::Silent)));
+            }
+        }
+    }
+}
+
+/// Relay a server-first protocol raw, or refuse it when the workload answers in TLS or HTTP.
+async fn relay_server_first<C>(
+    client: C,
+    connect: ConnectRequest,
+    upstream: TcpStream,
+    correlation: RequestId,
+    state: &SharedState,
+) -> Result<()>
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+{
+    use tokio::io::AsyncWriteExt;
+    let limit = state.config.upstream_read_deadline;
+    let mut upstream = upstream
+        .into_async()
+        .map_err(|e| ProxyError::Io(format!("upstream socket: {e}")))?;
+    let (mut from_client, mut to_client) = tokio::io::split(client);
+    let (mut from_server, _) = upstream.split();
+    let (first, carried) =
+        classify_after_greeting(&mut from_client, &mut to_client, &mut from_server, limit)
+            .await
+            .map_err(|e| ProxyError::Io(format!("tunnel sniff: {e}")))?;
+    match carried {
+        Carried::Other | Carried::Silent => {
+            l7::emit_decision(
+                state,
+                &connect,
+                ("", "/"),
+                AuditDecision::Allow,
+                "tunnel: the server spoke first and the workload sent neither TLS nor HTTP; relayed raw",
+                correlation,
+            );
+            if carried == Carried::Silent {
+                return Ok(());
+            }
+            upstream
+                .write_all(&first)
+                .await
+                .map_err(|e| ProxyError::Io(format!("tunnel relay: {e}")))?;
+            websocket::run(from_client.unsplit(to_client), upstream, limit).await;
+        }
+        _ => l7::emit_decision(
+            state,
+            &connect,
+            ("", "/"),
+            AuditDecision::Deny,
+            "tunnel: TLS or HTTP sent after the server spoke first cannot be mediated; refused",
+            correlation,
+        ),
+    }
+    Ok(())
+}
+
 /// Read the workload's first bytes until they classify, or report that the upstream spoke first.
 async fn sniff<C: AsyncRead + Unpin>(
     client: &mut C,
@@ -468,7 +594,7 @@ async fn sniff<C: AsyncRead + Unpin>(
             read = client.read(&mut chunk) => {
                 let read = read?;
                 if read == 0 {
-                    return Ok((first, Carried::Other));
+                    return Ok((first.clone(), unfinished(&first, Carried::Other)));
                 }
                 first.extend_from_slice(&chunk[..read]);
                 if let Some(carried) = classify_tunnel(&first) {
@@ -478,12 +604,10 @@ async fn sniff<C: AsyncRead + Unpin>(
             // Only a server-first protocol sends before the client: SSH, SMTP, a database greeting.
             ready = probe.readable(), if first.is_empty() => {
                 ready?;
-                return Ok((first, Carried::Other));
+                return Ok((first, Carried::ServerFirst));
             }
             () = tokio::time::sleep_until(deadline) => {
-                // A partial request line is handed to the HTTP/1 parser, never relayed raw.
-                let carried = if first.is_empty() { Carried::Other } else { Carried::Http };
-                return Ok((first, carried));
+                return Ok((first.clone(), unfinished(&first, Carried::Silent)));
             }
         }
     }
@@ -528,6 +652,11 @@ async fn serve_tunnel(tunnel: Tunnel, state: &SharedState) -> Result<()> {
             );
             Ok(())
         }
+        Carried::ServerFirst => {
+            relay_server_first(client, connect, upstream, correlation, state).await
+        }
+        // Nothing was sent either way: closed, so late bytes are never relayed unclassified.
+        Carried::Silent => Ok(()),
         Carried::Other => {
             // Neither TLS nor HTTP/1: the connect decision already admitted this destination.
             l7::emit_decision(
@@ -919,6 +1048,12 @@ mod tests {
             Some(Carried::Other)
         );
         assert_eq!(classify_tunnel(b"GET / FTP/1.0\r\n"), Some(Carried::Other));
+        // Servers skip empty lines before a request line, so a CRLF lead cannot dodge mediation.
+        assert_eq!(
+            classify_tunnel(b"\r\n\r\nGET / HTTP/1.1\r\n"),
+            Some(Carried::Http)
+        );
+        assert_eq!(classify_tunnel(b"\r\n"), None);
     }
 
     #[test]
@@ -972,7 +1107,72 @@ mod tests {
         })
         .unwrap()
         .unwrap();
-        assert_eq!((first.as_slice(), carried), (&b""[..], Carried::Other));
+        assert_eq!(
+            (first.as_slice(), carried),
+            (&b""[..], Carried::ServerFirst)
+        );
+    }
+
+    #[test]
+    fn a_tunnel_where_nothing_is_sent_is_silent_at_the_deadline() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let upstream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let _server = listener.accept().unwrap();
+        let (_near, mut far) = tokio::io::duplex(64);
+        let (first, carried) = socket::block_on(async move {
+            sniff(&mut far, &upstream, std::time::Duration::from_millis(50)).await
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!((first.as_slice(), carried), (&b""[..], Carried::Silent));
+    }
+
+    /// Feed `greeting` from the server, then `client` after the greeting, and classify.
+    fn after_greeting(
+        greeting: &'static [u8],
+        client: &'static [u8],
+    ) -> (Vec<u8>, Vec<u8>, Carried) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        socket::block_on(async move {
+            let (mut workload, mut gateway_side) = tokio::io::duplex(1 << 16);
+            let (mut server, mut server_side) = tokio::io::duplex(1 << 16);
+            server.write_all(greeting).await.unwrap();
+            let (mut from_client, mut to_client) = tokio::io::split(&mut gateway_side);
+            let classify = classify_after_greeting(
+                &mut from_client,
+                &mut to_client,
+                &mut server_side,
+                std::time::Duration::from_secs(5),
+            );
+            let speak = async {
+                let mut seen = vec![0u8; greeting.len()];
+                workload.read_exact(&mut seen).await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                workload.write_all(client).await.unwrap();
+                seen
+            };
+            let (classified, seen) = tokio::join!(classify, speak);
+            let (first, carried) = classified.unwrap();
+            (seen, first, carried)
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn tls_or_http_after_a_server_greeting_classifies_for_refusal() {
+        for (client, expected) in [
+            (&b"GET / HTTP/1.1\r\nHost: a\r\n\r\n"[..], Carried::Http),
+            (b"\x16\x03\x01\x00\x05", Carried::Tls),
+            (b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", Carried::Refused),
+            (b"SSH-2.0-mine\r\n", Carried::Other),
+        ] {
+            let (seen, first, carried) = after_greeting(b"SSH-2.0-test\r\n", client);
+            assert_eq!(
+                seen, b"SSH-2.0-test\r\n",
+                "the greeting reaches the workload first"
+            );
+            assert_eq!((first.as_slice(), carried), (client, expected));
+        }
     }
 
     #[test]
