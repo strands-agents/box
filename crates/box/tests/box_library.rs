@@ -797,14 +797,12 @@ mod reload_tests {
                 _ => {}
             }
             std::fs::write(home.join(format!("request-{step}")), "").unwrap();
-            let response = home.join(format!("response-{step}"));
-            wait_for(&response);
+            let read = wait_for_answer(&home.join(format!("response-{step}")));
             let expected = match step {
                 0 | 3 => log_only,
                 4 => false,
                 _ => true,
             };
-            let read = std::fs::read_to_string(&response).unwrap();
             assert_eq!(read == "allowed", expected, "step {step}: {read}");
         }
     }
@@ -837,6 +835,22 @@ mod reload_tests {
     fn wait_for(path: &Path) {
         let deadline = Instant::now() + Duration::from_secs(15);
         while !path.exists() {
+            assert!(Instant::now() < deadline, "timed out waiting for {path:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Wait for the workload's answer, which is never empty: `std::fs::write` creates the file
+    /// before it writes the bytes, so the file can exist and still read empty.
+    fn wait_for_answer(path: &Path) -> String {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            match std::fs::read_to_string(path) {
+                Ok(answer) if !answer.is_empty() => return answer,
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => panic!("read {path:?}: {error}"),
+            }
             assert!(Instant::now() < deadline, "timed out waiting for {path:?}");
             std::thread::sleep(Duration::from_millis(10));
         }
