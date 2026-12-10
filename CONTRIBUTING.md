@@ -145,6 +145,16 @@ The box CLI under `crates/cli/` is not frozen.
 [crates/cli/AGENTS.md](crates/cli/AGENTS.md#the-cli-is-not-interface-frozen) states what it
 must not break.
 
+### Review a public interface change
+
+Use the [Box product tenets](docs/design/tenets.md) to resolve trade-offs. For example, check that a new default lets an agent do its job while keeping credentials outside the agent. Then review the interface from the caller's perspective.
+
+- **Start with the caller's task.** Show the command or configuration an operator would use. Before adding a flag or key, explain what the operator cannot express today.
+- **Reuse familiar concepts.** The `box` command compiles a reusable profile into a `box.toml` configuration for one run. Give shared tables such as `[egress]` the same meaning in both files. Keep per-run choices in `box run`. See the [profile design decision](docs/design/cli/decisions.md#a-profile-uses-box-core-table-names).
+- **Make defaults predictable.** Show what Box does when the operator omits a choice and how they can override it. For example, `box profile create` lets a terminal user change a detected provider. A script can use the detected value without answering a prompt.
+- **Account for existing callers.** Try an existing invocation and compare its output and exit status. Follow the [Box Core interface freeze](#strands-box-is-interface-frozen) for changes to Core. For a CLI change, test the affected operator workflow.
+- **Make failures actionable.** Identify the input, the operation that failed, and what the operator can change. Test the failure where the operator encounters it. The [Core input tests](crates/box/tests/four_inputs.rs) check configuration fields. Use a [terminal test](docs/dev/interactive-testing.md) for a prompt.
+
 ## Preview the review queue
 
 Strandly explains the risk of a pull request in its review summary using the [repository risk criteria](.github/strands/pr-risk.md). The workflow applies `risk:low`, `risk:medium`, or `risk:high` from the assessment for the current commit. The publisher checks the review workflow’s log for the posted summary and the commit it reviewed. A missing or unverified rating leaves the commit unlabeled.
