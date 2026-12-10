@@ -49,9 +49,13 @@ pub(crate) async fn forward_tls(
     let upstream = make_upstream(upstream, upstream_host, upstream_tls, state, completion)?;
     let correlation = correlation.with_headers(&parsed.headers);
     // Pre-leg binding: the inner request must name the CONNECT authority, before any mutation.
-    if let Err(error) =
-        validate_request_binding(connect, &parsed.method, &parsed.target, &parsed.headers)
-    {
+    if let Err(error) = validate_request_binding(
+        connect,
+        &parsed.method,
+        &parsed.target,
+        &parsed.headers,
+        443,
+    ) {
         let refusal = WorkloadResponse::refusal(error.http_status(), b"request authority rejected");
         let request = (parsed.method.as_str(), parsed.target.as_str());
         let reason = error.to_string();
@@ -75,7 +79,7 @@ pub(crate) async fn forward_tls(
         state,
         correlation,
         handshake,
-        |method, target, headers| validate_request_binding(connect, method, target, headers),
+        |method, target, headers| validate_request_binding(connect, method, target, headers, 443),
     )
     .await
 }
@@ -562,7 +566,7 @@ pub(crate) async fn forward_tunneled_plain(
     let correlation = correlation.with_headers(&parsed.headers);
     // The tunnel names its destination once, in CONNECT; the request must name the same one.
     if let Err(error) =
-        validate_request_binding(connect, &parsed.method, &parsed.target, &parsed.headers)
+        validate_request_binding(connect, &parsed.method, &parsed.target, &parsed.headers, 80)
     {
         let refusal = WorkloadResponse::refusal(error.http_status(), b"request authority rejected");
         let request = (parsed.method.as_str(), parsed.target.as_str());
@@ -1011,6 +1015,7 @@ fn validate_request_binding(
     method: &str,
     target: &str,
     headers: &HeaderMap,
+    default_port: u16,
 ) -> Result<()> {
     if target == "*" {
         if !method.eq_ignore_ascii_case("OPTIONS") {
@@ -1038,7 +1043,7 @@ fn validate_request_binding(
         ));
     }
 
-    let Some((host, port)) = parse_authority(host_value, Some(443)) else {
+    let Some((host, port)) = parse_authority(host_value, Some(default_port)) else {
         return Err(ProxyError::ControlDenied(
             "intercepted HTTP/1 request has a malformed Host authority".to_string(),
         ));
@@ -1533,6 +1538,7 @@ mod tests {
                 "GET",
                 "/v1",
                 &headers(&["api.example.COM"]),
+                443,
             )
             .is_ok()
         );
@@ -1542,8 +1548,21 @@ mod tests {
                 "GET",
                 "/v1",
                 &headers(&["[2001:db8::1]:8443"]),
+                443,
             )
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_tunneled_plaintext_host_without_a_port_names_port_80() {
+        let plain = connect("example.com", 80);
+        assert!(
+            validate_request_binding(&plain, "GET", "/", &headers(&["example.com"]), 80).is_ok()
+        );
+        let tls = connect("example.com", 443);
+        assert!(
+            validate_request_binding(&tls, "GET", "/", &headers(&["example.com"]), 80).is_err()
         );
     }
 
@@ -1563,7 +1582,7 @@ mod tests {
             ),
         ] {
             assert!(
-                validate_request_binding(&bound, "GET", target, &headers(&hosts)).is_err(),
+                validate_request_binding(&bound, "GET", target, &headers(&hosts), 443).is_err(),
                 "target={target:?}, hosts={hosts:?}"
             );
         }

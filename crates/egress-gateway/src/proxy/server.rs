@@ -303,6 +303,155 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Replay<T> {
     }
 }
 
+/// The largest TLS record payload: 2^14 bytes.
+const MAX_RECORD: usize = 16 * 1024;
+
+/// A writer that splits each plaintext TLS handshake record into one record per handshake message.
+/// rustls packs a TLS 1.2 server flight (ServerHello, Certificate, ServerKeyExchange,
+/// ServerHelloDone) into one record; small TLS stacks such as busybox's read one message per
+/// record and wait forever for the next. Record boundaries carry no meaning in TLS, so the split is
+/// transparent. The first record of another type ends the split, and every byte after it passes
+/// through untouched.
+struct OneMessagePerRecord<T> {
+    inner: T,
+    /// Bytes written but not yet framed into whole records.
+    unframed: Vec<u8>,
+    /// Framed bytes not yet written to `inner`.
+    framed: Vec<u8>,
+    /// Bytes still to come of a handshake message that began in an earlier record.
+    message_left: usize,
+    splitting: bool,
+}
+
+impl<T> OneMessagePerRecord<T> {
+    fn new(inner: T) -> Self {
+        Self {
+            inner,
+            unframed: Vec::new(),
+            framed: Vec::new(),
+            message_left: 0,
+            splitting: true,
+        }
+    }
+
+    /// Frame every whole record in `unframed` into `framed`.
+    fn frame(&mut self) {
+        while self.splitting && self.unframed.len() >= 5 {
+            let length = u16::from_be_bytes([self.unframed[3], self.unframed[4]]) as usize;
+            if self.unframed[0] != 22 || length > MAX_RECORD {
+                self.splitting = false;
+                break;
+            }
+            if self.unframed.len() < 5 + length {
+                return;
+            }
+            let record: Vec<u8> = self.unframed.drain(..5 + length).collect();
+            let (header, mut payload) = (&record[..3], &record[5..]);
+            while !payload.is_empty() {
+                let (take, whole) = if self.message_left > 0 {
+                    (self.message_left.min(payload.len()), self.message_left)
+                } else if payload.len() >= 4 {
+                    let whole =
+                        4 + u32::from_be_bytes([0, payload[1], payload[2], payload[3]]) as usize;
+                    (whole.min(payload.len()), whole)
+                } else {
+                    (payload.len(), payload.len())
+                };
+                self.message_left = whole - take;
+                self.framed.extend_from_slice(header);
+                self.framed.extend_from_slice(&(take as u16).to_be_bytes());
+                self.framed.extend_from_slice(&payload[..take]);
+                payload = &payload[take..];
+            }
+        }
+        if !self.splitting {
+            self.framed.append(&mut self.unframed);
+        }
+    }
+
+    /// Write `framed` to `inner` until it is empty or `inner` is not ready.
+    fn drain(&mut self, cx: &mut std::task::Context<'_>) -> Poll<io::Result<()>>
+    where
+        T: AsyncWrite + Unpin,
+    {
+        while !self.framed.is_empty() {
+            match Pin::new(&mut self.inner).poll_write(cx, &self.framed) {
+                Poll::Ready(Ok(0)) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
+                Poll::Ready(Ok(written)) => {
+                    self.framed.drain(..written);
+                }
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for OneMessagePerRecord<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for OneMessagePerRecord<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = &mut *self;
+        if !this.splitting && this.framed.is_empty() {
+            return Pin::new(&mut this.inner).poll_write(cx, buf);
+        }
+        // Hold at most a few records: earlier bytes must reach the workload first.
+        if this.framed.len() + this.unframed.len() > 4 * MAX_RECORD {
+            match this.drain(cx) {
+                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        this.unframed.extend_from_slice(buf);
+        this.frame();
+        match this.drain(cx) {
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            _ => Poll::Ready(Ok(buf.len())),
+        }
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = &mut *self;
+        // A partial record at flush goes out as it is: the peer is waiting for it.
+        if !this.unframed.is_empty() {
+            this.splitting = false;
+            this.frame();
+        }
+        match this.drain(cx) {
+            Poll::Ready(Ok(())) => Pin::new(&mut this.inner).poll_flush(cx),
+            other => other,
+        }
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = &mut *self;
+        match this.drain(cx) {
+            Poll::Ready(Ok(())) => Pin::new(&mut this.inner).poll_shutdown(cx),
+            other => other,
+        }
+    }
+}
+
 /// Read the workload's first bytes until they classify, or report that the upstream spoke first.
 async fn sniff<C: AsyncRead + Unpin>(
     client: &mut C,
@@ -460,7 +609,7 @@ where
 {
     let server_config = tls::server_config_for_host(&state.ca, &connect.host)?;
     let client = TlsAcceptor::from(Arc::new(server_config))
-        .accept(raw)
+        .accept(OneMessagePerRecord::new(raw))
         .await
         .map_err(|e| ProxyError::Intercept(format!("server TLS handshake: {e}")))?;
     let completion = ResponseCompletion::default();
@@ -842,5 +991,76 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!((first.as_slice(), carried), (&b"GET /"[..], Carried::Http));
+    }
+
+    /// Write `writes` through the splitter and return what reached the peer.
+    fn split(writes: &[&[u8]]) -> Vec<u8> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let writes: Vec<Vec<u8>> = writes.iter().map(|w| w.to_vec()).collect();
+        socket::block_on(async move {
+            let (near, mut far) = tokio::io::duplex(1 << 20);
+            let mut writer = OneMessagePerRecord::new(near);
+            for write in writes {
+                writer.write_all(&write).await.unwrap();
+            }
+            writer.flush().await.unwrap();
+            drop(writer);
+            let mut out = Vec::new();
+            far.read_to_end(&mut out).await.unwrap();
+            out
+        })
+        .unwrap()
+    }
+
+    fn record(kind: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![kind, 3, 3];
+        out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn message(kind: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = vec![kind, 0];
+        out.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        out.extend_from_slice(body);
+        out
+    }
+
+    #[test]
+    fn a_server_flight_in_one_record_leaves_as_one_record_per_message() {
+        let (hello, certificate, done) = (
+            message(2, &[1; 70]),
+            message(11, &[2; 300]),
+            message(14, &[]),
+        );
+        let flight = [hello.clone(), certificate.clone(), done.clone()].concat();
+        let after = record(20, &[1]);
+        let out = split(&[&record(22, &flight), &after]);
+        let expected = [
+            record(22, &hello),
+            record(22, &certificate),
+            record(22, &done),
+            after,
+        ]
+        .concat();
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn a_message_fragmented_across_records_keeps_its_fragments() {
+        let certificate = message(11, &[3; 100]);
+        let (first, rest) = certificate.split_at(40);
+        let done = message(14, &[]);
+        let out = split(&[&record(22, first), &record(22, &[rest, &done].concat())]);
+        let expected = [record(22, first), record(22, rest), record(22, &done)].concat();
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn bytes_after_the_handshake_pass_through_unchanged() {
+        let application = record(23, &[9; 64]);
+        let handshake_lookalike = record(22, &[message(2, &[1]), message(14, &[])].concat());
+        let out = split(&[&application, &handshake_lookalike]);
+        assert_eq!(out, [application, handshake_lookalike].concat());
     }
 }
