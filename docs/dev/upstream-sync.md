@@ -18,8 +18,9 @@ upstream tag of the same name. Keep work of your own on other branches.
    skipped while it is unset.
 3. In a fork, enable Actions on the **Actions** tab. GitHub turns off scheduled workflows in a new
    fork. Enabling them also starts the other scheduled workflows, `auto-close.yml`, `corpus.yml`,
-   `workload-suite.yml`, and `workloads.yml`, which run on macOS runners and fail without their
-   secrets. Turn off each one you do not want with **Disable workflow** on its Actions page.
+   `workload-suite.yml`, and `workloads.yml`. `corpus.yml` and `workloads.yml` use macOS runners,
+   and the corpus and workload runs fail without their secrets. Turn off each one you do not want
+   with **Disable workflow** on its Actions page.
 4. Add the `UPSTREAM_SYNC_TOKEN` secret when the job asks for it, or before the first sync if a
    ruleset protects `main`. The next section says when.
 
