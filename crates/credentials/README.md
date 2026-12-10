@@ -78,8 +78,8 @@ an earlier request sent. Neither destination-based response method handles rotat
 
 `ResponseRedactor` keeps credential material private and replaces exact secret occurrences with
 `[REDACTED]`. Both response scrubs search for the literal secret. Under `InjectMode::BasicAuth`
-they then search for the base64 value sent in `Authorization: Basic`, and last for the password
-after the first `:`. Use `redact_header()` for each header value and `push()` for each body chunk.
+they also search for [the other forms of the credential](../../docs/user/egress.md#placement).
+Use `redact_header()` for each header value and `push()` for each body chunk.
 Each `push()` returns bytes ready for delivery and retains a trailing window of up to one less than
 the byte length of each form it searches for, including any possible secret prefix. At clean
 completion, call `finish()` to release the tail; on failure, drop the scrubber. Matches can cross

@@ -1125,14 +1125,21 @@ fn a_basic_auth_env_route_redacts_an_echoed_base64_value() {
     assert_eq!(scrubbed, ["echo Basic [REDACTED] end"; 4]);
 }
 
-/// A `basic_auth` secret with an empty password or no colon scans its literal and base64 forms,
-/// and never its user name alone.
+/// A `basic_auth` route redacts the user name alone only when the password is empty, and a secret
+/// with no colon or no user name scans nothing but its literal and base64 forms.
 #[test]
-fn a_basic_auth_env_secret_without_a_password_redacts_its_literal_and_base64() {
-    // `unscanned` is the user name of the first secret, and a part of the second, which has none.
-    for (var, secret, unscanned) in [
-        ("E2E_BASIC_EMPTY_PASSWORD", "fake-user:", "fake-user"),
-        ("E2E_BASIC_NO_COLON", "fake-no-colon", "fake"),
+fn a_basic_auth_env_route_redacts_the_user_name_alone_only_when_the_password_is_empty() {
+    // `part` is the user name of the first two secrets, and text the last two never scan for.
+    for (var, secret, part, scrubbed_part) in [
+        (
+            "E2E_BASIC_EMPTY_PASSWORD",
+            "fake-user:",
+            "fake-user",
+            "[REDACTED]",
+        ),
+        ("E2E_BASIC_USER_NAME", FAKE_PAIR, "fake-user", "fake-user"),
+        ("E2E_BASIC_NO_COLON", "fake-no-colon", "fake", "fake"),
+        ("E2E_BASIC_ONLY_COLON", ":", "fake-user", "fake-user"),
     ] {
         for (echo, expected) in [
             (secret.to_string(), "echo [REDACTED] end".to_string()),
@@ -1140,12 +1147,39 @@ fn a_basic_auth_env_secret_without_a_password_redacts_its_literal_and_base64() {
                 base64_encode(secret.as_bytes()),
                 "echo [REDACTED] end".to_string(),
             ),
-            (unscanned.to_string(), format!("echo {unscanned} end")),
+            (part.to_string(), format!("echo {scrubbed_part} end")),
         ] {
             let scrubbed = scrubbed_echo(var, secret, InjectMode::basic_auth(), &echo);
             assert_eq!(scrubbed, [expected.as_str(); 4], "{secret}");
         }
     }
+}
+
+/// A `basic_auth` user name is scanned after the base64 form, so one inside it leaves it whole.
+#[test]
+fn a_basic_auth_env_route_scans_the_user_name_after_the_base64_value() {
+    // `j:` encodes to `ajo=`, which holds the user name `j`; the marker and the wrapper do not.
+    let scrubbed = scrubbed_echo(
+        "E2E_BASIC_USER_NAME_IN_BASE64",
+        "j:",
+        InjectMode::basic_auth(),
+        "ajo=",
+    );
+    assert_eq!(scrubbed, ["echo [REDACTED] end"; 4]);
+}
+
+/// Known limit, not a goal: each form is scanned over the previous pass's output, so a password
+/// that overlaps an echoed pair keeps the bytes before the pair.
+#[test]
+fn a_basic_auth_env_route_keeps_part_of_a_password_that_overlaps_an_echoed_pair() {
+    // The pair pass takes `u:abcu`, which breaks the match of the password `abcu` before it.
+    let scrubbed = scrubbed_echo(
+        "E2E_BASIC_ECHO_OVERLAP",
+        "u:abcu",
+        InjectMode::basic_auth(),
+        "abcu:abcu",
+    );
+    assert_eq!(scrubbed, ["echo abc[REDACTED] end"; 4]);
 }
 
 /// A placement other than `basic_auth` scans only the literal secret, even one shaped like a pair.

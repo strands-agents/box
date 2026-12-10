@@ -246,8 +246,8 @@ flowchart TD
 5. The gateway refuses a compressed response to a credentialed request, because it can't scan one.
    For an `env://` route, it replaces each copy of the real secret in the headers and the body with
    `[REDACTED]`. With `basic_auth`, the secret reaches the server in more than one form, so the
-   gateway replaces three: the whole `user:password` pair, the base64 value it sent in
-   `Authorization: Basic`, and the password alone. A credsd token route is scanned the same way.
+   gateway replaces [each form the user page lists](../user/egress.md#placement). A credsd token
+   route is scanned the same way.
    It scans body chunks before delivery, retaining a trailing window bounded by the credential
    length across chunks.
 

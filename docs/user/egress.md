@@ -84,9 +84,11 @@ when { context.input.host == "api.github.com" };
 
 With `basic_auth`, the gateway replaces three forms of the credential with `[REDACTED]` in a
 response from the route's destinations: the whole `user:password` text, its base64 value, and the
-password alone. The gateway therefore replaces a short or common password wherever it appears in a
-response, such as a placeholder password `X` on an API that takes its key as the user name. When the
-server accepts any password, use a long one that does not occur in ordinary responses.
+password alone. When the password is empty, the gateway replaces the user name alone instead.
+Otherwise it never replaces the user name alone, so for an API that takes its key as the user name
+with a placeholder password, use `header` placement. The gateway replaces a short or common
+password wherever it appears in a response. On any other `basic_auth` route whose server accepts
+any password, use a long one that does not occur in ordinary responses.
 
 ## Destinations
 

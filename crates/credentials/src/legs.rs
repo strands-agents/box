@@ -323,11 +323,14 @@ pub(crate) fn wire_forms(inject: &InjectMode, secret: &str) -> Vec<Zeroizing<Str
     if matches!(inject, InjectMode::BasicAuth) {
         forms.push(Zeroizing::new(BASE64.encode(secret.as_bytes())));
         // The password goes last: a short one can sit inside the base64 text, and redacting it
-        // first would break that match and leave the rest of the base64 readable.
-        if let Some((_, password)) = secret.split_once(':')
-            && !password.is_empty()
-        {
-            forms.push(Zeroizing::new(password.to_owned()));
+        // first would break that match and leave the rest of the base64 readable. With an empty
+        // password the user name is the only secret part, so it takes that place. Only this form
+        // can be empty, since `Secret` refuses an empty value, and an empty one is not pushed.
+        if let Some((user, password)) = secret.split_once(':') {
+            let last = if password.is_empty() { user } else { password };
+            if !last.is_empty() {
+                forms.push(Zeroizing::new(last.to_owned()));
+            }
         }
     }
     forms
