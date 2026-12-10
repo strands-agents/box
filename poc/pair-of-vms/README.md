@@ -15,9 +15,10 @@ and the branch name use `vmfs` paths and `VMFS_*` variables.
 | Remote tool exec: Box decides, the agent VM's exec helper runs | `crates/box/src/run/remote_exec.rs`, `exec-helper/` |
 | Agent VM booted from an OCI image; the trusted VM holds no tools | `crates/box/src/run/agent_image.rs`, `crates/shell/src/program.rs` (`bind_programs_to_image`), `host/oci-*.sh`, `host/box-layer.sh`, `host/image-manifest.py`, `agent-vm/image-*.sh`, `workload/image/`, `agent-vm/default-image/` |
 | The agent's sandbox in its VM: an exec allowlist, no direct vsock, a read-only image root, and exec of the verified descriptor | `exec-helper/src/sandbox.rs`, `exec-helper/src/main.rs` (`open_verified`, `command_for`), `agent-vm/image-init.sh` |
+| The agent VM's network broker: programs that ignore the proxy variables still leave only through Box's gateway | `exec-helper/src/netbroker.rs`, `exec-helper/src/sandbox.rs` (`--net-broker`), `agent-vm/image-init.sh`, `workload/wl-net.sh`, `workload/net-py.py` |
 | Test suites | `host/boxfs-hostile.py` (raw FUSE frames), `agent-vm/boxfs.sh`, `agent-vm/coherence.sh`, `workload/` (`wl-sandbox.sh` with `exec-helper/src/bin/sandbox-probe.rs` for the sandbox) |
 | The libkrun vhost-user-fs check | `vhost-user-fs/` |
-| Findings | `REPORT.md` (the pair of VMs), `REPORT-boxfs.md`, `REPORT-boxfs-workload.md`, `REPORT-boxfs-macos.md`, `REPORT-vhost-user-fs.md`, `REPORT-exec-helper.md`, `REPORT-oci-image.md`, `REPORT-agent-sandbox.md` |
+| Findings | `REPORT.md` (the pair of VMs), `REPORT-boxfs.md`, `REPORT-boxfs-workload.md`, `REPORT-boxfs-macos.md`, `REPORT-vhost-user-fs.md`, `REPORT-exec-helper.md`, `REPORT-oci-image.md`, `REPORT-agent-sandbox.md`, `REPORT-egress-broker.md` |
 | Step-through diagram | `fs-path.html` |
 
 Notes:
