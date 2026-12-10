@@ -10,7 +10,7 @@ use crate::error::ConfigError;
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Protected {
-    /// Each protected file or directory, absolute and canonical.
+    /// Each protected file or directory, absolute, canonical, and present when the run starts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) paths: Vec<PathBuf>,
 
@@ -52,11 +52,22 @@ impl Protected {
                     except.display()
                 )));
             }
+            if let Some(path) = self.paths.iter().find(|path| path.starts_with(except)) {
+                return Err(refused(format!(
+                    "`paths` entry {} lies at or inside `except` entry {}, so it protects nothing",
+                    path.display(),
+                    except.display()
+                )));
+            }
         }
         Ok(())
     }
 
-    /// Refuse an entry whose existing part is not its canonical spelling on this host.
+    /// Refuse a `paths` entry that is not there, and an entry whose existing part is not its
+    /// canonical spelling on this host.
+    ///
+    /// A protected path must be there because the check matches an absent one by spelling alone, and
+    /// a case-insensitive volume would let the workload create it under another case.
     pub(crate) fn check_host(&self) -> Result<(), ConfigError> {
         for (key, entries) in [("paths", &self.paths), ("except", &self.except)] {
             for entry in entries {
@@ -72,6 +83,15 @@ impl Protected {
                         resolved.display()
                     )));
                 }
+            }
+        }
+        for path in &self.paths {
+            if std::fs::symlink_metadata(path).is_err() {
+                return Err(refused(format!(
+                    "`paths` entry {} is not there; create it before the run, because a protected \
+                     path is matched by its identity and a path that is not there has none",
+                    path.display()
+                )));
             }
         }
         Ok(())
@@ -145,6 +165,8 @@ mod tests {
             (&["/home/o/box"], &["/home/o/box"]),
             (&["/home/o/box"], &["/home/o/other"]),
             (&[], &["/home/o/box/storage"]),
+            (&["/a", "/a/e/b"], &["/a/e"]),
+            (&["/a", "/a/b"], &["/a/b"]),
         ] {
             let refusal = table(paths, except).validate().expect_err("refused");
             assert!(
@@ -165,13 +187,19 @@ mod tests {
         std::os::unix::fs::symlink(root.join("absent"), root.join("dangling")).expect("a link");
 
         let canonical = root.join("state");
-        let absent = root.join("state/absent/deeper");
         Protected {
-            paths: vec![canonical.clone(), absent],
+            paths: vec![canonical.clone()],
+            except: vec![root.join("state/absent/deeper")],
+        }
+        .check_host()
+        .expect("a canonical entry and an absent exception");
+        let refusal = Protected {
+            paths: vec![root.join("state/absent")],
             except: Vec::new(),
         }
         .check_host()
-        .expect("canonical and absent entries");
+        .expect_err("an absent protected path");
+        assert!(refusal.to_string().contains("not there"), "{refusal}");
         for entry in [
             root.join("alias"),
             root.join("alias/inside"),

@@ -4539,6 +4539,28 @@ fn startup_refuses_a_write_grant_over_a_protected_path_and_a_linked_entry() {
         "the linked entry is refused: {}",
         stderr(&output)
     );
+    assert!(
+        !_box.root().join("private/box.toml").exists(),
+        "the refused table stores nothing for a new box"
+    );
+
+    let request = Request::with_policy("protected-absent-entry", PERMISSIVE_POLICY);
+    let home = request
+        .operator_home()
+        .canonicalize()
+        .expect("the operator home resolves");
+    let (_box, output) = request
+        .top_level(&format!(
+            "protected = {{ paths = [{}] }}",
+            quoted(&home.join("absent/bin"))
+        ))
+        .attempt();
+    assert!(!output.status.success(), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("[protected]") && stderr(&output).contains("not there"),
+        "the absent entry is refused: {}",
+        stderr(&output)
+    );
 }
 
 /// **The Shell refuses to change the host trust the gateway reads, whatever policy permits.** The

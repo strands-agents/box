@@ -324,10 +324,15 @@ impl Reach {
     }
 
     /// Whether changing `path` would change, replace, or move a protected path: `path` is one or
-    /// lies within one, or encloses one, by spelling or on-disk identity, and lies in no exception.
+    /// lies within one, or encloses one, by spelling or on-disk identity. Inside an exception, only
+    /// a second name for a protected path itself counts.
     fn changes_protected(&self, path: &Path) -> bool {
-        if self.protected.paths.is_empty() || self.protected.excepts(path) {
+        if self.protected.paths.is_empty() {
             return false;
+        }
+        if self.protected.excepts(path) {
+            return disk_identity(path)
+                .is_some_and(|id| self.protected_identities.binary_search(&id).is_ok());
         }
         self.protected
             .paths
@@ -1496,6 +1501,30 @@ mod linked_command_mutation_tests {
             home.join("state/box/storage/a"),
         )
         .expect("a link where the exception was");
+        // A hard link inside an exception to a protected file is still that file.
+        std::fs::create_dir(home.join("state/box/storage/b")).expect("a second exception");
+        std::fs::hard_link(
+            home.join("output/profile.toml"),
+            home.join("state/box/storage/b/profile.toml"),
+        )
+        .expect("a hard link inside the exception");
+        let reach = reach.with_protected(&crate::record::config::protected::Protected {
+            paths: vec![home.join("state/box"), home.join("output/profile.toml")],
+            except: vec![
+                home.join("state/box/storage/a"),
+                home.join("state/box/storage/b"),
+            ],
+        });
+        mutation_refused_for(
+            &reach,
+            &home.join("state/box/storage/b/profile.toml"),
+            "profile.toml",
+            PROTECTED_PATH,
+        );
+        reach
+            .approve_mutation(&home.join("state/box/storage/b/other"), "other")
+            .expect("the rest of the exception stays changeable");
+
         let target = home.join("state/box/profiles/p/policy.dw");
         assert_eq!(
             reach

@@ -815,9 +815,11 @@ secret, and refusing reads would change what an existing policy permits.
 check after the run, because it detects instead of refusing, must hash every trusted file, and is
 skipped when the trusted process dies first. Per-rule log-only, because it needs a Dogwood release.
 
-**Cost.** A file with a second hard link outside the protected paths can be changed through that
-link unless the file itself is listed. An exception is matched by spelling, so a protected path
-reached through a bind mount of an exception is refused.
+**Cost.** A protected path must exist when the run starts, because an absent one could only be
+matched by spelling, and a case-insensitive volume would let the workload create it under another
+case. A file with a second hard link outside the protected paths can be changed through that link
+unless the file itself is listed. An exception is matched by spelling, so a protected path reached
+through a bind mount of an exception is refused.
 
 <a id="every-decision-is-local-and-in-process"></a>
 ### Every decision is local and in-process
