@@ -157,6 +157,20 @@ To run the same preview locally, sign in to the GitHub CLI with read access to t
 
 The preview also tests the job that applies maintainer requests to label issues or comment on pull requests. Each public comment starts with the requesting maintainer's verified GitHub username, followed by their message from Slack. Run `python3 -m unittest test_apply_maintainer_request` from `scripts/` to test it locally. These tests use simulated GitHub responses.
 
+## Ask Strandly-Box to work on a pull request
+
+After an administrator enables Strandly-Box writes for a repository, members of the Box maintainers team can request changes there. The Factory service verifies team membership when the request arrives and again before GitHub Actions publishes the change.
+
+In Slack, use a linked maintainer account and select the **Strandly-Box** mention in the team's configured channel. For example, send `@Strandly-Box box pr fix the broken link in the contributor guide`. The agent replies to that thread with the pull request link when the scheduled review queue processes the request.
+
+To publish an answer on a pull request, ask a question in Slack. For example, `@Strandly-Box box ask #123 which tests cover this change?` posts Strandly-Box’s answer on pull request #123. To post your own words on a Box pull request, use `@Strandly-Box box comment #123 TEXT`.
+
+On GitHub, start the body of a new issue or a new conversation comment with `@Strandly-Box`. On an issue, describe the change to open a pull request. On a pull request, ask a question to get a public answer. Every publication credits the verified requester and Strandly-Box.
+
+A Box maintainer can use `edit` to replace the public title and description of any open pull request in this repository, including one opened by another contributor. For example, `@Strandly-Box edit explain which test covers the fix` asks the agent to revise the description. Use `update` to change code on a branch that Strandly-Box created.
+
+Strandly-Box opens draft pull requests and returns its pull requests to draft when it pushes further changes. Inspect the changes, select **Approve workflows to run** when GitHub offers it, and mark the pull request ready for review. This starts the repository's usual review workflows. Maintainers review and merge through the normal process. See [how GitHub starts checks for Actions-created pull requests](https://docs.github.com/en/actions/concepts/security/github_token).
+
 ## Reporting a problem
 
 Open an issue on this repository. For a suspected security problem, read
