@@ -17,6 +17,9 @@ A short code or configuration example can follow the point it illustrates. -->
 ## Design and system changes
 
 - **Design: [Answer]**. <!-- Changed or remains the same. Name the affected behavior or interface. -->
+<!-- For a public API change, show a caller example and name the API design tenet that explains the interface choice.
+If the PR also changes what Box offers or guarantees, explain the customer need and the product tenet behind that decision.
+See https://github.com/strands-agents/box/blob/main/CONTRIBUTING.md#review-a-public-interface-change. -->
 - **System changes: [Answer]**. <!-- None, minimal, or major. Say what changes in the running system. -->
 
 <details>

@@ -147,13 +147,15 @@ must not break.
 
 ### Review a public interface change
 
-Use the [Box product tenets](docs/design/tenets.md) to resolve trade-offs. For example, check that a new default lets an agent do its job while keeping credentials outside the agent. Then review the interface from the caller's perspective.
+When a PR changes a public command, configuration key, or library call, show what a caller would write. Name the API design tenet below that explains why you chose that interface. When suggesting a different design, identify the tenet and explain what improves for the caller.
 
 - **Start with the caller's task.** Show the command or configuration an operator would use. Before adding a flag or key, explain what the operator cannot express today.
 - **Reuse familiar concepts.** The `box` command compiles a reusable profile into a `box.toml` configuration for one run. Give shared tables such as `[egress]` the same meaning in both files. Keep per-run choices in `box run`. See the [profile design decision](docs/design/cli/decisions.md#a-profile-uses-box-core-table-names).
 - **Make defaults predictable.** Show what Box does when the operator omits a choice and how they can override it. For example, `box profile create` lets a terminal user change a detected provider. A script can use the detected value without answering a prompt.
 - **Account for existing callers.** Try an existing invocation and compare its output and exit status. Follow the [Box Core interface freeze](#strands-box-is-interface-frozen) for changes to Core. For a CLI change, test the affected operator workflow.
-- **Make failures actionable.** Identify the input, the operation that failed, and what the operator can change. Test the failure where the operator encounters it. The [Core input tests](crates/box/tests/four_inputs.rs) check configuration fields. Use a [terminal test](docs/dev/interactive-testing.md) for a prompt.
+- **Make failures actionable.** Show which operation failed, which input caused it, and how the operator can correct it. For configuration errors, see the [Box configuration guide](docs/user/config.md#errors).
+
+How an operator expresses a network grant is an interface choice. Whether a new box should grant network access by default is a product decision. When the proposed API depends on a product decision, explain the customer need and weigh the trade-off against a [Box product tenet](docs/design/tenets.md), such as “Secure by default, workable by default.” A product idea that the API can ship without can go in a follow-up.
 
 ## Preview the review queue
 
