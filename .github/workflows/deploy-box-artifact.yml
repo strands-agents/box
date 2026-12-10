@@ -1047,10 +1047,12 @@ jobs:
           ${installer} ${repository_setting}BOX_VERSION=${NEW_TAG#v} sh
           \`\`\`
 
-          The installer verifies the \`box-cli-\` archive for your platform against \`SHA256SUMS.txt\`, and on macOS its Apple signature, then puts \`box\` on your \`PATH\`.
+          The script installs Box in your home directory without administrator access. It checks the archive against \`SHA256SUMS.txt\`. On macOS, it also verifies the signatures on the programs inside.
+          Open a new terminal and run \`command -v box\` to check that your shell selects \`.local/bin/box\` in your home directory.
 
-          For a managed Apple silicon Mac, download \`box-cli-${NEW_TAG}-aarch64-apple-darwin.pkg\` from this release.
-          Deploy it with Jamf or open it in Installer. The package includes Apple's notarization ticket and installs the CLI at \`/Library/Strands/Box/cli/box\`.
+          To install Box for all users on an Apple silicon Mac, download [the macOS installer](https://github.com/${GITHUB_REPOSITORY}/releases/download/${NEW_TAG}/box-cli-${NEW_TAG}-aarch64-apple-darwin.pkg).
+          Open the package in macOS Installer and authorize installation with administrator credentials, or deploy it through Jamf. Its attached Apple notarization ticket lets macOS verify the package offline.
+          Run \`/Library/Strands/Box/cli/box --version\` from your own account to check the shared copy.
 
           ## Download Box Core
 

@@ -67,7 +67,7 @@ awk -v name="$pkg" '$2 == name' SHA256SUMS.txt > installer.sha256 &&
 ```
 
 Record the first failing command and its output. Jamf can enforce additional local rules.
-See [Install Box](../cli/install.md#install-on-managed-macs) for the installation path.
+See [Install for all users on a Mac](../cli/install.md#install-for-all-users-on-a-mac) for the installation path.
 
 ## Build experimental native filesystem policy packages
 
@@ -162,7 +162,7 @@ a folder named `Box` is also a problem. In such a folder, `codesign --verify` re
 different name, for example `box-cli-v0.3.0-preview.1`, does not have this problem.
 
 The archive contains bare programs. If Gatekeeper checks a quarantined program on first launch,
-it can need network access to retrieve Apple's ticket. For a managed Mac that must verify an
+it can need network access to retrieve Apple's ticket. For a Mac that must verify an
 installer offline, use the [signed installer](#release-the-apple-silicon-installer).
 
 ### Signed experimental native package

@@ -599,6 +599,7 @@ class ReleaseBundleTests(unittest.TestCase):
                 # The installer's latest release is never a prerelease either.
                 self.assertEqual("BOX_GITHUB_REPO=example/box sh" in body, not preview)
                 self.assertIn(f"BOX_GITHUB_REPO=example/box BOX_VERSION={tag[1:]} sh", body)
+                self.assertIn(f"(https://github.com/example/box/releases/download/{tag}/{installer})", body)
                 self.assertLess(body.index("## Install box"), body.index("## Download Box Core"))
                 support = "macOS 15 or later on Apple silicon"
                 self.assertIn(support + (", ARM64 Linux, and x86-64 Linux" if publish_x86
