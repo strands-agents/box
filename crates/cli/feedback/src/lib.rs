@@ -298,6 +298,14 @@ pub fn replace(path: &Path, value: &Value) -> io::Result<()> {
     std::fs::rename(&temporary, path)
 }
 
+/// Wait for the queue folder `drafts` and hold it until the returned file is dropped, so that one
+/// `box` at a time checks the queue and writes what the check decided.
+pub fn lock(drafts: &Path) -> io::Result<std::fs::File> {
+    let held = std::fs::File::open(drafts)?;
+    held.lock()?;
+    Ok(held)
+}
+
 /// Remove each waiting draft and each copy of a sent report that `box` last wrote more than
 /// [`KEEP`] before `now`, and return how many drafts went.
 pub fn expire(drafts: &Path, now: std::time::SystemTime) -> usize {
@@ -457,6 +465,10 @@ pub fn ingest(
     let Ok(mut folder) = Dir::open(inbox, flags, Mode::empty()) else {
         return Ok(Ingested::default());
     };
+    // Two runs can end together, and two runs of one profile share the inbox. One at a time reads
+    // the inbox, looks for each report's problem in the queue, and writes, so neither queues a
+    // problem that the other just queued.
+    let _held = lock(drafts)?;
     let names: Vec<std::ffi::OsString> = folder
         .iter()
         .filter_map(Result::ok)
@@ -893,6 +905,38 @@ mod tests {
             }
         );
         assert!(drafts(&queue).unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_ingest_waits_for_the_queue_so_two_runs_that_end_together_queue_a_problem_once() {
+        let (_root, inbox, queue) = state("together");
+        std::fs::write(inbox.join("a.json"), report().to_string()).unwrap();
+        // Another run holds the queue: it found no draft of this problem and has yet to write one.
+        let held = lock(&queue).unwrap();
+        let ingesting = {
+            let (inbox, queue) = (inbox.clone(), queue.clone());
+            std::thread::spawn(move || ingest(&inbox, &queue, None, &[], SystemTime::now()))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(
+            drafts(&queue).unwrap().is_empty() && inbox.join("a.json").exists(),
+            "the ingest waits for the queue"
+        );
+        let first = validate(&report()).unwrap();
+        let draft = json!({"fingerprint": fingerprint(&first), "report": first});
+        create(&queue.join("0000000000000001-1-0.json"), &draft).unwrap();
+        drop(held);
+        assert_eq!(
+            ingesting.join().unwrap().unwrap(),
+            Ingested {
+                queued: 0,
+                repeats: 1,
+                discarded: 0
+            }
+        );
+        let queued = drafts(&queue).unwrap();
+        assert_eq!(queued.len(), 1, "the problem is queued once");
+        assert_eq!(queued[0].value["seen"], 2);
     }
 
     #[test]

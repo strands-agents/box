@@ -512,6 +512,36 @@ fn discard_asks_first_and_deletes_only_the_named_draft() {
 }
 
 #[test]
+fn edit_and_discard_wait_while_another_command_holds_the_queue() {
+    let home = Home::with(&["first"]);
+    // A run holds the queue while it counts a repeat, and an edit from its check to its save.
+    let held = strands_box_cli_feedback::lock(&home.drafts()).unwrap();
+    let mut edit = home
+        .command(&["edit", "1"])
+        .env("EDITOR", "perl -pi -e s/first/edited/")
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(home.read(1)["report"]["title"], "first", "the edit waits");
+    drop(held);
+    assert!(edit.wait().unwrap().success());
+    assert_eq!(home.read(1)["report"]["title"], "edited");
+
+    let held = strands_box_cli_feedback::lock(&home.drafts()).unwrap();
+    let mut discard = home
+        .command(&["discard", "1", "--no-ask"])
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(home.draft(1).exists(), "the discard waits for the queue");
+    drop(held);
+    assert!(discard.wait().unwrap().success());
+    assert!(!home.draft(1).exists());
+}
+
+#[test]
 fn a_title_with_a_line_break_stays_on_one_row() {
     let home = Home::with(&["fine"]);
     let mut draft = home.read(1);

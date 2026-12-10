@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::{Map, Value, json};
 use strands_box_cli_feedback::{
     Draft, TEXT_FIELDS, create, drafts, expire, fingerprint, home_as_tilde, ingest, is_hidden,
-    last_call, queued_fingerprint, replace, validate,
+    last_call, lock, queued_fingerprint, replace, validate,
 };
 
 use super::{Launcher, answer_yes, confirm, create_real_directory};
@@ -144,6 +144,13 @@ impl Launcher {
     /// The folder in the Box home that holds the drafts waiting for the operator.
     fn feedback_queue(&self) -> PathBuf {
         self.host.box_home.join("feedback/drafts")
+    }
+
+    /// Hold the queue until the returned file is dropped, so that no other `box` checks it or
+    /// writes to it between one command's check and its write.
+    fn feedback_lock(&self) -> Result<std::fs::File, Error> {
+        let queue = self.feedback_queue();
+        lock(&queue).map_err(|source| io_error("lock", &queue, source))
     }
 
     /// The operator's home folder as `box` knows it and as the shell names it, longest first.
@@ -319,6 +326,7 @@ impl Launcher {
                     let question = format!("Discard draft {number}: {title}?");
                     confirm(&question, interactive, input, output)?;
                 }
+                let _held = self.feedback_lock()?;
                 std::fs::remove_file(&draft.path)
                     .map_err(|source| io_error("remove", &draft.path, source))?;
                 say(output, &format!("Discarded: {title}\n"))
@@ -454,7 +462,9 @@ impl Launcher {
             return say(output, "No change.\n");
         }
         // Another terminal, or a run as it ends, can remove or rewrite the draft while the editor
-        // is open, and saving would bring back a discarded draft or drop a counted repeat.
+        // is open, and saving would bring back a discarded draft or drop a counted repeat. The
+        // queue is held, so none of them comes between this check and the write.
+        let _held = self.feedback_lock()?;
         let current = std::fs::read(&draft.path)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
@@ -557,12 +567,15 @@ impl Launcher {
         let record = json!({"id": id, "sent_at_ms": millis(SystemTime::now()),
             "fingerprint": queued_fingerprint(&draft.value), "body": body.value});
         // The service has the report by now, so a failure here must not read as a report not sent.
-        create_real_directory(
-            &sent,
-            super::box_home_base(&self.host.home, &self.host.box_home),
-        )
-        .and_then(|()| create(&copy, &record).map_err(|source| io_error("write", &copy, source)))
-        .and_then(|()| std::fs::remove_file(&draft.path).map_err(|source| io_error("remove", &draft.path, source)))
+        self.feedback_lock()
+        .and_then(|_held| {
+            create_real_directory(
+                &sent,
+                super::box_home_base(&self.host.home, &self.host.box_home),
+            )
+            .and_then(|()| create(&copy, &record).map_err(|source| io_error("write", &copy, source)))
+            .and_then(|()| std::fs::remove_file(&draft.path).map_err(|source| io_error("remove", &draft.path, source)))
+        })
         .map_err(|error| {
             failed(format!(
                 "the report was sent (id {id}), but its draft is still waiting: {error}; discard the draft so that it is not sent twice"
@@ -634,6 +647,7 @@ impl Launcher {
                     sent += 1;
                 }
                 "d" | "discard" => {
+                    let _held = self.feedback_lock()?;
                     std::fs::remove_file(&draft.path)
                         .map_err(|source| io_error("remove", &draft.path, source))?;
                     discarded += 1;

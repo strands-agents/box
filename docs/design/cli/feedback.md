@@ -59,6 +59,13 @@ in one run, and takes those oldest first:
 | A report that breaks a rule, such as a title over 80 characters or an unknown field | Queued with the rule in `problem`, and only its known text fields, cleaned and uncut. `box feedback` sends it only after an edit that passes. One that keeps no known text is removed, and one whose fingerprint matches a waiting draft or a sent report is a repeat, as above. |
 | Any other report | Checked, cleaned, and queued with the run's box ID, profile, and project folder in `run`. The project folder has the home folder as `~`. `box feedback` never sends `run`. |
 
+Two runs can end at the same moment, and two runs of one profile share the folder. `ingest` holds
+a lock on `feedback/drafts/` from before it reads the folder until its last write, so one run at a
+time looks for a problem in the queue and writes the draft or the count. The second of two runs
+that drafted one problem then finds the first run's draft and counts a repeat. `box feedback`
+takes the same lock when `edit` checks and saves a draft, and when `discard` or `send` removes
+one, so an edit never brings back a draft that was discarded or sent.
+
 Cleaning turns a tab into a space, strips the other control characters, and strips each character
 with Unicode's
 `Default_Ignorable_Code_Point` property, which a terminal does not show or which changes the
