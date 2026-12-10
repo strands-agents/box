@@ -125,14 +125,14 @@ jobs:
       # Each job installs only the toolchains its cells name in `needs` (test-corpus/bench.py).
       - name: Set up Go
         if: contains(matrix.entry.needs, 'go')
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.27.3"
           cache: false
 
       - name: Set up uv
         if: contains(matrix.entry.needs, 'uv')
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.13.7"
           enable-cache: false
@@ -253,14 +253,14 @@ jobs:
       # Each job installs only the toolchains its cells name in `needs` (test-corpus/bench.py).
       - name: Set up Go
         if: contains(matrix.entry.needs, 'go')
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.27.3"
           cache: false
 
       - name: Set up uv
         if: contains(matrix.entry.needs, 'uv')
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.13.7"
           enable-cache: false

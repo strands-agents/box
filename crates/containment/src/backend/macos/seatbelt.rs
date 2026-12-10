@@ -882,6 +882,13 @@ pub(crate) fn render_profile_with_streams(
             "(allow sysctl-read (sysctl-name-prefix \"net.\"))\n\
              (allow system-socket (socket-domain AF_ROUTE))\n",
         );
+        // Leaf-only: Chromium's browser process reads the OS version and the physical memory size,
+        // and stops on a CHECK when either read fails. Both are public host facts, like the uname
+        // names the profile already grants, and neither reaches another process. Its Mach
+        // rendezvous names are not granted here: a tool's `mach` table names them.
+        cells.entry(RUNTIME_SERVICES).or_default().push_str(
+            "(allow sysctl-read (sysctl-name \"kern.osproductversion\") (sysctl-name \"hw.memsize\"))\n",
+        );
     }
     if !config.broad_exec() || config.runtime_services() {
         // Agents and opted-in leaves call `getpwuid` through this service. Keep the identity lookup

@@ -456,8 +456,9 @@ A request the gateway refuses while the box runs gets an HTTP 403 with the heade
 | `response blocked by egress control` | The server sent a compressed response to a credentialed request. |
 
 A request inside a `CONNECT` that the gateway can't read gets an HTTP 400 with the same header. The
-body says why, such as `response limit exceeded: body length exceeds limit 16777216` for a body over
-the request limit, or `intercept error: malformed Connection header`. Nothing reaches the server.
+body says why, such as `intercept error: request body length exceeds limit 16777216` for a body
+over the request limit, or `intercept error: malformed Connection header`. Nothing reaches the
+server.
 
 A request the gateway doesn't refuse but can't complete gets an HTTP 502 with the header
 `x-strands-box-egress: failed`. The body says why, for example:
@@ -476,6 +477,9 @@ re-routes to one:
 
 A 502 with no `x-strands-box-egress` header answers a `CONNECT`, or a plain `http://` request, that
 the gateway couldn't resolve or connect to. Any other 502 without the header comes from the server.
+When the host doesn't resolve, the record is the permit, because policy permitted the host, and the
+box prints the resolver's error on stderr:
+`strands-box: warning[B0501]: egress request to <host>:<port> failed: upstream connect failed: resolving <host>: <reason>`.
 
 A WebSocket needs `wss://`, so it rides a `CONNECT`. The handshake is decided as
 [`websocket:connect`](policy/actions.md#network), and the gateway adds the credential to it and

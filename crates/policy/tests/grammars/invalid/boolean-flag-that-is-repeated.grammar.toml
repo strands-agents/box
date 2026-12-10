@@ -1,4 +1,4 @@
-# expect: `<grammar>.shell.status.usage` names no command word
+# expect: `<grammar>.shell.push.options.force`: records a Bool, so it cannot be `repeated`
 # A tool grammar for git: push, commit, and status.
 
 name    = "git"
@@ -19,7 +19,7 @@ options.config    = { flag = "-c", value = "required", repeated = true, adds = [
 [shell.push]
 usage = "git [global options] push [options] [<remote> [<refspec>...]]"
 adds  = ["network"]
-options.force            = { flag = ["-f", "--force"], adds = ["force_push"] }
+options.force            = { flag = ["-f", "--force"], value = "boolean", repeated = true, adds = ["force_push"] }
 options.force_with_lease = { flag = ["--force-with-lease"], value = "optional", adds = ["force_push"] }
 options.dry_run          = { flag = ["-n", "--dry-run"], removes = ["force_push", "network"] }
 options.no_verify        = { flag = ["--no-verify"], adds = ["skip_hooks"] }
@@ -32,5 +32,5 @@ options.message   = { flag = ["-m", "--message"], value = "required", repeated =
 options.no_verify = { flag = ["-n", "--no-verify"], adds = ["skip_hooks"] }
 
 [shell.status]
-usage = "git [global options]"
+usage = "git [global options] status [options] [--] [<pathspec>...]"
 options.short = { flag = ["-s", "--short"] }

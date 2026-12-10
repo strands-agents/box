@@ -236,7 +236,8 @@ Four properties of that block:
   harness that waits for the child to stop waits out its own timeout. A child
   inherits the profile, so the signal reaches no authority the sender lacks.
   Every other target stays refused, the box's own trusted process included.
-  `CN-I-03` proves both arms. On Linux the PID namespace already permits it.
+  `CN-I-03` proves both arms. For Linux, see
+  [system calls](../../docs/design/linux-enforcement.md#system-calls-and-executable-memory).
 - **The crate recognizes an execute grant by its shape, not by the role the
   caller assigns it.** An alias is
   simply a second execute-only file, so the profile needs no `{{EXECUTABLE_PATH}}`

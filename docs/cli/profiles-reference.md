@@ -32,7 +32,7 @@ writes. `packs`, `plugins`, `policies`, `agent-args`, and `file-attributes` go a
 | `[experimental-features]` | See [Experimental native filesystem policy](#experimental-native-filesystem-policy). |
 | `[agent]`, `[tool.<name>]`, `[egress.<name>]`, `[mcp.<name>]`, [`[storage]`](packs-reference.md#storage) | Additions to what the packs say, such as a second project folder in `[agent.filesystem]` or your own credential in `[egress.bedrock.secret]`. They merge over the packs, as [Merge order](#merge-order) states. |
 | `[telemetry]` | Where the box exports its records, such as to an OTLP collector. Box's [`[telemetry.<label>]` reference](../user/config.md#telemetrylabel) lists the keys. A target's `project`, `region`, `log_group`, and `log_stream` can hold [placeholders](#which-fields-take-a-placeholder), so a target can read them from your machine. So can its `destination`, unless it's a `file` target. |
-| `[secret-source.<scheme>]` | A [secret source](plugins.md) of your own, with the full path of its program as the first element of `command`. It reads no input of a pack or a plugin, and no `${{ root }}` or `${{ tool.<name>.root }}`, so you write each value of `command` yourself. A program, the interpreter that its `#!` line starts, or a path that its `command` names in full, such as the path in `-config=<path>`, that sits in your project, in `~/.strands/box`, or in a folder the agent can write, even through a link, stops the run, whatever the project access, and a `deny_write` doesn't change that. The path can be a file, a folder, or a path where nothing is yet, and a folder in `command` that holds a folder the agent can write stops the run too. `box` doesn't check a path that `{ref}` completes. Use a plugin instead when more than one profile needs it. A profile file that you run by its path can't hold one ([Rules](plugins-reference.md#a-profile-file-that-runs-by-its-path)). Its keys are Box's: Box's [`[secret-source.<scheme>]` reference](../user/config.md#secret-sourcescheme) lists them, and [A message from Box Core](plugins-reference.md#a-message-from-box-core) maps them to the keys of a plugin. |
+| `[secret-source.<scheme>]` | A [secret source](plugins.md) of your own, with the full path of its program as the first element of `command`. It reads no input of a pack or a plugin, and no `${{ root }}` or `${{ tool.<name>.root }}`, so you write each value of `command` yourself. A program, the interpreter that its `#!` line starts, or a path that its `command` names in full, such as the path in `-config=<path>`, that sits in your project, in `~/.strands/box`, or in a folder the agent can write, even through a link, stops the run, whatever the project access, and a `deny_write` doesn't change that. The path can be a file, a folder, or a path where nothing is yet, and a folder in `command` that holds a folder the agent can write stops the run too. `box` checks each element that holds `{ref}` once more for each reference that your profile names in that scheme, with the name of the reference in place of `{ref}`. When the completed element doesn't start with `/` or `~/`, `box` reads it as a path from `/`, where Box starts the program. Use a plugin instead when more than one profile needs it. A profile file that you run by its path can't hold one ([Rules](plugins-reference.md#a-profile-file-that-runs-by-its-path)). Its keys are Box's: Box's [`[secret-source.<scheme>]` reference](../user/config.md#secret-sourcescheme) lists them, and [A message from Box Core](plugins-reference.md#a-message-from-box-core) maps them to the keys of a plugin. |
 
 A profile holds no `extend`, `[inputs]`, `[pack]`, or `[[mcp-servers]]`, and `box` stops at any
 other key it does not know. `box run` sets a few keys for each run, so `box` refuses a profile that
@@ -368,7 +368,7 @@ names the version to update to. A requirement that this `box` does not know is r
 
 `box` merges each name in `packs` after its own `extend`, left to right, each pack once, then each
 [plugin](plugins.md) in `plugins`, and your profile last, so the profile wins. Tables merge key by key, and a later file can change a key but
-cannot remove one. These lists join: the filesystem lists, `dependency`, `[storage] directories`,
+cannot remove one. These lists join: the filesystem lists, the `mach` lists of `[mcp.<name>]`, `dependency`, `[storage] directories`,
 the `[[storage.files]]` and `[[storage.hooks]]` rows, the `[[mcp-servers]]` rows, and a tool's own
 `directories` and `files` in `[tool.<name>.storage]`. Every other list is replaced, `command`
 included, so add arguments to the agent with `agent-args`.
@@ -470,7 +470,7 @@ letters, digits, `.`, `_`, and `-`, or `box` declares no server for it.
 | Table | Who holds it | What it does |
 | --- | --- | --- |
 | With a `type` (`"stdio"` or `"http"`) | Only a profile. | Declares the server yourself, with Box's [`[mcp.<name>]`](../user/config.md#mcpname) keys. It takes the place of the server `box` would declare. |
-| Without a `type` | A profile, or a pack (only `filesystem` and `network`). | Adds to a server that `box` declares: grants in `filesystem`, and `destinations` for a server at a URL. The packs' tables apply first, then your profile's. If `box` declares no server of that name, it leaves the table out and says so. It gives the server no key: a `secret` that adds to or changes the server's own key leaves the server out. To give a server a key, declare it with a `type` and its own `destinations`. |
+| Without a `type` | A profile, or a pack (only `filesystem`, `network`, and `mach`). | Adds to a server that `box` declares: grants in `filesystem` and `mach`, and `destinations` for a server at a URL. The packs' tables apply first, then your profile's. If `box` declares no server of that name, it leaves the table out and says so. It gives the server no key: a `secret` that adds to or changes the server's own key leaves the server out. To give a server a key, declare it with a `type` and its own `destinations`. |
 
 ```toml
 [mcp.fetch.filesystem]
@@ -498,7 +498,23 @@ destinations = ["cdn.example.com"]
   that a program in the box can write, such as `--db-path=data.sqlite` in your project, the run
   stops. The arguments the agent supplies are not checked, so give the server only the grants
   those calls need.
-- In a pack, a `when` goes on one filesystem entry, not on the table.
+- `mach` takes `register` and `lookup`, the lists of macOS Mach services that one local server may
+  use, as Box Core's [Mach services](../user/config.md#mach-services) says. `box` writes them into
+  `box.toml` as you wrote them, and Box Core refuses a name that could reach Apple's services
+  before the run starts. Linux ignores the table.
+
+  ```toml
+  [mcp.playwright.mach]
+  register = ["org.chromium.Chromium.MachPortRendezvousServer.*"]
+  lookup = ["org.chromium.Chromium.MachPortRendezvousServer.*"]
+  ```
+
+- A server at a URL runs no program in the box, so `box` leaves `filesystem`, `mach`, and
+  `network` out of it, whether `box` finds the server or your profile declares it with
+  `type = "http"`. `box profile show` lists each one it leaves out and the files that set it, and
+  the run goes on.
+
+- In a pack, a `when` goes on one entry of a list, not on the table.
 
 ### Install an MCP server from a private npm registry
 

@@ -711,6 +711,11 @@ per host process. Later `run` calls fail, even if the first call failed, unless 
 malformed `box_id`.
 Ship the matching Box helper binaries beside the host application.
 
+A run raises the open-file limit of the calling process, as
+[every box does](../../docs/user/config.md#agent-and-toolname), and does not put it back when the
+run ends. The host application keeps the raised limit, and each process that the application starts
+itself inherits it.
+
 To replace the running box's policy from a host thread:
 
 ```rust,no_run

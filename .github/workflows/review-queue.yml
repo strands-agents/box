@@ -4,8 +4,22 @@ on:
   pull_request:
     paths:
       - .github/workflows/review-queue*.yml
+      - scripts/deliver_review_queue.sh
+      - .github/workflows/strandly-*.yml
+      - scripts/strandly_writer.py
+      - scripts/test_strandly_writer.py
+      - .github/workflows/pr-title.yml
       - scripts/collect_review_queue.py
+      - scripts/review_readiness.py
+      - scripts/review_publication.py
       - scripts/test_collect_review_queue.py
+      - .github/workflows/maintainer-writes.yml
+      - scripts/apply_maintainer_request.py
+      - scripts/test_apply_maintainer_request.py
+      - .github/strands/pr-risk.*
+      - .github/workflows/auto-strands-review.yml
+      - scripts/test_pr_risk.cjs
+      - .github/workflows/strands-command.yml
   schedule:
     - cron: '7,22,37,52 * * * *'
   workflow_dispatch:
@@ -27,8 +41,15 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - name: Test review risk labels
+        run: node --test scripts/test_pr_risk.cjs
       - name: Test review queue collection
         run: python3 -m unittest discover -s scripts -p test_collect_review_queue.py
+      - name: Test maintainer requests
+        working-directory: scripts
+        run: python3 -m unittest test_apply_maintainer_request
+      - name: Test Strandly-Box writes
+        run: python3 -m unittest discover -s scripts -p test_strandly_writer.py
       - name: Preview ready pull requests
         env:
           GH_TOKEN: ${{ github.token }}
@@ -50,3 +71,32 @@ jobs:
     secrets:
       role: ${{ secrets.BOX_REVIEW_ROLE_ARN }}
       publisher: ${{ secrets.BOX_REVIEW_PUBLISHER_ARN }}
+
+  maintainer-writes:
+    if: >-
+      github.repository == 'strands-agents/box' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
+      vars.BOX_WRITE_ENABLED == 'true'
+    permissions:
+      contents: read
+      issues: write
+      id-token: write
+    uses: ./.github/workflows/maintainer-writes.yml
+    secrets:
+      role: ${{ secrets.BOX_WRITE_ROLE }}
+      broker: ${{ secrets.BOX_WRITE_BROKER }}
+
+  strandly-writes:
+    if: >-
+      github.repository == 'strands-agents/box' && github.ref == 'refs/heads/main' &&
+      vars.STRANDLY_WRITE_ENABLED == 'true' &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+      id-token: write
+    uses: ./.github/workflows/strandly-writer.yml
+    secrets:
+      role: ${{ secrets.STRANDLY_WRITE_ROLE }}
+      broker: ${{ secrets.STRANDLY_WRITE_BROKER }}

@@ -62,6 +62,40 @@ fn box_under(policy_text: &str, name: &str) -> Configured {
 }
 
 #[test]
+fn shell_preserves_relative_link_targets_in_the_workspace() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let box_ = box_under(
+        r#"permit(principal == Box::Agent::"self", action == Box::Action::"shell:exec", resource);
+           permit(principal, action in [Box::Action::"fs:read", Box::Action::"fs:write"], resource)
+           when { context.input.path like "{workspace}*" };"#,
+        "relative-link-targets",
+    );
+    let workspace = box_.workspace();
+    std::fs::create_dir(workspace.join("v2")).unwrap();
+    std::fs::write(workspace.join("v2/notes"), "sample").unwrap();
+    std::os::unix::fs::symlink("v2", workspace.join("latest")).unwrap();
+
+    let output =
+        box_.bash(r#"zsh -lc 'ln -s future/build/notes planned && ln -s latest/notes current'"#);
+    assert!(output.status.success(), "{output:?}");
+    for (link, target) in [
+        ("planned", "future/build/notes"),
+        ("current", "latest/notes"),
+    ] {
+        assert_eq!(
+            std::fs::read_link(workspace.join(link)).unwrap(),
+            std::path::Path::new(target),
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("current")).unwrap(),
+        "sample"
+    );
+}
+
+#[test]
 fn configured_shell_input_limits_apply_independently_of_output() {
     if !fixture::namespace_launcher_is_usable() {
         return;

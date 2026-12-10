@@ -9297,7 +9297,7 @@ fn a_pack_declares_no_mcp_server_and_a_profile_still_can() {
                     "a pack declares no MCP server; it names its agent's MCP configuration in \
                      `[[mcp-servers]]`, and `[mcp.<name>]` with a `type` belongs in a profile; \
                      a pack's `[mcp.fetch]` adds to a server this run finds, and holds only \
-                     `filesystem` and `network`, not `type`"
+                     `filesystem`, `network`, and `mach`, not `type`"
                 ),
                 "{reason}"
             );
@@ -11785,6 +11785,129 @@ fn a_packs_addition_that_no_server_takes_is_dropped_and_names_the_pack() {
     );
 }
 
+/// A pack that adds every local grant to the server playwright.
+const LOCAL_GRANTS_PACK: &str = "[mcp.playwright.filesystem]\nread = [\"/usr\"]\n\
+     [mcp.playwright.mach]\nregister = [\"org.chromium.Chromium.MachPortRendezvousServer.*\"]\n\
+     [mcp.playwright.network]\ncontain_egress = false";
+
+#[test]
+fn a_packs_local_grants_on_a_remote_server_the_profile_declares_are_dropped_and_reported() {
+    let (scene, bin) = servers_scene();
+    scene.share("extra", LOCAL_GRANTS_PACK);
+    let (resolved, compiled) = scene
+        .compile_using(
+            &profile(
+                "packs = [\"@box/agent\", \"@box/extra\"]\n[agent]\ncommand = [\"/bin/x\"]\n\
+                 [mcp.playwright]\ntype = \"http\"\ndestinations = [\"localhost:8931\"]",
+            ),
+            &mut OnPath(bin),
+            "/usr/bin:/bin",
+        )
+        .expect("a compile");
+    let file = table(&compiled);
+    let server = &file["mcp"]["playwright"];
+    assert_eq!(
+        server["type"].as_str(),
+        Some("http"),
+        "{}",
+        compiled.box_toml
+    );
+    for key in ["filesystem", "mach", "network"] {
+        assert!(
+            server.get(key).is_none(),
+            "Box Core refuses `{key}` on a remote server: {}",
+            compiled.box_toml
+        );
+    }
+    let pack = scene
+        .root
+        .join("packs/extra/pack.toml")
+        .display()
+        .to_string();
+    let reason =
+        format!("set in {pack}, and a remote server has no process in the box to grant it to");
+    assert_eq!(
+        resolved.servers.dropped_lines(&scene.home()),
+        ["`filesystem`", "`mach`", "`network`"].map(|key| (
+            key.to_string(),
+            "playwright".to_string(),
+            "test.toml".to_string(),
+            reason.clone(),
+        )),
+        "each drop names the server, the profile that declares it, and the pack that sets the grant"
+    );
+}
+
+#[test]
+fn a_packs_local_grants_on_a_remote_server_are_dropped_and_name_the_pack() {
+    let (scene, bin) = servers_scene();
+    std::fs::write(
+        scene.home().join(".agent.json"),
+        r#"{"mcpServers": {"playwright": {"type": "http", "url": "http://localhost:8931/mcp"}}}"#,
+    )
+    .expect("a host file");
+    scene.share("extra", LOCAL_GRANTS_PACK);
+    let (resolved, compiled) = scene
+        .compile_using(
+            &profile(
+                "packs = [\"@box/agent\", \"@box/extra\"]\n[agent]\ncommand = [\"/bin/x\"]\n\
+                 [mcp.playwright.filesystem]\nread = [\"/opt\"]",
+            ),
+            &mut OnPath(bin),
+            "/usr/bin:/bin",
+        )
+        .expect("a compile");
+    let file = table(&compiled);
+    let server = &file["mcp"]["playwright"];
+    assert_eq!(
+        server["type"].as_str(),
+        Some("http"),
+        "{}",
+        compiled.box_toml
+    );
+    for key in ["filesystem", "mach", "network"] {
+        assert!(
+            server.get(key).is_none(),
+            "Box Core refuses `{key}` on a remote server: {}",
+            compiled.box_toml
+        );
+    }
+    let [server] = resolved.servers.detected.as_slice() else {
+        panic!("one server: {:?}", resolved.servers);
+    };
+    let pack = scene
+        .root
+        .join("packs/extra/pack.toml")
+        .display()
+        .to_string();
+    let reason = |files: &str| {
+        format!("set in {files}, and a remote server has no process in the box to grant it to")
+    };
+    let [
+        (filesystem, from_both),
+        (mach, from_pack),
+        (network, network_from),
+    ] = server.dropped.as_slice()
+    else {
+        panic!("three drops: {:?}", server.dropped);
+    };
+    assert_eq!(
+        (filesystem.as_str(), mach.as_str(), network.as_str()),
+        ("`filesystem`", "`mach`", "`network`")
+    );
+    assert_eq!(
+        from_pack,
+        &reason(&pack),
+        "only the pack holds `mach`, though the profile adds to the server too"
+    );
+    assert_eq!(network_from, &reason(&pack));
+    assert!(
+        from_both.starts_with(&format!("set in {pack} and "))
+            && from_both.ends_with(&reason("test.toml")["set in ".len()..]),
+        "the pack and the profile both hold `filesystem`: {from_both}"
+    );
+}
+
 #[test]
 fn a_packs_addition_holds_only_grants() {
     let (scene, _) = servers_scene();
@@ -11803,7 +11926,7 @@ fn a_packs_addition_holds_only_grants() {
                 assert!(path.ends_with("packs/extra/pack.toml"), "{key}: {path:?}");
                 assert!(
                     reason.ends_with(&format!(
-                        "holds only `filesystem` and `network`, not `{key}`"
+                        "holds only `filesystem`, `network`, and `mach`, not `{key}`"
                     )),
                     "{key}: {reason}"
                 );
@@ -11811,19 +11934,69 @@ fn a_packs_addition_holds_only_grants() {
             other => panic!("{key}: a refusal, not {other:?}"),
         }
     }
+    for (section, list) in [
+        ("filesystem", "read = [\"/usr\"]"),
+        ("mach", "lookup = [\"org.example\"]"),
+    ] {
+        scene.share(
+            "extra",
+            &format!("[mcp.fetch.{section}]\nwhen = \"linux\"\n{list}"),
+        );
+        match scene.resolve(&profile(
+            "packs = [\"@box/agent\", \"@box/extra\"]\n[agent]\ncommand = [\"/bin/x\"]",
+        )) {
+            Err(Error::Profile { reason, .. }) => assert!(
+                reason.starts_with(&format!("a pack's `[mcp.fetch.{section}]` takes no `when`")),
+                "{reason}"
+            ),
+            other => panic!("{section}: a refusal, not {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_packs_mach_grant_joins_the_profiles_and_reaches_the_detected_server() {
+    let (scene, bin) = servers_scene();
+    std::fs::write(
+        scene.home().join(".agent.json"),
+        r#"{"mcpServers": {"fetch": {"command": "fetcher"}}}"#,
+    )
+    .expect("a host file");
+    let rendezvous = "org.chromium.Chromium.MachPortRendezvousServer.*";
     scene.share(
         "extra",
-        "[mcp.fetch.filesystem]\nwhen = \"linux\"\nread = [\"/usr\"]",
-    );
-    match scene.resolve(&profile(
-        "packs = [\"@box/agent\", \"@box/extra\"]\n[agent]\ncommand = [\"/bin/x\"]",
-    )) {
-        Err(Error::Profile { reason, .. }) => assert!(
-            reason.starts_with("a pack's `[mcp.fetch.filesystem]` takes no `when`"),
-            "{reason}"
+        &format!(
+            "[mcp.fetch.mach]\nregister = [{rendezvous:?}]\n\
+             lookup = [{rendezvous:?}, {{ value = \"org.example.mac\", when = \"macos\" }}, \
+             {{ value = \"org.example.linux\", when = \"linux\" }}]"
         ),
-        other => panic!("a refusal, not {other:?}"),
-    }
+    );
+    let text = format!(
+        "packs = [\"@box/agent\", \"@box/extra\"]\n[agent]\ncommand = [\"/bin/x\"]\n\
+         [mcp.fetch.mach]\nlookup = [{rendezvous:?}, \"org.example.helper\"]"
+    );
+    let (resolved, compiled) = scene
+        .compile_using(&profile(&text), &mut OnPath(bin), "/usr/bin:/bin")
+        .expect("a compile");
+    assert!(
+        resolved.servers.skipped.is_empty(),
+        "{:?}",
+        resolved.servers
+    );
+    let file = table(&compiled);
+    assert_eq!(
+        strings(&file["mcp"]["fetch"]["mach"]["register"]),
+        [rendezvous],
+        "{}",
+        compiled.box_toml
+    );
+    assert_eq!(
+        strings(&file["mcp"]["fetch"]["mach"]["lookup"]),
+        [rendezvous, "org.example.mac", "org.example.helper"],
+        "the pack's list and the profile's list join, each name once, and on macOS the pack's \
+         Linux entry is left out: {}",
+        compiled.box_toml
+    );
 }
 
 #[test]

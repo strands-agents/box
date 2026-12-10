@@ -67,9 +67,10 @@ pub struct ContainmentConfig {
     file_attributes: bool,
     /// Whether the process may reach the host services a bundled JS/Node runtime touches at startup:
     /// `getifaddrs` (the `net.*` sysctls it reads and the routing socket it opens) and `getpwuid`
-    /// (identity resolution via `opendirectoryd`). Leaf-only; the agent box never sets it. It grants
-    /// read-only host information, identity lookup, and a routing socket — never egress (the profile's
-    /// `(deny network*)` still stands and AF_INET/AF_UNIX are unaffected).
+    /// (identity resolution via `opendirectoryd`), plus the OS version and memory size Chromium
+    /// reads. Leaf-only; the agent box never sets it. It grants read-only host information,
+    /// identity lookup, and a routing socket — never egress (the profile's `(deny network*)` still
+    /// stands and AF_INET/AF_UNIX are unaffected).
     #[serde(default)]
     runtime_services: bool,
     /// Whether macOS FSEvents is permitted. [`Self::allow_file_watching`] states its reach.
@@ -182,9 +183,10 @@ impl ContainmentConfig {
     /// Let the process reach the host services a bundled JS/Node runtime touches at startup:
     /// `getifaddrs` (the `net.*` sysctls and a routing socket) and `getpwuid` (identity resolution
     /// via `opendirectoryd`). A contained leaf running such a runtime calls both
-    /// before any workload code and dies with no diagnostic without them. Leaf-only; the agent box
-    /// never calls this. Read-only host info, identity lookup, and a routing socket — never egress.
-    /// macOS renders it; Linux defers.
+    /// before any workload code and dies with no diagnostic without them. On macOS it also grants
+    /// the `kern.osproductversion` and `hw.memsize` sysctls that Chromium's browser process reads
+    /// at startup. Leaf-only; the agent box never calls this. Read-only host info, identity lookup,
+    /// and a routing socket — never egress. macOS renders it; Linux defers.
     #[must_use]
     pub fn allow_runtime_services(mut self) -> Self {
         self.runtime_services = true;

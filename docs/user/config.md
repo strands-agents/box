@@ -423,6 +423,10 @@ Both tables hold one process, in one shape:
 The box adds the runtime minimum to every process; see
 [the runtime minimum](../design/containment.md#the-runtime-minimum).
 
+Every box raises its own open-file limit as far as the system allows, because its egress gateway
+holds file descriptors for each connection in flight. The agent, every tool, and every stdio MCP
+server start with the open-file limit the box started with.
+
 The program is a full path or a bare name. A bare name uses `env.PATH` when set.
 Otherwise, Box uses the operator's `PATH`, or `/usr/bin:/bin` if it is absent. In the Shell, the last
 part of a `[tool]`'s program is the name that runs it, before the operator's `PATH`, and `run` prints
@@ -719,10 +723,10 @@ On Linux, the box starts no listener's relay until the agent's sandbox reports t
 a caller that arrives earlier waits in the listen queue. A sandbox that does not report ready within
 60 seconds refuses the run.
 
-The box raises its own open-file limit as far as the system allows, and holds at most an eighth of
-it in callers at once, split evenly across the listeners; a further caller waits until one closes. The agent and every tool start with
-the open-file limit the box started with. When nothing accepts on `workload_port`, the box closes each caller and prints
-one line until a caller is served again.
+The box holds at most an eighth of [its own raised open-file limit](#agent-and-toolname) in callers
+at once, split evenly across the listeners. A further caller waits until one closes. When nothing
+accepts on `workload_port`, the box closes each caller and prints one line until a caller is served
+again.
 
 ## `[agent.filesystem]` and `[tool.<name>.filesystem]`
 
@@ -746,6 +750,13 @@ mounted aliases, and enclosing directories.
 | `exec` | Run the path. A file entry names an executable; a directory entry covers the binaries below it. **`[agent.filesystem]` only.** |
 | `deny` | Refuse the path, even when another list grants it. Linux requires the target to exist. |
 | `deny_write` | Refuse every write below an existing directory inside a `write` directory. Reads and `exec` grants there still apply. The box stores its record at version 38. The agent, a tool, and a local MCP server take it. |
+
+On Linux, a `deny` entry covers the file or the directory that is at the path when the sandbox starts. Two things follow:
+
+- Box refuses a `deny` entry whose path does not exist. A `deny` entry of a [`[secret-source.<scheme>]`](#what-box-protects) table differs: Box skips an absent path there and names it on stderr.
+- Keep each denied path, and each directory above it, in place while the box runs. A program outside the box can put a new file at the path of a denied file: it renames a new file over the denied file, as an editor does when it saves, or it removes the file, or moves it away, and creates it again. A sandbox that already runs can then read the new file. The same holds when a denied directory, or a directory between the grant and a denied path, is moved away and made again. A file that is changed in place stays denied. To deny a file that a program replaces, put the file in a directory of its own below the grant, and deny that directory. A file that is replaced inside a denied directory stays hidden. Box refuses a grant that is wholly inside a `deny` entry, so do not deny the granted directory itself. When the file must stay where it is, grant the files and the directories beside it, and not the directory that holds it. A sandbox does not see a file that no grant reaches.
+
+On macOS and Linux, Box refuses a later start of a program whose table has a `deny` path that was replaced during the run. That program is a tool, a local MCP server, or a program with no tool table that the Shell starts under an `exec` entry of `[agent.filesystem]`. The refusal says `was replaced since the run judged it`, or `cannot be read` when the path was removed. Box compares the device and the inode number of the path with those that it judged when the box started, and refuses each such start while they differ. A filesystem can give the inode number of the original to a later file, and Box then does not refuse the start. On ext4, a file that is removed and created again can get that number at once. So start the box again after a denied path was replaced. A file that is replaced inside a denied directory causes no refusal, because the directory stays the same. Box does not check a sandbox that already runs, so a process in the agent's sandbox reads the new file with no refusal and no line on stderr.
 
 Use `deny_write` for a directory that the agent runs code from, such as a Python virtual
 environment in a writable project. Create and fill the directory before the box starts. The agent
@@ -854,10 +865,15 @@ server selections add no hosted roots. Ordinary native grants do not expand this
 Every hosted file operation still needs a policy permit and must pass Box's protected-state,
 configured-command, and file-identity checks. Selecting a directory supplies no policy permission.
 
-Use the canonical path in hosted commands and policy rules. For example, if `/data` is a symbolic
-link to `/mnt/storage`, the native mount selection may name `/data`, but hosted commands must use
-`/mnt/storage`. A policy rule for `/data/*` does not restrict `/mnt/storage/*`. Below the operator
-home, policy uses `~/<relative path>` instead of the absolute canonical path.
+Use the canonical path for a received mount in hosted commands and policy rules. For example,
+if `/data` is a symbolic link to `/mnt/storage`, the native mount selection may name `/data`,
+but hosted commands must use `/mnt/storage`. A policy rule for `/data/*` does not restrict
+`/mnt/storage/*`.
+
+If the agent's configured home is a symbolic link, use the configured name in Shell commands
+and Python scripts. Box checks file rules against the home it resolved at startup. The target
+name can reach the same host files only if a hosted root also covers that name, such as the
+operator's home or the workspace. For files under the operator's home, policy sees `~/<relative path>`.
 
 Assume the agent selects `/mnt/storage`, the mounted filesystem contains `input.txt`, and policy
 permits the commands and reads. Inside the agent, run these commands from its workspace to read

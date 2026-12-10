@@ -293,6 +293,9 @@ pub(crate) mod attr {
     pub(crate) const IP6: &str = "ip6";
     /// `context.input.ip` — removed. A destination address reads as [`IP4`] and [`IP6`].
     pub(crate) const REMOVED_IP: &str = "ip";
+    /// `output.connected` — whether the socket opened or may have opened, on a `net:connect`
+    /// response event.
+    pub(crate) const CONNECTED: &str = "connected";
     /// `context.input.method` — HTTP method (`http:request`).
     pub(crate) const METHOD: &str = "method";
     /// `output.status` — the upstream's reply status on an `http:request` response event, and

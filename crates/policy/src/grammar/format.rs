@@ -44,6 +44,8 @@ pub(crate) struct ShellActionSpec {
     pub(crate) options: BTreeMap<String, OptionSpec>,
     #[serde(default)]
     pub(crate) operands: BTreeMap<String, OperandSpec>,
+    #[serde(default)]
+    pub(crate) options_first: bool,
 }
 
 /// One `options.<name>` entry.
@@ -106,6 +108,8 @@ pub(crate) struct WhenSpec {
     pub(crate) adds: Vec<String>,
     #[serde(default)]
     pub(crate) removes: Vec<String>,
+    #[serde(default)]
+    pub(crate) unmodeled: bool,
 }
 
 /// Read one string or a list of strings as a list.
@@ -130,6 +134,9 @@ pub(crate) enum ValueSpec {
     None,
     Required,
     Optional,
+    #[serde(rename = "optional-next")]
+    OptionalNext,
+    Boolean,
     Many,
 }
 
