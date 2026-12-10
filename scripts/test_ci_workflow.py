@@ -252,17 +252,18 @@ class CiWorkflowTests(unittest.TestCase):
                 self.assertTrue(" ".join(value.split()).removeprefix(">- ").startswith(
                     "${{ github.event_name != 'pull_request' || "), value)
 
-    def test_the_pull_request_checks_pass_in_a_merge_queue(self):
-        for workflow, step in [("pr-title.yml", "Check PR title follows conventional commits"),
-                               ("bot-pr-review-gate.yml",
-                                "Enforce maintainer reviews for bot/agent PRs")]:
-            with self.subTest(workflow=workflow):
-                text = (WORKFLOWS / workflow).read_text()
-                self.assertIn("\n  merge_group:\n    types: [checks_requested]\n", text)
-                check = text.split(f"      - name: {step}\n", 1)[1]
-                self.assertTrue(check.startswith("        if: github.event_name != 'merge_group'\n"))
-                self.assertIn("      - name: Pass in a merge queue\n"
-                              "        if: github.event_name == 'merge_group'\n", text)
+    def test_the_pull_request_title_check_passes_in_a_merge_queue(self):
+        text = (WORKFLOWS / "pr-title.yml").read_text()
+        self.assertIn("\n  merge_group:\n    types: [checks_requested]\n", text)
+        check = text.split("      - name: Check PR title follows conventional commits\n", 1)[1]
+        self.assertTrue(check.startswith("        if: github.event_name != 'merge_group'\n"))
+        self.assertIn("      - name: Pass in a merge queue\n"
+                      "        if: github.event_name == 'merge_group'\n", text)
+
+    def test_the_bot_review_gate_stays_out_of_a_merge_queue(self):
+        # Its pull_request_target run already enforces the reviews, and a merge_group run of this
+        # file fails at startup, so the queue must not wait on it.
+        self.assertNotIn("merge_group", (WORKFLOWS / "bot-pr-review-gate.yml").read_text())
 
     def test_a_change_to_cli_test_runs_the_cli_checks(self):
         cli = CI.read_text().split("            cli:\n", 1)[1].split("            shared:\n", 1)[0]

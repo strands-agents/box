@@ -6,9 +6,6 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
   pull_request_review:
     types: [submitted, dismissed]
-  # A merge group carries no pull request; the pull request's run already enforced the reviews.
-  merge_group:
-    types: [checks_requested]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -27,11 +24,7 @@ jobs:
     runs-on: ${{ github.repository_owner == 'strands-agents' && 'strands-agents_ubuntu-latest_4-core' || 'ubuntu-24.04-arm' }}
     timeout-minutes: 5
     steps:
-      - name: Pass in a merge queue
-        if: github.event_name == 'merge_group'
-        run: echo "The pull request's run enforced the maintainer reviews."
       - name: Enforce maintainer reviews for bot/agent PRs
-        if: github.event_name != 'merge_group'
         uses: actions/github-script@v9
         env:
           REQUIRED_APPROVALS: '2'
