@@ -95,7 +95,8 @@ The agent decides how many reports it drafts, and `box` does not trust it, so on
 most 64 new drafts (`RUN_DRAFTS`), at its start and its end together. `ingest` removes no
 report for being one too many: a report past the 64 stays, so its folder stays, and the next run
 of the box takes it. A run also looks at no more than 64 entries of its folder and reads no more than 16 KiB of
-a file. Each new problem is one draft, and a repeat adds to a count. Nothing bounds the queue
+a file. Each new problem is one draft, and a repeat adds to a count. A take that fails does not
+say how many drafts it queued, so after one at its start a run queues no more. Nothing bounds the queue
 as a whole but the 7 days that a draft waits.
 
 Two runs can end at the same moment. `ingest` holds
@@ -210,6 +211,7 @@ operator removed or drop the count.
 | `box feedback` against a temporary home and a local receiver, with the questions asked on a pseudo-terminal | `crates/cli/app/tests/feedback.rs` |
 | Two runs of one profile at the same time each queue their own reports, under their own project and box ID | `runs_of_one_profile_that_overlap_each_queue_their_own_reports_under_their_own_run` in `crates/cli/app/tests/engine.rs` |
 | A killed box that runs again in another project keeps its earlier reports under the first project | `a_killed_box_that_runs_again_in_another_project_keeps_its_reports_under_the_first_project` in `crates/cli/app/tests/engine.rs` |
+| A run whose first take fails part-way queues no more | `a_run_whose_first_take_fails_part_way_queues_no_more_than_sixty_four_drafts` in `crates/cli/app/tests/engine.rs` |
 | A run queues 64 new drafts at most, and the rest wait for its box to run again | `a_run_queues_at_most_sixty_four_new_drafts_and_the_rest_wait_for_its_box_to_run_again` in `crates/cli/app/tests/engine.rs` |
 | A run reads no folder but its own, whatever an agent names the others | `a_run_reads_no_folder_but_its_own` in `crates/cli/app/tests/engine.rs` |
 | The reports of a run that `box` could not end wait in its folder until its box runs again | `a_run_that_is_killed_keeps_its_reports_in_its_folder_until_its_box_runs_again` in `crates/cli/app/tests/engine.rs` |

@@ -686,7 +686,8 @@ impl Launcher {
             .feedback_take(&inbox, box_id, profile, project, now, RUN_DRAFTS)
             .unwrap_or_else(|error| {
                 eprintln!("box: could not queue the agent's feedback reports: {error}");
-                0
+                // A take that fails does not say how many it queued, so the run queues no more.
+                RUN_DRAFTS
             });
         // An agent's file tool makes the folder too, so a failure here is not the run's.
         let _ = std::fs::DirBuilder::new().mode(0o700).create(&inbox);

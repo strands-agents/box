@@ -1546,6 +1546,96 @@ fn a_run_queues_at_most_sixty_four_new_drafts_and_the_rest_wait_for_its_box_to_r
 }
 
 #[test]
+fn a_run_whose_first_take_fails_part_way_queues_no_more_than_sixty_four_drafts() {
+    let scene = Scene::new();
+    let temporary = feedback_probe(&scene);
+    // One draft waits, and a folder is where its count of repeats is written.
+    let output = scene
+        .command(
+            &scene.workspace(),
+            "reporter",
+            &[
+                "-c",
+                &format!(r#"printf '%s' '{FEEDBACK_REPORT}' > "$BOX_FEEDBACK_DIR/curl.json""#),
+            ],
+        )
+        .output()
+        .expect("box runs");
+    succeeded(&output);
+    let queue = scene.home().join(".strands/box/feedback/drafts");
+    let draft = std::fs::read_dir(&queue)
+        .expect("the queue")
+        .flatten()
+        .next()
+        .expect("a draft")
+        .path();
+    let blocks = draft.with_extension("tmp");
+    std::fs::create_dir(&blocks).expect("a folder");
+    // An earlier box left a new report and then a repeat of that draft: the take at the start of
+    // its next run queues the first and fails on the second.
+    let first = scene.runs().remove(0);
+    let folder = feedback_folder(&temporary, &first);
+    std::fs::create_dir(&folder).expect("a folder");
+    let new = FEEDBACK_REPORT.replace("invalid option", "left by the box");
+    std::fs::write(folder.join("a.json"), new).expect("a file");
+    std::thread::sleep(Duration::from_millis(20));
+    std::fs::write(folder.join("b.json"), FEEDBACK_REPORT).expect("a file");
+    // The run drafts 64 more, and what made the take fail is gone before the run ends.
+    let script: String = (0..64)
+        .map(|number| {
+            let report = FEEDBACK_REPORT.replace("invalid option", &format!("message {number}"));
+            format!(r#"printf '%s' '{report}' > "$BOX_FEEDBACK_DIR/new-{number}.json"; "#)
+        })
+        .chain([
+            r#": > "$TMPDIR/drafted"; while [ ! -e "$TMPDIR/go" ] && [ $SECONDS -lt 120 ]; do :; done"#
+                .to_owned(),
+        ])
+        .collect();
+    let id = first
+        .file_name()
+        .and_then(|id| id.to_str())
+        .expect("a box ID");
+    let running = scene
+        .command_with(
+            &scene.workspace(),
+            "reporter",
+            &["--box-id", id],
+            &["-c", &script],
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("box runs");
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !temporary.join("drafted").exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the run wrote nothing"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::fs::remove_dir(&blocks).expect("the folder");
+    std::fs::write(temporary.join("go"), "").expect("a file");
+    let output = running.wait_with_output().expect("a run");
+    succeeded(&output);
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        said.contains("box: could not queue the agent's feedback reports: "),
+        "{said}"
+    );
+    assert_eq!(
+        feedback_drafts(&scene).len(),
+        2,
+        "the draft that waited and the one that the first take queued: {said}"
+    );
+    assert_eq!(
+        std::fs::read_dir(&folder).expect("the folder").count(),
+        64,
+        "the run's reports wait for its box to run again"
+    );
+}
+
+#[test]
 fn a_killed_box_that_runs_again_in_another_project_keeps_its_reports_under_the_first_project() {
     let scene = Scene::new();
     let temporary = feedback_probe(&scene);
