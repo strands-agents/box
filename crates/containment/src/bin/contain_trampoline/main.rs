@@ -718,12 +718,16 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_target_environment_descriptor_is_read_to_its_end_and_closed() {
-        use std::io::Write as _;
+        use std::io::{Read as _, Write as _};
         use std::os::unix::net::UnixStream;
 
         let json =
             serde_json::json!({"SMALL": "value", "LARGE": "x".repeat(1024 * 1024)}).to_string();
         let (mut box_end, launcher_end) = UnixStream::pair().unwrap();
+        // Set while both ends are open: macOS refuses a socket option once the other end closed.
+        box_end
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
         let descriptor = launcher_end.into_raw_fd();
         let sent = json.clone();
         let writer = std::thread::spawn(move || {
@@ -737,13 +741,19 @@ mod tests {
             .expect("the descriptor reads");
 
         assert_eq!(read, json);
-        // SAFETY: `fcntl(F_GETFD)` only inspects a descriptor number.
+        // The other end shows the close. The descriptor's number shows nothing: a test on
+        // another thread can open a descriptor with the same number at once. The read waits,
+        // because a child that another test forked can hold a copy of the launcher's end until
+        // it starts its program.
+        let mut box_end = writer.join().unwrap();
+        let mut byte = [0];
         assert_eq!(
-            unsafe { libc::fcntl(descriptor, libc::F_GETFD) },
-            -1,
-            "the launcher keeps no descriptor for the environment"
+            box_end
+                .read(&mut byte)
+                .expect("the launcher keeps its end of the environment channel open"),
+            0,
+            "the launcher's end sent a byte"
         );
-        drop(writer.join().unwrap());
     }
 
     /// **A carrier that cannot be read stops the launch before every other step**, with the
@@ -755,27 +765,55 @@ mod tests {
         use std::os::fd::AsRawFd as _;
         use std::os::unix::net::UnixStream;
 
-        let directory = tempfile::tempdir().unwrap();
-        let write_only = std::fs::File::create(directory.path().join("write-only")).unwrap();
-        let (mut not_text, launcher_end) = UnixStream::pair().unwrap();
-        not_text.write_all(b"{\"NAME\":\"\xff\"}").unwrap();
-        drop(not_text);
-        for descriptor in [write_only.into_raw_fd(), launcher_end.into_raw_fd()] {
-            // The config is absent too: the environment is read first, so its stage is reported.
-            let mut args = request_at(&directory.path().join("absent-config"));
-            args.target_environment = TargetEnvironmentSource::Descriptor(descriptor);
-            let (mut reader, writer) = UnixStream::pair().unwrap();
-            reader
-                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
-                .unwrap();
-            args.setup_status_fd = Some(writer.as_raw_fd());
+        const CHILD: &str = "BOX_UNIT_TRAMPOLINE_UNREADABLE_ENVIRONMENT";
+        // The body runs in a fresh process. A launcher that reads the environment after its
+        // close pass closes every descriptor of the process that calls `run`.
+        if let Some(directory) = std::env::var_os(CHILD) {
+            let directory = std::path::PathBuf::from(directory);
+            let write_only = std::fs::File::create(directory.join("write-only")).unwrap();
+            let (mut not_text, launcher_end) = UnixStream::pair().unwrap();
+            not_text.write_all(b"{\"NAME\":\"\xff\"}").unwrap();
+            drop(not_text);
+            let carriers = [write_only.into_raw_fd(), launcher_end.into_raw_fd()];
+            for (case, descriptor) in (1..).zip(carriers) {
+                // The config is absent too: the environment is read first, so its stage is reported.
+                let mut args = request_at(&directory.join("absent-config"));
+                args.target_environment = TargetEnvironmentSource::Descriptor(descriptor);
+                let (mut reader, writer) = UnixStream::pair().unwrap();
+                reader
+                    .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                    .unwrap();
+                args.setup_status_fd = Some(writer.as_raw_fd());
 
-            assert_eq!(super::run(&args), std::process::ExitCode::from(2));
+                let refused = super::run(&args) == std::process::ExitCode::from(2);
 
-            let mut stage = [0];
-            reader.read_exact(&mut stage).unwrap();
-            assert_eq!(stage, [super::SetupStage::TargetEnvironment as u8]);
+                let mut stage = [0];
+                let reported = reader.read_exact(&mut stage).is_ok()
+                    && stage == [super::SetupStage::TargetEnvironment as u8];
+                if !(refused && reported) {
+                    std::process::exit(90 + case);
+                }
+            }
+            std::process::exit(0);
         }
+        let directory = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::an_unreadable_target_environment_descriptor_stops_the_launch_before_apply",
+                "--nocapture",
+            ])
+            .env(CHILD, directory.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        // One line for each carrier shows that the child ran both cases.
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            stderr.matches("cannot read target environment").count(),
+            2,
+            "{stderr}"
+        );
     }
 
     #[test]
