@@ -1058,6 +1058,8 @@ pub(crate) fn expand_policy_source(source: &str) -> Result<Vec<ExpandedPolicy>, 
     let service = service_schema()?;
     let parsed = dogwood_language::ParsedPolicySet::parse(source, &service)
         .map_err(|error| parse_refused(source, &error, true))?;
+    // Lowering keeps only the last value of a repeated annotation, and the refusals below name
+    // a rule by its first `@id`, so this pass runs first.
     refuse_repeated_annotations(&parsed, &[])?;
     refuse_providers(&parsed, &[])?;
     refuse_unknown_annotations(&parsed, &[])?;
@@ -1412,6 +1414,8 @@ pub(crate) fn check_against(
     let service = service_schema()?;
     let parsed = dogwood_language::ParsedPolicySet::parse(source, &service)
         .map_err(|error| parse_refused(source, &error, authored))?;
+    // Lowering keeps only the last value of a repeated annotation, and the refusals below name
+    // a rule by its first `@id`, so this pass runs first.
     refuse_repeated_annotations(&parsed, positions)?;
     refuse_providers(&parsed, positions)?;
     refuse_unknown_annotations(&parsed, positions)?;
@@ -1553,9 +1557,6 @@ fn refuse_providers(
 const ONE_OF_EACH: &str = "a rule carries `@id` and `@description` at most once each, so keep one";
 
 /// Refuse a bundle in which a rule carries `@id` or `@description` more than once.
-///
-/// Lowering keeps only the last value of a repeated annotation, so the pass runs before any
-/// other refusal names a rule by its `@id`.
 fn refuse_repeated_annotations(
     parsed: &dogwood_language::ParsedPolicySet,
     positions: &[usize],
