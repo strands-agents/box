@@ -871,7 +871,7 @@ On macOS, the project is in `list` alone, so the CLI sees its names while policy
 Linux refuses this example's `list` entry. See the [platform comparison](../design/platform-differences.md).
 
 Each entry is absolute, or is `~` or starts with `~/`. An entry carries no pattern, no control
-character, and no `..` component. A directory entry that encloses this box's `box.toml` and
+character, no `..` component, and no second `/` after `~`. A directory entry that encloses this box's `box.toml` and
 `policy.dw` grants everything below it except the directory that holds those two files.
 
 **An entry names the file the kernel checks**, so an entry that is itself a symbolic link is refused,
@@ -932,6 +932,7 @@ happen after the box directory is created and before the workload starts.
 | A relative path | ``` `filesystem.read` path "<entry>" must be absolute or start with `~/`, so a checked-in configuration holds in every clone``` |
 | A pattern or a control character | ``` `filesystem.read` path "<entry>" must be exact and contain no pattern or control character``` |
 | A `..` component | ``` `filesystem.read` path "<entry>" carries `..`; name the path it means``` |
+| A second `/` after `~`, such as `~//etc` | ``` `filesystem.read` path "<entry>" has a second `/` after `~`, so it names no path under the home; write one `/` after `~` ``` |
 | The same path twice in one list | ``` `filesystem.read` path <path> is duplicated``` |
 | A path that does not exist | `<path> is not there: No such file or directory (os error 2). A grant on a path that does not exist grants nothing and says so nowhere` |
 | A symbolic link, except a link to a file in `read` or `read_file` | `<path> is a symbolic link to <target>. A grant carries the identity the kernel checks, so a link renders a rule that matches nothing; name <target> instead` |
@@ -1722,6 +1723,8 @@ reports the same refusal until the file is fixed.
 
 A stored record whose version is not the one this build writes is refused by its version. Remove
 that box's `box_dir`, and the next `run` writes a new record into a fresh one.
+
+A stored record can also hold an entry that this build refuses, such as a filesystem entry that starts with `~//` in a box that an earlier build made. Box reads the stored record before it writes a new one from the changed configuration, so a correction of `box.toml` does not start that box. The refusal names the stored record: `This table is in the stored box record <box_dir>/private/box.toml`. Remove that box's `box_dir`, or select an empty one. Either way, the box starts with no policy history.
 
 ## See also
 

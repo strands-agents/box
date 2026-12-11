@@ -2095,7 +2095,9 @@ fn inspect_opened_state(
         CommittedRecord::Mismatch { stored, found } => {
             Err(record_identity_mismatch(reported_root, &stored, &found))
         }
-        CommittedRecord::Unreadable(error) => Err(error.into()),
+        CommittedRecord::Unreadable(error) => {
+            Err(stored_record_refusal(error, &reported_private.join(RECORD_FILE)).into())
+        }
         CommittedRecord::Absent => {
             let Some(recoverable) = recoverable_private_state(&handle, &reported_private)? else {
                 return Err(no_valid_private_record(reported_root));
@@ -2833,6 +2835,23 @@ fn child_path_matches(
     Ok(record_metadata_is_safe(&expected_metadata)
         && record_metadata_is_safe(&current_metadata)
         && same_file_identity(&expected_metadata, &current_metadata))
+}
+
+/// `error`, which a table of the stored record at `path` got, with what the operator does: a
+/// change of the configuration does not reach a record that this build refuses to read.
+fn stored_record_refusal(error: ConfigError, path: &Path) -> ConfigError {
+    match error {
+        ConfigError::Process { table, reason } => ConfigError::Process {
+            table,
+            reason: format!(
+                "{reason}. This table is in the stored box record {}, so a change of the \
+                 configuration does not remove it; select an empty `box_dir`, or remove the \
+                 stale box state before the next run",
+                path.display()
+            ),
+        },
+        other => other,
+    }
 }
 
 /// The identity of the bytes behind `record`, or why they are not a record.
@@ -6164,6 +6183,45 @@ mod tests {
             stale
         );
         assert_eq!(children(&private), [RECORD_FILE, PRIVATE_COMMIT_FILE]);
+    }
+
+    /// **A stored record with a table that this build refuses names the stored record and what
+    /// the operator does**, because a change of the configuration does not reach that record.
+    #[test]
+    fn a_stored_record_with_a_refused_table_names_the_record_and_the_remedy() {
+        let operator_home = tempfile::tempdir().expect("operator home");
+        let parent = tempfile::tempdir().expect("box parent");
+        let (root, box_id) = configured_box(operator_home.path(), parent.path());
+        let private = root.join(PRIVATE_DIRECTORY);
+        keep_only_record_and_marker(&private);
+        let record_path = private.join(RECORD_FILE);
+        // A record of an earlier build: its agent has an entry with a second `/` after `~`.
+        let stale = format!(
+            "{}\n[agent]\ncommand = [\"/bin/true\"]\n[agent.filesystem]\nread = [\"~//data\"]\n",
+            valid_record_at(&root, operator_home.path(), &box_id)
+        );
+        rewrite_in_place(&record_path, &stale);
+
+        let error = with_operator_home(operator_home.path(), || BoxRoot::open_directory(&root))
+            .expect_err("a stored record with a table that this build refuses must be refused");
+        let message = error.to_string();
+        assert!(
+            message.contains("`filesystem.read` path \"~//data\" has a second `/` after `~`"),
+            "the refusal must be the record's own: {message}"
+        );
+        assert!(
+            message.contains(&format!(
+                "This table is in the stored box record {}",
+                record_path.display()
+            )) && message.contains(
+                "select an empty `box_dir`, or remove the stale box state before the next run"
+            ),
+            "the refusal must name the stored record and the remedy: {message}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&record_path).expect("the record remains"),
+            stale
+        );
     }
 
     #[cfg(unix)]
