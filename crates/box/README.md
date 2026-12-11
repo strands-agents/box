@@ -400,7 +400,7 @@ holds. The type is fixed when the configuration loads, before the box contacts t
 token route mints a phantom at open and a signed route does not.
 
 **A `[secret-source.<scheme>]` table declares the host program that reads a secret for a scheme.**
-It is experimental: it needs `[experimental-features] secret-sources = true`. The table takes `protocol`, `command`, `output`, `pass-env`, `pass-secret-env`, `reads`, and
+It needs no switch: `[experimental-features] secret-sources = true` has no effect, and `false` beside a table is refused. The table takes `protocol`, `command`, `output`, `pass-env`, `pass-secret-env`, `reads`, and
 `deny`, and `credentials::SecretSourceCommand` checks the first five. A reference in that scheme is
 then valid on an egress route and a remote MCP server (with `secret.env`), and on a backend
 `auth.ref` and a telemetry `secret.ref` (with no placeholder variable). An `env://NAME` or

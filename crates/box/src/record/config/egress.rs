@@ -1947,7 +1947,7 @@ fn normalized_host(host: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::record::config::secret_source::tests::{declared, switched_on};
+    use crate::record::config::secret_source::tests::declared;
 
     /// Parse `[[egress]]` the way `box.toml` delivers it, and run the structural check.
     #[derive(serde::Deserialize)]
@@ -3083,11 +3083,11 @@ mod tests {
         };
         let entries = load_with(
             &route(&format!("env://{variable}"), &variable),
-            &switched_on(),
+            &DeclaredSources::none(),
         )
         .expect("the variable equals the name");
         assert_eq!(
-            super::routes_for(&entries, &switched_on()).expect("the route builds")[0]
+            super::routes_for(&entries, &DeclaredSources::none()).expect("the route builds")[0]
                 .provisioned_name(),
             Some(variable.as_str())
         );
@@ -3119,16 +3119,16 @@ mod tests {
         }
     }
 
-    /// **`secret.env` loads without the `secret-sources` switch**, on a route and on a remote MCP
-    /// server: it names a placeholder variable and runs no host program.
+    /// **`secret.env` loads with no declared source**, on a route and on a remote MCP server: it
+    /// names a placeholder variable and runs no host program.
     #[test]
-    fn a_placeholder_variable_key_loads_without_the_secret_sources_switch() {
+    fn a_placeholder_variable_key_loads_with_no_declared_source() {
         let variable = present_variable();
         let route = format!(
             "[egress.a]\ndestinations = [\"api.test\"]\nsecret.ref = \"env://{variable}\"\n\
              secret.env = {variable:?}\n"
         );
-        let entries = load(&route).expect("the key needs no switch");
+        let entries = load(&route).expect("the key needs no declared source");
         assert_eq!(
             routes_for(&entries).expect("the route builds")[0].provisioned_name(),
             Some(variable.as_str())
@@ -3137,7 +3137,7 @@ mod tests {
             "[egress.a]\ndestinations = [\"api.github.com\"]\nsecret.ref = \"credsd://github\"\n\
              secret.type = \"token\"\nsecret.env = \"GH_TOKEN\"\n",
         )
-        .expect("a credsd token takes a placeholder variable with no switch");
+        .expect("a credsd token takes a placeholder variable with no declared source");
         assert_eq!(
             routes_for(&token).expect("the route builds")[0].provisioned_name(),
             Some("GH_TOKEN")
@@ -3165,9 +3165,9 @@ mod tests {
             },
         )]);
         validate_egress_and_remote(&BTreeMap::new(), &remote, &DeclaredSources::none())
-            .expect("a remote MCP server takes the key with no switch");
+            .expect("a remote MCP server takes the key with no declared source");
 
-        // A signed route still refuses the key, with the switch off.
+        // A signed route still refuses the key.
         assert_eq!(
             load(
                 "[egress.a]\ndestinations = [\"api.test\"]\nsecret.ref = \"aws://prod\"\n\

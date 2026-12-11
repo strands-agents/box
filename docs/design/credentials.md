@@ -48,7 +48,7 @@ credential the box can't deliver is refused at
 load](./decisions.md#an-undeliverable-credential-is-refused-at-load).
 
 A `[secret-source.<scheme>]` table names a host program that reads a secret, such as the 1Password
-CLI. The table is experimental. Box checks the table and stores it in
+CLI. Box checks the table and stores it in
 the record when the configuration loads. A route in that scheme then works as an `env://NAME` route
 does, with two differences: the program supplies the secret, and `secret.env` names the variable
 that holds the placeholder.
@@ -163,10 +163,10 @@ scrubbed with the token its request carried, even after another request has refr
 routes can read one token under two placeholder variables, with one read for each variable. A
 `token_type` other than `Bearer` is refused, because Box cannot make a DPoP proof.
 
-`secret.env` is stable, not experimental. It only names the variable that holds a placeholder, and
-it runs no program. The `[experimental-features] secret-sources` switch guards a
-`[secret-source.<scheme>]` table, which runs a host program outside every sandbox. A record that
-holds `secret.env` still stores its own record version, so an older build refuses it.
+Neither `secret.env` nor a `[secret-source.<scheme>]` table needs a switch in
+`[experimental-features]`: [the `secret-sources` key selects
+nothing](./decisions.md#a-secret-source-loads-without-an-experimental-switch). A record that holds
+either one stores its own record version, so an older build refuses it.
 
 Before either read, the credential preflight lists the caller's credentials once and checks that
 each named one exists with the kind its routes name. A telemetry target always signs, so it needs a

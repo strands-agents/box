@@ -1173,7 +1173,7 @@ mod tests {
                 crate::record::config::secret_source::tests::entries(&program.table("op", &link));
             record
         };
-        let check = |record: &Record| SecretSources::check_for_tests(record, std::io::sink());
+        let check = |record: &Record| SecretSources::check(record, &[], std::io::sink());
 
         let (SettledTools { record, left_out }, _) =
             settle_tools(&stored(&absent, &[folder_of_the_source]), check)

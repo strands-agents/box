@@ -70,8 +70,8 @@ impl StandIn {
     }
 }
 
-/// The sources of the `[secret-source.<scheme>]` tables in `text`, with the feature on, with each
-/// program file checked and no table judged.
+/// The sources of the `[secret-source.<scheme>]` tables in `text`, with each program file checked
+/// and no table judged.
 pub(crate) fn sources(text: &str) -> Result<SecretSources, BoxError> {
     SecretSources::for_tests(&crate::record::config::secret_source::tests::entries(text))
 }
@@ -82,21 +82,11 @@ impl SecretSources {
         &self.backend
     }
 
-    /// The sources of `entries`, with the feature on, with each program file checked and no table
-    /// judged.
+    /// The sources of `entries`, with each program file checked and no table judged.
     pub(crate) fn for_tests(
         entries: &BTreeMap<String, SecretSourceEntry>,
     ) -> Result<Self, BoxError> {
         Self::open(entries, DeclaredSources::for_tests(entries))
-    }
-
-    /// [`check`](Self::check) of `record`, with the feature on.
-    pub(crate) fn check_for_tests(
-        record: &Record,
-        disclosure: impl std::io::Write,
-    ) -> Result<Self, BoxError> {
-        let declared = DeclaredSources::for_tests(&record.secret_source);
-        Self::checked_for_record(record, declared, &[], disclosure)
     }
 }
 
@@ -374,8 +364,7 @@ fn the_check_of_a_record_gives_the_sources_that_read_each_of_its_secrets() {
         &program.table("op", Path::new(SHELL)),
     );
     let mut lines = Vec::new();
-    let sources =
-        SecretSources::check_for_tests(&record, &mut lines).expect("the program is checked");
+    let sources = SecretSources::check(&record, &[], &mut lines).expect("the program is checked");
     assert_eq!(
         String::from_utf8(lines).expect("the lines are UTF-8"),
         "strands-box: note[B0203]: [secret-source.op]: reads each op:// secret with /bin/sh, which runs \
@@ -959,7 +948,7 @@ fn a_grant_over_a_path_of_a_source_is_refused_and_starts_no_program() {
 #[test]
 fn a_check_for_references_checks_no_table_that_no_reference_reads() {
     let program = StandIn::new(PRINTER);
-    // The program of this table does not exist, and the feature is off.
+    // The program of this table does not exist.
     let entries = crate::record::config::secret_source::tests::entries(
         &program.table("op", &program.path().join("absent")),
     );
@@ -967,7 +956,6 @@ fn a_check_for_references_checks_no_table_that_no_reference_reads() {
         let mut lines = Vec::new();
         let sources = SecretSources::check_for_references(
             &entries,
-            false,
             &no_tables(),
             references.iter().copied(),
             &mut lines,
@@ -1002,7 +990,7 @@ fn a_check_for_references_checks_no_table_that_no_reference_reads() {
     let refusal =
         check(&["env://GH_TOKEN", "op://Personal/GitHub/token"]).expect_err("the table is checked");
     assert!(
-        refusal.starts_with("invalid `[secret-source.op]` table: "),
+        refusal.starts_with("invalid `[secret-source.op]` table: its program cannot run: "),
         "{refusal}"
     );
     assert_eq!(program.runs(), 0);

@@ -914,10 +914,57 @@ fn generate_schema_composes_lowered_remote_mcp_tools() {
     );
 }
 
-/// **`policy generate-schema` reads a remote MCP server's secret through its declared source**:
-/// the program runs once, each discovery request carries the secret, and no artifact holds it.
+/// **`policy generate-schema` reads a remote MCP server's secret through its declared source**,
+/// with no `[experimental-features]` table and with `secret-sources = true`: the program runs
+/// once, each discovery request carries the secret, and no artifact holds it.
 #[test]
 fn generate_schema_reads_a_remote_mcp_secret_through_its_declared_source() {
+    for switch in ["", "[experimental-features]\nsecret-sources = true\n"] {
+        generate_schema_reads_through_a_declared_source(switch);
+    }
+}
+
+/// **`policy generate-schema` refuses `secret-sources = false` beside a table**, as `run` does,
+/// and starts no program.
+#[test]
+fn generate_schema_refuses_the_former_switch_at_false_beside_a_table() {
+    let home = tempfile::tempdir().expect("an operator home");
+    let home_path = home.path().canonicalize().expect("the home resolves");
+    let runs = home_path.join("runs");
+    std::fs::write(
+        home_path.join("box.toml"),
+        format!(
+            "name = \"schema\"\nbox_dir = \"/nonexistent/schema-generation\"\n\
+             [experimental-features]\nsecret-sources = false\n\
+             [secret-source.vault]\nprotocol = \"box.secret-source.v1\"\n\
+             command = [\"/usr/bin/touch\", {:?}, \"{{ref}}\"]\n\
+             [mcp.remote]\ntype = \"http\"\ndestinations = [\"mcp.example.test\"]\n\
+             secret.ref = \"vault://team/remote\"\nsecret.env = \"REMOTE_TOKEN\"\n",
+            runs.display().to_string()
+        ),
+    )
+    .expect("write box.toml");
+    let output = Command::new(box_binary())
+        .args(["policy", "generate-schema", "--config", "box.toml"])
+        .arg("--output-dir")
+        .arg(home_path.join("schemas"))
+        .env("HOME", &home_path)
+        .current_dir(&home_path)
+        .output()
+        .expect("run the schema command");
+    assert!(!output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        "strands-box: error[B0104]: invalid `[secret-source.vault]` table: `secret-sources = \
+         false` in `[experimental-features]` does not stop a secret source: remove this table to \
+         stop the source, or remove the key\n"
+    );
+    assert!(!runs.exists(), "no program starts");
+}
+
+/// One run of `policy generate-schema` over a remote MCP server whose secret a declared source
+/// reads, in a configuration that holds the `[experimental-features]` text `switch`.
+fn generate_schema_reads_through_a_declared_source(switch: &str) {
     use std::os::unix::fs::PermissionsExt as _;
 
     let home = tempfile::tempdir().expect("an operator home");
@@ -946,7 +993,7 @@ fn generate_schema_reads_a_remote_mcp_secret_through_its_declared_source() {
         workspace.join("box.toml"),
         format!(
             "name = \"schema\"\nbox_dir = \"/nonexistent/schema-generation\"\n\
-             [experimental-features]\nsecret-sources = true\n\
+             {switch}\
              [secret-source.vault]\nprotocol = \"box.secret-source.v1\"\n\
              command = [{:?}, \"read\", \"{{ref}}\"]\n\
              [mcp.remote]\ntype = \"http\"\ndestinations = [\"{destination}\"]\n\
@@ -967,7 +1014,7 @@ fn generate_schema_reads_a_remote_mcp_secret_through_its_declared_source() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         output.status.success(),
-        "schema generation failed: {stderr}"
+        "schema generation failed with {switch:?}: {stderr}"
     );
     assert_eq!(
         stderr,
@@ -1014,7 +1061,6 @@ fn generate_schema_checks_no_program_when_no_server_names_a_declared_scheme() {
         home_path.join("box.toml"),
         format!(
             "name = \"schema\"\nbox_dir = \"/nonexistent/schema-generation\"\n\
-             [experimental-features]\nsecret-sources = true\n\
              [secret-source.vault]\nprotocol = \"box.secret-source.v1\"\n\
              command = [\"/nonexistent/vault\", \"read\", \"{{ref}}\"]\n\
              [mcp.remote]\ntype = \"http\"\ndestinations = [\"{destination}\"]\n"
@@ -1061,7 +1107,6 @@ fn generate_schema_refuses_a_write_grant_over_a_source_program() {
         home_path.join("box.toml"),
         format!(
             "name = \"schema\"\nbox_dir = \"/nonexistent/schema-generation\"\n\
-             [experimental-features]\nsecret-sources = true\n\
              [agent]\ncommand = [\"/bin/bash\"]\n\
              [agent.filesystem]\nread = [{tools:?}]\nwrite = [{tools:?}]\n\
              [secret-source.vault]\nprotocol = \"box.secret-source.v1\"\n\
@@ -1123,7 +1168,6 @@ fn generate_schema_refuses_a_table_that_exposes_a_secret_source() {
         home_path.join("box.toml"),
         format!(
             "name = \"schema\"\nbox_dir = \"/nonexistent/schema-generation\"\n\
-             [experimental-features]\nsecret-sources = true\n\
              [agent]\ncommand = [\"/bin/bash\"]\n\
              [agent.filesystem]\nread = [{store_text:?}]\n\
              [secret-source.vault]\nprotocol = \"box.secret-source.v1\"\n\
@@ -1185,7 +1229,6 @@ fn generate_schema_skips_and_names_an_entry_whose_path_is_absent() {
         home_path.join("box.toml"),
         format!(
             "name = \"schema\"\nbox_dir = \"/nonexistent/schema-generation\"\n\
-             [experimental-features]\nsecret-sources = true\n\
              [secret-source.vault]\nprotocol = \"box.secret-source.v1\"\n\
              command = [{:?}, \"read\", \"{{ref}}\"]\nreads = [\"~/store\"]\n\
              [mcp.remote]\ntype = \"http\"\ndestinations = [\"{destination}\"]\n\
@@ -1251,7 +1294,6 @@ fn generate_schema_refuses_a_placement_before_it_starts_the_program() {
         home_path.join("box.toml"),
         format!(
             "name = \"schema\"\nbox_dir = \"/nonexistent/schema-generation\"\n\
-             [experimental-features]\nsecret-sources = true\n\
              [secret-source.vault]\nprotocol = \"box.secret-source.v1\"\n\
              command = [{:?}, \"read\", \"{{ref}}\"]\n\
              [mcp.remote]\ntype = \"http\"\ndestinations = [\"127.0.0.1:9\"]\n\
@@ -1315,7 +1357,6 @@ fn generate_schema_stops_when_a_declared_source_returns_no_secret() {
         home_path.join("box.toml"),
         format!(
             "name = \"schema\"\nbox_dir = \"/nonexistent/schema-generation\"\n\
-             [experimental-features]\nsecret-sources = true\n\
              [secret-source.vault]\nprotocol = \"box.secret-source.v1\"\n\
              command = [{:?}, \"read\", \"{{ref}}\"]\n\
              [mcp.local]\ntype = \"stdio\"\ncommand = [{:?}]\n\
