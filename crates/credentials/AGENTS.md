@@ -13,8 +13,10 @@ request edits, never a credential accessor or an authorization. Keep backend pro
   retained tail only on clean EOF; failure discards it. Keep memory bounded by credential length.
   A `basic_auth` credential is scanned one form per pass, each over the previous pass's output, so
   overlapping forms keep part of one, which
-  `a_basic_auth_env_route_keeps_part_of_a_password_that_overlaps_an_echoed_pair` pins. Closing it
-  means masking the original bytes in one streaming scrubber.
+  `a_basic_auth_env_route_keeps_part_of_a_password_that_overlaps_an_echoed_pair` pins, and a last
+  form that is part of the marker text is replaced inside the markers earlier passes wrote, which
+  `a_basic_auth_env_route_rewrites_a_marker_that_holds_the_password` pins. Closing either means
+  masking the original bytes in one streaming scrubber.
 - SigV4 intermediate keys and canonical headers/request contain secret material, including session
   tokens. Header-name lists and the hashed string-to-sign do not. Preserve that distinction.
 - Keep destination matching inside `attach_for`; splitting resolution from phantom checking makes

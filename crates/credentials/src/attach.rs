@@ -193,7 +193,9 @@ impl Redactions {
     /// Scan `res` for each wire form of `secret` under `inject`, returning `None` if none leaked.
     pub(crate) fn scan(res: &Inbound<'_>, secret: &Secret, inject: &InjectMode) -> Option<Self> {
         let forms = crate::legs::wire_forms(inject, secret.as_str());
-        // A later form can still sit in an earlier pass's output, so each replaced copy is wiped.
+        // A later form can still sit in an earlier pass's output, so each replaced copy is wiped when
+        // dropped. Best effort: `redact_in_bytes` frees its working copy unwiped when a form is absent,
+        // and a form shorter than the marker can grow that copy and free its first allocation.
         let mut body: Option<Zeroizing<Vec<u8>>> = None;
         for form in &forms {
             let scanned = body.as_ref().map_or(res.body, |body| body.as_slice());
@@ -232,7 +234,8 @@ pub(crate) fn redact_in_str<'a>(
     value: &str,
     forms: impl IntoIterator<Item = &'a str>,
 ) -> Option<String> {
-    // A later form can still sit in an earlier pass's output, so each replaced copy is wiped.
+    // A later form can still sit in an earlier pass's output, so each replaced copy is wiped when
+    // dropped. Best effort: `str::replace` can grow its buffer and free an unwiped allocation.
     let mut redacted: Option<Zeroizing<String>> = None;
     for form in forms {
         let scanned = redacted
