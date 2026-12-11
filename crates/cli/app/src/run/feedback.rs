@@ -766,8 +766,12 @@ impl Launcher {
             }
         }
         let waiting = drafts(&queue).unwrap_or_default();
+        // Every run queues into one folder, so a draft that is new since `before` can be another
+        // run's that ended at the same moment.
         let blocked = waiting.iter().any(|draft| {
-            !before.contains(&draft.path) && text(&draft.value["report"], "unblocked") == "no"
+            !before.contains(&draft.path)
+                && text(&draft.value["run"], "box_id") == box_id
+                && text(&draft.value["report"], "unblocked") == "no"
         });
         if blocked {
             eprintln!(
