@@ -254,14 +254,19 @@ impl Drop for SigningHeaders {
     }
 }
 
-/// The response's `Content-Encoding` when it names any coding other than `identity`.
+/// The first `Content-Encoding` value, over every repeated header, naming a non-`identity` coding.
 pub(super) fn content_encoding(headers: &crate::boundary::HeaderMap) -> Option<&str> {
-    let value = headers.get("content-encoding")?;
-    value
-        .split(',')
+    headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("content-encoding"))
+        .map(|(_, value)| value)
+        .find(|value| {
+            value
+                .split(',')
+                .map(str::trim)
+                .any(|coding| !coding.is_empty() && !coding.eq_ignore_ascii_case("identity"))
+        })
         .map(str::trim)
-        .any(|coding| !coding.is_empty() && !coding.eq_ignore_ascii_case("identity"))
-        .then(|| value.trim())
 }
 
 #[cfg(test)]
@@ -596,18 +601,49 @@ pub(super) mod tests {
     #[test]
     fn an_encoded_response_body_is_refused() {
         let (capability, _) = header_capability("api.github.com", "real-secret");
-        for coding in ["gzip", "GZIP", "br", "deflate", "identity, gzip"] {
+        for codings in [
+            &["gzip"][..],
+            &["GZIP"],
+            &["br"],
+            &["deflate"],
+            &["identity, gzip"],
+            &["identity", "gzip"],
+            &["", "gzip"],
+            &["gzip", "identity"],
+        ] {
             let mut headers = HeaderMap::new();
-            headers.append("Content-Encoding", coding);
+            for coding in codings {
+                headers.append("Content-Encoding", *coding);
+            }
             let mut res = InterceptedResponse::http(200, headers, vec![0x1f, 0x8b, 0x08, 0x00]);
 
             let outcome = capability.on_response(&mut res, &Target::new("api.github.com", 443));
 
             assert!(
                 outcome.is_err(),
-                "Content-Encoding {coding} must be refused"
+                "Content-Encoding {codings:?} must be refused"
             );
         }
+    }
+
+    /// Repeated `identity` or empty codings name nothing the scrub cannot read.
+    #[test]
+    fn repeated_identity_codings_are_delivered() {
+        let (capability, _) = header_capability("api.github.com", "real-secret");
+        let mut headers = HeaderMap::new();
+        headers.append("Content-Encoding", "identity");
+        headers.append("Content-Encoding", "");
+        let mut res =
+            InterceptedResponse::http(200, headers, b"{\"echo\":\"real-secret\"}".to_vec());
+
+        let outcome = capability.on_response(&mut res, &Target::new("api.github.com", 443));
+
+        assert!(outcome.is_ok());
+        let body = String::from_utf8(res.body.clone()).unwrap();
+        assert!(
+            !body.contains("real-secret"),
+            "the body is scrubbed: {body}"
+        );
     }
 
     /// An `identity` coding, or an empty body, carries nothing the scrub cannot read.

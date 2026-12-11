@@ -952,11 +952,18 @@ mod tests {
                 Arc::new(vault),
             )]);
             let target = Target::new("api.example.com", 443);
-            for (encoding, must_be_empty) in
-                [("gzip", true), ("identity, br", true), ("IDENTITY", false)]
-            {
+            for (encodings, must_be_empty) in [
+                (&["gzip"][..], true),
+                (&["identity, br"], true),
+                (&["identity", "gzip"], true),
+                (&["", "br"], true),
+                (&["IDENTITY"], false),
+                (&["identity", ""], false),
+            ] {
                 let mut headers = HeaderMap::new();
-                headers.append("Content-Encoding", encoding);
+                for encoding in encodings {
+                    headers.append("Content-Encoding", *encoding);
+                }
                 let mut baseline = InterceptedResponse::http(200, headers.clone(), vec![1]);
                 assert_eq!(
                     set.apply_to_response(&mut baseline, &target).is_err(),
