@@ -120,6 +120,9 @@ fn gateway_proxy_environment(name: &str) -> bool {
             | "HTTPS_PROXY"
             | "http_proxy"
             | "https_proxy"
+            // Yarn 2 and later read these and none of the above.
+            | "YARN_HTTP_PROXY"
+            | "YARN_HTTPS_PROXY"
             | "NO_PROXY"
             | "no_proxy"
             | "NODE_USE_ENV_PROXY"
