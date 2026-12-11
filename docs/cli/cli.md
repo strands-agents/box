@@ -561,10 +561,11 @@ starts, makes the folder, and puts its path in the agent's `BOX_FEEDBACK_DIR` va
 Ask your agent to write one JSON file into that folder, with the fields that
 [Feedback reports](../../FEEDBACK.md#what-a-report-holds) lists, and to use its file tool. A
 command in the box's shell does not have the agent's variables, so name the folder for an agent
-that cannot read `BOX_FEEDBACK_DIR` itself. While one run of the profile is going, its folder is
-the only one in the temporary folder whose name starts with `box-feedback-`, unless a run that
-was killed left its folder. The next run of the profile to end takes the reports in such a folder
-under the run that drafted them, and removes it.
+that cannot read `BOX_FEEDBACK_DIR` itself. The run's folder is the one whose name ends with
+the box ID that `box run` printed. Another folder there belongs to another box of the profile:
+one that is running, or one whose run was killed or left something behind. The next run of the
+profile to end takes the reports in a folder whose box is not running, under the run that drafted
+them, and removes it.
 
 ```json
 {"kind": "tool_differs", "unblocked": "workaround", "title": "Box curl rejects --retry",

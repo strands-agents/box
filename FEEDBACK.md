@@ -17,8 +17,9 @@ report in full before it leaves your machine.
   folder is `box-feedback-<box ID>`, and the agent's `BOX_FEEDBACK_DIR` variable holds its path,
   so each run of a profile has a folder of its own. The agent gets no new tool and no
   new access, and it cannot send anything.
-- A run that is killed leaves its folder. The next run of the same profile to end takes the
-  reports in it, and lists them under the project and box ID of the run that drafted them.
+- A run that is killed leaves its folder. The next run of the same box, or the next run of the
+  same profile to end, takes the reports in it, and lists them under the project and box ID of
+  the run that drafted them.
 - The packs that come with `box` do not ask their agent to draft reports yet. That guidance comes
   in a later version, with the address that reports go to. Until then, a draft appears only when
   you ask your agent to write one into that folder.
@@ -26,8 +27,8 @@ report in full before it leaves your machine.
 - When the run ends, `box` checks each file against the report's limits and moves it into a queue
   outside the box. It removes a file that is not a report, and counts a repeat of a report that
   is waiting or sent in place of queuing it again. It removes no report for being one too many:
-  it takes up to 64 files from a folder each time, each of at most 16 KiB, and the rest wait in
-  the folder for the next run of the profile. A report that breaks a limit is kept for you to fix
+  it takes up to 64 files from a folder each time, each of at most 16 KiB, from its own folder
+  and at most 8 that other runs left, and the rest wait for the next run of the profile. A report that breaks a limit is kept for you to fix
   or discard, never cut.
 - The queue is in your Box folder. `box` refuses a profile that would let an agent write there, so
   the agent cannot change a queued report. No pack that comes with `box` lets it read there.

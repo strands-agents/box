@@ -993,7 +993,12 @@ fn run(
     )?;
     let id = launch.name().to_owned();
     let config = launch.config().to_path_buf();
-    launcher.feedback_start(&config);
+    // The project that a box was last in is the one its earlier runs drafted reports in.
+    let last = launch
+        .moved()
+        .map_or(project.as_path(), |(last, _)| last)
+        .to_path_buf();
+    launcher.feedback_start(&id, name, &last, &config);
     let result = launch.run_with_telemetry(args, session);
     launcher.feedback_notice(&id, name, &project, &config, began);
     result

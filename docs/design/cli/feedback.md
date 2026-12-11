@@ -52,18 +52,26 @@ profile can point `TMPDIR` at the project or at another profile's storage, and `
 empty, and remove no folder there. `feedback_notice` takes the reports in the run's folder and
 then removes the folder, which stays when it still holds something.
 
-A run that `box` cannot finish, such as one that is killed, leaves its folder. `feedback_inboxes`
-gives `feedback_notice` each such folder after the run's own: a folder in the same temporary
-folder that is named for a box ID whose box is not running. `box` holds that box while it takes
-the reports, with the lock that a running box holds, so the box cannot start meanwhile. The draft
-records that box's ID and the project in that box's own `box.toml`, never the project of the run
-that found the folder. When the box's folder is gone, or its `profile-name` is another
-profile's, the draft records the profile alone.
+A run that `box` cannot finish, such as one that is killed, leaves its folder. Two things take
+what is in it, and each records the project that the reports were drafted in:
+
+- The same box, when it runs again. Its folder has the same name, so `feedback_start` takes what
+  is there before the agent starts, under the project that the box was last in. `box run
+  --box-id` can move a box to another project, and `Launch::moved` holds the one before.
+- Any run of the profile, when it ends. `feedback_inboxes` gives `feedback_notice` the run's own
+  folder and then at most 8 other folders in the same temporary folder that are named for a box
+  ID. `feedback_notice` skips a folder whose box is running. It holds each other box while it
+  takes that box's reports, with the lock that a running box holds, so the box cannot start
+  meanwhile and `box run --box-id` for it says that it is running. The draft records that box's ID
+  and the project in that box's own `box.toml`. When the box's folder is gone, or its
+  `profile-name` is another profile's, the draft records the profile alone.
 
 What this leaves open:
 
-- The reports of a killed run wait until another run of the same profile ends. If none does, they
-  stay in the folder.
+- The reports of a killed run wait until its box runs again or another run of the same profile
+  ends. If neither happens, they stay in the folder.
+- A folder that keeps something `box` does not remove, such as a folder with a file in it, stays
+  and counts toward the 8. An agent that makes 8 of them keeps a killed run's folder waiting.
 - `box profile clean` deletes a box's own folder, and with it the record of its project. Reports
   that the box left are then listed under the profile alone.
 - The temporary folder is the agent's, so the agent of one run can write into the folder of
@@ -85,10 +93,11 @@ in one run, and takes those oldest first:
 | A report that breaks a rule, such as a title over 80 characters or an unknown field | Queued with the rule in `problem`, and only its known text fields, cleaned and uncut. `box feedback` sends it only after an edit that passes. One that keeps no known text is removed, and one whose fingerprint matches a waiting draft or a sent report is a repeat, as above. |
 | Any other report | Checked, cleaned, and queued with the run's box ID, profile, and project folder in `run`. The project folder has the home folder as `~`. `box feedback` never sends `run`. |
 
-`ingest` removes no report for being one too many. What bounds one collection is the 64 entries
-that it looks at in a folder and the 16 KiB that it reads of a file. Entries past the 64 stay, so
-the folder stays, and the next run of the profile to end takes up to 64 more from it, as it does
-from the folder of a killed run. Each new problem is one draft, and a repeat adds to a count.
+`ingest` removes no report for being one too many. What bounds the end of one run is the 9
+folders that it takes from, its own and 8 that other boxes left, the 64 entries that it looks at
+in each, and the 16 KiB that it reads of a file. Entries past the 64 stay, so the folder stays,
+and the next run of the profile to end takes up to 64 more from it, as it does from the folder of
+a killed run. Each new problem is one draft, and a repeat adds to a count.
 
 Two runs can end at the same moment. `ingest` holds
 a lock on `feedback/drafts/` from before it reads the folder until its last write, so one run at a
@@ -201,6 +210,7 @@ operator removed or drop the count.
 | Report rules, cleaning, fingerprint, and `ingest` | `crates/cli/feedback/src/lib.rs` |
 | `box feedback` against a temporary home and a local receiver, with the questions asked on a pseudo-terminal | `crates/cli/app/tests/feedback.rs` |
 | Two runs of one profile at the same time each queue their own reports, under their own project and box ID | `runs_of_one_profile_that_overlap_each_queue_their_own_reports_under_their_own_run` in `crates/cli/app/tests/engine.rs` |
+| A killed box that runs again in another project keeps its earlier reports under the first project | `a_killed_box_that_runs_again_in_another_project_keeps_its_reports_under_the_first_project` in `crates/cli/app/tests/engine.rs` |
 | The next run of a profile queues the reports of a killed run under the killed run's project and box ID | `a_run_that_is_killed_has_its_reports_queued_under_its_own_run_when_the_profile_runs_again` in `crates/cli/app/tests/engine.rs` |
 | A real run queues the report that its agent wrote, and counts a repeat | `a_report_the_agent_leaves_in_its_temporary_folder_is_queued_when_the_run_ends` in `crates/cli/app/tests/engine.rs` |
 | `box run` speaks once for a blocked report, a fifth draft, or a last call | `a_run_speaks_about_feedback_once_for_a_blocked_report_a_fifth_draft_or_a_last_call` in `crates/cli/app/tests/engine.rs` |

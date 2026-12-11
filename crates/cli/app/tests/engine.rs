@@ -1376,19 +1376,15 @@ fn runs_of_one_profile_that_overlap_each_queue_their_own_reports_under_their_own
     assert_eq!(queued, expected, "each run's reports, under its own run");
 }
 
-#[test]
-fn a_run_that_is_killed_has_its_reports_queued_under_its_own_run_when_the_profile_runs_again() {
-    let scene = Scene::new();
-    let temporary = feedback_probe(&scene);
-    let other = scene.home().join("other");
-    std::fs::create_dir_all(&other).expect("a second project");
+/// Run the `reporter` profile in `project`, kill `box` once the agent has drafted a report, and
+/// return the run's folder. The report waits in the run's folder in `temporary`.
+fn killed_run(scene: &Scene, temporary: &Path, project: &Path) -> PathBuf {
     let before = scene.runs();
-    // A run in the second project drafts a report, and `box` is killed before the run ends.
     let script = format!(
         r#"printf '%s' '{FEEDBACK_REPORT}' > "$BOX_FEEDBACK_DIR/curl.json"; : > "$TMPDIR/drafted"; while [ ! -e "$TMPDIR/go" ] && [ $SECONDS -lt 120 ]; do :; done"#
     );
     let mut killed = scene
-        .command(&other, "reporter", &["-c", &script])
+        .command(project, "reporter", &["-c", &script])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -1405,14 +1401,24 @@ fn a_run_that_is_killed_has_its_reports_queued_under_its_own_run_when_the_profil
     killed.wait().expect("the run is gone");
     // The agent can outlive `box`, and this ends it.
     std::fs::write(temporary.join("go"), "").expect("a file");
-    let id = scene
+    let run = scene
         .runs()
         .into_iter()
         .find(|run| !before.contains(run))
         .expect("a run");
-    let folder = feedback_folder(&temporary, &id);
-    assert!(folder.join("curl.json").is_file(), "the report waits");
-    assert!(feedback_drafts(&scene).is_empty());
+    let report = feedback_folder(temporary, &run).join("curl.json");
+    assert!(report.is_file(), "the report waits");
+    assert!(feedback_drafts(scene).is_empty());
+    run
+}
+
+#[test]
+fn a_run_that_is_killed_has_its_reports_queued_under_its_own_run_when_the_profile_runs_again() {
+    let scene = Scene::new();
+    let temporary = feedback_probe(&scene);
+    let other = scene.home().join("other");
+    std::fs::create_dir_all(&other).expect("a second project");
+    let id = killed_run(&scene, &temporary, &other);
 
     // The next run of the profile is in the first project.
     let output = scene
@@ -1430,11 +1436,19 @@ fn a_run_that_is_killed_has_its_reports_queued_under_its_own_run_when_the_profil
     );
     assert_eq!(feedback_folders(&temporary), Vec::<PathBuf>::new());
 
-    // A folder whose box is gone, as `box profile clean` leaves it: no file says which project.
-    let gone = temporary.join("box-feedback-b-0123456789abcdef");
-    std::fs::create_dir(&gone).expect("a folder");
+    // A folder named for a box of another profile, which an agent can make: that box's project
+    // says nothing about a report in this profile's storage.
+    let before = scene.runs();
+    succeeded(&scene.probe(&other, "true"));
+    let foreign = scene
+        .runs()
+        .into_iter()
+        .find(|run| !before.contains(run))
+        .expect("a run");
+    let folder = feedback_folder(&temporary, &foreign);
+    std::fs::create_dir(&folder).expect("a folder");
     let report = FEEDBACK_REPORT.replace("invalid option", "another message");
-    std::fs::write(gone.join("one.json"), report).expect("a file");
+    std::fs::write(folder.join("one.json"), report).expect("a file");
     let output = scene
         .command(&scene.workspace(), "reporter", &["-c", "true"])
         .output()
@@ -1445,9 +1459,52 @@ fn a_run_that_is_killed_has_its_reports_queued_under_its_own_run_when_the_profil
     assert_eq!(
         drafts[1]["run"],
         serde_json::json!({"profile": "reporter"}),
-        "under the profile alone, never under the run that found it"
+        "under the profile alone"
     );
-    assert!(!gone.exists());
+    assert!(!folder.exists());
+}
+
+#[test]
+fn a_killed_box_that_runs_again_in_another_project_keeps_its_reports_under_the_first_project() {
+    let scene = Scene::new();
+    let temporary = feedback_probe(&scene);
+    let other = scene.home().join("other");
+    std::fs::create_dir_all(&other).expect("a second project");
+    let id = killed_run(&scene, &temporary, &other);
+    let id = id.file_name().and_then(|id| id.to_str()).expect("a box ID");
+
+    // The same box, so the same folder, and the box now records the first project as its own.
+    let script = format!(r#"printf '%s' '{FEEDBACK_REPORT}' > "$BOX_FEEDBACK_DIR/again.json""#)
+        .replace("invalid option", "another message");
+    let output = scene
+        .command_with(
+            &scene.workspace(),
+            "reporter",
+            &["--box-id", id],
+            &["-c", &script],
+        )
+        .output()
+        .expect("box runs");
+    succeeded(&output);
+    let projects: Vec<(String, String)> = feedback_drafts(&scene)
+        .iter()
+        .map(|draft| {
+            let text = |value: &serde_json::Value| value.as_str().unwrap_or_default().to_owned();
+            (
+                text(&draft["report"]["box_output"]),
+                text(&draft["run"]["project"]),
+            )
+        })
+        .collect();
+    assert_eq!(
+        projects,
+        [
+            ("invalid option".to_owned(), "~/other".to_owned()),
+            ("another message".to_owned(), "~/project".to_owned())
+        ],
+        "each report under the project of the run that drafted it"
+    );
+    assert_eq!(feedback_folders(&temporary), Vec::<PathBuf>::new());
 }
 
 #[test]
