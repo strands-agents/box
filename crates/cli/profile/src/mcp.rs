@@ -120,13 +120,9 @@ fn written_as_path(part: &str) -> bool {
 /// The path in the operator's home that `text` names, when it is `~` or opens with `~/` and one
 /// `/`.
 fn in_home(text: &str, home: &Path) -> Option<PathBuf> {
-    match text.strip_prefix('~')? {
-        "" => Some(home.to_path_buf()),
-        rest => rest
-            .strip_prefix('/')
-            .filter(|rest| !rest.starts_with('/'))
-            .map(|rest| home.join(rest)),
-    }
+    (text == "~" || text.starts_with("~/"))
+        .then(|| crate::host::expand_home(home, Path::new(text)))
+        .filter(|path| path.is_absolute())
 }
 
 /// Why `box` declares no server whose variable `name` holds `value`, when a part of `value` is a

@@ -5781,6 +5781,12 @@ impl<S: Sources> Resolver<'_, S> {
         match value {
             toml::Value::String(text) => {
                 if !has_placeholder(text) {
+                    if is_command(at)
+                        || is_receive_mounts(&at[..at.len().saturating_sub(1)])
+                        || is_telemetry_destination(at)
+                    {
+                        refuse_double_slash_home(text, &here)?;
+                    }
                     *text = self.text(text, &here, false)?;
                     return Ok(());
                 }
@@ -6152,13 +6158,14 @@ impl<S: Sources> Resolver<'_, S> {
         }
     }
 
-    /// `text` with each placeholder filled in, checked as a path when `path` is set. Any value
-    /// that starts with `~//` is refused, path or not.
+    /// `text` with each placeholder filled in, checked as a path when `path` is set. A `command`
+    /// element that starts with `~//` is refused too, because a tool or a secret source names its
+    /// program and its files there.
     fn text(&mut self, text: &str, at: &str, path: bool) -> Result<String, String> {
         let out = self.substitute(text, at, path)?;
         if path {
             check_path(&out, at)?;
-        } else {
+        } else if self.commanding {
             refuse_double_slash_home(&out, at)?;
         }
         Ok(out)

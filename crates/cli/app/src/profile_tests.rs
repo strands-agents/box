@@ -1287,8 +1287,9 @@ fn a_toolchain_the_host_lacks_leaves_the_run_and_its_dependencies() {
     );
 }
 
-/// **A profile value written `~//` is refused**, in a filesystem list, a `command`, and a secret
-/// source: it names no path under the home, and Box Core reads the rest as a full path.
+/// **A path or a `command` element written `~//` is refused**, in a filesystem list, a `command`,
+/// and a secret source: it names no path under the home, and Box Core reads the rest as a full
+/// path. An `env` value is not a path and stays as written.
 #[test]
 fn a_value_with_a_second_slash_after_the_tilde_is_refused() {
     let scene = Scene::new();
@@ -1298,6 +1299,8 @@ fn a_value_with_a_second_slash_after_the_tilde_is_refused() {
         "[agent]\ncommand = [\"~//bin/x\"]".to_string(),
         format!("{agent}\n[tool.t]\ncommand = [\"~//bin/x\"]"),
         format!("{agent}\n[secret-source.vault]\ncommand = [\"~//bin/vault\", \"{{ref}}\"]"),
+        format!("{agent}\n[telemetry.t]\nkind = \"file\"\ndestination = \"~//tmp/records.jsonl\""),
+        format!("{agent}\n[tool.t]\ncommand = [\"/bin/x\", \"~/${{{{ home }}}}/y\"]"),
     ] {
         let error = scene.compile(&profile(&text), None).expect_err("a refusal");
         assert!(
@@ -1323,18 +1326,33 @@ fn a_value_with_a_second_slash_after_the_tilde_is_refused() {
     );
 
     std::fs::create_dir_all(scene.home().join("etc")).expect("a folder");
+    let home = std::fs::canonicalize(scene.home()).expect("a real home");
+    for entry in ["~/etc", "${{ home }}//etc"] {
+        let compiled = scene
+            .compile(
+                &profile(&format!("{agent}\nfilesystem.read = [\"{entry}\"]")),
+                None,
+            )
+            .expect("a compile");
+        let read = &table(&compiled)["agent"]["filesystem"]["read"];
+        assert!(
+            read.as_array()
+                .expect("a list")
+                .contains(&home.join("etc").display().to_string().into()),
+            "{entry}: {}",
+            compiled.box_toml
+        );
+    }
+
     let compiled = scene
         .compile(
-            &profile(&format!("{agent}\nfilesystem.read = [\"~/etc\"]")),
+            &profile(&format!("{agent}\n[agent.env]\nNOTE = \"~//x\"")),
             None,
         )
-        .expect("a compile");
-    let home = std::fs::canonicalize(scene.home()).expect("a real home");
-    let read = &table(&compiled)["agent"]["filesystem"]["read"];
-    assert!(
-        read.as_array()
-            .expect("a list")
-            .contains(&home.join("etc").display().to_string().into()),
+        .expect("an env value is not a path");
+    assert_eq!(
+        table(&compiled)["agent"]["env"]["NOTE"].as_str(),
+        Some("~//x"),
         "{}",
         compiled.box_toml
     );
