@@ -585,6 +585,15 @@ impl Vault {
         CAPTURED_WARNINGS.with(|warnings| warnings.borrow_mut().push(line.trim_end().to_string()));
     }
 
+    /// Report a per-request condition the first time it is seen, not on every request: the same
+    /// caveat on every leg of one `git` push is noise, and the first line is the one that is read.
+    pub(crate) fn warn_once(&self, message: &str) {
+        if !first_warning(message) {
+            return;
+        }
+        self.warn(message);
+    }
+
     /// Return request edits, refusing rotating credentials that require [`Self::attach_with_redactor`].
     pub fn attach_for(&self, req: Outbound<'_>) -> Result<Option<Attachment>> {
         Ok(self.attach(req, false)?.map(|(attachment, _)| attachment))

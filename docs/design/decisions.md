@@ -2685,7 +2685,7 @@ warns and attaches the real secret anyway, for a harness that writes its own cre
 that the box therefore cannot seed the phantom into, or a client that sends its first request with
 no credential. `always` relaxes only the phantom check. Destination matching, ambiguity refusal, and
 stripping at foreign locations remain unchanged. An `always` route drops the one check that proves a
-request came from the box's own binding, and the only signals are a per-request warning on stderr
+request came from the box's own binding, and the only signals are one warning per route on stderr
 and a journalled allow record. The key names what happens to the secret, not how the phantom is
 checked; it replaces `secret.phantom`, whose `strict` and `advisory` are `phantom` and `always`.
 

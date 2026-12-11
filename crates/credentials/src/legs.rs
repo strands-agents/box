@@ -84,7 +84,9 @@ impl Vault {
         strip_location(binding.harness(), &mut attachment)?;
 
         if let Some(against) = advisory {
-            self.warn(&format!(
+            // Once per route, not once per request: a `git` push over HTTPS makes one request per
+            // leg, and the condition holds for every request this vault serves (#708).
+            self.warn_once(&format!(
                 "attaching the real credential to {host} against {against}: the route sets \
                  secret.inject = \"always\", so the box injects without a matching placeholder",
                 host = req.destination.host,
@@ -520,6 +522,53 @@ mod tests {
         assert!(
             at_open.is_empty() && signing.is_empty(),
             "a scoped profile emits no warning: {at_open:?} {signing:?}"
+        );
+    }
+
+    /// An advisory route warns once however many requests pass through it, and names its host.
+    #[test]
+    fn an_advisory_route_warns_once_for_any_number_of_requests() {
+        // SAFETY: the name is scoped to this test, so no other test reads or writes it.
+        unsafe { std::env::set_var("LEGS_ADVISORY_TOKEN", "advisory-real-secret") };
+        let _ = drain_captured_warnings();
+        let vault = Vault::open(
+            VaultConfig::new(Backend::local(), "tenant-a").route(
+                RouteSpec::opaque(
+                    DestinationPattern::parse("api.advisory.example").unwrap(),
+                    Locator::parse_uri("env://LEGS_ADVISORY_TOKEN").unwrap(),
+                    InjectMode::header("Bearer {}", None).unwrap(),
+                )
+                .phantom_check(PhantomCheck::Advisory),
+            ),
+        )
+        .expect("the advisory route opens")
+        .into_vault();
+
+        for _ in 0..5 {
+            vault
+                .attach_for(Outbound {
+                    destination: Destination {
+                        host: "api.advisory.example",
+                        port: 443,
+                        path: "/",
+                    },
+                    method: "GET",
+                    url: "https://api.advisory.example/",
+                    query: "",
+                    headers: &[],
+                    body: b"",
+                })
+                .expect("the advisory route attaches")
+                .expect("a credential is bound for this destination");
+        }
+
+        // SAFETY: as above.
+        unsafe { std::env::remove_var("LEGS_ADVISORY_TOKEN") };
+        let warnings = drain_captured_warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("api.advisory.example"),
+            "the warning names its host: {warnings:?}"
         );
     }
 
