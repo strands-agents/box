@@ -1,21 +1,22 @@
 # CLI telemetry
 
-`box run` captures the CLI version, system, profile, packs, and saved MCP configuration.
+`box run` captures the CLI version, the linked Box Core version and source commit, system, profile, packs, and saved MCP configuration.
 The snapshot keeps what was collected before success or failure and stays unchanged afterward.
 
 `strands-box-cli-telemetry` [owns collection and serialization](decisions.md#telemetry-owns-observation-and-payload-construction). The CLI passes loaded sources
-and resolved targets at the preparation steps. The fields follow the pinned schema, which the repository holds as
-[`crates/cli/telemetry/tests/fixtures/box.schema.json`](../../../crates/cli/telemetry/tests/fixtures/box.schema.json),
-copied from the telemetry service's `schema/box.schema.json` as of
-[telemetry-service#29](https://github.com/strands-agents/telemetry-service/pull/29) at `c950b808`, which adds the
-optional `shutdown` field `core_failure_code`, with its descriptions reworded to name Box and the CLI.
-The service must accept that field before a release sends it. The telemetry
-tests check each payload against it.
-The schema describes startup latency from invocation start. The CLI uses the narrower
-launch-preparation boundary below; the schema's validation rules are unchanged.
+and resolved targets at the preparation steps. The telemetry tests validate each payload against
+[`box.schema.json`](../../../crates/cli/telemetry/tests/fixtures/box.schema.json).
+The fixture includes the optional shutdown field `core_failure_code` from
+[receiver change #29](https://github.com/strands-agents/telemetry-service/pull/29) and the optional context fields
+`core_version` and `core_commit` from [receiver change #20](https://github.com/strands-agents/telemetry-service/pull/20).
+An older receiver rejects events with unrecognized fields. Deploy receiver support before releasing a CLI that sends them.
+The schema describes startup latency from invocation start. The CLI measures the launch-preparation interval described below.
 The executable collects and sends run, polling, and shutdown events through one background worker.
 Library callers can supply their own capture callback. Ordinary library preparation skips
 context construction and identity persistence.
+
+Every run, polling, and shutdown event includes both Core fields, even when preparation fails.
+If the Core build cannot identify the source commit, the CLI sends `null`. Older clients can omit both fields.
 
 ## Delivery
 
@@ -149,8 +150,7 @@ evidence. Successful preparation waits for `workload_started` before it sends th
 run whose workload never starts sends it with shutdown.
 If observation ends without that evidence, the session emits `null` for all three run fields,
 including when Core refused the run after `box_started`.
-Preparation failures also give `startup_latency_ms: null`. Every field is required; unavailable
-values serialize as `null`.
+Preparation failures also give `startup_latency_ms: null`. The run event includes each field in its `data` object and uses `null` for unavailable values.
 Missing records alone do not establish that no box started.
 
 Core writes records to the box instance's `records.jsonl`. Repeated runs of the same instance
@@ -273,6 +273,8 @@ loss marker.
 | Field | Source and timing |
 | --- | --- |
 | `box_version` | CLI package version as `MAJOR.MINOR.PATCH`. |
+| `core_version` | Linked Box Core package version from `strands_box::VERSION`, as `MAJOR.MINOR.PATCH`, captured before profile preparation. |
+| `core_commit` | Core source commit identified by its build metadata: 40 lowercase hexadecimal characters, or `null` when unavailable. Captured before profile preparation. |
 | `os_family` | Binary target OS from `std::env::consts::OS`. Unrecognized targets give `other`. |
 | `os_version` | Host operating system version from the `sysinfo` crate, trimmed and cut to 64 characters. Unavailable or empty gives `null`. |
 | `build_arch` | Binary target architecture from `std::env::consts::ARCH`. |
@@ -280,6 +282,9 @@ loss marker.
 | `profile_policy_present` | Saved profile's `policies` list: a nonempty list gives `true`, an omitted or empty list gives `false`, and unreadable TOML or a malformed list gives `null`. Policy files are not inspected. |
 | `builtin_packs`, `has_custom_packs` | Contributing pack graph, checked against the shipped catalog. |
 | `mcp_configured` | Saved harness MCP sections, read after imports. |
+
+Both package versions omit prerelease labels and build metadata. Different Core commits can share one package version.
+The Core build reads its own checkout. A source archive without Git metadata reports `null`, even inside another repository.
 
 Unavailable observations serialize as `null`. The snapshot contains no source text, paths,
 custom pack names, or configuration values.
