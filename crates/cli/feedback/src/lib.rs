@@ -346,6 +346,11 @@ pub const LAST_CALL: std::time::Duration = std::time::Duration::from_secs(24 * 6
 /// Mark each waiting draft that expires within [`LAST_CALL`] of `now` and has no mark for the
 /// time it now expires, and return how many it marked; the mark does not change when a draft expires.
 pub fn last_call(drafts: &Path, now: std::time::SystemTime) -> usize {
+    // A mark is a read and then a write, so it holds the queue as an ingest does: an edit or a
+    // counted repeat that came between the two would otherwise be written over.
+    let Ok(_held) = lock(drafts) else {
+        return 0;
+    };
     let mut marked = 0;
     for mut draft in self::drafts(drafts).unwrap_or_default() {
         let Ok(written) = std::fs::metadata(&draft.path).and_then(|file| file.modified()) else {
@@ -1278,6 +1283,34 @@ mod tests {
             "the mark gave it no more time"
         );
         assert!(queue.join("young.json").exists() && !queue.join("due.json").exists());
+    }
+
+    #[test]
+    fn a_last_call_waits_for_the_queue_and_marks_the_draft_that_an_edit_saved() {
+        let (_root, _inbox, queue) = state("last-call-waits");
+        let now = std::time::SystemTime::now();
+        let due = queue.join("due.json");
+        let old = now - (KEEP - LAST_CALL / 2);
+        let aged = |draft: &Value| {
+            replace(&due, draft).unwrap();
+            let file = std::fs::File::options().write(true).open(&due).unwrap();
+            file.set_modified(old).unwrap();
+        };
+        aged(&json!({"report": {"title": "as queued"}}));
+        // An edit holds the queue from its check of the draft to its save.
+        let held = lock(&queue).unwrap();
+        let marking = {
+            let queue = queue.clone();
+            std::thread::spawn(move || last_call(&queue, now))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let read = || serde_json::from_slice::<Value>(&std::fs::read(&due).unwrap()).unwrap();
+        assert!(read().get("last_call").is_none(), "the mark waits");
+        aged(&json!({"report": {"title": "edited"}}));
+        drop(held);
+        assert_eq!(marking.join().unwrap(), 1);
+        assert_eq!(read()["report"]["title"], "edited", "the edit is kept");
+        assert!(read()["last_call"].is_u64());
     }
 
     #[test]

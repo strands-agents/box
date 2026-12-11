@@ -64,7 +64,8 @@ a lock on `feedback/drafts/` from before it reads the folder until its last writ
 time looks for a problem in the queue and writes the draft or the count. The second of two runs
 that drafted one problem then finds the first run's draft and counts a repeat. `box feedback`
 takes the same lock when `edit` checks and saves a draft, and when `discard` or `send` removes
-one, so an edit never brings back a draft that was discarded or sent.
+one, so an edit never brings back a draft that was discarded or sent. `last_call` holds it too,
+because its mark is a read and then a write.
 
 Cleaning turns a tab into a space, strips the other control characters, and strips each character
 with Unicode's
