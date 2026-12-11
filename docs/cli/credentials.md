@@ -135,11 +135,10 @@ The box connects to the socket that credsd's own install sets up. If your daemon
 else, set `CREDSD_SOCKET` to its full path in the shell where you run `box run`.
 [The credsd socket](../user/egress.md#the-credsd-socket) lists the default on each system.
 
-The box uses a socket in credsd's own folder whenever one is there. That folder is
-`~/Library/Application Support/credsd` on macOS. On Linux it is `~/.local/share/credsd`, or
-`$XDG_DATA_HOME/credsd` when that variable is set. Keep that folder out of every folder the box can
-write. A profile that lets the agent write all of `~`, `~/Library`, or `~/.local/share` would let it
-put its own socket there, and a later run would ask that socket for its credentials.
+The box uses a socket in credsd's own folder whenever one is there, so keep that folder out of every
+folder the box can write. `box` doesn't check this for you: on Linux it accepts a profile with
+`write = ["~/.local/share/credsd"]`. The agent could then put its own socket there, and a later run
+would ask that socket for its credentials.
 
 ## A password manager or secret store
 

@@ -123,13 +123,13 @@ fn default_socket() -> Result<PathBuf> {
 }
 
 /// The Linux per-user socket path beneath `XDG_DATA_HOME`, else beneath `HOME`, as `variable`
-/// reports them, treating an empty value as unset.
+/// reports them, treating an empty or relative value as unset.
 #[cfg(not(target_os = "macos"))]
 fn linux_user_socket(variable: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
     let directory = |name| {
         variable(name)
-            .filter(|value| !value.is_empty())
             .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
     };
     directory("XDG_DATA_HOME")
         .or_else(|| directory("HOME").map(|home| home.join(LINUX_HOME_DATA_TAIL)))
@@ -1059,11 +1059,12 @@ mod tests {
         assert_eq!(path, Some(PathBuf::from("/data/credsd/credsd.sock")));
     }
 
-    /// On Linux an absent or empty `XDG_DATA_HOME` puts the user socket beneath `HOME/.local/share`.
+    /// On Linux an absent, empty, or relative `XDG_DATA_HOME` puts the user socket beneath
+    /// `HOME/.local/share`.
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn the_linux_user_socket_falls_back_to_home() {
-        for xdg_data_home in [None, Some("")] {
+        for xdg_data_home in [None, Some(""), Some("data")] {
             let path = linux_user_socket(linux_variables(xdg_data_home, Some("/home/example")));
             assert_eq!(
                 path,
@@ -1074,12 +1075,13 @@ mod tests {
         }
     }
 
-    /// On Linux there is no user socket path when `XDG_DATA_HOME` and `HOME` are absent or empty.
+    /// On Linux there is no user socket path when `XDG_DATA_HOME` and `HOME` are absent, empty, or
+    /// relative.
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn the_linux_user_socket_needs_xdg_data_home_or_home() {
-        for home in [None, Some("")] {
-            for xdg_data_home in [None, Some("")] {
+        for home in [None, Some(""), Some("home")] {
+            for xdg_data_home in [None, Some(""), Some("data")] {
                 let path = linux_user_socket(linux_variables(xdg_data_home, home));
                 assert_eq!(path, None);
             }

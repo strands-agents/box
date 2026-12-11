@@ -312,6 +312,11 @@ A `credsd://` route connects to the socket that `CREDSD_SOCKET` names in the env
 | macOS | `~/Library/Application Support/credsd/credsd.sock` when a socket exists there, which a user-scoped credsd install sets up. Otherwise `/var/run/credsd/credsd.sock`. |
 | Linux | `$XDG_DATA_HOME/credsd/credsd.sock` when a socket exists there, which `credsd serve` sets up when you run it as your own user. Without `XDG_DATA_HOME`, that path is `~/.local/share/credsd/credsd.sock`. Otherwise `/run/credsd/credsd.sock`. |
 
+Keep the folder that holds the per-user socket out of every `write` list, because a workload that
+can write there can leave its own socket, and a later run would ask that socket for its credentials.
+On Linux, `XDG_DATA_HOME` moves that folder, so don't set it to a path inside the project or another
+folder the box can write.
+
 ## A service on your machine
 
 Inside a box, `localhost` is the box itself. To reach a service on your machine's loopback, such as
