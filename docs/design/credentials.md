@@ -174,8 +174,7 @@ each named one exists with the kind its routes name. A telemetry target always s
 
 Two limits stay, each with a follow-up. `policy generate-schema` cannot read a credsd secret,
 because its backend has no credsd source, so it refuses that server by name. A token route with no
-placeholder logs an advisory line on each request, as an `env://` route with `inject = "always"`
-does.
+placeholder logs one advisory line per route, as an `env://` route with `inject = "always"` does.
 
 A credsd plugin, a `[secret-source]` table that runs `creds get`, could later replace the built-in
 token reader. Today a plugin reads text once, can't say which kind of credential it returned, and
