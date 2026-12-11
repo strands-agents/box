@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::*;
 
@@ -521,6 +521,127 @@ fn the_shipped_menu_offers_open_by_default_then_project() {
     );
     assert!(locked.contains("// @id(\"shell_commands\")"), "{locked}");
     assert!(project.contains("\n// permit ("), "{project}");
+}
+
+/// The credential stores each shipped policy starter keeps the box's shell and Python out of, by
+/// the name of its rule, in the order the starters list them.
+const CREDENTIAL_STORES: [(&str, &str); 12] = [
+    ("aws", "~/.aws"),
+    ("ssh", "~/.ssh"),
+    ("gnupg", "~/.gnupg"),
+    ("netrc", "~/.netrc"),
+    ("docker", "~/.docker"),
+    ("kube", "~/.kube"),
+    ("gcloud", "~/.config/gcloud"),
+    ("chrome_linux", "~/.config/google-chrome"),
+    ("mozilla", "~/.mozilla"),
+    ("keychains", "~/Library/Keychains"),
+    ("chrome", "~/Library/Application Support/Google/Chrome"),
+    ("firefox", "~/Library/Application Support/Firefox"),
+];
+
+/// The folders above a store that `credential_store_folders` keeps the shell and Python from deleting
+/// or moving.
+const STORE_FOLDERS: [&str; 4] = [
+    "~/.config",
+    "~/Library",
+    "~/Library/Application Support",
+    "~/Library/Application Support/Google",
+];
+
+/// Box Core's own list of credential stores, the one its sandbox keeps the agent out of.
+const CORE_STORES: &str =
+    include_str!("../../../containment/src/containment-data/forbidden-paths.json");
+
+/// The `anchor` of each `credential_store` row in [`CORE_STORES`].
+fn core_credential_stores() -> Vec<String> {
+    let rows: serde_json::Value = serde_json::from_str(CORE_STORES).expect("Core's store list");
+    rows["rows"]
+        .as_array()
+        .expect("Core's rows")
+        .iter()
+        .filter(|row| row["class"] == "credential_store")
+        .map(|row| row["anchor"].as_str().expect("an anchor").to_string())
+        .collect()
+}
+
+#[test]
+fn the_policy_starters_name_each_credential_store_that_box_core_keeps_the_agent_out_of() {
+    let mut stores: Vec<&str> = CREDENTIAL_STORES.iter().map(|(_, store)| *store).collect();
+    stores.sort_unstable();
+    let mut core = core_credential_stores();
+    core.sort_unstable();
+    assert_eq!(
+        stores, core,
+        "add a credential_store_<name> rule to each starter in resources/policies/ for each store \
+         Box Core lists, and the store to CREDENTIAL_STORES here and in tests/engine.rs"
+    );
+    let mut above: Vec<&str> = Vec::new();
+    for store in &stores {
+        let mut folder = Path::new(store).parent();
+        while let Some(path) = folder.filter(|path| *path != Path::new("~")) {
+            let path = path.to_str().expect("a store folder");
+            if !above.contains(&path) {
+                above.push(path);
+            }
+            folder = Path::new(path).parent();
+        }
+    }
+    above.sort_unstable();
+    let mut kept = STORE_FOLDERS.to_vec();
+    kept.sort_unstable();
+    assert_eq!(
+        kept, above,
+        "credential_store_folders names each folder above a store"
+    );
+}
+
+#[test]
+fn each_shipped_policy_starter_forbids_every_action_on_each_credential_store() {
+    let lookup = Lookup {
+        vendored: Some(crate::resources::source_tree().join("packs")),
+        operator: PathBuf::from("/nonexistent/.strands/box/packs"),
+        collections: Vec::new(),
+        version: crate::VERSION,
+    };
+    let menu = PolicyMenu::load(&lookup).expect("the shipped menu");
+    for starter in &menu.starters {
+        let rules = starter.rules().expect("rules");
+        for (name, store) in CREDENTIAL_STORES {
+            let rule = format!(
+                "@id(\"credential_store_{name}\")\n\
+                 forbid (principal, action in [Box::Action::\"fs:read\", Box::Action::\"fs:write\",\n    \
+                 Box::Action::\"fs:delete\", Box::Action::\"fs:move\"], resource)\n\
+                 when {{ context.input.path == \"{store}\" || context.input.path like \"{store}/*\" }};"
+            );
+            assert!(rules.contains(&rule), "{}: {name} in {rules}", starter.name);
+        }
+        let folders = rules
+            .split("@id(\"credential_store_folders\")\n")
+            .nth(1)
+            .and_then(|rest| rest.split("};").next())
+            .unwrap_or_else(|| panic!("{}: the folders rule in {rules}", starter.name));
+        assert!(
+            folders.starts_with(
+                "forbid (principal, action in [Box::Action::\"fs:delete\", Box::Action::\"fs:move\"], resource)"
+            ),
+            "{}: {folders}",
+            starter.name
+        );
+        for folder in STORE_FOLDERS {
+            assert!(
+                folders.contains(&format!("context.input.path == \"{folder}\"")),
+                "{}: {folder} in {folders}",
+                starter.name
+            );
+        }
+        assert_eq!(
+            rules.matches("@id(\"credential_store_").count(),
+            CREDENTIAL_STORES.len() + 1,
+            "{}: {rules}",
+            starter.name
+        );
+    }
 }
 
 #[test]

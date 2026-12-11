@@ -277,7 +277,12 @@ is 2. The box decides a program that a tool table declares, such as `npm` from `
    prefer a route to hand-written network permits. A WebSocket also needs a permit on
    `websocket:connect`, which a route does not write.
 7. Keep the `shell_commands` and `dev_null` rules of the copied `policy.dw` unless the operator
-   asks to change them.
+   asks to change them. Keep each `credential_store_*` rule and `credential_store_folders` too:
+   they keep the Shell and Monty out of credential stores such as `~/.aws` and `~/.ssh`, whatever
+   a `permit` allows. When the operator asks to reach a store, add an `unless` to its rule before
+   the `;`, naming the actions and paths, such as
+   `unless { action in [Box::Action::"fs:read"] && context.input.path == "~/.aws/config" }`.
+   Delete a rule only when the operator asks for that. The access still needs a `permit`.
 8. An `fs:*` rule decides only the Shell and Monty. The agent's own file tools, each tool, and
    each local MCP server reach their filesystem grants with no policy decision, and their reads
    do not enter the history that `when temporal` reads. To keep a path from every process, add it
@@ -861,9 +866,9 @@ instead grants the project access for that whole parent directory.
 Box generates policy for the project (as `[project] access` allows), declared storage, discovered tools, routes, and MCP
 servers. It also forbids writes to protected Box configuration and `~/.local/bin`, and additional permits cannot
 override those forbids. The copied `policy.dw` holds the rules Box does not generate: the shell's
-`shell_commands` permit and the `/dev/null` permit. Keep them unless the operator asks otherwise;
-without `shell_commands` the shell runs no command. Box generates no cloud metadata block. A
-`@box/open` copy forbids link-local addresses, which covers the common metadata address; any other
+`shell_commands` permit, the `/dev/null` permit, and the `credential_store_*` forbids. Keep them
+unless the operator asks otherwise; without `shell_commands` the shell runs no command. Box
+generates no cloud metadata block. A `@box/open` copy forbids link-local addresses, which covers the common metadata address; any other
 metadata `forbid` is the operator's to add. Box refuses write grants to trusted
 locations such as `~/.strands/box` outside the agent's and tools' storage directories, the installation, or a directory containing a
 program that later runs trust. Keep programs outside writable locations.

@@ -76,6 +76,44 @@ request. The rest of the file depends on the starter, and the comments in it say
 does. To start new profiles from rules of your own, write a policy starter
 ([Policy starters](starters.md#policy-starters)).
 
+## Credential stores
+
+Each policy starter that Box ships ends with a `forbid` rule for each credential store, such as
+`credential_store_aws` for `~/.aws` and `credential_store_ssh` for `~/.ssh`. They keep the box's
+shell and Python from reading, writing, deleting, or moving a store, because a `forbid` wins over
+every `permit`. A last rule, `credential_store_folders`, keeps them
+from deleting or moving a folder that holds a store, such as `~/.config`. The stores are the ones
+the box's sandbox keeps the agent out of.
+
+```text
+@id("credential_store_aws")
+forbid (principal, action in [Box::Action::"fs:read", Box::Action::"fs:write",
+    Box::Action::"fs:delete", Box::Action::"fs:move"], resource)
+when { context.input.path == "~/.aws" || context.input.path like "~/.aws/*" };
+```
+
+A refusal names the rule, such as `[policy: credential_store_aws]`. To let the shell and Python
+reach a store, change its rule in your `policy.dw`, and keep a `permit` that allows the access:
+
+| To open | Change the rule |
+| --- | --- |
+| Some actions on some paths | Add `unless { action in [Box::Action::"fs:read"] && context.input.path == "~/.aws/config" }` before the `;`, naming the actions and paths |
+| Some actions on the whole store | Remove those actions from its `action in [...]` list. A move out of the store also reads what it moves, so it needs `fs:read` opened too, but `fs:move` alone lets a file move into the store, such as a new `~/.aws/config` |
+| Every action on the store | Delete the rule |
+
+The other stores keep their own rules. Writing to `~/.aws/config` lets a program planted in its
+`credential_process` run outside the box when Box signs a request for an `aws://` route, so open its
+writes only when you trust every writer.
+
+The rules name each store by its usual path. When a store is a symbolic link, such as a `~/.gnupg`
+that a dotfile manager links to `~/dotfiles/gnupg`, the box's shell reaches it through the link's
+target, which no rule names. Add a rule for the target, written like the store's own. Policy off
+drops your `policy.dw`, and these rules with it, until policy is on again.
+
+A profile made before Box shipped these rules doesn't have them, and neither does a policy starter
+of your own. Copy them from a shipped starter's `policy.dw`, under
+`~/.strands/box/packages/current/resources/policies/`.
+
 ## Rules from packs and profiles
 
 Here's a route in `profile.toml`, and the two rules `box` writes for it at each run:
