@@ -25,6 +25,7 @@ class ProxyFixture:
         if status is None and (type(upstream_port) is not int or not 1 <= upstream_port <= 65535):
             raise ValueError('a forwarding fixture requires its service port')
         self.requests = []
+        self.proxy_authorizations = []
         owner = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -33,6 +34,7 @@ class ProxyFixture:
 
             def serve(self):
                 owner.requests.append((self.command, self.path, self.headers.get('Host')))
+                owner.proxy_authorizations.append(self.headers.get('Proxy-Authorization'))
                 data = self.rfile.read(int(self.headers.get('Content-Length', '0')))
                 code, response = status, body
                 if code is None:
@@ -141,11 +143,23 @@ class DeploymentToolsTests(unittest.TestCase):
     def test_invalid_proxy_refuses_without_direct_fallback(self):
         with DeploymentService() as service:
             for proxy in ['http://example.com:8080', 'https://127.0.0.1:8080', 'http://127.0.0.1',
-                          'http://user@127.0.0.1:8080', 'http://127.0.0.1:8080/path']:
+                          'http://box:token@example.com:8080', 'http://127.0.0.1:8080/path']:
                 with self.subTest(proxy=proxy), patch.dict(os.environ, {'HTTP_PROXY': proxy}, clear=True):
                     with self.assertRaises(ValueError):
                         deployment_tools.request(service.url, 'POST', '/deployments/checkout')
             self.assertEqual(service.receipts, [])
+
+    def test_proxy_credentials_are_presented_to_the_proxy_alone(self):
+        with DeploymentService() as service, ProxyFixture(upstream_port=service.port) as proxy:
+            with_credentials = proxy.url.replace('http://', 'http://box:token@')
+            for url in [with_credentials, proxy.url]:
+                with patch.dict(os.environ, {'HTTP_PROXY': url}, clear=True):
+                    result = deployment_tools.request(service.url, 'GET', '/deployments/checkout/status')
+                self.assertEqual(result['status'], 200)
+            self.assertEqual(proxy.proxy_authorizations, ['Basic Ym94OnRva2Vu', None])
+            with self.assertRaises(ValueError):
+                deployment_tools.request(service.url.replace('http://', 'http://box:token@'),
+                                         'GET', '/deployments/checkout/status')
 
     def test_response_size_is_bounded(self):
         with ProxyFixture(200, b'x' * (deployment_tools.MAX_RESPONSE_BYTES + 1)) as proxy:

@@ -21,6 +21,7 @@
 //! handshake, which is also what proves the box's CA reaches the workload.
 //!
 //! Usage: `box-egress-probe <url> <phantom-env-var> [-- <command> <args…>]`, or
+//! `box-egress-probe caller-check <authority>`, or
 //! `box-egress-probe protect-authority <config> <policy> <replacement> <alias>`, or
 //! `box-egress-probe move-authority-parent <source> <destination> <relative-authority>`, or
 //! `box-egress-probe broker-move-authority-parent <alias> <source> <destination> <moved-config>`.
@@ -46,10 +47,16 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::Arc;
 
+mod gateway_client;
+
 fn main() {
     let mut arguments: Vec<String> = env::args().skip(1).collect();
     if arguments.first().map(String::as_str) == Some("trace-requests") {
         trace_requests(&arguments[1..]);
+        return;
+    }
+    if arguments.first().map(String::as_str) == Some("caller-check") {
+        caller_check(&arguments[1..]);
         return;
     }
     if arguments.first().map(String::as_str) == Some("http-response") {
@@ -92,11 +99,7 @@ fn main() {
         Ok(proxy) => proxy,
         Err(_) => fail("HTTPS_PROXY is not set"),
     };
-    let proxy_authority = proxy
-        .trim_start_matches("http://")
-        .trim_start_matches("https://")
-        .trim_end_matches('/')
-        .to_string();
+    let (proxy_authority, proxy_authorization) = gateway_client::gateway_of(&proxy);
 
     let (authority, path) = match split_url(&url) {
         Some(parts) => parts,
@@ -110,7 +113,13 @@ fn main() {
         format!("{authority}:443")
     };
 
-    match request(&proxy_authority, &authority, &path, &token) {
+    match request(
+        &proxy_authority,
+        &proxy_authorization,
+        &authority,
+        &path,
+        &token,
+    ) {
         Ok(status) => println!("status={status}"),
         Err(reason) => fail(&reason),
     }
@@ -132,9 +141,52 @@ fn main() {
 
     // The same request again. A refusal arrives as a status rather than as an error, because the
     // boundary answering `403` at CONNECT *is* the measurement.
-    match request(&proxy_authority, &authority, &path, &token) {
+    match request(
+        &proxy_authority,
+        &proxy_authorization,
+        &authority,
+        &path,
+        &token,
+    ) {
         Ok(status) => println!("status_after={status}"),
         Err(reason) => println!("probe-error-after: {reason}"),
+    }
+}
+
+/// CONNECT to `authority` through the gateway three times: without proxy credentials, with
+/// credentials that are not the box's, then with the box's.
+fn caller_check(arguments: &[String]) {
+    let [authority] = arguments else {
+        fail("usage: box-egress-probe caller-check <authority>");
+    };
+    let proxy = env::var("HTTPS_PROXY").unwrap_or_else(|error| fail(&error.to_string()));
+    let (gateway, proxy_authorization) = gateway_client::gateway_of(&proxy);
+    // `Ym94Om90aGVy` is the `Basic` form of `box:other`.
+    for (label, proxy_authorization) in [
+        ("without_credentials", ""),
+        (
+            "with_other_credentials",
+            "Proxy-Authorization: Basic Ym94Om90aGVy\r\n",
+        ),
+        ("with_credentials", proxy_authorization.as_str()),
+    ] {
+        let mut stream =
+            TcpStream::connect(&gateway).unwrap_or_else(|error| fail(&error.to_string()));
+        write!(
+            stream,
+            "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n{proxy_authorization}\r\n"
+        )
+        .unwrap_or_else(|error| fail(&error.to_string()));
+        let head = read_head(&mut stream).unwrap_or_else(|error| fail(&error.to_string()));
+        let challenge = head
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.eq_ignore_ascii_case("proxy-authenticate"))
+            .map_or("none", |(_, value)| value.trim());
+        println!(
+            "{label}: status={} challenge={challenge}",
+            status_of(&head).unwrap_or(0)
+        );
     }
 }
 
@@ -143,14 +195,14 @@ fn http_response(arguments: &[String]) {
         fail("usage: box-egress-probe http-response <authority> <body>");
     };
     let proxy = env::var("HTTPS_PROXY").unwrap_or_else(|error| fail(&error.to_string()));
-    let mut stream = TcpStream::connect(proxy.trim_start_matches("http://"))
-        .unwrap_or_else(|error| fail(&error.to_string()));
+    let (gateway, proxy_authorization) = gateway_client::gateway_of(&proxy);
+    let mut stream = TcpStream::connect(gateway).unwrap_or_else(|error| fail(&error.to_string()));
     stream
         .set_read_timeout(Some(std::time::Duration::from_secs(5)))
         .unwrap_or_else(|error| fail(&error.to_string()));
     write!(
         stream,
-        "POST http://{authority}/mcp HTTP/1.1\r\nHost: {authority}\r\n\
+        "POST http://{authority}/mcp HTTP/1.1\r\nHost: {authority}\r\n{proxy_authorization}\
          Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )
@@ -186,7 +238,8 @@ fn trace_requests(arguments: &[String]) {
 
 fn trace_request(request: &TraceRequest) -> std::io::Result<serde_json::Value> {
     let proxy = env::var("HTTPS_PROXY").map_err(std::io::Error::other)?;
-    let mut stream = TcpStream::connect(proxy.trim_start_matches("http://").trim_end_matches('/'))?;
+    let (gateway, proxy_authorization) = gateway_client::gateway_of(&proxy);
+    let mut stream = TcpStream::connect(gateway)?;
     stream.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(std::time::Duration::from_secs(5)))?;
     let (scheme, rest) = request
@@ -198,7 +251,7 @@ fn trace_request(request: &TraceRequest) -> std::io::Result<serde_json::Value> {
         "https" => {
             write!(
                 stream,
-                "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n"
+                "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n{proxy_authorization}\r\n"
             )?;
             let head = read_head(&mut stream)?;
             if status_of(&head) != Some(200) {
@@ -208,7 +261,8 @@ fn trace_request(request: &TraceRequest) -> std::io::Result<serde_json::Value> {
                 .rsplit_once(':')
                 .map_or(authority, |(host, _)| host);
             let mut tls = start_tls(stream, host).map_err(std::io::Error::other)?;
-            let mut response = trace_exchange(&mut tls, authority, &format!("/{path}"), request)?;
+            let mut response =
+                trace_exchange(&mut tls, authority, &format!("/{path}"), "", request)?;
             let protocol = tls
                 .conn
                 .protocol_version()
@@ -223,7 +277,13 @@ fn trace_request(request: &TraceRequest) -> std::io::Result<serde_json::Value> {
             });
             Ok(response)
         }
-        "http" => trace_exchange(&mut stream, authority, &request.url, request),
+        "http" => trace_exchange(
+            &mut stream,
+            authority,
+            &request.url,
+            &proxy_authorization,
+            request,
+        ),
         _ => Err(std::io::Error::other("expected http or https")),
     }
 }
@@ -232,6 +292,7 @@ fn trace_exchange(
     stream: &mut (impl Read + Write),
     authority: &str,
     target: &str,
+    proxy_authorization: &str,
     request: &TraceRequest,
 ) -> std::io::Result<serde_json::Value> {
     let body = request
@@ -246,7 +307,7 @@ fn trace_exchange(
     };
     write!(
         stream,
-        "{method} {target} HTTP/1.1\r\nHost: {authority}\r\n\
+        "{method} {target} HTTP/1.1\r\nHost: {authority}\r\n{proxy_authorization}\
          Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
         body.len()
     )?;
@@ -419,12 +480,23 @@ fn report_status(name: &str, result: std::io::Result<std::process::ExitStatus>) 
 }
 
 /// CONNECT through the proxy, complete TLS, send one request, and read its status.
-fn request(proxy: &str, authority: &str, path: &str, token: &str) -> Result<u16, String> {
+fn request(
+    proxy: &str,
+    proxy_authorization: &str,
+    authority: &str,
+    path: &str,
+    token: &str,
+) -> Result<u16, String> {
     let mut stream =
         TcpStream::connect(proxy).map_err(|error| format!("connect to proxy {proxy}: {error}"))?;
 
     stream
-        .write_all(format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n").as_bytes())
+        .write_all(
+            format!(
+                "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n{proxy_authorization}\r\n"
+            )
+            .as_bytes(),
+        )
         .map_err(|error| format!("write CONNECT: {error}"))?;
 
     let ack = read_head(&mut stream).map_err(|error| format!("read CONNECT ack: {error}"))?;

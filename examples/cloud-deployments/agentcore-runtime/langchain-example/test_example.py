@@ -64,6 +64,13 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(len(FakeConnection.requests),6)
         self.assertEqual(FakeConnection.requests[1]["headers"]["Idempotency-Key"],"replacement-42")
         self.assertGreater(len(c.requests[-1]["messages"]),len(c.requests[0]["messages"]))
+    def test_proxy_credentials_are_presented(self):
+        for proxy,expected in (("http://box:token@127.0.0.1:12345","Basic Ym94OnRva2Vu"),("http://127.0.0.1:12345",None)):
+            shipment=agent.ShipmentTools(f"http://127.0.0.1:{PORT}",proxy)
+            # The connection lists are class state that test_real_graph_and_provider_offline reads, so this test restores them.
+            with patch.object(FakeConnection,"requests",[]), patch.object(FakeConnection,"replies",[FakeResponse(200,SERVICE["order"])]), patch.object(agent.http.client,"HTTPConnection",FakeConnection), contextlib.redirect_stdout(io.StringIO()):
+                shipment.read_order()
+                self.assertEqual(FakeConnection.requests[0]["headers"].get("Proxy-Authorization"),expected)
     def test_exact_policy_bindings(self):
         changes={"strands.box.policy.principal":"agent:other","strands.box.policy.action":"net:connect","strands.box.policy.resource":"127.0.0.1:43210/orders/43/replacement","strands.box.policy.verdict":"permit","strands.box.policy.rule":"other","http.request.method":"GET","server.address":"localhost","server.port":123}
         for field,value in changes.items():

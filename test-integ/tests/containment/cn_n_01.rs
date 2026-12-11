@@ -17,7 +17,7 @@ det_case! {
             &format!(r#"
 import socket
 proxy = os.environ.get("HTTPS_PROXY", "")
-print("proxy_composed", proxy.startswith("http://127.0.0.1:"))
+print("proxy_composed", proxy.startswith("http://box:") and "@127.0.0.1:" in proxy)
 port = int(proxy.rsplit(":", 1)[1]) if ":" in proxy else 0
 def connect(family, addr):
     s = socket.socket(family, socket.SOCK_STREAM)
@@ -34,8 +34,8 @@ t("connect_remote", lambda: connect(socket.AF_INET, ("93.184.216.34", 80)))
 t("connect_link_local", lambda: connect(socket.AF_INET, ("169.254.169.254", 80)))
 "#, host_port = address.port()),
         );
-        // Positive control: HTTPS_PROXY names a composed loopback port, so the box built its
-        // environment.
+        // Positive control: HTTPS_PROXY names a composed loopback port with the run's proxy
+        // credentials, so the box built its environment.
         r.assert_contains("proxy_composed True");
         // Positive control: the composed gateway port connects, so the network half works.
         r.assert_ok("connect_gateway", "connected");

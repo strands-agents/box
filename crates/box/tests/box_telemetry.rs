@@ -330,9 +330,10 @@ when { context.input.path == "/allowed" };
     )
     .expect();
     let output = configured.bash(&format!(r#"
+{gateway_client}
 request() {{
-  exec 3<>/dev/tcp/127.0.0.1/${{HTTPS_PROXY##*:}}
-  printf 'GET http://127.0.0.1:{port}/%s HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\ntraceparent: 00-%s-0123456789abcdef-01\r\nContent-Length: 0\r\nConnection: close\r\n\r\n' "$1" "$2" >&3
+  exec 3<>"/dev/tcp/$gateway_host/$gateway_port"
+  printf 'GET http://127.0.0.1:{port}/%s HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n%straceparent: 00-%s-0123456789abcdef-01\r\nContent-Length: 0\r\nConnection: close\r\n\r\n' "$1" "$proxy_authorization" "$2" >&3
   read -r status <&3
   printf '%s:%s\n' "$1" "$status"
   exec 3<&-
@@ -340,7 +341,7 @@ request() {{
 request allowed 11111111111111111111111111111111 &
 request denied 22222222222222222222222222222222 &
 wait
-"#));
+"#, gateway_client = fixture::BASH_GATEWAY_CLIENT));
     assert!(output.status.success(), "{output:?}");
     let forwarded = upstream.join().unwrap();
     let records = std::fs::read_to_string(default_records(&configured.root())).unwrap();
@@ -1291,11 +1292,13 @@ permit(principal, action == Box::Action::"net:connect", resource);
     .expect();
     let output = configured.bash(&format!(
         r#"
-exec 3<>/dev/tcp/127.0.0.1/${{HTTPS_PROXY##*:}}
-printf 'CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n' >&3
+{gateway_client}
+exec 3<>"/dev/tcp/$gateway_host/$gateway_port"
+printf 'CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n%s\r\n' "$proxy_authorization" >&3
 read -r status <&3
 printf '%s\n' "$status"
-"#
+"#,
+        gateway_client = fixture::BASH_GATEWAY_CLIENT
     ));
     assert!(output.status.success(), "{output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout);

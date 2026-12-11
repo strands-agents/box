@@ -18,6 +18,7 @@
 //! | `netns_relay` | splicing the workload's namespace-bound listeners to their sinks (Linux) |
 
 pub(crate) mod broker;
+pub(crate) mod caller;
 pub(crate) mod commands;
 pub(crate) mod configure;
 pub(crate) mod contain;

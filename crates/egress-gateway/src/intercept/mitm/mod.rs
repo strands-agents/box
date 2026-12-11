@@ -60,7 +60,9 @@ pub struct MitmConfig {
     pub intercept_ca_dir: Option<PathBuf>,
     /// Body capture limits, which do not cap streamed responses.
     pub response_limits: ResponseLimits,
-    /// An optional expected proxy session token (best-effort CONNECT check).
+    /// The credentials alone that every caller must present in `Proxy-Authorization`, bare or after
+    /// a `Basic` or `Bearer` scheme; `None` makes no caller check, and startup refuses a value that
+    /// is empty, that no header could hold, or that starts with one of those schemes.
     pub expected_token: Option<String>,
     /// Extra CA certificates (PEM) added to the **additive** upstream trust bundle — a
     /// deployment's private CA, or a corporate root the box must trust for the upstream leg. Added on
@@ -294,6 +296,13 @@ impl MitmInterceptor {
         // The MITM adapter's max visibility is `Http` when tls-intercept is on (this compile), so a
         // Control needing Http is satisfiable. Validate the set fail-closed.
         controls.validate()?;
+        if let Some(fault) = config
+            .expected_token
+            .as_deref()
+            .and_then(connect::expected_token_fault)
+        {
+            return Err(ProxyError::Config(format!("expected_token {fault}")));
+        }
 
         // Ephemeral CA. Its public cert path (if a dir was configured) is the SSL_CERT_FILE.
         let ca = EphemeralCa::generate(config.intercept_ca_dir.as_deref(), ca_file)?;

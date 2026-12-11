@@ -203,6 +203,56 @@ fn with_no_gateway_every_request_is_refused() {
     assert!(stderr.contains("network access disabled"), "{stderr}");
 }
 
+/// The Shell's `curl` presents the credentials of its gateway URL on a proxied `http://` request
+/// and on the `CONNECT` of an `https://` request.
+#[test]
+fn curl_presents_the_gateway_credentials_on_both_routes() {
+    for url in ["http://a.example/", "https://a.example/"] {
+        let (mut routing, requests) = gateway(
+            "HTTP/1.1 403 Forbidden\r\nx-strands-box-egress: refused\r\nContent-Length: 13\r\n\
+             Connection: close\r\n\r\npolicy denied",
+        );
+        routing.proxy_target = routing
+            .proxy_target
+            .replacen("http://", "http://box:tok@", 1);
+
+        let _ = run(Some(routing), &format!("curl -sS {url}"));
+
+        let request = first(&requests);
+        assert_eq!(
+            request.header("proxy-authorization"),
+            Some("Basic Ym94OnRvaw=="),
+            "{url}: the Basic form of `box:tok`: {:?}",
+            request.headers
+        );
+    }
+}
+
+/// A failure to reach the gateway prints no credentials of its URL, on either route.
+#[test]
+fn an_unreachable_gateway_error_holds_no_credentials() {
+    // The listener closes at once, so nothing accepts on its port.
+    let address = TcpListener::bind("127.0.0.1:0")
+        .expect("bind a port")
+        .local_addr()
+        .expect("the port has an address");
+    for url in ["http://a.example/", "https://a.example/"] {
+        let mut routing = routing(address);
+        routing.proxy_target =
+            routing
+                .proxy_target
+                .replacen("http://", "http://box:caller-token@", 1);
+
+        let (status, stdout, stderr) = run(Some(routing), &format!("curl -sS {url}"));
+
+        assert_ne!(status, 0, "{url}: {stdout} {stderr}");
+        assert!(
+            !stdout.contains("caller-token") && !stderr.contains("caller-token"),
+            "{url}: {stdout} {stderr}"
+        );
+    }
+}
+
 #[test]
 fn a_marked_refusal_fails_curl() {
     let (routing, _connections) = gateway(

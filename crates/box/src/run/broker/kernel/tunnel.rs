@@ -125,10 +125,15 @@ async fn open(egress: &EgressRouting, authority: &str) -> io::Result<hyper::upgr
         .map_err(refused_connection)?;
     drop(tokio::spawn(connection.with_upgrades()));
 
-    let connect = hyper::Request::builder()
+    let mut connect = hyper::Request::builder()
         .method(hyper::Method::CONNECT)
         .uri(authority)
-        .header(hyper::header::HOST, authority)
+        .header(hyper::header::HOST, authority);
+    // The gateway serves only a caller that presents the credentials of its proxy URL.
+    if let Some(credentials) = basic_credentials(&proxy) {
+        connect = connect.header(hyper::header::PROXY_AUTHORIZATION, credentials);
+    }
+    let connect = connect
         .body(Full::new(Bytes::new()))
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
     let response = sender
