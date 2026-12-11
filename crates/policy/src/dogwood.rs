@@ -1636,11 +1636,8 @@ fn refuse_unknown_annotations(
             parsed_rule_name(&source, id.as_deref()),
             index.saturating_add(1)
         );
-        // The canonical source holds one annotation on each line before the effect.
-        let names = source
-            .lines()
-            .map_while(|line| line.strip_prefix('@'))
-            .map(|annotation| annotation.split('(').next().unwrap_or(annotation));
+        let annotations = annotations(&source);
+        let names = annotations.iter().map(|(name, _)| name.as_str());
         let mut unknown: Vec<String> = Vec::new();
         for name in names.filter(|name| !matches!(*name, "id" | "description")) {
             // `@id` names the rule and `@description` holds its text, so only `id` in another
