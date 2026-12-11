@@ -12,6 +12,7 @@ name: Release Box
 #
 #   box-<version>-<triple>.tar.gz       Box Core, e.g. box-v0.1.0-aarch64-apple-darwin.tar.gz
 #   box-cli-<version>-<triple>.tar.gz   the CLI, e.g. box-cli-v0.1.0-aarch64-apple-darwin.tar.gz
+#   box-cli-<tag>-aarch64-apple-darwin.pkg   the signed macOS CLI installer
 #   SHA256SUMS.txt                      one aggregate file, `<sha256>  <asset>` per line
 #
 # Three targets build: macOS on Apple Silicon, and Linux (glibc) on x86_64 and
@@ -774,6 +775,7 @@ jobs:
         # Every target lands in built/. Only qualified architectures enter release/.
         env:
           NEW_TAG: ${{ needs.scan.outputs.new_tag }}
+          INCLUDE_INSTALLER: ${{ needs.cli.outputs.signed == 'true' && !inputs.native_filesystem_policy }}
           LINUX_PREVIEW: ${{ needs.scan.outputs.linux_preview }}
           PUBLISH_LINUX_X86: ${{ needs.scan.outputs.publish_linux_x86 }}
         run: |
@@ -802,7 +804,14 @@ jobs:
           fi
           # The CLI's bundle holds only the archives it qualified for this release.
           cp cli-release/box-cli-"${NEW_TAG}"-*.tar.gz release/
-          (cd release && sha256sum -- *.tar.gz | sort -k 2 > SHA256SUMS.txt)
+          if [ "$INCLUDE_INSTALLER" = true ]; then
+            cp "cli-release/box-cli-${NEW_TAG}-aarch64-apple-darwin.pkg" release/
+          fi
+          (
+            cd release
+            shopt -s nullglob
+            sha256sum -- *.tar.gz *.pkg | sort -k 2 > SHA256SUMS.txt
+          )
           echo "Built tarballs:"
           ls -la built
           echo
@@ -814,6 +823,7 @@ jobs:
       - name: Assert the expected tarballs, each carrying box
         env:
           NEW_TAG: ${{ needs.scan.outputs.new_tag }}
+          INCLUDE_INSTALLER: ${{ needs.cli.outputs.signed == 'true' && !inputs.native_filesystem_policy }}
           LINUX_PREVIEW: ${{ needs.scan.outputs.linux_preview }}
           PUBLISH_LINUX_X86: ${{ needs.scan.outputs.publish_linux_x86 }}
         run: |
@@ -841,7 +851,7 @@ jobs:
             echo "::error::expected ${#expected[@]} built tarballs, found $count"
             exit 1
           fi
-          released=$(cd release && printf '%s\n' *.tar.gz | sort)
+          released=$(cd release && printf '%s\n' * | grep -vxF SHA256SUMS.txt | sort)
           release_assets=(
             "box-${NEW_TAG}-aarch64-apple-darwin.tar.gz"
             "box-${NEW_TAG}-linux-arm64.tar.gz"
@@ -853,6 +863,9 @@ jobs:
               "box-${NEW_TAG}-linux-x86_64.tar.gz"
               "box-cli-${NEW_TAG}-x86_64-unknown-linux-gnu.tar.gz"
             )
+          fi
+          if [ "$INCLUDE_INSTALLER" = true ]; then
+            release_assets+=("box-cli-${NEW_TAG}-aarch64-apple-darwin.pkg")
           fi
           expected_release=$(printf '%s\n' "${release_assets[@]}" | sort)
           if [ "$released" != "$expected_release" ]; then
@@ -1034,7 +1047,12 @@ jobs:
           ${installer} ${repository_setting}BOX_VERSION=${NEW_TAG#v} sh
           \`\`\`
 
-          The installer verifies the \`box-cli-\` archive for your platform against \`SHA256SUMS.txt\`, and on macOS its Apple signature, then puts \`box\` on your \`PATH\`.
+          The script installs Box in your home directory without administrator access. It checks the archive against \`SHA256SUMS.txt\`. On macOS, it also verifies the signatures on the programs inside.
+          Open a new terminal and run \`command -v box\` to check that your shell selects \`.local/bin/box\` in your home directory.
+
+          To install Box for all users on an Apple silicon Mac, download [the macOS installer](https://github.com/${GITHUB_REPOSITORY}/releases/download/${NEW_TAG}/box-cli-${NEW_TAG}-aarch64-apple-darwin.pkg).
+          Open the package in macOS Installer and authorize installation with administrator credentials, or deploy it through Jamf. Its attached Apple notarization ticket lets macOS verify the package offline.
+          Run \`/Library/Strands/Box/cli/box --version\` from your own account to check the shared copy.
 
           ## Download Box Core
 
@@ -1192,6 +1210,7 @@ jobs:
             "box-${NEW_TAG}-linux-arm64.tar.gz"
             "box-cli-${NEW_TAG}-aarch64-apple-darwin.tar.gz"
             "box-cli-${NEW_TAG}-aarch64-unknown-linux-gnu.tar.gz"
+            "box-cli-${NEW_TAG}-aarch64-apple-darwin.pkg"
             "SHA256SUMS.txt"
           )
           if [ "$PUBLISH_LINUX_X86" = "true" ]; then

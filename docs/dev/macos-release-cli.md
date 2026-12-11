@@ -30,6 +30,45 @@ The CLI's signing job runs only from `main` of `strands-agents/box`, after a rev
 `macos-signing` request. Box Core's signing job asks for its own approval in the same run.
 A dry run that does not sign inspects the unsigned archive.
 
+## Release the Apple silicon installer
+
+A standard signed run builds `box-cli-<tag>-aarch64-apple-darwin.pkg` from the same signed
+executables, release metadata, and resources as the CLI archive. The signing service must authorize
+the Box team to use a Developer ID Installer certificate. The workflow checks the installer signer
+and compares the package contents before and after signing. It submits the signed installer to
+Apple, attaches the accepted notarization ticket, and records the final checksum.
+
+Before building a signed installer, configure the release-owner reviewer on `macos-signing` as
+described in [Configure access](macos-release.md#configure-access). The installer build checks
+that the environment has at least one required reviewer. The repository administrator selects
+the release owner. Both products use this environment when signing from `main`.
+
+A separate macOS runner validates the ticket, checks Gatekeeper's install decision, installs the
+package, and compares the installed files with the signed archive. It runs the installed CLI to
+create a profile and start a sandbox. A signed dry run retains the installer as a downloadable
+workflow artifact for 30 days. Signing approval allows this download before publication approval.
+Publication includes it alongside the archives in `SHA256SUMS.txt` and the release attestations.
+
+To qualify offline installation under a specific Jamf policy, use a fresh Apple silicon Mac with
+that policy. On a second machine, download the installer and `SHA256SUMS.txt` from the same
+release, or take both from the signed dry run's `box-release-bundle` artifact.
+Transfer them to the test Mac and preserve the download's quarantine attribute. Disconnect the Mac
+before its first assessment, install, or launch of this version. In the download directory, set
+`tag` to the release tag and run:
+
+```sh
+pkg="box-cli-${tag}-aarch64-apple-darwin.pkg"
+awk -v name="$pkg" '$2 == name' SHA256SUMS.txt > installer.sha256 &&
+  test -s installer.sha256 && shasum -a 256 -c installer.sha256 &&
+  pkgutil --check-signature "$pkg" &&
+  spctl --assess --type install --verbose=2 "$pkg" &&
+  sudo installer -pkg "$pkg" -target / &&
+  /Library/Strands/Box/cli/box --version
+```
+
+Record the first failing command and its output. Jamf can enforce additional local rules.
+See [Install for all users on a Mac](../cli/install.md#install-for-all-users-on-a-mac) for the installation path.
+
 ## Build experimental native filesystem policy packages
 
 Set `native_filesystem_policy=true` in `Release Box` with `dry_run=true` to compile native
@@ -107,7 +146,7 @@ repository's `crates/`, so `core_commit` is the release commit. Packaging stops 
 when Box Core and its helpers come from different sources, and the release stops before it packages
 or publishes.
 
-`SHA256SUMS.txt` holds the checksum of each archive of both products. In `strands-agents/box`,
+`SHA256SUMS.txt` lists checksums for the CLI installer and the archives of both products. In `strands-agents/box`,
 `box-<tag>-<triple>.tar.gz` names a Box Core archive, so `install.sh` takes only the `box-cli-`
 name there. From another repository, it also takes an older `box-v<version>-<triple>.tar.gz` name
 when `SHA256SUMS.txt` lists only that. The installer checks signatures and notarization, keeps the
@@ -122,10 +161,9 @@ a folder named `Box` is also a problem. In such a folder, `codesign --verify` re
 `Info.plist` of `box` is invalid, and macOS stops `box` when it starts. A folder with a
 different name, for example `box-cli-v0.3.0-preview.1`, does not have this problem.
 
-Apple cannot staple a notarization ticket to a bare program. A browser gives a downloaded copy the
-quarantine attribute. The first time that macOS checks such a copy, it gets the ticket from Apple
-online. If the Mac has no network connection at that time, macOS does not start the program. A copy
-that `curl` downloads does not get the quarantine attribute, so macOS does not check it.
+The archive contains bare programs. If Gatekeeper checks a quarantined program on first launch,
+it can need network access to retrieve Apple's ticket. For a Mac that must verify an
+installer offline, use the [signed installer](#release-the-apple-silicon-installer).
 
 ### Signed experimental native package
 
@@ -186,8 +224,8 @@ shares Box Core's identity.
 ## What a signed run does
 
 1. `Release Box` runs Box Core's tests (`rust-test-lint.yml`) and the CLI's tests
-   (`cli-test.yml`) on the release commit. `CLI release`, and so its `sign-macos`, starts only
-   after both pass.
+   (`cli-test.yml`) on the release commit. The installer tools and their upgrade tests come from
+   the commit that started the workflow. Signing starts after both test workflows pass.
 2. `build` compiles the three programs for `aarch64-apple-darwin` and packs them with `resources/`
    and `release.json`. It packs with `COPYFILE_DISABLE=1`, so macOS `tar` adds no `._` file for an
    extended attribute. `build` has no AWS credentials.
@@ -199,16 +237,17 @@ shares Box Core's identity.
    stops the run before any signing request. For an ordinary package, it sends the three programs
    to the signing service in one request and checks each signature. It submits the programs to Apple, waits for `Accepted`,
    and checks the ticket of each program. Last, it packs the signed programs with the unchanged
-   `resources/` and `release.json`, under the name of the build's archive.
+   `resources/` and `release.json`, under the name of the build's archive. The same files go into
+   the [signed installer](#release-the-apple-silicon-installer).
 4. `verify-macos` has no AWS credentials. It unpacks the package into `box-package`, and checks
-   each signature and ticket again. It creates a profile from the `claude` starter, which reads the
+   each signature and ticket again. For a standard release it installs the `.pkg`, checks its files
+   against the archive, and uses the installed CLI for the following checks. It creates a profile from the `claude` starter, which reads the
    shipped packs. Then it runs a box with the signed `box` and the probe profile in
    `test-corpus/profiles/probe`. `crates/cli/app/tests/engine.rs` uses the same profile, so a
    change to that profile also changes this check.
 5. `bundle` puts the signed archive in place of the unsigned one, and checks that its SHA-256 hash
-   is the one that `sign-macos` recorded. So the release publishes only the archive that
-   `sign-macos` signed. A real release stops if `sign-macos` or `verify-macos` fails.
-6. `Release Box` writes one `SHA256SUMS.txt` for Box Core's and the CLI's archives and checks the
+   is the one that `sign-macos` recorded. It also checks the final installer hash before bundling it. A real release stops if `sign-macos` or `verify-macos` fails.
+6. `Release Box` writes one `SHA256SUMS.txt` for both products' archives and the CLI installer and checks the
    asset set. It takes the CLI bundle only when the bundle holds the signed package, or for a dry
    run without `sign_macos=true`.
 
