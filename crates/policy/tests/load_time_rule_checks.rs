@@ -1,4 +1,5 @@
-//! A rule whose only action is reserved, two rules with one `@id`, an unknown annotation, a cap
+//! A rule whose only action is reserved, two rules with one `@id`, an unknown or repeated
+//! annotation, a cap
 //! written as a permit beside a broader permit, or a read of the input across action families
 //! refuses the load.
 
@@ -337,6 +338,137 @@ fn every_staged_load_path_refuses_an_unknown_annotation_on_a_rule_that_waits_for
         }
         Err(other) => panic!("expected an unknown-annotation refusal, got {other}"),
         Ok(_) => panic!("a rule with an unknown annotation must refuse the staged load"),
+    }
+}
+
+const REPEATED_DESCRIPTION: &str = r#"permit(principal, action, resource);
+    @id("no-secrets")
+    @description("first message")
+    @description("second message")
+    forbid(principal, action == Box::Action::"fs:read", resource);"#;
+
+const REPEATED_ID: &str = r#"permit(principal, action, resource);
+    @id("first-id")
+    @id("second-id")
+    @description("Secrets stay unread.")
+    forbid(principal, action == Box::Action::"fs:read", resource);"#;
+
+fn repeated_annotation_refusal(result: Result<(), PolicyError>) -> String {
+    match result {
+        Err(PolicyError::RepeatedAnnotation(reason)) => reason,
+        Err(other) => panic!("expected a repeated-annotation refusal, got {other}"),
+        Ok(()) => panic!("a rule with a repeated annotation must refuse the load"),
+    }
+}
+
+#[test]
+fn a_repeated_id_or_description_is_refused_and_the_refusal_names_the_rule_and_both_values() {
+    let cases = [
+        (
+            REPEATED_DESCRIPTION,
+            "rule @id(\"no-secrets\") (rule 2) carries `@description` 2 times (\"first message\", \
+             \"second message\")",
+            Some("no-secrets"),
+        ),
+        (
+            REPEATED_ID,
+            "rule 2 carries `@id` 2 times (\"first-id\", \"second-id\")",
+            None,
+        ),
+    ];
+    let help = "a rule carries `@id` and `@description` at most once each, so keep one";
+    for (text, message, id) in cases {
+        let expected = format!("{message}; {help}");
+        assert_eq!(repeated_annotation_refusal(validate(text)), expected);
+        assert_eq!(
+            repeated_annotation_refusal(open(text).map(|_| ())),
+            expected
+        );
+        assert_eq!(
+            PolicyError::RepeatedAnnotation(expected.clone()).to_string(),
+            format!("policy repeats an annotation on one rule: {expected}")
+        );
+
+        let check = PolicyEngine::check(&Operator::unanchored(), &[source(text)], true);
+        let [finding] = check.errors() else {
+            panic!("expected one finding, got {:?}", check.errors());
+        };
+        assert_eq!(finding.message(), message);
+        assert_eq!(finding.help(), Some(help));
+        let rule = &finding.rules()[0];
+        assert_eq!((rule.position(), rule.id()), (2, id));
+    }
+
+    assert_eq!(
+        repeated_annotation_refusal(validate(
+            r#"@id("a") @id("b") @description("x") @description("y")
+               permit(principal, action == Box::Action::"fs:read", resource);"#,
+        )),
+        format!(
+            "rule 1 carries `@id` 2 times (\"a\", \"b\") and `@description` 2 times (\"x\", \
+             \"y\"); {help}"
+        )
+    );
+}
+
+#[test]
+fn a_repeated_id_is_refused_before_another_refusal_names_the_rule_by_its_first_id() {
+    // Without the repeated-annotation pass, the `::error` refusal names this rule `first-id`
+    // and a decision names it `second-id`.
+    let text = r#"permit(principal, action == Box::Action::"fs:read", resource);
+        @id("first-id") @id("second-id")
+        forbid(principal, action == Box::Action::"shell:exec", resource)
+        when temporal { formerly within 60s ( Box::Action::"mcp:call"::error{ input.server: "alpha" } ) };"#;
+    assert_eq!(
+        repeated_annotation_refusal(validate(text)),
+        "rule 2 carries `@id` 2 times (\"first-id\", \"second-id\"); a rule carries `@id` and \
+         `@description` at most once each, so keep one"
+    );
+}
+
+#[test]
+fn a_repeated_id_cannot_hide_a_shared_id_from_the_shared_id_check() {
+    let text = r#"@id("first-id") permit(principal, action == Box::Action::"shell:exec", resource);
+        @id("first-id") @id("second-id")
+        forbid(principal, action == Box::Action::"fs:read", resource);"#;
+    assert_eq!(
+        repeated_annotation_refusal(open(text).map(|_| ())),
+        "rule 2 carries `@id` 2 times (\"first-id\", \"second-id\"); a rule carries `@id` and \
+         `@description` at most once each, so keep one"
+    );
+}
+
+#[test]
+fn every_staged_load_path_refuses_a_repeated_annotation_on_a_rule_that_waits_for_a_tool_schema() {
+    let waiting = r#"permit(principal, action == Box::Action::"shell:exec", resource);
+        @id("alpha_read") @description("one") @description("two")
+        forbid(principal, action == alpha::Action::"read", resource);"#;
+    let expected = "rule @id(\"alpha_read\") (rule 2) carries `@description` 2 times (\"one\", \
+                    \"two\"); a rule carries `@id` and `@description` at most once each, so keep \
+                    one";
+    assert_eq!(
+        repeated_annotation_refusal(PolicyEngine::validate_staged(&[source(waiting)])),
+        expected
+    );
+    let check = PolicyEngine::check(&Operator::unanchored(), &[source(waiting)], false);
+    let [finding] = check.errors() else {
+        panic!("expected one finding, got {:?}", check.errors());
+    };
+    assert_eq!(
+        finding.message(),
+        "rule @id(\"alpha_read\") (rule 2) carries `@description` 2 times (\"one\", \"two\")"
+    );
+    let history = tempfile::tempdir().expect("history directory");
+    match PolicyEngine::open_staged(
+        &Operator::unanchored(),
+        vec![source(waiting)],
+        &history.path().join("dogwood.redb"),
+    ) {
+        Err(PolicyStagingError::Policy(PolicyError::RepeatedAnnotation(reason))) => {
+            assert_eq!(reason, expected);
+        }
+        Err(other) => panic!("expected a repeated-annotation refusal, got {other}"),
+        Ok(_) => panic!("a rule with a repeated annotation must refuse the staged load"),
     }
 }
 

@@ -216,6 +216,14 @@ fn line_and_column(source: &str, offset: usize) -> (usize, usize) {
 
 /// The `@id` annotation of a rule rendered as Dogwood source.
 pub(crate) fn annotated_id(rendered: &str) -> Option<String> {
+    annotations(rendered)
+        .into_iter()
+        .find_map(|(name, value)| (name == "id").then_some(value).flatten())
+}
+
+/// The annotations of a rule rendered as Dogwood source, in order, each name with its value.
+pub(crate) fn annotations(rendered: &str) -> Vec<(String, Option<String>)> {
+    let mut found = Vec::new();
     let mut rest = rendered.trim_start();
     while let Some(annotation) = rest.strip_prefix('@') {
         let name_end = annotation
@@ -224,13 +232,14 @@ pub(crate) fn annotated_id(rendered: &str) -> Option<String> {
         let name = &annotation[..name_end];
         let after_name = annotation[name_end..].trim_start();
         let Some(argument) = after_name.strip_prefix('(') else {
+            found.push((name.to_string(), None));
             rest = after_name;
             continue;
         };
         let argument = argument.trim_start();
         let mut characters = argument.char_indices();
         if characters.next().map(|(_, character)| character) != Some('"') {
-            return None;
+            return found;
         }
         let mut value = String::new();
         let mut end = None;
@@ -240,19 +249,21 @@ pub(crate) fn annotated_id(rendered: &str) -> Option<String> {
                     end = Some(index);
                     break;
                 }
-                '\\' => value.push(characters.next()?.1),
+                '\\' => match characters.next() {
+                    Some((_, escaped)) => value.push(escaped),
+                    None => return found,
+                },
                 other => value.push(other),
             }
         }
-        if name == "id" {
-            return Some(value);
-        }
-        rest = argument[end? + 1..]
-            .trim_start()
-            .strip_prefix(')')?
-            .trim_start();
+        found.push((name.to_string(), Some(value)));
+        let Some(after) = end.and_then(|end| argument[end + 1..].trim_start().strip_prefix(')'))
+        else {
+            return found;
+        };
+        rest = after.trim_start();
     }
-    None
+    found
 }
 
 /// A refusal, as the `PolicyError` that `open` returns and as the findings behind it.
