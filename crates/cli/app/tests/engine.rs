@@ -1438,6 +1438,25 @@ fn a_run_that_is_killed_has_its_reports_queued_under_its_own_run_when_the_profil
 }
 
 #[test]
+fn a_blocked_report_that_another_box_left_is_not_announced_as_this_runs() {
+    let scene = Scene::new();
+    let temporary = feedback_probe(&scene);
+    // An earlier box of the profile left a report that says its agent was blocked.
+    let folder = feedback_folder(&temporary, &scene.runs().remove(0));
+    std::fs::create_dir(&folder).expect("a folder");
+    let report = FEEDBACK_REPORT.replace("workaround", "no");
+    std::fs::write(folder.join("blocked.json"), report).expect("a file");
+    let output = scene
+        .command(&scene.workspace(), "reporter", &["-c", "true"])
+        .output()
+        .expect("box runs");
+    succeeded(&output);
+    assert_eq!(feedback_drafts(&scene).len(), 1, "the report is queued");
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(!said.contains("Box blocked your agent"), "{said}");
+}
+
+#[test]
 fn a_folder_that_an_agent_names_for_a_box_that_is_not_its_profiles_is_left_alone() {
     let scene = Scene::new();
     let temporary = feedback_probe(&scene);

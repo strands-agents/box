@@ -798,8 +798,11 @@ impl Launcher {
             }
         }
         let waiting = drafts(&queue).unwrap_or_default();
+        // A report that another box left is not this run's agent being blocked.
         let blocked = waiting.iter().any(|draft| {
-            !before.contains(&draft.path) && text(&draft.value["report"], "unblocked") == "no"
+            !before.contains(&draft.path)
+                && text(&draft.value["run"], "box_id") == box_id
+                && text(&draft.value["report"], "unblocked") == "no"
         });
         if blocked {
             eprintln!(
