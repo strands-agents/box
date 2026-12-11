@@ -393,7 +393,7 @@ instead. With `always`, a plain `git ls-remote` works.
 | No process in a box can read a real `env://` or `aws://` secret | A secret an operator writes into an `env` table |
 | A secret goes only to its route's destinations | A credential file a filesystem grant exposes, such as `~/.aws/credentials`. See [containment](./containment.md) |
 | A secret goes only over TLS, except to `host.box.internal` | Keeping one route from one process in the box. Every process gets every route. |
-| A copy of an `env://` secret in a response is redacted | A server that returns the secret in a form the scrub can't match, for example re-encoded, or inside a [WebSocket](./egress.md#websocket) message after its `101`. When two forms of a `basic_auth` credential overlap in a response, part of one can pass. |
+| A copy of an `env://` secret in a response is redacted | A server that returns the secret in a form the scrub can't match, for example re-encoded, or inside a [WebSocket](./egress.md#websocket) message after its `101`. When two forms of a `basic_auth` credential overlap in a response, part of one can pass, and a password that is part of the text `[REDACTED]`, or a user name when the password is empty, is also replaced inside the markers the scrub wrote, which reveals it. |
 | A request goes out only if policy permits it | What a permitted request does with the credential at the server |
 
 ## Failures
