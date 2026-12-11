@@ -384,3 +384,36 @@ mod box_home_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod expand_home_tests {
+    use super::*;
+
+    /// **`expand_home` reads only a leading `~` component as the home**: `~` and `~/x` land
+    /// under it, `~//x` stays as written so the profile check refuses it, and every other
+    /// spelling, such as `~user`, `$HOME`, or a `~` later in the path, is left alone.
+    #[test]
+    fn only_a_leading_tilde_component_names_the_home() {
+        let home = Path::new("/home/dir");
+        for (input, expected) in [
+            ("~", "/home/dir"),
+            ("~/", "/home/dir"),
+            ("~/path", "/home/dir/path"),
+            ("~/a/b", "/home/dir/a/b"),
+            ("~//etc", "~//etc"),
+            ("~///etc", "~///etc"),
+            ("~something/path", "~something/path"),
+            ("~something", "~something"),
+            ("whatever/~/path", "whatever/~/path"),
+            ("$HOME/path", "$HOME/path"),
+            ("/abs", "/abs"),
+            ("rel", "rel"),
+        ] {
+            assert_eq!(
+                expand_home(home, Path::new(input)),
+                PathBuf::from(expected),
+                "{input}"
+            );
+        }
+    }
+}
