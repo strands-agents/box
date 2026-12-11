@@ -176,7 +176,7 @@ fn a_descriptor_dropped_without_close_records_once() {
             .expect("the held write opens");
         drop(shell);
         // The dropped Shell closes the descriptor; its drain then ends and records.
-        kernel.record_closed_writes().await;
+        kernel.settle().await;
         assert!(project.path().join("held.txt").is_file());
         let mut shell = shell_on(&backend, adapter(policy, None));
         assert_allowed(&shell.run("printf y > /work/b.txt").await, "the next write");
@@ -273,7 +273,7 @@ fn a_write_only_open_that_empties_a_shell_file_counts() {
             .await
             .expect("the write-only open");
         shell.proc.close(fd);
-        kernel.record_closed_writes().await;
+        kernel.settle().await;
         assert_budget_refused(&shell.run("printf w > /tmp/d.txt").await, "the next write");
     });
 }

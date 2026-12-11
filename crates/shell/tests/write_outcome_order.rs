@@ -114,7 +114,7 @@ fn waiting_for_closed_writes_returns_after_they_record() {
     support::run(async {
         let out = shell.run("printf x > /tmp/a").await;
         assert_eq!(out.status, 0, "{}", out.stderr);
-        kernel.record_closed_writes().await;
+        kernel.settle().await;
         let events = events.lock().unwrap().clone();
         assert!(
             events.contains(&Event::WriteRecorded(

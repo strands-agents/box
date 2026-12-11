@@ -1523,7 +1523,7 @@ fn ghosts(scripts: &[&str]) -> (Vec<strands_shell::Output>, Vec<String>) {
         let mut outputs = Vec::new();
         for script in scripts {
             outputs.push(shell.run(script).await);
-            kernel.settle();
+            kernel.settle().await;
         }
         outputs
     });

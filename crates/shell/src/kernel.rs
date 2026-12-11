@@ -486,12 +486,6 @@ impl ShellKernel {
             let _ = recorded.send(true);
         });
     }
-
-    /// Wait until each write on this kernel's filesystem whose descriptors have all closed has
-    /// recorded its outcome.
-    pub async fn record_closed_writes(&self) {
-        self.backend.writes.closed_recorded().await;
-    }
 }
 
 #[async_trait::async_trait]
@@ -1055,8 +1049,9 @@ impl ShellKernel {
 }
 
 impl ShellKernel {
-    /// Record each fallback stage decided in this Call that never ran as indeterminate.
-    pub fn settle(&self) {
+    /// End a Call: record each fallback stage that never ran as indeterminate, then wait until
+    /// each closed write on this kernel's filesystem has recorded its outcome.
+    pub async fn settle(&self) {
         let unrun = std::mem::take(
             &mut *self
                 .decided
@@ -1066,6 +1061,7 @@ impl ShellKernel {
         for (_, decided) in unrun {
             decided.drop_unrun();
         }
+        self.backend.writes.closed_recorded().await;
     }
 
     /// The latest decision a pre-start check made for this command, when one is held.

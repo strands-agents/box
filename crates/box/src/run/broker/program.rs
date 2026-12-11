@@ -195,8 +195,7 @@ impl Program {
             }
         }
         let output = self.shell.run(command).await;
-        self.kernel.settle();
-        self.kernel.record_closed_writes().await;
+        self.kernel.settle().await;
         Self::forward(&self.stdout, output.stdout).await;
         Self::forward(&self.stderr, output.stderr).await;
         CallOutcome {
