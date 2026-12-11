@@ -193,6 +193,7 @@ Example output:
 | 10,000 calls that Box answers, such as file operations and `fetch()` | `RuntimeError`, which the script cannot catch |
 | 180 seconds of sleep in total | `TimeoutError`, at once, from the sleep that would pass it |
 | 128 MiB in one allocation | `MemoryError`, which the script cannot catch |
+| 128 MiB in one file that a script reads, with `Path.read_text()`, `Path.read_bytes()`, or a read on a handle from `open()` | `MemoryError`, which the script can catch |
 | 1 MiB from one `os.urandom()` | `ValueError` |
 | 1 MiB in one `fetch()` response body | `OSError` |
 
