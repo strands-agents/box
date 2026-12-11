@@ -21,6 +21,7 @@ use crate::fallback::{self, Commands, ScriptRunner};
 use crate::host::{self, Mounts};
 use crate::program::{HostPrograms, HostSpawner};
 use crate::resolve;
+use crate::writes::{Ordered, Writer, Writes};
 use crate::{Network, memory};
 
 /// Whether an operation acts on a symlink's target or on the link itself.
@@ -36,6 +37,8 @@ pub struct Filesystem {
     mounts: Mounts,
     /// Advanced by each effect that changes what a path names.
     generation: tokio::sync::Mutex<u64>,
+    /// Write descriptors whose outcome is recorded when they close, across every Call's kernel.
+    writes: Arc<Writes>,
 }
 
 impl Filesystem {
@@ -56,6 +59,7 @@ impl Filesystem {
             memory: VfsKernel::new(vfs, Vec::new()),
             mounts,
             generation: tokio::sync::Mutex::new(0),
+            writes: Arc::new(Writes::default()),
         })
     }
 
@@ -101,9 +105,13 @@ impl ShellKernel {
     /// With no [`Network`] every request is refused, with no program every host binary is refused,
     /// and with no script runner `python` is not found.
     pub fn over(filesystem: Arc<Filesystem>, interceptor: Arc<dyn EffectInterceptor>) -> Self {
+        let writes = Arc::clone(&filesystem.writes);
         Self {
             backend: filesystem,
-            interceptor,
+            interceptor: Arc::new(Ordered {
+                inner: interceptor,
+                writes,
+            }),
             network: None,
             commands: Commands::default(),
             running: StdMutex::new(Vec::new()),
@@ -289,7 +297,7 @@ impl ShellKernel {
         proc: &mut Process,
         path: &Resolved,
         flags: OpenFlags,
-    ) -> io::Result<Fd> {
+    ) -> io::Result<(Fd, Option<Writer>)> {
         let mut generation = self.guard(path).await?;
         let result = if self.backend.mounts.serves(&path.path) {
             match self.backend.mounts.resolve_host(&path.path) {
@@ -432,10 +440,57 @@ impl Drop for Permit {
     }
 }
 
-fn open_outcome(opened: &io::Result<Fd>) -> EffectResult {
-    match opened {
-        Ok(_) => EffectResult::DescriptorIssued,
-        Err(error) => EffectResult::Failed(error.kind()),
+impl ShellKernel {
+    /// Record an open's outcome: a failure now, a descriptor the Shell serves itself as issued,
+    /// and a write this kernel drains when its last copy closes.
+    async fn record_open(
+        &self,
+        permit: Permit,
+        opened: io::Result<(Fd, Option<Writer>)>,
+    ) -> io::Result<Fd> {
+        match opened {
+            Err(error) => {
+                permit.record(EffectResult::Failed(error.kind())).await?;
+                Err(error)
+            }
+            Ok((fd, None)) => {
+                permit.record(EffectResult::DescriptorIssued).await?;
+                Ok(fd)
+            }
+            Ok((fd, Some(writer))) => {
+                self.record_on_close(writer, permit);
+                Ok(fd)
+            }
+        }
+    }
+
+    /// Drain `writer`, then record `completed` when its content changed and every byte landed,
+    /// `descriptor_issued` when it changed no content, as a `touch` that creates a file, or
+    /// `indeterminate` when the drain stopped partway, since some bytes may have landed.
+    fn record_on_close(&self, writer: Writer, permit: Permit) {
+        let Writer {
+            drain,
+            sender,
+            truncated,
+        } = writer;
+        let recorded = self.backend.writes.track(sender);
+        tokio::task::spawn_local(async move {
+            let result = match drain.await {
+                Ok(0) if !truncated => EffectResult::DescriptorIssued,
+                Ok(_) => EffectResult::Completed,
+                Err(_) => EffectResult::Indeterminate,
+            };
+            if let Err(error) = permit.record(result).await {
+                diagnostics::diag!(P0301, "recording a write outcome failed: {error}");
+            }
+            let _ = recorded.send(true);
+        });
+    }
+
+    /// Wait until each write on this kernel's filesystem whose descriptors have all closed has
+    /// recorded its outcome.
+    pub async fn record_closed_writes(&self) {
+        self.backend.writes.closed_recorded().await;
     }
 }
 
@@ -464,10 +519,13 @@ impl Kernel for ShellKernel {
                 })
                 .await?;
             let opened = self.open_effect(proc, &resolved, flags).await;
-            let result = open_outcome(&opened);
-            read_permit.record(result).await?;
-            write_permit.record(result).await?;
-            return opened;
+            read_permit
+                .record(match &opened {
+                    Ok(_) => EffectResult::DescriptorIssued,
+                    Err(error) => EffectResult::Failed(error.kind()),
+                })
+                .await?;
+            return self.record_open(write_permit, opened).await;
         }
         let operation = if writes {
             write_operation
@@ -476,8 +534,7 @@ impl Kernel for ShellKernel {
         };
         let (resolved, permit) = self.admit_path(proc, path, Follow::Yes, operation).await?;
         let opened = self.open_effect(proc, &resolved, flags).await;
-        permit.record(open_outcome(&opened)).await?;
-        opened
+        self.record_open(permit, opened).await
     }
 
     async fn list_dir(&self, proc: &Process, path: &str) -> io::Result<Vec<DirEntry>> {

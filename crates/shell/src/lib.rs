@@ -21,6 +21,7 @@ mod memory;
 mod network;
 mod program;
 mod resolve;
+mod writes;
 
 pub use effect::{
     EffectAttempt, EffectInterceptor, EffectOutcome, EffectPermit, EffectResult, FsOperation,

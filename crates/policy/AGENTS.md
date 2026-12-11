@@ -50,6 +50,13 @@ before changing persistence; code and tests own its current commit and recovery 
 - Deny unmapped Monty calls, environment reads, and recursive mkdir until the vocabulary can bound
   them. The admitted clock calls remain unrecorded. Do not copy upstream `monty-dogwood`'s ungated
   fallback for an unmapped call.
+- A Shell write records its outcome when its last descriptor closes. The Shell kernel waits for
+  each closed writer to record before each decision it presents, including the start of a
+  `python` or host program, and before a Call replies. The writers belong to the Program's
+  filesystem, so a later Call's kernel also waits for a descriptor an earlier Call left open. It
+  does not order an HTTP request, which the gateway decides; such a decision can run before the
+  outcome lands. A `<>` open in the Shell's own filesystem is served upstream and records
+  `descriptor_issued` only. See `tests/temporal_shell_write_outcomes_e2e.rs`.
 - Shell HTTP is governed through Box's gateway, not this crate's Shell adapter. Adding egress
   decisions to that adapter would duplicate the network authority.
 - One common schema type per grammar action caused quadratic load time in measured Dogwood builds.

@@ -8,6 +8,8 @@ use strands_shell::os::{Fd, FdKind, Kernel as _, OpenFlags, Process};
 use strands_shell::vfs::{InodeData, LASH_GID, LASH_UID, Vfs};
 use strands_shell::vfs_kernel::VfsKernel;
 
+use crate::writes::Writer;
+
 /// The channel depth of one writer, in chunks.
 const WRITER_DEPTH: usize = 16;
 
@@ -36,16 +38,16 @@ pub(super) async fn open(
     proc: &mut Process,
     abs: &str,
     flags: OpenFlags,
-) -> io::Result<Fd> {
+) -> io::Result<(Fd, Option<Writer>)> {
     if !flags.write || flags.read {
-        return memory.open(proc, abs, flags).await;
+        return Ok((memory.open(proc, abs, flags).await?, None));
     }
     let mut vfs = memory.vfs.lock().await;
     let ino = match vfs.resolve(abs, true) {
         Ok(ino) => {
             if !matches!(vfs.get(ino)?.data, InodeData::File(_)) {
                 drop(vfs);
-                return memory.open(proc, abs, flags).await;
+                return Ok((memory.open(proc, abs, flags).await?, None));
             }
             if !vfs.check_permission(ino, LASH_UID, LASH_GID, 2) {
                 return Err(permission_denied());
@@ -72,31 +74,47 @@ pub(super) async fn open(
     }
     drop(vfs);
     let (tx, rx) = strands_shell::os::pipe(WRITER_DEPTH);
+    let sender = tx.downgrade();
     let failed = Arc::new(AtomicBool::new(false));
     let fd = proc.alloc_fd(FdKind::ChannelWriter {
         tx,
         error_flag: Some(Arc::clone(&failed)),
     })?;
-    tokio::task::spawn_local(drain(
+    let drain = Box::pin(drain(
         Arc::clone(&memory.vfs),
         ino,
         rx,
         failed,
         flags.append,
     ));
-    Ok(fd)
+    let truncated = !flags.append;
+    Ok((
+        fd,
+        Some(Writer {
+            drain,
+            sender,
+            truncated,
+        }),
+    ))
+}
+
+/// The error a drain ends with when its file is gone or no longer a file.
+fn file_gone() -> io::Error {
+    io::Error::new(io::ErrorKind::NotFound, "the file being written is gone")
 }
 
 /// Write each chunk as it arrives at this writer's own position, or at the end for an append,
-/// keeping the prefix that fits under the cap.
+/// keeping the prefix that fits under the cap, and end with the bytes written, or the error that
+/// stopped the write partway.
 async fn drain(
     vfs: Arc<tokio::sync::Mutex<Vfs>>,
     ino: strands_shell::vfs::Ino,
     mut rx: tokio::sync::mpsc::Receiver<bytes::Bytes>,
     failed: Arc<AtomicBool>,
     append: bool,
-) {
+) -> io::Result<u64> {
     let mut position = 0;
+    let mut written = 0_u64;
     while let Some(chunk) = rx.recv().await {
         let mut vfs = match vfs.try_lock() {
             Ok(vfs) => vfs,
@@ -105,11 +123,11 @@ async fn drain(
         let cap = vfs.max_file_size;
         let Ok(inode) = vfs.get_mut(ino) else {
             failed.store(true, Ordering::Relaxed);
-            return;
+            return Err(file_gone());
         };
         let InodeData::File(data) = &mut inode.data else {
             failed.store(true, Ordering::Relaxed);
-            return;
+            return Err(file_gone());
         };
         if append {
             position = data.len();
@@ -129,10 +147,12 @@ async fn drain(
             data.extend_from_slice(&chunk[overlap - position..fits]);
             inode.mtime = std::time::SystemTime::now();
             position = end;
+            written += fits as u64;
         }
         if fits < chunk.len() {
             failed.store(true, Ordering::Relaxed);
-            return;
+            return Err(io::Error::other("file size limit exceeded"));
         }
     }
+    Ok(written)
 }

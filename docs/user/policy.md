@@ -170,9 +170,15 @@ strands-shell: tee: policy denied this operation on '~/project/notes.md' [policy
 - The rule counts `fs:write::response` events with result `completed`, which the box records when a
   content write finishes. A refused write does not count, and a write still in flight does not count
   yet, so a burst of writes started together can exceed the budget by the size of the burst.
-- In the Shell, a redirect, `tee`, or `cp` records `descriptor_issued` when it opens the file, not
-  `completed`, so this rule doesn't count it. Only a time change from `touch` records `completed`.
-  A Python `open(path, "w")` empties the file and isn't counted either; each write on its handle is.
+- Each surface records a content write differently:
+  - In the Shell, a redirect, `tee`, or `cp` records `completed` once when the file is closed, so
+    each one counts once. A write that fails partway records `indeterminate` and doesn't count.
+  - In Python, `Path.write_text()` and `Path.write_bytes()` record `completed` when they return. An
+    `open(path, "w")` empties the file and records `descriptor_issued`, so it isn't counted; each
+    write on its handle is.
+  - A program the box runs in its sandbox, such as a native `tee` or `cp`, isn't counted. Box sees
+    it open the file but not finish writing.
+
   [What a temporal rule observes](policy/actions.md#what-a-temporal-rule-observes) has the rule.
 - A `touch` changes a file's times as a `write_content` write, so it counts toward the budget. Only
   a plain `touch` that creates a file doesn't count; with `-d`, `-t`, or `-r` it then sets the new

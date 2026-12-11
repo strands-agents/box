@@ -486,9 +486,9 @@ fn denying_a_direct_api_read_fails_it_closed() {
     assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
 }
 
-/// An open reports a descriptor, never a completed transfer.
+/// A read open reports a descriptor, and a write reports completed once its descriptor closes.
 #[test]
-fn an_open_reports_a_descriptor_not_a_transfer() {
+fn a_read_open_reports_a_descriptor_and_a_write_reports_completed_on_close() {
     let outcomes = Arc::new(Mutex::new(Vec::new()));
     let interceptor = Arc::new(Recorder {
         attempted: Mutex::new(Vec::new()),
@@ -519,12 +519,21 @@ fn an_open_reports_a_descriptor_not_a_transfer() {
         "opens must report an outcome: {recorded:?}"
     );
     for (effect, result) in opens {
-        assert_eq!(
-            *result,
-            EffectResult::DescriptorIssued,
-            "{effect} must report DescriptorIssued, not a transfer"
-        );
+        let expected = if effect.starts_with("write(") {
+            EffectResult::Completed
+        } else {
+            EffectResult::DescriptorIssued
+        };
+        assert_eq!(*result, expected, "{effect}: {recorded:?}");
     }
+    assert_eq!(
+        recorded
+            .iter()
+            .filter(|(effect, _)| effect.starts_with("write("))
+            .count(),
+        1,
+        "one write descriptor reports one outcome: {recorded:?}"
+    );
 
     // A one-shot operation, by contrast, completes within its call.
     let one_shot = recorded
