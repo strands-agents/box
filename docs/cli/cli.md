@@ -622,7 +622,8 @@ that cannot read `BOX_FEEDBACK_DIR` itself. The run's folder is the one whose na
 the box ID that `box run` printed. Another folder there belongs to another box of the profile:
 one that is running, or one that `box` could not end, as when it is killed outright. A run reads
 no folder but its own, so reports in a folder that was left are queued only when that box runs
-again, with `box run <profile> --box-id <box ID>`.
+again, with `box run <profile> --box-id <box ID>`. [`box profile clean`](#box-profile-clean)
+removes the box, and after it nothing queues those reports or removes the folder.
 
 ```json
 {"kind": "tool_differs", "unblocked": "workaround", "title": "Box curl rejects --retry",

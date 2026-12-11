@@ -56,7 +56,7 @@ folder: a run that fails before its box starts has no `box.toml` left to find th
 
 A run reads no folder but its own. A run that `box` cannot end leaves its folder: `box` was
 killed with SIGKILL or crashed, or the machine went down. A run that is interrupted, with SIGINT,
-SIGTERM, or SIGHUP, ends as any other and leaves nothing. The reports in a folder that was left
+SIGTERM, or SIGHUP, ends as any other and leaves nothing, with the two exceptions below. The reports in a folder that was left
 are queued only when the same box runs again. Its folder has the same name, so `feedback_start`
 takes what is there before the agent starts, under the project that the box was last in. `box
 run --box-id` can move a box to another project, and `Launch::moved` holds the one before.
@@ -65,6 +65,23 @@ Known limits:
 
 - The reports of a run that `box` could not end wait until that box runs again. If it never
   does, they stay in the agent's temporary folder, and `box` does not remove the folder.
+- `box profile clean` removes the box. `box run --box-id` for it is then refused, so the reports
+  in a folder that the box left can no longer be queued, and nothing removes the folder.
+- Box Core restores a signal's default action once it has stopped the workload, so a second
+  SIGTERM or SIGHUP that arrives while `box` is ending the run kills `box` before
+  `feedback_notice` runs. In a run with no terminal of its own, a second signal 20 ms after the
+  first did that. One 10 ms after was still handled, and by 30 ms `box` had ended.
+- `feedback_notice` prints the line about drafts older than 7 days before it takes the reports.
+  When the run's terminal has gone away, that line cannot be written, `box` stops there, and
+  the folder is left. With no such line, a run whose terminal goes away is collected.
+- A box that runs again first takes what it left. A take that fails does not say how many drafts
+  it queued, so the run then queues no new draft, and its reports wait in its folder.
+- A run takes its own folder after it has given up its box, and it does not hold the box while
+  it does. `box run --box-id` for the same box that starts in that instant can have its new,
+  empty folder removed, or a report that its agent has already drafted taken under the project
+  of the run that is ending. `box` does not hold the box there: the telemetry sender shares the
+  box's lock and can still have it when the run ends, and a run that skipped its folder for that
+  reason would leave its reports for a `--box-id` run.
 - The temporary folder is the agent's, so the agent of one run can write into the folder of
   another run of its profile, and that report is listed under the other run.
 

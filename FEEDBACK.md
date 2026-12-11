@@ -19,8 +19,12 @@ report in full before it leaves your machine.
   new access, and it cannot send anything.
 - A run that `box` cannot end leaves its folder: `box` was killed outright or crashed, or the
   machine went down. Its reports are queued when the same box runs again, with
-  `box run <profile> --box-id <box ID>`, and nothing else reads the folder. A run that you
-  interrupt, with Ctrl-C for example, ends as any other and leaves nothing.
+  `box run <profile> --box-id <box ID>`, and nothing else reads the folder. `box profile clean`
+  removes the box: after it, the reports in a folder that was left can no longer be queued, and
+  nothing removes the folder. A run that you interrupt, with Ctrl-C for example, ends as any
+  other and leaves nothing, with two exceptions. A second SIGTERM or SIGHUP that arrives while
+  `box` is ending the run kills `box`. So does a terminal that has gone away, when `box` has a
+  line to print before it takes the reports.
 - The packs that come with `box` do not ask their agent to draft reports yet. That guidance comes
   in a later version, with the address that reports go to. Until then, a draft appears only when
   you ask your agent to write one into that folder.
@@ -29,7 +33,9 @@ report in full before it leaves your machine.
   outside the box. It removes a file that is not a report, and counts a repeat of a report that
   is waiting or sent in place of queuing it again. One run queues at most 64 new drafts, each
   from a file of at most 16 KiB. It removes no report for being one too many: a report past the
-  64 waits in its folder, and the next run of the same box takes it. A report that breaks a limit
+  64 waits in its folder, and the next run of the same box takes it. A box that runs again first
+  takes what it left. When that take fails, `box` says that it could not queue the reports, and
+  the run queues no new draft: its reports wait in its folder too. A report that breaks a limit
   is kept for you to fix or discard, never cut.
 - The queue is in your Box folder. `box` refuses a profile that would let an agent write there, so
   the agent cannot change a queued report. No pack that comes with `box` lets it read there.
