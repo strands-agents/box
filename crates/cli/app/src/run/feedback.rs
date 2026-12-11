@@ -732,9 +732,7 @@ impl Launcher {
             }
         }
         if discarded > 0 {
-            eprintln!(
-                "box: discarded {discarded} feedback file(s) from the agent: not a report, or past the limit of 3 for one run"
-            );
+            eprintln!("box: discarded {discarded} feedback file(s) from the agent: not a report");
         }
         let waiting = drafts(&queue).unwrap_or_default();
         let blocked = waiting.iter().any(|draft| {

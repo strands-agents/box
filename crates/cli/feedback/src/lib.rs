@@ -15,8 +15,6 @@ use std::time::UNIX_EPOCH;
 
 /// How long a waiting draft and the copy of a sent report are kept.
 pub const KEEP: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
-/// The most reports one ingest takes from the inbox.
-pub const RUN_CAP: usize = 3;
 /// The largest inbox file an ingest reads, in bytes.
 const INBOX_FILE_CAP: u64 = 16 * 1024;
 
@@ -386,7 +384,7 @@ pub struct Ingested {
     pub queued: usize,
     /// Reports of a problem that is already waiting or was already sent, counted on the first one.
     pub repeats: usize,
-    /// Files removed because they were not a report, or were past the limit for one run.
+    /// Files removed because they were not a report.
     pub discarded: usize,
 }
 
@@ -552,10 +550,6 @@ pub fn ingest(
             }
             remove(&name);
             done.repeats += 1;
-            continue;
-        }
-        if done.queued >= RUN_CAP {
-            done.discarded += usize::from(remove(&name));
             continue;
         }
         let mut draft = Map::new();
@@ -825,24 +819,23 @@ mod tests {
     }
 
     #[test]
-    fn one_ingest_takes_three_distinct_reports() {
-        let (_root, inbox, queue) = state("cap");
+    fn an_ingest_takes_every_distinct_report_and_removes_none_for_being_one_too_many() {
+        let (_root, inbox, queue) = state("every");
         for n in 0..5 {
             let mut input = report();
             input["box_output"] = format!("error {}", n.min(3)).into();
             std::fs::write(inbox.join(format!("{n}.json")), input.to_string()).unwrap();
         }
-        // Five files, four distinct messages. Three are taken; the fourth message and its repeat are
-        // both past the cap.
+        // Five files, four distinct messages: four drafts, and the fifth file is a repeat.
         assert_eq!(
             ingest(&inbox, &queue, None, &[], SystemTime::now()).unwrap(),
             Ingested {
-                queued: RUN_CAP,
-                repeats: 0,
-                discarded: 2
+                queued: 4,
+                repeats: 1,
+                discarded: 0
             }
         );
-        assert_eq!(drafts(&queue).unwrap().len(), RUN_CAP);
+        assert_eq!(drafts(&queue).unwrap().len(), 4);
         assert_eq!(std::fs::read_dir(&inbox).unwrap().count(), 0);
     }
 

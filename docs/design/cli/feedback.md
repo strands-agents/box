@@ -82,9 +82,13 @@ in one run, and takes those oldest first:
 | A link, an empty folder, a file over 16 KiB, or anything else that is not a JSON object | Removed. A folder that holds something stays. |
 | A report whose fingerprint matches a waiting draft | Removed, and that draft's `seen` goes up by one. The draft's fingerprint is the one it had when `box` queued it, kept in the draft's `fingerprint`, so an edit does not make the same problem a new one. |
 | A report whose fingerprint matches a sent report | Removed. The copy in `sent/` keeps the fingerprint that the draft was queued with. |
-| A fourth new report in one run | Removed. |
 | A report that breaks a rule, such as a title over 80 characters or an unknown field | Queued with the rule in `problem`, and only its known text fields, cleaned and uncut. `box feedback` sends it only after an edit that passes. One that keeps no known text is removed, and one whose fingerprint matches a waiting draft or a sent report is a repeat, as above. |
 | Any other report | Checked, cleaned, and queued with the run's box ID, profile, and project folder in `run`. The project folder has the home folder as `~`. `box feedback` never sends `run`. |
+
+`ingest` removes no report for being one too many. What bounds one collection is the 64 entries
+that it looks at in a folder and the 16 KiB that it reads of a file. Entries past the 64 stay, so
+the folder stays, and the next run of the profile to end takes up to 64 more from it, as it does
+from the folder of a killed run. Each new problem is one draft, and a repeat adds to a count.
 
 Two runs can end at the same moment. `ingest` holds
 a lock on `feedback/drafts/` from before it reads the folder until its last write, so one run at a

@@ -1550,6 +1550,27 @@ fn a_file_that_does_not_parse_and_is_newer_than_its_run_waits_for_the_next_run()
 }
 
 #[test]
+fn a_run_that_drafts_five_reports_has_all_five_queued() {
+    let scene = Scene::new();
+    let temporary = feedback_probe(&scene);
+    let script: String = (1..=5)
+        .map(|number| {
+            let report = FEEDBACK_REPORT.replace("invalid option", &format!("message {number}"));
+            format!(r#"printf '%s' '{report}' > "$BOX_FEEDBACK_DIR/{number}.json"; "#)
+        })
+        .collect();
+    let output = scene
+        .command(&scene.workspace(), "reporter", &["-c", &script])
+        .output()
+        .expect("box runs");
+    succeeded(&output);
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(!said.contains("discarded"), "{said}");
+    assert_eq!(feedback_drafts(&scene).len(), 5, "{said}");
+    assert_eq!(feedback_folders(&temporary), Vec::<PathBuf>::new());
+}
+
+#[test]
 fn a_run_that_fails_still_queues_the_report_its_agent_left() {
     let scene = Scene::new();
     feedback_probe(&scene);
