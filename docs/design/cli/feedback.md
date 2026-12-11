@@ -32,8 +32,9 @@ that the operator asks the agent to write into the run's folder, as
 The runs of one profile share the agent's temporary folder, so each run has a folder of its own
 in it, named for the run's box ID. `compose` in `crates/cli/profile/src/tool.rs` puts its path in
 the agent's `BOX_FEEDBACK_DIR`, for an agent whose table sets `TMPDIR`, and `feedback_start` makes
-the folder before the agent starts. Both ask `feedback_folder` for the path. `box` owns the
-variable, so a value that a profile gives it is replaced. An agent whose `TMPDIR` is outside its
+the folder before the agent starts. Both ask `feedback_folder` for the path. For such an agent
+`box` replaces a `BOX_FEEDBACK_DIR` that the profile sets. For an agent with no `TMPDIR`, `box`
+sets nothing, and a value from the profile stays. An agent whose `TMPDIR` is outside its
 profile's storage gets the variable too, and `box` neither makes nor reads that folder.
 
 The box's shell does not have the agent's variables, so a shell command cannot read
@@ -79,6 +80,13 @@ What this leaves open:
   that the box left then stay in the temporary folder, and no run takes them.
 - The temporary folder is the agent's, so the agent of one run can write into the folder of
   another run of its profile, and that report is listed under the other run.
+- When `box` is killed, its agent can go on and draft a report after another run has taken the
+  box's folder. A later run takes that report under the project the box records then, which is
+  another project when the box has since run there. A box that is starting is held before its
+  `box.toml` changes, so no run reads a project that is half-written.
+- The telemetry sender shares the box's lock. Its last send is limited to the time `box` waits
+  for it. A sender that still held the lock after that would make the run skip its own folder,
+  and a later run would take it.
 
 The agent owns the folder, so `ingest` in `strands-box-cli-feedback` trusts nothing in it. It opens
 the folder without following a link and leaves a folder that is a link alone: an agent could

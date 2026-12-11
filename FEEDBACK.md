@@ -19,7 +19,8 @@ report in full before it leaves your machine.
   new access, and it cannot send anything.
 - A run that is killed leaves its folder. The next run of the same box, or the next run of the
   same profile to end, takes the reports in it, and lists them under the project and box ID of
-  the run that drafted them.
+  the run that drafted them. That needs the box's own record, which `box profile clean`
+  removes: the folder of a box with no record is left where it is.
 - The packs that come with `box` do not ask their agent to draft reports yet. That guidance comes
   in a later version, with the address that reports go to. Until then, a draft appears only when
   you ask your agent to write one into that folder.

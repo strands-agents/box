@@ -551,28 +551,6 @@ Nothing is sent until you run `box feedback send` and answer yes.
 To report a problem or an idea yourself, open an
 [issue](https://github.com/strands-agents/box/issues/new/choose).
 
-### Have your agent draft a report
-
-Each run has a folder of its own for its agent's reports: `box-feedback-<box ID>` in the agent's
-temporary folder. For the agent packs that come with `box`, that temporary folder is
-`~/.strands/box/storage/<profile>/default/agent/tmp`. `box run` prints the box ID when the run
-starts, makes the folder, and puts its path in the agent's `BOX_FEEDBACK_DIR` variable.
-
-Ask your agent to write one JSON file into that folder, with the fields that
-[Feedback reports](../../FEEDBACK.md#what-a-report-holds) lists, and to use its file tool. A
-command in the box's shell does not have the agent's variables, so name the folder for an agent
-that cannot read `BOX_FEEDBACK_DIR` itself. The run's folder is the one whose name ends with
-the box ID that `box run` printed. Another folder there belongs to another box of the profile:
-one that is running, or one whose run was killed or left something behind. The next run of the
-profile to end takes the reports in a folder whose box is not running, under the run that drafted
-them, and removes it.
-
-```json
-{"kind": "tool_differs", "unblocked": "workaround", "title": "Box curl rejects --retry",
- "goal": "fetch a page", "tried": "curl --retry 3 https://example.com",
- "box_output": "curl: invalid option '--retry'"}
-```
-
 ```sh
 box feedback
 ```
@@ -629,6 +607,29 @@ says that the report was sent and gives its ID; discard that draft, so that you 
 twice. `send` with no number stops there, and keeps the drafts it had not yet
 shown. A report over 8192 bytes is not sent: `show` prints the draft and its size, so shorten it
 with `edit`.
+
+### Have your agent draft a report
+
+Each run has a folder of its own for its agent's reports: `box-feedback-<box ID>` in the agent's
+temporary folder. For the agent packs that come with `box`, that temporary folder is
+`~/.strands/box/storage/<profile>/default/agent/tmp`. `box run` prints the box ID when the run
+starts, makes the folder, and puts its path in the agent's `BOX_FEEDBACK_DIR` variable.
+
+Ask your agent to write one JSON file into that folder, with the fields that
+[Feedback reports](../../FEEDBACK.md#what-a-report-holds) lists, and to use its file tool. A
+command in the box's shell does not have the agent's variables, so name the folder for an agent
+that cannot read `BOX_FEEDBACK_DIR` itself. The run's folder is the one whose name ends with
+the box ID that `box run` printed. Another folder there belongs to another box of the profile:
+one that is running, or one whose run was killed or left something behind. The next run of the
+profile to end takes the reports in a folder whose box is not running, under the run that drafted
+them, and removes it. It leaves a folder whose box `box` has no record of, as after
+`box profile clean`.
+
+```json
+{"kind": "tool_differs", "unblocked": "workaround", "title": "Box curl rejects --retry",
+ "goal": "fetch a page", "tried": "curl --retry 3 https://example.com",
+ "box_output": "curl: invalid option '--retry'"}
+```
 
 ## box telemetry
 
