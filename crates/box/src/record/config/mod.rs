@@ -55,8 +55,9 @@ use crate::run::contain::boundary::RuntimeReach;
 #[cfg(test)]
 use self::egress::routes_for;
 use self::egress::{
-    BackendTarget, EgressEntry, EgressRoute, Protocol, host_of, routes_for_and_remote,
-    validate_egress, validate_egress_and_remote, validate_host_loopback_secrets,
+    BackendTarget, EgressEntry, EgressRoute, Protocol, declared_port_str, host_of,
+    routes_for_and_remote, validate_egress, validate_egress_and_remote,
+    validate_host_loopback_secrets,
 };
 #[cfg(test)]
 use self::env::{LOADER_HOOK_PREFIXES, LOADER_HOOKS};
@@ -273,14 +274,16 @@ fn remote_mcp_url(destination: &str) -> String {
         .map_or(destination, |(_, rest)| rest);
     let authority = after_scheme.split('/').next().unwrap_or(after_scheme);
     let host = host_of(destination);
-    let port = authority
-        .strip_prefix(host)
-        .and_then(|rest| rest.strip_prefix(':'))
-        .and_then(|port| port.parse::<u16>().ok());
+    let port = declared_port_str(authority).and_then(|port| port.parse::<u16>().ok());
+    let url_host = if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
     match port {
-        None | Some(443) => format!("https://{host}/mcp"),
-        Some(80) => format!("http://{host}/mcp"),
-        Some(other) => format!("http://{host}:{other}/mcp"),
+        None | Some(443) => format!("https://{url_host}/mcp"),
+        Some(80) => format!("http://{url_host}/mcp"),
+        Some(other) => format!("http://{url_host}:{other}/mcp"),
     }
 }
 
@@ -1995,6 +1998,15 @@ fn validate_tool_label(label: &str) -> Result<(), ConfigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_mcp_url_keeps_ipv6_brackets_and_port() {
+        assert_eq!(
+            remote_mcp_url("[2001:db8::1]:8931"),
+            "http://[2001:db8::1]:8931/mcp"
+        );
+        assert_eq!(remote_mcp_url("[2001:db8::1]"), "https://[2001:db8::1]/mcp");
+    }
 
     #[test]
     fn absolute_mcp_commands_require_their_own_record_version() {
