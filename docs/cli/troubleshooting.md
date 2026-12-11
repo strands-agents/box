@@ -427,7 +427,7 @@ Before the agent starts, the box checks that the
 
 | The message says | What to do |
 | --- | --- |
-| `cannot reach the credsd socket /run/credsd/credsd.sock` | The daemon isn't running, or it listens on another socket. Run `credsd status`. If the daemon is running, set `CREDSD_SOCKET` to its socket in the shell where you run `box run` ([Where the box finds the daemon](credentials.md#where-the-box-finds-the-daemon)). |
+| `cannot reach the credsd socket` | The daemon isn't running, or it listens on another socket. Run `credsd status`. If the daemon is running, set `CREDSD_SOCKET` to its socket in the shell where you run `box run` ([Where the box finds the daemon](credentials.md#where-the-box-finds-the-daemon)). If the message names a socket under your home folder and says `Connection refused`, no daemon listens on that file: start the daemon again, such as with `credsd serve`, or delete the file. |
 | `credsd has no credential "work", or this box is not authorized for it` | The route names a credential that the daemon doesn't list for you. Run `creds list` to see your credentials, then fix the name in `secret.ref`, or create the credential with `creds bootstrap --credential work`. |
 | `credsd speaks protocol version 2, but this box requires version 1` | The daemon and `box` don't speak the same version. Upgrade the older one. |
 
