@@ -321,18 +321,31 @@ trampoline image:
 
 ```text
 strands-box-contain-trampoline --config <file> --config-sha256 <64-lowercase-hex> \
-  --target-env-json <json-object> [--setup-status-fd <fd>] [--relay-control-fd <fd>] \
-  -- <command> [args...]
+  (--target-env-fd <fd> | --target-env-json <json-object>) \
+  [--setup-status-fd <fd>] [--relay-control-fd <fd>] -- <command> [args...]
 ```
 
-The first three flags are required, and each may appear only once.
+`--config`, `--config-sha256`, and exactly one of the two target-environment
+flags are required, and each may appear only once.
 `--setup-status-fd` and `--relay-control-fd` are optional. `--setup-status-fd`
 names an inherited descriptor for compact pre-exec failure reporting, and must
 not be `0`, `1`, or `2`. `--relay-control-fd` carries the workload's egress
 listener back to the box, and is Linux-only.
 
+The target environment is one JSON object of names and values.
+`--target-env-fd` names an inherited descriptor, which must not be `0`, `1`, or `2`.
+The trampoline reads the object from it up to the end of the stream and closes it.
+It does so before it closes inherited descriptors, waits for the launch gate, or applies
+containment. The writer must end the stream, and a seekable file must be at the
+position of the object. A descriptor that cannot be read, or that holds text that is not
+UTF-8, reports failure byte `4` and exit code `2` before apply.
+`--target-env-json` gives the object as one argument, which the process list shows.
+Use it only for values that are not private, such as a test fixture. Box passes the
+descriptor: [the trampoline](../../docs/design/binaries.md#trampoline---strands-box-contain-trampoline)
+gives the reason.
+
 Byte `128` reports completed preparation.
-Failure bytes `1` through `5` report configuration read, configuration validation, apply, environment decode, or executable launch failure.
+Failure bytes `1` through `5` report configuration read, configuration validation, apply, environment read or decode, or executable launch failure.
 The trampoline writes `128` after apply, environment decode, and working-directory selection, immediately before its executable launch attempt.
 A launch failure can therefore produce `128, 5`. The supervisor requires both completion markers on Linux, waits for channel closure, and lets a failure byte override completion.
 Channel closure without all required markers is a protocol failure. A successful executable launch closes the workload's descriptor through `FD_CLOEXEC`.
@@ -385,7 +398,7 @@ status. Pre-exec failures use these exit codes:
 
 | Code | Meaning |
 |------|---------|
-| `2` | Invocation, config loading, or platform support validation failed before apply. An unsupported platform refused fail-closed reports this code. |
+| `2` | Invocation, config loading, target-environment read, or platform support validation failed before apply. An unsupported platform refused fail-closed reports this code. |
 | `3` | Containment validation or kernel apply failed. |
 | `4` | Containment succeeded and target execution failed. |
 
