@@ -1628,9 +1628,14 @@ fn a_run_whose_first_take_fails_part_way_queues_no_more_than_sixty_four_drafts()
         2,
         "the draft that waited and the one that the first take queued: {said}"
     );
+    // The repeat stays too when it is not among the entries that the take looks at.
+    let waiting = std::fs::read_dir(&folder)
+        .expect("the folder")
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("new-"))
+        .count();
     assert_eq!(
-        std::fs::read_dir(&folder).expect("the folder").count(),
-        64,
+        waiting, 64,
         "the run's reports wait for its box to run again"
     );
 }
