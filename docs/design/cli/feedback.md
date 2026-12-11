@@ -50,7 +50,8 @@ spelling changes nothing. The profile is the one in the `profile-name` record be
 `box.toml`. A
 profile can point `TMPDIR` at the project or at another profile's storage, and `box` must make,
 empty, and remove no folder there. `feedback_notice` takes the reports in the run's folder and
-then removes the folder, which stays when it still holds something.
+then removes the folder, which stays when it still holds something. `feedback_start` hands it the
+folder: a run that fails before its box starts has no `box.toml` left to find the folder by.
 
 A run that `box` cannot finish, such as one that is killed, leaves its folder. Two things take
 what is in it, and each records the project that the reports were drafted in:

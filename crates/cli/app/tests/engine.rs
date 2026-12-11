@@ -1750,6 +1750,44 @@ fn a_run_that_drafts_five_reports_has_all_five_queued() {
 }
 
 #[test]
+fn a_run_that_fails_before_its_box_starts_leaves_no_folder_for_reports() {
+    let scene = Scene::new();
+    // A box home too long for the box's sockets: Box Core refuses the box before it writes
+    // anything, and `box` removes the run's folder.
+    let long = long_box_home(&scene, 150);
+    let text = PROBE.replace(
+        r#"env.TMPDIR = "${{ workspace }}""#,
+        r#"env.TMPDIR = "${{ storage.tmp }}""#,
+    );
+    let folder = long.join("profiles/reporter");
+    std::fs::create_dir_all(&folder).expect("a profile folder");
+    std::fs::write(
+        folder.join("profile.toml"),
+        format!("policies = [\"policy.dw\"]\n{text}\n[storage]\ndirectories = [\"tmp\"]\n"),
+    )
+    .expect("a profile");
+    std::fs::write(folder.join("policy.dw"), PROBE_POLICY).expect("a policy");
+    let output = scene
+        .command(&scene.workspace(), "reporter", &["-c", "true"])
+        .env("BOX_HOME", &long)
+        .output()
+        .expect("box runs");
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{said}");
+    assert_eq!(
+        std::fs::read_dir(long.join("r")).expect("the runs").count(),
+        0,
+        "the run's folder is removed: {said}"
+    );
+    let temporary = long.join("storage/reporter/default/agent/tmp");
+    assert_eq!(
+        feedback_folders(&temporary),
+        Vec::<PathBuf>::new(),
+        "{said}"
+    );
+}
+
+#[test]
 fn a_run_that_fails_still_queues_the_report_its_agent_left() {
     let scene = Scene::new();
     feedback_probe(&scene);
