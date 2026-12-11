@@ -187,6 +187,7 @@ pub(crate) fn judge_lists(
         policy: policy.as_deref(),
         authority_directories,
         upstream_trust: upstream_trust().to_vec(),
+        protected: &tables.protected,
         // Only when the box declares a server at all: the search path matters because
         // `broker/mcp` execs the declared name against the operator's own `PATH`, outside
         // containment, and every declared name is bare.
@@ -2251,6 +2252,7 @@ mod tests {
                 contained_mcp: Default::default(),
                 telemetry: Default::default(),
                 secret_source: Default::default(),
+                protected: Default::default(),
             };
             let attachment = Attachment {
                 proxy_port: 41080,

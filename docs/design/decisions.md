@@ -800,6 +800,27 @@ Write every filesystem rule with a path condition, and prefer a `forbid` on the 
 any policy you author. Closing this needs a deny-only floor beneath policy that carries the
 credential list that the sandbox uses, which is not built.
 
+<a id="protected-paths-are-refused-beneath-policy"></a>
+### A caller names the paths a later run trusts, and Box refuses changes to them beneath policy
+
+`[protected]` lists host paths that a later run trusts, with `except` holes for state the workload
+owns. The interpreters refuse a change to one, or to a folder above one, after policy decides and in
+every mode, and startup refuses a process `write` grant that reaches one. A launcher such as the
+`box` CLI names its profiles, packs, and installation there, so a
+[log-only](#log-only-mode-turns-only-a-recorded-policy-denial-into-an-allow) trial cannot rewrite
+the policy that its next enforcing run compiles. Only changes are refused: these paths hold no
+secret, and refusing reads would change what an existing policy permits.
+
+**Rejected.** Leaving the protection to `forbid` rules, because log-only mode lets them through. A
+check after the run, because it detects instead of refusing, must hash every trusted file, and is
+skipped when the trusted process dies first. Per-rule log-only, because it needs a Dogwood release.
+
+**Cost.** A protected path must exist when the run starts, because an absent one could only be
+matched by spelling, and a case-insensitive volume would let the workload create it under another
+case. A file with a second hard link outside the protected paths can be changed through that link
+unless the file itself is listed. An exception is matched by spelling, so a protected path reached
+through a bind mount of an exception is refused.
+
 <a id="every-decision-is-local-and-in-process"></a>
 ### Every decision is local and in-process
 

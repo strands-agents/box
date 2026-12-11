@@ -760,6 +760,9 @@ fn prepare_contract(
     let request = contract.into_request(&root)?;
     let existed = root.is_configured();
     request.verify_sources()?;
+    // Before the record is committed, so a refused `[protected]` table stores nothing in a new box
+    // directory.
+    request.record.protected.check_host()?;
     // The one check of the declared sources: each program file, each table that lets a workload
     // go around a source, and one line for each source. Only the value that it returns reads a
     // secret, and only through its two read steps: it gives no backend to this module. It starts
@@ -873,6 +876,7 @@ mod tests {
             contained_mcp: BTreeMap::new(),
             telemetry: BTreeMap::new(),
             secret_source: Default::default(),
+            protected: Default::default(),
         }
     }
 

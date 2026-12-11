@@ -174,6 +174,8 @@ pub(crate) struct FilesystemContext<'a> {
     /// The files and directories `SSL_CERT_FILE` and `SSL_CERT_DIR` name, from which the egress
     /// gateway reads the host's trusted roots.
     pub(crate) upstream_trust: Vec<PathBuf>,
+    /// The host paths that no process of this box may change, from `[protected]`.
+    pub(crate) protected: &'a crate::record::config::protected::Protected,
     /// Every directory a declared MCP program is searched for in, which is the operator's own
     /// `PATH`. A declared program is always a bare name, so the box resolves it there, outside
     /// containment, and a writable directory on that path is a program the workload chose.
@@ -658,6 +660,7 @@ pub(crate) fn judge_read_grant(path: &Path) -> Result<bool, (GrantRefusal, BoxEr
         policy: None,
         authority_directories: Vec::new(),
         upstream_trust: Vec::new(),
+        protected: &crate::record::config::protected::UNPROTECTED,
         program_search_directories: Vec::new(),
         source_paths: &[],
     };
@@ -966,6 +969,32 @@ fn require_nothing_sensitive_stays_reachable(
             ));
         }
     }
+
+    // A protected path is checked against WRITABLE grants: a later run trusts what is there, so a
+    // write grant that encloses one, or lies inside one outside every exception, changes it.
+    let protected = context.protected;
+    for path in &protected.paths {
+        let inside = grants.iter().find(|grant| {
+            grant.operation == Operation::Write
+                && grant.resolved.starts_with(path)
+                && !protected.excepts(&grant.resolved)
+                && !refused(&grant.resolved)
+        });
+        let encloses = reaching(path).filter(|grant| grant.resolved != *path);
+        if let Some(grant) = encloses.or(inside) {
+            return Err(refuse(
+                context,
+                &grant.authored,
+                &format!(
+                    "`{}` reaches {}, which `[protected]` keeps any process of this box from \
+                     changing. Remove the write, subtract the path with `deny`, or name the \
+                     granted directory in `[protected] except`",
+                    grant.kind.key(),
+                    path.display()
+                ),
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -1127,6 +1156,7 @@ mod tests {
                 policy: None,
                 authority_directories: Vec::new(),
                 upstream_trust: Vec::new(),
+                protected: &crate::record::config::protected::UNPROTECTED,
                 program_search_directories: Vec::new(),
                 source_paths: &[],
             }
@@ -2301,6 +2331,55 @@ mod tests {
         fixture.reach(
             &context,
             &format!("read = [{:?}]", text(&home.join("scratch"))),
+        );
+    }
+
+    /// **A write entry that reaches a protected path is refused, unless it lies in an exception.**
+    /// A grant inside the path or enclosing it is refused, reading stays granted, a grant inside an
+    /// exception is granted, and a `deny` that subtracts the path lifts the refusal.
+    #[test]
+    fn a_writable_grant_over_a_protected_path_is_refused_outside_its_exceptions() {
+        let fixture = Fixture::new();
+        let home = &fixture.home;
+        let trusted = home.join("scratch/trusted");
+        let open = trusted.join("storage");
+        std::fs::create_dir_all(trusted.join("profiles")).expect("a protected directory");
+        std::fs::create_dir_all(&open).expect("an excepted directory");
+        let protected = crate::record::config::protected::Protected {
+            paths: vec![trusted.clone()],
+            except: vec![open.clone()],
+        };
+        let context = FilesystemContext {
+            protected: &protected,
+            ..fixture.context()
+        };
+        for granted in [
+            home.join("scratch"),
+            trusted.clone(),
+            trusted.join("profiles"),
+        ] {
+            let refusal = fixture.refusal(
+                &context,
+                &format!("read = [{0:?}]\nwrite = [{0:?}]", text(&granted)),
+            );
+            assert!(
+                refusal.contains("[protected]") && refusal.contains(&text(&trusted)),
+                "{}: {refusal}",
+                granted.display()
+            );
+        }
+        fixture.reach(&context, &format!("read = [{:?}]", text(&trusted)));
+        fixture.reach(
+            &context,
+            &format!("read = [{0:?}]\nwrite = [{0:?}]", text(&open)),
+        );
+        fixture.reach(
+            &context,
+            &format!(
+                "read = [{0:?}]\nwrite = [{0:?}]\ndeny = [{1:?}]",
+                text(&home.join("scratch")),
+                text(&trusted)
+            ),
         );
     }
 

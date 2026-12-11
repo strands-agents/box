@@ -37,6 +37,7 @@ pub(crate) mod limits;
 pub(crate) mod mcp;
 pub(crate) mod mounts;
 pub(crate) mod process;
+pub(crate) mod protected;
 pub(crate) mod secret_source;
 pub(crate) mod telemetry;
 
@@ -65,6 +66,7 @@ use self::env::{reserved_workload_environment, valid_environment_name};
 use self::gateway::Gateway;
 use self::limits::Limits;
 use self::process::{ContainedMcp, ProcessSpec};
+use self::protected::Protected;
 use self::secret_source::{DeclaredSources, ProtectedPath, SecretSourceEntry};
 use credentials::DestinationPattern;
 
@@ -185,6 +187,8 @@ pub(crate) struct ProcessTables {
     pub(crate) declares_stdio_mcp: bool,
     /// Each path that a secret source of the configuration keeps from each workload.
     pub(crate) source_paths: Vec<ProtectedPath>,
+    /// The host paths no process of the configuration may change.
+    pub(crate) protected: Protected,
 }
 
 impl ProcessTables {
@@ -195,6 +199,7 @@ impl ProcessTables {
         policy: Option<PathBuf>,
         declares_stdio_mcp: bool,
         secret_source: &BTreeMap<String, SecretSourceEntry>,
+        protected: &Protected,
     ) -> Self {
         let agent = agent
             .into_iter()
@@ -218,6 +223,7 @@ impl ProcessTables {
             policy,
             declares_stdio_mcp,
             source_paths: secret_source::protected_paths(secret_source),
+            protected: protected.clone(),
         }
     }
 }
@@ -236,6 +242,7 @@ pub(crate) fn read_secret_sources(
         file.policy_path(path),
         !contained.is_empty(),
         &file.secret_source,
+        &file.protected,
     );
     Ok((
         file.secret_source,
@@ -633,6 +640,7 @@ impl RunContract {
                         .as_ref()
                         .map_or(Enforcement::Enforce, |key| key.enforcement),
                     egress::holds_secret_type(&egress, &remote_mcp),
+                    &self.file.protected,
                 ),
                 experimental_features: self.file.experimental_features.clone(),
                 file_attributes: self.file.file_attributes,
@@ -656,6 +664,7 @@ impl RunContract {
                 mcp: mcp_servers,
                 contained_mcp,
                 telemetry,
+                protected: self.file.protected.clone(),
             },
             policy,
             grammars: self.grammars,
@@ -783,6 +792,11 @@ pub(crate) struct Record {
     /// stands for.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) telemetry: BTreeMap<String, telemetry::TelemetryEntry>,
+
+    /// The host paths no process and no interpreter of this box may change, as `[protected]` named
+    /// them.
+    #[serde(default, skip_serializing_if = "Protected::is_empty")]
+    pub(crate) protected: Protected,
 }
 
 /// The ordinary record format; native enforcement uses version 22. Version 28 adds `backends` to an
@@ -867,6 +881,9 @@ const SECRET_TYPE_RECORD_VERSION: u32 = 43;
 /// The record version of a record whose process declares a `mach` table, so an older build refuses
 /// the box rather than resuming it with those Mach services refused.
 const MACH_RECORD_VERSION: u32 = 44;
+/// The record version of a record that names a `[protected]` path, so an older build refuses the
+/// box rather than resuming it with those paths open to the Shell and Monty.
+const PROTECTED_RECORD_VERSION: u32 = 45;
 
 /// Experimental mechanisms require explicit operator selection.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -934,9 +951,12 @@ fn record_version<'a>(
     secret_source_keys: bool,
     enforcement: Enforcement,
     secret_type: bool,
+    protected: &Protected,
 ) -> u32 {
     let ingress = agent.is_some_and(|agent| !agent.ingress.is_empty());
-    if specs.clone().any(|spec| !spec.mach.is_empty()) {
+    if !protected.is_empty() {
+        PROTECTED_RECORD_VERSION
+    } else if specs.clone().any(|spec| !spec.mach.is_empty()) {
         MACH_RECORD_VERSION
     } else if secret_type {
         SECRET_TYPE_RECORD_VERSION
@@ -1291,6 +1311,7 @@ impl Record {
             MOUNTS_RECORD_VERSION,
             SECRET_TYPE_RECORD_VERSION,
             MACH_RECORD_VERSION,
+            PROTECTED_RECORD_VERSION,
         ]
         .contains(&stamped.version)
         {
@@ -1328,6 +1349,7 @@ impl Record {
             holds_secret_source_keys(&record.secret_source, &record.egress, &record.remote_mcp),
             record.enforcement,
             egress::holds_secret_type(&record.egress, &record.remote_mcp),
+            &record.protected,
         );
         if record.version != expected {
             return Err(ConfigError::RecordVersion {
@@ -1337,6 +1359,7 @@ impl Record {
         }
         BoxName::parse(&record.name)?;
         record.gateway.validate()?;
+        record.protected.validate()?;
         record.validate_processes()?;
         record.declared_sources()?;
         Ok(record)
@@ -1399,6 +1422,7 @@ impl Record {
             self.policy.clone(),
             self.declares_stdio_mcp(),
             &self.secret_source,
+            &self.protected,
         )
     }
 
@@ -1831,6 +1855,10 @@ struct ConfigFile {
     /// Where this box's decision records and its agent's own spans go.
     #[serde(default)]
     telemetry: BTreeMap<String, telemetry::TelemetryEntry>,
+
+    /// The host paths no process and no interpreter of this box may change.
+    #[serde(default)]
+    protected: Protected,
 }
 
 impl ConfigFile {
@@ -1899,6 +1927,7 @@ impl ConfigFile {
         self.experimental_features.validate()?;
         BoxName::parse(&self.name)?;
         self.gateway.validate()?;
+        self.protected.validate()?;
         if let Some(agent) = &self.agent {
             agent.validate("[agent]")?;
             mounts::validate_selection(agent, "[agent]", &self.experimental_features)?;
@@ -2037,6 +2066,7 @@ mod tests {
                             false,
                             Enforcement::Enforce,
                             false,
+                            &Protected::NONE,
                         ),
                         expected_version
                     );
@@ -2095,6 +2125,7 @@ mod tests {
                 false,
                 Enforcement::Enforce,
                 false,
+                &Protected::NONE,
             ),
             MCP_ARGUMENT_WILDCARDS_RECORD_VERSION
         );
@@ -2330,6 +2361,7 @@ mod tests {
             contained_mcp: BTreeMap::new(),
             telemetry: std::collections::BTreeMap::new(),
             secret_source: Default::default(),
+            protected: Default::default(),
         }
     }
 
@@ -2632,6 +2664,7 @@ native-filesystem-policy = false
                                     false,
                                     Enforcement::Enforce,
                                     false,
+                                    &Protected::NONE,
                                 ),
                                 27
                             );
@@ -3773,6 +3806,7 @@ env = {}
                 false,
                 Enforcement::Enforce,
                 false,
+                &Protected::NONE,
             )
         };
         assert_eq!(version(true), TOOL_CALLS_RECORD_VERSION);
@@ -3782,7 +3816,7 @@ env = {}
     /// A foreign version refuses, and the refusal names BOTH versions.
     #[test]
     fn a_record_from_another_format_is_refused() {
-        for found in [RECORD_VERSION - 1, MACH_RECORD_VERSION + 1] {
+        for found in [RECORD_VERSION - 1, PROTECTED_RECORD_VERSION + 1] {
             let text = format!("version = {found}\n");
 
             let error = parsed_record(&text).expect_err("a foreign version must be refused");
@@ -4628,6 +4662,53 @@ env = {}
         record.box_dir = PathBuf::from("/var/lib/boxes/codex");
         record.policy = Some(PathBuf::from("/etc/boxes/policy.dw"));
         record
+    }
+
+    /// **A `[protected]` table is stored, round trips, and needs its own record version**, so a
+    /// build that would leave its paths open to the Shell and Monty refuses the box. A box without
+    /// one leaves the key out.
+    #[test]
+    fn a_protected_table_is_stored_at_its_own_record_version() {
+        let mut stored = pinned_record(
+            "[protected]\npaths = [\"/var/lib/trusted\"]\nexcept = [\"/var/lib/trusted/open\"]\n",
+        );
+        assert_eq!(stored.version, PROTECTED_RECORD_VERSION);
+        assert_eq!(stored.protected.paths, [PathBuf::from("/var/lib/trusted")]);
+        assert_eq!(
+            stored.protected.except,
+            [PathBuf::from("/var/lib/trusted/open")]
+        );
+        let text = stored.to_toml().unwrap();
+        assert_eq!(
+            Record::parse(&text, Path::new("record.toml")).unwrap(),
+            stored
+        );
+        stored.version = MACH_RECORD_VERSION;
+        assert!(matches!(
+            Record::parse(&stored.to_toml().unwrap(), Path::new("record.toml")),
+            Err(ConfigError::RecordVersion {
+                expected: PROTECTED_RECORD_VERSION,
+                ..
+            })
+        ));
+
+        let mut damaged = pinned_record("[protected]\npaths = [\"/var/lib/trusted\"]\n");
+        damaged.protected.paths = vec![PathBuf::from("relative")];
+        let refusal = Record::parse(&damaged.to_toml().unwrap(), Path::new("record.toml"))
+            .expect_err("a stored relative entry is refused on resume");
+        assert!(refusal.to_string().contains("[protected]"), "{refusal}");
+
+        let plain = pinned_record("");
+        assert!(plain.protected.is_empty());
+        assert!(!plain.to_toml().unwrap().contains("protected"));
+        assert_ne!(plain.version, PROTECTED_RECORD_VERSION);
+
+        let refusal = ConfigFile::parse(
+            "name = \"b\"\nbox_dir = \"/var/lib/b\"\n[protected]\npaths = [\"relative\"]\n",
+            Path::new("box.toml"),
+        )
+        .expect_err("a relative entry is refused");
+        assert!(refusal.to_string().contains("[protected]"), "{refusal}");
     }
 
     /// **A `[policy]` table names the file and how its verdicts apply.** `enforcement = "log_only"`
