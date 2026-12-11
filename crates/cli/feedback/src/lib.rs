@@ -562,7 +562,8 @@ pub fn ingest(
         draft.insert("schema_version".into(), 1.into());
         draft.insert("source".into(), "agent".into());
         draft.insert("created_at_ms".into(), written.into());
-        let file = format!("{written:016}-{}-{}.json", std::process::id(), done.queued);
+        // One process takes several folders, and no two waiting drafts share a fingerprint.
+        let file = format!("{written:016}-{}-{fingerprint}.json", std::process::id());
         draft.insert("fingerprint".into(), fingerprint.clone().into());
         waiting.insert(fingerprint, drafts.join(&file));
         match report {
@@ -1456,11 +1457,32 @@ mod tests {
     }
 
     #[test]
+    fn reports_written_in_the_same_moment_in_two_folders_are_both_queued_by_one_process() {
+        let (root, inbox, queue) = state("moment");
+        let other = root.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        written_at(&inbox, "a.json", &report(), 5);
+        let mut second = report();
+        second["box_output"] = "another message".into();
+        written_at(&other, "a.json", &second, 5);
+        for folder in [&inbox, &other] {
+            assert_eq!(
+                ingest(folder, &queue, None, &[], SystemTime::now(), usize::MAX)
+                    .unwrap()
+                    .queued,
+                1
+            );
+        }
+        assert_eq!(drafts(&queue).unwrap().len(), 2);
+    }
+
+    #[test]
     fn a_report_whose_draft_cannot_be_written_stays_in_the_inbox() {
         let (_root, inbox, queue) = state("kept");
         written_at(&inbox, "a.json", &report(), 5);
         // The name the draft would take is already there, so the write fails.
-        let taken = format!("{:016}-{}-0.json", 5000, std::process::id());
+        let problem = fingerprint(&validate(&report()).unwrap());
+        let taken = format!("{:016}-{}-{problem}.json", 5000, std::process::id());
         std::fs::create_dir(queue.join(taken)).unwrap();
         assert!(ingest(&inbox, &queue, None, &[], SystemTime::now(), usize::MAX).is_err());
         assert!(inbox.join("a.json").exists(), "the report is not lost");
