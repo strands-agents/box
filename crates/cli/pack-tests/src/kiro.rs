@@ -370,6 +370,75 @@ fn a_kiro_box_reads_the_system_library_folders_on_linux_only() {
 }
 
 #[test]
+fn a_kiro_box_reads_managed_settings_for_each_platform_when_present() {
+    let shipped = resources().join("packs/kiro");
+    let guidance = shipped.join("box.md");
+    for state in ["present", "absent"] {
+        let host = FakeHost::new();
+        let managed_settings = [
+            ("linux", host.home().join("linux-managed-settings.json")),
+            ("macos", host.home().join("macos-managed-settings.json")),
+        ];
+        if state == "present" {
+            for (_, path) in &managed_settings {
+                strands_box_cli_profile::fixtures::write(path, r#"{"permissions":[]}"#);
+            }
+        }
+        let pack = std::fs::read_to_string(shipped.join("pack.toml"))
+            .expect("the shipped pack")
+            .replace("name = \"@box/kiro\"", "name = \"kiro\"")
+            .replace(
+                "/etc/kiro/managed-settings.json",
+                "${{ home }}/linux-managed-settings.json",
+            )
+            .replace(
+                "/Library/Application Support/Kiro/managed-settings.json",
+                "${{ home }}/macos-managed-settings.json",
+            )
+            .replace(
+                "source = \"${{ pack }}/box.md\"",
+                &format!("source = {:?}", guidance.display().to_string()),
+            );
+        strands_box_cli_profile::fixtures::write(
+            &host.home().join(".strands/box/packs/kiro/pack.toml"),
+            &pack,
+        );
+
+        for (os, expected_path) in &managed_settings {
+            let generated = kiro(&host).os(os).generate().expect("a configuration");
+            let config: toml::Value =
+                toml::from_str(generated.box_toml()).expect("box.toml parses");
+            let filesystem = config["agent"]["filesystem"]
+                .as_table()
+                .expect("filesystem");
+            let paths = |key: &str| -> Vec<String> {
+                string_list(filesystem.get(key))
+                    .into_iter()
+                    .filter(|path| {
+                        managed_settings
+                            .iter()
+                            .any(|(_, managed_path)| path == managed_path.to_str().expect("UTF-8"))
+                    })
+                    .collect()
+            };
+            assert_eq!(
+                paths("read_file"),
+                if state == "present" {
+                    vec![expected_path.display().to_string()]
+                } else {
+                    vec![]
+                },
+                "{os}: {state}\n{}",
+                generated.box_toml()
+            );
+            for key in ["read", "write", "write_file", "list", "exec"] {
+                assert!(paths(key).is_empty(), "{os}: {state}: {key}");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_kiro_box_names_its_profile_for_the_guidance() {
     let host = FakeHost::new();
     let generated = kiro(&host).generate().expect("a configuration");

@@ -52,6 +52,12 @@ stay out unless you turn them on: see
 [Bring in Kiro CLI's memory](#bring-in-kiro-clis-memory), and
 [Bring in your powers](#bring-in-your-powers).
 
+On Linux and macOS, Kiro CLI also reads your organization's policy directly from the protected
+path for the surrounding OS: `/etc/kiro/managed-settings.json` on Linux and
+`/Library/Application Support/Kiro/managed-settings.json` on macOS. When the file exists, it stays
+on your machine, and the box lets Kiro CLI read it but not change it. The same administrator
+settings and permission rules therefore apply inside the box.
+
 ## Bring in your custom agents
 
 Set `kiro.import-agents = true` under `[options]` in the profile's `profile.toml`:
