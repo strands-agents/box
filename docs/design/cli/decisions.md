@@ -2021,14 +2021,18 @@ trusted process: it changes the frozen broker protocol and stored records. A fol
 under the operator's home: it needs a grant and a policy rule in every profile. One folder for
 every run of a profile, `box-feedback/` in the temporary folder: shipped first. Two runs of the
 profile at the same time drafted in it, and the first to end took the other's reports under its
-own project.
+own project. A run that also takes the folders that other boxes of its profile left: built, then
+removed. The agent names what is in its temporary folder, so each run's end read a list whose
+length the agent chose, and each rule for which folders to trust needed another. It recovered
+only the reports of a run that `box` could not end.
 
 **Cost.** A report that breaks a limit is not returned to the agent to shorten. It waits with the
 reason, and the operator edits or discards it. The box's shell lacks the agent's variables, so
 an agent that cannot read `BOX_FEEDBACK_DIR` itself has to be told the folder for the run: by the
 operator, or by a pack's guidance once the profile language has a name for it. Any run of the
-profile can write in another run's folder, because the temporary folder is the agent's. A run that is killed leaves its reports for the next run of the
-profile, which queues them under the killed run's project and box ID. A repeat is judged by the report's kind and Box's message, so for the 7 days that
+profile can write in another run's folder, because the temporary folder is the agent's. A run
+that `box` cannot end, as when `box` is killed with SIGKILL, leaves its reports in its folder,
+and they are queued only when that box runs again. A repeat is judged by the report's kind and Box's message, so for the 7 days that
 `box` keeps the copy of a sent report, a later problem with the same message is dropped even when
 it concerns another file.
 

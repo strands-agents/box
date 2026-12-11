@@ -808,14 +808,11 @@ pub fn scratch(run: &Path, tool: &str) -> PathBuf {
     run.join(SCRATCH).join(tool)
 }
 
-/// What comes before the box ID in the name of a run's folder for feedback reports.
-pub const FEEDBACK_FOLDER: &str = "box-feedback-";
-
 /// The folder in the agent's temporary folder `temporary` for the feedback reports that the agent
 /// drafts in the run whose directory is `run`.
 pub fn feedback_folder(temporary: &Path, run: &Path) -> PathBuf {
     let id = run.file_name().unwrap_or_default().to_string_lossy();
-    temporary.join(format!("{FEEDBACK_FOLDER}{id}"))
+    temporary.join(format!("box-feedback-{id}"))
 }
 
 /// Give each kept tool the base `PATH` and `TMPDIR` it does not set, what its interpreter,

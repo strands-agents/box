@@ -1000,7 +1000,7 @@ fn run(
         .to_path_buf();
     let start = launcher.feedback_start(&id, name, &last, &config);
     let result = launch.run_with_telemetry(args, session);
-    launcher.feedback_notice(&id, name, &project, &config, began, start);
+    launcher.feedback_notice(&id, name, &project, began, start);
     result
 }
 

@@ -20,8 +20,6 @@ const BODY_CAP: usize = 8192;
 const EDIT_HELP: &str = "# Edit the report, save, and quit.\n";
 /// `box run` says how many drafts wait each time their number reaches a multiple of this.
 const NOTICE_EVERY: usize = 5;
-/// The most folders of other boxes that one run takes reports from when it ends.
-const LEFT_FOLDERS: usize = 8;
 /// The most new drafts that one run queues, at its start and its end together.
 const RUN_DRAFTS: usize = 64;
 
@@ -737,19 +735,17 @@ impl Launcher {
     }
 
     /// Queue the reports the agent left during the run of `profile` in `project` that began at
-    /// `started` and whose `box.toml` is `config`, and say at most one thing about the drafts.
-    /// `start` is what [`Self::feedback_start`] returned: a run that fails before its box starts
-    /// has no `box.toml` left to find its folder by.
+    /// `started`, and say at most one thing about the drafts. `start` is what
+    /// [`Self::feedback_start`] returned: a run that fails before its box starts has no
+    /// `box.toml` left to find its folder by.
     pub fn feedback_notice(
         &self,
         box_id: &str,
         profile: &str,
         project: &Path,
-        config: &Path,
         started: SystemTime,
         start: Option<(PathBuf, usize)>,
     ) {
-        let (own, queued) = start.unzip();
         let queue = self.feedback_queue();
         // Before the inbox is read, so a report sent more than 7 days ago can be drafted again.
         let expired = expire(&queue, SystemTime::now());
@@ -761,53 +757,16 @@ impl Launcher {
             .into_iter()
             .map(|draft| draft.path)
             .collect();
-        let runs = self.runs_root();
-        let recorded = std::fs::read(config.with_file_name(super::PROFILE_RECORD)).ok();
-        let mut room = RUN_DRAFTS.saturating_sub(queued.unwrap_or(0));
-        let mut left = 0;
-        let inboxes = own
-            .iter()
-            .flat_map(|own| self.feedback_inboxes(own, box_id));
-        for (inbox, id) in inboxes {
-            // The agent names the folders. One is another box's only when `box` has that box's
-            // own record and the box is this profile's.
-            let run = runs.join(&id);
-            let known = std::fs::read(run.join(super::PROFILE_RECORD)).ok();
-            let other = id != box_id;
-            if other && (known.is_none() || known != recorded || left == LEFT_FOLDERS) {
-                continue;
-            }
-            // A box that runs still drafts in its folder, and a box that is held cannot start.
-            let Ok(super::Hold::Free(_held)) = super::hold(&runs, &id) else {
-                continue;
-            };
-            // Another box's reports are from the project that the box itself records.
-            let project = if other {
-                super::recorded_workspace(&run.join("box.toml"))
-                    .ok()
-                    .flatten()
-            } else {
-                Some(project.to_path_buf())
-            };
-            let Some(project) = project else {
-                continue;
-            };
-            // Only a folder that is taken counts, so boxes that are running use up none.
-            left += usize::from(other);
-            match self.feedback_take(&inbox, &id, profile, &project, started, room) {
-                Ok(taken) => room -= taken,
-                Err(error) => {
-                    eprintln!("box: could not queue the agent's feedback reports: {error}");
-                    break;
-                }
+        if let Some((inbox, queued)) = start {
+            let room = RUN_DRAFTS.saturating_sub(queued);
+            let taken = self.feedback_take(&inbox, box_id, profile, project, started, room);
+            if let Err(error) = taken {
+                eprintln!("box: could not queue the agent's feedback reports: {error}");
             }
         }
         let waiting = drafts(&queue).unwrap_or_default();
-        // A report that another box left is not this run's agent being blocked.
         let blocked = waiting.iter().any(|draft| {
-            !before.contains(&draft.path)
-                && text(&draft.value["run"], "box_id") == box_id
-                && text(&draft.value["report"], "unblocked") == "no"
+            !before.contains(&draft.path) && text(&draft.value["report"], "unblocked") == "no"
         });
         if blocked {
             eprintln!(
@@ -829,23 +788,6 @@ impl Launcher {
                 ),
             }
         }
-    }
-
-    /// The folders that can hold reports to take when the run of the box `box_id` ends, whose
-    /// own folder is `own`, each with the box ID in its name: the run's own, then each that
-    /// another box has in the same temporary folder, as a killed run leaves one.
-    fn feedback_inboxes(&self, own: &Path, box_id: &str) -> Vec<(PathBuf, String)> {
-        let left = own
-            .parent()
-            .and_then(|folder| std::fs::read_dir(folder).ok());
-        let left = left.into_iter().flatten().flatten().filter_map(|entry| {
-            let name = entry.file_name();
-            let id = name.to_str()?.strip_prefix(crate::tool::FEEDBACK_FOLDER)?;
-            (id != box_id && super::is_run_id(id)).then(|| (entry.path(), id.to_owned()))
-        });
-        std::iter::once((own.to_path_buf(), box_id.to_owned()))
-            .chain(left)
-            .collect()
     }
 
     /// The folder an agent drafts its reports in for the run whose `box.toml` is `config`: the

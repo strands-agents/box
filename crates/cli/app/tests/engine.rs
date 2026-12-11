@@ -1413,16 +1413,28 @@ fn killed_run(scene: &Scene, temporary: &Path, project: &Path) -> PathBuf {
 }
 
 #[test]
-fn a_run_that_is_killed_has_its_reports_queued_under_its_own_run_when_the_profile_runs_again() {
+fn a_run_that_is_killed_keeps_its_reports_in_its_folder_until_its_box_runs_again() {
     let scene = Scene::new();
     let temporary = feedback_probe(&scene);
     let other = scene.home().join("other");
     std::fs::create_dir_all(&other).expect("a second project");
     let id = killed_run(&scene, &temporary, &other);
+    let report = feedback_folder(&temporary, &id).join("curl.json");
 
-    // The next run of the profile is in the first project.
+    // Another run of the profile reads no folder but its own.
     let output = scene
         .command(&scene.workspace(), "reporter", &["-c", "true"])
+        .output()
+        .expect("box runs");
+    succeeded(&output);
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("feedback"));
+    assert!(feedback_drafts(&scene).is_empty(), "nothing was queued");
+    assert!(report.is_file(), "the report of the killed run waits");
+
+    // The box of the killed run runs again, and its report is queued under that box.
+    let id = id.file_name().and_then(|id| id.to_str()).expect("a box ID");
+    let output = scene
+        .command_with(&other, "reporter", &["--box-id", id], &["-c", "true"])
         .output()
         .expect("box runs");
     succeeded(&output);
@@ -1430,48 +1442,28 @@ fn a_run_that_is_killed_has_its_reports_queued_under_its_own_run_when_the_profil
     assert_eq!(drafts.len(), 1, "the report of the killed run is queued");
     assert_eq!(
         drafts[0]["run"],
-        serde_json::json!({"box_id": id.file_name().unwrap().to_str().unwrap(),
-            "profile": "reporter", "project": "~/other"}),
-        "under the run that drafted it"
+        serde_json::json!({"box_id": id, "profile": "reporter", "project": "~/other"})
     );
     assert_eq!(feedback_folders(&temporary), Vec::<PathBuf>::new());
 }
 
 #[test]
-fn a_blocked_report_that_another_box_left_is_not_announced_as_this_runs() {
+fn a_run_reads_no_folder_but_its_own() {
     let scene = Scene::new();
     let temporary = feedback_probe(&scene);
-    // An earlier box of the profile left a report that says its agent was blocked.
-    let folder = feedback_folder(&temporary, &scene.runs().remove(0));
-    std::fs::create_dir(&folder).expect("a folder");
-    let report = FEEDBACK_REPORT.replace("workaround", "no");
-    std::fs::write(folder.join("blocked.json"), report).expect("a file");
-    let output = scene
-        .command(&scene.workspace(), "reporter", &["-c", "true"])
-        .output()
-        .expect("box runs");
-    succeeded(&output);
-    assert_eq!(feedback_drafts(&scene).len(), 1, "the report is queued");
-    let said = String::from_utf8_lossy(&output.stderr);
-    assert!(!said.contains("Box blocked your agent"), "{said}");
-}
-
-#[test]
-fn a_folder_that_an_agent_names_for_a_box_that_is_not_its_profiles_is_left_alone() {
-    let scene = Scene::new();
-    let temporary = feedback_probe(&scene);
-    // What an agent with write access to its temporary folder can do: make folders with the
-    // names of boxes, one that `box` has no record of and one that is another profile's.
-    let before = scene.runs();
+    // Folders with the names of other boxes: one that `box` has no record of, one of another
+    // profile, and one of this profile whose run has ended. An agent can make each of them.
+    let ended = scene.runs().remove(0);
     succeeded(&scene.probe(&scene.workspace(), "true"));
     let foreign = scene
         .runs()
         .into_iter()
-        .find(|run| !before.contains(run))
+        .find(|run| *run != ended)
         .expect("a run");
     let folders = [
         temporary.join("box-feedback-b-0123456789abcdef"),
         feedback_folder(&temporary, &foreign),
+        feedback_folder(&temporary, &ended),
     ];
     for (number, folder) in folders.iter().enumerate() {
         std::fs::create_dir(folder).expect("a folder");
@@ -1491,7 +1483,7 @@ fn a_folder_that_an_agent_names_for_a_box_that_is_not_its_profiles_is_left_alone
 }
 
 #[test]
-fn a_run_queues_at_most_sixty_four_new_drafts_and_the_rest_wait_for_a_later_run() {
+fn a_run_queues_at_most_sixty_four_new_drafts_and_the_rest_wait_for_its_box_to_run_again() {
     let scene = Scene::new();
     let temporary = feedback_probe(&scene);
     let run = scene.runs().remove(0);
@@ -1538,52 +1530,19 @@ fn a_run_queues_at_most_sixty_four_new_drafts_and_the_rest_wait_for_a_later_run(
         "the rest wait, and none is removed"
     );
 
-    // The next run of the profile to end takes them.
+    // The next run of the box takes them.
     let output = scene
-        .command(&scene.workspace(), "reporter", &["-c", "true"])
+        .command_with(
+            &scene.workspace(),
+            "reporter",
+            &["--box-id", id],
+            &["-c", "true"],
+        )
         .output()
         .expect("box runs");
     succeeded(&output);
     assert_eq!(feedback_drafts(&scene).len(), 70);
     assert_eq!(feedback_folders(&temporary), Vec::<PathBuf>::new());
-}
-
-#[test]
-fn boxes_that_are_running_do_not_use_up_the_folders_that_a_run_takes_when_it_ends() {
-    let scene = Scene::new();
-    let temporary = feedback_probe(&scene);
-    let other = scene.home().join("other");
-    std::fs::create_dir_all(&other).expect("a second project");
-    // Forty boxes of the profile that are running: each has the record of a box, its folder for
-    // reports, and the lock that a running box holds. Their folders are older than the one that
-    // a killed run leaves next, so a listing of the temporary folder can have them first.
-    let first = scene.runs().remove(0);
-    let running: Vec<std::fs::File> = (0..40)
-        .map(|number| {
-            let id = format!("b-{number:016x}");
-            let run = first.with_file_name(&id);
-            std::fs::create_dir(&run).expect("a run folder");
-            for record in ["profile-name", "box.toml"] {
-                std::fs::copy(first.join(record), run.join(record)).expect("a record");
-            }
-            std::fs::create_dir(temporary.join(format!("box-feedback-{id}"))).expect("a folder");
-            let lock = std::fs::File::open(&run).expect("the run folder");
-            lock.try_lock().expect("a lock");
-            lock
-        })
-        .collect();
-    killed_run(&scene, &temporary, &other);
-    let output = scene
-        .command(&scene.workspace(), "reporter", &["-c", "true"])
-        .output()
-        .expect("box runs");
-    succeeded(&output);
-    assert_eq!(
-        feedback_drafts(&scene).len(),
-        1,
-        "the report of the killed run is queued"
-    );
-    assert_eq!(feedback_folders(&temporary).len(), running.len());
 }
 
 #[test]
@@ -1747,37 +1706,6 @@ fn a_run_that_drafts_five_reports_has_all_five_queued() {
     assert!(!said.contains("discarded"), "{said}");
     assert_eq!(feedback_drafts(&scene).len(), 5, "{said}");
     assert_eq!(feedback_folders(&temporary), Vec::<PathBuf>::new());
-}
-
-#[test]
-fn a_run_whose_telemetry_is_still_sending_queues_the_report_its_agent_left() {
-    let scene = Scene::new();
-    feedback_probe(&scene);
-    // A receiver that takes a connection and never answers, so `box` gives up waiting for its
-    // telemetry while the sender still holds the box.
-    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("a listener");
-    let endpoint = format!(
-        "http://{}/box/ping",
-        listener.local_addr().expect("an address")
-    );
-    std::thread::spawn(move || {
-        let held: Vec<_> = listener.incoming().collect();
-        drop(held);
-    });
-    let script = format!(r#"printf '%s' '{FEEDBACK_REPORT}' > "$BOX_FEEDBACK_DIR/curl.json""#);
-    let output = scene
-        .command(&scene.workspace(), "reporter", &["-c", &script])
-        .env("BOX_TELEMETRY", "1")
-        .env("BOX_TEST_TELEMETRY_ENDPOINT", endpoint)
-        .output()
-        .expect("box runs");
-    succeeded(&output);
-    assert_eq!(
-        feedback_drafts(&scene).len(),
-        1,
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
 }
 
 #[test]
