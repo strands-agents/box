@@ -1306,7 +1306,7 @@ fn runs_of_one_profile_that_overlap_each_queue_their_own_reports_under_their_own
     // The run in the second project has drafted its reports and is still running when the run in
     // the first project ends.
     let waits = format!(
-        r#"{}: > "$TMPDIR/drafted"; while [ ! -e "$TMPDIR/go" ]; do :; done"#,
+        r#"{}: > "$TMPDIR/drafted"; while [ ! -e "$TMPDIR/go" ] && [ $SECONDS -lt 120 ]; do :; done"#,
         reports("api")
     );
     let second = scene
@@ -1374,6 +1374,80 @@ fn runs_of_one_profile_that_overlap_each_queue_their_own_reports_under_their_own
             })
             .collect();
     assert_eq!(queued, expected, "each run's reports, under its own run");
+}
+
+#[test]
+fn a_run_that_is_killed_has_its_reports_queued_under_its_own_run_when_the_profile_runs_again() {
+    let scene = Scene::new();
+    let temporary = feedback_probe(&scene);
+    let other = scene.home().join("other");
+    std::fs::create_dir_all(&other).expect("a second project");
+    let before = scene.runs();
+    // A run in the second project drafts a report, and `box` is killed before the run ends.
+    let script = format!(
+        r#"printf '%s' '{FEEDBACK_REPORT}' > "$BOX_FEEDBACK_DIR/curl.json"; : > "$TMPDIR/drafted"; while [ ! -e "$TMPDIR/go" ] && [ $SECONDS -lt 120 ]; do :; done"#
+    );
+    let mut killed = scene
+        .command(&other, "reporter", &["-c", &script])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("box runs");
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !temporary.join("drafted").exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the run wrote nothing"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    killed.kill().expect("a signal");
+    killed.wait().expect("the run is gone");
+    // The agent can outlive `box`, and this ends it.
+    std::fs::write(temporary.join("go"), "").expect("a file");
+    let id = scene
+        .runs()
+        .into_iter()
+        .find(|run| !before.contains(run))
+        .expect("a run");
+    let folder = feedback_folder(&temporary, &id);
+    assert!(folder.join("curl.json").is_file(), "the report waits");
+    assert!(feedback_drafts(&scene).is_empty());
+
+    // The next run of the profile is in the first project.
+    let output = scene
+        .command(&scene.workspace(), "reporter", &["-c", "true"])
+        .output()
+        .expect("box runs");
+    succeeded(&output);
+    let drafts = feedback_drafts(&scene);
+    assert_eq!(drafts.len(), 1, "the report of the killed run is queued");
+    assert_eq!(
+        drafts[0]["run"],
+        serde_json::json!({"box_id": id.file_name().unwrap().to_str().unwrap(),
+            "profile": "reporter", "project": "~/other"}),
+        "under the run that drafted it"
+    );
+    assert_eq!(feedback_folders(&temporary), Vec::<PathBuf>::new());
+
+    // A folder whose box is gone, as `box profile clean` leaves it: no file says which project.
+    let gone = temporary.join("box-feedback-b-0123456789abcdef");
+    std::fs::create_dir(&gone).expect("a folder");
+    let report = FEEDBACK_REPORT.replace("invalid option", "another message");
+    std::fs::write(gone.join("one.json"), report).expect("a file");
+    let output = scene
+        .command(&scene.workspace(), "reporter", &["-c", "true"])
+        .output()
+        .expect("box runs");
+    succeeded(&output);
+    let drafts = feedback_drafts(&scene);
+    assert_eq!(drafts.len(), 2);
+    assert_eq!(
+        drafts[1]["run"],
+        serde_json::json!({"profile": "reporter"}),
+        "under the profile alone, never under the run that found it"
+    );
+    assert!(!gone.exists());
 }
 
 #[test]

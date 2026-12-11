@@ -17,6 +17,8 @@ report in full before it leaves your machine.
   folder is `box-feedback-<box ID>`, and the agent's `BOX_FEEDBACK_DIR` variable holds its path,
   so each run of a profile has a folder of its own. The agent gets no new tool and no
   new access, and it cannot send anything.
+- A run that is killed leaves its folder. The next run of the same profile to end takes the
+  reports in it, and lists them under the project and box ID of the run that drafted them.
 - The packs that come with `box` do not ask their agent to draft reports yet. That guidance comes
   in a later version, with the address that reports go to. Until then, a draft appears only when
   you ask your agent to write one into that folder.

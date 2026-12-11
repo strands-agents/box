@@ -52,6 +52,23 @@ profile can point `TMPDIR` at the project or at another profile's storage, and `
 empty, and remove no folder there. `feedback_notice` takes the reports in the run's folder and
 then removes the folder, which stays when it still holds something.
 
+A run that `box` cannot finish, such as one that is killed, leaves its folder. `feedback_inboxes`
+gives `feedback_notice` each such folder after the run's own: a folder in the same temporary
+folder that is named for a box ID whose box is not running. `box` holds that box while it takes
+the reports, with the lock that a running box holds, so the box cannot start meanwhile. The draft
+records that box's ID and the project in that box's own `box.toml`, never the project of the run
+that found the folder. When the box's folder is gone, or its `profile-name` is another
+profile's, the draft records the profile alone.
+
+What this leaves open:
+
+- The reports of a killed run wait until another run of the same profile ends. If none does, they
+  stay in the folder.
+- `box profile clean` deletes a box's own folder, and with it the record of its project. Reports
+  that the box left are then listed under the profile alone.
+- The temporary folder is the agent's, so the agent of one run can write into the folder of
+  another run of its profile, and that report is listed under the other run.
+
 The agent owns the folder, so `ingest` in `strands-box-cli-feedback` trusts nothing in it. It opens
 the folder without following a link and leaves a folder that is a link alone: an agent could
 otherwise point it at any folder the operator can write, and `box` would empty that folder. It
@@ -61,7 +78,7 @@ in one run, and takes those oldest first:
 
 | Entry | Result |
 | --- | --- |
-| A file that does not parse as JSON and was written after this run began | Left in the run's folder, in case its writer has not finished. |
+| A file that does not parse as JSON and was written after this run began | Left in the run's folder, in case its writer has not finished. The next run of the profile to end removes it. |
 | A link, an empty folder, a file over 16 KiB, or anything else that is not a JSON object | Removed. A folder that holds something stays. |
 | A report whose fingerprint matches a waiting draft | Removed, and that draft's `seen` goes up by one. The draft's fingerprint is the one it had when `box` queued it, kept in the draft's `fingerprint`, so an edit does not make the same problem a new one. |
 | A report whose fingerprint matches a sent report | Removed. The copy in `sent/` keeps the fingerprint that the draft was queued with. |
@@ -98,8 +115,6 @@ removed, so a failed write loses no report. `box run` prints how many files it r
 here never fails the run:
 `box run` says that it could not queue the reports, and they stay in the agent's folder.
 
-A run that `box` cannot finish, such as one that is killed, leaves its files in the folder. The
-next run of the same profile queues them under its own box ID.
 
 `expire` runs before each ingest and before `box feedback` reads the queue. It removes a draft,
 and the copy of a sent report, that `box` last wrote more than 7 days ago. A draft that old may be
@@ -182,5 +197,6 @@ operator removed or drop the count.
 | Report rules, cleaning, fingerprint, and `ingest` | `crates/cli/feedback/src/lib.rs` |
 | `box feedback` against a temporary home and a local receiver, with the questions asked on a pseudo-terminal | `crates/cli/app/tests/feedback.rs` |
 | Two runs of one profile at the same time each queue their own reports, under their own project and box ID | `runs_of_one_profile_that_overlap_each_queue_their_own_reports_under_their_own_run` in `crates/cli/app/tests/engine.rs` |
+| The next run of a profile queues the reports of a killed run under the killed run's project and box ID | `a_run_that_is_killed_has_its_reports_queued_under_its_own_run_when_the_profile_runs_again` in `crates/cli/app/tests/engine.rs` |
 | A real run queues the report that its agent wrote, and counts a repeat | `a_report_the_agent_leaves_in_its_temporary_folder_is_queued_when_the_run_ends` in `crates/cli/app/tests/engine.rs` |
 | `box run` speaks once for a blocked report, a fifth draft, or a last call | `a_run_speaks_about_feedback_once_for_a_blocked_report_a_fifth_draft_or_a_last_call` in `crates/cli/app/tests/engine.rs` |

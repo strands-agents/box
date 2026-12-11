@@ -687,12 +687,19 @@ impl Launcher {
     ) {
         let queue = self.feedback_queue();
         let homes = self.feedback_homes();
-        let mut run = Map::new();
-        run.insert("box_id".into(), box_id.into());
-        run.insert("profile".into(), profile.into());
-        run.insert("project".into(), project.display().to_string().into());
-        home_as_tilde(&mut run, &homes);
-        let run = Value::Object(run);
+        // A draft's record of its run, or the profile alone for a run whose project is unknown.
+        let record = |box_id: &str, project: Option<&Path>| {
+            let mut run = Map::new();
+            if project.is_some() {
+                run.insert("box_id".into(), box_id.into());
+            }
+            run.insert("profile".into(), profile.into());
+            if let Some(project) = project {
+                run.insert("project".into(), project.display().to_string().into());
+            }
+            home_as_tilde(&mut run, &homes);
+            Value::Object(run)
+        };
         let base = super::box_home_base(&self.host.home, &self.host.box_home);
         // Before the inbox is read, so a report sent more than 7 days ago can be drafted again.
         let expired = expire(&queue, SystemTime::now());
@@ -704,28 +711,29 @@ impl Launcher {
             .into_iter()
             .map(|draft| draft.path)
             .collect();
-        let taken = self
-            .feedback_inbox(config)
-            .filter(|inbox| inbox.symlink_metadata().is_ok_and(|inbox| inbox.is_dir()))
-            .map(|inbox| {
-                let taken = create_real_directory(&queue, base).and_then(|()| {
-                    ingest(&inbox, &queue, Some(&run), &homes, started)
-                        .map_err(|source| io_error("write", &queue, source))
-                });
-                // The run is over, so its folder goes, unless a file in it is still to be taken.
-                let _ = std::fs::remove_dir(&inbox);
-                taken
-            })
-            .transpose()
-            .unwrap_or_else(|error| {
-                eprintln!("box: could not queue the agent's feedback reports: {error}");
-                None
-            })
-            .unwrap_or_default();
-        if taken.discarded > 0 {
+        let mut discarded = 0;
+        for (inbox, id, project, _held) in self.feedback_inboxes(config, box_id, project) {
+            if !inbox.symlink_metadata().is_ok_and(|inbox| inbox.is_dir()) {
+                continue;
+            }
+            let run = record(&id, project.as_deref());
+            let taken = create_real_directory(&queue, base).and_then(|()| {
+                ingest(&inbox, &queue, Some(&run), &homes, started)
+                    .map_err(|source| io_error("write", &queue, source))
+            });
+            // Its run is over, so the folder goes, unless a file in it is still to be taken.
+            let _ = std::fs::remove_dir(&inbox);
+            match taken {
+                Ok(taken) => discarded += taken.discarded,
+                Err(error) => {
+                    eprintln!("box: could not queue the agent's feedback reports: {error}");
+                    break;
+                }
+            }
+        }
+        if discarded > 0 {
             eprintln!(
-                "box: discarded {} feedback file(s) from the agent: not a report, or past the limit of 3 for one run",
-                taken.discarded
+                "box: discarded {discarded} feedback file(s) from the agent: not a report, or past the limit of 3 for one run"
             );
         }
         let waiting = drafts(&queue).unwrap_or_default();
@@ -752,6 +760,52 @@ impl Launcher {
                 ),
             }
         }
+    }
+
+    /// The folders to take reports from when the run of the box `box_id` in `project` ends, whose
+    /// `box.toml` is `config`. Each has the box ID and the project of the run that drafted in
+    /// it, and the hold on a box that is not this one. The run's own folder is first. The rest
+    /// are folders that a killed run left: those of the profile's boxes that are not running.
+    fn feedback_inboxes(
+        &self,
+        config: &Path,
+        box_id: &str,
+        project: &Path,
+    ) -> Vec<(PathBuf, String, Option<PathBuf>, Option<std::fs::File>)> {
+        let Some(own) = self.feedback_inbox(config) else {
+            return Vec::new();
+        };
+        let runs = self.runs_root();
+        let profile = std::fs::read(config.with_file_name(super::PROFILE_RECORD)).ok();
+        let left = own
+            .parent()
+            .and_then(|folder| std::fs::read_dir(folder).ok());
+        let mut inboxes = vec![(own.clone(), box_id.to_owned(), Some(project.into()), None)];
+        for entry in left.into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let Some(id) = name
+                .to_str()
+                .and_then(|name| name.strip_prefix(crate::tool::FEEDBACK_FOLDER))
+                .filter(|id| *id != box_id && super::is_run_id(id))
+            else {
+                continue;
+            };
+            // A box that runs still drafts in its folder, and one that is held cannot start.
+            let Ok(super::Hold::Free(held)) = super::hold(&runs, id) else {
+                continue;
+            };
+            // The project that the box itself records, when the box is this profile's.
+            let run = runs.join(id);
+            let project = (std::fs::read(run.join(super::PROFILE_RECORD)).ok() == profile)
+                .then(|| {
+                    super::recorded_workspace(&run.join("box.toml"))
+                        .ok()
+                        .flatten()
+                })
+                .flatten();
+            inboxes.push((entry.path(), id.to_owned(), project, held));
+        }
+        inboxes
     }
 
     /// The folder an agent drafts its reports in for the run whose `box.toml` is `config`: the

@@ -2028,7 +2028,7 @@ reason, and the operator edits or discards it. The box's shell lacks the agent's
 an agent that cannot read `BOX_FEEDBACK_DIR` itself has to be told the folder for the run: by the
 operator, or by a pack's guidance once the profile language has a name for it. Any run of the
 profile can write in another run's folder, because the temporary folder is the agent's. A run that is killed leaves its reports for the next run of the
-profile. A repeat is judged by the report's kind and Box's message, so for the 7 days that
+profile, which queues them under the killed run's project and box ID. A repeat is judged by the report's kind and Box's message, so for the 7 days that
 `box` keeps the copy of a sent report, a later problem with the same message is dropped even when
 it concerns another file.
 

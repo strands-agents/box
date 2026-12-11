@@ -562,7 +562,9 @@ Ask your agent to write one JSON file into that folder, with the fields that
 [Feedback reports](../../FEEDBACK.md#what-a-report-holds) lists, and to use its file tool. A
 command in the box's shell does not have the agent's variables, so name the folder for an agent
 that cannot read `BOX_FEEDBACK_DIR` itself. While one run of the profile is going, its folder is
-the only one in the temporary folder whose name starts with `box-feedback-`.
+the only one in the temporary folder whose name starts with `box-feedback-`, unless a run that
+was killed left its folder. The next run of the profile to end takes the reports in such a folder
+under the run that drafted them, and removes it.
 
 ```json
 {"kind": "tool_differs", "unblocked": "workaround", "title": "Box curl rejects --retry",
