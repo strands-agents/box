@@ -484,11 +484,20 @@ fn check_protect(file: &toml::Table) -> Result<(), Refusal> {
                 return Err(Refusal::at(format!("{here} is a path, as a string"), &at));
             }
         };
-        if host_path(entry).is_none() {
+        let Some(path) = host_path(entry) else {
             return Err(Refusal::at(
                 format!(
                     "{here} = {entry:?} holds a placeholder that a path of a plugin does not \
                      take; write `${{{{ home }}}}/...`, `~/...`, or a full path"
+                ),
+                &at,
+            ));
+        };
+        if crate::host::is_double_slash_home(path.as_ref()) {
+            return Err(Refusal::at(
+                format!(
+                    "{here} = {entry:?} has a second `/` after the home, so it names no path \
+                     under the home; write one `/`"
                 ),
                 &at,
             ));
@@ -1995,6 +2004,18 @@ mod tests {
             (
                 "[protect]\npaths = [\"${{ home }}/${{ home }}\"]\n".to_string(),
                 placeholder("${{ home }}/${{ home }}"),
+            ),
+            (
+                "[protect]\npaths = [\"${{ home }}//op\"]\n".to_string(),
+                "`[protect] paths[0]` = \"${{ home }}//op\" has a second `/` after the home, so \
+                 it names no path under the home; write one `/`"
+                    .to_string(),
+            ),
+            (
+                "[protect]\npaths = [\"~//op\"]\n".to_string(),
+                "`[protect] paths[0]` = \"~//op\" has a second `/` after the home, so it names \
+                 no path under the home; write one `/`"
+                    .to_string(),
             ),
             (
                 "[protect]\npaths = [\"${{ home\"]\n".to_string(),

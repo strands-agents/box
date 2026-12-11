@@ -1287,6 +1287,59 @@ fn a_toolchain_the_host_lacks_leaves_the_run_and_its_dependencies() {
     );
 }
 
+/// **A profile value written `~//` is refused**, in a filesystem list, a `command`, and a secret
+/// source: it names no path under the home, and Box Core reads the rest as a full path.
+#[test]
+fn a_value_with_a_second_slash_after_the_tilde_is_refused() {
+    let scene = Scene::new();
+    let agent = "[agent]\ncommand = [\"/bin/x\"]";
+    for text in [
+        format!("{agent}\nfilesystem.read = [\"~//etc\"]"),
+        "[agent]\ncommand = [\"~//bin/x\"]".to_string(),
+        format!("{agent}\n[tool.t]\ncommand = [\"~//bin/x\"]"),
+        format!("{agent}\n[secret-source.vault]\ncommand = [\"~//bin/vault\", \"{{ref}}\"]"),
+    ] {
+        let error = scene.compile(&profile(&text), None).expect_err("a refusal");
+        assert!(
+            error.to_string().contains("has a second `/` after `~`"),
+            "{text}: {error}"
+        );
+    }
+    let mounts = format!("{agent}\nfilesystem.receive_mounts = [\"~//mnt\"]");
+    let error = scene
+        .compile_using_in(
+            &profile(&mounts),
+            &Context {
+                workspace: scene.workspace(),
+                os: "linux",
+            },
+            &mut Fixed,
+            "/usr/bin:/bin",
+        )
+        .expect_err("a refusal");
+    assert!(
+        error.to_string().contains("has a second `/` after `~`"),
+        "{error}"
+    );
+
+    std::fs::create_dir_all(scene.home().join("etc")).expect("a folder");
+    let compiled = scene
+        .compile(
+            &profile(&format!("{agent}\nfilesystem.read = [\"~/etc\"]")),
+            None,
+        )
+        .expect("a compile");
+    let home = std::fs::canonicalize(scene.home()).expect("a real home");
+    let read = &table(&compiled)["agent"]["filesystem"]["read"];
+    assert!(
+        read.as_array()
+            .expect("a list")
+            .contains(&home.join("etc").display().to_string().into()),
+        "{}",
+        compiled.box_toml
+    );
+}
+
 #[test]
 fn the_agent_enters_reads_and_writes_the_workspace() {
     let scene = Scene::new();

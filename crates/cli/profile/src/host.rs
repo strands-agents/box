@@ -186,13 +186,22 @@ pub(crate) fn find_on(search_path: &OsStr, name: &str) -> Option<PathBuf> {
     crate::program::candidates(folders, name).find(|candidate| is_executable_file(candidate))
 }
 
-/// `path` with a leading `~` component read as `home`.
-pub(crate) fn expand_home(home: &Path, path: &Path) -> PathBuf {
+/// `path` with a leading `~` component read as `home`; `~//x`, which names no path under the
+/// home, stays as written.
+pub fn expand_home(home: &Path, path: &Path) -> PathBuf {
+    if is_double_slash_home(path.as_os_str()) {
+        return path.to_path_buf();
+    }
     match path.strip_prefix("~") {
         Ok(rest) if rest.as_os_str().is_empty() => home.to_path_buf(),
         Ok(rest) => home.join(rest),
         Err(_) => path.to_path_buf(),
     }
+}
+
+/// Whether `text` starts with `~//`, a second `/` after `~`.
+pub fn is_double_slash_home(text: &OsStr) -> bool {
+    text.as_encoded_bytes().starts_with(b"~//")
 }
 
 /// `path` as a policy decision reports it: `~/...` under `home`.

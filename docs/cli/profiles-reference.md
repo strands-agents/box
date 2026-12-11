@@ -300,7 +300,8 @@ element) or that starts with a path name, such as `${{ home }}` or a `program` i
 2. Each later placeholder fills one folder or file name. Its value holds no `/`, and it is not `.`
    or `..`.
 3. The result is an absolute path, or a path that starts with `~/` for your home directory, and it
-   holds no `..`.
+   holds no `..`. `box` refuses any profile value that starts with `~//`, because it names no path
+   under your home; write one `/` after `~`.
 
 `box` refuses a path that goes through a link inside a folder the box can write, because the agent
 could change that link. Those folders are your project, the run's storage, `~/.strands/box`, and
