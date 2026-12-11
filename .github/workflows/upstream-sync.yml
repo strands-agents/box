@@ -1,0 +1,35 @@
+name: Upstream Sync
+
+# Keeps a copy of this repository, such as a fork, in step with the repository it copies.
+# The job runs only where the UPSTREAM_SYNC_SOURCE variable is set, so it never runs here.
+# docs/dev/upstream-sync.md describes the setup.
+
+on:
+  schedule:
+    - cron: '29 8 * * *'  # 3:29 AM EST (8:29 AM UTC) daily
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: upstream-sync
+
+jobs:
+  sync:
+    if: vars.UPSTREAM_SYNC_SOURCE != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout the sync script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/upstream-sync.sh
+          sparse-checkout-cone-mode: false
+      - name: Fast-forward main and tags
+        env:
+          UPSTREAM_SYNC_SOURCE: ${{ vars.UPSTREAM_SYNC_SOURCE }}
+          UPSTREAM_SYNC_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bash scripts/upstream-sync.sh
