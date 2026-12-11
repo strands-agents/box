@@ -454,13 +454,15 @@ fn known_text(raw: &Value) -> Map<String, Value> {
 
 /// Move the reports an agent wrote into `inbox` to the existing queue folder `drafts`, which the
 /// agent cannot reach, with `run` as each draft's record of the run it came from, and leave a file
-/// that does not parse and is newer than `started`.
+/// that does not parse and is newer than `started`. It queues at most `limit` new reports, and
+/// the rest stay in `inbox`.
 pub fn ingest(
     inbox: &Path,
     drafts: &Path,
     run: Option<&Value>,
     homes: &[String],
     started: std::time::SystemTime,
+    limit: usize,
 ) -> io::Result<Ingested> {
     use std::os::fd::AsRawFd as _;
     use std::os::unix::ffi::OsStrExt as _;
@@ -550,6 +552,10 @@ pub fn ingest(
             }
             remove(&name);
             done.repeats += 1;
+            continue;
+        }
+        // The agent decides how many reports it drafts, and the caller how many the operator gets.
+        if done.queued >= limit {
             continue;
         }
         let mut draft = Map::new();
@@ -751,7 +757,15 @@ mod tests {
         std::fs::write(inbox.join("one.json"), input.to_string()).unwrap();
         let run = json!({"box_id": "b-1", "profile": "claude", "project": "~/code/shop"});
         assert_eq!(
-            ingest(&inbox, &queue, Some(&run), &[], SystemTime::now()).unwrap(),
+            ingest(
+                &inbox,
+                &queue,
+                Some(&run),
+                &[],
+                SystemTime::now(),
+                usize::MAX
+            )
+            .unwrap(),
             Ingested {
                 queued: 1,
                 repeats: 0,
@@ -768,7 +782,7 @@ mod tests {
         assert!(draft["created_at_ms"].as_u64().unwrap() > 0);
         assert!(draft.get("problem").is_none());
         assert_eq!(
-            ingest(&inbox, &queue, None, &[], SystemTime::now()).unwrap(),
+            ingest(&inbox, &queue, None, &[], SystemTime::now(), usize::MAX).unwrap(),
             Ingested::default()
         );
     }
@@ -780,7 +794,7 @@ mod tests {
         input["title"] = "x".repeat(81).into();
         std::fs::write(inbox.join("long.json"), input.to_string()).unwrap();
         assert_eq!(
-            ingest(&inbox, &queue, None, &[], SystemTime::now())
+            ingest(&inbox, &queue, None, &[], SystemTime::now(), usize::MAX)
                 .unwrap()
                 .queued,
             1
@@ -806,7 +820,7 @@ mod tests {
         .unwrap();
         std::fs::create_dir(inbox.join("folder")).unwrap();
         assert_eq!(
-            ingest(&inbox, &queue, None, &[], SystemTime::now()).unwrap(),
+            ingest(&inbox, &queue, None, &[], SystemTime::now(), usize::MAX).unwrap(),
             Ingested {
                 queued: 0,
                 repeats: 0,
@@ -828,7 +842,7 @@ mod tests {
         }
         // Five files, four distinct messages: four drafts, and the fifth file is a repeat.
         assert_eq!(
-            ingest(&inbox, &queue, None, &[], SystemTime::now()).unwrap(),
+            ingest(&inbox, &queue, None, &[], SystemTime::now(), usize::MAX).unwrap(),
             Ingested {
                 queued: 4,
                 repeats: 1,
@@ -837,6 +851,30 @@ mod tests {
         );
         assert_eq!(drafts(&queue).unwrap().len(), 4);
         assert_eq!(std::fs::read_dir(&inbox).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn an_ingest_queues_no_more_new_reports_than_its_limit_and_leaves_the_rest() {
+        let (_root, inbox, queue) = state("limit");
+        // Three problems, oldest first, and a repeat of the first.
+        for (name, said, seconds) in [("a", "one", 1), ("b", "two", 2), ("c", "three", 3)] {
+            let mut input = report();
+            input["box_output"] = said.into();
+            written_at(&inbox, &format!("{name}.json"), &input, seconds);
+        }
+        let mut again = report();
+        again["box_output"] = "one".into();
+        written_at(&inbox, "d.json", &again, 4);
+        assert_eq!(
+            ingest(&inbox, &queue, None, &[], SystemTime::now(), 2).unwrap(),
+            Ingested {
+                queued: 2,
+                repeats: 1,
+                discarded: 0
+            }
+        );
+        assert!(inbox.join("c.json").exists(), "the third problem waits");
+        assert_eq!(std::fs::read_dir(&inbox).unwrap().count(), 1);
     }
 
     #[test]
@@ -855,7 +893,8 @@ mod tests {
                 &queue,
                 Some(&json!({"box_id": "b-1"})),
                 &[],
-                SystemTime::now()
+                SystemTime::now(),
+                usize::MAX
             )
             .unwrap()
             .queued,
@@ -869,7 +908,8 @@ mod tests {
                 &queue,
                 Some(&json!({"box_id": "b-2"})),
                 &[],
-                SystemTime::now()
+                SystemTime::now(),
+                usize::MAX
             )
             .unwrap(),
             Ingested {
@@ -895,7 +935,7 @@ mod tests {
         std::fs::remove_file(&queued[0].path).unwrap();
         write("after sending", "curl: invalid option");
         assert_eq!(
-            ingest(&inbox, &queue, None, &[], SystemTime::now()).unwrap(),
+            ingest(&inbox, &queue, None, &[], SystemTime::now(), usize::MAX).unwrap(),
             Ingested {
                 queued: 0,
                 repeats: 1,
@@ -913,7 +953,9 @@ mod tests {
         let held = lock(&queue).unwrap();
         let ingesting = {
             let (inbox, queue) = (inbox.clone(), queue.clone());
-            std::thread::spawn(move || ingest(&inbox, &queue, None, &[], SystemTime::now()))
+            std::thread::spawn(move || {
+                ingest(&inbox, &queue, None, &[], SystemTime::now(), usize::MAX)
+            })
         };
         std::thread::sleep(std::time::Duration::from_millis(300));
         assert!(
@@ -954,7 +996,7 @@ mod tests {
             };
             write(1);
             assert_eq!(
-                ingest(&inbox, &queue, None, &[], SystemTime::now())
+                ingest(&inbox, &queue, None, &[], SystemTime::now(), usize::MAX)
                     .unwrap()
                     .queued,
                 1
@@ -973,7 +1015,7 @@ mod tests {
 
             write(2);
             assert_eq!(
-                ingest(&inbox, &queue, None, &[], SystemTime::now()).unwrap(),
+                ingest(&inbox, &queue, None, &[], SystemTime::now(), usize::MAX).unwrap(),
                 Ingested {
                     queued: 0,
                     repeats: 1,
@@ -993,7 +1035,7 @@ mod tests {
             std::fs::remove_file(&waiting[0].path).unwrap();
             write(3);
             assert_eq!(
-                ingest(&inbox, &queue, None, &[], SystemTime::now()).unwrap(),
+                ingest(&inbox, &queue, None, &[], SystemTime::now(), usize::MAX).unwrap(),
                 Ingested {
                     queued: 0,
                     repeats: 1,
@@ -1026,7 +1068,7 @@ mod tests {
         std::fs::remove_dir(&inbox).unwrap();
         std::os::unix::fs::symlink(&victim, &inbox).unwrap();
         assert_eq!(
-            ingest(&inbox, &queue, None, &[], SystemTime::now()).unwrap(),
+            ingest(&inbox, &queue, None, &[], SystemTime::now(), usize::MAX).unwrap(),
             Ingested::default()
         );
         assert_eq!(
@@ -1062,7 +1104,7 @@ mod tests {
         input["token"] = "hunter2".into();
         std::fs::write(inbox.join("broken.json"), input.to_string()).unwrap();
         assert_eq!(
-            ingest(&inbox, &queue, None, &[], SystemTime::now())
+            ingest(&inbox, &queue, None, &[], SystemTime::now(), usize::MAX)
                 .unwrap()
                 .queued,
             2
@@ -1085,7 +1127,7 @@ mod tests {
         input["goal"] = 7.into();
         std::fs::write(inbox.join("raw.json"), input.to_string()).unwrap();
         assert_eq!(
-            ingest(&inbox, &queue, None, &[], SystemTime::now())
+            ingest(&inbox, &queue, None, &[], SystemTime::now(), usize::MAX)
                 .unwrap()
                 .queued,
             1
@@ -1113,7 +1155,7 @@ mod tests {
         old.set_modified(UNIX_EPOCH - std::time::Duration::from_secs(86_400))
             .unwrap();
         assert_eq!(
-            ingest(&inbox, &queue, None, &[], SystemTime::now()).unwrap(),
+            ingest(&inbox, &queue, None, &[], SystemTime::now(), usize::MAX).unwrap(),
             Ingested {
                 queued: 1,
                 repeats: 0,
@@ -1133,7 +1175,7 @@ mod tests {
         input["box_output"] = "denied on '/local/home/ann/notes/todo.txt'".into();
         std::fs::write(inbox.join("a.json"), input.to_string()).unwrap();
         assert_eq!(
-            ingest(&inbox, &queue, None, &homes, SystemTime::now())
+            ingest(&inbox, &queue, None, &homes, SystemTime::now(), usize::MAX)
                 .unwrap()
                 .queued,
             1
@@ -1158,6 +1200,7 @@ mod tests {
             None,
             &["/Users/bob".to_owned()],
             SystemTime::now(),
+            usize::MAX,
         )
         .unwrap();
         assert_eq!(
@@ -1220,7 +1263,7 @@ mod tests {
             "only the draft older than a week goes"
         );
         assert_eq!(
-            ingest(&inbox, &queue, None, &[], SystemTime::now())
+            ingest(&inbox, &queue, None, &[], SystemTime::now(), usize::MAX)
                 .unwrap()
                 .repeats,
             1
@@ -1235,7 +1278,7 @@ mod tests {
         assert!(!sent.join("was-sent.json").exists());
         std::fs::write(inbox.join("b.json"), Value::Object(report).to_string()).unwrap();
         assert_eq!(
-            ingest(&inbox, &queue, None, &[], SystemTime::now())
+            ingest(&inbox, &queue, None, &[], SystemTime::now(), usize::MAX)
                 .unwrap()
                 .queued,
             1
@@ -1313,7 +1356,7 @@ mod tests {
             std::fs::write(inbox.join(format!("{n}.txt")), "not a report").unwrap();
         }
         assert_eq!(
-            ingest(&inbox, &queue, None, &[], SystemTime::now())
+            ingest(&inbox, &queue, None, &[], SystemTime::now(), usize::MAX)
                 .unwrap()
                 .discarded,
             INBOX_ENTRY_CAP
@@ -1333,7 +1376,7 @@ mod tests {
         input["\u{1b}[2Jtoken"] = "x".into();
         std::fs::write(inbox.join("a.json"), input.to_string()).unwrap();
         assert_eq!(
-            ingest(&inbox, &queue, None, &homes, SystemTime::now())
+            ingest(&inbox, &queue, None, &homes, SystemTime::now(), usize::MAX)
                 .unwrap()
                 .queued,
             1
@@ -1345,7 +1388,7 @@ mod tests {
         // The same broken report in a later run is a repeat, and is not queued a second time.
         std::fs::write(inbox.join("b.json"), input.to_string()).unwrap();
         assert_eq!(
-            ingest(&inbox, &queue, None, &homes, SystemTime::now()).unwrap(),
+            ingest(&inbox, &queue, None, &homes, SystemTime::now(), usize::MAX).unwrap(),
             Ingested {
                 queued: 0,
                 repeats: 1,
@@ -1362,13 +1405,13 @@ mod tests {
         std::fs::write(inbox.join("half.json"), r#"{"kind": "refusal", "ti"#).unwrap();
         let before = SystemTime::now() - std::time::Duration::from_secs(60);
         assert_eq!(
-            ingest(&inbox, &queue, None, &[], before).unwrap(),
+            ingest(&inbox, &queue, None, &[], before, usize::MAX).unwrap(),
             Ingested::default()
         );
         assert!(inbox.join("half.json").exists());
         // A run that starts after the file was written removes it.
         assert_eq!(
-            ingest(&inbox, &queue, None, &[], SystemTime::now()).unwrap(),
+            ingest(&inbox, &queue, None, &[], SystemTime::now(), usize::MAX).unwrap(),
             Ingested {
                 queued: 0,
                 repeats: 0,
@@ -1397,7 +1440,7 @@ mod tests {
             written_at(&inbox, &format!("{name}.json"), &input, seconds);
         }
         assert_eq!(
-            ingest(&inbox, &queue, None, &[], SystemTime::now()).unwrap(),
+            ingest(&inbox, &queue, None, &[], SystemTime::now(), usize::MAX).unwrap(),
             Ingested {
                 queued: 1,
                 repeats: 1,
@@ -1419,7 +1462,7 @@ mod tests {
         // The name the draft would take is already there, so the write fails.
         let taken = format!("{:016}-{}-0.json", 5000, std::process::id());
         std::fs::create_dir(queue.join(taken)).unwrap();
-        assert!(ingest(&inbox, &queue, None, &[], SystemTime::now()).is_err());
+        assert!(ingest(&inbox, &queue, None, &[], SystemTime::now(), usize::MAX).is_err());
         assert!(inbox.join("a.json").exists(), "the report is not lost");
     }
 
@@ -1429,7 +1472,7 @@ mod tests {
         std::fs::write(inbox.join("a.json"), r#"{"token": "hunter2"}"#).unwrap();
         std::fs::write(inbox.join("b.json"), r#"{"title": " ", "goal": 7}"#).unwrap();
         assert_eq!(
-            ingest(&inbox, &queue, None, &[], SystemTime::now()).unwrap(),
+            ingest(&inbox, &queue, None, &[], SystemTime::now(), usize::MAX).unwrap(),
             Ingested {
                 queued: 0,
                 repeats: 0,

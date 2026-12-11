@@ -998,9 +998,9 @@ fn run(
         .moved()
         .map_or(project.as_path(), |(last, _)| last)
         .to_path_buf();
-    launcher.feedback_start(&id, name, &last, &config);
+    let queued = launcher.feedback_start(&id, name, &last, &config);
     let result = launch.run_with_telemetry(args, session);
-    launcher.feedback_notice(&id, name, &project, &config, began);
+    launcher.feedback_notice(&id, name, &project, &config, began, queued);
     result
 }
 

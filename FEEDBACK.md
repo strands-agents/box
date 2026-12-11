@@ -26,10 +26,10 @@ report in full before it leaves your machine.
   [`box feedback`](docs/cli/cli.md#have-your-agent-draft-a-report) says how.
 - When the run ends, `box` checks each file against the report's limits and moves it into a queue
   outside the box. It removes a file that is not a report, and counts a repeat of a report that
-  is waiting or sent in place of queuing it again. It removes no report for being one too many:
-  it takes up to 64 files from a folder each time, each of at most 16 KiB, from its own folder
-  and at most 8 that other runs left, and the rest wait for the next run of the profile. A report that breaks a limit is kept for you to fix
-  or discard, never cut.
+  is waiting or sent in place of queuing it again. One run queues at most 64 new drafts, each
+  from a file of at most 16 KiB. It removes no report for being one too many: a report past the
+  64 waits in its folder, and a later run of the profile takes it. A report that breaks a limit
+  is kept for you to fix or discard, never cut.
 - The queue is in your Box folder. `box` refuses a profile that would let an agent write there, so
   the agent cannot change a queued report. No pack that comes with `box` lets it read there.
 - `box run` tells you at the end when a report says the agent was blocked, each time the number
