@@ -243,7 +243,7 @@ jobs:
       - name: Assume the workloads role
         if: env.JUDGE == '--judge'
         id: role
-        uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5.1.1
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: ${{ secrets.WORKLOADS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
@@ -448,7 +448,7 @@ jobs:
       - name: Assume the workloads role
         if: env.MODEL == 'true'
         id: role
-        uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5.1.1
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: ${{ secrets.WORKLOADS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
@@ -585,7 +585,7 @@ jobs:
       - name: Assume the workloads role
         if: env.GUIDE_KEY == 'yes'
         id: role
-        uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5.1.1
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: ${{ secrets.WORKLOADS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
