@@ -1530,6 +1530,44 @@ fn a_run_queues_at_most_sixty_four_new_drafts_and_the_rest_wait_for_a_later_run(
 }
 
 #[test]
+fn boxes_that_are_running_do_not_use_up_the_folders_that_a_run_takes_when_it_ends() {
+    let scene = Scene::new();
+    let temporary = feedback_probe(&scene);
+    let other = scene.home().join("other");
+    std::fs::create_dir_all(&other).expect("a second project");
+    // Forty boxes of the profile that are running: each has the record of a box, its folder for
+    // reports, and the lock that a running box holds. Their folders are older than the one that
+    // a killed run leaves next, so a listing of the temporary folder can have them first.
+    let first = scene.runs().remove(0);
+    let running: Vec<std::fs::File> = (0..40)
+        .map(|number| {
+            let id = format!("b-{number:016x}");
+            let run = first.with_file_name(&id);
+            std::fs::create_dir(&run).expect("a run folder");
+            for record in ["profile-name", "box.toml"] {
+                std::fs::copy(first.join(record), run.join(record)).expect("a record");
+            }
+            std::fs::create_dir(temporary.join(format!("box-feedback-{id}"))).expect("a folder");
+            let lock = std::fs::File::open(&run).expect("the run folder");
+            lock.try_lock().expect("a lock");
+            lock
+        })
+        .collect();
+    killed_run(&scene, &temporary, &other);
+    let output = scene
+        .command(&scene.workspace(), "reporter", &["-c", "true"])
+        .output()
+        .expect("box runs");
+    succeeded(&output);
+    assert_eq!(
+        feedback_drafts(&scene).len(),
+        1,
+        "the report of the killed run is queued"
+    );
+    assert_eq!(feedback_folders(&temporary).len(), running.len());
+}
+
+#[test]
 fn a_killed_box_that_runs_again_in_another_project_keeps_its_reports_under_the_first_project() {
     let scene = Scene::new();
     let temporary = feedback_probe(&scene);

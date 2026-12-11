@@ -763,12 +763,13 @@ impl Launcher {
         let runs = self.runs_root();
         let recorded = std::fs::read(config.with_file_name(super::PROFILE_RECORD)).ok();
         let mut room = RUN_DRAFTS.saturating_sub(queued);
+        let mut left = 0;
         for (inbox, id) in self.feedback_inboxes(config, box_id) {
             // The agent names the folders. One is another box's only when `box` has that box's
             // own record and the box is this profile's.
             let run = runs.join(&id);
             let known = std::fs::read(run.join(super::PROFILE_RECORD)).ok();
-            if known.is_none() || known != recorded {
+            if known.is_none() || known != recorded || left == LEFT_FOLDERS {
                 continue;
             }
             // A box that runs still drafts in its folder, and a box that is held cannot start.
@@ -786,6 +787,8 @@ impl Launcher {
             let Some(project) = project else {
                 continue;
             };
+            // Only a folder that is taken counts, so boxes that are running use up none.
+            left += usize::from(id != box_id);
             match self.feedback_take(&inbox, &id, profile, &project, started, room) {
                 Ok(taken) => room -= taken,
                 Err(error) => {
@@ -820,9 +823,9 @@ impl Launcher {
         }
     }
 
-    /// The folders to take reports from when the run of the box `box_id` ends, whose `box.toml`
-    /// is `config`, each with the box ID in its name: the run's own, then at most
-    /// [`LEFT_FOLDERS`] that other boxes left in the same temporary folder, as a killed run does.
+    /// The folders that can hold reports to take when the run of the box `box_id` ends, whose
+    /// `box.toml` is `config`, each with the box ID in its name: the run's own, then each that
+    /// another box has in the same temporary folder, as a killed run leaves one.
     fn feedback_inboxes(&self, config: &Path, box_id: &str) -> Vec<(PathBuf, String)> {
         let Some(own) = self.feedback_inbox(config) else {
             return Vec::new();
@@ -830,16 +833,11 @@ impl Launcher {
         let left = own
             .parent()
             .and_then(|folder| std::fs::read_dir(folder).ok());
-        let left = left
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|entry| {
-                let name = entry.file_name();
-                let id = name.to_str()?.strip_prefix(crate::tool::FEEDBACK_FOLDER)?;
-                (id != box_id && super::is_run_id(id)).then(|| (entry.path(), id.to_owned()))
-            })
-            .take(LEFT_FOLDERS);
+        let left = left.into_iter().flatten().flatten().filter_map(|entry| {
+            let name = entry.file_name();
+            let id = name.to_str()?.strip_prefix(crate::tool::FEEDBACK_FOLDER)?;
+            (id != box_id && super::is_run_id(id)).then(|| (entry.path(), id.to_owned()))
+        });
         std::iter::once((own.clone(), box_id.to_owned()))
             .chain(left)
             .collect()

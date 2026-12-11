@@ -59,10 +59,11 @@ what is in it, and each records the project that the reports were drafted in:
   is there before the agent starts, under the project that the box was last in. `box run
   --box-id` can move a box to another project, and `Launch::moved` holds the one before.
 - Any run of the profile, when it ends. `feedback_inboxes` gives `feedback_notice` the run's own
-  folder and then at most 8 other folders in the same temporary folder that are named for a box
-  ID. The agent can make a folder with any name, so `feedback_notice` takes one only when `box`
+  folder and then the other folders in the same temporary folder that are named for a box ID,
+  and `feedback_notice` takes at most 8 of them. The agent can make a folder with any name, so
+  `feedback_notice` takes one only when `box`
   has that box's own folder and its `profile-name` is this profile's, and leaves any other
-  alone. It skips a folder whose box is running. It holds each other box while it
+  alone. It skips a folder whose box is running, and that folder is none of the 8. It holds each other box while it
   takes that box's reports, with the lock that a running box holds, so the box cannot start
   meanwhile and `box run --box-id` for it says that it is running. The draft records that box's ID
   and the project in that box's own `box.toml`.
@@ -216,6 +217,7 @@ operator removed or drop the count.
 | A killed box that runs again in another project keeps its earlier reports under the first project | `a_killed_box_that_runs_again_in_another_project_keeps_its_reports_under_the_first_project` in `crates/cli/app/tests/engine.rs` |
 | A run queues 64 new drafts at most, and the rest wait for a later run | `a_run_queues_at_most_sixty_four_new_drafts_and_the_rest_wait_for_a_later_run` in `crates/cli/app/tests/engine.rs` |
 | A folder named for a box that `box` has no record of, or for another profile's box, is left alone | `a_folder_that_an_agent_names_for_a_box_that_is_not_its_profiles_is_left_alone` in `crates/cli/app/tests/engine.rs` |
+| Boxes of the profile that are running use up none of the 8 folders a run takes | `boxes_that_are_running_do_not_use_up_the_folders_that_a_run_takes_when_it_ends` in `crates/cli/app/tests/engine.rs` |
 | The next run of a profile queues the reports of a killed run under the killed run's project and box ID | `a_run_that_is_killed_has_its_reports_queued_under_its_own_run_when_the_profile_runs_again` in `crates/cli/app/tests/engine.rs` |
 | A real run queues the report that its agent wrote, and counts a repeat | `a_report_the_agent_leaves_in_its_temporary_folder_is_queued_when_the_run_ends` in `crates/cli/app/tests/engine.rs` |
 | `box run` speaks once for a blocked report, a fifth draft, or a last call | `a_run_speaks_about_feedback_once_for_a_blocked_report_a_fifth_draft_or_a_last_call` in `crates/cli/app/tests/engine.rs` |
