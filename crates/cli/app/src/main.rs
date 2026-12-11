@@ -46,6 +46,7 @@ enum Command {
     #[command(after_help = format!("Examples:
   box run claude                        Start the claude profile here
   box run claude --no-banner            Run without the activity banner
+  box run claude --verbose              Show Box's full startup details on exit
   box run                               Choose a profile, or create one
   box run claude -- --continue          Pass arguments to the agent
   box run claude --box-id <BOX_ID>      Keep a saved run's policy history
@@ -65,6 +66,9 @@ Tip: Create a new profile with {}.", styled(true, Report::ACCENT, "box profile c
         /// Use the full terminal without the banner.
         #[arg(long, overrides_with = "banner")]
         no_banner: bool,
+        /// At a terminal, show every Box line on exit, including the full startup disclosure.
+        #[arg(long)]
+        verbose: bool,
         /// Arguments for the agent, after `--`.
         #[arg(last = true)]
         args: Vec<OsString>,
@@ -490,12 +494,13 @@ fn main() -> ExitCode {
             args,
             banner,
             no_banner,
+            verbose,
         } => {
             let banner = flag(banner, no_banner);
             return finish(
                 profile
                     .map_or_else(|| choose_profile(box_id.as_deref(), context), Ok)
-                    .and_then(|profile| run(&profile, box_id.as_deref(), &args, banner)),
+                    .and_then(|profile| run(&profile, box_id.as_deref(), &args, banner, verbose)),
                 context,
             );
         }
@@ -537,7 +542,7 @@ fn main() -> ExitCode {
     };
     match result {
         Ok(Some(name)) => finish(
-            run(&name, None, &[], None),
+            run(&name, None, &[], None, false),
             command.find_subcommand_mut("run").expect("run command"),
         ),
         result => finish(result.map(|_| ExitCode::SUCCESS), context),
@@ -915,6 +920,7 @@ fn run(
     box_id: Option<&str>,
     args: &[OsString],
     banner: Option<bool>,
+    verbose: bool,
 ) -> Result<ExitCode, Error> {
     let started = Instant::now();
     let launcher = run_launcher(banner);
@@ -927,7 +933,7 @@ fn run(
         create_from_starter,
         Session::delivering,
     )?;
-    launch.run_with_telemetry(args, session)
+    launch.verbose(verbose).run_with_telemetry(args, session)
 }
 
 fn capture_preparation(
