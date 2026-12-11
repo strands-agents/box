@@ -133,6 +133,11 @@ impl Internal {
             ) => Code::B0115.into(),
             Self::Containment(_) => Code::B0108.into(),
             #[cfg(target_os = "linux")]
+            Self::ResourceLimits {
+                reason: crate::run::resource_limits::Unenforceable::LauncherLimit { .. },
+                ..
+            } => Code::B0124.into(),
+            #[cfg(target_os = "linux")]
             Self::ResourceLimits { .. } => Code::B0123.into(),
             Self::Telemetry(_) => Code::T0103.into(),
             #[cfg(target_os = "linux")]

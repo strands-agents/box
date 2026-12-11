@@ -347,7 +347,9 @@ fn the_workload_ends_at_its_memory_limit_and_box_says_so() {
         "a workload the kernel ended does not report success: {text}"
     );
     assert!(
-        text.contains("error[B1004]") && text.contains("memory limit (64M)"),
+        text.contains("error[B1004]")
+            && text.contains("reached its memory limit (64M)")
+            && text.contains("raise `limits.memory`"),
         "Box says the workload reached its memory limit: {text}"
     );
 }
@@ -459,6 +461,58 @@ fn an_unenforceable_limit_refuses_before_a_secret_source_runs() {
             !ran.exists(),
             "{name}: no secret-source program runs for a box the cap refuses: {:?}, {text}",
             std::fs::read_to_string(&ran)
+        );
+    }
+}
+
+/// A launcher scope that caps memory or processes would no longer count the workload, whose cgroup
+/// sits directly under the user's service, so a box with a limit refuses to start there.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_limit_on_the_launchers_own_cgroup_refuses_the_box() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    if delegated_launcher().is_none() {
+        println!(
+            "skipping: this host has no delegated cgroup v2 subtree and `systemd-run --user \
+             --scope` does not give one, so no launcher scope can carry a limit here"
+        );
+        return;
+    }
+    for (name, property, knob) in [
+        ("cap-launcher-memory", "MemoryMax=2G", "memory.max"),
+        ("cap-launcher-tasks", "TasksMax=500", "pids.max"),
+    ] {
+        let launcher: Vec<String> = [
+            "systemd-run",
+            "--user",
+            "--scope",
+            "--quiet",
+            "-p",
+            property,
+            "--",
+        ]
+        .map(String::from)
+        .into();
+        let configured = unlimited(name);
+        let inner = limited_run(&configured, "processes = 32\n", &["cgroup"]);
+        let output = launched(&launcher, &inner)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run Box");
+        let text = stderr(&output);
+        assert!(
+            !output.status.success(),
+            "{name}: the box must not start: {text}"
+        );
+        assert!(
+            text.contains("error[B0124]") && text.contains(&format!("sets `{knob}` to")),
+            "{name}: the refusal names the launcher's limit: {text}"
+        );
+        assert!(
+            !String::from_utf8_lossy(&output.stdout).contains("cgroup="),
+            "{name}: the workload never ran: {output:?}"
         );
     }
 }

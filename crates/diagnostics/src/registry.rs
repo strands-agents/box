@@ -116,6 +116,7 @@ codes! {
     B0121 => strands_box error, "hosts without native filesystem policy", "Native filesystem policy needs macOS 27 or later and a build with the macOS 27 SDK, so the box did not start.";
     B0122 => strands_box error, "unusable box directories", "The box directory cannot be created, read, or used safely, or `HOME` is not set, so the box did not start.";
     B0123 => strands_box error, "resource limits this host cannot enforce", "`[limits]` sets `processes` or `memory`, and this host cannot give the box a cgroup with that cap, so the box did not start.";
+    B0124 => strands_box error, "a limit the box would take its workload out of", "`[limits]` sets `processes` or `memory`, and a cgroup between the box and `user@<uid>.service` sets a limit the box's own cgroup would sit outside, so the box did not start.";
     // Box: startup disclosures.
     B0201 => strands_box note, "filesystem grant disclosures", "A process reaches these paths directly, with no policy decision.";
     B0202 => strands_box note, "exposed credential stores", "A process's filesystem grant reaches a credential store.";
@@ -160,7 +161,7 @@ codes! {
     B1001 => strands_box warning, "shutdown failures", "Part of the box's shutdown failed.";
     B1002 => strands_box warning, "discarded messages", "Box held its messages while the workload drew on the terminal, and discarded those past its limit.";
     B1003 => strands_box error, "native enforcement failures during a run", "Native filesystem policy failed after the workload started, or did not stop cleanly, so the box stopped.";
-    B1004 => strands_box error, "workloads ended at their memory limit", "The workload reached `limits.memory`, so the kernel ended every process the box started.";
+    B1004 => strands_box error, "workloads ended for memory", "Linux's out-of-memory killer ended workload processes. The text says whether the workload reached `limits.memory` or the host or a cgroup above the box ran short of memory.";
     B1005 => strands_box warning, "process starts refused at the process limit", "The workload reached `limits.processes`, so some of its process or thread starts failed.";
     // Box: broker connections.
     B1101 => strands_box warning, "rejected broker clients", "The broker rejected a client of its socket.";

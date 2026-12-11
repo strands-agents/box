@@ -860,6 +860,12 @@ refuses to start, because a cap the operator wrote and the host silently dropped
 nothing. A container usually mounts the cgroup file system read-only and refuses too; its platform
 caps it instead.
 
+Because the leaf sits directly under `user@<uid>.service`, the workload leaves every cgroup between
+the box's own process and that service. A limit set there, such as a launcher scope's `MemoryMax=` or
+`TasksMax=`, would stop counting the workload, so the box refuses to start when one of those cgroups
+sets `memory.max` or `pids.max`, or `memory.swap.max` when the box sets no `memory` cap. Limits on
+`user@<uid>.service` and above still bound the leaf.
+
 macOS can't cap a whole process tree, so it refuses both keys.
 
 ## What's outside operating system enforcement

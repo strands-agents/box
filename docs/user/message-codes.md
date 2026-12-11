@@ -143,6 +143,7 @@ Each of these stops the box, almost always before the workload starts. `strands-
 | `B0121` | error | Native filesystem policy needs macOS 27 or later and a build with the macOS 27 SDK, so the box did not start. | Run on macOS 27 or later with a Box build made with its SDK, or turn native filesystem policy off. See [macOS requirements](macos-requirements.md#requirements). |
 | `B0122` | error | The box directory cannot be created, read, or used safely, or `HOME` is not set, so the box did not start. | Read the path and reason the text names. Set `HOME`, or give `box_dir` a directory you own that no other user can write. |
 | `B0123` | error | `[limits]` sets `processes` or `memory`, and this host cannot give the box a cgroup with that cap, so the box did not start. | Read the reason in the text. In an SSH or service session, start the box with `systemd-run --user --scope -- strands-box run ...`. Otherwise remove the key. See [process and memory limits](config.md#process-and-memory-limits). |
+| `B0124` | error | `[limits]` sets `processes` or `memory`, and a cgroup between the box and `user@<uid>.service` sets a limit the box's own cgroup would sit outside, so the box did not start. | Start the box in a cgroup with no `memory.max`, `pids.max`, or `memory.swap.max` between it and `user@<uid>.service`, for example `systemd-run --user --scope -- strands-box run ...`, or remove the key. See [process and memory limits](config.md#process-and-memory-limits). |
 
 <a id="b02"></a>
 
@@ -241,7 +242,7 @@ These apply only when native filesystem policy is on. See
 | `B1001` | warning | Part of the box's shutdown failed. | Read the part that the text names. A failed final history flush can lose pending history, as [history persistence and process crashes](policy.md#history-persistence-and-process-crashes) describes. |
 | `B1002` | warning | Box held its messages while the workload drew on the terminal, and discarded those past its limit. | Run the box with stderr sent to a file or a pipe to read every message as it is written. |
 | `B1003` | error | Native filesystem policy failed after the workload started, or did not stop cleanly, so the box stopped. | The workload ran. Read the reason in the text. See [experimental native filesystem policy](native-filesystem-policy.md). If it repeats, report it with the full stderr of the run. |
-| `B1004` | error | The workload reached `limits.memory`, so the kernel ended every process the box started. | Raise `limits.memory` if the work needs more memory, or find what in the workload ran away. |
+| `B1004` | error | Linux's out-of-memory killer ended workload processes. The text says whether the workload reached `limits.memory` or the host or a cgroup above the box ran short of memory. | When the workload reached `limits.memory`, raise it if the work needs more memory, or find what in the workload ran away. Otherwise free memory on the host, or raise the limit of the cgroup above the box. |
 | `B1005` | warning | The workload reached `limits.processes`, so some of its process or thread starts failed. | Raise `limits.processes` if the work needs more processes, or find what in the workload kept starting them. |
 
 <a id="b11"></a>

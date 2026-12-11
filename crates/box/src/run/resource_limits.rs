@@ -55,6 +55,19 @@ pub(crate) enum Unenforceable {
         enabled: String,
     },
     #[error(
+        "this process's cgroup `{cgroup}` sets `{knob}` to {value}, and the box's cgroup sits \
+         directly under `user@{uid}.service`, outside it, so the workload would no longer count \
+         against that limit. Start the box in a cgroup with no `memory.max`, `pids.max`, or \
+         `memory.swap.max` between it and `user@{uid}.service`, for example `systemd-run --user \
+         --scope -- strands-box run ...`, or remove the key"
+    )]
+    LauncherLimit {
+        cgroup: String,
+        knob: &'static str,
+        value: String,
+        uid: u32,
+    },
+    #[error(
         "this host has active swap but no `memory.swap.max`, so the memory cap could be passed \
          through swap. Enable swap accounting, turn swap off, or remove `limits.memory`"
     )]
@@ -95,6 +108,7 @@ impl WorkloadCgroup {
         // SAFETY: getuid has no failure mode and touches no memory.
         let uid = unsafe { libc::getuid() };
         let base = delegated_base(root, &own, uid, &limits)?;
+        launcher_limits(root, &own, &base, uid, &limits)?;
         sweep_stale_leaves(&base);
         let path = base.join(format!("{LEAF_PREFIX}{}", std::process::id()));
         std::fs::create_dir(&path)
@@ -154,15 +168,26 @@ impl WorkloadCgroup {
                 .and_then(|events| event_count(&events, key))
                 .unwrap_or(0)
         };
-        if let Some(memory) = self.limits.memory
-            && counter("memory.events", "oom_kill") > 0
-        {
-            ::diagnostics::diag!(
-                B1004,
-                "the workload reached its memory limit ({}), so the kernel ended the agent, its \
-                 tools, and its MCP servers together; raise `limits.memory` if the work needs more",
-                crate::record::config::limits::format_bytes(memory.get())
-            );
+        if let Some(memory) = self.limits.memory {
+            let limit = crate::record::config::limits::format_bytes(memory.get());
+            match memory_kill(
+                counter("memory.events", "oom"),
+                counter("memory.events", "oom_kill"),
+            ) {
+                MemoryKill::None => {}
+                MemoryKill::AtTheLimit => ::diagnostics::diag!(
+                    B1004,
+                    "Linux ended workload processes because the workload reached its memory limit \
+                     ({limit}), and the agent, its tools, and its MCP servers ended together; raise \
+                     `limits.memory` if the work needs more"
+                ),
+                MemoryKill::Elsewhere => ::diagnostics::diag!(
+                    B1004,
+                    "Linux's out-of-memory killer ended workload processes while the workload was \
+                     below its memory limit ({limit}), because the host or a cgroup above the box \
+                     ran short of memory; raising `limits.memory` does not help"
+                ),
+            }
         }
         if let Some(processes) = self.limits.processes {
             let refused = counter("pids.events", "max");
@@ -394,6 +419,56 @@ fn delegated_base(
     Ok(base)
 }
 
+/// Refuse when a cgroup between this process and the delegated base sets a limit the box's cgroup,
+/// which sits directly under the base, would take the workload out of.
+fn launcher_limits(
+    root: &Path,
+    proc_self_cgroup: &str,
+    base: &Path,
+    uid: u32,
+    limits: &ResourceLimits,
+) -> Result<(), Unenforceable> {
+    let own = proc_self_cgroup
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))
+        .ok_or(Unenforceable::NotCgroupV2)?
+        .trim();
+    // Box writes `memory.swap.max = 0` whenever it caps memory, which keeps any swap limit above.
+    let knobs: &[&'static str] = if limits.memory.is_some() {
+        &["memory.max", "pids.max"]
+    } else {
+        &["memory.max", "pids.max", "memory.swap.max"]
+    };
+    let mut cgroup = root.to_path_buf();
+    for segment in own.split('/').filter(|segment| !segment.is_empty()) {
+        cgroup.push(segment);
+        if !cgroup.starts_with(base) || cgroup == base {
+            continue;
+        }
+        for knob in knobs {
+            let file = cgroup.join(knob);
+            let value = match std::fs::read_to_string(&file) {
+                Ok(value) => value.trim().to_string(),
+                // A controller this cgroup does not enable sets no limit here.
+                Err(source) if source.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(source) => return Err(Unenforceable::io("reading", &file, source)),
+            };
+            if value != "max" {
+                return Err(Unenforceable::LauncherLimit {
+                    cgroup: cgroup.strip_prefix(root).map_or_else(
+                        |_| cgroup.display().to_string(),
+                        |path| format!("/{}", path.display()),
+                    ),
+                    knob,
+                    value,
+                    uid,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Remove each empty leaf a box that is no longer running left behind.
 fn sweep_stale_leaves(base: &Path) {
     let Ok(entries) = std::fs::read_dir(base) else {
@@ -418,6 +493,25 @@ fn sweep_stale_leaves(base: &Path) {
 /// Whether any swap device or file is in use.
 fn swap_is_active() -> bool {
     std::fs::read_to_string("/proc/swaps").map_or(true, |swaps| swaps.lines().count() > 1)
+}
+
+/// Why Linux ended workload processes for memory, read from the box cgroup's `memory.events`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MemoryKill {
+    None,
+    /// The cgroup's own `memory.max` ran out (`oom`), and a member was killed for it.
+    AtTheLimit,
+    /// A member was killed (`oom_kill`) with no out-of-memory event at the box's own limit.
+    Elsewhere,
+}
+
+/// Classify a kill from the `oom` and `oom_kill` counters of `memory.events`.
+fn memory_kill(oom: u64, oom_kill: u64) -> MemoryKill {
+    match (oom, oom_kill) {
+        (_, 0) => MemoryKill::None,
+        (0, _) => MemoryKill::Elsewhere,
+        _ => MemoryKill::AtTheLimit,
+    }
 }
 
 /// The value of one `key value` line of a cgroup events file.
@@ -643,6 +737,74 @@ mod tests {
             mounted_writable_cgroup2(directory.path()),
             Err(Unenforceable::NotCgroupV2)
         );
+    }
+
+    #[test]
+    fn a_limit_between_the_launcher_and_its_user_service_is_refused() {
+        let check = |files: &[(&str, &str)], limits: ResourceLimits| {
+            let (root, base) = tree("memory pids\n");
+            // A limit on the user's service itself still bounds the box's cgroup below it.
+            std::fs::write(base.join("memory.max"), "1073741824\n").unwrap();
+            std::fs::write(base.join("pids.max"), "64\n").unwrap();
+            for (at, value) in files {
+                std::fs::write(base.join(at), value).unwrap();
+            }
+            launcher_limits(root.path(), IN_A_SCOPE, &base, 1000, &limits)
+        };
+        let capped = limits(Some(64), Some(1 << 30));
+        let processes_only = limits(Some(64), None);
+        // Unlimited, or no controller file at that level: nothing to preserve.
+        assert_eq!(check(&[], capped), Ok(()));
+        assert_eq!(
+            check(
+                &[
+                    ("app.slice/memory.max", "max\n"),
+                    ("app.slice/run-1.scope/pids.max", "max\n"),
+                    ("app.slice/run-1.scope/memory.swap.max", "max\n"),
+                ],
+                processes_only
+            ),
+            Ok(())
+        );
+        // A finite limit on the launcher's scope or on a slice between it and the user's service.
+        for (at, knob, limits) in [
+            ("app.slice/run-1.scope/memory.max", "memory.max", capped),
+            ("app.slice/run-1.scope/pids.max", "pids.max", capped),
+            ("app.slice/memory.max", "memory.max", processes_only),
+            ("app.slice/pids.max", "pids.max", processes_only),
+            (
+                "app.slice/run-1.scope/memory.swap.max",
+                "memory.swap.max",
+                processes_only,
+            ),
+        ] {
+            let refusal = check(&[(at, "8589934592\n")], limits).unwrap_err();
+            assert!(
+                matches!(&refusal, Unenforceable::LauncherLimit { knob: k, value, .. } if *k == knob && value == "8589934592"),
+                "{at}: {refusal}"
+            );
+            assert!(
+                refusal.to_string().contains(at.rsplit_once('/').unwrap().0),
+                "{refusal}"
+            );
+        }
+        // With memory capped, Box writes `memory.swap.max = 0`, which keeps a swap limit above.
+        assert_eq!(
+            check(
+                &[("app.slice/run-1.scope/memory.swap.max", "1073741824\n")],
+                capped
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_memory_kill_blames_the_box_limit_only_when_the_limit_ran_out() {
+        assert_eq!(memory_kill(0, 0), MemoryKill::None);
+        assert_eq!(memory_kill(3, 0), MemoryKill::None);
+        assert_eq!(memory_kill(1, 2), MemoryKill::AtTheLimit);
+        // A kill with no out-of-memory event at the box's own limit came from elsewhere.
+        assert_eq!(memory_kill(0, 1), MemoryKill::Elsewhere);
     }
 
     #[test]

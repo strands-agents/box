@@ -262,7 +262,9 @@ memory = "8G"
 - **`memory`** takes a number of bytes, or a string of digits followed by `K`, `M`, `G`, or `T`,
   each a power of 1024. Swap does not count as room: the workload can't use swap to pass the cap.
   At the cap, the kernel ends the whole workload together, rather than one process it picks. Box
-  then prints `error[B1004]` with the cap, and the run's exit status is not success.
+  then prints `error[B1004]` with the cap, and the run's exit status is not success. When Linux ends
+  a workload process for memory while the workload is below its cap, because the host or a cgroup
+  above the box ran short, `error[B1004]` says so, and raising the cap does not help.
 
 Set each cap well above what a normal run uses, so only a runaway reaches it. A coding agent with a
 parallel build and a test runner can hold a few thousand threads, and memory the workload caches
@@ -283,7 +285,11 @@ At startup the box prints the caps it applied, as
 When a cap is set and the host can't enforce it, the box doesn't start, and `error[B0123]` names the
 reason and its fix: no cgroup v2, no delegated subtree, a delegated subtree without the `pids` or
 `memory` controller, a read-only cgroup file system as in most containers, or active swap without
-swap accounting. A box with a cap also refuses a `write` grant that reaches `/sys/fs/cgroup`, and any
+swap accounting. A box with a cap also refuses to start, with `error[B0124]`, when the cgroup it
+starts in, or one between that cgroup and `user@<uid>.service`, sets `memory.max`, `pids.max`, or,
+without `memory`, `memory.swap.max`: the box's own cgroup sits directly under `user@<uid>.service`,
+so the workload would no longer count against that limit. The text names the cgroup and its limit.
+A box with a cap also refuses a `write` grant that reaches `/sys/fs/cgroup`, and any
 grant that reaches the user's runtime directory `/run/user/<uid>`, where the user's service manager
 listens, because the workload could move itself out of its cgroup through either. A box run as root
 also refuses a grant on the system manager's sockets, `/run/systemd/private` and
