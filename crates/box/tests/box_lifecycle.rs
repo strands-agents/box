@@ -125,6 +125,41 @@ when temporal {
     );
 }
 
+/// `run` refuses a rule that carries an unknown annotation, before any platform check and any
+/// workload, and names the policy file, the rule, the annotation, and a known name.
+#[test]
+fn create_refuses_an_unknown_annotation_and_names_the_policy_file() {
+    let (box_, output) = Request::with_policy(
+        "life-annotation",
+        r#"@id("model_connect")
+@reason("Only the model endpoint is reachable.")
+permit(principal == Box::Agent::"self", action == Box::Action::"shell:exec", resource);
+"#,
+    )
+    .attempt();
+
+    assert!(
+        !output.status.success(),
+        "run must refuse an unknown annotation: {output:?}"
+    );
+    let said = stderr(&output);
+    let expected = format!(
+        "strands-box: error[B0103]: policy file {} will not load: policy uses an unknown \
+         annotation: rule @id(\"model_connect\") (rule 1) carries the unknown annotation \
+         `@reason` (did you mean `@description`?); Box reads only `@id` and `@description`; keep \
+         any other note as a `//` comment",
+        box_.config().with_file_name("policy.dw").display()
+    );
+    assert!(
+        said.lines().any(|line| line == expected),
+        "the refusal must be the line `{expected}`: {said}"
+    );
+    assert!(
+        !said.contains("starting workload"),
+        "a refused policy must start no workload: {said}"
+    );
+}
+
 // ── `update`: the narrow half of `create` ────────────────────────────────────
 //
 // Added under the interface freeze, with the maintainers' explicit approval. Each test

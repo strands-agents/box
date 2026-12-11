@@ -345,14 +345,16 @@ MCP tool's action or the actions of two servers, whether or not it reads the inp
 of mixed types, so the rule would stay pending until discovery finishes and then be dropped, and its
 other arms would go unenforced. It also
 refuses a temporal predicate on `mcp:call::error` or a per-tool `::error`, because an MCP call records only
-`::response`, and one on `net:connect::error`, because a connect records only `::response`.
+`::response`, and one on `net:connect::error`, because a connect records only `::response`. It also
+refuses a rule that carries an annotation other than `@id` or `@description`, because Box reads no
+other: a denial message written as `@reason` would load and never reach the agent.
 
 The `run` verb validates the policy before it writes any box state. A box with no local MCP server
 validates against the complete action schema. Passing this check confirms the policy text;
 opening or recovering saved history can still prevent startup.
 
 A box with a local MCP server can finish the check only after the server reports its tools. Up
-front, `run` checks syntax, macro expansion, provider use, MCP and connect `::error` predicates, and the action
+front, `run` checks syntax, macro expansion, provider use, annotations, MCP and connect `::error` predicates, and the action
 family of each rule that reads `context.input`. The per-tool actions don't exist until a server
 reports its tools, so `run` stages each server's schema as it arrives and validates the whole policy
 once more when every server has reported. Until then a tool call for that server is denied without
