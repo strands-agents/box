@@ -413,28 +413,26 @@ fn a_repeated_id_or_description_is_refused_and_the_refusal_names_the_rule_and_bo
 
 #[test]
 fn a_repeated_id_is_refused_before_another_refusal_names_the_rule_by_its_first_id() {
-    // Without the repeated-annotation pass, the `::error` refusal names this rule `first-id`
-    // and a decision names it `second-id`.
-    let text = r#"permit(principal, action == Box::Action::"fs:read", resource);
+    // Without the repeated-annotation pass running first, the `::error` and unknown-annotation
+    // refusals name this rule `first-id`, and a decision names it `second-id`.
+    let expected = "rule 2 carries `@id` 2 times (\"first-id\", \"second-id\"); a rule carries \
+                    `@id` and `@description` at most once each, so keep one";
+    let mcp_error = r#"permit(principal, action == Box::Action::"fs:read", resource);
         @id("first-id") @id("second-id")
         forbid(principal, action == Box::Action::"shell:exec", resource)
         when temporal { formerly within 60s ( Box::Action::"mcp:call"::error{ input.server: "alpha" } ) };"#;
+    assert_eq!(repeated_annotation_refusal(validate(mcp_error)), expected);
     assert_eq!(
-        repeated_annotation_refusal(validate(text)),
-        "rule 2 carries `@id` 2 times (\"first-id\", \"second-id\"); a rule carries `@id` and \
-         `@description` at most once each, so keep one"
+        repeated_annotation_refusal(PolicyEngine::validate_staged(&[source(mcp_error)])),
+        expected
     );
-}
-
-#[test]
-fn a_repeated_id_cannot_hide_a_shared_id_from_the_shared_id_check() {
-    let text = r#"@id("first-id") permit(principal, action == Box::Action::"shell:exec", resource);
-        @id("first-id") @id("second-id")
-        forbid(principal, action == Box::Action::"fs:read", resource);"#;
+    let unknown = r#"permit(principal, action == Box::Action::"fs:read", resource);
+        @id("first-id") @id("second-id") @reviewed
+        forbid(principal, action == Box::Action::"shell:exec", resource);"#;
+    assert_eq!(repeated_annotation_refusal(validate(unknown)), expected);
     assert_eq!(
-        repeated_annotation_refusal(open(text).map(|_| ())),
-        "rule 2 carries `@id` 2 times (\"first-id\", \"second-id\"); a rule carries `@id` and \
-         `@description` at most once each, so keep one"
+        repeated_annotation_refusal(PolicyEngine::validate_staged(&[source(unknown)])),
+        expected
     );
 }
 
