@@ -75,13 +75,13 @@ curl -fsSL https://raw.githubusercontent.com/strands-agents/box/refs/heads/main/
 ```
 
 The script selects the latest release and downloads the archive for your operating system and CPU architecture.
-It verifies the checksum and checks the extracted files in temporary storage.
-It then unpacks the archive into `./box-core`.
+It verifies the checksum and checks the extracted files in temporary storage, and on macOS it also verifies the Apple signature, Team ID, and Gatekeeper assessment before unpacking into `./box-core`.
 Run `box` by its path, and keep the entire directory together.
 The version command prints `strands-box` followed by the release version.
 
 Set `BOX_VERSION` to select a release tag and `BOX_DOWNLOAD_DIR` to select a destination.
 Use a fresh destination to keep a previous installation if the final extraction fails.
+On macOS, set `BOX_ALLOW_UNSIGNED=1` only to skip Apple signature and Gatekeeper checks for an unsigned build you trust.
 
 ### macOS
 
@@ -104,6 +104,38 @@ Steps 2 to 8 below follow the macOS Strands CLI example.
 
 Check the [Linux requirements](./linux-requirements.md) before running a workload; a successful `box --version` does not test sandbox startup.
 Use the [platform comparison](../design/platform-differences.md) when adapting a macOS configuration.
+
+### Check the download
+
+Every published Box Core release asset, including Linux archives and `SHA256SUMS.txt`, has a GitHub build provenance attestation from the release workflow.
+To verify a downloaded archive with the GitHub CLI, run:
+
+```sh
+gh attestation verify box-<tag>-aarch64-apple-darwin.tar.gz \
+  --repo strands-agents/box \
+  --signer-workflow strands-agents/box/.github/workflows/deploy-box-artifact.yml \
+  --source-ref refs/heads/main
+```
+
+Replace the archive filename with the file you downloaded, such as `box-<tag>-linux-arm64.tar.gz` or `box-<tag>-linux-x86_64.tar.gz`.
+See the [release process guide](../dev/releases.md) for details on the workflow and branch flags.
+
+On macOS, `download.sh` verifies the Apple signature, Team ID `94KV3E626L`, signing identifier `com.amazon.strands.box`, Gatekeeper assessment, the top-level `./box-core/box` launcher script, and the top-level helper symlinks before unpacking into `./box-core`.
+Releases before `v0.2.0` predate signed macOS bundles; `download.sh` refuses them by default unless `BOX_ALLOW_UNSIGNED=1` is set.
+To check an unpacked macOS bundle by hand, run:
+
+```sh
+codesign --verify --strict --verbose=2 \
+  --test-requirement '=identifier "com.amazon.strands.box" and anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "94KV3E626L"' \
+  ./box-core/Box.app \
+  ./box-core/Box.app/Contents/MacOS/strands-box-sock-alias \
+  ./box-core/Box.app/Contents/MacOS/strands-box-contain-trampoline
+```
+
+`./box-core/box` is an unsigned shell launcher outside `Box.app`, and the top-level helper entries are symlinks into `Box.app/Contents/MacOS/`.
+Check `./box-core/box` (which runs `Box.app/Contents/MacOS/box`) and those symlink targets separately when verifying by hand.
+
+Official Box Core releases use the workflow `strands-agents/box/.github/workflows/deploy-box-artifact.yml` on `refs/heads/main`, signing identifier `com.amazon.strands.box`, and Apple Team ID `94KV3E626L`.
 
 <a id="build-from-source"></a>
 <details>

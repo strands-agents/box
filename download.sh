@@ -3,7 +3,9 @@
 #
 # Downloads a prebuilt box tarball from strands-agents/box GitHub Releases for
 # macOS on Apple silicon or Linux on ARM64 or x86-64. Verifies it against
-# SHA256SUMS.txt and unpacks its files into a local directory (./box-core by default).
+# SHA256SUMS.txt (and on macOS, its Apple signature, Team ID, Gatekeeper
+# assessment, launcher, and helper links) before unpacking its files into a
+# local directory (./box-core by default).
 #
 # It does not install anything: nothing is copied to a system directory, your
 # PATH is not changed, and no shell startup file is edited. To run the box,
@@ -13,19 +15,33 @@
 #   curl -fsSL https://raw.githubusercontent.com/strands-agents/box/main/download.sh | sh
 #
 # Environment overrides:
-#   BOX_VERSION        Release tag to download (e.g. v0.1.0). Default: latest.
-#   BOX_DOWNLOAD_DIR   Directory to unpack into. Default: ./box-core.
-#   BOX_REPO           GitHub owner/name. Default: strands-agents/box.
+#   BOX_VERSION         Release tag to download (e.g. v0.1.0). Default: latest.
+#   BOX_DOWNLOAD_DIR    Directory to unpack into. Default: ./box-core.
+#   BOX_REPO            GitHub owner/name. Default: strands-agents/box.
+#   BOX_ALLOW_UNSIGNED  Set to 1 to skip macOS Apple signature and Gatekeeper
+#                       checks. Default: 0.
 
 set -eu
+LC_ALL=C
+export LC_ALL
+
+# Publisher Team ID and signing identifier for signed macOS releases.
+readonly BOX_TEAM_ID='94KV3E626L'
+readonly BOX_IDENTIFIER='com.amazon.strands.box'
 
 REPO="${BOX_REPO:-strands-agents/box}"
 VERSION="${BOX_VERSION:-}"
 DOWNLOAD_DIR="${BOX_DOWNLOAD_DIR:-./box-core}"
+ALLOW_UNSIGNED="${BOX_ALLOW_UNSIGNED-0}"
 
 log() { printf '%s\n' "$*" >&2; }
 die() { log "download.sh: error: $*"; exit 1; }
 need() { command -v "$1" >/dev/null 2>&1 || die "required command not found: $1"; }
+
+case "$ALLOW_UNSIGNED" in
+    0|1) ;;
+    *) die "BOX_ALLOW_UNSIGNED must be 0 or 1" ;;
+esac
 
 host_os="$(uname -s)"
 host_arch="$(uname -m)"
@@ -59,9 +75,22 @@ fi
 
 need tar
 need awk
+need cat
 need mktemp
 need find
 need dirname
+if [ "$host_os" = Darwin ]; then
+    need readlink
+    if [ "$ALLOW_UNSIGNED" -eq 0 ]; then
+        [ -n "$BOX_TEAM_ID" ] ||
+            die "the release publisher must configure the signing Team ID, or set BOX_ALLOW_UNSIGNED=1 for an unsigned release"
+        case "$BOX_TEAM_ID" in *[!A-Z0-9]*) die "invalid publisher Team ID" ;; esac
+        [ "${#BOX_TEAM_ID}" -eq 10 ] || die "invalid publisher Team ID"
+        need cmp
+        need codesign
+        need spctl
+    fi
+fi
 
 if [ -z "$VERSION" ]; then
     log "Resolving latest release from ${REPO}..."
@@ -152,6 +181,78 @@ if [ "$host_os" = Linux ]; then
         || die "cannot run the Linux package. It requires glibc 2.34 or newer,
 the GCC runtime library, and execution permission in the destination (or its parent when creating a new destination).
 The existing destination files were not changed. See the error above."
+elif [ "$host_os" = Darwin ]; then
+    if [ -L "${staged}/Box.app" ]; then
+        die "${asset} contains an invalid Box.app symlink"
+    fi
+    if [ -d "${staged}/Box.app" ]; then
+        for part in Box.app/Contents Box.app/Contents/MacOS; do
+            [ ! -L "${staged}/${part}" ] \
+                || die "${asset} contains an invalid ${part} symlink"
+        done
+        for name in box strands-box-sock-alias strands-box-contain-trampoline; do
+            file="${staged}/Box.app/Contents/MacOS/${name}"
+            [ ! -L "$file" ] && has_execute_mode "$file" \
+                || die "${asset} is missing a regular executable: Box.app/Contents/MacOS/${name}"
+        done
+        [ ! -L "${staged}/box" ] && has_execute_mode "${staged}/box" \
+            || die "${asset} is missing a regular executable launcher: box"
+        for name in strands-box-sock-alias strands-box-contain-trampoline; do
+            helper="${staged}/${name}"
+            target="Box.app/Contents/MacOS/${name}"
+            [ -L "$helper" ] && [ "$(readlink "$helper")" = "$target" ] && has_execute_mode "$helper" \
+                || die "${asset} is missing an executable helper link: ${name}"
+        done
+        if [ "$ALLOW_UNSIGNED" -eq 1 ]; then
+            log "Allowing unsigned release; Apple signature and Gatekeeper checks are skipped."
+        else
+            cat > "${tmp}/launcher" <<'BOX_CORE_LAUNCHER'
+#!/bin/sh
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+exec "$root/Box.app/Contents/MacOS/box" "$@"
+BOX_CORE_LAUNCHER
+            cmp -s "${tmp}/launcher" "${staged}/box" \
+                || die "${asset} has an unexpected macOS launcher: box"
+            requirement="=identifier \"${BOX_IDENTIFIER}\" and anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"${BOX_TEAM_ID}\""
+            for target in Box.app Box.app/Contents/MacOS/strands-box-sock-alias Box.app/Contents/MacOS/strands-box-contain-trampoline; do
+                codesign --display --verbose=4 -r- "${staged}/${target}" > "${tmp}/signature" 2>&1 \
+                    || die "cannot read signing identity: ${target}"
+                awk -v identifier="$BOX_IDENTIFIER" -v team="$BOX_TEAM_ID" '
+                    /^Identifier=/ { identities++; if ($0 != "Identifier=" identifier) bad = 1 }
+                    /^Authority=/ { authorities++; if (authorities == 1 && $0 !~ /^Authority=Developer ID Application: /) bad = 1 }
+                    /^Authority=Developer ID Application: / { developers++ }
+                    /^TeamIdentifier=/ { teams++; if ($0 != "TeamIdentifier=" team) bad = 1 }
+                    /^CodeDirectory / {
+                        directories++
+                        if ($0 !~ /flags=0x[0-9a-fA-F]+\(.*runtime.*\)/ || $0 ~ /adhoc/) bad = 1
+                    }
+                    /^Timestamp=/ { timestamps++; if ($0 !~ /^Timestamp=./) bad = 1 }
+                    /^designated => / { requirements++ }
+                    /^Signature=adhoc/ { bad = 1 }
+                    END { exit (bad || identities != 1 || developers != 1 || teams != 1 ||
+                                directories != 1 || timestamps != 1 || requirements != 1) }
+                ' "${tmp}/signature" || die "unexpected publisher or signing options: ${target}"
+                codesign --verify --strict --verbose=2 --test-requirement "$requirement" "${staged}/${target}" > "${tmp}/verify" 2>&1 \
+                    || { cat "${tmp}/verify" >&2; die "signature verification failed: ${target}"; }
+                assessment=install
+                [ "$target" != Box.app ] || assessment=execute
+                spctl --assess --type "$assessment" "${staged}/${target}" > "${tmp}/gatekeeper" 2>&1 \
+                    || { cat "${tmp}/gatekeeper" >&2; die "Gatekeeper assessment failed: ${target}"; }
+            done
+            log "Apple signature verified."
+        fi
+    else
+        if [ "$ALLOW_UNSIGNED" -eq 0 ]; then
+            die "${asset} predates signed macOS releases; set BOX_ALLOW_UNSIGNED=1 to download it"
+        fi
+        for name in box strands-box-sock-alias strands-box-contain-trampoline; do
+            file="${staged}/${name}"
+            [ ! -L "$file" ] && has_execute_mode "$file" \
+                || die "${asset} is missing a regular executable: ${name}"
+        done
+        log "Allowing unsigned release; Apple signature and Gatekeeper checks are skipped."
+    fi
 fi
 
 mkdir -p "$DOWNLOAD_DIR"
