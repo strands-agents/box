@@ -14,7 +14,7 @@ and [feedback is not telemetry](decisions.md#feedback-is-its-own-route-and-never
 
 | Step | Where | What happens |
 | --- | --- | --- |
-| Draft | The agent's temporary folder, `box-feedback/` in `${{ storage.tmp }}` | The agent writes one JSON file for each report, with its own file tool. |
+| Draft | The run's own folder in the agent's temporary folder, `box-feedback-<box ID>` in `${{ storage.tmp }}` | The agent writes one JSON file for each report, with its own file tool. |
 | Queue | `box run`, as it ends | `box` moves each report to `feedback/drafts/` in the Box home, and prints at most one line about the drafts. |
 | Review | `box feedback` | The operator lists the drafts by run, and reads, edits, discards, or sends each one. |
 | Send | `box feedback send` | `box` prints the exact body, asks, and posts it to the address in `BOX_FEEDBACK_ENDPOINT`. A copy goes to `feedback/sent/`. |
@@ -26,11 +26,20 @@ already gives its agent a temporary folder that it can write.
 
 No pack that comes with `box` tells its agent to draft a report in this version. That guidance
 comes in a later version, with the address that reports go to. Until then a draft is a JSON file
-that the operator asks the agent to write into `box-feedback/` in the run's temporary folder.
+that the operator asks the agent to write into the run's folder, as
+[`box feedback`](../../cli/cli.md#have-your-agent-draft-a-report) says.
 
-The folder differs for each profile, and the box's shell does not have the agent's variables, so a
-shell command cannot read `TMPDIR`. A pack's guidance has to name the folder and tell the agent to
-use its file tool.
+The runs of one profile share the agent's temporary folder, so each run has a folder of its own
+in it, named for the run's box ID. `compose` in `crates/cli/profile/src/tool.rs` puts its path in
+the agent's `BOX_FEEDBACK_DIR`, for an agent whose table sets `TMPDIR`, and `feedback_start` makes
+the folder before the agent starts. Both ask `feedback_folder` for the path. `box` owns the
+variable, so a value that a profile gives it is replaced. An agent whose `TMPDIR` is outside its
+profile's storage gets the variable too, and `box` neither makes nor reads that folder.
+
+The box's shell does not have the agent's variables, so a shell command cannot read
+`BOX_FEEDBACK_DIR`. An agent that cannot read its own environment has to be told the folder. The
+operator can name it, because `box run` prints the box ID. A pack's guidance cannot yet: the
+profile language has no name for the box ID or for this folder, and the guidance needs one.
 
 ## What `box run` does with the folder
 
@@ -39,8 +48,9 @@ when the run ends, whatever its exit status. Only a `TMPDIR` whose real path is 
 the run's own profile counts, and that real path is the one opened, so `..` or a link in the
 spelling changes nothing. The profile is the one in the `profile-name` record beside the run's
 `box.toml`. A
-profile can point `TMPDIR` at the project or at another profile's storage, and a project can hold
-a folder named `box-feedback` that `box` must not empty.
+profile can point `TMPDIR` at the project or at another profile's storage, and `box` must make,
+empty, and remove no folder there. `feedback_notice` takes the reports in the run's folder and
+then removes the folder, which stays when it still holds something.
 
 The agent owns the folder, so `ingest` in `strands-box-cli-feedback` trusts nothing in it. It opens
 the folder without following a link and leaves a folder that is a link alone: an agent could
@@ -51,7 +61,7 @@ in one run, and takes those oldest first:
 
 | Entry | Result |
 | --- | --- |
-| A file that does not parse as JSON and was written after this run began | Left for the next run of the profile. Two runs of one profile share the folder, and the other run may still be writing the file. |
+| A file that does not parse as JSON and was written after this run began | Left in the run's folder, in case its writer has not finished. |
 | A link, an empty folder, a file over 16 KiB, or anything else that is not a JSON object | Removed. A folder that holds something stays. |
 | A report whose fingerprint matches a waiting draft | Removed, and that draft's `seen` goes up by one. The draft's fingerprint is the one it had when `box` queued it, kept in the draft's `fingerprint`, so an edit does not make the same problem a new one. |
 | A report whose fingerprint matches a sent report | Removed. The copy in `sent/` keeps the fingerprint that the draft was queued with. |
@@ -59,7 +69,7 @@ in one run, and takes those oldest first:
 | A report that breaks a rule, such as a title over 80 characters or an unknown field | Queued with the rule in `problem`, and only its known text fields, cleaned and uncut. `box feedback` sends it only after an edit that passes. One that keeps no known text is removed, and one whose fingerprint matches a waiting draft or a sent report is a repeat, as above. |
 | Any other report | Checked, cleaned, and queued with the run's box ID, profile, and project folder in `run`. The project folder has the home folder as `~`. `box feedback` never sends `run`. |
 
-Two runs can end at the same moment, and two runs of one profile share the folder. `ingest` holds
+Two runs can end at the same moment. `ingest` holds
 a lock on `feedback/drafts/` from before it reads the folder until its last write, so one run at a
 time looks for a problem in the queue and writes the draft or the count. The second of two runs
 that drafted one problem then finds the first run's draft and counts a repeat. `box feedback`
@@ -171,5 +181,6 @@ operator removed or drop the count.
 | --- | --- |
 | Report rules, cleaning, fingerprint, and `ingest` | `crates/cli/feedback/src/lib.rs` |
 | `box feedback` against a temporary home and a local receiver, with the questions asked on a pseudo-terminal | `crates/cli/app/tests/feedback.rs` |
+| Two runs of one profile at the same time each queue their own reports, under their own project and box ID | `runs_of_one_profile_that_overlap_each_queue_their_own_reports_under_their_own_run` in `crates/cli/app/tests/engine.rs` |
 | A real run queues the report that its agent wrote, and counts a repeat | `a_report_the_agent_leaves_in_its_temporary_folder_is_queued_when_the_run_ends` in `crates/cli/app/tests/engine.rs` |
 | `box run` speaks once for a blocked report, a fifth draft, or a last call | `a_run_speaks_about_feedback_once_for_a_blocked_report_a_fifth_draft_or_a_last_call` in `crates/cli/app/tests/engine.rs` |

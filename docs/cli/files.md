@@ -168,8 +168,9 @@ random ID that your reports carry, which is not the telemetry ID. Each draft rec
 the project folder, and the box ID of the run it came from, and `box` never sends them. `box` deletes a draft 7 days
 after it queued it, last counted a repeat on it, or last saved your edit to it. It deletes the copy
 of a sent report 7 days after you sent it, and the same problem can then be drafted again. The
-agent writes a report in its own temporary folder, and `box run` moves it here when the run ends,
-so the agent can't change a report once it is queued. [`box feedback`](cli.md#box-feedback) reads
+agent writes a report in its run's folder, `box-feedback-<box ID>` in its own temporary folder.
+`box run` makes that folder when the run starts, and moves the reports here and removes the
+folder when the run ends, so the agent can't change a report once it is queued. [`box feedback`](cli.md#box-feedback) reads
 and removes them.
 
 ## Deleting files

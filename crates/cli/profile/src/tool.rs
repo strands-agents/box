@@ -808,12 +808,28 @@ pub fn scratch(run: &Path, tool: &str) -> PathBuf {
     run.join(SCRATCH).join(tool)
 }
 
+/// The folder in the agent's temporary folder `temporary` for the feedback reports that the agent
+/// drafts in the run whose directory is `run`.
+pub fn feedback_folder(temporary: &Path, run: &Path) -> PathBuf {
+    let id = run.file_name().unwrap_or_default().to_string_lossy();
+    temporary.join(format!("box-feedback-{id}"))
+}
+
 /// Give each kept tool the base `PATH` and `TMPDIR` it does not set, what its interpreter,
 /// helpers, and the tools its tool pack extends need, and the workspace as far as
 /// `[project] access` allows; drop a tool whose
 /// interpreter a `when` removed.
 pub(crate) fn compose(resolved: &mut Resolved, tools: &mut Tools, workspace: &Path, run: &Path) {
     let access = resolved.project_access();
+    // Runs of one profile share the agent's temporary folder, so each run's agent is told the
+    // folder of its own run for the feedback reports it drafts.
+    if let Some(temporary) = resolved.agent.env.get("TMPDIR") {
+        let folder = feedback_folder(Path::new(temporary), run);
+        resolved
+            .agent
+            .env
+            .insert("BOX_FEEDBACK_DIR".into(), folder.display().to_string());
+    }
     tools
         .found
         .retain(|found| resolved.tool.contains_key(&found.name));

@@ -551,6 +551,25 @@ Nothing is sent until you run `box feedback send` and answer yes.
 To report a problem or an idea yourself, open an
 [issue](https://github.com/strands-agents/box/issues/new/choose).
 
+### Have your agent draft a report
+
+Each run has a folder of its own for its agent's reports: `box-feedback-<box ID>` in the agent's
+temporary folder. For the agent packs that come with `box`, that temporary folder is
+`~/.strands/box/storage/<profile>/default/agent/tmp`. `box run` prints the box ID when the run
+starts, makes the folder, and puts its path in the agent's `BOX_FEEDBACK_DIR` variable.
+
+Ask your agent to write one JSON file into that folder, with the fields that
+[Feedback reports](../../FEEDBACK.md#what-a-report-holds) lists, and to use its file tool. A
+command in the box's shell does not have the agent's variables, so name the folder for an agent
+that cannot read `BOX_FEEDBACK_DIR` itself. While one run of the profile is going, its folder is
+the only one in the temporary folder whose name starts with `box-feedback-`.
+
+```json
+{"kind": "tool_differs", "unblocked": "workaround", "title": "Box curl rejects --retry",
+ "goal": "fetch a page", "tried": "curl --retry 3 https://example.com",
+ "box_output": "curl: invalid option '--retry'"}
+```
+
 ```sh
 box feedback
 ```

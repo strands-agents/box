@@ -665,6 +665,16 @@ impl Launcher {
         )
     }
 
+    /// Make the folder that the agent drafts its reports in for the run whose `box.toml` is
+    /// `config`.
+    pub fn feedback_start(&self, config: &Path) {
+        use std::os::unix::fs::DirBuilderExt as _;
+        if let Some(inbox) = self.feedback_inbox(config) {
+            // An agent's file tool makes the folder too, so a failure here is not the run's.
+            let _ = std::fs::DirBuilder::new().mode(0o700).create(inbox);
+        }
+    }
+
     /// Queue the reports the agent left during the run of `profile` in `project` that began at
     /// `started` and whose `box.toml` is `config`, and say at most one thing about the drafts.
     pub fn feedback_notice(
@@ -698,10 +708,13 @@ impl Launcher {
             .feedback_inbox(config)
             .filter(|inbox| inbox.symlink_metadata().is_ok_and(|inbox| inbox.is_dir()))
             .map(|inbox| {
-                create_real_directory(&queue, base).and_then(|()| {
+                let taken = create_real_directory(&queue, base).and_then(|()| {
                     ingest(&inbox, &queue, Some(&run), &homes, started)
                         .map_err(|source| io_error("write", &queue, source))
-                })
+                });
+                // The run is over, so its folder goes, unless a file in it is still to be taken.
+                let _ = std::fs::remove_dir(&inbox);
+                taken
             })
             .transpose()
             .unwrap_or_else(|error| {
@@ -741,11 +754,12 @@ impl Launcher {
         }
     }
 
-    /// The folder an agent drafts its reports in: `box-feedback` in the temporary folder that the
-    /// run's `box.toml` at `config` gives the agent, when that folder is in the storage of the
-    /// profile that the run's folder records.
+    /// The folder an agent drafts its reports in for the run whose `box.toml` is `config`: the
+    /// run's own folder in the temporary folder that `box.toml` gives the agent, when that
+    /// temporary folder is in the storage of the profile that the run's folder records.
     fn feedback_inbox(&self, config: &Path) -> Option<PathBuf> {
-        let record = std::fs::read_to_string(config.with_file_name(super::PROFILE_RECORD)).ok()?;
+        let run = config.parent()?;
+        let record = std::fs::read_to_string(run.join(super::PROFILE_RECORD)).ok()?;
         let profile = super::profile_of(&record)?;
         let config: toml::Value = toml::from_str(&std::fs::read_to_string(config).ok()?).ok()?;
         let temporary = Path::new(config.get("agent")?.get("env")?.get("TMPDIR")?.as_str()?);
@@ -755,6 +769,6 @@ impl Launcher {
         let storage = std::fs::canonicalize(self.storage_folder(profile)).ok()?;
         temporary
             .starts_with(storage)
-            .then(|| temporary.join("box-feedback"))
+            .then(|| crate::tool::feedback_folder(&temporary, run))
     }
 }

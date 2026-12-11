@@ -2005,8 +2005,10 @@ number still asks once for each draft.
 <a id="the-agent-drafts-a-feedback-report-as-a-file"></a>
 ### The agent drafts a feedback report as a file in its own temporary folder, and gets no tool for it
 
-The agent writes a report as a JSON file in `box-feedback/` in its temporary folder, and `box run`
-moves it to the operator's queue when the run ends. `box` gives the agent no tool, server, grant,
+The agent writes a report as a JSON file in its run's own folder, `box-feedback-<box ID>` in its
+temporary folder, and `box run` moves it to the operator's queue when the run ends. `box run`
+makes that folder when the run starts and puts its path in the agent's `BOX_FEEDBACK_DIR`. `box`
+gives the agent no tool, server, grant,
 or policy rule for feedback, so a profile that does not want reports loses nothing, and the same
 few lines of guidance work for every agent. The queue is in the Box home, which
 [no profile can grant](#a-run-cannot-write-what-a-later-run-trusts), so the agent cannot change
@@ -2016,11 +2018,16 @@ a report once it is queued.
 and an entry in the agent's MCP settings, the wiring differs for each agent, and the agent used
 the tool only when its guidance named it, so the guidance was needed anyway. A tool in Box Core's
 trusted process: it changes the frozen broker protocol and stored records. A folder of its own
-under the operator's home: it needs a grant and a policy rule in every profile.
+under the operator's home: it needs a grant and a policy rule in every profile. One folder for
+every run of a profile, `box-feedback/` in the temporary folder: shipped first. Two runs of the
+profile at the same time drafted in it, and the first to end took the other's reports under its
+own project.
 
 **Cost.** A report that breaks a limit is not returned to the agent to shorten. It waits with the
-reason, and the operator edits or discards it. The box's shell lacks the agent's `TMPDIR`, so a
-pack's guidance has to name the folder for the run. A run that is killed leaves its reports for the next run of the
+reason, and the operator edits or discards it. The box's shell lacks the agent's variables, so
+an agent that cannot read `BOX_FEEDBACK_DIR` itself has to be told the folder for the run: by the
+operator, or by a pack's guidance once the profile language has a name for it. Any run of the
+profile can write in another run's folder, because the temporary folder is the agent's. A run that is killed leaves its reports for the next run of the
 profile. A repeat is judged by the report's kind and Box's message, so for the 7 days that
 `box` keeps the copy of a sent report, a later problem with the same message is dropped even when
 it concerns another file.
