@@ -6044,7 +6044,7 @@ mod on_the_host {
             env.remove("TERM");
             env.remove("COLORTERM");
         }
-        // A table's settings, with each run's own box folder and run directory masked.
+        // A table's settings, with each run's own box folder, run directory, and box ID masked.
         let tables = |file: &toml::Value, key: &str| {
             let folder = file["box_dir"].as_str().expect("a box folder");
             let run = Path::new(folder)
@@ -6056,6 +6056,7 @@ mod on_the_host {
                 .expect("TOML")
                 .replace(folder, "<box>")
                 .replace(&run, "<run>")
+                .replace(file["name"].as_str().expect("a box ID"), "<id>")
         };
         for key in ["agent", "tool", "egress"] {
             assert_eq!(tables(&run, key), tables(&trial, key), "{key}");

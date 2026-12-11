@@ -101,7 +101,7 @@ jobs:
 
       # The CLI's packages only: Box Core's tests run in rust-test-lint.yml.
       - name: Test
-        run: cargo test -p strands-box-cli -p strands-box-cli-pack-tests -p strands-box-cli-profile -p strands-box-cli-telemetry --all-features
+        run: cargo test -p strands-box-cli -p strands-box-cli-feedback -p strands-box-cli-pack-tests -p strands-box-cli-profile -p strands-box-cli-telemetry --all-features
 
       # Test the ordinary library separately: the app's dev dependency enables test-transport.
       - name: Test telemetry endpoint without test transport
@@ -302,7 +302,7 @@ jobs:
           if [ "$SUITE" = core ]; then
             cargo test -p strands-box-cli --all-features --test engine
           else
-            cargo test -p strands-box-cli -p strands-box-cli-pack-tests -p strands-box-cli-profile -p strands-box-cli-telemetry --all-features
+            cargo test -p strands-box-cli -p strands-box-cli-feedback -p strands-box-cli-pack-tests -p strands-box-cli-profile -p strands-box-cli-telemetry --all-features
           fi
 
       - name: Test telemetry endpoint without test transport

@@ -58,6 +58,7 @@ shows how to set it up, run it, and change what the agent can reach.
 - [Policy reference](policies-reference.md): how `box` joins a run's policy, and each rule it
   writes.
 - [Usage telemetry](../../CLI_TELEMETRY.md): what `box` sends about your runs, and how to turn it off.
+- [Feedback reports](../../FEEDBACK.md): what a report your agent drafts holds, and how you review and send it.
 
 ## Help
 
