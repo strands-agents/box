@@ -101,19 +101,8 @@ impl SecretSources {
         protected_sources: &[AuthoritySource],
         disclosure: impl std::io::Write,
     ) -> Result<Self, BoxError> {
-        let enabled = record.experimental_features.secret_sources;
-        let declared = DeclaredSources::check(&record.secret_source, enabled)?;
-        Self::checked_for_record(record, declared, protected_sources, disclosure)
-    }
-
-    /// [`check`](Self::check) of `record`, whose checked declarations are `declared`.
-    fn checked_for_record(
-        record: &Record,
-        declared: DeclaredSources,
-        protected_sources: &[AuthoritySource],
-        disclosure: impl std::io::Write,
-    ) -> Result<Self, BoxError> {
         let entries = &record.secret_source;
+        let declared = DeclaredSources::check(entries)?;
         let tables = record.process_tables();
         Self::checked(entries, declared, &tables, protected_sources, disclosure)
             .map(|sources| sources.reading(record))
@@ -123,7 +112,6 @@ impl SecretSources {
     /// when no reference names a scheme of `entries`, no program runs, so no table is checked.
     pub(crate) fn check_for_references<'a>(
         entries: &BTreeMap<String, SecretSourceEntry>,
-        enabled: bool,
         tables: &ProcessTables,
         references: impl IntoIterator<Item = &'a str>,
         disclosure: impl std::io::Write,
@@ -133,7 +121,7 @@ impl SecretSources {
         });
         let none = BTreeMap::new();
         let entries = if read { entries } else { &none };
-        let declared = DeclaredSources::check(entries, enabled)?;
+        let declared = DeclaredSources::check(entries)?;
         Self::checked(entries, declared, tables, &[], disclosure).map(SchemaSecrets)
     }
 

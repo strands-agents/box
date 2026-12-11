@@ -44,6 +44,51 @@ fn a_check_names_the_line_rule_and_hint_of_an_unknown_action() {
     assert_eq!(finding.rules()[0].id(), Some("run"));
 }
 
+/// **A check reads a configuration that declares a secret source with no
+/// `[experimental-features]` table**, as `run` reads it, and it starts no program; with
+/// `secret-sources = false` beside the table it refuses the configuration, as `run` does.
+#[test]
+fn a_check_reads_a_declared_secret_source_with_no_experimental_switch() {
+    let directory = tempfile::tempdir().expect("a directory");
+    let marker = directory.path().join("ran");
+    let config = configuration(
+        directory.path(),
+        &format!(
+            "policy = \"policy.dw\"\n\
+             [secret-source.vault]\nprotocol = \"box.secret-source.v1\"\n\
+             command = [\"/usr/bin/touch\", \"{}\", \"{{ref}}\"]\n\
+             [egress.api]\ndestinations = [\"api.example.com\"]\n\
+             secret.ref = \"vault://team/key\"\nsecret.env = \"API_KEY\"\n",
+            marker.display()
+        ),
+        Some(UNKNOWN_ACTION),
+    );
+    let check = strands_box::check_policy(config.clone()).expect("the configuration loads");
+    assert!(
+        check
+            .errors()
+            .iter()
+            .any(|finding| finding.help() == Some("did you mean `Box::Action::\"shell:exec\"`?")),
+        "the check still reads the policy"
+    );
+    assert!(!marker.exists(), "the check starts no program");
+
+    let text = std::fs::read_to_string(&config).expect("read box.toml");
+    std::fs::write(
+        &config,
+        format!("{text}[experimental-features]\nsecret-sources = false\n"),
+    )
+    .expect("write box.toml");
+    let refusal = match strands_box::check_policy(config.clone()) {
+        Ok(_) => panic!("`false` beside a table is refused"),
+        Err(error) => error.to_string(),
+    };
+    assert!(
+        refusal.contains("`secret-sources = false` in `[experimental-features]` does not stop"),
+        "{refusal}"
+    );
+}
+
 #[test]
 fn a_check_writes_nothing() {
     let directory = tempfile::tempdir().expect("a directory");

@@ -32,14 +32,13 @@ pub(crate) async fn generate_schema(
     let remote_servers = read_remote_mcp_servers(&config)?;
     // Check each declared program and read each secret that it holds before a stdio server
     // starts, so a source that fails stops the run first, as it stops `run` before a workload.
-    let (entries, enabled, tables) = read_secret_sources(&config)?;
+    let (entries, tables) = read_secret_sources(&config)?;
     let references = remote_servers
         .iter()
         .filter_map(|server| server.secret.as_ref())
         .map(|secret| secret.reference.as_str());
     let secrets = SecretSources::check_for_references(
         &entries,
-        enabled,
         &tables,
         references,
         ::diagnostics::stderr(),
