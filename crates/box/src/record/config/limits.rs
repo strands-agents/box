@@ -28,6 +28,9 @@ pub(crate) struct Limits {
     /// The most memory, in bytes, the box's workload may use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     memory: Option<MemoryBytes>,
+    /// The most CPU time the box's workload may use, in CPUs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cpu: Option<CpuMillis>,
 }
 
 impl Limits {
@@ -40,11 +43,12 @@ impl Limits {
         self.has_resource_limits().then(|| ResourceLimits {
             processes: self.processes,
             memory: self.memory.map(|memory| memory.0),
+            cpu: self.cpu.map(|cpu| cpu.0),
         })
     }
 
     pub(super) fn has_resource_limits(&self) -> bool {
-        self.processes.is_some() || self.memory.is_some()
+        self.processes.is_some() || self.memory.is_some() || self.cpu.is_some()
     }
 
     /// Refuse a resource cap on a platform that cannot enforce one.
@@ -58,15 +62,25 @@ impl Limits {
 pub(crate) struct ResourceLimits {
     pub(crate) processes: Option<NonZeroU64>,
     pub(crate) memory: Option<NonZeroU64>,
+    /// Thousandths of a CPU.
+    pub(crate) cpu: Option<NonZeroU64>,
 }
 
 impl ResourceLimits {
     /// The keys set, as `[limits]` spells them.
     pub(crate) fn keys(&self) -> &'static str {
-        match (self.processes.is_some(), self.memory.is_some()) {
-            (true, true) => "`limits.processes` and `limits.memory`",
-            (true, false) => "`limits.processes`",
-            (false, _) => "`limits.memory`",
+        match (
+            self.processes.is_some(),
+            self.memory.is_some(),
+            self.cpu.is_some(),
+        ) {
+            (true, true, true) => "`limits.processes`, `limits.memory`, and `limits.cpu`",
+            (true, true, false) => "`limits.processes` and `limits.memory`",
+            (true, false, true) => "`limits.processes` and `limits.cpu`",
+            (true, false, false) => "`limits.processes`",
+            (false, true, true) => "`limits.memory` and `limits.cpu`",
+            (false, true, false) => "`limits.memory`",
+            (false, false, _) => "`limits.cpu`",
         }
     }
 
@@ -77,7 +91,10 @@ impl ResourceLimits {
         let memory = self
             .memory
             .map(|bytes| format!("memory {}", format_bytes(bytes.get())));
-        [processes, memory]
+        let cpu = self
+            .cpu
+            .map(|millis| format!("cpu {}", format_cpu(millis.get())));
+        [processes, memory, cpu]
             .into_iter()
             .flatten()
             .collect::<Vec<_>>()
@@ -111,6 +128,64 @@ fn positive_processes<'de, D: Deserializer<'de>>(
         .filter(|count| count.get() <= MOST_PROCESSES)
         .map(Some)
         .ok_or_else(expected)
+}
+
+/// The most CPUs a cap names; `cpu.max` takes any quota, but no host has more.
+const MOST_CPUS: u64 = 4096;
+
+/// The fewest thousandths of a CPU a cap names: `cpu.max` refuses a quota under 1 ms per period.
+const FEWEST_CPU_MILLIS: u64 = 10;
+
+/// A CPU cap in thousandths of a CPU, written as a number of CPUs such as `2` or `0.5`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CpuMillis(NonZeroU64);
+
+const CPU_EXPECTED: &str =
+    "limits.cpu must be a number of CPUs from 0.01 to 4096, such as 2 or 0.5";
+
+impl Serialize for CpuMillis {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let millis = self.0.get();
+        if millis.is_multiple_of(1000) {
+            serializer.serialize_u64(millis / 1000)
+        } else {
+            #[allow(clippy::cast_precision_loss)]
+            serializer.serialize_f64(millis as f64 / 1000.0)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for CpuMillis {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum CpuValue {
+            Whole(u64),
+            Fraction(f64),
+        }
+        let millis = match CpuValue::deserialize(deserializer)
+            .map_err(|_| D::Error::custom(CPU_EXPECTED))?
+        {
+            CpuValue::Whole(cpus) => cpus.checked_mul(1000),
+            CpuValue::Fraction(cpus) if cpus.is_finite() && cpus > 0.0 =>
+            {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                Some((cpus * 1000.0).round() as u64)
+            }
+            CpuValue::Fraction(_) => None,
+        };
+        millis
+            .filter(|millis| (FEWEST_CPU_MILLIS..=MOST_CPUS * 1000).contains(millis))
+            .and_then(NonZeroU64::new)
+            .map(CpuMillis)
+            .ok_or_else(|| D::Error::custom(CPU_EXPECTED))
+    }
+}
+
+/// Thousandths of a CPU as the number of CPUs they name, such as `2` or `0.5`.
+pub(crate) fn format_cpu(millis: u64) -> String {
+    let text = format!("{}.{:03}", millis / 1000, millis % 1000);
+    text.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
 /// A memory cap: an integer number of bytes, or a string such as `"512M"` or `"8G"`.
@@ -365,6 +440,44 @@ mod tests {
         }
         let zero = toml::from_str::<Limits>("[shell]\nmax_stdin = 0\n").unwrap_err();
         assert!(zero.to_string().contains("positive integer"), "{zero}");
+    }
+
+    #[test]
+    fn a_cpu_cap_is_a_number_of_cpus_from_a_hundredth_to_4096() {
+        let parse = |text: &str| toml::from_str::<Limits>(text).map(|limits| limits.resources());
+        for (text, millis) in [
+            ("cpu = 2", 2000),
+            ("cpu = 0.5", 500),
+            ("cpu = 0.01", 10),
+            ("cpu = 4096", 4_096_000),
+        ] {
+            let resources = parse(text).unwrap().unwrap();
+            assert_eq!(resources.cpu.map(NonZeroU64::get), Some(millis), "{text}");
+            // The stored record writes the same value back.
+            let stored = toml::to_string(&toml::from_str::<Limits>(text).unwrap()).unwrap();
+            assert_eq!(
+                parse(&stored).unwrap().unwrap().cpu,
+                resources.cpu,
+                "{stored}"
+            );
+        }
+        for text in [
+            "cpu = 0",
+            "cpu = -1",
+            "cpu = 0.001",
+            "cpu = 4097",
+            "cpu = \"2\"",
+            "cpu = nan",
+        ] {
+            let error = parse(text).unwrap_err().to_string();
+            assert!(
+                error.contains("limits.cpu must be a number of CPUs"),
+                "{text}: {error}"
+            );
+        }
+        assert_eq!(format_cpu(500), "0.5");
+        assert_eq!(format_cpu(2000), "2");
+        assert_eq!(format_cpu(1250), "1.25");
     }
 
     #[test]

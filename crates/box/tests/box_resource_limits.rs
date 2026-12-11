@@ -219,6 +219,13 @@ fn a_fork_bomb_stops_at_the_process_limit_and_the_trusted_process_keeps_working(
     ] {
         assert_eq!(knob(name), value, "the box cgroup's {name}");
     }
+    let high: u64 = knob("memory.high")
+        .parse()
+        .expect("a finite soft memory limit");
+    assert!(
+        (1_073_741_824 / 10 * 9 - 65_536..=1_073_741_824 / 10 * 9).contains(&high),
+        "the soft memory limit is nine tenths of the cap, rounded to a page: {high}"
+    );
     let leaf = knob("cgroup.procs");
     assert!(
         !leaf.lines().any(|pid| pid == child.id().to_string()),
@@ -480,9 +487,20 @@ fn a_limit_on_the_launchers_own_cgroup_refuses_the_box() {
         );
         return;
     }
-    for (name, property, knob) in [
-        ("cap-launcher-memory", "MemoryMax=2G", "memory.max"),
-        ("cap-launcher-tasks", "TasksMax=500", "pids.max"),
+    // The box sets no memory cap, or a process cap above the launcher's.
+    for (name, property, knob, limits) in [
+        (
+            "cap-launcher-memory",
+            "MemoryMax=2G",
+            "memory.max",
+            "processes = 32\n",
+        ),
+        (
+            "cap-launcher-tasks",
+            "TasksMax=500",
+            "pids.max",
+            "processes = 1000\n",
+        ),
     ] {
         let launcher: Vec<String> = [
             "systemd-run",
@@ -496,7 +514,7 @@ fn a_limit_on_the_launchers_own_cgroup_refuses_the_box() {
         .map(String::from)
         .into();
         let configured = unlimited(name);
-        let inner = limited_run(&configured, "processes = 32\n", &["cgroup"]);
+        let inner = limited_run(&configured, limits, &["cgroup"]);
         let output = launched(&launcher, &inner)
             .stdin(Stdio::null())
             .output()
@@ -515,6 +533,80 @@ fn a_limit_on_the_launchers_own_cgroup_refuses_the_box() {
             "{name}: the workload never ran: {output:?}"
         );
     }
+}
+
+/// A box whose own cap stays within the launcher's limit starts, and its startup note names that
+/// limit, because the workload no longer shares the launcher's budget.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_cap_within_the_launchers_limit_starts_and_says_so() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    if delegated_launcher().is_none() {
+        println!(
+            "skipping: this host has no delegated cgroup v2 subtree and `systemd-run --user \
+             --scope` does not give one, so no launcher scope can carry a limit here"
+        );
+        return;
+    }
+    let launcher: Vec<String> = [
+        "systemd-run",
+        "--user",
+        "--scope",
+        "--quiet",
+        "-p",
+        "TasksMax=500",
+        "--",
+    ]
+    .map(String::from)
+    .into();
+    let configured = unlimited("cap-launcher-within");
+    let inner = limited_run(&configured, "processes = 32\n", &["cgroup"]);
+    let output = launched(&launcher, &inner)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run Box");
+    let text = stderr(&output);
+    assert!(output.status.success(), "the box starts: {text}");
+    assert!(
+        text.contains("note[B0216]")
+            && text.contains("sets `pids.max` to 500")
+            && text.contains("counts against its own cap"),
+        "the startup note names the launcher's limit: {text}"
+    );
+}
+
+/// A CPU cap pauses a busy workload at its share of each period, and Box says so when it ends.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_busy_workload_is_paused_at_its_cpu_limit_and_box_says_so() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let Some(launcher) = delegated_launcher() else {
+        println!(
+            "skipping: this host has no delegated cgroup v2 subtree and `systemd-run --user \
+             --scope` does not give one, so a CPU limit cannot be enforced here"
+        );
+        return;
+    };
+    let configured = unlimited("cap-cpu");
+    let inner = limited_run(&configured, "cpu = 0.2\n", &["spin", "1500"]);
+    let output = launched(&launcher, &inner)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run Box");
+    let text = stderr(&output);
+    assert!(output.status.success(), "the workload finishes: {text}");
+    assert!(
+        text.contains("note[B0216]") && text.contains("cpu 0.2"),
+        "startup discloses the CPU limit: {text}"
+    );
+    assert!(
+        text.contains("warning[B1006]") && text.contains("CPU limit (0.2 CPUs)"),
+        "Box says the workload was paused at its CPU limit: {text}"
+    );
 }
 
 /// A write grant on the cgroup file system, or a read grant that puts the user's service manager

@@ -288,7 +288,7 @@ interpreters are part of the code the operator must trust.
    It then prints a `left out` line on stderr for each tool that it left out. No later step sees
    a left-out tool, so it gets no grants, no file of its own, and no tool selection. Its grammar
    stays in the policy and still decides another table with the same program name.
-3. On Linux, when `[limits]` sets `processes` or `memory`, Box first creates the box's cgroup and
+3. On Linux, when `[limits]` sets `processes`, `memory`, or `cpu`, Box first creates the box's cgroup and
    prints `note[B0216]` with the caps it applied. A cap the host can't enforce stops startup before
    any secret-source program runs. See [process and memory limits](containment.md#process-and-memory-limits).
    It then runs the programs of the declared secret sources to read the secrets of telemetry targets,

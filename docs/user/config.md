@@ -202,6 +202,7 @@ Linux prints no line.
 | `shell.max_stdin` | positive integer | `1048576` | Bytes of standard input that one command run through the `zsh`, `bash`, or `sh` alias receives from outside the Shell. Past it, the rest is discarded and the command gets no end of input, so a command that reads past it fails at the Shell timeout; a command that acts as its input arrives has acted on the first part by then. `0` is a load error. |
 | `processes` | positive integer, at most 4194304 | none | Linux only. The most processes and threads the box's workload holds at once. See [Process and memory limits](#process-and-memory-limits). |
 | `memory` | positive integer, or string | none | Linux only. The most memory the box's workload uses, in bytes, or as a string such as `"512M"` or `"8G"`. See [Process and memory limits](#process-and-memory-limits). |
+| `cpu` | number | none | Linux only. The most CPU time the box's workload uses, in CPUs, from `0.01` to `4096`, such as `2` or `0.5`. See [Process and memory limits](#process-and-memory-limits). |
 
 To allow ten minutes, add `[limits]` with `shell.timeout = 600`. The equivalent nested table is
 `[limits.shell]` with `timeout = 600`. Output leaves the original deadline unchanged.
@@ -245,14 +246,15 @@ See [Shell timeouts](shell.md#limitsshelltimeout) for the call scope and
 
 ### Process and memory limits
 
-`processes` and `memory` cap the box's workload: the agent, its tools, and its MCP servers,
-counted together. They stop a workload from taking down the machine it runs on. With neither key,
-the box runs as it would without them.
+`processes`, `memory`, and `cpu` cap the box's workload: the agent, its tools, and its MCP servers,
+counted together. They stop a workload from taking down the machine it runs on. With none of them,
+the box runs as it would without a cap.
 
 ```toml
 [limits]
 processes = 4096
 memory = "8G"
+cpu = 4
 ```
 
 - **`processes`** counts processes and threads. At the cap, the workload's next process or thread
@@ -264,7 +266,21 @@ memory = "8G"
   At the cap, the kernel ends the whole workload together, rather than one process it picks. Box
   then prints `error[B1004]` with the cap, and the run's exit status is not success. When Linux ends
   a workload process for memory while the workload is below its cap, because the host or a cgroup
-  above the box ran short, `error[B1004]` says so, and raising the cap does not help.
+  above the box ran short, `error[B1004]` says so, and raising the cap does not help. Box also sets a
+  soft limit at nine tenths of the cap: above it, Linux slows the workload to reclaim memory before
+  the cap ends it, and Box prints `warning[B1007]` when the run ends.
+- **`cpu`** takes a number of CPUs. The workload's processes together get that much CPU time in each
+  100 ms period, and at the cap Linux pauses them until the next period. Nothing is killed. When the
+  run ends, Box prints `warning[B1006]` with how often and how long the workload was paused.
+
+What each cap does when the workload reaches it, and how to tell:
+
+| Cap | At the cap | What Box prints | Kernel counter |
+|---|---|---|---|
+| `processes` | The next process or thread start fails with `EAGAIN`. Nothing is killed. | `warning[B1005]` | `pids.events` `max` |
+| `memory` soft limit (nine tenths) | Linux slows the workload to reclaim memory. | `warning[B1007]` | `memory.events` `high` |
+| `memory` | Linux ends the whole workload together. | `error[B1004]` | `memory.events` `oom` and `oom_kill` |
+| `cpu` | Linux pauses the workload until the next 100 ms period. Nothing is killed. | `warning[B1006]` | `cpu.stat` `nr_throttled` and `throttled_usec` |
 
 Set each cap well above what a normal run uses, so only a runaway reaches it. A coding agent with a
 parallel build and a test runner can hold a few thousand threads, and memory the workload caches
@@ -285,10 +301,15 @@ At startup the box prints the caps it applied, as
 When a cap is set and the host can't enforce it, the box doesn't start, and `error[B0123]` names the
 reason and its fix: no cgroup v2, no delegated subtree, a delegated subtree without the `pids` or
 `memory` controller, a read-only cgroup file system as in most containers, or active swap without
-swap accounting. A box with a cap also refuses to start, with `error[B0124]`, when the cgroup it
-starts in, or one between that cgroup and `user@<uid>.service`, sets `memory.max`, `pids.max`, or,
-without `memory`, `memory.swap.max`: the box's own cgroup sits directly under `user@<uid>.service`,
-so the workload would no longer count against that limit. The text names the cgroup and its limit.
+swap accounting.
+
+The box's own cgroup sits directly under `user@<uid>.service`, so the workload leaves any cgroup
+between the box and that service, and stops counting against a limit set there, such as a
+`systemd-run` scope's `MemoryMax=`, `TasksMax=`, or `CPUQuota=`. When the box caps the same resource
+at or below that limit, it starts, and the startup note names the launcher's limit: the workload
+then counts against its own cap, not the launcher's. When the box sets no cap for that resource, or
+a larger one, it refuses to start with `error[B0124]`, which names the cgroup and its limit. systemd
+gives every scope a process limit by default, so set `processes` at or below it.
 A box with a cap also refuses a `write` grant that reaches `/sys/fs/cgroup`, and any
 grant that reaches the user's runtime directory `/run/user/<uid>`, where the user's service manager
 listens, because the workload could move itself out of its cgroup through either. A box run as root
@@ -296,14 +317,14 @@ also refuses a grant on the system manager's sockets, `/run/systemd/private` and
 `/run/dbus/system_bus_socket`. A grant on another program's socket, such as Docker's, lets the
 workload ask that program to start processes outside the cap.
 
-In a container, leave both keys unset and cap the container instead, with its platform's own limits.
+In a container, leave these keys unset and cap the container instead, with its platform's own limits.
 On Kubernetes, `resources.limits.memory` on the pod caps memory, and the kubelet's `podPidsLimit`
 caps processes for every pod on the node, because a pod can't set its own process limit. With Docker
 or Podman, use `--memory` and `--pids-limit`. A container usually mounts the cgroup file system
 read-only, so a box with a cap refuses to start there.
 
-On macOS, either key refuses the box at load, because macOS can't cap a whole process tree. A box
-that sets either key stores its record at version 45, and an older build refuses it.
+On macOS, any of these keys refuses the box at load, because macOS can't cap a whole process tree. A box
+that sets any of them stores its record at version 45, and an older build refuses it.
 
 ## `[gateway]`
 
@@ -1010,7 +1031,7 @@ happen after the box directory is created and before the workload starts.
 | A writable grant that reaches a file or directory that `SSL_CERT_FILE` or `SSL_CERT_DIR` names for `box run` | ``` `write` reaches <path>, which `SSL_CERT_FILE` or `SSL_CERT_DIR` names, and the egress gateway trusts every root certificate there. Remove the write, subtract the path with `deny`, or run without that variable``` See [networks that re-sign TLS](./egress.md#networks-that-re-sign-tls). |
 | A writable grant at or above a directory on the operator's `PATH` | `<path> is at or above <path>, which is on the search path this box resolves a bare-name MCP program against` (excerpt). Keep the directory and its parents outside write grants. |
 | A writable grant can change an installed Box program, a hard-link name, or an enclosing directory | `this write grant can change trusted Box executable <path> or its path. Keep the Box installation outside every process's write grants` |
-| With `[limits]` `processes` or `memory` set, on Linux: a `write` grant that reaches `/sys/fs/cgroup`, or any grant that reaches `/run/user/<uid>` (for root, also `/run/systemd/private` or `/run/dbus/system_bus_socket`) | ``` it can write the cgroup file system at /sys/fs/cgroup, so the workload could move itself out of the cgroup that `[limits]` caps. Remove the grant, or remove `limits.processes` and `limits.memory` ```, or ``` it reaches /run/user/1000, where a service manager listens that starts programs outside the box's cgroup, so the workload could move itself out of the cgroup that `[limits]` caps. ... ``` (excerpts). See [process and memory limits](#process-and-memory-limits). |
+| With `[limits]` `processes`, `memory`, or `cpu` set, on Linux: a `write` grant that reaches `/sys/fs/cgroup`, or any grant that reaches `/run/user/<uid>` (for root, also `/run/systemd/private` or `/run/dbus/system_bus_socket`) | ``` it can write the cgroup file system at /sys/fs/cgroup, so the workload could move itself out of the cgroup that `[limits]` caps. Remove the grant, or remove `limits.processes` and `limits.memory` ```, or ``` it reaches /run/user/1000, where a service manager listens that starts programs outside the box's cgroup, so the workload could move itself out of the cgroup that `[limits]` caps. ... ``` (excerpts). See [process and memory limits](#process-and-memory-limits). |
 | A system directory or a credential store the box always refuses | `<path> is refused beneath every grant: <reason>` |
 | A path that a [`[secret-source.<scheme>]`](#what-box-protects) table lists in `reads` or `deny`, a path inside it, or a folder that holds it | ``this grant reaches <path>, which the secret source `<scheme>` keeps from each workload (its `reads` entry "<entry>"). Keep each grant outside the paths that a secret source names in `reads` and `deny` `` |
 

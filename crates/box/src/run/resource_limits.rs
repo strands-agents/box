@@ -6,14 +6,23 @@
 //! | `memory.max` | `limits.memory` |
 //! | `memory.swap.max = 0` | Box, whenever `limits.memory` is set |
 //! | `memory.oom.group = 1` | Box, whenever `limits.memory` is set |
+//! | `memory.high` | Box, at nine tenths of `limits.memory` |
+//! | `cpu.max` | `limits.cpu`, per 100 ms period |
 
 use std::fs::File;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::error::ConfigError;
 use crate::record::config::filesystem::DirectGrant;
 use crate::record::config::limits::ResourceLimits;
+
+/// The `cpu.max` period, in microseconds: 100 ms, the kernel's default.
+const CPU_PERIOD_MICROS: u64 = 100_000;
+
+/// The soft memory limit as a share of `limits.memory`, as tenths.
+const MEMORY_HIGH_TENTHS: u64 = 9;
 
 /// Where Box looks for the cgroup v2 hierarchy.
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
@@ -95,6 +104,8 @@ impl Unenforceable {
 pub(crate) struct WorkloadCgroup {
     path: PathBuf,
     limits: ResourceLimits,
+    /// Each launcher limit the box's own cap stays within, for the startup disclosure.
+    launcher_notes: Vec<String>,
 }
 
 impl WorkloadCgroup {
@@ -108,12 +119,16 @@ impl WorkloadCgroup {
         // SAFETY: getuid has no failure mode and touches no memory.
         let uid = unsafe { libc::getuid() };
         let base = delegated_base(root, &own, uid, &limits)?;
-        launcher_limits(root, &own, &base, uid, &limits)?;
+        let launcher_notes = launcher_limits(root, &own, &base, uid, &limits)?;
         sweep_stale_leaves(&base);
         let path = base.join(format!("{LEAF_PREFIX}{}", std::process::id()));
         std::fs::create_dir(&path)
             .map_err(|source| Unenforceable::io("creating", &path, source))?;
-        let cgroup = Self { path, limits };
+        let cgroup = Self {
+            path,
+            limits,
+            launcher_notes,
+        };
         cgroup.write_limits()?;
         let procs = cgroup.path.join("cgroup.procs");
         let join = std::fs::OpenOptions::new()
@@ -137,7 +152,14 @@ impl WorkloadCgroup {
                 result => result?,
             }
             self.write("memory.max", &memory.to_string())?;
+            self.write("memory.high", &memory_high(memory.get()).to_string())?;
             self.write("memory.oom.group", "1")?;
+        }
+        if let Some(cpu) = self.limits.cpu {
+            self.write(
+                "cpu.max",
+                &format!("{} {CPU_PERIOD_MICROS}", cpu_quota(cpu.get())),
+            )?;
         }
         if let Some(processes) = self.limits.processes {
             self.write("pids.max", &processes.to_string())?;
@@ -154,9 +176,13 @@ impl WorkloadCgroup {
     pub(crate) fn disclosure(&self) -> String {
         format!(
             "resource limits for the agent, its tools, and its MCP servers together: {} \
-             (cgroup {}); the trusted process is outside them",
+             (cgroup {}); the trusted process is outside them{}",
             self.limits.summary(),
-            self.path.display()
+            self.path.display(),
+            self.launcher_notes
+                .iter()
+                .map(|note| format!("; {note}"))
+                .collect::<String>()
         )
     }
 
@@ -198,6 +224,32 @@ impl WorkloadCgroup {
                      start failed there {refused} {}. Raise `limits.processes` if the work needs \
                      more",
                     if refused == 1 { "time" } else { "times" }
+                );
+            }
+        }
+        if let Some(memory) = self.limits.memory {
+            let throttled = counter("memory.events", "high");
+            if throttled > 0 {
+                ::diagnostics::diag!(
+                    B1007,
+                    "the workload ran near its memory limit ({}), so Linux slowed it to reclaim \
+                     memory {throttled} {} before the limit; a slow run may be this, and raising \
+                     `limits.memory` gives it room",
+                    crate::record::config::limits::format_bytes(memory.get()),
+                    if throttled == 1 { "time" } else { "times" }
+                );
+            }
+        }
+        if let Some(cpu) = self.limits.cpu {
+            let throttled = counter("cpu.stat", "nr_throttled");
+            if throttled > 0 {
+                let millis = counter("cpu.stat", "throttled_usec") / 1000;
+                ::diagnostics::diag!(
+                    B1006,
+                    "the workload reached its CPU limit ({} CPUs), so Linux paused it {throttled} \
+                     {} for {millis} ms in total; raise `limits.cpu` if the work needs more",
+                    crate::record::config::limits::format_cpu(cpu.get()),
+                    if throttled == 1 { "time" } else { "times" }
                 );
             }
         }
@@ -404,6 +456,7 @@ fn delegated_base(
     let needed = [
         limits.processes.map(|_| "pids"),
         limits.memory.map(|_| "memory"),
+        limits.cpu.map(|_| "cpu"),
     ];
     if let Some(controller) = needed
         .into_iter()
@@ -419,33 +472,35 @@ fn delegated_base(
     Ok(base)
 }
 
-/// Refuse when a cgroup between this process and the delegated base sets a limit the box's cgroup,
-/// which sits directly under the base, would take the workload out of.
+/// Check each limit a cgroup between this process and the delegated base sets, which the box's
+/// cgroup, directly under the base, takes the workload out of. Refuse one the box's own cap does
+/// not stay within; return a note for each one it does.
 fn launcher_limits(
     root: &Path,
     proc_self_cgroup: &str,
     base: &Path,
     uid: u32,
     limits: &ResourceLimits,
-) -> Result<(), Unenforceable> {
+) -> Result<Vec<String>, Unenforceable> {
     let own = proc_self_cgroup
         .lines()
         .find_map(|line| line.strip_prefix("0::"))
         .ok_or(Unenforceable::NotCgroupV2)?
         .trim();
-    // Box writes `memory.swap.max = 0` whenever it caps memory, which keeps any swap limit above.
-    let knobs: &[&'static str] = if limits.memory.is_some() {
-        &["memory.max", "pids.max"]
-    } else {
-        &["memory.max", "pids.max", "memory.swap.max"]
-    };
+    let mut notes = Vec::new();
     let mut cgroup = root.to_path_buf();
     for segment in own.split('/').filter(|segment| !segment.is_empty()) {
         cgroup.push(segment);
         if !cgroup.starts_with(base) || cgroup == base {
             continue;
         }
-        for knob in knobs {
+        for knob in [
+            "memory.max",
+            "memory.high",
+            "memory.swap.max",
+            "pids.max",
+            "cpu.max",
+        ] {
             let file = cgroup.join(knob);
             let value = match std::fs::read_to_string(&file) {
                 Ok(value) => value.trim().to_string(),
@@ -453,20 +508,88 @@ fn launcher_limits(
                 Err(source) if source.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(source) => return Err(Unenforceable::io("reading", &file, source)),
             };
-            if value != "max" {
-                return Err(Unenforceable::LauncherLimit {
-                    cgroup: cgroup.strip_prefix(root).map_or_else(
-                        |_| cgroup.display().to_string(),
-                        |path| format!("/{}", path.display()),
-                    ),
-                    knob,
-                    value,
-                    uid,
-                });
+            let display = cgroup.strip_prefix(root).map_or_else(
+                |_| cgroup.display().to_string(),
+                |path| format!("/{}", path.display()),
+            );
+            match within_launcher_limit(knob, &value, limits) {
+                Within::Unlimited => {}
+                Within::Yes => notes.push(format!(
+                    "{display} sets `{knob}` to {value}, and the workload counts against its own \
+                     cap instead, not that cgroup's"
+                )),
+                Within::No => {
+                    return Err(Unenforceable::LauncherLimit {
+                        cgroup: display,
+                        knob,
+                        value,
+                        uid,
+                    });
+                }
             }
         }
     }
-    Ok(())
+    Ok(notes)
+}
+
+/// Whether the box's own cap keeps the workload within one launcher limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Within {
+    /// The launcher's cgroup sets no limit there.
+    Unlimited,
+    Yes,
+    No,
+}
+
+/// Compare one launcher cgroup's `knob` value with the cap the box writes for the same resource.
+fn within_launcher_limit(knob: &str, value: &str, limits: &ResourceLimits) -> Within {
+    let leading = value.split_whitespace().next().unwrap_or("max");
+    if leading == "max" {
+        return Within::Unlimited;
+    }
+    let Ok(launcher) = leading.parse::<u64>() else {
+        return Within::No;
+    };
+    let ours = match knob {
+        "memory.max" => limits.memory.map(NonZeroU64::get),
+        "memory.high" => limits.memory.map(|memory| memory_high(memory.get())),
+        // Box writes `memory.swap.max = 0` whenever it caps memory.
+        "memory.swap.max" => limits.memory.map(|_| 0),
+        "pids.max" => limits.processes.map(NonZeroU64::get),
+        "cpu.max" => {
+            // `cpu.max` is `<quota> <period>`; compare as a share of one period.
+            let period = value
+                .split_whitespace()
+                .nth(1)
+                .and_then(|period| period.parse::<u64>().ok())
+                .filter(|period| *period > 0);
+            let (Some(period), Some(cpu)) = (period, limits.cpu) else {
+                return Within::No;
+            };
+            return if u128::from(cpu_quota(cpu.get())) * u128::from(period)
+                <= u128::from(launcher) * u128::from(CPU_PERIOD_MICROS)
+            {
+                Within::Yes
+            } else {
+                Within::No
+            };
+        }
+        _ => None,
+    };
+    match ours {
+        Some(ours) if ours <= launcher => Within::Yes,
+        _ => Within::No,
+    }
+}
+
+/// The soft memory limit Box writes for a hard limit of `memory` bytes.
+fn memory_high(memory: u64) -> u64 {
+    memory / 10 * MEMORY_HIGH_TENTHS
+}
+
+/// The `cpu.max` quota, in microseconds per period, for `millis` thousandths of a CPU.
+fn cpu_quota(millis: u64) -> u64 {
+    millis * CPU_PERIOD_MICROS / 1000
 }
 
 /// Remove each empty leaf a box that is no longer running left behind.
@@ -532,6 +655,7 @@ mod tests {
         ResourceLimits {
             processes: processes.and_then(NonZeroU64::new),
             memory: memory.and_then(NonZeroU64::new),
+            cpu: None,
         }
     }
 
@@ -740,9 +864,9 @@ mod tests {
     }
 
     #[test]
-    fn a_limit_between_the_launcher_and_its_user_service_is_refused() {
+    fn a_launcher_limit_the_box_cap_does_not_stay_within_is_refused() {
         let check = |files: &[(&str, &str)], limits: ResourceLimits| {
-            let (root, base) = tree("memory pids\n");
+            let (root, base) = tree("memory pids cpu\n");
             // A limit on the user's service itself still bounds the box's cgroup below it.
             std::fs::write(base.join("memory.max"), "1073741824\n").unwrap();
             std::fs::write(base.join("pids.max"), "64\n").unwrap();
@@ -751,36 +875,60 @@ mod tests {
             }
             launcher_limits(root.path(), IN_A_SCOPE, &base, 1000, &limits)
         };
-        let capped = limits(Some(64), Some(1 << 30));
+        let gib = 1 << 30;
+        let capped = with_cpu(limits(Some(64), Some(gib)), 1000);
         let processes_only = limits(Some(64), None);
-        // Unlimited, or no controller file at that level: nothing to preserve.
-        assert_eq!(check(&[], capped), Ok(()));
+        // Unlimited, or no controller file at that level: nothing to note.
+        assert_eq!(check(&[], capped), Ok(Vec::new()));
         assert_eq!(
             check(
                 &[
                     ("app.slice/memory.max", "max\n"),
                     ("app.slice/run-1.scope/pids.max", "max\n"),
-                    ("app.slice/run-1.scope/memory.swap.max", "max\n"),
+                    ("app.slice/run-1.scope/cpu.max", "max 100000\n"),
                 ],
                 processes_only
             ),
-            Ok(())
+            Ok(Vec::new())
         );
-        // A finite limit on the launcher's scope or on a slice between it and the user's service.
-        for (at, knob, limits) in [
-            ("app.slice/run-1.scope/memory.max", "memory.max", capped),
-            ("app.slice/run-1.scope/pids.max", "pids.max", capped),
-            ("app.slice/memory.max", "memory.max", processes_only),
-            ("app.slice/pids.max", "pids.max", processes_only),
+        // The box caps that resource at or below the launcher's limit: start, and note it.
+        for (at, value, limits) in [
+            ("app.slice/run-1.scope/pids.max", "75739\n", processes_only),
+            ("app.slice/memory.max", "8589934592\n", capped),
+            ("app.slice/run-1.scope/memory.high", "8589934592\n", capped),
+            ("app.slice/run-1.scope/cpu.max", "200000 100000\n", capped),
+            ("app.slice/run-1.scope/cpu.max", "100000 100000\n", capped),
+            ("app.slice/run-1.scope/memory.swap.max", "0\n", capped),
+        ] {
+            let notes =
+                check(&[(at, value)], limits).unwrap_or_else(|refusal| panic!("{at}: {refusal}"));
+            let knob = at.rsplit_once('/').unwrap().1;
+            assert!(
+                notes.len() == 1 && notes[0].contains(knob) && notes[0].contains(value.trim()),
+                "{at}: {notes:?}"
+            );
+        }
+        // The box sets no cap there, or a larger one: the workload would leave the launcher's limit.
+        for (at, value, limits) in [
+            ("app.slice/memory.max", "8589934592\n", processes_only),
             (
                 "app.slice/run-1.scope/memory.swap.max",
-                "memory.swap.max",
+                "8589934592\n",
                 processes_only,
             ),
+            ("app.slice/run-1.scope/memory.max", "536870912\n", capped),
+            ("app.slice/run-1.scope/pids.max", "32\n", capped),
+            (
+                "app.slice/run-1.scope/cpu.max",
+                "50000 100000\n",
+                processes_only,
+            ),
+            ("app.slice/run-1.scope/cpu.max", "50000 100000\n", capped),
         ] {
-            let refusal = check(&[(at, "8589934592\n")], limits).unwrap_err();
+            let refusal = check(&[(at, value)], limits).unwrap_err();
+            let knob = at.rsplit_once('/').unwrap().1;
             assert!(
-                matches!(&refusal, Unenforceable::LauncherLimit { knob: k, value, .. } if *k == knob && value == "8589934592"),
+                matches!(&refusal, Unenforceable::LauncherLimit { knob: k, .. } if *k == knob),
                 "{at}: {refusal}"
             );
             assert!(
@@ -788,14 +936,21 @@ mod tests {
                 "{refusal}"
             );
         }
-        // With memory capped, Box writes `memory.swap.max = 0`, which keeps a swap limit above.
-        assert_eq!(
-            check(
-                &[("app.slice/run-1.scope/memory.swap.max", "1073741824\n")],
-                capped
-            ),
-            Ok(())
-        );
+    }
+
+    fn with_cpu(limits: ResourceLimits, millis: u64) -> ResourceLimits {
+        ResourceLimits {
+            cpu: NonZeroU64::new(millis),
+            ..limits
+        }
+    }
+
+    #[test]
+    fn the_soft_memory_limit_and_cpu_quota_follow_the_caps() {
+        assert_eq!(memory_high(10 << 30), 9 * (1 << 30));
+        assert_eq!(cpu_quota(500), 50_000);
+        assert_eq!(cpu_quota(2000), 200_000);
+        assert_eq!(cpu_quota(10), 1_000);
     }
 
     #[test]

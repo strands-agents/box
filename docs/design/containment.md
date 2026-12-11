@@ -826,7 +826,7 @@ boundary.
 <a id="process-and-memory-limits"></a>
 ## Process and memory limits on Linux
 
-`[limits]` `processes` and `memory` cap how much the box's workload uses, where every other part of
+`[limits]` `processes`, `memory`, and `cpu` cap how much the box's workload uses, where every other part of
 containment limits what it reaches. Box creates one cgroup v2 for the box before anything contained
 starts, and every contained launch joins it: the agent, each tool, and each local MCP server. The
 trampoline's launch joins in the child, before `exec`, so the program's first instruction already
@@ -845,6 +845,8 @@ such as Docker's, is outside this check: that daemon starts what it is asked to 
 | `memory.max` | `memory` | At the cap, the kernel ends the workload. |
 | `memory.swap.max = 0` | Box | The workload can't pass the cap through swap. |
 | `memory.oom.group = 1` | Box | The kernel ends the whole workload together, not one process it picks. |
+| `memory.high` | Box, at nine tenths of `memory` | Above it, the kernel slows the workload to reclaim memory before the cap. |
+| `cpu.max` | `cpu` | The workload's processes together get that much CPU time per 100 ms period; at the cap they pause. |
 
 The trusted process stays outside the cgroup, so a workload at its cap can't stop the process that
 decides policy and reports what happened. After the workload ends, Box reads the cgroup's events and
@@ -862,11 +864,14 @@ caps it instead.
 
 Because the leaf sits directly under `user@<uid>.service`, the workload leaves every cgroup between
 the box's own process and that service. A limit set there, such as a launcher scope's `MemoryMax=` or
-`TasksMax=`, would stop counting the workload, so the box refuses to start when one of those cgroups
-sets `memory.max` or `pids.max`, or `memory.swap.max` when the box sets no `memory` cap. Limits on
-`user@<uid>.service` and above still bound the leaf.
+`TasksMax=`, would stop counting the workload. So the box refuses to start when one of those cgroups
+sets `memory.max`, `memory.high`, `memory.swap.max`, `pids.max`, or `cpu.max` and the box sets no cap
+for that resource, or a larger one. When the box's own cap is at or below the launcher's, it starts
+and discloses the limit: the workload is then bounded by its own cap, and no longer shares one budget
+with the launcher's other processes. systemd gives every scope a default `TasksMax`, so the process
+case is the common one. Limits on `user@<uid>.service` and above still bound the leaf.
 
-macOS can't cap a whole process tree, so it refuses both keys.
+macOS can't cap a whole process tree, so it refuses all three keys.
 
 ## What's outside operating system enforcement
 
@@ -903,7 +908,7 @@ is outside Box's reach, so decide whether to trust it with what that call expose
 ## Residual risk
 
 A box limits process access but cannot remove every risk. Allowed writes change real files. Box sets
-no resource limits unless `[limits]` sets `processes` or `memory`, and then only on Linux. Tools and local MCP servers have additional access that produces no policy
+no resource limits unless `[limits]` sets `processes`, `memory`, or `cpu`, and then only on Linux. Tools and local MCP servers have additional access that produces no policy
 decisions. [Limits of Box's protection](limitations.md) lists each risk and the decision that
 accepts it.
 

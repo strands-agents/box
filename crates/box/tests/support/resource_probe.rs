@@ -1,4 +1,5 @@
-//! Test-only workload that reports its cgroup, starts processes until one fails, or takes memory.
+//! Test-only workload that reports its cgroup, starts processes until one fails, takes memory, or
+//! keeps a CPU busy.
 
 // A test probe's stdout is the probe's own report to its test, not a Box Core message.
 #![allow(clippy::print_stdout, clippy::print_stderr)]
@@ -18,6 +19,7 @@ fn main() {
         ["cgroup"] => println!("cgroup={}", own_cgroup()),
         ["fork", most] => fork(most.parse().unwrap_or_else(|_| usage())),
         ["memory", mebibytes] => memory(mebibytes.parse().unwrap_or_else(|_| usage())),
+        ["spin", millis] => spin(millis.parse().unwrap_or_else(|_| usage())),
         _ => usage(),
     }
 }
@@ -28,7 +30,7 @@ fn main() {
 }
 
 fn usage() -> ! {
-    eprintln!("usage: box-resource-probe cgroup | fork <most> | memory <MiB>");
+    eprintln!("usage: box-resource-probe cgroup | fork <most> | memory <MiB> | spin <ms>");
     std::process::exit(2)
 }
 
@@ -95,4 +97,15 @@ fn memory(mebibytes: usize) {
         }
     }
     println!("TOOK_ALL={}", held.len());
+}
+
+/// Keep one CPU busy for `millis` milliseconds of wall time, then report it.
+#[cfg(target_os = "linux")]
+fn spin(millis: u64) {
+    let until = std::time::Instant::now() + std::time::Duration::from_millis(millis);
+    let mut turns: u64 = 0;
+    while std::time::Instant::now() < until {
+        turns = std::hint::black_box(turns.wrapping_add(1));
+    }
+    println!("spun={millis}");
 }
