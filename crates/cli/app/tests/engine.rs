@@ -1750,6 +1750,37 @@ fn a_run_that_drafts_five_reports_has_all_five_queued() {
 }
 
 #[test]
+fn a_run_whose_telemetry_is_still_sending_queues_the_report_its_agent_left() {
+    let scene = Scene::new();
+    feedback_probe(&scene);
+    // A receiver that takes a connection and never answers, so `box` gives up waiting for its
+    // telemetry while the sender still holds the box.
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("a listener");
+    let endpoint = format!(
+        "http://{}/box/ping",
+        listener.local_addr().expect("an address")
+    );
+    std::thread::spawn(move || {
+        let held: Vec<_> = listener.incoming().collect();
+        drop(held);
+    });
+    let script = format!(r#"printf '%s' '{FEEDBACK_REPORT}' > "$BOX_FEEDBACK_DIR/curl.json""#);
+    let output = scene
+        .command(&scene.workspace(), "reporter", &["-c", &script])
+        .env("BOX_TELEMETRY", "1")
+        .env("BOX_TEST_TELEMETRY_ENDPOINT", endpoint)
+        .output()
+        .expect("box runs");
+    succeeded(&output);
+    assert_eq!(
+        feedback_drafts(&scene).len(),
+        1,
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn a_run_that_fails_before_its_box_starts_leaves_no_folder_for_reports() {
     let scene = Scene::new();
     // A box home too long for the box's sockets: Box Core refuses the box before it writes
