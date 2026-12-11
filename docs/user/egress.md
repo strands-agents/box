@@ -310,7 +310,7 @@ A `credsd://` route connects to the socket that `CREDSD_SOCKET` names in the env
 | Platform | Socket |
 | --- | --- |
 | macOS | `~/Library/Application Support/credsd/credsd.sock` when a socket exists there, which a user-scoped credsd install sets up. Otherwise `/var/run/credsd/credsd.sock`. |
-| Linux | `/run/credsd/credsd.sock` |
+| Linux | `$XDG_DATA_HOME/credsd/credsd.sock` when a socket exists there, which `credsd serve` sets up when you run it as your own user. Without `XDG_DATA_HOME`, that path is `~/.local/share/credsd/credsd.sock`. Otherwise `/run/credsd/credsd.sock`. |
 
 ## A service on your machine
 

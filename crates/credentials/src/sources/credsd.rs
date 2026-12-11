@@ -66,9 +66,15 @@ const MACOS_USER_SOCKET_TAIL: &str = "Library/Application Support/credsd/credsd.
 /// The macOS system install's socket (`sudo credsd install`, a LaunchDaemon), shared across users.
 #[cfg(target_os = "macos")]
 const MACOS_SYSTEM_SOCKET: &str = "/var/run/credsd/credsd.sock";
-/// The default socket path when neither the caller nor `CREDSD_SOCKET` names one.
+/// The tail beneath `HOME` for the Linux user data directory when `XDG_DATA_HOME` names none.
 #[cfg(not(target_os = "macos"))]
-const DEFAULT_SOCKET: &str = "/run/credsd/credsd.sock";
+const LINUX_HOME_DATA_TAIL: &str = ".local/share";
+/// The tail beneath the Linux user data directory for the per-user socket of `credsd serve`.
+#[cfg(not(target_os = "macos"))]
+const LINUX_USER_SOCKET_TAIL: &str = "credsd/credsd.sock";
+/// The Linux system install's socket, shared across users.
+#[cfg(not(target_os = "macos"))]
+const LINUX_SYSTEM_SOCKET: &str = "/run/credsd/credsd.sock";
 
 /// The environment variable naming the socket, read once at open.
 const SOCKET_VARIABLE: &str = "CREDSD_SOCKET";
@@ -100,7 +106,6 @@ fn default_socket_from_home(home: Option<&std::ffi::OsStr>, user_present: bool) 
 }
 
 /// Whether `path` names an existing Unix domain socket, following symlinks.
-#[cfg(target_os = "macos")]
 fn path_is_socket(path: &Path) -> bool {
     use std::os::unix::fs::FileTypeExt;
     std::fs::metadata(path)
@@ -108,10 +113,27 @@ fn path_is_socket(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// The platform default socket path when neither the caller nor `CREDSD_SOCKET` names one.
+/// The Linux platform default, mirroring the daemon's own client dial order: the per-user socket
+/// when a socket exists there, else the system socket.
 #[cfg(not(target_os = "macos"))]
 fn default_socket() -> Result<PathBuf> {
-    Ok(PathBuf::from(DEFAULT_SOCKET))
+    Ok(linux_user_socket(|name| std::env::var_os(name))
+        .filter(|socket| path_is_socket(socket))
+        .unwrap_or_else(|| PathBuf::from(LINUX_SYSTEM_SOCKET)))
+}
+
+/// The Linux per-user socket path beneath `XDG_DATA_HOME`, else beneath `HOME`, as `variable`
+/// reports them, treating an empty value as unset.
+#[cfg(not(target_os = "macos"))]
+fn linux_user_socket(variable: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let directory = |name| {
+        variable(name)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    directory("XDG_DATA_HOME")
+        .or_else(|| directory("HOME").map(|home| home.join(LINUX_HOME_DATA_TAIL)))
+        .map(|data| data.join(LINUX_USER_SOCKET_TAIL))
 }
 
 /// Resolve the effective credsd socket path — the caller's path, else `CREDSD_SOCKET`, else the
@@ -1008,8 +1030,90 @@ mod tests {
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn the_default_socket_is_absolute() {
+        let _guard = crate::sources::test_env::lock_env();
         let path = default_socket().expect("the platform default");
         assert!(path.is_absolute(), "the platform default must be absolute");
+    }
+
+    /// A lookup answering `XDG_DATA_HOME` and `HOME` with the given values, and no other name.
+    #[cfg(not(target_os = "macos"))]
+    fn linux_variables(
+        xdg_data_home: Option<&'static str>,
+        home: Option<&'static str>,
+    ) -> impl Fn(&str) -> Option<std::ffi::OsString> {
+        move |name| {
+            match name {
+                "XDG_DATA_HOME" => xdg_data_home,
+                "HOME" => home,
+                _ => None,
+            }
+            .map(std::ffi::OsString::from)
+        }
+    }
+
+    /// On Linux a set `XDG_DATA_HOME` holds the user socket, whatever `HOME` is.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn the_linux_user_socket_sits_beneath_xdg_data_home() {
+        let path = linux_user_socket(linux_variables(Some("/data"), Some("/home/example")));
+        assert_eq!(path, Some(PathBuf::from("/data/credsd/credsd.sock")));
+    }
+
+    /// On Linux an absent or empty `XDG_DATA_HOME` puts the user socket beneath `HOME/.local/share`.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn the_linux_user_socket_falls_back_to_home() {
+        for xdg_data_home in [None, Some("")] {
+            let path = linux_user_socket(linux_variables(xdg_data_home, Some("/home/example")));
+            assert_eq!(
+                path,
+                Some(PathBuf::from(
+                    "/home/example/.local/share/credsd/credsd.sock"
+                )),
+            );
+        }
+    }
+
+    /// On Linux there is no user socket path when `XDG_DATA_HOME` and `HOME` are absent or empty.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn the_linux_user_socket_needs_xdg_data_home_or_home() {
+        for home in [None, Some("")] {
+            for xdg_data_home in [None, Some("")] {
+                let path = linux_user_socket(linux_variables(xdg_data_home, home));
+                assert_eq!(path, None);
+            }
+        }
+    }
+
+    /// On Linux the default read from the process environment is the user socket only when a
+    /// socket exists there, and the system socket for a missing path or a regular file.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn the_linux_default_dials_the_user_socket_only_when_a_socket_exists_there() {
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        let _guard = crate::sources::test_env::lock_env();
+        let _restore = crate::sources::test_env::EnvRestore::capture(&["XDG_DATA_HOME"]);
+        let nonce = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("cd-{}-{nonce}", std::process::id()));
+        let socket = dir.join("credsd/credsd.sock");
+        std::fs::create_dir_all(socket.parent().unwrap()).expect("create the socket directory");
+        // SAFETY: `_guard` holds `ENV_LOCK` and `_restore` restores the value on drop.
+        unsafe { std::env::set_var("XDG_DATA_HOME", &dir) };
+
+        let missing = default_socket();
+        std::fs::write(&socket, b"not a socket").expect("write a regular file");
+        let regular = default_socket();
+        std::fs::remove_file(&socket).expect("remove the regular file");
+        let listener = UnixListener::bind(&socket).expect("bind a socket");
+        let bound = default_socket();
+
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&dir);
+        let system = PathBuf::from("/run/credsd/credsd.sock");
+        assert_eq!(missing.expect("the platform default"), system);
+        assert_eq!(regular.expect("the platform default"), system);
+        assert_eq!(bound.expect("the platform default"), socket);
     }
 
     /// On macOS a present per-user socket wins, resolving beneath `HOME`.
@@ -1043,9 +1147,8 @@ mod tests {
         }
     }
 
-    /// On macOS the probe recognises a bound socket, and rejects a regular file and a missing path,
+    /// The probe recognises a bound socket, and rejects a regular file and a missing path,
     /// so a stray file at the user path cannot be mistaken for a live user install.
-    #[cfg(target_os = "macos")]
     #[test]
     fn path_is_socket_recognises_only_a_bound_socket() {
         let socket = socket_path();
