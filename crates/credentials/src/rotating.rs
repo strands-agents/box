@@ -169,9 +169,8 @@ pub(crate) struct TokenSource {
     pub(crate) read_wait: Duration,
 }
 
-/// How long a request waits for a running read: as long as one connected read can take, so a slow
-/// daemon that still answers is never refused. A read stuck connecting is not bounded by its own
-/// deadline, so this bound turns it into a refusal.
+/// How long a request waits for a running read: as long as one read can take, connect included, so
+/// a slow daemon that still answers is never refused.
 pub(crate) fn read_wait_limit() -> Duration {
     #[cfg(test)]
     if let Some(limit) = tests::TEST_READ_WAIT.get() {
@@ -302,7 +301,7 @@ impl RotatingToken {
             return Ok(secret);
         }
         // With no valid token, every request waits for one background read, up to the same limit,
-        // so a read stuck connecting holds no request past it.
+        // so no request outlives the read's own bounds.
         let attempt = state.attempts;
         if !state.refreshing && state.may_read(now) {
             state.refreshing = true;

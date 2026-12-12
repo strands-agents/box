@@ -54,8 +54,9 @@ request edits, never a credential accessor or an authorization. Keep backend pro
   credentials per request; `RouteSpec::opaque` reads one `access_token` at open and reads it
   again on the first request near or past the daemon's `expires_at`. That read always runs on its
   own thread; never hold the token lock across a read, and never read on a request's thread.
-  Before expiry no request waits for it; after expiry each waits at most `LONGEST_READ`. The connect to the socket has
-  no timeout: on Linux it blocks while credsd's accept queue is full, so only that wait bounds it.
+  Before expiry no request waits for it; after expiry each waits at most `LONGEST_READ`, which
+  includes the connect bound. std has no Unix-socket connect timeout, and on Linux a connect blocks
+  while credsd's accept queue is full, so `connect` sets `SO_SNDTIMEO` before connecting; keep it.
   Every read refuses any other material type and any `token_type` but `Bearer`, compared without
   case. Routes of one vault that
   name one token share one read and one refresh. A route with an expiring token attaches only
