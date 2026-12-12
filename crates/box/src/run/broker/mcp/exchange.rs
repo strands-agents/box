@@ -4096,49 +4096,105 @@ done"#
         }));
     }
 
-    /// **A reply the server wrote before it stopped still reaches the agent.** Only the requests
-    /// it left unanswered get the stopped-server error.
-    #[test]
-    fn a_reply_written_before_the_server_stops_is_forwarded() {
-        let (runtime, local) = local_runtime();
-        runtime.block_on(local.run_until(async {
-            let fixture = fixture(PERMIT_ALL_MCP);
-            // On ping 2 the server stops reading, answers 2 a little later, and exits.
-            let script = format!(
-                r#"while IFS= read -r frame; do
+    /// A server that answers on ping 3 by closing its input, then writes `after_stop` and exits.
+    fn server_that_stops_reading_on_ping_3(after_stop: &str) -> Vec<String> {
+        shell_server(&format!(
+            r#"while IFS= read -r frame; do
 case "$frame" in
   *'"method":"initialize"'*) printf '%s\n' '{INITIALIZE_REPLY}' ;;
-  *'"method":"ping"'*) exec 0<&-; sleep 0.2; printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{}}}}'; exit 5 ;;
+  *'"id":3,"method":"ping"'*) exec 0<&-; sleep 0.2; {after_stop}; exit 5 ;;
 esac
 done"#
-            );
-            let (mut program, mut output) = exchange(shell_server(&script), &fixture).await;
-            initialize(&program, &mut output).await;
-            send(
-                &program,
-                json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}),
-            )
-            .await;
-            // Request 3 reaches a server that no longer reads, before it answers 2.
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            send(
-                &program,
-                json!({"jsonrpc": "2.0", "id": 3, "method": "ping"}),
-            )
-            .await;
+        ))
+    }
 
-            let result = tokio::time::timeout(TEST_WAIT_TIMEOUT, program.join())
-                .await
-                .expect("the exchange ends after its server stops");
-            assert!(is_server_stop(&result.expect_err("the exchange fails")));
-            let frames = remaining_outputs(&mut output);
-            let answers = |id: i64| -> Vec<&Value> {
-                frames.iter().filter(|frame| frame["id"] == id).collect()
-            };
-            assert_eq!(answers(2).len(), 1, "{frames:?}");
-            assert!(answers(2)[0].get("result").is_some(), "{frames:?}");
-            assert_eq!(answers(3).len(), 1, "{frames:?}");
-            assert_eq!(answers(3)[0]["error"]["code"], SERVER_STOPPED_CODE, "{frames:?}");
+    /// Send pings 2 and 3, then ping 4 once the server no longer reads, and return every frame.
+    async fn frames_after_a_stop_with_three_pings(command: Vec<String>) -> Vec<Value> {
+        let fixture = fixture(PERMIT_ALL_MCP);
+        let (mut program, mut output) = exchange(command, &fixture).await;
+        initialize(&program, &mut output).await;
+        for id in [2, 3] {
+            send(
+                &program,
+                json!({"jsonrpc": "2.0", "id": id, "method": "ping"}),
+            )
+            .await;
+        }
+        // Ping 4 reaches a server that no longer reads, before it writes anything.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        send(
+            &program,
+            json!({"jsonrpc": "2.0", "id": 4, "method": "ping"}),
+        )
+        .await;
+        let result = tokio::time::timeout(TEST_WAIT_TIMEOUT, program.join())
+            .await
+            .expect("the exchange ends after its server stops");
+        assert!(is_server_stop(&result.expect_err("the exchange fails")));
+        remaining_outputs(&mut output)
+    }
+
+    /// Each frame answering `id`.
+    fn answers_to(frames: &[Value], id: i64) -> Vec<&Value> {
+        frames.iter().filter(|frame| frame["id"] == id).collect()
+    }
+
+    /// **Replies the server wrote before it stopped still reach the agent.** Only the request it
+    /// left unanswered gets the stopped-server error.
+    #[test]
+    fn replies_written_before_the_server_stops_are_forwarded() {
+        let (runtime, local) = local_runtime();
+        runtime.block_on(local.run_until(async {
+            let frames = frames_after_a_stop_with_three_pings(server_that_stops_reading_on_ping_3(
+                r#"printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{}}' '{"jsonrpc":"2.0","id":3,"result":{}}'"#,
+            ))
+            .await;
+            for id in [2, 3] {
+                let answers = answers_to(&frames, id);
+                assert_eq!(answers.len(), 1, "{frames:?}");
+                assert!(answers[0].get("result").is_some(), "{frames:?}");
+            }
+            let answers = answers_to(&frames, 4);
+            assert_eq!(answers.len(), 1, "{frames:?}");
+            assert_eq!(answers[0]["error"]["code"], SERVER_STOPPED_CODE, "{frames:?}");
+        }));
+    }
+
+    /// A stopped server's invalid frame ends the forwarding, so a later reply is not trusted.
+    #[test]
+    fn an_invalid_frame_from_a_stopped_server_ends_its_forwarding() {
+        let (runtime, local) = local_runtime();
+        runtime.block_on(local.run_until(async {
+            let frames = frames_after_a_stop_with_three_pings(server_that_stops_reading_on_ping_3(
+                r#"printf '%s\n' 'not json' '{"jsonrpc":"2.0","id":3,"result":{}}'"#,
+            ))
+            .await;
+            for id in [2, 3, 4] {
+                let answers = answers_to(&frames, id);
+                assert_eq!(answers.len(), 1, "{frames:?}");
+                assert_eq!(
+                    answers[0]["error"]["code"], SERVER_STOPPED_CODE,
+                    "{frames:?}"
+                );
+            }
+        }));
+    }
+
+    /// **Forwarding is bounded.** A server that stops reading but keeps its output open does not
+    /// hold the exchange open until it exits.
+    #[test]
+    fn a_server_that_stops_reading_and_keeps_its_output_open_is_answered_promptly() {
+        let (runtime, local) = local_runtime();
+        runtime.block_on(local.run_until(async {
+            let started = Instant::now();
+            let message =
+                startup_stop_message("exec 0<&-; exec sleep 30", Duration::from_millis(200)).await;
+            assert!(message.contains("stopped reading its input"), "{message}");
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "forwarding waited on the open output: {:?}",
+                started.elapsed()
+            );
         }));
     }
 
