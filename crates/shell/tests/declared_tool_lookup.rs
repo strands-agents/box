@@ -107,27 +107,34 @@ fn run_with_path(
     }))
 }
 
-/// Each lookup builtin finds a declared tool, and raises no decision about the tool.
+/// Each lookup builtin finds a declared tool and raises no decision about it: `hash`, `type`, and
+/// `which` are a `shell:exec` of the builtin alone, and `command` raises none.
 #[test]
-fn hash_command_v_and_type_find_a_declared_tool() {
+fn hash_command_v_type_and_which_find_a_declared_tool() {
     let dir = tempfile::tempdir().expect("dir");
     let file = tool_file(dir.path());
-    let queries = [
-        ("hash rg", None),
-        ("command -v rg", Some("rg\n")),
-        ("command -V rg", None),
-        ("type rg", Some("rg is a shell builtin\n")),
+    let queries: [(&str, &str, &[&str]); 5] = [
+        ("hash rg", "", &["exec hash"]),
+        ("command -v rg", "rg\n", &[]),
+        ("command -V rg", "rg is a shell builtin\n", &[]),
+        ("type rg", "rg is a shell builtin\n", &["exec type"]),
+        ("which rg", "rg\n", &["exec which"]),
     ];
-    let commands: Vec<&str> = queries.iter().map(|(query, _)| *query).collect();
-    for ((query, stdout), (out, decisions)) in queries.iter().zip(run(&file, &commands)) {
+    let commands: Vec<&str> = queries.iter().map(|(query, _, _)| *query).collect();
+    for ((query, stdout, expected), (out, decisions)) in queries.iter().zip(run(&file, &commands)) {
         assert_eq!(out.status, 0, "{query}: {}", out.stderr);
         assert_eq!(out.stderr, "", "{query}");
-        if let Some(stdout) = stdout {
-            assert_eq!(out.stdout, *stdout, "{query}");
-        }
-        assert!(
-            decisions.iter().all(|decision| !decision.contains("rg")),
-            "{query}: {decisions:?}"
+        assert_eq!(
+            (
+                out.stdout.as_str(),
+                decisions
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .as_slice()
+            ),
+            (*stdout, *expected),
+            "{query}"
         );
     }
 }
