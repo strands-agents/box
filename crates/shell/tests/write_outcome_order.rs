@@ -57,6 +57,10 @@ struct SlowPermit {
 
 #[async_trait]
 impl EffectPermit for SlowPermit {
+    fn record_opened(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
     async fn record_outcome(self: Box<Self>, outcome: EffectOutcome) -> io::Result<()> {
         if let (Some(path), EffectOutcome::Kernel(result)) = (self.path, outcome) {
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -124,4 +128,72 @@ fn waiting_for_closed_writes_returns_after_they_record() {
             "the write is recorded when the wait returns: {events:?}"
         );
     });
+}
+
+/// A network request waits for a closed write's outcome, as each decision does.
+#[test]
+fn a_network_request_waits_for_a_closed_write() {
+    use strands_shell::os::{HttpRequest, Kernel as _};
+
+    let (mut shell, kernel, events) = slow_shell();
+    support::run(async {
+        let out = shell.run("printf x > /tmp/a").await;
+        assert_eq!(out.status, 0, "{}", out.stderr);
+        let _ = kernel
+            .http_request(HttpRequest {
+                method: "GET".into(),
+                url: "https://example.com/".into(),
+                headers: Vec::new(),
+                body: None,
+                insecure: false,
+                max_response: 0,
+            })
+            .await;
+        let events = events.lock().unwrap().clone();
+        assert!(
+            events.contains(&Event::WriteRecorded(
+                "/tmp/a".into(),
+                EffectResult::Completed
+            )),
+            "the write is recorded before the request returns: {events:?}"
+        );
+    });
+}
+
+/// A later kernel over the same filesystem waits for a write an earlier kernel closed.
+#[test]
+fn a_later_kernel_waits_for_a_write_an_earlier_kernel_closed() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let interceptor: Arc<dyn EffectInterceptor> = Arc::new(SlowRecorder {
+        events: Arc::clone(&events),
+    });
+    let vfs = strands_shell::vfs_config::build_vfs(&Default::default()).expect("vfs");
+    let filesystem = Arc::new(box_shell::Filesystem::serving(vfs, &[]).expect("a filesystem"));
+    let earlier = Arc::new(box_shell::ShellKernel::over(
+        Arc::clone(&filesystem),
+        Arc::clone(&interceptor),
+    ));
+    let later = Arc::new(box_shell::ShellKernel::over(filesystem, interceptor));
+    let mut first =
+        strands_shell::Shell::with_kernel(earlier as Arc<dyn strands_shell::os::Kernel>);
+    let mut second = strands_shell::Shell::with_kernel(later as Arc<dyn strands_shell::os::Kernel>);
+    support::run(async {
+        let out = first.run("printf x > /tmp/a").await;
+        assert_eq!(out.status, 0, "{}", out.stderr);
+        let out = second.run("printf y > /tmp/b").await;
+        assert_eq!(out.status, 0, "{}", out.stderr);
+    });
+    let events = events.lock().unwrap().clone();
+    let recorded = events
+        .iter()
+        .position(|event| *event == Event::WriteRecorded("/tmp/a".into(), EffectResult::Completed))
+        .unwrap_or_else(|| panic!("the earlier write records completed: {events:?}"));
+    let decided = events
+        .iter()
+        .position(|event| *event == Event::WriteDecided("/tmp/b".into()))
+        .unwrap_or_else(|| panic!("the later write is decided: {events:?}"));
+    assert!(
+        recorded < decided,
+        "the earlier kernel's write lands before the later kernel decides: {events:?}"
+    );
 }

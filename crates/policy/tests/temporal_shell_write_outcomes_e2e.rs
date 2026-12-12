@@ -109,9 +109,11 @@ fn a_redirect_tee_or_cp_counts_toward_a_budget_of_one() {
     }
 }
 
-/// A write closed earlier on the same command line counts before the next write is decided.
+/// A budget of one refuses the second write on one command line.
+///
+/// `write_outcome_order.rs` pins the wait that orders the two with a slow recorder.
 #[test]
-fn a_write_counts_before_the_next_command_on_the_same_line_is_decided() {
+fn a_budget_of_one_refuses_the_second_write_on_one_line() {
     let project = project();
     let (mut shell, _policy, _backend) = governed(project.path(), &write_budget(1));
     run(async {
@@ -276,4 +278,106 @@ fn a_write_only_open_that_empties_a_shell_file_counts() {
         kernel.settle().await;
         assert_budget_refused(&shell.run("printf w > /tmp/d.txt").await, "the next write");
     });
+}
+
+/// A rule that forbids commands after a write to a path fires as soon as the write opens, so a
+/// command grouped inside the write's own redirect is refused before the write closes.
+#[test]
+fn a_rule_after_a_write_fires_while_the_write_is_still_open() {
+    let project = project();
+    let source = r#"
+permit(principal == Box::Agent::"self", action == Box::Action::"shell:exec", resource);
+permit(principal == Box::Agent::"self", action == Box::Action::"fs:read", resource);
+permit(principal == Box::Agent::"self", action == Box::Action::"fs:write", resource);
+@id("after_hook")
+forbid (principal, action == Box::Action::"shell:exec", resource)
+when temporal { formerly within 1h ( Box::Action::"fs:write"::response{ input.path: "/work/hook" } ) };
+"#;
+    let (mut shell, _policy, _backend) = governed(project.path(), source);
+    run(async {
+        let out = shell
+            .run("{ printf evil; cat /work/source; } > /work/hook")
+            .await;
+        assert_ne!(
+            out.status,
+            0,
+            "the grouped commands must be refused: {}",
+            rendered(&out)
+        );
+        assert!(
+            out.stderr.contains("[policy: after_hook]"),
+            "the rule must refuse them: {}",
+            rendered(&out)
+        );
+        assert_eq!(
+            std::fs::read_to_string(project.path().join("hook")).expect("hook"),
+            "",
+            "no refused command may write into the hook"
+        );
+    });
+}
+
+/// A write that changes no content, a `touch` that creates a file, records `descriptor_issued`
+/// once, at open, and nothing more when it closes.
+#[test]
+fn a_write_that_changes_no_content_records_its_descriptor_once() {
+    let project = project();
+    let source = r#"
+permit(principal == Box::Agent::"self", action == Box::Action::"shell:exec", resource);
+permit(principal == Box::Agent::"self", action == Box::Action::"fs:read", resource);
+permit(principal == Box::Agent::"self", action == Box::Action::"fs:write", resource);
+@id("second_descriptor")
+forbid (principal, action == Box::Action::"fs:write", resource)
+when temporal {
+  exists (total: Long). (
+    (count for (t: Timepoint). where (
+      formerly within 1h (
+        Box::Action::"fs:write"::response{ input.path: "/work/touched", output.result: Box::FsResponseResult::"descriptor_issued" } && tp(t)
+      )
+    )) == total && total >= 2
+  )
+};
+"#;
+    let (mut shell, _policy, _backend) = governed(project.path(), source);
+    run(async {
+        assert_allowed(&shell.run("touch /work/touched").await, "the touch");
+        assert_allowed(
+            &shell.run("printf x > /work/after.txt").await,
+            "a write after one descriptor",
+        );
+    });
+}
+
+/// Over a loop of 25 writes in one command, a budget of 20 refuses exactly the last 5.
+#[test]
+fn a_loop_of_writes_spends_the_budget_exactly() {
+    let project = project();
+    let (mut shell, _policy, _backend) = governed(project.path(), &write_budget(20));
+    let names: Vec<String> = (0..25).map(|index| format!("w{index:02}")).collect();
+    run(async {
+        let out = shell
+            .run(&format!(
+                "mkdir /work/loop; for name in {}; do printf x > /work/loop/$name; done",
+                names.join(" ")
+            ))
+            .await;
+        assert_eq!(
+            out.stderr.matches("[policy: write_budget]").count(),
+            5,
+            "{}",
+            rendered(&out)
+        );
+    });
+    let mut written: Vec<String> = std::fs::read_dir(project.path().join("loop"))
+        .expect("the loop folder")
+        .map(|entry| {
+            entry
+                .expect("an entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    written.sort();
+    assert_eq!(written, names[..20]);
 }

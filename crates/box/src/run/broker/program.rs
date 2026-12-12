@@ -427,6 +427,10 @@ mod tests {
 
     #[async_trait::async_trait]
     impl box_shell::EffectPermit for SlowPermit {
+        fn record_opened(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+
         async fn record_outcome(
             self: Box<Self>,
             _outcome: box_shell::EffectOutcome,

@@ -346,12 +346,15 @@ What each caller records as a response:
 | `mcp:call` | For `tools/call`, `prompts/get`, and `resources/read`: when the call completes or ends indeterminately over stdio, or when the upstream response completes, fails, or reaches its deadline over HTTP | none |
 | A per-tool action, `<server>::Action::"<tool>"` | Beside each `mcp:call::response` for a `tools/call` that the per-tool action decided and allowed. Its `input` is the call's arguments, as its `::request` recorded them | `reply`, a string: `result`, `tool_error`, or `protocol_error` for the server's answer; `cancelled`; or `indeterminate` when the connection ended, when the reply only accepted an MCP task or asked for input (`resultType` other than `complete`), or when Box couldn't read an http reply in full (over 16 MiB, compressed, or cut off). `structured`, when the tool declares an `outputSchema` and the reply is a `result`: the reply's `structuredContent`, keeping only the fields the `outputSchema` declares, converted like `input`. An optional field that doesn't match its declared type is left out. Box records no `structured` when a required field doesn't match |
 
-In the Shell, a content write (a redirect, `tee`, or `cp`) records one response when its file is
-closed: `completed` when every byte landed, or `indeterminate` when the write failed partway. A
-write still open is not recorded yet. A write that changes no content, such as the open by which
-`touch` creates a file, records `descriptor_issued`, and so does an open to read. A read-write
-open (`<>`) of a file outside every host folder records `descriptor_issued` too, and nothing when
-it closes. A time change from `touch` records `completed`.
+In the Shell, a write (a redirect, `tee`, or `cp`) records `descriptor_issued` when it opens its
+file, so a rule about a write to a path sees it before the write ends. When the file closes, a
+write that changed content records a second response: `completed` when every byte landed, or
+`indeterminate` when the write failed partway. A rule that counts content writes names
+`output.result: Box::FsResponseResult::"completed"`, so it counts each write once. A write that
+changes no content, such as the open by which `touch` creates a file, records only its
+`descriptor_issued`, and so does an open to read. A read-write open (`<>`) of a file outside every
+host folder records `descriptor_issued` too, and nothing when it closes. A time change from
+`touch` records `completed`.
 In Python, `open()` in a mode that writes or appends records `descriptor_issued` too, and `"w"`
 empties the file at that point. Each write on the handle then records `completed`.
 

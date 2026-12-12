@@ -391,6 +391,14 @@ impl Permit {
         Self(Some(permit))
     }
 
+    /// Record that a write's descriptor was issued, keeping the permit for the close.
+    fn record_opened(&mut self) -> io::Result<()> {
+        match self.0.as_mut() {
+            Some(permit) => permit.record_opened(),
+            None => Ok(()),
+        }
+    }
+
     async fn record(mut self, result: EffectResult) -> io::Result<()> {
         match self.0.take() {
             Some(permit) => permit.record_outcome(EffectOutcome::Kernel(result)).await,
@@ -458,15 +466,18 @@ impl ShellKernel {
                 Ok(fd)
             }
             Ok((fd, Some(writer))) => {
+                let mut permit = permit;
+                permit.record_opened()?;
                 self.record_on_close(writer, permit);
                 Ok(fd)
             }
         }
     }
 
-    /// Drain `writer`, then record `completed` when its content changed and every byte landed,
-    /// `descriptor_issued` when it changed no content, as a `touch` that creates a file, or
-    /// `indeterminate` when the drain stopped partway, since some bytes may have landed.
+    /// Drain `writer`, then record `completed` when its content changed and every byte landed, or
+    /// `indeterminate` when the drain stopped partway, since some bytes may have landed. A write
+    /// that changed no content, as a `touch` that creates a file, records nothing more than its
+    /// open did.
     fn record_on_close(&self, writer: Writer, permit: Permit) {
         let Writer {
             drain,
@@ -978,6 +989,7 @@ impl Kernel for ShellKernel {
     }
 
     async fn http_request(&self, req: HttpRequest) -> io::Result<HttpResponse> {
+        self.backend.writes.closed_recorded().await;
         self.route(&req.url)?.send(req).await
     }
 
