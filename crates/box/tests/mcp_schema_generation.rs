@@ -1001,6 +1001,242 @@ fn generate_schema_reads_a_remote_mcp_secret_through_its_declared_source() {
     }
 }
 
+/// The access token the fake credsd serves to schema discovery.
+#[cfg(unix)]
+const CREDSD_TOKEN: &str = "ghp_schemaDiscoveryCredsdToken";
+
+/// A fake credsd on a Unix socket that answers every connection: `system/health` with protocol 1,
+/// `credential/list` with one access token `github`, and `credential/get` with [`CREDSD_TOKEN`].
+/// The receiver yields each method it is asked, in order.
+#[cfg(unix)]
+fn fake_credsd(socket: &Path) -> Receiver<String> {
+    fake_credsd_listing(socket, "access_token")
+}
+
+/// [`fake_credsd`] whose `credential/list` gives `github` the kind `kind`.
+#[cfg(unix)]
+fn fake_credsd_listing(socket: &Path, kind: &'static str) -> Receiver<String> {
+    use std::io::{BufRead as _, Write as _};
+
+    let listener = std::os::unix::net::UnixListener::bind(socket).expect("bind the fake credsd");
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let mut line = String::new();
+            if std::io::BufReader::new(stream.try_clone().expect("clone the stream"))
+                .read_line(&mut line)
+                .is_err()
+            {
+                continue;
+            }
+            let request: Value = serde_json::from_str(line.trim_end()).unwrap_or_default();
+            let method = request["method"].as_str().unwrap_or_default().to_string();
+            let result = match method.as_str() {
+                "system/health" => json!({"protocol": 1, "version": "0.0.0-test"}),
+                "credential/list" => json!({"credentials": [{
+                    "credential": "github", "kind": kind, "source": "static_secret",
+                    "status": "active", "tags": {}
+                }]}),
+                _ => json!({
+                    "credential": "github",
+                    "material": {"type": "access_token", "token": CREDSD_TOKEN,
+                                 "token_type": "Bearer"},
+                    "expires_at": null
+                }),
+            };
+            let _ = sender.send(method);
+            let reply = json!({"jsonrpc": "2.0", "id": 1, "result": result});
+            let _ = stream.write_all(format!("{reply}\n").as_bytes());
+        }
+    });
+    receiver
+}
+
+/// **`policy generate-schema` reads a credsd access token for a remote MCP server**: it checks the
+/// credential with the daemon, reads the token once, each discovery request carries it, and no
+/// artifact holds it.
+#[cfg(unix)]
+#[test]
+fn generate_schema_reads_a_credsd_token_for_a_remote_mcp_server() {
+    let home = tempfile::tempdir().expect("an operator home");
+    let home_path = home.path().canonicalize().expect("the home resolves");
+    let directory = home_path.join("schemas");
+    let socket = home_path.join("credsd.sock");
+    let methods = fake_credsd(&socket);
+    let tools = json!([{
+        "name": "inspect",
+        "inputSchema": {"type": "object", "properties": {"state": {"type": "string"}}}
+    }]);
+    let (destination, requests) = remote_mcp_server(tools);
+    std::fs::write(
+        home_path.join("box.toml"),
+        format!(
+            "name = \"schema\"\nbox_dir = \"/nonexistent/schema-generation\"\n\
+             [mcp.remote]\ntype = \"http\"\ndestinations = [\"{destination}\"]\n\
+             secret.ref = \"credsd://github\"\nsecret.type = \"token\"\n\
+             secret.inject = \"always\"\n"
+        ),
+    )
+    .expect("write box.toml");
+
+    let output = Command::new(box_binary())
+        .args(["policy", "generate-schema", "--config", "box.toml"])
+        .arg("--output-dir")
+        .arg(&directory)
+        .env("HOME", &home_path)
+        .env("CREDSD_SOCKET", &socket)
+        .current_dir(&home_path)
+        .output()
+        .expect("run the schema command");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "schema generation failed: {stderr}"
+    );
+    assert!(!stderr.contains(CREDSD_TOKEN), "{stderr}");
+    let authorizations = requests
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("receive the remote MCP trace")
+        .into_iter()
+        .map(|request| request["http.authorization"].as_str().map(str::to_string))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        authorizations,
+        vec![Some(format!("Bearer {CREDSD_TOKEN}")); 3]
+    );
+    assert_eq!(
+        methods.try_iter().collect::<Vec<_>>(),
+        ["system/health", "credential/list", "credential/get"],
+        "the credential is checked first and its token read once"
+    );
+    for artifact in ["actions.cedarschema", "events.dwschema"] {
+        let text = std::fs::read_to_string(directory.join(artifact)).expect("the artifact");
+        assert!(!text.contains(CREDSD_TOKEN), "{artifact}");
+    }
+    let actions =
+        std::fs::read_to_string(directory.join("actions.cedarschema")).expect("the actions");
+    assert!(actions.contains("inspect"), "{actions}");
+}
+
+/// **A credsd token that the daemon refuses stops `policy generate-schema` before a stdio server
+/// starts**: the credential is checked first, with the refusal `box run` gives, and no token is read.
+#[cfg(unix)]
+#[test]
+fn generate_schema_checks_a_credsd_token_before_a_stdio_server_starts() {
+    let home = tempfile::tempdir().expect("an operator home");
+    let home_path = home.path().canonicalize().expect("the home resolves");
+    let directory = home_path.join("schemas");
+    let socket = home_path.join("credsd.sock");
+    let methods = fake_credsd_listing(&socket, "session_credentials");
+    let bin = home_path.join("bin");
+    std::fs::create_dir_all(&bin).expect("create the server directory");
+    install_server(&bin, "local-server", "read", "path");
+    std::fs::write(
+        home_path.join("box.toml"),
+        format!(
+            "name = \"schema\"\nbox_dir = \"/nonexistent/schema-generation\"\n\
+             [mcp.local]\ntype = \"stdio\"\ncommand = [{:?}]\n\
+             [mcp.remote]\ntype = \"http\"\ndestinations = [\"127.0.0.1:9\"]\n\
+             secret.ref = \"credsd://github\"\nsecret.type = \"token\"\n\
+             secret.inject = \"always\"\n",
+            bin.join("local-server").display().to_string()
+        ),
+    )
+    .expect("write box.toml");
+
+    let output = Command::new(box_binary())
+        .args(["policy", "generate-schema", "--config", "box.toml"])
+        .arg("--output-dir")
+        .arg(&directory)
+        .env("HOME", &home_path)
+        .env("CREDSD_SOCKET", &socket)
+        .current_dir(&home_path)
+        .output()
+        .expect("run the schema command");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(
+            "error[B0109]: cannot resolve the credential for MCP server \"remote\": credential \
+             error: credsd credential \"github\" is \"session_credentials\", but a route that \
+             reads it expects \"access_token\""
+        ),
+        "{stderr}"
+    );
+    assert!(!directory.join("actions.cedarschema").exists());
+    assert!(
+        !home_path.join("local-server.trace").exists(),
+        "no stdio server starts before the daemon checks the credential"
+    );
+    assert_eq!(
+        methods.try_iter().collect::<Vec<_>>(),
+        ["system/health", "credential/list"],
+        "no token is read for a credential the check refuses"
+    );
+}
+
+/// **A credsd secret that signs with AWS stops `policy generate-schema` before a stdio server
+/// starts**: discovery cannot sign, so the refusal names the server and the token type, and no
+/// daemon is contacted.
+#[cfg(unix)]
+#[test]
+fn generate_schema_refuses_a_signed_credsd_secret_before_a_stdio_server_starts() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let home = tempfile::tempdir().expect("an operator home");
+    let home_path = home.path().canonicalize().expect("the home resolves");
+    let directory = home_path.join("schemas");
+    let socket = home_path.join("credsd.sock");
+    let methods = fake_credsd(&socket);
+    let server = home_path.join("stdio-server");
+    let started = home_path.join("stdio-server-started");
+    std::fs::write(
+        &server,
+        format!("#!/bin/sh\ntouch '{}'\n", started.display()),
+    )
+    .expect("write the stdio server");
+    std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o755))
+        .expect("make the stdio server executable");
+    std::fs::write(
+        home_path.join("box.toml"),
+        format!(
+            "name = \"schema\"\nbox_dir = \"/nonexistent/schema-generation\"\n\
+             [mcp.local]\ntype = \"stdio\"\ncommand = [{:?}]\n\
+             [mcp.remote]\ntype = \"http\"\ndestinations = [\"127.0.0.1:9\"]\n\
+             secret.ref = \"credsd://github\"\nsecret.type = \"aws\"\n",
+            server.display().to_string()
+        ),
+    )
+    .expect("write box.toml");
+
+    let output = Command::new(box_binary())
+        .args(["policy", "generate-schema", "--config", "box.toml"])
+        .arg("--output-dir")
+        .arg(&directory)
+        .env("HOME", &home_path)
+        .env("CREDSD_SOCKET", &socket)
+        .current_dir(&home_path)
+        .output()
+        .expect("run the schema command");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(
+            "error[B0109]: MCP server \"remote\" signs its requests with AWS credentials from \
+             credsd, which schema discovery cannot do: for a credsd access token set \
+             secret.type = \"token\""
+        ),
+        "{stderr}"
+    );
+    assert!(!directory.join("actions.cedarschema").exists());
+    assert!(!started.exists(), "no stdio server starts");
+    assert!(
+        methods.try_recv().is_err(),
+        "a signed secret contacts no daemon"
+    );
+}
+
 /// **`policy generate-schema` checks no program when no server names a declared scheme**: a
 /// declaration whose program is absent does not stop it, and it prints no line.
 #[test]

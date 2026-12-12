@@ -1,10 +1,13 @@
-//! The `credsd` startup preflight: confirm the daemon and each declared credential before a box
-//! starts its workload.
+//! The `credsd` reads a box makes outside a vault: the startup preflight, which confirms the daemon
+//! and each declared credential before a box starts its workload, and one access-token read.
 
 use std::path::Path;
 
+use zeroize::Zeroizing;
+
 use crate::sources::{
-    ACCESS_TOKEN_TYPE, CredsdClient, SESSION_CREDENTIALS_TYPE, resolve_credsd_socket,
+    ACCESS_TOKEN_TYPE, CredsdClient, SESSION_CREDENTIALS_TYPE, credsd_access_token,
+    resolve_credsd_socket,
 };
 use crate::{CredentialError, Result};
 
@@ -48,6 +51,17 @@ pub fn credsd_preflight(socket: Option<&Path>, signed: &[&str], tokens: &[&str])
         check_credential(&listed, credential, expected)?;
     }
     Ok(())
+}
+
+/// Read the access token of one `credsd` credential, for a caller that holds no vault.
+///
+/// The socket resolves as the vault's resolves, and the read refuses what the vault's token read
+/// refuses: material other than `access_token`, a `token_type` other than `Bearer`, and a token
+/// that is not an attachable secret. The token is wiped on drop; its expiry is not returned.
+pub fn credsd_token(socket: Option<&Path>, credential: &str) -> Result<Zeroizing<String>> {
+    let socket = resolve_credsd_socket(socket)?;
+    let token = credsd_access_token(&CredsdClient::new(socket), credential)?;
+    Ok(token.token.into_inner())
 }
 
 /// Confirm that `listed` holds `credential` with the `expected` kind.
@@ -99,6 +113,16 @@ mod tests {
     /// line the `reply` closure returns for that method. Runs on a detached thread until the process
     /// exits, so a test that stops connecting mid-flow does not hang on a join.
     fn spawn_daemon(path: &Path, reply: impl Fn(&str) -> String + Send + 'static) {
+        spawn_request_daemon(path, move |request| {
+            reply(request["method"].as_str().unwrap_or_default())
+        });
+    }
+
+    /// [`spawn_daemon`] with the whole request passed to `reply`, so a test can read its params.
+    fn spawn_request_daemon(
+        path: &Path,
+        reply: impl Fn(&serde_json::Value) -> String + Send + 'static,
+    ) {
         let _ = std::fs::remove_file(path);
         let listener = UnixListener::bind(path).expect("bind the fake credsd socket");
         std::thread::spawn(move || {
@@ -113,8 +137,7 @@ mod tests {
                     Ok(value) => value,
                     Err(_) => continue,
                 };
-                let method = value["method"].as_str().unwrap_or_default();
-                let _ = stream.write_all(reply(method).as_bytes());
+                let _ = stream.write_all(reply(&value).as_bytes());
                 let _ = stream.flush();
             }
         });
@@ -353,6 +376,51 @@ mod tests {
             error.to_string().contains("secret.type = \"token\""),
             "{error}"
         );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A `credential/get` reply carrying `material`.
+    fn get_reply(material: &str) -> String {
+        format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"credential\":\"github\",\"material\":{material},\"expires_at\":null}}}}\n"
+        )
+    }
+
+    /// A token read sends one `credential/get` for the credential and returns its bearer token.
+    #[test]
+    fn a_token_read_returns_the_bearer_token() {
+        let path = socket_path();
+        let methods = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = methods.clone();
+        spawn_request_daemon(path.as_path(), move |request| {
+            seen.lock().unwrap().push(format!(
+                "{} {}",
+                request["method"].as_str().unwrap_or_default(),
+                request["params"]["credential"].as_str().unwrap_or_default()
+            ));
+            get_reply(
+                "{\"type\":\"access_token\",\"token\":\"ghp_preflightToken\",\"token_type\":\"bearer\"}",
+            )
+        });
+        let token = credsd_token(Some(&path), "github").expect("the daemon serves a token");
+        assert_eq!(token.as_str(), "ghp_preflightToken");
+        assert_eq!(*methods.lock().unwrap(), ["credential/get github"]);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A token read refuses AWS session credentials, which have no single token to attach.
+    #[test]
+    fn a_token_read_refuses_session_credentials() {
+        let path = socket_path();
+        spawn_daemon(path.as_path(), |_| {
+            get_reply(
+                "{\"type\":\"session_credentials\",\"access_key_id\":\"ASIAEXAMPLE\",\"secret_access_key\":\"wJalrPreflightKey\",\"session_token\":\"sessionPreflight\"}",
+            )
+        });
+        let error = credsd_token(Some(&path), "github").expect_err("no token to read");
+        let message = error.to_string();
+        assert!(message.contains("\"session_credentials\""), "{message}");
+        assert!(!message.contains("wJalrPreflightKey"), "{message}");
         let _ = std::fs::remove_file(&path);
     }
 }

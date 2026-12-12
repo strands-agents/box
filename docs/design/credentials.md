@@ -172,10 +172,12 @@ Before either read, the credential preflight lists the caller's credentials once
 each named one exists with the kind its routes name. A telemetry target always signs, so it needs a
 `session_credentials` credential. A route with no `secret.type` warns with `B0214`.
 
-Two limits stay, each with a follow-up. `policy generate-schema` cannot read a credsd secret,
-because its backend has no credsd source, so it refuses that server by name. A token route with no
-placeholder logs an advisory line on each request, as an `env://` route with `inject = "always"`
-does.
+`policy generate-schema` has no vault, so it reads a token with `credsd_token`, after the same
+preflight, and attaches it to each discovery request. It cannot sign, so it refuses a server whose
+credsd secret signs with AWS by name.
+
+One limit stays, with a follow-up. A token route with no placeholder logs an advisory line on each
+request, as an `env://` route with `inject = "always"` does.
 
 A credsd plugin, a `[secret-source]` table that runs `creds get`, could later replace the built-in
 token reader. Today a plugin reads text once, can't say which kind of credential it returned, and

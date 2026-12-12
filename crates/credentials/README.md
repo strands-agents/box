@@ -121,6 +121,10 @@ protocol version, and with one `credential/list`, that each named credential exi
 `session_credentials` for a `signed` name or `access_token` for a `tokens` one. The client
 addresses credsd by credential name, as credsd 0.2 requires; it sends no `environment` member.
 
+`credsd_token(socket, credential)` reads one `access_token` for a caller that holds no vault, such
+as `policy generate-schema`. It resolves the socket as the vault does and refuses what the vault's
+token read refuses. It returns the token wiped on drop, without its expiry, so it does not refresh.
+
 A soft outcome means the vault comes up and the route appears in `skipped()`. A hard one aborts
 the open. A present value is always judged on content, so an empty, whitespace-only, non-UTF-8,
 or control-character value is hard whatever the scheme. Open the vault **before** the caller
@@ -193,7 +197,8 @@ constructor cannot see, because `open` is the one seam every route passes whatev
 
 No public method vends a resolved plaintext to an egress caller. Credential material stays
 private to the vault and its owned response scrubber. It reaches the request wire as edits on an
-`Attachment`; the one plaintext exit is `Backend::resolve`. Its caller must protect the returned value.
+`Attachment`; the two plaintext exits are `Backend::resolve` and `credsd_token`, for a caller
+with no vault. Each caller must protect the returned value.
 
 Secret-bearing values use `Zeroizing` storage and redact in `Debug`, including a
 `{:?}` of a whole `Vault` or `Attachment`. Redaction happens at each constructor, not at the

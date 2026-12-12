@@ -2,7 +2,9 @@
 
 The root freeze covers the facade, locator schemes, and mint/inject split. The vault returns
 request edits, never a credential accessor or an authorization. Keep backend profiles sealed;
-`Backend::resolve` is the plaintext exit and declared sources require an opened, checked program.
+`Backend::resolve` and `credsd_token` are the plaintext exits, and declared sources require an
+opened, checked program. `credsd_token` serves a caller with no vault; never hand it to a vault
+or gateway path, which read tokens through `RouteSpec::opaque`.
 
 ## Secret handling traps
 

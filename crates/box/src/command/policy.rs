@@ -52,6 +52,23 @@ pub(crate) async fn generate_schema(
             header_placement(&server.name, secret)?;
             with_secret(&server.name, secret, &secrets, |_| ())?;
         }
+        // A credsd secret is judged before a stdio server starts, as `run` judges it before a
+        // workload: a token's placement and its credential, against the daemon, with the token
+        // itself read when discovery attaches it; a signed one is refused.
+        if let Some(secret) = &server.secret {
+            match secret.credsd_token() {
+                Some(credential) => {
+                    header_placement(&server.name, secret)?;
+                    credentials::credsd_preflight(None, &[], &[credential])
+                        .map_err(|source| credential_refused(&server.name, &source))?;
+                }
+                None => {
+                    if let Ok(locator) = credentials::Locator::parse_uri(&secret.reference) {
+                        refuse_credsd_signed(&server.name, &locator)?;
+                    }
+                }
+            }
+        }
     }
     let home = operator_home_directory()?;
 
@@ -117,28 +134,44 @@ fn generate_left_out_warned(server: &str, tools_list: &str) -> Result<String, Mc
     Ok(schema)
 }
 
-/// What `used` makes of the secret of `server`, which is read through `secrets` and wiped after.
+/// What `used` makes of the secret of `server`, which is read from credsd for a credsd token and
+/// through `secrets` otherwise, and wiped after.
 fn with_secret<T>(
     server: &str,
     secret: &EgressSecret,
     secrets: &SchemaSecrets,
     used: impl FnOnce(&str) -> T,
 ) -> Result<T, McpSchemaError> {
-    let refused = |source: credentials::CredentialError| McpSchemaError::Credential {
-        server: server.to_string(),
-        reason: source.to_string(),
+    let refused = |source: credentials::CredentialError| credential_refused(server, &source);
+    let token = match secret.credsd_token() {
+        // The schema backend has no credsd source, so a credsd token is read from the daemon
+        // directly, with the checks the vault's token read makes.
+        Some(credential) => credentials::credsd_token(None, credential).map_err(refused)?,
+        None => {
+            let locator = credentials::Locator::parse_uri(&secret.reference).map_err(refused)?;
+            refuse_credsd_signed(server, &locator)?;
+            secrets.backend().resolve(&locator).map_err(refused)?
+        }
     };
-    let locator = credentials::Locator::parse_uri(&secret.reference).map_err(refused)?;
-    refuse_credsd(server, &locator)?;
-    let token = secrets.backend().resolve(&locator).map_err(refused)?;
     Ok(used(token.as_str()))
 }
 
-/// Refuse a credsd secret of `server`: the schema backend has no credsd source, so this names the
-/// limit rather than a missing scheme.
-fn refuse_credsd(server: &str, locator: &credentials::Locator) -> Result<(), McpSchemaError> {
+/// The refusal of the secret of `server` for `source`.
+fn credential_refused(server: &str, source: &credentials::CredentialError) -> McpSchemaError {
+    McpSchemaError::Credential {
+        server: server.to_string(),
+        reason: source.to_string(),
+    }
+}
+
+/// Refuse a credsd secret of `server` that is not a token: it signs with AWS credentials, which
+/// discovery cannot do, so this names the limit rather than a missing scheme.
+fn refuse_credsd_signed(
+    server: &str,
+    locator: &credentials::Locator,
+) -> Result<(), McpSchemaError> {
     if locator.scheme() == CREDSD_SCHEME {
-        return Err(McpSchemaError::CredsdSecret {
+        return Err(McpSchemaError::CredsdSigned {
             server: server.to_string(),
         });
     }
@@ -159,8 +192,8 @@ fn header_placement(server: &str, secret: &EgressSecret) -> Result<(), McpSchema
     Ok(())
 }
 
-/// The `(header, value)` that discovery attaches for `server`, with its secret read through
-/// `secrets` and only header placement supported.
+/// The `(header, value)` that discovery attaches for `server`, with its secret read as
+/// [`with_secret`] reads it and only header placement supported.
 fn resolve_auth(
     server: &str,
     secret: &EgressSecret,
@@ -211,22 +244,23 @@ mod tests {
 
     use super::*;
 
-    /// A credsd secret on a remote MCP server is refused by name: schema discovery has no credsd
-    /// source, so the refusal states the limit, not a missing scheme.
+    /// A credsd secret that signs with AWS is refused by name: discovery cannot sign, so the
+    /// refusal states the limit and names the token type, not a missing scheme.
     #[test]
-    fn a_credsd_secret_is_refused_by_name() {
+    fn a_signed_credsd_secret_is_refused_by_name() {
         let credsd = credentials::Locator::parse_uri("credsd://github").expect("a locator");
-        let error = refuse_credsd("gh", &credsd).expect_err("no credsd source");
+        let error = refuse_credsd_signed("gh", &credsd).expect_err("discovery cannot sign");
         assert!(
-            matches!(error, McpSchemaError::CredsdSecret { .. }),
+            matches!(error, McpSchemaError::CredsdSigned { .. }),
             "{error}"
         );
         assert!(
-            error.to_string().contains("reads its secret from credsd"),
+            error.to_string().contains("AWS credentials from credsd")
+                && error.to_string().contains("secret.type = \"token\""),
             "{error}"
         );
         let env = credentials::Locator::parse_uri("env://GH_TOKEN").expect("a locator");
-        refuse_credsd("gh", &env).expect("an env:// secret is read");
+        refuse_credsd_signed("gh", &env).expect("an env:// secret is read");
     }
 
     #[test]
