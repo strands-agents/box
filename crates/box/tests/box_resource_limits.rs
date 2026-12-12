@@ -531,13 +531,13 @@ fn a_limit_on_the_launchers_own_cgroup_refuses_the_box() {
         );
         return;
     }
-    // The box sets no memory cap, or a process cap above the launcher's.
+    // The box's own cap is above the launcher's.
     for (name, property, knob, limits) in [
         (
             "cap-launcher-memory",
             "MemoryMax=2G",
             "memory.max",
-            "processes = 32\n",
+            "memory = \"4G\"\n",
         ),
         (
             "cap-launcher-tasks",
@@ -569,7 +569,9 @@ fn a_limit_on_the_launchers_own_cgroup_refuses_the_box() {
             "{name}: the box must not start: {text}"
         );
         assert!(
-            text.contains("error[B0124]") && text.contains(&format!("sets `{knob}` to")),
+            text.contains("error[B0124]")
+                && text.contains(&format!("sets `{knob}` to"))
+                && text.contains("own cap there is larger"),
             "{name}: the refusal names the launcher's limit: {text}"
         );
         assert!(
@@ -577,6 +579,69 @@ fn a_limit_on_the_launchers_own_cgroup_refuses_the_box() {
             "{name}: the workload never ran: {output:?}"
         );
     }
+}
+
+/// A box that sets no cap for a resource its launcher limits carries the launcher's limit over to
+/// its own cgroup, so the workload still stops there. systemd's default scope `TasksMax` makes
+/// this the common case for a box that caps only memory or CPU.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_launcher_limit_the_box_sets_no_cap_for_still_bounds_the_workload() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    if delegated_launcher().is_none() {
+        println!(
+            "skipping: this host has no delegated cgroup v2 subtree and `systemd-run --user \
+             --scope` does not give one, so no launcher scope can carry a limit here"
+        );
+        return;
+    }
+    let launcher: Vec<String> = [
+        "systemd-run",
+        "--user",
+        "--scope",
+        "--quiet",
+        "-p",
+        "TasksMax=40",
+        "--",
+    ]
+    .map(String::from)
+    .into();
+    let configured = unlimited("cap-launcher-carried");
+    let inner = limited_run(&configured, "memory = \"1G\"\n", &["fork", "4096"]);
+    let output = launched(&launcher, &inner)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run Box");
+    let text = stderr(&output);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "the box starts: {text}");
+    assert!(
+        text.contains("note[B0216]")
+            && text.contains("sets `pids.max` to 40")
+            && text.contains("carries that limit over"),
+        "the startup note says the box keeps the launcher's limit: {text}"
+    );
+    let field = |key: &str| {
+        stdout
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix(key))
+            .unwrap_or_else(|| panic!("the probe reports {key}: {stdout:?}"))
+            .to_string()
+    };
+    assert!(
+        field("cgroup=")
+            .rsplit('/')
+            .next()
+            .is_some_and(|leaf| leaf.starts_with("strands-box-")),
+        "the workload runs in the box's own cgroup: {stdout}"
+    );
+    let forked: u64 = field("forked=").parse().unwrap();
+    assert!(
+        (1..40).contains(&forked) && field("errno=") == libc::EAGAIN.to_string(),
+        "the workload stops below the launcher's process limit of 40: {stdout}"
+    );
 }
 
 /// A box whose own cap stays within the launcher's limit starts, and its startup note names that

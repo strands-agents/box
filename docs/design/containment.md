@@ -864,12 +864,15 @@ caps it instead.
 
 Because the leaf sits directly under `user@<uid>.service`, the workload leaves every cgroup between
 the box's own process and that service. A limit set there, such as a launcher scope's `MemoryMax=` or
-`TasksMax=`, would stop counting the workload. So the box refuses to start when one of those cgroups
-sets `memory.max`, `memory.high`, `memory.swap.max`, `pids.max`, or `cpu.max` and the box sets no cap
-for that resource, or a larger one. When the box's own cap is at or below the launcher's, it starts
-and discloses the limit: the workload is then bounded by its own cap, and no longer shares one budget
-with the launcher's other processes. systemd gives every scope a default `TasksMax`, so the process
-case is the common one. Limits on `user@<uid>.service` and above still bound the leaf.
+`TasksMax=`, would stop counting the workload. So for each of `memory.max`, `memory.high`,
+`memory.swap.max`, `pids.max`, and `cpu.max` that one of those cgroups sets, the box either keeps
+the limit or refuses to start, and the startup note names it. When the box's own cap is at or below
+the launcher's, the workload is bounded by its own cap, and no longer shares one budget with the
+launcher's other processes. When the box sets no cap for that resource, the leaf carries the
+tightest launcher value over as is. When the box's cap is larger, or the leaf can't carry the value
+over because `user@<uid>.service` doesn't delegate the controller, the box refuses with B0124.
+systemd gives every scope a default `TasksMax`, so carrying the process limit over is the common
+case for a box that caps only memory or CPU. Limits on `user@<uid>.service` and above still bound the leaf.
 
 macOS can't cap a whole process tree, so it refuses all three keys.
 

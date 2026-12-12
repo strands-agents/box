@@ -309,11 +309,17 @@ swap accounting.
 
 The box's own cgroup sits directly under `user@<uid>.service`, so the workload leaves any cgroup
 between the box and that service, and stops counting against a limit set there, such as a
-`systemd-run` scope's `MemoryMax=`, `TasksMax=`, or `CPUQuota=`. When the box caps the same resource
-at or below that limit, it starts, and the startup note names the launcher's limit: the workload
-then counts against its own cap, not the launcher's. When the box sets no cap for that resource, or
-a larger one, it refuses to start with `error[B0124]`, which names the cgroup and its limit. systemd
-gives every scope a process limit by default, so set `processes` at or below it.
+`systemd-run` scope's `MemoryMax=`, `TasksMax=`, or `CPUQuota=`. The startup note names each such
+limit and what the box does with it:
+
+- When the box caps the same resource at or below that limit, the workload counts against its own
+  cap, not the launcher's.
+- When the box sets no cap for that resource, its own cgroup carries the launcher's limit over, so
+  the workload still stops there. systemd gives every scope a process limit by default, so a box
+  that caps only memory or CPU keeps that process limit.
+- When the box's own cap is larger, it refuses to start with `error[B0124]`, which names the cgroup
+  and its limit. It refuses too when it would carry a limit over but `user@<uid>.service` doesn't
+  delegate that controller.
 A box with a cap also refuses a `write` grant that reaches `/sys/fs/cgroup`, and any
 grant that reaches the user's runtime directory `/run/user/<uid>`, where the user's service manager
 listens, because the workload could move itself out of its cgroup through either. A box run as root

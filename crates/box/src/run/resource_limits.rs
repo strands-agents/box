@@ -63,15 +63,15 @@ pub(crate) enum Unenforceable {
     #[error(
         "this process's cgroup `{cgroup}` sets `{knob}` to {value}, and the box's cgroup sits \
          directly under `user@{uid}.service`, outside it, so the workload would no longer count \
-         against that limit. Start the box in a cgroup with no `memory.max`, `pids.max`, or \
-         `memory.swap.max` between it and `user@{uid}.service`, for example `systemd-run --user \
-         --scope -- strands-box run ...`, or remove the key"
+         against that limit. {}",
+        gap.fix(knob, *uid)
     )]
     LauncherLimit {
         cgroup: String,
         knob: &'static str,
         value: String,
         uid: u32,
+        gap: LauncherGap,
     },
     #[error(
         "this host has active swap but no `memory.swap.max`, so the memory cap could be passed \
@@ -101,8 +101,11 @@ impl Unenforceable {
 pub(crate) struct WorkloadCgroup {
     path: PathBuf,
     limits: ResourceLimits,
-    /// Each launcher limit the box's own cap stays within, for the startup disclosure.
+    /// Each launcher limit the box's own cap stays within or carries over, for the startup
+    /// disclosure.
     launcher_notes: Vec<String>,
+    /// Each launcher limit the box sets no cap for, which the box's cgroup carries over.
+    carried: Vec<Carried>,
 }
 
 impl WorkloadCgroup {
@@ -116,7 +119,10 @@ impl WorkloadCgroup {
         // SAFETY: getuid has no failure mode and touches no memory.
         let uid = unsafe { libc::getuid() };
         let base = delegated_base(root, &own, uid, &limits)?;
-        let launcher_notes = launcher_limits(root, &own, &base, uid, &limits)?;
+        let Launcher {
+            notes: launcher_notes,
+            carried,
+        } = launcher_limits(root, &own, &base, uid, &limits)?;
         sweep_stale_leaves(&base);
         let path = base.join(format!("{LEAF_PREFIX}{}", std::process::id()));
         std::fs::create_dir(&path)
@@ -125,6 +131,7 @@ impl WorkloadCgroup {
             path,
             limits,
             launcher_notes,
+            carried,
         };
         cgroup.write_limits()?;
         let procs = cgroup.path.join("cgroup.procs");
@@ -165,6 +172,9 @@ impl WorkloadCgroup {
         }
         if let Some(processes) = self.limits.processes {
             self.write("pids.max", &processes.to_string())?;
+        }
+        for carried in &self.carried {
+            self.write(carried.knob, &carried.value)?;
         }
         Ok(())
     }
@@ -475,22 +485,42 @@ fn delegated_base(
     Ok(base)
 }
 
+/// What the launcher's cgroups mean for the box's cgroup.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Launcher {
+    /// One startup note for each launcher limit.
+    notes: Vec<String>,
+    /// The tightest launcher limit for each knob the box sets no cap for.
+    carried: Vec<Carried>,
+}
+
+/// A launcher limit the box's cgroup writes as is, so the workload keeps it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Carried {
+    knob: &'static str,
+    value: String,
+}
+
 /// Check each limit a cgroup between this process and the delegated base sets, which the box's
-/// cgroup, directly under the base, takes the workload out of. Refuse one the box's own cap does
-/// not stay within; return a note for each one it does.
+/// cgroup, directly under the base, takes the workload out of. Refuse one the box's own cap is
+/// larger than, or one it can't carry over because the base doesn't delegate its controller; note
+/// each one the box's cap stays within; carry over each one the box sets no cap for.
 fn launcher_limits(
     root: &Path,
     proc_self_cgroup: &str,
     base: &Path,
     uid: u32,
     limits: &ResourceLimits,
-) -> Result<Vec<String>, Unenforceable> {
+) -> Result<Launcher, Unenforceable> {
     let own = proc_self_cgroup
         .lines()
         .find_map(|line| line.strip_prefix("0::"))
         .ok_or(Unenforceable::NotCgroupV2)?
         .trim();
-    let mut notes = Vec::new();
+    let subtree = base.join("cgroup.subtree_control");
+    let delegated = std::fs::read_to_string(&subtree)
+        .map_err(|source| Unenforceable::io("reading", &subtree, source))?;
+    let mut launcher = Launcher::default();
     let mut cgroup = root.to_path_buf();
     for segment in own.split('/').filter(|segment| !segment.is_empty()) {
         cgroup.push(segment);
@@ -515,24 +545,113 @@ fn launcher_limits(
                 |_| cgroup.display().to_string(),
                 |path| format!("/{}", path.display()),
             );
+            let refuse = |gap| Unenforceable::LauncherLimit {
+                cgroup: display.clone(),
+                knob,
+                value: value.clone(),
+                uid,
+                gap,
+            };
             match within_launcher_limit(knob, &value, limits) {
                 Within::Unlimited => {}
-                Within::Yes => notes.push(format!(
+                Within::Yes => launcher.notes.push(format!(
                     "{display} sets `{knob}` to {value}, and the workload counts against its own \
                      cap instead, not that cgroup's"
                 )),
-                Within::No => {
-                    return Err(Unenforceable::LauncherLimit {
-                        cgroup: display,
-                        knob,
-                        value,
-                        uid,
-                    });
+                Within::NoCap => {
+                    if !delegated
+                        .split_whitespace()
+                        .any(|name| name == controller_of(knob))
+                    {
+                        return Err(refuse(LauncherGap::Undelegated));
+                    }
+                    launcher.notes.push(format!(
+                        "{display} sets `{knob}` to {value}, and the box sets no cap there, so the \
+                         box's cgroup carries that limit over"
+                    ));
+                    carry(&mut launcher.carried, knob, value.clone());
                 }
+                Within::No => return Err(refuse(LauncherGap::Larger)),
             }
         }
     }
-    Ok(notes)
+    Ok(launcher)
+}
+
+/// Why the box can't keep a launcher limit for its workload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LauncherGap {
+    /// The box's own cap for that resource is larger.
+    Larger,
+    /// The box sets no cap there, and the user's service doesn't delegate the controller the box
+    /// would need to carry the limit over.
+    Undelegated,
+}
+
+impl LauncherGap {
+    fn fix(self, knob: &str, uid: u32) -> String {
+        match self {
+            Self::Larger => format!(
+                "The box's own cap there is larger. Set {} at or below that limit, or start the \
+                 box in a cgroup without it",
+                key_for(knob)
+            ),
+            Self::Undelegated => {
+                let controller = controller_of(knob);
+                format!(
+                    "The box sets no cap there, and `user@{uid}.service` does not delegate the \
+                     `{controller}` controller, so the box's cgroup cannot carry the limit over. \
+                     Ask the administrator to delegate `{controller}` to user sessions, or start \
+                     the box in a cgroup without that limit"
+                )
+            }
+        }
+    }
+}
+
+/// The controller a cgroup knob such as `pids.max` belongs to.
+fn controller_of(knob: &str) -> &str {
+    knob.split_once('.')
+        .map_or(knob, |(controller, _)| controller)
+}
+
+/// The `[limits]` key that sets `knob` in the box's cgroup.
+fn key_for(knob: &str) -> &'static str {
+    match knob {
+        "memory.high" => "`limits.memory` or `limits.memory_soft`",
+        "pids.max" => "`limits.processes`",
+        "cpu.max" => "`limits.cpu`",
+        _ => "`limits.memory`",
+    }
+}
+
+/// Keep the tighter of two launcher limits for `knob`: a nested cgroup can set a looser one than
+/// its parent, and the parent's still bounds the launcher's processes.
+fn carry(carried: &mut Vec<Carried>, knob: &'static str, value: String) {
+    match carried.iter_mut().find(|carried| carried.knob == knob) {
+        Some(existing) if tighter(knob, &value, &existing.value) => existing.value = value,
+        Some(_) => {}
+        None => carried.push(Carried { knob, value }),
+    }
+}
+
+/// Whether `a` is a tighter `knob` limit than `b`; neither is `max`.
+fn tighter(knob: &str, a: &str, b: &str) -> bool {
+    let numbers = |value: &str| -> Option<(u128, u128)> {
+        let mut fields = value.split_whitespace();
+        let amount = fields.next()?.parse::<u128>().ok()?;
+        // `cpu.max` is `<quota> <period>`; every other knob is one number.
+        let per = if knob == "cpu.max" {
+            fields.next()?.parse::<u128>().ok()?
+        } else {
+            1
+        };
+        Some((amount, per))
+    };
+    match (numbers(a), numbers(b)) {
+        (Some((a, a_per)), Some((b, b_per))) => a * b_per < b * a_per,
+        _ => false,
+    }
 }
 
 /// Whether the box's own cap keeps the workload within one launcher limit.
@@ -541,6 +660,9 @@ enum Within {
     /// The launcher's cgroup sets no limit there.
     Unlimited,
     Yes,
+    /// The box sets no cap for that resource.
+    NoCap,
+    /// The box's cap is larger, or the launcher's value can't be read.
     No,
 }
 
@@ -568,7 +690,10 @@ fn within_launcher_limit(knob: &str, value: &str, limits: &ResourceLimits) -> Wi
                 .nth(1)
                 .and_then(|period| period.parse::<u64>().ok())
                 .filter(|period| *period > 0);
-            let (Some(period), Some(cpu)) = (period, limits.cpu) else {
+            let Some(cpu) = limits.cpu else {
+                return Within::NoCap;
+            };
+            let Some(period) = period else {
                 return Within::No;
             };
             return if u128::from(cpu_quota(cpu.get())) * u128::from(period)
@@ -579,11 +704,12 @@ fn within_launcher_limit(knob: &str, value: &str, limits: &ResourceLimits) -> Wi
                 Within::No
             };
         }
-        _ => None,
+        _ => return Within::No,
     };
     match ours {
+        None => Within::NoCap,
         Some(ours) if ours <= launcher => Within::Yes,
-        _ => Within::No,
+        Some(_) => Within::No,
     }
 }
 
@@ -870,9 +996,9 @@ mod tests {
     }
 
     #[test]
-    fn a_launcher_limit_the_box_cap_does_not_stay_within_is_refused() {
-        let check = |files: &[(&str, &str)], limits: ResourceLimits| {
-            let (root, base) = tree("memory pids cpu\n");
+    fn a_launcher_limit_is_noted_carried_over_or_refused() {
+        let check_with = |delegated: &str, files: &[(&str, &str)], limits: ResourceLimits| {
+            let (root, base) = tree(delegated);
             // A limit on the user's service itself still bounds the box's cgroup below it.
             std::fs::write(base.join("memory.max"), "1073741824\n").unwrap();
             std::fs::write(base.join("pids.max"), "64\n").unwrap();
@@ -881,11 +1007,13 @@ mod tests {
             }
             launcher_limits(root.path(), IN_A_SCOPE, &base, 1000, &limits)
         };
+        let check = |files: &[(&str, &str)], limits| check_with("memory pids cpu\n", files, limits);
         let gib = 1 << 30;
         let capped = with_cpu(limits(Some(64), Some(gib)), 1000);
         let processes_only = limits(Some(64), None);
+        let memory_only = limits(None, Some(gib));
         // Unlimited, or no controller file at that level: nothing to note.
-        assert_eq!(check(&[], capped), Ok(Vec::new()));
+        assert_eq!(check(&[], capped), Ok(Launcher::default()));
         assert_eq!(
             check(
                 &[
@@ -895,7 +1023,7 @@ mod tests {
                 ],
                 processes_only
             ),
-            Ok(Vec::new())
+            Ok(Launcher::default())
         );
         // The box caps that resource at or below the launcher's limit: start, and note it.
         for (at, value, limits) in [
@@ -906,40 +1034,114 @@ mod tests {
             ("app.slice/run-1.scope/cpu.max", "100000 100000\n", capped),
             ("app.slice/run-1.scope/memory.swap.max", "0\n", capped),
         ] {
-            let notes =
+            let launcher =
                 check(&[(at, value)], limits).unwrap_or_else(|refusal| panic!("{at}: {refusal}"));
             let knob = at.rsplit_once('/').unwrap().1;
             assert!(
-                notes.len() == 1 && notes[0].contains(knob) && notes[0].contains(value.trim()),
-                "{at}: {notes:?}"
+                launcher.notes.len() == 1
+                    && launcher.notes[0].contains(knob)
+                    && launcher.notes[0].contains(value.trim())
+                    && launcher.carried.is_empty(),
+                "{at}: {launcher:?}"
             );
         }
-        // The box sets no cap there, or a larger one: the workload would leave the launcher's limit.
+        // The box sets no cap there: its cgroup carries the launcher's limit over, and says so.
+        // systemd's default scope `TasksMax` is the common case.
         for (at, value, limits) in [
+            ("app.slice/run-1.scope/pids.max", "75739\n", memory_only),
             ("app.slice/memory.max", "8589934592\n", processes_only),
             (
                 "app.slice/run-1.scope/memory.swap.max",
                 "8589934592\n",
                 processes_only,
             ),
-            ("app.slice/run-1.scope/memory.max", "536870912\n", capped),
-            ("app.slice/run-1.scope/pids.max", "32\n", capped),
             (
                 "app.slice/run-1.scope/cpu.max",
                 "50000 100000\n",
                 processes_only,
             ),
-            ("app.slice/run-1.scope/cpu.max", "50000 100000\n", capped),
         ] {
-            let refusal = check(&[(at, value)], limits).unwrap_err();
+            let launcher =
+                check(&[(at, value)], limits).unwrap_or_else(|refusal| panic!("{at}: {refusal}"));
+            let knob = at.rsplit_once('/').unwrap().1;
+            assert_eq!(
+                launcher.carried,
+                vec![Carried {
+                    knob,
+                    value: value.trim().to_string()
+                }],
+                "{at}"
+            );
+            assert!(
+                launcher.notes.len() == 1 && launcher.notes[0].contains("carries that limit over"),
+                "{at}: {launcher:?}"
+            );
+        }
+        // Nested launcher cgroups: the tighter limit is the one carried over.
+        let nested = check(
+            &[
+                ("app.slice/pids.max", "500\n"),
+                ("app.slice/run-1.scope/pids.max", "75739\n"),
+                ("app.slice/cpu.max", "50000 100000\n"),
+                ("app.slice/run-1.scope/cpu.max", "20000 10000\n"),
+            ],
+            memory_only,
+        )
+        .unwrap();
+        assert_eq!(
+            nested.carried,
+            vec![
+                Carried {
+                    knob: "pids.max",
+                    value: "500".to_string()
+                },
+                Carried {
+                    knob: "cpu.max",
+                    value: "50000 100000".to_string()
+                },
+            ]
+        );
+        // The box can't carry a limit over when the user's service doesn't delegate its controller.
+        let undelegated = check_with(
+            "memory\n",
+            &[("app.slice/run-1.scope/pids.max", "75739\n")],
+            memory_only,
+        )
+        .unwrap_err();
+        assert!(
+            undelegated
+                .to_string()
+                .contains("does not delegate the `pids` controller"),
+            "{undelegated}"
+        );
+        // The box's own cap is larger: the workload would leave the launcher's limit.
+        for (at, value, key) in [
+            (
+                "app.slice/run-1.scope/memory.max",
+                "536870912\n",
+                "`limits.memory`",
+            ),
+            (
+                "app.slice/run-1.scope/pids.max",
+                "32\n",
+                "`limits.processes`",
+            ),
+            (
+                "app.slice/run-1.scope/cpu.max",
+                "50000 100000\n",
+                "`limits.cpu`",
+            ),
+        ] {
+            let refusal = check(&[(at, value)], capped).unwrap_err();
             let knob = at.rsplit_once('/').unwrap().1;
             assert!(
                 matches!(&refusal, Unenforceable::LauncherLimit { knob: k, .. } if *k == knob),
                 "{at}: {refusal}"
             );
+            let text = refusal.to_string();
             assert!(
-                refusal.to_string().contains(at.rsplit_once('/').unwrap().0),
-                "{refusal}"
+                text.contains(at.rsplit_once('/').unwrap().0) && text.contains(key),
+                "{text}"
             );
         }
     }
