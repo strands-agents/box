@@ -1469,9 +1469,9 @@ dependencies = [
 
 [[package]]
 name = "dogwood-language"
-version = "1.1.2"
+version = "1.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "74c90639521bd33d9527b992ecca02fd8ee821d4aae4a439db89e20191a9b13d"
+checksum = "c6cb2a097f003490c8d458976d059ce695a72cb846cda7b664df1b80147a13c7"
 dependencies = [
  "cedar-policy",
  "cedar-policy-core",
@@ -1508,9 +1508,9 @@ dependencies = [
 
 [[package]]
 name = "dogwood-syntax"
-version = "1.1.2"
+version = "1.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "420158054e5b09b4119621cbc2c0e9d58e84948fe958ac4b87b369271e98e22c"
+checksum = "3a8de6ddac0100f7bd29834eda7d113a11d3f04a7b2006268b13d2c0a52dd218"
 dependencies = [
  "pest",
  "pest_derive",
@@ -5047,8 +5047,10 @@ dependencies = [
  "bolero",
  "cedar-policy",
  "cedar-policy-mcp-schema-generator",
+ "chrono",
  "dogwood-language",
  "dogwood-local-engine",
+ "iso8601",
  "mcp-tools-sdk",
  "monty",
  "monty-types",
