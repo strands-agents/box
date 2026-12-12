@@ -420,6 +420,7 @@ async fn run_mcp_program(
             };
             if stopped.is_some() {
                 forward_remaining_output(&mut server_output, &mut exchange).await;
+                settle_held_replies(&mut exchange, &mut cancellation).await;
             }
             fail_pending_lists(&mut exchange).await;
             match stopped {
@@ -610,6 +611,34 @@ async fn forward_remaining_output(
     while let Ok(Some(Ok(frame))) = tokio::time::timeout_at(deadline, server_output.recv()).await {
         if forward_server_frame(&frame, exchange).await.is_err() {
             return;
+        }
+    }
+}
+
+/// Send the list replies held for staging, and leave any not staged in time to the stop.
+async fn settle_held_replies(
+    exchange: &mut Exchange<'_>,
+    cancellation: &mut tokio::sync::watch::Receiver<bool>,
+) {
+    // A page the server delivered gets as long to stage as the server had to send it.
+    let deadline = tokio::time::Instant::now() + LIST_REPLY_TIMEOUT;
+    while !exchange.connection.held.is_empty() {
+        let staged = tokio::select! {
+            staged = tokio::time::timeout_at(deadline, next_staged(&mut exchange.connection.held)) => {
+                match staged {
+                    Ok(staged) => staged,
+                    Err(_) => break,
+                }
+            }
+            () = wait_for_cancellation(cancellation) => break,
+        };
+        if release_held_reply(staged, exchange).await.is_err() {
+            break;
+        }
+    }
+    for reply in std::mem::take(&mut exchange.connection.held) {
+        if let Ok(key) = id_key(&reply.id) {
+            exchange.connection.in_flight.insert(key);
         }
     }
 }
@@ -4195,6 +4224,132 @@ done"#
                 "forwarding waited on the open output: {:?}",
                 started.elapsed()
             );
+        }));
+    }
+
+    /// A server that stops reading on `tools/list` 7, writes its page, and exits.
+    fn server_that_writes_its_list_after_it_stops_reading() -> Vec<String> {
+        shell_server(&format!(
+            r#"while IFS= read -r frame; do
+case "$frame" in
+  *'"method":"initialize"'*) printf '%s\n' '{INITIALIZE_REPLY}' ;;
+  *'"method":"tools/list"'*) exec 0<&-; sleep 0.2; printf '%s\n' '{{"jsonrpc":"2.0","id":7,"result":{{"tools":[{{"name":"Search","inputSchema":{{"type":"object"}}}}]}}}}'; exit 5 ;;
+esac
+done"#
+        ))
+    }
+
+    /// Send `tools/list` 7, then ping 8 once the server no longer reads, and check ping 8 gets
+    /// the stopped-server error.
+    async fn list_then_ping_a_server_that_stops(
+        fixture: &Fixture,
+    ) -> (
+        McpProgram,
+        tokio::sync::mpsc::Receiver<super::super::super::host::OutboundFrame>,
+    ) {
+        let (program, mut output) = exchange(
+            server_that_writes_its_list_after_it_stops_reading(),
+            fixture,
+        )
+        .await;
+        initialize(&program, &mut output).await;
+        send(
+            &program,
+            json!({"jsonrpc": "2.0", "id": 7, "method": "tools/list"}),
+        )
+        .await;
+        // Ping 8 reaches a server that no longer reads, before it writes the list.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        send(
+            &program,
+            json!({"jsonrpc": "2.0", "id": 8, "method": "ping"}),
+        )
+        .await;
+        (program, output)
+    }
+
+    /// Join the exchange of a stopped server, and return every frame after checking that ping 8
+    /// got the stopped-server error.
+    async fn frames_once_stopped(
+        mut program: McpProgram,
+        output: &mut tokio::sync::mpsc::Receiver<super::super::super::host::OutboundFrame>,
+    ) -> Vec<Value> {
+        let result = tokio::time::timeout(TEST_WAIT_TIMEOUT, program.join())
+            .await
+            .expect("the exchange ends after its server stops");
+        assert!(is_server_stop(&result.expect_err("the exchange fails")));
+        let frames = remaining_outputs(output);
+        let ping = answers_to(&frames, 8);
+        assert_eq!(ping.len(), 1, "{frames:?}");
+        assert_eq!(ping[0]["error"]["code"], SERVER_STOPPED_CODE, "{frames:?}");
+        frames
+    }
+
+    /// **A list page a stopped server finished still reaches the agent.** Box sends the page once
+    /// its catalog stages, even when staging outlasts the stop's grace for an exit status.
+    #[test]
+    fn a_list_reply_written_before_the_server_stops_is_forwarded() {
+        let (runtime, local) = local_runtime();
+        runtime.block_on(local.run_until(async {
+            let fixture = fixture(PERMIT_ALL_MCP);
+            fixture.registry.set_staging_hook(Arc::new(|_| {
+                std::thread::sleep(SERVER_EXIT_GRACE + Duration::from_millis(200));
+            }));
+            let (program, mut output) = list_then_ping_a_server_that_stops(&fixture).await;
+            let frames = frames_once_stopped(program, &mut output).await;
+            let list = answers_to(&frames, 7);
+            assert_eq!(list.len(), 1, "{frames:?}");
+            assert_eq!(
+                list[0]["result"]["tools"][0]["name"], "Search",
+                "{frames:?}"
+            );
+        }));
+    }
+
+    /// A list page still staging when the list's own reply timeout ends gets the stopped-server
+    /// error instead of no answer.
+    #[test]
+    fn a_list_reply_still_staging_at_its_timeout_gets_the_error() {
+        let (runtime, local) = local_runtime();
+        runtime.block_on(local.run_until(async {
+            let fixture = fixture(PERMIT_ALL_MCP);
+            fixture.registry.set_staging_hook(Arc::new(|_| {
+                std::thread::sleep(LIST_REPLY_TIMEOUT + Duration::from_secs(1));
+            }));
+            let (program, mut output) = list_then_ping_a_server_that_stops(&fixture).await;
+            let frames = frames_once_stopped(program, &mut output).await;
+            let list = answers_to(&frames, 7);
+            assert_eq!(list.len(), 1, "{frames:?}");
+            assert_eq!(list[0]["error"]["code"], SERVER_STOPPED_CODE, "{frames:?}");
+        }));
+    }
+
+    /// **Stopping the exchange does not wait on staging.** A list page still staging gets the
+    /// stopped-server error as soon as the exchange is told to stop.
+    #[test]
+    fn stopping_the_exchange_ends_the_wait_for_a_staging_list_reply() {
+        let (runtime, local) = local_runtime();
+        runtime.block_on(local.run_until(async {
+            let fixture = fixture(PERMIT_ALL_MCP);
+            fixture.registry.set_staging_hook(Arc::new(|_| {
+                std::thread::sleep(LIST_REPLY_TIMEOUT + Duration::from_secs(1));
+            }));
+            let (mut program, mut output) = list_then_ping_a_server_that_stops(&fixture).await;
+            // The server has exited and the exchange is waiting on its page's staging.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let started = Instant::now();
+            let _ = tokio::time::timeout(TEST_WAIT_TIMEOUT, program.stop_and_wait())
+                .await
+                .expect("the exchange stops");
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "the stop waited on staging: {:?}",
+                started.elapsed()
+            );
+            let frames = remaining_outputs(&mut output);
+            let list = answers_to(&frames, 7);
+            assert_eq!(list.len(), 1, "{frames:?}");
+            assert_eq!(list[0]["error"]["code"], SERVER_STOPPED_CODE, "{frames:?}");
         }));
     }
 
