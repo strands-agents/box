@@ -5,6 +5,7 @@ use std::path::Path;
 
 use zeroize::Zeroizing;
 
+use crate::rotating::{Clock, token_lifetime};
 use crate::sources::{
     ACCESS_TOKEN_TYPE, CredsdClient, SESSION_CREDENTIALS_TYPE, credsd_access_token,
     resolve_credsd_socket,
@@ -56,11 +57,16 @@ pub fn credsd_preflight(socket: Option<&Path>, signed: &[&str], tokens: &[&str])
 /// Read the access token of one `credsd` credential, for a caller that holds no vault.
 ///
 /// The socket resolves as the vault's resolves, and the read refuses what the vault's token read
-/// refuses: material other than `access_token`, a `token_type` other than `Bearer`, and a token
-/// that is not an attachable secret. The token is wiped on drop; its expiry is not returned.
+/// refuses: material other than `access_token`, a `token_type` other than `Bearer`, a token that
+/// is not an attachable secret, and an `expires_at` that is not RFC 3339 or has passed. The token
+/// is wiped on drop; its expiry is not returned, so the caller never refreshes it.
 pub fn credsd_token(socket: Option<&Path>, credential: &str) -> Result<Zeroizing<String>> {
     let socket = resolve_credsd_socket(socket)?;
     let token = credsd_access_token(&CredsdClient::new(socket), credential)?;
+    if let Some(expires_at) = &token.expires_at {
+        token_lifetime(expires_at, Clock::current().now())
+            .map_err(|failure| CredentialError::Credential(failure.message(credential)))?;
+    }
     Ok(token.token.into_inner())
 }
 
@@ -379,11 +385,53 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// A `credential/get` reply carrying `material`.
+    /// A `credential/get` reply carrying `material`, with no expiry.
     fn get_reply(material: &str) -> String {
+        get_reply_expiring(material, "null")
+    }
+
+    /// A `credential/get` reply carrying `material` and the JSON `expires_at`.
+    fn get_reply_expiring(material: &str, expires_at: &str) -> String {
         format!(
-            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"credential\":\"github\",\"material\":{material},\"expires_at\":null}}}}\n"
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"credential\":\"github\",\"material\":{material},\"expires_at\":{expires_at}}}}}\n"
         )
+    }
+
+    /// The `access_token` material the expiry tests serve.
+    const TOKEN_MATERIAL: &str =
+        "{\"type\":\"access_token\",\"token\":\"ghp_preflightToken\",\"token_type\":\"Bearer\"}";
+
+    /// A token read refuses an expired token and an unreadable expiry, as the vault's read does,
+    /// and keeps a token whose expiry is still ahead.
+    #[test]
+    fn a_token_read_judges_the_expiry() {
+        for (expires_at, refusal) in [
+            (
+                "\"2000-01-01T00:00:00Z\"",
+                Some("credsd returned an expired token for credential \"github\""),
+            ),
+            (
+                "\"not-a-time\"",
+                Some("credsd credential \"github\" has an invalid expires_at"),
+            ),
+            ("\"2999-01-01T00:00:00Z\"", None),
+        ] {
+            let path = socket_path();
+            spawn_daemon(path.as_path(), move |_| {
+                get_reply_expiring(TOKEN_MATERIAL, expires_at)
+            });
+            let read = credsd_token(Some(&path), "github");
+            match refusal {
+                Some(refusal) => {
+                    let error = read.expect_err(expires_at);
+                    assert!(matches!(error, CredentialError::Credential(_)), "{error}");
+                    assert!(error.to_string().contains(refusal), "{error}");
+                    assert!(!error.to_string().contains("ghp_preflightToken"), "{error}");
+                }
+                None => assert_eq!(read.expect(expires_at).as_str(), "ghp_preflightToken"),
+            }
+            let _ = std::fs::remove_file(&path);
+        }
     }
 
     /// A token read sends one `credential/get` for the credential and returns its bearer token.
