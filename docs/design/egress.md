@@ -337,7 +337,9 @@ flowchart LR
 
 1. At startup, Box reads `NAME` from its own environment, keeps the value, and creates a
    placeholder: `strands_box_`, or the route's `phantom_prefix`, followed by 64 random hex
-   characters. Each process gets the placeholder as `NAME`.
+   characters. Each process gets the placeholder as `NAME`, and as each variable in the route's
+   `secret.also_env`, so two clients that read one secret under different names present the same
+   placeholder.
 2. The process sends the placeholder where it would send the real secret, for example in its
    `Authorization` header.
 3. On a request to a bound destination, the gateway looks for the placeholder where the secret goes.

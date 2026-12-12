@@ -175,6 +175,18 @@ pub(super) fn holds_secret_type(
         .any(|secret| secret.kind.is_some())
 }
 
+/// Whether any egress or remote-MCP secret carries a `secret.also_env` key.
+pub(super) fn holds_also_env(
+    egress: &BTreeMap<String, EgressEntry>,
+    remote_mcp: &BTreeMap<String, EgressEntry>,
+) -> bool {
+    egress
+        .values()
+        .chain(remote_mcp.values())
+        .flat_map(EgressEntry::secrets)
+        .any(|secret| secret.also_env.is_some())
+}
+
 #[cfg(test)]
 pub(super) fn routes_for(
     entries: &BTreeMap<String, EgressEntry>,
@@ -471,6 +483,58 @@ fn validate_pairs(
             patterns.push((name, destination.clone(), pattern));
         }
     }
+    // Which entry first copied its placeholder into each `secret.also_env` variable, with the
+    // variable it copies. A copy shares the phantom of its own variable, so it may hold no other.
+    let mut copies: BTreeMap<&str, (Origin, &str, &str)> = BTreeMap::new();
+    for &(origin, name, entry) in entries {
+        let Some(secret) = &entry.secret else {
+            continue;
+        };
+        let Some((_, variable)) = secret.placeholder_variable() else {
+            continue;
+        };
+        let label = entry.destinations.first().map_or("", String::as_str);
+        let refuse = |reason: String| {
+            Err(ConfigError::Credential {
+                host: label.to_string(),
+                reason,
+            })
+        };
+        for copy in secret.also_env.iter().flatten() {
+            let copy = copy.as_str();
+            if let Some(&(holder_origin, holder, _, _)) = variables.get(copy) {
+                return refuse(format!(
+                    "`{}` lists {copy} in secret.also_env, and `{}` holds its own placeholder in \
+                     that variable; one placeholder variable holds one secret, so remove {copy} \
+                     from secret.also_env",
+                    origin.table(name),
+                    holder_origin.table(holder),
+                ));
+            }
+            if let Some(signed) = &signed
+                && SIGNING_PLACEHOLDER_VARIABLES.contains(&copy)
+            {
+                return refuse(format!(
+                    "`{}` lists {copy} in secret.also_env, and the signed route `{signed}` fills \
+                     that variable with a signing placeholder; remove {copy} from \
+                     secret.also_env",
+                    origin.table(name),
+                ));
+            }
+            if let Some(&(earlier_origin, earlier, earlier_variable)) = copies.get(copy)
+                && earlier_variable != variable
+            {
+                return refuse(format!(
+                    "`{}` and `{}` both list {copy} in secret.also_env, and they copy the \
+                     placeholders of different variables ({variable} and {earlier_variable}); one \
+                     placeholder variable holds one secret, so remove {copy} from one of them",
+                    origin.table(name),
+                    earlier_origin.table(earlier),
+                ));
+            }
+            copies.entry(copy).or_insert((origin, name, variable));
+        }
+    }
     // The gateway dials a backend directly, so a backend host that another entry re-routes or
     // declares as a remote MCP server would skip that entry's re-route or its `mcp:call` decisions.
     for &(origin, name, entry) in entries {
@@ -568,6 +632,9 @@ pub(crate) struct EgressRoute {
     /// The environment variable a phantom is provisioned under.
     provisioned_name: Option<String>,
 
+    /// The further variables that hold the same phantom as `provisioned_name`.
+    also_provisioned: Vec<String>,
+
     /// Where the credential is attached.
     placement: Placement,
 
@@ -623,6 +690,11 @@ impl EgressRoute {
 
     pub(crate) fn provisioned_name(&self) -> Option<&str> {
         self.provisioned_name.as_deref()
+    }
+
+    /// The further variables that hold this route's phantom, beside its provisioned name.
+    pub(crate) fn also_provisioned(&self) -> &[String] {
+        &self.also_provisioned
     }
 
     /// Whether this route signs in the boundary — an `aws://` or `credsd://` credential, which has no
@@ -874,6 +946,11 @@ pub(crate) struct EgressSecret {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) env: Option<String>,
 
+    /// More workload variables that hold the same placeholder as `env`, for clients that read one
+    /// credential under different names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) also_env: Option<Vec<String>>,
+
     /// The header to attach it under. Defaults to `Authorization`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) header: Option<String>,
@@ -1050,6 +1127,7 @@ impl EgressEntry {
                     host: destination.clone(),
                     locator: locator.clone(),
                     provisioned_name,
+                    also_provisioned: Vec::new(),
                     placement: Self::placement(secret),
                     phantom: secret.phantom_check(),
                     phantom_prefix: secret.phantom_prefix.clone(),
@@ -1085,6 +1163,7 @@ impl EgressEntry {
                     host: target.host.clone(),
                     locator,
                     provisioned_name: None,
+                    also_provisioned: Vec::new(),
                     placement: Placement::SignedInBoundary,
                     phantom: PhantomCheck::Strict,
                     phantom_prefix: None,
@@ -1101,6 +1180,7 @@ impl EgressEntry {
                         host: destination.clone(),
                         locator: locator.clone(),
                         provisioned_name: None,
+                        also_provisioned: Vec::new(),
                         placement: Self::placement(auth),
                         phantom: PhantomCheck::Strict,
                         phantom_prefix: None,
@@ -1201,11 +1281,19 @@ impl EgressEntry {
                 Some((_, name)) => Some(checked_provisioned_name_without_value(destination, name)?),
                 None => None,
             };
+            // Each further name only copies the placeholder, so the operator need not set it.
+            let also_provisioned = secret
+                .also_env
+                .iter()
+                .flatten()
+                .map(|name| checked_provisioned_name_without_value(destination, name))
+                .collect::<Result<Vec<_>, _>>()?;
             bindings.push(EgressRoute {
                 destination: self.pattern(destination)?,
                 host: destination.clone(),
                 locator: locator.clone(),
                 provisioned_name,
+                also_provisioned,
                 placement: Self::placement(secret),
                 phantom: secret.phantom_check(),
                 phantom_prefix: secret.phantom_prefix.clone(),
@@ -1402,6 +1490,12 @@ impl EgressEntry {
                          and the workload holds no placeholder for it",
                     );
                 }
+                if auth.also_env.is_some() {
+                    return refuse(
+                        "a backend auth takes no also_env: the box attaches the credential \
+                         itself, and the workload holds no placeholder to copy",
+                    );
+                }
                 // An `aws://` auth signs over the backend host — a gateway or custom domain with no
                 // derivable AWS scope — so it carries an explicit `aws.service` and `aws.region`
                 // rather than Box guessing a vendor's host shape. An `env://` auth has no SigV4 scope,
@@ -1450,6 +1544,18 @@ impl EgressEntry {
                      never injected); remove secret.inject",
                 );
             }
+            // The box strips a re-routed destination's placeholder and injects nothing, so a
+            // client that reads it under another name gains nothing from a copy.
+            if self
+                .secret
+                .as_ref()
+                .is_some_and(|secret| secret.also_env.is_some())
+            {
+                return refuse(
+                    "a destination secret.also_env has no effect beside a backend: the re-routed \
+                     destination secret is stripped and never injected; remove secret.also_env",
+                );
+            }
         }
 
         let Some(secret) = &self.secret else {
@@ -1475,7 +1581,7 @@ impl EgressEntry {
         // The variable that holds the placeholder. A declared scheme names no variable of its
         // own, an `env://` reference names one already, and a signed secret places no placeholder
         // that the operator can name.
-        match (secret.deliverable(), secret.env.as_deref()) {
+        let named: Result<(), ConfigError> = match (secret.deliverable(), secret.env.as_deref()) {
             (Some((SecretScheme::Declared, _)), None) => refuse(&format!(
                 "a reference in the {}:// scheme needs secret.env: it names the variable that \
                  holds the placeholder in the workload, as in secret.env = \"GH_TOKEN\"",
@@ -1512,8 +1618,51 @@ impl EgressEntry {
                 ))
             }
             _ => Ok(()),
+        };
+        named?;
+        validate_also_env(secret, &label)
+    }
+}
+
+/// Refuse a `secret.also_env` list that copies no placeholder, or names a variable twice.
+fn validate_also_env(secret: &EgressSecret, label: &str) -> Result<(), ConfigError> {
+    let Some(also) = &secret.also_env else {
+        return Ok(());
+    };
+    let refuse = |reason: String| {
+        Err(ConfigError::Credential {
+            host: label.to_string(),
+            reason,
+        })
+    };
+    let Some((_, variable)) = secret.placeholder_variable() else {
+        return refuse(
+            "secret.also_env copies the placeholder into more variables, so it belongs only with \
+             a route whose workload holds one: an env:// reference, one in a declared scheme, or \
+             a credsd token with secret.env; a signed route (aws:// or credsd://) holds none"
+                .to_string(),
+        );
+    };
+    if also.is_empty() {
+        return refuse(
+            "secret.also_env is empty; omit the key to hold the placeholder in one variable"
+                .to_string(),
+        );
+    }
+    for (index, name) in also.iter().enumerate() {
+        if name == variable {
+            return refuse(format!(
+                "secret.also_env lists {name}, the variable that already holds the placeholder; \
+                 remove it from secret.also_env"
+            ));
+        }
+        if also[..index].contains(name) {
+            return refuse(format!(
+                "secret.also_env lists {name} twice; list each variable once"
+            ));
         }
     }
+    Ok(())
 }
 
 impl EgressBackend {
@@ -2200,6 +2349,182 @@ mod tests {
             route("b", "runtime.example.dev", ""),
         ))
         .expect("an omitted prefix is the default prefix");
+    }
+
+    /// `secret.also_env` copies the one placeholder into each listed variable, on an `env://`
+    /// route, a route in a declared scheme, and a credsd token route with `secret.env`.
+    #[test]
+    fn also_env_copies_the_placeholder_into_each_named_variable() {
+        let variable = present_variable();
+        let entries = load(&format!(
+            "[egress.a]\ndestinations = [\"api.devrev.test\"]\nsecret.ref = \"env://{variable}\"\n\
+             secret.also_env = [\"ANTHROPIC_AUTH_TOKEN\", \"DEVREV_TOKEN\"]\n"
+        ))
+        .expect("valid");
+        let routes = routes_for(&entries).expect("bindings build");
+        assert_eq!(routes[0].provisioned_name(), Some(variable.as_str()));
+        assert_eq!(
+            routes[0].also_provisioned(),
+            ["ANTHROPIC_AUTH_TOKEN", "DEVREV_TOKEN"]
+        );
+        for (case, lines) in [
+            (
+                "a declared scheme",
+                "secret.ref = \"op://Personal/DevRev/token\"\nsecret.env = \"DEVREV_TOKEN\"\n",
+            ),
+            (
+                "a credsd token",
+                "secret.ref = \"credsd://devrev\"\nsecret.type = \"token\"\nsecret.env = \"DEVREV_TOKEN\"\n",
+            ),
+        ] {
+            let entries = load_with(
+                &format!(
+                    "[egress.a]\ndestinations = [\"api.devrev.test\"]\n{lines}\
+                     secret.also_env = [\"ANTHROPIC_AUTH_TOKEN\"]\n"
+                ),
+                &declared(),
+            )
+            .expect("valid");
+            assert_eq!(
+                routes_for_with(&entries)[0].also_provisioned(),
+                ["ANTHROPIC_AUTH_TOKEN"],
+                "{case}"
+            );
+        }
+    }
+
+    /// The routes of `entries` in a configuration that declares the test sources.
+    fn routes_for_with(entries: &BTreeMap<String, EgressEntry>) -> Vec<EgressRoute> {
+        super::routes_for(entries, &declared()).expect("bindings build")
+    }
+
+    /// A route whose workload holds no placeholder has none to copy, so it refuses the key.
+    #[test]
+    fn also_env_is_refused_where_the_workload_holds_no_placeholder() {
+        for (case, lines) in [
+            ("an aws:// route", "secret.ref = \"aws://default\""),
+            (
+                "a credsd AWS route",
+                "secret.ref = \"credsd://bedrock\"\nsecret.type = \"aws\"",
+            ),
+            (
+                "a credsd token with no secret.env",
+                "secret.ref = \"credsd://github\"\nsecret.type = \"token\"\nsecret.inject = \"always\"",
+            ),
+        ] {
+            let error = load(&format!(
+                "[egress.a]\ndestinations = [\"bedrock.us-east-1.amazonaws.com\"]\n{lines}\n\
+                 secret.also_env = [\"DEVREV_TOKEN\"]\n"
+            ))
+            .expect_err("no placeholder to copy");
+            assert!(
+                error
+                    .to_string()
+                    .contains("secret.also_env copies the placeholder"),
+                "{case}: {error}"
+            );
+        }
+        let error = load(
+            "[egress.a]\ndestinations = [\"api.github.com\"]\n\
+             [[egress.a.backends]]\nurl = \"https://gw.example.com\"\n\
+             auth.ref = \"env://GW_TOKEN\"\nauth.also_env = [\"DEVREV_TOKEN\"]\n",
+        )
+        .expect_err("a backend auth holds no placeholder");
+        assert!(error.to_string().contains("also_env"), "{error}");
+        let error = load(
+            "[egress.a]\ndestinations = [\"api.github.com\"]\nsecret.ref = \"env://GH_TOKEN\"\n\
+             secret.also_env = [\"GITHUB_TOKEN\"]\n\
+             [[egress.a.backends]]\nurl = \"https://gw.example.com\"\n",
+        )
+        .expect_err("a re-routed destination secret is stripped");
+        assert!(
+            error
+                .to_string()
+                .contains("secret.also_env has no effect beside a backend"),
+            "{error}"
+        );
+    }
+
+    /// An empty list, the variable that already holds the placeholder, and a repeated name are
+    /// each refused, and so is a name the box cannot hand a phantom to.
+    #[test]
+    fn a_malformed_also_env_list_is_refused() {
+        for (also, expected) in [
+            ("[]", "secret.also_env is empty"),
+            ("[\"TOKEN\"]", "already holds the placeholder"),
+            ("[\"COPY\", \"COPY\"]", "lists COPY twice"),
+        ] {
+            let error = load(&format!(
+                "[egress.a]\ndestinations = [\"api.devrev.test\"]\nsecret.ref = \"env://TOKEN\"\n\
+                 secret.also_env = {also}\n"
+            ))
+            .expect_err("a malformed list is refused");
+            assert!(error.to_string().contains(expected), "{also}: {error}");
+        }
+        let variable = present_variable();
+        for reserved in ["LD_PRELOAD", "PATH", "1COPY"] {
+            let entries = load(&format!(
+                "[egress.a]\ndestinations = [\"api.devrev.test\"]\nsecret.ref = \"env://{variable}\"\n\
+                 secret.also_env = [\"{reserved}\"]\n"
+            ))
+            .expect("the list is well formed");
+            let Err(error) = routes_for(&entries) else {
+                panic!("{reserved} is refused");
+            };
+            assert!(error.to_string().contains(reserved), "{reserved}: {error}");
+        }
+    }
+
+    /// A copy shares the phantom of its own variable, so it may not hold another route's
+    /// placeholder, a signing placeholder, or a copy of a different variable.
+    #[test]
+    fn an_also_env_variable_another_route_holds_is_refused() {
+        let route = |name: &str, host: &str, reference: &str, also: &str| {
+            format!(
+                "[egress.{name}]\ndestinations = [\"{host}\"]\nsecret.ref = \"{reference}\"\n{also}\n"
+            )
+        };
+        let copy = "secret.also_env = [\"COPY\"]";
+        for (first, second, expected) in [
+            (
+                route("a", "one.test", "env://TOKEN", copy),
+                route("b", "two.test", "env://COPY", ""),
+                "holds its own placeholder in that variable",
+            ),
+            (
+                route("b", "two.test", "env://COPY", ""),
+                route("a", "one.test", "env://TOKEN", copy),
+                "holds its own placeholder in that variable",
+            ),
+            (
+                route("a", "one.test", "env://TOKEN", copy),
+                route("b", "two.test", "env://OTHER", copy),
+                "copy the placeholders of different variables",
+            ),
+            (
+                route(
+                    "a",
+                    "one.test",
+                    "env://TOKEN",
+                    "secret.also_env = [\"AWS_ACCESS_KEY_ID\"]",
+                ),
+                route("b", "bedrock.us-east-1.amazonaws.com", "aws://default", ""),
+                "signing placeholder",
+            ),
+        ] {
+            let error = load(&format!("{first}{second}")).expect_err("one variable, one secret");
+            let message = error.to_string();
+            assert!(
+                message.contains(expected) && message.contains("[egress.a]"),
+                "{first}{second}: {message}"
+            );
+        }
+        load(&format!(
+            "{}{}",
+            route("a", "one.test", "env://TOKEN", copy),
+            route("b", "two.test", "env://TOKEN", copy),
+        ))
+        .expect("two routes on one variable share its phantom and its copies");
     }
 
     #[test]
@@ -3152,6 +3477,7 @@ mod tests {
                 secret: Some(EgressSecret {
                     reference: format!("env://{variable}"),
                     env: Some(variable.clone()),
+                    also_env: None,
                     header: None,
                     prefix: None,
                     placement: None,
@@ -3356,6 +3682,7 @@ mod tests {
         let secret = |item: &str| EgressSecret {
             reference: format!("op://Personal/{item}/token"),
             env: Some("TOKEN".to_string()),
+            also_env: None,
             header: None,
             prefix: None,
             placement: None,
@@ -3565,6 +3892,7 @@ mod tests {
                     secret: Some(EgressSecret {
                         reference: format!("env://{name}"),
                         env: None,
+                        also_env: None,
                         header: None,
                         prefix: None,
                         placement: None,

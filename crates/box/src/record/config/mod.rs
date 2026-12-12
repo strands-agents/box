@@ -633,6 +633,7 @@ impl RunContract {
                         .as_ref()
                         .map_or(Enforcement::Enforce, |key| key.enforcement),
                     egress::holds_secret_type(&egress, &remote_mcp),
+                    egress::holds_also_env(&egress, &remote_mcp),
                 ),
                 experimental_features: self.file.experimental_features.clone(),
                 file_attributes: self.file.file_attributes,
@@ -867,6 +868,9 @@ const SECRET_TYPE_RECORD_VERSION: u32 = 43;
 /// The record version of a record whose process declares a `mach` table, so an older build refuses
 /// the box rather than resuming it with those Mach services refused.
 const MACH_RECORD_VERSION: u32 = 44;
+/// The record version of a record whose egress or remote MCP secret names a `secret.also_env`, so
+/// an older build refuses the box rather than resuming it without those copies of the placeholder.
+const ALSO_ENV_RECORD_VERSION: u32 = 46;
 
 /// Experimental mechanisms require explicit operator selection.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -934,9 +938,12 @@ fn record_version<'a>(
     secret_source_keys: bool,
     enforcement: Enforcement,
     secret_type: bool,
+    also_env: bool,
 ) -> u32 {
     let ingress = agent.is_some_and(|agent| !agent.ingress.is_empty());
-    if specs.clone().any(|spec| !spec.mach.is_empty()) {
+    if also_env {
+        ALSO_ENV_RECORD_VERSION
+    } else if specs.clone().any(|spec| !spec.mach.is_empty()) {
         MACH_RECORD_VERSION
     } else if secret_type {
         SECRET_TYPE_RECORD_VERSION
@@ -1291,6 +1298,7 @@ impl Record {
             MOUNTS_RECORD_VERSION,
             SECRET_TYPE_RECORD_VERSION,
             MACH_RECORD_VERSION,
+            ALSO_ENV_RECORD_VERSION,
         ]
         .contains(&stamped.version)
         {
@@ -1328,6 +1336,7 @@ impl Record {
             holds_secret_source_keys(&record.secret_source, &record.egress, &record.remote_mcp),
             record.enforcement,
             egress::holds_secret_type(&record.egress, &record.remote_mcp),
+            egress::holds_also_env(&record.egress, &record.remote_mcp),
         );
         if record.version != expected {
             return Err(ConfigError::RecordVersion {
@@ -2037,6 +2046,7 @@ mod tests {
                             false,
                             Enforcement::Enforce,
                             false,
+                            false,
                         ),
                         expected_version
                     );
@@ -2094,6 +2104,7 @@ mod tests {
                 &stored.telemetry,
                 false,
                 Enforcement::Enforce,
+                false,
                 false,
             ),
             MCP_ARGUMENT_WILDCARDS_RECORD_VERSION
@@ -2631,6 +2642,7 @@ native-filesystem-policy = false
                                     &BTreeMap::new(),
                                     false,
                                     Enforcement::Enforce,
+                                    false,
                                     false,
                                 ),
                                 27
@@ -3538,6 +3550,7 @@ native-filesystem-policy = false
                     secret: Some(EgressSecret {
                         reference: format!("env://{variable}"),
                         env: None,
+                        also_env: None,
                         header: Some("x-api-key".to_string()),
                         prefix: None,
                         placement: None,
@@ -3773,6 +3786,7 @@ env = {}
                 false,
                 Enforcement::Enforce,
                 false,
+                false,
             )
         };
         assert_eq!(version(true), TOOL_CALLS_RECORD_VERSION);
@@ -3782,7 +3796,7 @@ env = {}
     /// A foreign version refuses, and the refusal names BOTH versions.
     #[test]
     fn a_record_from_another_format_is_refused() {
-        for found in [RECORD_VERSION - 1, MACH_RECORD_VERSION + 1] {
+        for found in [RECORD_VERSION - 1, ALSO_ENV_RECORD_VERSION + 1] {
             let text = format!("version = {found}\n");
 
             let error = parsed_record(&text).expect_err("a foreign version must be refused");
@@ -4066,6 +4080,7 @@ env = {}
                         secret: Some(EgressSecret {
                             reference: "env://ONE".to_string(),
                             env: None,
+                            also_env: None,
                             header: None,
                             prefix: None,
                             placement: None,
@@ -4086,6 +4101,7 @@ env = {}
                         secret: Some(EgressSecret {
                             reference: "env://TWO".to_string(),
                             env: None,
+                            also_env: None,
                             header: None,
                             prefix: None,
                             placement: None,
@@ -4121,6 +4137,7 @@ env = {}
                     secret: Some(EgressSecret {
                         reference: "env://ONE".to_string(),
                         env: None,
+                        also_env: None,
                         header: None,
                         prefix: None,
                         placement: None,
@@ -4179,6 +4196,7 @@ env = {}
                 secret: Some(EgressSecret {
                     reference: "env://ONE".to_string(),
                     env: None,
+                    also_env: None,
                     header: None,
                     prefix: None,
                     placement: None,
@@ -5639,6 +5657,39 @@ command = ["mcp-server-fetch"]
         ));
     }
 
+    /// **A `secret.also_env` key needs its own record version**, on an egress route and on a
+    /// remote MCP server, so an older build refuses the box rather than dropping the copies.
+    #[test]
+    fn an_also_env_key_stores_its_own_record_version() {
+        let variable = present_variable();
+        for table in [
+            "[egress.devrev]\n".to_string(),
+            "[mcp.devrev]\ntype = \"http\"\n".to_string(),
+        ] {
+            let stored = pinned_record(&format!(
+                "{table}destinations = [\"api.devrev.test\"]\nsecret.ref = \"env://{variable}\"\n\
+                 secret.also_env = [\"DEVREV_TOKEN\"]\n"
+            ));
+            assert_eq!(stored.version, ALSO_ENV_RECORD_VERSION, "{table}");
+            let text = stored.to_toml().unwrap();
+            assert!(text.contains("also_env = [\"DEVREV_TOKEN\"]"), "{text}");
+            assert_eq!(
+                Record::parse(&text, Path::new("record.toml"))
+                    .expect("this build reads its own record"),
+                stored
+            );
+            let mut forged = stored.clone();
+            forged.version = MACH_RECORD_VERSION;
+            assert!(matches!(
+                Record::parse(&forged.to_toml().unwrap(), Path::new("record.toml")),
+                Err(ConfigError::RecordVersion {
+                    expected: ALSO_ENV_RECORD_VERSION,
+                    ..
+                })
+            ));
+        }
+    }
+
     /// **A `secret.env` key alone needs the secret source record version**, and a configuration
     /// without one keeps the version that an earlier build stored.
     #[test]
@@ -5746,6 +5797,7 @@ command = ["mcp-server-fetch"]
                     secret: Some(EgressSecret {
                         reference: format!("env://{variable}"),
                         env: Some(variable.clone()),
+                        also_env: None,
                         header: None,
                         prefix: None,
                         placement: None,
@@ -5822,6 +5874,7 @@ command = ["mcp-server-fetch"]
                     secret: Some(EgressSecret {
                         reference: "op://Personal/GitHub/token".to_string(),
                         env: Some("GH_TOKEN".to_string()),
+                        also_env: None,
                         header: None,
                         prefix: None,
                         placement: None,
