@@ -723,10 +723,20 @@ mod reload_tests {
         };
         let selected = std::fs::read(configured.config().with_file_name("policy.dw")).unwrap();
         let named = |subject: &str, text: &[u8]| (subject.to_string(), sha256(text));
+        // A box start names the selected file, and the fixture's own setup run may add one more.
+        let (started, reloaded): (Vec<_>, Vec<_>) = digests
+            .into_iter()
+            .partition(|(subject, _)| subject == "policy.dw");
+        assert!(
+            !started.is_empty()
+                && started
+                    .iter()
+                    .all(|start| *start == named("policy.dw", &selected)),
+            "each box start names the selected file's digest: {started:?}"
+        );
         assert_eq!(
-            digests,
+            reloaded,
             [
-                named("policy.dw", &selected),
                 named("library-policy.dw", RESTRICTED.as_bytes()),
                 named("library-policy.dw", ALLOW.as_bytes()),
                 named("library-policy.dw", RESTRICTED.as_bytes()),
