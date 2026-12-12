@@ -159,16 +159,20 @@ per-tool actions and their argument types:
 arguments of each tool. A JSON `integer` or `number` is a `Long`, and an `enum` is its base type.
 A `type` list of one type and `null` is that type.
 
-A string with `format: date-time` is a `datetime`, and one with `format: duration` is a `duration`,
-so a rule compares it with `datetime("…")` or `duration("…")`, as in
-`context.input.since < datetime("2024-01-01")`. Box reads an RFC 3339 date or date-time, including
-an offset such as `+00:00`, more than three fractional digits, or no offset, which it reads as UTC.
-A leap second (`:60`) is not read. Box reads an ISO 8601 duration such as `PT1H30M` or `P2W`, and
-counts a year as 365 days and a month as 30. Both drop digits past the millisecond, so
-`2024-01-01T00:00:00.0001Z` reads as `datetime("2024-01-01")`: compare with `<` or `>=` at a
-boundary. A value that is not one is refused with `internal_fault`, unless the argument's union
-also allows a plain string. Per-tool history holds the same Cedar value, for an argument and for a
-field of the tool's `structuredContent`.
+A string with `format: date` or `format: date-time` is a `datetime`, and one with
+`format: duration` is a `duration`, so a rule compares it with `datetime("…")` or `duration("…")`,
+as in `context.input.since < datetime("2024-01-01")`. Box reads an RFC 3339 date or date-time,
+including an offset such as `+00:00` and more than three fractional digits. It does not read a
+date-time with no offset, which a server may read in its own time zone, or a leap second (`:60`).
+A date alone reads as midnight UTC, even for a `date-time` argument. A server that accepts a date
+there and reads it as midnight in its own zone acts on a different instant. Box reads an ISO 8601
+duration such as `PT1H30M` or `P2W`, with a day as 24 hours, but not one with years or months,
+whose length varies. Both drop digits past the millisecond, so `2024-01-01T00:00:00.0001Z` reads
+as `datetime("2024-01-01")`: compare with `<` or `>=` at a boundary. A value that is not one is
+refused with `internal_fault`. If the argument's union also allows a plain string, the value fills
+that member instead, so a rule that must also hold for such values has to guard that member too.
+Per-tool history holds the same Cedar value, for an argument and for a field of the tool's
+`structuredContent`.
 
 An object argument exposes its declared properties to policy. If its schema allows extra fields
 (`additionalProperties` is absent, `true`, or a schema), those fields reach the server but are absent

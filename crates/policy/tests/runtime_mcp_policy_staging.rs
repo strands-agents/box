@@ -4283,7 +4283,6 @@ fn a_rule_comparing_a_datetime_or_duration_argument_decides_each_valid_spelling(
             "2023-06-01T00:00:00.123456Z",
             "2025-06-01T00:00:00.123456Z",
         ),
-        ("since", "2023-06-01T00:00:00", "2025-06-01T00:00:00"),
         (
             "since",
             "2023-06-01T02:00:00+02:00",
@@ -4312,7 +4311,12 @@ fn a_rule_comparing_a_datetime_or_duration_argument_decides_each_valid_spelling(
         }
     }
 
-    for (field, text) in [("since", "yesterday"), ("ttl", "an hour")] {
+    for (field, text) in [
+        ("since", "yesterday"),
+        ("since", "2023-06-01T00:00:00"),
+        ("ttl", "an hour"),
+        ("ttl", "P1M"),
+    ] {
         assert!(
             refused(&decide(field, field, text)),
             "{field}: {text} is refused where only the typed value is declared"

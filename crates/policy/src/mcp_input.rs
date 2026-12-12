@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use cedar_policy::EntityUid;
-use chrono::{DateTime, NaiveDateTime, SecondsFormat, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Map, Value, json};
 
 use crate::error::PolicyError;
@@ -404,27 +404,22 @@ fn extension_value(name: &str, text: &str) -> Option<Value> {
     Some(json!({"__extn": {"fn": extension_constructor(name), "arg": arg}}))
 }
 
-/// An RFC 3339 or offset-free (UTC) date-time in a spelling Cedar's `datetime` accepts, cut to
-/// the millisecond Cedar resolves.
+/// An RFC 3339 date-time in a spelling Cedar's `datetime` accepts, cut to the millisecond Cedar
+/// resolves; one without an offset is refused, since the server may read it in another zone.
 fn cedar_datetime(text: &str) -> Option<String> {
     let at = DateTime::parse_from_rfc3339(text)
         .ok()
-        .or_else(|| DateTime::parse_from_str(text, "%Y-%m-%dT%H:%M:%S%.f%z").ok());
-    if let Some(at) = at {
-        if at.offset().local_minus_utc() == 0 {
-            return Some(
-                at.with_timezone(&Utc)
-                    .to_rfc3339_opts(SecondsFormat::Millis, true),
-            );
-        }
-        return Some(at.format("%Y-%m-%dT%H:%M:%S%.3f%z").to_string());
-    }
-    let naive = NaiveDateTime::parse_from_str(text, "%Y-%m-%dT%H:%M:%S%.f").ok()?;
-    Some(naive.and_utc().to_rfc3339_opts(SecondsFormat::Millis, true))
+        .or_else(|| DateTime::parse_from_str(text, "%Y-%m-%dT%H:%M:%S%.f%z").ok())?;
+    Some(if at.offset().local_minus_utc() == 0 {
+        at.with_timezone(&Utc)
+            .to_rfc3339_opts(SecondsFormat::Millis, true)
+    } else {
+        at.format("%Y-%m-%dT%H:%M:%S%.3f%z").to_string()
+    })
 }
 
-/// An ISO 8601 duration in Cedar's `duration` spelling, with a year as 365 days and a month as 30,
-/// since Cedar's durations are fixed lengths.
+/// An ISO 8601 duration in Cedar's `duration` spelling; one with years or months is refused,
+/// since their length varies and Cedar's durations are fixed.
 fn cedar_duration(text: &str) -> Option<String> {
     if has_count_past_u32(text) {
         return None;
@@ -443,8 +438,8 @@ fn cedar_duration(text: &str) -> Option<String> {
             minute,
             second,
             millisecond,
-        } => (
-            u64::from(year) * 365 + u64::from(month) * 30 + u64::from(day),
+        } if year == 0 && month == 0 => (
+            u64::from(day),
             [
                 (hour, "h"),
                 (minute, "m"),
@@ -453,6 +448,7 @@ fn cedar_duration(text: &str) -> Option<String> {
             ],
         ),
         iso8601::Duration::Weeks(weeks) => (u64::from(weeks) * 7, [(0, "h"); 4]),
+        iso8601::Duration::YMDHMS { .. } => return None,
     };
     let spelled: String = std::iter::once((days, "d"))
         .chain(
@@ -530,7 +526,6 @@ mod tests {
             ("2023-06-01T00:00:00Z", "2023-06-01T00:00:00Z"),
             ("2023-06-01T00:00:00+00:00", "2023-06-01T00:00:00.000Z"),
             ("2023-06-01T00:00:00.123456Z", "2023-06-01T00:00:00.123Z"),
-            ("2023-06-01T00:00:00", "2023-06-01T00:00:00.000Z"),
             ("2023-06-01t00:00:00z", "2023-06-01T00:00:00.000Z"),
             ("2023-06-01T02:30:00+02:30", "2023-06-01T02:30:00.000+0230"),
             ("2023-06-01T00:00:00.5-0100", "2023-06-01T00:00:00.500-0100"),
@@ -546,6 +541,8 @@ mod tests {
             "2023-06-01 00:00:00",
             "2023-6-1",
             "2023-12-31T23:59:60Z",
+            "2023-06-01T00:00:00",
+            "2023-06-01T00:00:00.5",
         ] {
             assert_eq!(arg("datetime", text), None, "{text}");
         }
@@ -560,7 +557,7 @@ mod tests {
             ("PT0.5S", "500ms"),
             ("P1DT2H", "1d2h"),
             ("P2W", "14d"),
-            ("P1Y2M", "425d"),
+            ("P0Y0M3D", "3d"),
             ("PT0S", "0ms"),
         ] {
             assert_eq!(arg("duration", text).as_deref(), Some(cedar), "{text}");
@@ -578,7 +575,10 @@ mod tests {
             "P99999999999D",
             "PT4294967296M",
             "P4294967296W",
-            "P999999999Y",
+            "P1Y",
+            "P1M",
+            "P1Y2M",
+            "P1MT1H",
         ] {
             assert_eq!(arg("duration", text), None, "{text}");
         }
