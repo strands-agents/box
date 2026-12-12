@@ -161,6 +161,37 @@ fn a_network_request_waits_for_a_closed_write() {
     });
 }
 
+/// A path change that is not an open waits for a closed write before it resolves, so one command
+/// that writes a file and then makes a directory, a link, or a move has each decided after it.
+#[test]
+fn a_directory_link_or_move_waits_for_a_closed_write() {
+    use strands_shell::os::Kernel as _;
+
+    let (mut shell, kernel, events) = slow_shell();
+    let proc = kernel.new_process();
+    support::run(async {
+        for (file, change) in [
+            ("/tmp/d", "mkdir"),
+            ("/tmp/l", "symlink"),
+            ("/tmp/m", "rename"),
+        ] {
+            let out = shell.run(&format!("printf x > {file}")).await;
+            assert_eq!(out.status, 0, "{}", out.stderr);
+            let changed = match change {
+                "mkdir" => kernel.create_dir(&proc, "/tmp/dir").await,
+                "symlink" => kernel.symlink(&proc, "/tmp/d", "/tmp/link").await,
+                _ => kernel.rename(&proc, "/tmp/m", "/tmp/moved").await,
+            };
+            changed.unwrap_or_else(|error| panic!("{change}: {error}"));
+            let recorded = events
+                .lock()
+                .unwrap()
+                .contains(&Event::WriteRecorded(file.into(), EffectResult::Completed));
+            assert!(recorded, "{change} waits for the write to {file} to record");
+        }
+    });
+}
+
 /// A later kernel over the same filesystem waits for a write an earlier kernel closed.
 #[test]
 fn a_later_kernel_waits_for_a_write_an_earlier_kernel_closed() {

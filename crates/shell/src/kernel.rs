@@ -160,9 +160,15 @@ impl ShellKernel {
         Ok(network)
     }
 
-    /// Decide a path effect without waiting for writers; its command waited before it started.
+    /// Decide a path effect without waiting, so no wait falls between its resolve and its guard.
     async fn admit(&self, attempt: &EffectAttempt<'_>) -> io::Result<Permit> {
         self.decider.intercept(attempt).await.map(Permit::new)
+    }
+
+    /// Land each closed writer's outcome before a path effect resolves, so one command that
+    /// changes several paths in turn has each decided after the earlier ones land.
+    async fn closed_recorded(&self) {
+        self.backend.writes.closed_recorded().await;
     }
 
     /// Resolve `path` per `follow`, keeping the identity an effect must still find. An empty
@@ -217,6 +223,7 @@ impl ShellKernel {
         follow: Follow,
         operation: FsOperation,
     ) -> io::Result<(Resolved, Permit)> {
+        self.closed_recorded().await;
         let resolved = self.resolve(proc, path, follow).await?;
         let permit = self
             .admit(&EffectAttempt::Filesystem {
@@ -829,6 +836,7 @@ impl Kernel for ShellKernel {
     /// Both names are admitted together. The source is the link itself, and the destination's
     /// final component is the name replaced, so whether one is bound there is read unfollowed.
     async fn rename(&self, proc: &Process, from: &str, to: &str) -> io::Result<()> {
+        self.closed_recorded().await;
         let source = self.resolve(proc, from, Follow::No).await?;
         let target = self.resolve(proc, to, Follow::No).await?;
         let destination = {
@@ -864,6 +872,7 @@ impl Kernel for ShellKernel {
 
     /// Only `link` is a resolved identity; `target` is the text the link stores.
     async fn symlink(&self, proc: &Process, target: &str, link: &str) -> io::Result<()> {
+        self.closed_recorded().await;
         let at = self.resolve(proc, link, Follow::No).await?;
         let permit = self
             .admit(&EffectAttempt::FilesystemPair {

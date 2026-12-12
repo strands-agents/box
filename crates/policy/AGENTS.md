@@ -56,10 +56,12 @@ before changing persistence; code and tests own its current commit and recovery 
   nothing records once. The Shell kernel waits for each closed writer to record before each
   decision it presents, including the start of a `python` or host program, before a Shell HTTP
   request, and before a Call replies. A Call that is cancelled or passes its deadline replies without
-  waiting; the next Call's decisions still wait for its writes. A path effect
-  itself never waits, because a wait between its resolve and its guard lets another job's create
-  make the resolution stale (`concurrent_background_touches_all_land`); its command waited before it
-  started. The writers belong to the
+  waiting; the next Call's decisions still wait for its writes. Each path
+  effect waits before it resolves, never between its resolve and its guard, where another job's
+  create can make the resolution stale (`concurrent_background_touches_all_land`). So one command
+  that changes paths in turn, such as `sed -i d a b` or `cp -r file dir dst`, has each decided after
+  its earlier writes land (`a_budget_of_one_refuses_the_second_file_of_one_sed`).
+  The writers belong to the
   Program's filesystem, so a later Call's kernel also waits for a write an earlier Call's kernel
   closed. A `<>` open in the Shell's own filesystem is served upstream and records
   `descriptor_issued` only. See `tests/temporal_shell_write_outcomes_e2e.rs`;

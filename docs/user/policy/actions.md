@@ -315,7 +315,7 @@ A `when temporal { … }` clause reads recorded events. The box records three ev
 | `A::error` | The operation did not happen | `requestId` and the `input` fields |
 
 `requestId` is a nonempty string that identifies one policy request within this box's history.
-Its recorded response or error carries the same identifier. Separate requests receive separate identifiers, even when their inputs are identical.
+Its recorded response or error carries the same identifier. A Shell write that writes a file records two responses under one identifier, `descriptor_issued` when it opens and how it ended when it closes, so a pairing on `requestId` matches it twice. Separate requests receive separate identifiers, even when their inputs are identical.
 Bind the same variable to `requestId` in two predicates to require events from the same request.
 Treat the identifier's spelling as opaque.
 Older events that lack this field remain in history, but cannot match a predicate that requires it.

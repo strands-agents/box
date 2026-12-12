@@ -129,6 +129,53 @@ fn a_budget_of_one_refuses_the_second_write_on_one_line() {
     });
 }
 
+/// One command that writes files in turn is held to the budget: its second file's open is
+/// decided after its first file's `completed` lands.
+#[test]
+fn a_budget_of_one_refuses_the_second_file_of_one_sed() {
+    let project = project();
+    for name in ["a.txt", "b.txt"] {
+        std::fs::write(project.path().join(name), "keep\n").expect("a project file");
+    }
+    let (mut shell, _policy, _backend) = governed(project.path(), &write_budget(1));
+    run(async {
+        let out = shell.run("sed -i d /work/a.txt /work/b.txt").await;
+        assert_budget_refused(&out, "the second file of one sed");
+        assert_eq!(
+            std::fs::read_to_string(project.path().join("a.txt")).expect("a.txt"),
+            ""
+        );
+        assert_eq!(
+            std::fs::read_to_string(project.path().join("b.txt")).expect("b.txt"),
+            "keep\n"
+        );
+    });
+}
+
+/// The budget from the policy-authoring skill, refusing every `fs:write` once `threshold`
+/// content writes completed.
+fn any_write_budget(threshold: u32) -> String {
+    write_budget(threshold).replace(
+        "when { context.input.operation == Box::FsWriteOperation::\"write_content\" }\n",
+        "",
+    )
+}
+
+/// A directory that one command creates after it wrote a file is held to the budget.
+#[test]
+fn a_budget_of_one_refuses_a_directory_one_cp_makes_after_a_file() {
+    let project = project();
+    std::fs::create_dir(project.path().join("sub")).expect("a source directory");
+    std::fs::create_dir(project.path().join("dst")).expect("a destination directory");
+    let (mut shell, _policy, _backend) = governed(project.path(), &any_write_budget(1));
+    run(async {
+        let out = shell.run("cp -r /work/source /work/sub /work/dst").await;
+        assert_budget_refused(&out, "the directory after the file");
+        assert!(project.path().join("dst/source").exists());
+        assert!(!project.path().join("dst/sub").exists());
+    });
+}
+
 /// A write of many chunks through one descriptor counts once: with a budget of two, one more
 /// write is allowed after it, and the one after that is refused.
 #[test]
