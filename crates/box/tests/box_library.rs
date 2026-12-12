@@ -627,6 +627,7 @@ mod reload_tests {
                 .unwrap();
         let mut reloads = Vec::new();
         let mut modes = Vec::new();
+        let mut digests = Vec::new();
         let mut target_reads = Vec::new();
         for line in records.lines() {
             let batch: serde_json::Value = serde_json::from_str(line).unwrap();
@@ -665,22 +666,31 @@ mod reload_tests {
                         continue;
                     }
                     for record in scope["logRecords"].as_array().into_iter().flatten() {
-                        let read = |key: &str| {
+                        let stated = |key: &str| {
                             record["attributes"]
                                 .as_array()
                                 .unwrap()
                                 .iter()
                                 .find(|attribute| attribute["key"] == key)
-                                .unwrap()["value"]["stringValue"]
-                                .as_str()
-                                .unwrap()
+                                .map(|attribute| {
+                                    attribute["value"]["stringValue"]
+                                        .as_str()
+                                        .unwrap()
+                                        .to_string()
+                                })
                         };
+                        let read = |key: &str| stated(key).unwrap();
                         let subject = read("strands.box.control.subject");
+                        let subject = subject.as_str();
+                        if read("strands.box.control.operation") == "policy_installed" {
+                            digests
+                                .push((subject.to_string(), stated("strands.box.control.digest")));
+                        }
                         if matches!(subject, "library-policy.dw" | "<no authored policy>") {
                             let operation = read("strands.box.control.operation");
                             let outcome = read("strands.box.control.outcome");
                             if operation == "policy_installed" {
-                                modes.push(read("strands.box.control.enforcement").to_string());
+                                modes.push(read("strands.box.control.enforcement"));
                             }
                             reloads.push(format!("{operation} {outcome} {subject}"));
                         }
@@ -700,6 +710,29 @@ mod reload_tests {
                 "policy_installed ok library-policy.dw",
                 "policy_installed ok <no authored policy>",
             ]
+        );
+        // Each install names the SHA-256 of the exact text it installed: the selected file's bytes
+        // at start, then each reloaded text, and no digest once no authored policy remains.
+        let sha256 = |bytes: &[u8]| {
+            use sha2::{Digest as _, Sha256};
+            let hex: String = Sha256::digest(bytes)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            Some(format!("sha256:{hex}"))
+        };
+        let selected = std::fs::read(configured.config().with_file_name("policy.dw")).unwrap();
+        let named = |subject: &str, text: &[u8]| (subject.to_string(), sha256(text));
+        assert_eq!(
+            digests,
+            [
+                named("policy.dw", &selected),
+                named("library-policy.dw", RESTRICTED.as_bytes()),
+                named("library-policy.dw", ALLOW.as_bytes()),
+                named("library-policy.dw", RESTRICTED.as_bytes()),
+                ("<no authored policy>".to_string(), None),
+            ],
+            "each policy_installed record names the digest of what it installed"
         );
         let mode = if log_only { "log_only" } else { "enforce" };
         assert!(
