@@ -218,10 +218,18 @@ fn workspace(bindings: &[EgressRoute], backend: &Backend) -> Result<Projection, 
                 if rest.len() + 1 == group.len()
                     && rest.iter().all(|other| other.token() == phantom.token()) =>
             {
-                workload_environment.push(ProvisionedVariable {
-                    name: name.to_string(),
-                    value: phantom.token().to_string(),
-                });
+                // A `secret.also_env` copy holds the same phantom, so either name authenticates.
+                let copies = group
+                    .iter()
+                    .flat_map(|member| member.also_provisioned())
+                    .map(String::as_str)
+                    .collect::<std::collections::BTreeSet<_>>();
+                for name in std::iter::once(name).chain(copies) {
+                    workload_environment.push(ProvisionedVariable {
+                        name: name.to_string(),
+                        value: phantom.token().to_string(),
+                    });
+                }
             }
             // A signed route mints nothing to place. It does need the process to believe it holds
             // credentials, which `SIGNING_PLACEHOLDERS` supplies, once per signed route. `signs()` is
@@ -459,6 +467,76 @@ mod tests {
         }
         // SAFETY: as above.
         unsafe { std::env::remove_var("STRANDS_BOX_SHARED_FOR_TESTS") };
+    }
+
+    /// A `secret.also_env` copy holds the route's one phantom, never the real secret, so a client
+    /// that reads either name authenticates; a copy that later routes on a variable list, twice,
+    /// is placed once.
+    #[test]
+    fn an_also_env_copy_holds_the_one_phantom_the_gateway_accepts() {
+        // SAFETY: the variable is namespaced to this test, so no other test reads or writes it,
+        // and it is removed before the test returns. The copy is never set on the host.
+        unsafe { std::env::set_var("STRANDS_BOX_ALSO_FOR_TESTS", "dv-real-secret") };
+        let bindings: Vec<_> = [
+            r#"
+            destinations = ["api.devrev.test"]
+            secret.ref = "env://STRANDS_BOX_ALSO_FOR_TESTS"
+            "#,
+            r#"
+            destinations = ["uploads.devrev.test"]
+            secret.ref = "env://STRANDS_BOX_ALSO_FOR_TESTS"
+            secret.also_env = ["STRANDS_BOX_ALSO_COPY_FOR_TESTS"]
+            "#,
+            r#"
+            destinations = ["files.devrev.test"]
+            secret.ref = "env://STRANDS_BOX_ALSO_FOR_TESTS"
+            secret.also_env = ["STRANDS_BOX_ALSO_COPY_FOR_TESTS"]
+            "#,
+        ]
+        .into_iter()
+        .flat_map(|toml| target(toml).to_bindings().unwrap())
+        .collect();
+
+        let projection = workspace(&bindings, &Backend::local()).expect("the locator resolves");
+
+        let [variable, copy] = projection.workload_environment.as_slice() else {
+            panic!(
+                "the variable and its one copy are provisioned: {:?}",
+                projection.workload_environment
+            );
+        };
+        assert_eq!(variable.name, "STRANDS_BOX_ALSO_FOR_TESTS");
+        assert_eq!(copy.name, "STRANDS_BOX_ALSO_COPY_FOR_TESTS");
+        assert_eq!(
+            copy.value, variable.value,
+            "the copy holds the same phantom"
+        );
+        assert_ne!(copy.value, "dv-real-secret", "never the real secret");
+        let headers = vec![(
+            "Authorization".to_string(),
+            format!("Bearer {}", copy.value),
+        )];
+        for (pattern, vault) in &projection.capabilities {
+            let host = pattern.as_written();
+            let url = format!("https://{host}/");
+            let attachment = vault
+                .attach_for(credentials::Outbound {
+                    destination: credentials::Destination {
+                        host: &host,
+                        port: 443,
+                        path: "/",
+                    },
+                    method: "GET",
+                    url: &url,
+                    query: "",
+                    headers: &headers,
+                    body: b"",
+                })
+                .unwrap_or_else(|error| panic!("{host} must accept the copy: {error}"));
+            assert!(attachment.is_some(), "{host} attaches the credential");
+        }
+        // SAFETY: as above.
+        unsafe { std::env::remove_var("STRANDS_BOX_ALSO_FOR_TESTS") };
     }
 
     /// A backend entry's credentials open as ONE vault (one control on one destination): the

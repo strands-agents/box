@@ -149,7 +149,7 @@ states why the configuration names it rather than Box asking the daemon.
 | Box reads it | On each request, as `aws://` | When the vault opens, and again near the expiry the daemon names |
 | A process in the box gets | Placeholder AWS keys | A placeholder in `secret.env`, or nothing with `secret.inject = "always"` |
 | The gateway | Signs the request with SigV4 | Attaches the token at the route's placement |
-| Takes `placement`, `header`, `prefix`, `param`, `inject`, `phantom_prefix`, `secret.env` | No | Yes, as `env://` |
+| Takes `placement`, `header`, `prefix`, `param`, `inject`, `phantom_prefix`, `secret.env`, `secret.also_env` | No | Yes, as `env://` |
 
 A token route reads the token before the workload starts. If the daemon names an expiry, the first
 request near or past it reads the token again, and the workload keeps the same placeholder; a token
@@ -198,7 +198,8 @@ names the route.
    Each creates one placeholder, shared by every destination that names the variable. A signed
    vault reads nothing yet.
 5. The agent, each tool, each stdio MCP server, and the hosted Shell get every placeholder in their
-   environments.
+   environments, under its variable and under each variable that a route's `secret.also_env`
+   lists. A listed variable copies one placeholder and opens no vault of its own.
 
 A placeholder starts with the route's `phantom_prefix`, or `strands_box_`, followed by 64 random hex
 characters. `box.toml` calls it a phantom. The workload can read it and learn that a credential

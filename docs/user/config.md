@@ -1213,6 +1213,7 @@ requests out. The current reference for this table is
 | `secret.ref` | string | `env://NAME` for a variable on the operator's side, `aws://PROFILE` to SigV4-sign as a named profile (resolved through the AWS SDK), a bare `aws://` to sign with the AWS SDK default credential provider chain (the host's ambient identity), `credsd://NAME` for a credential that the credsd daemon serves, or a reference in a scheme that a [`[secret-source.<scheme>]`](#secret-sourcescheme) table declares, such as `op://Personal/GitHub/token`. Required. A literal value, or any other scheme, is refused. |
 | `secret.type` | string | For a `credsd://` reference only: `aws`, which signs each request with SigV4, or `token`, which attaches the credential's access token at the placement below, behind a placeholder. Without the key the route signs as `aws`, and the box warns when it starts. Refused with any other scheme. See [Credential sources](egress.md#credential-sources). |
 | `secret.env` | string | The variable that holds the placeholder in the workload. Required with a reference in a declared scheme. Optional with `env://NAME`, where it must equal `NAME`, and with a credsd token. Refused with `aws://` and a credsd AWS route. |
+| `secret.also_env` | string array | More variables that hold the same placeholder as `secret.env`, for clients that read one credential under different names, such as `["ANTHROPIC_AUTH_TOKEN"]`. Box doesn't read them on the host. Valid only for an `env://` route, a route in a declared scheme, or a credsd token with `secret.env`, and refused beside a backend. |
 | `secret.placement` | string | `header` (default), `basic_auth`, or `query_param`. |
 | `secret.header` | string | The header the secret lands in. Defaults to `Authorization`. |
 | `secret.prefix` | string | Text before the secret in the header value. Defaults to `Bearer ` on `Authorization`, and empty elsewhere. |
@@ -1272,6 +1273,16 @@ one secret, so give one of them another variable``. An `aws://` route fills `AWS
 `AWS_SECRET_ACCESS_KEY` with its own placeholders, so beside one, no other route can hold a
 placeholder in either variable. The own `secret` of an entry with a backend is not such a route,
 because Box strips that placeholder.
+
+`secret.also_env` gives the placeholder of `secret.env` to more variables. Every process gets the
+same placeholder in each one, so a client that reads any of them and sends the placeholder at the
+route's placement, such as its `Authorization` header, authenticates to the route's destinations.
+The real secret stays on the host. A variable in `secret.also_env` holds a copy of
+one placeholder only. The load refuses a list that is empty, that names the route's own variable, or
+that names a variable twice. It refuses a variable that another entry holds its own placeholder in,
+that a signed route fills, or that another entry lists as a copy of a different variable. Two
+entries that hold a placeholder in one variable share that placeholder, and share its copies too.
+`box run` refuses a copy whose name the box reserves, as it refuses `secret.env`.
 
 ## `[secret-source.<scheme>]`
 

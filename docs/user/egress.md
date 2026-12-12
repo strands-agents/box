@@ -66,6 +66,7 @@ when { context.input.host == "api.github.com" };
 | `secret.ref` | string | required, unless the entry declares a backend | Where the credential comes from: `env://NAME`, `aws://PROFILE`, a bare `aws://` for the default credential chain, `credsd://NAME` for a credential in the credentials daemon, or a reference in a declared scheme. See [Credential sources](#credential-sources). |
 | `secret.type` | string | `aws`, with a warning | For `credsd://` only: the kind of credential that credsd serves under that name. `aws` signs each request with SigV4. `token` attaches an access token, as an `env://` route attaches its variable. Other schemes refuse the key, because the scheme sets the type. A later release requires the key. |
 | `secret.env` | string | `NAME` for `env://NAME` | The variable that holds the placeholder in the workload. Required for a reference in a declared scheme. For `env://NAME` it is optional and must equal `NAME`. Optional for a credsd token. Refused for `aws://` and a credsd AWS route. |
+| `secret.also_env` | string array | none | For `env://`, a declared scheme, and a credsd token with `secret.env`: more variables that hold the same placeholder, such as `["ANTHROPIC_AUTH_TOKEN", "DEVREV_TOKEN"]` for two clients that read one credential under different names. A client must send the placeholder at the route's placement. Box doesn't read them on the host. Refused beside a backend. |
 | `backends` | table array | none | A destination to re-route this entry's requests to. At most one. See [Backends](#backends). |
 | `secret.placement` | string | `header` | For `env://`, a declared scheme, and a credsd token: where the credential goes. `header`, `basic_auth`, or `query_param`. |
 | `secret.header` | string | `Authorization` | For `env://`, a declared scheme, and a credsd token, with `placement = "header"`: the header name. |
@@ -448,6 +449,10 @@ not upgrade `rust-lang.org`.
 | `inject` is a value other than `phantom` or `always` | Use `phantom` or `always`. |
 | `phantom_prefix` is empty, longer than 64 characters, or holds another character | Use 1 to 64 letters, digits, `-`, `_`, `.`, or `~`. |
 | Two routes hold a placeholder in one variable with a different `phantom_prefix` | Set the same `phantom_prefix` on both. One variable holds one placeholder. |
+| `secret.also_env` is set on a signed route, a credsd token with no `secret.env`, or a backend `auth` | Remove the key. The workload holds no placeholder to copy. |
+| `secret.also_env` is set on an entry with a backend | Remove the key. Box strips a re-routed destination's placeholder and injects nothing. |
+| `secret.also_env` is empty, names the route's own variable, or names a variable twice | List each other variable once, or remove the key. |
+| `secret.also_env` names a variable that another entry holds its own placeholder in, that a signed route fills, or that another entry copies a different variable into | Remove the variable from one of the entries. One placeholder variable holds one secret. |
 | A `[gateway] upgrade_http` entry names a scheme, a port, a path, a `*` wildcard, or an IP address, or holds another character | Write the host name alone, such as `static.rust-lang.org`. |
 | A `write` or `write_file` entry reaches a path that `SSL_CERT_FILE` or `SSL_CERT_DIR` names | Remove the write, subtract the path with a `deny` entry, or run `box run` without that variable. See [networks that re-sign TLS](#networks-that-re-sign-tls). |
 | A secret on `host.box.internal` names no port, or an `[[agent.ingress]]` port | Name the service's own port, such as `host.box.internal:4259`. |
