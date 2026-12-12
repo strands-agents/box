@@ -484,11 +484,20 @@ fn check_protect(file: &toml::Table) -> Result<(), Refusal> {
                 return Err(Refusal::at(format!("{here} is a path, as a string"), &at));
             }
         };
-        if host_path(entry).is_none() {
+        let Some(path) = host_path(entry) else {
             return Err(Refusal::at(
                 format!(
                     "{here} = {entry:?} holds a placeholder that a path of a plugin does not \
                      take; write `${{{{ home }}}}/...`, `~/...`, or a full path"
+                ),
+                &at,
+            ));
+        };
+        if crate::host::is_double_slash_home(path.as_ref()) {
+            return Err(Refusal::at(
+                format!(
+                    "{here} = {entry:?} has a second `/` after `~`, so it names no path under \
+                     the home; write one `/` after `~`"
                 ),
                 &at,
             ));
@@ -505,6 +514,9 @@ fn host_path(entry: &str) -> Option<String> {
         [] => String::new(),
         [Piece::Text(path)] => path.clone(),
         [Piece::Name(name)] if name == "home" => "~".to_string(),
+        [Piece::Name(name), Piece::Text(rest)] if name == "home" && rest.starts_with('/') => {
+            format!("~/{}", rest.trim_start_matches('/'))
+        }
         [Piece::Name(name), Piece::Text(rest)] if name == "home" => format!("~{rest}"),
         _ => return None,
     };
@@ -1997,6 +2009,12 @@ mod tests {
                 placeholder("${{ home }}/${{ home }}"),
             ),
             (
+                "[protect]\npaths = [\"~//op\"]\n".to_string(),
+                "`[protect] paths[0]` = \"~//op\" has a second `/` after `~`, so it names no \
+                 path under the home; write one `/` after `~`"
+                    .to_string(),
+            ),
+            (
                 "[protect]\npaths = [\"${{ home\"]\n".to_string(),
                 placeholder("${{ home"),
             ),
@@ -2044,7 +2062,7 @@ mod tests {
              env = [\"OP_CONNECT_TOKEN\", \"OP_SERVICE_ACCOUNT_TOKEN\", \"OP_CONNECT_TOKEN\"]\n\
              paths = [\"${{ home }}/.config/op\", \"~/.op\", \"/etc/op\", \
              \"${{ home }}/Library/Group Containers/2BUA8C4S2C.com.1password\", \
-             \"${{ home }}\", \"~\", \"${{ home }}/.op/*\", \".op/../x\"]\n",
+             \"${{ home }}\", \"~\", \"${{ home }}/.op/*\", \".op/../x\", \"${{ home }}//.op2\"]\n",
         );
         let layers = shelf.layers("plugins = [\"@box/op\"]").expect("a chain");
         let wanted: toml::Table = toml::from_str(
@@ -2058,7 +2076,7 @@ mod tests {
              pass-secret-env = [\"OP_SERVICE_ACCOUNT_TOKEN\", \"OP_CONNECT_TOKEN\"]\n\
              deny = [\"~/.config/op\", \"~/.op\", \"/etc/op\", \
              \"~/Library/Group Containers/2BUA8C4S2C.com.1password\", \"~\", \"~\", \
-             \"~/.op/*\", \".op/../x\"]\n",
+             \"~/.op/*\", \".op/../x\", \"~/.op2\"]\n",
         )
         .expect("TOML");
         assert_eq!(

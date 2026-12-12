@@ -189,7 +189,8 @@ when { context.input.shares <= 50 };
 
 The grammar makes the value string optional and accepts any key, but the box refuses at
 load any annotation other than `@id` and `@description`, so a bare `@reviewed` does not
-load; keep such a note as a `//` comment. Annotations are purely for diagnostics and
+load; keep such a note as a `//` comment. A rule carries each of `@id` and `@description`
+at most once; the box refuses a repeat at load. Annotations are purely for diagnostics and
 reporting (the `@id` key names a rule so tools can refer to it) — they never change whether
 a rule matches.
 

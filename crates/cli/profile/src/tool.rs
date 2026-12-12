@@ -714,10 +714,7 @@ pub(crate) fn installation_reads(
 /// Skip each kept tool whose program, `env`, interpreter, or a helper lies under a write grant of the run,
 /// and each tool whose interpreter that skips.
 pub(crate) fn refuse_under_writes(resolved: &mut Resolved, tools: &mut Tools, home: &Path) {
-    let expand = |entry: &String| match entry.strip_prefix("~/") {
-        Some(rest) => home.join(rest),
-        None => PathBuf::from(entry),
-    };
+    let expand = |entry: &String| crate::host::expand_home(home, Path::new(entry));
     let mut grants: Vec<PathBuf> = resolved
         .processes()
         .flat_map(|(_, process)| {
