@@ -341,11 +341,19 @@ A control-plane record states one change to the authority this box holds. The sc
 | `strands.box.control.reason` | why a refusal happened |
 | `strands.box.control.detail` | further text the operation carries |
 | `strands.box.control.enforcement` | on `policy_installed`, how the policy's verdicts apply: `enforce` or `log_only` |
+| `strands.box.control.digest` | on `policy_installed`, the SHA-256 of each policy source's text, as `sha256:` and lowercase hex, comma-separated in the order the subject names the sources. Absent when no authored policy is installed |
 
 A `workload_started` record states that the box finished its setup and the workload is running inside
 its containment. The box writes `box_started` before it records `policy_installed` and builds the sandbox, and
 `workload_started` once the workload's `exec` succeeds. The subject is the box's name. A run whose
 containment or `exec` fails has no `workload_started` record, and its `box_stopped` is `refused`.
+
+A `policy_installed` record is written when the box starts and each time a library caller replaces
+the policy with `reload`. Its digest names the exact policy text that install put in force, so a
+decision can be traced to that text after the policy file changes. A `reload` writes its record just
+after the new policy takes effect, so a decision taken in that moment can come before the record of
+the policy that decided it. To check that a copy of a policy is the one the box loaded, compare its
+`sha256sum` with the digest. A digest list longer than 4 KiB is cut and ends `… (truncated)`.
 
 The first run of a box directory installs the policy in the history before it opens the collector. When that run stops before the collector opens, no `policy_installed` record names the install. The next run records `policy_installed` for the policy that it installs.
 

@@ -63,19 +63,11 @@ pub(crate) fn reload(sources: &[policy::Policy]) -> Result<(), BoxError> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (policy, collector, enforcement) = running.as_ref().ok_or(DaemonError::NotRunning)?;
+    let identity = telemetry::PolicyIdentity::of(sources);
     let result = policy.reload(sources).map_err(BoxError::from);
-    let subject = telemetry::policy_subject(sources);
     collector.control(match &result {
-        Ok(()) => telemetry::ControlRecord::completed(
-            telemetry::ControlOperation::PolicyInstalled,
-            &subject,
-        )
-        .enforcing(enforcement.as_str()),
-        Err(error) => telemetry::ControlRecord::refused(
-            telemetry::ControlOperation::PolicyRefused,
-            &subject,
-            &error.to_string(),
-        ),
+        Ok(()) => identity.installed(enforcement.as_str()),
+        Err(error) => identity.refused(&error.to_string()),
     });
     result
 }
