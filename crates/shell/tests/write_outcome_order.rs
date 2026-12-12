@@ -197,3 +197,27 @@ fn a_later_kernel_waits_for_a_write_an_earlier_kernel_closed() {
         "the earlier kernel's write lands before the later kernel decides: {events:?}"
     );
 }
+
+/// A decision never waits for a writer that is still open, so a command inside a group redirect
+/// runs while the group's file is open.
+#[test]
+fn a_decision_inside_an_open_write_does_not_wait_for_it() {
+    let (mut shell, _kernel, events) = slow_shell();
+    support::run(async {
+        let out = tokio::time::timeout(
+            Duration::from_secs(10),
+            shell.run("printf y > /tmp/b; { printf x; cat /tmp/b; } > /tmp/a"),
+        )
+        .await
+        .expect("a command inside an open write is decided without waiting for it");
+        assert_eq!(out.status, 0, "{}", out.stderr);
+    });
+    let events = events.lock().unwrap().clone();
+    assert!(
+        events.contains(&Event::WriteRecorded(
+            "/tmp/a".into(),
+            EffectResult::Completed
+        )),
+        "the group's write records when it closes: {events:?}"
+    );
+}

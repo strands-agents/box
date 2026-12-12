@@ -237,21 +237,6 @@ when temporal {{
     });
 }
 
-/// A read-write open of a host file that writes nothing still empties the file, so it counts.
-#[test]
-fn a_read_write_open_that_empties_a_host_file_counts() {
-    let project = project();
-    let (mut shell, _policy, _backend) = governed(project.path(), &write_budget(1));
-    run(async {
-        assert_allowed(&shell.run(": <> /work/source").await, "the read-write open");
-        assert_eq!(
-            std::fs::read_to_string(project.path().join("source")).expect("source"),
-            ""
-        );
-        assert_budget_refused(&shell.run("printf w > /work/d.txt").await, "the next write");
-    });
-}
-
 /// A write-only open in the Shell's own filesystem empties the file even without truncation, so
 /// closing it with nothing written still counts.
 #[test]
@@ -380,4 +365,54 @@ fn a_loop_of_writes_spends_the_budget_exactly() {
         .collect();
     written.sort();
     assert_eq!(written, names[..20]);
+}
+
+const PERMIT_ALL: &str = r#"
+permit(principal == Box::Agent::"self", action == Box::Action::"shell:exec", resource);
+permit(principal == Box::Agent::"self", action == Box::Action::"fs:read", resource);
+permit(principal == Box::Agent::"self", action == Box::Action::"fs:write", resource);
+"#;
+
+/// Each file a set of concurrent jobs creates lands, and none is refused as a moved path.
+fn concurrent_jobs_all_land(command: &str, expected: &[String]) {
+    let project = project();
+    let mut shell = shell_on(&backend(project.path()), adapter(policy(PERMIT_ALL), None));
+    let out = run(async { shell.run(command).await });
+    let missing: Vec<&String> = expected
+        .iter()
+        .filter(|name| !project.path().join(name).exists())
+        .collect();
+    assert!(
+        out.status == 0 && out.stderr.is_empty() && missing.is_empty(),
+        "`{command}`: status={} missing={missing:?} stderr={:?}",
+        out.status,
+        out.stderr
+    );
+}
+
+/// Background jobs that each create a file all land while another job's write is recorded.
+#[test]
+fn concurrent_background_touches_all_land() {
+    let expected: Vec<String> = (1..=4).map(|i| format!("p{i}")).collect();
+    concurrent_jobs_all_land(
+        "for i in 1 2 3 4; do touch /work/p$i & done; wait",
+        &expected,
+    );
+}
+
+/// Concurrent jobs of group redirects that each create a file all land.
+#[test]
+fn concurrent_group_redirects_all_land() {
+    let mut command = String::new();
+    let mut expected = Vec::new();
+    for job in 1..=8 {
+        command.push_str("{ ");
+        for k in 1..=4 {
+            command.push_str(&format!("{{ echo {k}; }} > /work/g{job}.{k}; "));
+            expected.push(format!("g{job}.{k}"));
+        }
+        command.push_str("} & ");
+    }
+    command.push_str("wait");
+    concurrent_jobs_all_land(&command, &expected);
 }

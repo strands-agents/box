@@ -43,9 +43,14 @@ impl Writes {
         recorded_tx
     }
 
-    /// Wait until each writer whose descriptors have all closed, never one still open, has
-    /// recorded its outcome.
+    /// Wait until no writer whose descriptors have all closed is left unrecorded, including one
+    /// that closes while this waits.
     pub(crate) async fn closed_recorded(&self) {
+        while self.closed_once().await {}
+    }
+
+    /// Wait for the writers closed now, never one still open; whether there were any.
+    async fn closed_once(&self) -> bool {
         let closed: Vec<watch::Receiver<bool>> = {
             let mut pending = self
                 .0
@@ -61,9 +66,11 @@ impl Writes {
                 .map(|write| write.recorded.clone())
                 .collect()
         };
+        let waited = !closed.is_empty();
         for mut recorded in closed {
             let _ = recorded.wait_for(|recorded| *recorded).await;
         }
+        waited
     }
 }
 

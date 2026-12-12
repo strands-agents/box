@@ -169,7 +169,9 @@ strands-shell: tee: policy denied this operation on '~/project/notes.md' [policy
 
 - The rule counts `fs:write::response` events with result `completed`, which the box records when a
   content write finishes. A refused write does not count, and a write still in flight does not count
-  yet, so a burst of writes started together can exceed the budget by the size of the burst.
+  yet, so a burst of writes started together can exceed the budget by the size of the burst. One
+  command that opens several files at once is such a burst: under a budget of 1,
+  `printf x | tee a b c d e` writes all five files.
 - A Shell write counts when its file is closed, not when it opens. A program the box runs in its
   sandbox, such as a native `tee` or `cp`, isn't counted. Box sees it open the file but not finish
   writing. [What a temporal rule observes](policy/actions.md#what-a-temporal-rule-observes) has what

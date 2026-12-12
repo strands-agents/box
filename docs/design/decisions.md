@@ -1026,7 +1026,11 @@ Box owns request correlation because its callers know which admitted effect prod
 A gateway exchange identifier cannot substitute for it because one exchange can require several policy decisions.
 The token uses the durable log offset and belongs to one opened engine; reload preserves it, but reopening requires new tokens.
 Callers must retain each token until its effect ends, and existing unlabeled events remain unchanged.
-`durable_http_history_preserves_one_identifier_for_each_operation` pins request/result pairing.
+One request can record several results under its token as its effect progresses. A Shell write
+records `descriptor_issued` when it opens and `completed` or `indeterminate` when it closes, so a
+rule about a write sees it while it is open and a budget counts it once it ends.
+`durable_http_history_preserves_one_identifier_for_each_operation` pins request/result pairing, and
+`a_write_reports_its_descriptor_at_open_and_completed_on_close` pins a write's two results.
 
 <a id="history-is-durable-per-box-and-has-no-rewind"></a>
 <a id="box-batches-history-by-default-and-accepts-loss-before-a-completed-flush"></a>

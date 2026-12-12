@@ -1626,6 +1626,10 @@ async fn run_call(
         }
     };
     drop(call);
+    if outcome.is_none() {
+        // An interrupted or expired Call still lands its closed writes before it replies.
+        program.settle().await;
+    }
 
     // Whatever the program wrote after the last poll. `drain_ready` rather than awaiting: the
     // senders live on the Shell, which outlives the Call, so the channels never reach end-of-stream
