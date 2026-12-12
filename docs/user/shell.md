@@ -337,6 +337,15 @@ when the grammar's `program` is that same name. The Shell's own builtins, comman
 come first, so a `[tool.cat]` doesn't replace the Shell's `cat`, and Box prints no line for it.
 The same holds for `sh`, which the Shell runs as a script.
 
+`hash`, `command -v`, `command -V`, `type`, and `which` find a name that one `[tool]` file answers
+to, as a shell finds a program on `PATH`, so a script that checks for `rg` before it runs `rg` finds
+the tool. The lookup raises no decision about the tool, but `hash`, `type`, and `which` are each a
+`shell:exec` of the builtin, so a policy that denies `hash` makes that check fail. Running the name
+is a `shell:spawn` on its file, and the Shell doesn't look for another file of that name on its own
+`PATH`. `command -v` and `which` print the bare name, and `type` calls it a shell builtin. A shell
+function of the same name still comes first. A name that `[tool]` tables with different files answer
+to, which the `PATH` of `box run` decides, still runs, but the lookup doesn't find it.
+
 A `[tool]` claims its name even when its `command` has fixed leading arguments. With
 `[tool.cargo_fmt] command = ["/usr/bin/cargo", "fmt"]`, a bare `cargo build` runs `/usr/bin/cargo`,
 where no table matches `build`, so it is refused. It no longer reaches a `cargo` that `PATH` finds
