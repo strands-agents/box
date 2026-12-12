@@ -870,7 +870,7 @@ const SECRET_TYPE_RECORD_VERSION: u32 = 43;
 const MACH_RECORD_VERSION: u32 = 44;
 /// The record version of a record whose egress or remote MCP secret names a `secret.also_env`, so
 /// an older build refuses the box rather than resuming it without those copies of the placeholder.
-const ALSO_ENV_RECORD_VERSION: u32 = 45;
+const ALSO_ENV_RECORD_VERSION: u32 = 46;
 
 /// Experimental mechanisms require explicit operator selection.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
