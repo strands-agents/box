@@ -2367,19 +2367,28 @@ mod tests {
             routes[0].also_provisioned(),
             ["ANTHROPIC_AUTH_TOKEN", "DEVREV_TOKEN"]
         );
-        for secret in [
-            "secret.ref = \"op://Personal/DevRev/token\"\nsecret.env = \"DEVREV_TOKEN\"\n",
-            "secret.ref = \"credsd://devrev\"\nsecret.type = \"token\"\nsecret.env = \"DEVREV_TOKEN\"\n",
+        for (case, lines) in [
+            (
+                "a declared scheme",
+                "secret.ref = \"op://Personal/DevRev/token\"\nsecret.env = \"DEVREV_TOKEN\"\n",
+            ),
+            (
+                "a credsd token",
+                "secret.ref = \"credsd://devrev\"\nsecret.type = \"token\"\nsecret.env = \"DEVREV_TOKEN\"\n",
+            ),
         ] {
-            let text = format!(
-                "[egress.a]\ndestinations = [\"api.devrev.test\"]\n{secret}\
-                 secret.also_env = [\"ANTHROPIC_AUTH_TOKEN\"]\n"
-            );
-            let entries = load_with(&text, &declared()).expect("valid");
+            let entries = load_with(
+                &format!(
+                    "[egress.a]\ndestinations = [\"api.devrev.test\"]\n{lines}\
+                     secret.also_env = [\"ANTHROPIC_AUTH_TOKEN\"]\n"
+                ),
+                &declared(),
+            )
+            .expect("valid");
             assert_eq!(
                 routes_for_with(&entries)[0].also_provisioned(),
                 ["ANTHROPIC_AUTH_TOKEN"],
-                "{text}"
+                "{case}"
             );
         }
     }
@@ -2392,13 +2401,19 @@ mod tests {
     /// A route whose workload holds no placeholder has none to copy, so it refuses the key.
     #[test]
     fn also_env_is_refused_where_the_workload_holds_no_placeholder() {
-        for secret in [
-            "secret.ref = \"aws://default\"",
-            "secret.ref = \"credsd://bedrock\"\nsecret.type = \"aws\"",
-            "secret.ref = \"credsd://github\"\nsecret.type = \"token\"\nsecret.inject = \"always\"",
+        for (case, lines) in [
+            ("an aws:// route", "secret.ref = \"aws://default\""),
+            (
+                "a credsd AWS route",
+                "secret.ref = \"credsd://bedrock\"\nsecret.type = \"aws\"",
+            ),
+            (
+                "a credsd token with no secret.env",
+                "secret.ref = \"credsd://github\"\nsecret.type = \"token\"\nsecret.inject = \"always\"",
+            ),
         ] {
             let error = load(&format!(
-                "[egress.a]\ndestinations = [\"bedrock.us-east-1.amazonaws.com\"]\n{secret}\n\
+                "[egress.a]\ndestinations = [\"bedrock.us-east-1.amazonaws.com\"]\n{lines}\n\
                  secret.also_env = [\"DEVREV_TOKEN\"]\n"
             ))
             .expect_err("no placeholder to copy");
@@ -2406,7 +2421,7 @@ mod tests {
                 error
                     .to_string()
                     .contains("secret.also_env copies the placeholder"),
-                "{secret}: {error}"
+                "{case}: {error}"
             );
         }
         let error = load(
