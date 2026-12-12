@@ -477,7 +477,7 @@ The harness gets these errors when it starts a server, and the box keeps running
 | `no MCP server declares "<command>"; servers on <program>: <name>, ...` | A command on that alias cannot expand, so Box cannot safely select ordinary fallback. Check the declaration named in the error. |
 | `` <name> (its `command` does not expand) `` in that list | The server's `command` holds a `${...}` name the box does not fill in. Use one of the three `OTEL_EXPORTER_OTLP_` names. |
 | ``no MCP server declares "<command>"; no `[mcp.<name>]` table in box.toml declares the program "<program>"`` | The harness ran a program that no `[mcp.<name>]` table names. |
-| `` MCP server "<name>" exited with status <n> during startup, before it answered initialize `` | The server started in its sandbox and stopped before it answered. The message can also say the server was stopped by a signal, closed its output, stopped reading its input, or stopped while the agent was connected. See [when a server stops](#when-a-server-stops). |
+| `` MCP server "<name>" exited with status <n> during startup, before it answered initialize `` | The server started in its sandbox and stopped before it answered. On Linux, a server killed by a signal reports status 128 plus the signal number, such as 137 for `SIGKILL`; on macOS the message says which signal stopped it. The message can also say the server closed its output, stopped reading its input, or stopped while the agent was connected. See [when a server stops](#when-a-server-stops). |
 
 An ordinary fallback reports the program's own exit status. If no ordinary executable exists on
 the agent's visible `PATH`, the alias reports status 127. A missing grant can make a program

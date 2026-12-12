@@ -4004,6 +4004,43 @@ done"#
         }));
     }
 
+    /// **A stopped server keeps its process group until teardown.** Box reads the exit status
+    /// without reaping, so the group it signals later cannot pass to another process meanwhile.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stopped_server_keeps_its_process_group_while_the_exchange_waits() {
+        let (runtime, local) = local_runtime();
+        runtime.block_on(local.run_until(async {
+            let fixture = fixture(PERMIT_ALL_MCP);
+            let pid_file = tempfile::NamedTempFile::new().expect("pid file");
+            let script = format!("echo $$ > '{}'; exit 4", pid_file.path().display());
+            let (mut program, mut output) = exchange(shell_server(&script), &fixture).await;
+            // Past the exit grace, the exchange waits for the client's first request.
+            tokio::time::sleep(SERVER_EXIT_GRACE * 3).await;
+            let pid: libc::pid_t = std::fs::read_to_string(pid_file.path())
+                .expect("the server wrote its pid")
+                .trim()
+                .parse()
+                .expect("a pid");
+            // SAFETY: signal 0 sends nothing; it only asks whether the group still exists.
+            let probe = unsafe { libc::kill(-pid, 0) };
+            assert_eq!(
+                probe,
+                0,
+                "the stopped server's group is gone: {}",
+                io::Error::last_os_error()
+            );
+            send(
+                &program,
+                json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+            )
+            .await;
+            let (answer, _) = stopped_answer(&mut program, &mut output).await;
+            let message = answer["error"]["message"].as_str().expect("a message");
+            assert!(message.contains("exited with status 4"), "{message}");
+        }));
+    }
+
     /// A server that closes its output and keeps running is described by what it closed.
     #[test]
     fn a_server_that_closes_its_output_and_keeps_running_is_named_so() {

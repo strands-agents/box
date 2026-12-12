@@ -839,20 +839,57 @@ impl RunningMcpServer {
         self.output = Some(output);
     }
 
-    /// How the server exited, if it has.
-    pub(crate) fn exit_status(&mut self) -> Option<std::process::ExitStatus> {
-        self.child.try_wait().ok().flatten()
+    /// How the server exited, if it has, leaving it unreaped so it still holds its process group.
+    #[cfg(unix)]
+    pub(crate) fn exit_status(&self) -> Option<std::process::ExitStatus> {
+        use std::os::unix::process::ExitStatusExt as _;
+        let pid = self.child.id()?;
+        // SAFETY: `siginfo_t` is plain data that `waitid` fills, and `WNOWAIT` leaves the child
+        // waitable, so `stop_and_wait` still reaps it after its last signal to the group.
+        let (filled, info) = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            let filled = libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            );
+            (filled, info)
+        };
+        // SAFETY: `waitid` succeeded, so it wrote the child fields of `info`.
+        if filled != 0 || unsafe { info.si_pid() } == 0 {
+            return None;
+        }
+        // SAFETY: as above.
+        let status = unsafe { info.si_status() };
+        match info.si_code {
+            libc::CLD_EXITED => Some(std::process::ExitStatus::from_raw((status & 0xff) << 8)),
+            libc::CLD_KILLED => Some(std::process::ExitStatus::from_raw(status & 0x7f)),
+            libc::CLD_DUMPED => Some(std::process::ExitStatus::from_raw((status & 0x7f) | 0x80)),
+            _ => None,
+        }
     }
 
-    /// How the server exited, waiting at most `grace` for it to.
+    #[cfg(not(unix))]
+    pub(crate) fn exit_status(&self) -> Option<std::process::ExitStatus> {
+        None
+    }
+
+    /// How the server exited, waiting at most `grace` for it to, without reaping it.
     pub(crate) async fn exit_status_within(
-        &mut self,
+        &self,
         grace: Duration,
     ) -> Option<std::process::ExitStatus> {
-        tokio::time::timeout(grace, self.child.wait())
-            .await
-            .ok()
-            .and_then(Result::ok)
+        let deadline = tokio::time::Instant::now() + grace;
+        loop {
+            if let Some(status) = self.exit_status() {
+                return Some(status);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     /// Stop the server and reap its child.
