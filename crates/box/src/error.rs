@@ -113,7 +113,7 @@ impl Internal {
                 | McpSchemaError::Discover { .. }
                 | McpSchemaError::Credential { .. }
                 | McpSchemaError::UnsupportedPlacement { .. }
-                | McpSchemaError::CredsdSecret { .. }
+                | McpSchemaError::CredsdSigned { .. }
                 | McpSchemaError::Policy(_)
                 | McpSchemaError::Write { .. } => Code::B0109.into(),
             },
@@ -381,10 +381,11 @@ pub(crate) enum McpSchemaError {
     UnsupportedPlacement { server: String, placement: String },
 
     #[error(
-        "MCP server {server:?} reads its secret from credsd, which `box run` reads and schema \
-         discovery does not: generate the schema from a box.toml without this server"
+        "MCP server {server:?} signs its requests with AWS credentials from credsd, which schema \
+         discovery cannot do: for a credsd access token set secret.type = \"token\", or generate \
+         the schema from a box.toml without this server"
     )]
-    CredsdSecret { server: String },
+    CredsdSigned { server: String },
 
     #[error(transparent)]
     Policy(#[from] policy::McpSchemaError),

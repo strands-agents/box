@@ -429,11 +429,12 @@ apply only at `box run` time, in the egress gateway, and the offline command has
 refuses a `[mcp.<name>]` with a backend by name, which stops the whole run. Generate a schema from a
 `box.toml` without that server to get the rest, then write its `mcp:call` rules by hand.
 
-`policy generate-schema` cannot read a `credsd://` secret either: only `box run` reads credsd. It
-refuses a server whose `secret.ref` is `credsd://` by name, which stops the whole run. Generate the
-schema from a `box.toml` without that server. For a token, you can instead give the server an
-`env://` secret and remove its `secret.type` while you generate the schema; a route that signs with
-AWS has no such stand-in.
+When a server's `secret.ref` is `credsd://` with `secret.type = "token"`, `policy generate-schema`
+reads the access token from the credentials daemon, as `box run` does. It checks the credential with
+the daemon before it starts a stdio server, and refuses a credential that `box run` refuses. It
+cannot sign a request with AWS credentials, so it refuses a `credsd://` server with `secret.type =
+"aws"`, or with no `secret.type`, by name, which stops the whole run. Generate the schema from a
+`box.toml` without that server.
 
 `policy generate-schema` also runs the load checks of `box run` on each remote MCP server. A server
 whose `secret`, destinations, or name the loader rejects stops the whole run.
