@@ -839,6 +839,22 @@ impl RunningMcpServer {
         self.output = Some(output);
     }
 
+    /// How the server exited, if it has.
+    pub(crate) fn exit_status(&mut self) -> Option<std::process::ExitStatus> {
+        self.child.try_wait().ok().flatten()
+    }
+
+    /// How the server exited, waiting at most `grace` for it to.
+    pub(crate) async fn exit_status_within(
+        &mut self,
+        grace: Duration,
+    ) -> Option<std::process::ExitStatus> {
+        tokio::time::timeout(grace, self.child.wait())
+            .await
+            .ok()
+            .and_then(Result::ok)
+    }
+
     /// Stop the server and reap its child.
     pub(crate) async fn stop_and_wait(&mut self) -> io::Result<()> {
         #[cfg(test)]

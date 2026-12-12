@@ -477,6 +477,7 @@ The harness gets these errors when it starts a server, and the box keeps running
 | `no MCP server declares "<command>"; servers on <program>: <name>, ...` | A command on that alias cannot expand, so Box cannot safely select ordinary fallback. Check the declaration named in the error. |
 | `` <name> (its `command` does not expand) `` in that list | The server's `command` holds a `${...}` name the box does not fill in. Use one of the three `OTEL_EXPORTER_OTLP_` names. |
 | ``no MCP server declares "<command>"; no `[mcp.<name>]` table in box.toml declares the program "<program>"`` | The harness ran a program that no `[mcp.<name>]` table names. |
+| `` MCP server "<name>" exited with status <n> during startup, before it answered initialize `` | The server started in its sandbox and stopped before it answered. The message can also say the server was stopped by a signal, closed its output, stopped reading its input, or stopped while the agent was connected. See [when a server stops](#when-a-server-stops). |
 
 An ordinary fallback reports the program's own exit status. If no ordinary executable exists on
 the agent's visible `PATH`, the alias reports status 127. A missing grant can make a program
@@ -489,6 +490,30 @@ try an implicit shell for an unrecognized executable.
 Failures before the broker selects a route report status 125. After readiness, an incompatible
 protocol version or program identifier also reports 125. After readiness, a closed stream or read
 error ends the alias with status 0. Unrelated recognized frames are ignored.
+
+### When a server stops
+
+When a stdio server stops while the agent is connected, Box answers each request the agent was
+waiting on with a JSON-RPC error, code `-32000`, and then closes the connection. A server that
+stops during startup, before the agent asks anything, gets the agent's first request answered the
+same way. The error names the server, how it ended, and whether it stopped during startup. Box also prints one line on its own stderr, the first time that
+server stops in a run:
+
+```text
+strands-box: warning[B0404]: MCP server "<name>" exited with status 1 during startup, before it answered initialize. Box answers any request the agent was waiting on with this error. ...
+```
+
+Box discards a stdio server's stderr, so the server's own reason is not in Box's output. To read
+it:
+
+1. Run the server's command outside the box, in a terminal, with the same arguments.
+2. If the server works there, it most likely needs a grant in its sandbox, such as a file it reads.
+   Add the entry to `[mcp.<name>.filesystem]` or `[mcp.<name>.network]`. See
+   [filesystem](#filesystem) and [network](#network).
+3. Start a new run. Box starts the server again the next time the agent connects to it.
+
+A server that exits after the agent closes its input has finished normally, and is not a
+`B0404`.
 
 ### HTTP request and catalog errors
 

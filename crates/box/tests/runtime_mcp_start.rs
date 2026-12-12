@@ -1401,3 +1401,61 @@ while [ ! -e "$HOME/release" ]; do :; done
         "the approved retry must use its grammar permit: {records}"
     );
 }
+
+/// **A server that exits during `initialize`, in its real sandbox.** Each attempt's `initialize`
+/// gets an MCP error naming the server and its exit status, and the operator's stderr gets one
+/// `B0404` line for the run instead of one unnamed broker line per attempt.
+#[test]
+fn a_server_that_exits_during_initialize_is_explained_to_the_agent_and_once_to_the_operator() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let box_ = RuntimeMcpBox::new("mcp-exits-at-initialize");
+    let interpreter = std::path::Path::new("/bin/sh").canonicalize().unwrap();
+    box_.install_program(
+        "alpha-mcp",
+        &format!("#!{}\nIFS= read -r frame\nexit 3\n", interpreter.display()),
+    );
+    let alpha = Server::new("alpha", "alpha-mcp", "read", DiscoveryBehavior::Ready);
+    box_.write_workspace(&call_policy(&["alpha"]), &[alpha], BLOCKING_WORKLOAD);
+    let config = box_.operator_home().join("workspace/.strands-box/box.toml");
+    let mut value: toml::Value =
+        toml::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+    value["mcp"]["alpha"]["filesystem"]
+        .as_table_mut()
+        .unwrap()
+        .entry("read_file")
+        .or_insert_with(|| toml::Value::Array(Vec::new()))
+        .as_array_mut()
+        .unwrap()
+        .push(interpreter.display().to_string().into());
+    std::fs::write(config, toml::to_string(&value).unwrap()).unwrap();
+
+    let mut run = box_.spawn();
+    run.wait_for(box_.workload_path("workload.started"), BOX_STARTUP);
+    for attempt in ["first", "second"] {
+        let mut client = box_.open_client("alpha-mcp");
+        let (_, response) = client.initialize(json!(attempt), STARTUP);
+        assert_eq!(response["id"], attempt, "{response}");
+        let message = response["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains(r#"MCP server "alpha" exited with status 3 during startup"#),
+            "{response}"
+        );
+        let _ = client.wait(SHUTDOWN);
+    }
+    box_.release_workload();
+    let output = run.wait(SHUTDOWN);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(
+        stderr.matches("warning[B0404]").count(),
+        1,
+        "one operator line per server per run: {stderr}"
+    );
+    assert!(
+        stderr.contains(r#"MCP server "alpha" exited with status 3"#),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("B1101"), "{stderr}");
+}

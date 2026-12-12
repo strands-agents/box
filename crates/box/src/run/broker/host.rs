@@ -1744,10 +1744,11 @@ fn describe_peer(peer: Option<i32>) -> String {
         .unwrap_or_default()
 }
 
-/// Report one client's outcome.
+/// Report one client's outcome. A stopped MCP server was already reported, once per run.
 fn report_client_result(result: Result<io::Result<()>, JoinError>) {
     match result {
         Ok(Ok(())) => {}
+        Ok(Err(error)) if crate::run::broker::mcp::is_server_stop(&error) => {}
         Ok(Err(error)) => ::diagnostics::diag!(B1101, "broker rejected client: {error}"),
         Err(error) => ::diagnostics::diag!(B1102, "broker client task failed: {error}"),
     }
