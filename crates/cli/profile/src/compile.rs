@@ -384,12 +384,6 @@ pub fn compile(run: &Run<'_>) -> Result<Compiled, Error> {
     if !profile.agent.ingress.is_empty() {
         experimental_features.insert("ingress".into(), true.into());
     }
-    if !profile.secret_source.is_empty()
-        || names_secret_env(&egress)
-        || names_secret_env(&profile.mcp)
-    {
-        experimental_features.insert("secret-sources".into(), true.into());
-    }
     let mut upgrade_http: Vec<toml::Value> = Vec::new();
     for host in profile
         .tools
@@ -1645,17 +1639,6 @@ fn writable_root(path: &Path, profile: &Resolved, run: &Run<'_>) -> Option<&'sta
     .filter(|(root, _)| !root.as_os_str().is_empty())
     .find(|(root, _)| crate::lang::lies_under(path, root))
     .map(|(_, what)| what)
-}
-
-/// Whether a route or an MCP server of `entries` names its placeholder variable in `secret.env`,
-/// which Box Core reads only with the `secret-sources` switch.
-fn names_secret_env(entries: &toml::Table) -> bool {
-    entries.values().any(|entry| {
-        entry
-            .get("secret")
-            .and_then(|secret| secret.get("env"))
-            .is_some()
-    })
 }
 
 /// The permits that `access` gives on the project `workspace`, and the project configuration
