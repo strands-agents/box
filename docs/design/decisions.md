@@ -1027,8 +1027,10 @@ A gateway exchange identifier cannot substitute for it because one exchange can 
 The token uses the durable log offset and belongs to one opened engine; reload preserves it, but reopening requires new tokens.
 Callers must retain each token until its effect ends, and existing unlabeled events remain unchanged.
 One request can record several results under its token as its effect progresses. A Shell write
-records `descriptor_issued` when it opens and `completed` or `indeterminate` when it closes, so a
-rule about a write sees it while it is open and a budget counts it once it ends.
+that writes a file records `descriptor_issued` when it opens and `completed` or `indeterminate`
+when it closes, so a rule about a write sees it while it is open and a budget counts it once it
+ends. An append that writes nothing, a write to a device such as `/dev/null`, and a `<>` open in
+the Shell's own filesystem record only `descriptor_issued`.
 `durable_http_history_preserves_one_identifier_for_each_operation` pins request/result pairing, and
 `a_write_reports_its_descriptor_at_open_and_completed_on_close` pins a write's two results.
 

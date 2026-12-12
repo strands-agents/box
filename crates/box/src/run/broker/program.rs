@@ -203,11 +203,6 @@ impl Program {
         }
     }
 
-    /// Land the outcome of each write the Shell closed, for a Call that ended before it replied.
-    pub(crate) async fn settle(&self) {
-        self.kernel.settle().await;
-    }
-
     /// Send text the Shell captured to the stream it belongs to.
     async fn forward(stream: &mpsc::WeakSender<Bytes>, text: String) {
         if text.is_empty() {

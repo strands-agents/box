@@ -55,9 +55,11 @@ before changing persistence; code and tests own its current commit and recovery 
   `indeterminate`; the adapter drops a close outcome of `descriptor_issued`, so an append that wrote
   nothing records once. The Shell kernel waits for each closed writer to record before each
   decision it presents, including the start of a `python` or host program, before a Shell HTTP
-  request, and before a Call replies, even one cancelled or past its deadline. A path effect waits
-  before it resolves its path, never between resolve and guard, so another job's create cannot make
-  its resolution stale (`concurrent_background_touches_all_land`). The writers belong to the
+  request, and before a Call replies. A Call that is cancelled or passes its deadline replies without
+  waiting; the next Call's decisions still wait for its writes. A path effect
+  itself never waits, because a wait between its resolve and its guard lets another job's create
+  make the resolution stale (`concurrent_background_touches_all_land`); its command waited before it
+  started. The writers belong to the
   Program's filesystem, so a later Call's kernel also waits for a write an earlier Call's kernel
   closed. A `<>` open in the Shell's own filesystem is served upstream and records
   `descriptor_issued` only. See `tests/temporal_shell_write_outcomes_e2e.rs`;

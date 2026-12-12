@@ -43,6 +43,7 @@ impl EffectInterceptor for SlowRecorder {
                 .unwrap()
                 .push(Event::WriteDecided(path.clone()));
         }
+
         Ok(Box::new(SlowPermit {
             path,
             events: Arc::clone(&self.events),

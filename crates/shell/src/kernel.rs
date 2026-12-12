@@ -81,7 +81,7 @@ struct Resolved {
 pub struct ShellKernel {
     backend: Arc<Filesystem>,
     pub(crate) interceptor: Arc<dyn EffectInterceptor>,
-    /// Decides a path effect, after its admission waited for closed writes before resolving.
+    /// Decides a path effect without waiting, so no wait falls between its resolve and its guard.
     decider: Arc<dyn EffectInterceptor>,
     network: Option<Arc<dyn Network>>,
     pub(crate) commands: Commands,
@@ -160,14 +160,9 @@ impl ShellKernel {
         Ok(network)
     }
 
-    /// Decide a path effect without yielding to a writer between its resolve and its guard.
+    /// Decide a path effect without waiting for writers; its command waited before it started.
     async fn admit(&self, attempt: &EffectAttempt<'_>) -> io::Result<Permit> {
         self.decider.intercept(attempt).await.map(Permit::new)
-    }
-
-    /// Land each closed writer's outcome before a path admission resolves its first path.
-    async fn closed_recorded(&self) {
-        self.backend.writes.closed_recorded().await;
     }
 
     /// Resolve `path` per `follow`, keeping the identity an effect must still find. An empty
@@ -222,7 +217,6 @@ impl ShellKernel {
         follow: Follow,
         operation: FsOperation,
     ) -> io::Result<(Resolved, Permit)> {
-        self.closed_recorded().await;
         let resolved = self.resolve(proc, path, follow).await?;
         let permit = self
             .admit(&EffectAttempt::Filesystem {
@@ -534,16 +528,13 @@ impl Kernel for ShellKernel {
                 })
                 .await?;
             let opened = self.open_effect(proc, &resolved, flags).await;
-            let read_recorded = read_permit
+            read_permit
                 .record(match &opened {
                     Ok(_) => EffectResult::DescriptorIssued,
                     Err(error) => EffectResult::Failed(error.kind()),
                 })
-                .await;
-            // The writer is tracked and drained even when the read's record fails.
-            let fd = self.record_open(write_permit, opened).await;
-            read_recorded?;
-            return fd;
+                .await?;
+            return self.record_open(write_permit, opened).await;
         }
         let operation = if writes {
             write_operation
@@ -838,7 +829,6 @@ impl Kernel for ShellKernel {
     /// Both names are admitted together. The source is the link itself, and the destination's
     /// final component is the name replaced, so whether one is bound there is read unfollowed.
     async fn rename(&self, proc: &Process, from: &str, to: &str) -> io::Result<()> {
-        self.closed_recorded().await;
         let source = self.resolve(proc, from, Follow::No).await?;
         let target = self.resolve(proc, to, Follow::No).await?;
         let destination = {
@@ -874,7 +864,6 @@ impl Kernel for ShellKernel {
 
     /// Only `link` is a resolved identity; `target` is the text the link stores.
     async fn symlink(&self, proc: &Process, target: &str, link: &str) -> io::Result<()> {
-        self.closed_recorded().await;
         let at = self.resolve(proc, link, Follow::No).await?;
         let permit = self
             .admit(&EffectAttempt::FilesystemPair {

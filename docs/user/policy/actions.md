@@ -351,7 +351,8 @@ file, so a rule about a write to a path sees it before the write ends. When the 
 write records a second response: `completed` when every byte landed, or `indeterminate` when the
 write failed partway. A rule that counts content writes names
 `output.result: Box::FsResponseResult::"completed"`, so it counts each write once. Any `>`
-redirect records `completed`, even when it writes no bytes. An append that writes nothing, such as
+redirect onto a file records `completed`, even when it writes no bytes; a write to a device such as
+`/dev/null` records only its `descriptor_issued`. An append that writes nothing, such as
 the open by which `touch` creates a file, records only its `descriptor_issued`, and so does an open
 to read. A read-write open (`<>`) of a file outside every
 host folder records `descriptor_issued` too, and nothing when it closes. A time change from
