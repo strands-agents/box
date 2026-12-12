@@ -140,6 +140,14 @@ struct RecordingPermit {
 
 #[async_trait]
 impl EffectPermit for RecordingPermit {
+    fn record_opened(&mut self) -> io::Result<()> {
+        self.outcomes
+            .lock()
+            .unwrap()
+            .push((self.effect.clone(), EffectResult::DescriptorIssued));
+        Ok(())
+    }
+
     async fn record_outcome(self: Box<Self>, outcome: EffectOutcome) -> io::Result<()> {
         if let EffectOutcome::Kernel(result) = outcome {
             self.outcomes.lock().unwrap().push((self.effect, result));
@@ -486,9 +494,9 @@ fn denying_a_direct_api_read_fails_it_closed() {
     assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
 }
 
-/// An open reports a descriptor, never a completed transfer.
+/// A read open reports a descriptor; a write reports its descriptor at open and `completed` at close.
 #[test]
-fn an_open_reports_a_descriptor_not_a_transfer() {
+fn a_write_reports_its_descriptor_at_open_and_completed_on_close() {
     let outcomes = Arc::new(Mutex::new(Vec::new()));
     let interceptor = Arc::new(Recorder {
         attempted: Mutex::new(Vec::new()),
@@ -518,13 +526,26 @@ fn an_open_reports_a_descriptor_not_a_transfer() {
         !opens.is_empty(),
         "opens must report an outcome: {recorded:?}"
     );
-    for (effect, result) in opens {
+    for (effect, result) in opens
+        .iter()
+        .filter(|(effect, _)| effect.starts_with("read "))
+    {
         assert_eq!(
             *result,
             EffectResult::DescriptorIssued,
-            "{effect} must report DescriptorIssued, not a transfer"
+            "{effect}: {recorded:?}"
         );
     }
+    let writes: Vec<_> = recorded
+        .iter()
+        .filter(|(effect, _)| effect.starts_with("write("))
+        .map(|(_, result)| *result)
+        .collect();
+    assert_eq!(
+        writes,
+        [EffectResult::DescriptorIssued, EffectResult::Completed],
+        "a write records its descriptor at open and its outcome once at close: {recorded:?}"
+    );
 
     // A one-shot operation, by contrast, completes within its call.
     let one_shot = recorded
@@ -1040,6 +1061,10 @@ fn a_protected_source_cannot_be_swapped_after_identity_approval() {
 
     #[async_trait]
     impl EffectPermit for NoopPermit {
+        fn record_opened(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+
         async fn record_outcome(self: Box<Self>, _outcome: EffectOutcome) -> io::Result<()> {
             Ok(())
         }
@@ -1467,6 +1492,10 @@ struct GhostPermit {
 
 #[async_trait]
 impl EffectPermit for GhostPermit {
+    fn record_opened(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
     async fn record_outcome(self: Box<Self>, outcome: EffectOutcome) -> io::Result<()> {
         if let EffectOutcome::ShellCommand { reported_status } = outcome {
             let line = format!("#{} status {reported_status}", self.number);
@@ -1514,7 +1543,7 @@ fn ghosts(scripts: &[&str]) -> (Vec<strands_shell::Output>, Vec<String>) {
         let mut outputs = Vec::new();
         for script in scripts {
             outputs.push(shell.run(script).await);
-            kernel.settle();
+            kernel.settle().await;
         }
         outputs
     });

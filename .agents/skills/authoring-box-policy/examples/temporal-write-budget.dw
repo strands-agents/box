@@ -24,7 +24,7 @@ when temporal {
     exists (total: Long). (
         (count for (t: Timepoint). where (
             formerly within 60s (
-                Box::Action::"fs:write"::response{ input.path: _, input.operation: Box::FsWriteOperation::"write_content" } && tp(t)
+                Box::Action::"fs:write"::response{ input.path: _, input.operation: Box::FsWriteOperation::"write_content", output.result: Box::FsResponseResult::"completed" } && tp(t)
             )
         )) == total
         && total >= 6

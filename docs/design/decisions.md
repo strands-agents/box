@@ -1026,7 +1026,18 @@ Box owns request correlation because its callers know which admitted effect prod
 A gateway exchange identifier cannot substitute for it because one exchange can require several policy decisions.
 The token uses the durable log offset and belongs to one opened engine; reload preserves it, but reopening requires new tokens.
 Callers must retain each token until its effect ends, and existing unlabeled events remain unchanged.
+A Shell write is the one effect that records two results under its token. A write that writes a
+file records `descriptor_issued` when it opens and `completed` or `indeterminate` when it closes,
+so a rule about a write sees it while it is open and a budget counts it once it ends. An append
+that writes nothing, a write to a device such as `/dev/null`, and a `<>` open in the Shell's own
+filesystem record only `descriptor_issued`. Every other effect records one result.
 `durable_http_history_preserves_one_identifier_for_each_operation` pins request/result pairing.
+
+**Rejected.** Recording a Shell write only when it closes, because a rule about a write would not
+fire while its descriptor is still open.
+
+**Cost.** A rule that counts `fs:write::response` without `output.result`, or pairs a request with
+its response by `requestId`, sees a Shell write twice.
 
 <a id="history-is-durable-per-box-and-has-no-rewind"></a>
 <a id="box-batches-history-by-default-and-accepts-loss-before-a-completed-flush"></a>

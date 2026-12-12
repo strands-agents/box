@@ -682,7 +682,7 @@ when { context.input.path like "~/project/*" };
 /// The content writes completed in the last hour, as a temporal count.
 const COMPLETED_WRITES: &str = r#"(count for (t: Timepoint). where (
     formerly within 3600s (
-        Box::Action::"fs:write"::response{ input.path: _, input.operation: Box::FsWriteOperation::"write_content" } && tp(t)
+        Box::Action::"fs:write"::response{ input.path: _, input.operation: Box::FsWriteOperation::"write_content", output.result: Box::FsResponseResult::"completed" } && tp(t)
     )
 ))"#;
 

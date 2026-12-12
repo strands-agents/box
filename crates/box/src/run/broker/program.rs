@@ -195,7 +195,7 @@ impl Program {
             }
         }
         let output = self.shell.run(command).await;
-        self.kernel.settle();
+        self.kernel.settle().await;
         Self::forward(&self.stdout, output.stdout).await;
         Self::forward(&self.stderr, output.stderr).await;
         CallOutcome {
@@ -394,6 +394,91 @@ impl ProgramControl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Permits every effect, and records a content write's outcome only after a delay.
+    struct SlowRecorder {
+        recorded: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    struct SlowPermit {
+        path: Option<String>,
+        recorded: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl box_shell::EffectInterceptor for SlowRecorder {
+        async fn intercept(
+            &self,
+            effect: &box_shell::EffectAttempt<'_>,
+        ) -> io::Result<Box<dyn box_shell::EffectPermit>> {
+            let path = match effect {
+                box_shell::EffectAttempt::Filesystem {
+                    path,
+                    operation: box_shell::FsOperation::WriteContent { .. },
+                } => Some((*path).to_string()),
+                _ => None,
+            };
+            Ok(Box::new(SlowPermit {
+                path,
+                recorded: Arc::clone(&self.recorded),
+            }))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl box_shell::EffectPermit for SlowPermit {
+        fn record_opened(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+
+        async fn record_outcome(
+            self: Box<Self>,
+            _outcome: box_shell::EffectOutcome,
+        ) -> io::Result<()> {
+            if let Some(path) = self.path {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                self.recorded.lock().unwrap().push(path);
+            }
+            Ok(())
+        }
+
+        fn mark_indeterminate(self: Box<Self>) {}
+    }
+
+    /// A Call replies only after each write it closed has recorded its outcome, so the next Call's
+    /// decisions see it.
+    #[test]
+    fn a_call_returns_after_its_closed_writes_record() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&runtime, async {
+            let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let filesystem = Arc::new(
+                box_shell::Filesystem::serving(
+                    super::super::shell::shell_filesystem().unwrap(),
+                    &[],
+                )
+                .unwrap(),
+            );
+            let kernel = Arc::new(box_shell::ShellKernel::over(
+                filesystem,
+                Arc::new(SlowRecorder {
+                    recorded: Arc::clone(&recorded),
+                }),
+            ));
+            let shell = strands_shell::Shell::with_kernel(
+                Arc::clone(&kernel) as Arc<dyn strands_shell::os::Kernel>
+            );
+            let hosted = super::super::shell::HostedShell { shell, kernel };
+            let (mut program, _output, _control) = Program::adopt(hosted, None, 1024).unwrap();
+            let outcome = program.call("printf x > /tmp/a").await;
+            assert_eq!(outcome.status, 0);
+            assert_eq!(*recorded.lock().unwrap(), vec!["/tmp/a".to_string()]);
+        });
+    }
 
     /// A large backlog reaches the Shell in frames no larger than one chunk.
     #[test]
