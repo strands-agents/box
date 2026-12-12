@@ -28,6 +28,9 @@ pub(crate) struct Limits {
     /// The most memory, in bytes, the box's workload may use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     memory: Option<MemoryBytes>,
+    /// Where Linux starts slowing the workload to reclaim memory, as a share of `memory`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    memory_soft: Option<SoftPercent>,
     /// The most CPU time the box's workload may use, in CPUs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cpu: Option<CpuMillis>,
@@ -43,16 +46,24 @@ impl Limits {
         self.has_resource_limits().then(|| ResourceLimits {
             processes: self.processes,
             memory: self.memory.map(|memory| memory.0),
+            memory_soft: self
+                .memory_soft
+                .map_or(DEFAULT_MEMORY_SOFT_PERCENT, |soft| soft.0),
             cpu: self.cpu.map(|cpu| cpu.0),
         })
     }
 
     pub(super) fn has_resource_limits(&self) -> bool {
-        self.processes.is_some() || self.memory.is_some() || self.cpu.is_some()
+        self.processes.is_some()
+            || self.memory.is_some()
+            || self.memory_soft.is_some()
+            || self.cpu.is_some()
     }
 
-    /// Refuse a resource cap on a platform that cannot enforce one.
+    /// Refuse a soft memory limit without a memory cap, and a resource cap on a platform that
+    /// cannot enforce one.
     pub(super) fn validate_platform(&self) -> Result<(), crate::error::ConfigError> {
+        refuse_soft_without_memory(self)?;
         refuse_off_linux(self, cfg!(target_os = "linux"))
     }
 }
@@ -62,6 +73,8 @@ impl Limits {
 pub(crate) struct ResourceLimits {
     pub(crate) processes: Option<NonZeroU64>,
     pub(crate) memory: Option<NonZeroU64>,
+    /// The soft memory limit as a percent of `memory`, from 1 to 100; 100 slows nothing early.
+    pub(crate) memory_soft: u8,
     /// Thousandths of a CPU.
     pub(crate) cpu: Option<NonZeroU64>,
 }
@@ -88,9 +101,13 @@ impl ResourceLimits {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn summary(&self) -> String {
         let processes = self.processes.map(|count| format!("processes {count}"));
-        let memory = self
-            .memory
-            .map(|bytes| format!("memory {}", format_bytes(bytes.get())));
+        let memory = self.memory.map(|bytes| {
+            format!(
+                "memory {} (soft {}%)",
+                format_bytes(bytes.get()),
+                self.memory_soft
+            )
+        });
         let cpu = self
             .cpu
             .map(|millis| format!("cpu {}", format_cpu(millis.get())));
@@ -102,12 +119,52 @@ impl ResourceLimits {
     }
 }
 
+fn refuse_soft_without_memory(limits: &Limits) -> Result<(), crate::error::ConfigError> {
+    if limits.memory_soft.is_some() && limits.memory.is_none() {
+        return Err(crate::error::ConfigError::Contract {
+            reason: "limits.memory_soft is a share of limits.memory; set limits.memory, or remove \
+                     limits.memory_soft"
+                .to_string(),
+        });
+    }
+    Ok(())
+}
+
 fn refuse_off_linux(limits: &Limits, linux: bool) -> Result<(), crate::error::ConfigError> {
     match limits.resources() {
         Some(resources) if !linux => Err(crate::error::ConfigError::ResourceLimitsUnsupported {
             keys: resources.keys(),
         }),
         _ => Ok(()),
+    }
+}
+
+/// The soft memory limit, as a percent of `limits.memory`, when `limits.memory_soft` is unset.
+pub(crate) const DEFAULT_MEMORY_SOFT_PERCENT: u8 = 90;
+
+/// A soft memory limit as a percent of the memory cap, written as a string such as `"80%"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SoftPercent(u8);
+
+const SOFT_EXPECTED: &str =
+    "limits.memory_soft must be a percent of limits.memory from 1% to 100%, such as \"80%\"";
+
+impl Serialize for SoftPercent {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&format!("{}%", self.0))
+    }
+}
+
+impl<'de> Deserialize<'de> for SoftPercent {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text =
+            String::deserialize(deserializer).map_err(|_| D::Error::custom(SOFT_EXPECTED))?;
+        text.strip_suffix('%')
+            .filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|digits| digits.parse::<u8>().ok())
+            .filter(|percent| (1..=100).contains(percent))
+            .map(Self)
+            .ok_or_else(|| D::Error::custom(SOFT_EXPECTED))
     }
 }
 
@@ -481,6 +538,47 @@ mod tests {
     }
 
     #[test]
+    fn a_soft_memory_limit_is_a_percent_of_the_memory_cap_and_defaults_to_90() {
+        let parse = |text: &str| toml::from_str::<Limits>(text);
+        let default = parse("memory = \"1G\"\n").unwrap();
+        assert_eq!(default.resources().unwrap().memory_soft, 90);
+        for (value, percent) in [("\"1%\"", 1), ("\"80%\"", 80), ("\"100%\"", 100)] {
+            let limits = parse(&format!("memory = \"1G\"\nmemory_soft = {value}\n")).unwrap();
+            let resources = limits.resources().unwrap();
+            assert_eq!(resources.memory_soft, percent, "{value}");
+            assert_eq!(resources.summary(), format!("memory 1G (soft {percent}%)"));
+            let stored = toml::to_string(&limits).unwrap();
+            assert_eq!(parse(&stored).unwrap(), limits, "{stored}");
+        }
+        for value in [
+            "\"0%\"",
+            "\"101%\"",
+            "\"80\"",
+            "80",
+            "0.8",
+            "\"80.5%\"",
+            "\"-5%\"",
+            "\"%\"",
+            "\" 80%\"",
+        ] {
+            let error = parse(&format!("memory = \"1G\"\nmemory_soft = {value}\n"))
+                .expect_err(value)
+                .to_string();
+            assert!(
+                error.contains("limits.memory_soft must be a percent"),
+                "{value}: {error}"
+            );
+        }
+        // A soft limit is a share of the memory cap, so it needs one.
+        let alone = parse("memory_soft = \"80%\"\n").unwrap();
+        let refusal = alone
+            .validate_platform()
+            .expect_err("no memory cap")
+            .to_string();
+        assert!(refusal.contains("set limits.memory"), "{refusal}");
+    }
+
+    #[test]
     fn unknown_limit_names_are_refused() {
         for text in [
             "timeout = 60",
@@ -540,12 +638,12 @@ mod tests {
     #[test]
     fn memory_accepts_bytes_or_a_power_of_1024_unit_and_stores_bytes() {
         for (value, bytes, summary) in [
-            ("1048576", 1_048_576, "memory 1M"),
-            ("\"512M\"", 512 << 20, "memory 512M"),
-            ("\"8G\"", 8 << 30, "memory 8G"),
-            ("\"1T\"", 1 << 40, "memory 1T"),
-            ("\"3K\"", 3 << 10, "memory 3K"),
-            ("1000", 1000, "memory 1000 bytes"),
+            ("1048576", 1_048_576, "memory 1M (soft 90%)"),
+            ("\"512M\"", 512 << 20, "memory 512M (soft 90%)"),
+            ("\"8G\"", 8 << 30, "memory 8G (soft 90%)"),
+            ("\"1T\"", 1 << 40, "memory 1T (soft 90%)"),
+            ("\"3K\"", 3 << 10, "memory 3K (soft 90%)"),
+            ("1000", 1000, "memory 1000 bytes (soft 90%)"),
         ] {
             let limits: Limits = toml::from_str(&format!("memory = {value}\n")).unwrap();
             let resources = limits.resources().unwrap();

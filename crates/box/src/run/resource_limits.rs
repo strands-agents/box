@@ -6,7 +6,7 @@
 //! | `memory.max` | `limits.memory` |
 //! | `memory.swap.max = 0` | Box, whenever `limits.memory` is set |
 //! | `memory.oom.group = 1` | Box, whenever `limits.memory` is set |
-//! | `memory.high` | Box, at nine tenths of `limits.memory` |
+//! | `memory.high` | `limits.memory_soft` of `limits.memory`, 90% unless set; `max` at 100% |
 //! | `cpu.max` | `limits.cpu`, per 100 ms period |
 
 use std::fs::File;
@@ -20,9 +20,6 @@ use crate::record::config::limits::ResourceLimits;
 
 /// The `cpu.max` period, in microseconds: 100 ms, the kernel's default.
 const CPU_PERIOD_MICROS: u64 = 100_000;
-
-/// The soft memory limit as a share of `limits.memory`, as tenths.
-const MEMORY_HIGH_TENTHS: u64 = 9;
 
 /// Where Box looks for the cgroup v2 hierarchy.
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
@@ -152,7 +149,12 @@ impl WorkloadCgroup {
                 result => result?,
             }
             self.write("memory.max", &memory.to_string())?;
-            self.write("memory.high", &memory_high(memory.get()).to_string())?;
+            let high = if self.limits.memory_soft >= 100 {
+                "max".to_string()
+            } else {
+                memory_high(memory.get(), self.limits.memory_soft).to_string()
+            };
+            self.write("memory.high", &high)?;
             self.write("memory.oom.group", "1")?;
         }
         if let Some(cpu) = self.limits.cpu {
@@ -232,9 +234,10 @@ impl WorkloadCgroup {
             if throttled > 0 {
                 ::diagnostics::diag!(
                     B1007,
-                    "the workload ran near its memory limit ({}), so Linux slowed it to reclaim \
-                     memory {throttled} {} before the limit; a slow run may be this, and raising \
-                     `limits.memory` gives it room",
+                    "the workload passed its soft memory limit ({}% of {}), so Linux slowed it to \
+                     reclaim memory {throttled} {} before the limit; a slow run may be this. \
+                     Raise `limits.memory`, or `limits.memory_soft` to slow it later",
+                    self.limits.memory_soft,
                     crate::record::config::limits::format_bytes(memory.get()),
                     if throttled == 1 { "time" } else { "times" }
                 );
@@ -552,7 +555,9 @@ fn within_launcher_limit(knob: &str, value: &str, limits: &ResourceLimits) -> Wi
     };
     let ours = match knob {
         "memory.max" => limits.memory.map(NonZeroU64::get),
-        "memory.high" => limits.memory.map(|memory| memory_high(memory.get())),
+        "memory.high" => limits
+            .memory
+            .map(|memory| memory_high(memory.get(), limits.memory_soft)),
         // Box writes `memory.swap.max = 0` whenever it caps memory.
         "memory.swap.max" => limits.memory.map(|_| 0),
         "pids.max" => limits.processes.map(NonZeroU64::get),
@@ -582,9 +587,9 @@ fn within_launcher_limit(knob: &str, value: &str, limits: &ResourceLimits) -> Wi
     }
 }
 
-/// The soft memory limit Box writes for a hard limit of `memory` bytes.
-fn memory_high(memory: u64) -> u64 {
-    memory / 10 * MEMORY_HIGH_TENTHS
+/// The soft memory limit, in bytes, at `percent` of a hard limit of `memory` bytes.
+fn memory_high(memory: u64, percent: u8) -> u64 {
+    u64::try_from(u128::from(memory) * u128::from(percent.min(100)) / 100).unwrap_or(memory)
 }
 
 /// The `cpu.max` quota, in microseconds per period, for `millis` thousandths of a CPU.
@@ -655,6 +660,7 @@ mod tests {
         ResourceLimits {
             processes: processes.and_then(NonZeroU64::new),
             memory: memory.and_then(NonZeroU64::new),
+            memory_soft: crate::record::config::limits::DEFAULT_MEMORY_SOFT_PERCENT,
             cpu: None,
         }
     }
@@ -947,7 +953,10 @@ mod tests {
 
     #[test]
     fn the_soft_memory_limit_and_cpu_quota_follow_the_caps() {
-        assert_eq!(memory_high(10 << 30), 9 * (1 << 30));
+        assert_eq!(memory_high(10 << 30, 90), 9 * (1 << 30));
+        assert_eq!(memory_high(10 << 30, 80), 8 * (1 << 30));
+        assert_eq!(memory_high(10 << 30, 100), 10 << 30);
+        assert_eq!(memory_high(u64::MAX, 100), u64::MAX);
         assert_eq!(cpu_quota(500), 50_000);
         assert_eq!(cpu_quota(2000), 200_000);
         assert_eq!(cpu_quota(10), 1_000);

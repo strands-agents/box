@@ -224,7 +224,7 @@ fn a_fork_bomb_stops_at_the_process_limit_and_the_trusted_process_keeps_working(
         .expect("a finite soft memory limit");
     assert!(
         (1_073_741_824 / 10 * 9 - 65_536..=1_073_741_824 / 10 * 9).contains(&high),
-        "the soft memory limit is nine tenths of the cap, rounded to a page: {high}"
+        "the soft memory limit defaults to 90% of the cap, rounded to a page: {high}"
     );
     let leaf = knob("cgroup.procs");
     assert!(
@@ -359,6 +359,50 @@ fn the_workload_ends_at_its_memory_limit_and_box_says_so() {
             && text.contains("raise `limits.memory`"),
         "Box says the workload reached its memory limit: {text}"
     );
+}
+
+/// `limits.memory_soft` moves the soft limit: a workload past it but under the cap is slowed, not
+/// ended, and Box names the soft limit it passed.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_workload_past_its_soft_memory_limit_is_slowed_and_box_says_so() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let Some(launcher) = delegated_launcher() else {
+        println!(
+            "skipping: this host has no delegated cgroup v2 subtree and `systemd-run --user \
+             --scope` does not give one, so a memory limit cannot be enforced here"
+        );
+        return;
+    };
+    let configured = unlimited("cap-memory-soft");
+    // 140 MiB passes a soft limit of 128 MiB by a little, so the slowdown stays short, and stays
+    // well under the 256 MiB cap.
+    let inner = limited_run(
+        &configured,
+        "memory = \"256M\"\nmemory_soft = \"50%\"\n",
+        &["memory", "140"],
+    );
+    let output = launched(&launcher, &inner)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run Box");
+    let text = stderr(&output);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("TOOK_ALL=140"),
+        "a workload under its cap finishes: {stdout} {text}"
+    );
+    assert!(
+        text.contains("note[B0216]") && text.contains("memory 256M (soft 50%)"),
+        "startup discloses the soft limit: {text}"
+    );
+    assert!(
+        text.contains("warning[B1007]") && text.contains("soft memory limit (50% of 256M)"),
+        "Box says the workload passed its soft memory limit: {text}"
+    );
+    assert!(!text.contains("B1004"), "nothing was killed: {text}");
 }
 
 /// A limit this host cannot enforce refuses the run before the workload starts.

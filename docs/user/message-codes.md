@@ -245,7 +245,7 @@ These apply only when native filesystem policy is on. See
 | `B1004` | error | Linux's out-of-memory killer ended workload processes. The text says whether the workload reached `limits.memory` or the host or a cgroup above the box ran short of memory. | When the workload reached `limits.memory`, raise it if the work needs more memory, or find what in the workload ran away. Otherwise free memory on the host, or raise the limit of the cgroup above the box. |
 | `B1005` | warning | The workload reached `limits.processes`, so some of its process or thread starts failed. | Raise `limits.processes` if the work needs more processes, or find what in the workload kept starting them. |
 | `B1006` | warning | The workload reached `limits.cpu`, so Linux paused it for part of each period. | Raise `limits.cpu` if the work needs more CPU time, or find what in the workload is busy. |
-| `B1007` | warning | The workload ran near `limits.memory`, so Linux slowed it to reclaim memory before the limit. | Raise `limits.memory` if the run was slow, or find what in the workload holds memory. |
+| `B1007` | warning | The workload passed its soft memory limit, `limits.memory_soft` of `limits.memory`, so Linux slowed it to reclaim memory before the limit. | Raise `limits.memory` or `limits.memory_soft` if the run was slow, or find what in the workload holds memory. |
 
 <a id="b11"></a>
 
