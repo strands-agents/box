@@ -507,8 +507,8 @@ Box discards a stdio server's stderr, so the server's own reason is not in Box's
 it:
 
 1. Run the server's command outside the box, in a terminal, with the same arguments.
-2. If the server works there, it most likely needs a grant in its sandbox, such as a file it reads.
-   Add the entry to `[mcp.<name>.filesystem]` or `[mcp.<name>.network]`. See
+2. If the server works there, it most likely needs something its sandbox does not give it. Add a
+   file it reads to `[mcp.<name>.filesystem]`, or permit a connection it makes in policy. See
    [filesystem](#filesystem) and [network](#network).
 3. Start a new run. Box starts the server again the next time the agent connects to it.
 

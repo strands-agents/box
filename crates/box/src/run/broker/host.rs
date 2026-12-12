@@ -1744,7 +1744,7 @@ fn describe_peer(peer: Option<i32>) -> String {
         .unwrap_or_default()
 }
 
-/// Report one client's outcome. A stopped MCP server was already reported, once per run.
+/// Report one client's outcome, except a stopped MCP server, which its exchange reported.
 fn report_client_result(result: Result<io::Result<()>, JoinError>) {
     match result {
         Ok(Ok(())) => {}

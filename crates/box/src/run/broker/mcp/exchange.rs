@@ -405,12 +405,6 @@ async fn run_mcp_program(
 
     let result = match result {
         Err(error) => {
-            // A client that closed its input let the server go, so that stop is no failure.
-            let stopped = if client_input_closed {
-                None
-            } else {
-                server_stop(&mut running, &error).await
-            };
             let mut exchange = Exchange {
                 running: &mut running,
                 registry: &registry,
@@ -418,6 +412,15 @@ async fn run_mcp_program(
                 program,
                 connection: &mut connection,
             };
+            // A client that closed its input let the server go, so that stop is no failure.
+            let stopped = if client_input_closed {
+                None
+            } else {
+                server_stop(exchange.running, &error).await
+            };
+            if stopped.is_some() {
+                forward_remaining_output(&mut server_output, &mut exchange).await;
+            }
             fail_pending_lists(&mut exchange).await;
             match stopped {
                 Some(stop) => Err(answer_stopped_server(
@@ -598,6 +601,19 @@ async fn fail_pending_lists(exchange: &mut Exchange<'_>) {
     }
 }
 
+/// Forward the replies a stopped server wrote before it went away, until its output ends.
+async fn forward_remaining_output(
+    server_output: &mut tokio::sync::mpsc::Receiver<io::Result<Vec<u8>>>,
+    exchange: &mut Exchange<'_>,
+) {
+    let deadline = tokio::time::Instant::now() + SERVER_EXIT_GRACE;
+    while let Ok(Some(Ok(frame))) = tokio::time::timeout_at(deadline, server_output.recv()).await {
+        if forward_server_frame(&frame, exchange).await.is_err() {
+            return;
+        }
+    }
+}
+
 /// How long a server whose output ended has to exit before Box reports it without a status.
 const SERVER_EXIT_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
 
@@ -689,15 +705,15 @@ async fn answer_stopped_server(
     let exit = describe_stop(&stop);
     let message = format!(
         "MCP server \"{server}\" {exit} {when}. Box reported it to the operator as B0404; \
-         the server's command or its grants in [mcp.{server}] may need a change"
+         the server's command, its grants in [mcp.{server}], or policy may need a change"
     );
     if exchange.registry.first_stop(&server) {
         ::diagnostics::diag!(
             B0404,
             "MCP server \"{server}\" {exit} {when}. Box answers any request the agent was waiting on \
              with this error. Box discards a server's stderr, so run its command outside the box to \
-             read why, then grant what it needs in [mcp.{server}]. Box reports this server once \
-             per run"
+             read why, then grant what it needs in [mcp.{server}] or in policy. Box reports this \
+             server once per run"
         );
     }
     let stopped = io::Error::other(McpServerStopped {
@@ -4077,6 +4093,52 @@ done"#
             let message =
                 startup_stop_message("exec 0<&-; exec sleep 5", Duration::from_millis(200)).await;
             assert!(message.contains("stopped reading its input"), "{message}");
+        }));
+    }
+
+    /// **A reply the server wrote before it stopped still reaches the agent.** Only the requests
+    /// it left unanswered get the stopped-server error.
+    #[test]
+    fn a_reply_written_before_the_server_stops_is_forwarded() {
+        let (runtime, local) = local_runtime();
+        runtime.block_on(local.run_until(async {
+            let fixture = fixture(PERMIT_ALL_MCP);
+            // On ping 2 the server stops reading, answers 2 a little later, and exits.
+            let script = format!(
+                r#"while IFS= read -r frame; do
+case "$frame" in
+  *'"method":"initialize"'*) printf '%s\n' '{INITIALIZE_REPLY}' ;;
+  *'"method":"ping"'*) exec 0<&-; sleep 0.2; printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{}}}}'; exit 5 ;;
+esac
+done"#
+            );
+            let (mut program, mut output) = exchange(shell_server(&script), &fixture).await;
+            initialize(&program, &mut output).await;
+            send(
+                &program,
+                json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}),
+            )
+            .await;
+            // Request 3 reaches a server that no longer reads, before it answers 2.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            send(
+                &program,
+                json!({"jsonrpc": "2.0", "id": 3, "method": "ping"}),
+            )
+            .await;
+
+            let result = tokio::time::timeout(TEST_WAIT_TIMEOUT, program.join())
+                .await
+                .expect("the exchange ends after its server stops");
+            assert!(is_server_stop(&result.expect_err("the exchange fails")));
+            let frames = remaining_outputs(&mut output);
+            let answers = |id: i64| -> Vec<&Value> {
+                frames.iter().filter(|frame| frame["id"] == id).collect()
+            };
+            assert_eq!(answers(2).len(), 1, "{frames:?}");
+            assert!(answers(2)[0].get("result").is_some(), "{frames:?}");
+            assert_eq!(answers(3).len(), 1, "{frames:?}");
+            assert_eq!(answers(3)[0]["error"]["code"], SERVER_STOPPED_CODE, "{frames:?}");
         }));
     }
 
