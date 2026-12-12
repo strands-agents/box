@@ -2734,9 +2734,14 @@ namespace Box {
                 }),
                 serde_json::json!({
                     "repoName": {"typeChoice0": "a/b"},
-                    "since": {"typeChoice0": "2025-01-01T00:00:00Z"},
-                    "at": {"typeChoice0": "2025-01-01", "typeChoice1": "2025-01-01"},
-                    "host": {"typeChoice0": "10.0.0.1"}
+                    "since": {"typeChoice0": {
+                        "__extn": {"fn": "datetime", "arg": "2025-01-01T00:00:00Z"}
+                    }},
+                    "at": {
+                        "typeChoice0": {"__extn": {"fn": "datetime", "arg": "2025-01-01"}},
+                        "typeChoice1": "2025-01-01"
+                    },
+                    "host": {"typeChoice0": {"__extn": {"fn": "ip", "arg": "10.0.0.1"}}}
                 }),
             ),
             (

@@ -1,10 +1,11 @@
-//! MCP arguments projected onto declared fields and placed in their union members.
+//! MCP arguments projected onto declared fields, placed in their union members, and typed.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use cedar_policy::EntityUid;
-use serde_json::{Map, Value};
+use chrono::{DateTime, NaiveDateTime, SecondsFormat, Utc};
+use serde_json::{Map, Value, json};
 
 use crate::error::PolicyError;
 
@@ -184,6 +185,14 @@ impl ResolvedInputs {
                     .map(Value::Array),
                 None => Ok(value.clone()),
             },
+            (_, Value::String(text)) if let Some(name) = extension_name(ty) => {
+                extension_value(name, text).ok_or_else(|| {
+                    PolicyError::Schema(format!(
+                        "invalid MCP tool arguments: {} is not a {name}",
+                        shown(value)
+                    ))
+                })
+            }
             _ => Ok(value.clone()),
         }
     }
@@ -198,12 +207,8 @@ impl ResolvedInputs {
                 Some(value.clone())
             }
             ("Long", Value::Number(number)) if number.is_i64() => Some(value.clone()),
-            ("Extension", Value::String(text)) => {
-                let name = ty.get("name").and_then(Value::as_str)?;
-                extension_accepts(name, text).then(|| value.clone())
-            }
-            (name, Value::String(text)) if EXTENSION_TYPES.contains(&name) => {
-                extension_accepts(name, text).then(|| value.clone())
+            (_, Value::String(text)) if let Some(name) = extension_name(ty) => {
+                extension_value(name, text)
             }
             ("Set", Value::Array(items)) => {
                 let element = ty.get("element")?;
@@ -369,6 +374,118 @@ fn shown(value: &Value) -> String {
     }
 }
 
+/// The Cedar extension type that `ty` names, in either of the forms a resolved schema writes it.
+fn extension_name(ty: &Value) -> Option<&str> {
+    let name = match ty.get("type").and_then(Value::as_str)? {
+        "Extension" => ty.get("name").and_then(Value::as_str)?,
+        name => name,
+    };
+    EXTENSION_TYPES.contains(&name).then_some(name)
+}
+
+/// The constructor Cedar names the extension type `name` by.
+fn extension_constructor(name: &str) -> &str {
+    if name == "ipaddr" { "ip" } else { name }
+}
+
+/// `text` as Cedar's JSON escape for a value of the extension type `name`, with a `datetime` or
+/// `duration` spelling Cedar rejects rewritten first, or `None` when it spells no such value.
+fn extension_value(name: &str, text: &str) -> Option<Value> {
+    let arg = if extension_accepts(name, text) {
+        text.to_string()
+    } else {
+        let rewritten = match name {
+            "datetime" => cedar_datetime(text)?,
+            "duration" => cedar_duration(text)?,
+            _ => return None,
+        };
+        extension_accepts(name, &rewritten).then_some(rewritten)?
+    };
+    Some(json!({"__extn": {"fn": extension_constructor(name), "arg": arg}}))
+}
+
+/// An RFC 3339 or offset-free (UTC) date-time in a spelling Cedar's `datetime` accepts, cut to
+/// the millisecond Cedar resolves.
+fn cedar_datetime(text: &str) -> Option<String> {
+    let at = DateTime::parse_from_rfc3339(text)
+        .ok()
+        .or_else(|| DateTime::parse_from_str(text, "%Y-%m-%dT%H:%M:%S%.f%z").ok());
+    if let Some(at) = at {
+        if at.offset().local_minus_utc() == 0 {
+            return Some(
+                at.with_timezone(&Utc)
+                    .to_rfc3339_opts(SecondsFormat::Millis, true),
+            );
+        }
+        return Some(at.format("%Y-%m-%dT%H:%M:%S%.3f%z").to_string());
+    }
+    let naive = NaiveDateTime::parse_from_str(text, "%Y-%m-%dT%H:%M:%S%.f").ok()?;
+    Some(naive.and_utc().to_rfc3339_opts(SecondsFormat::Millis, true))
+}
+
+/// An ISO 8601 duration in Cedar's `duration` spelling, with a year as 365 days and a month as 30,
+/// since Cedar's durations are fixed lengths.
+fn cedar_duration(text: &str) -> Option<String> {
+    if has_count_past_u32(text) {
+        return None;
+    }
+    // `iso8601::duration` ignores text after a duration, so a spelling must be read to its end.
+    let (rest, duration) = iso8601::parsers::parse_duration(text.as_bytes()).ok()?;
+    if !rest.is_empty() {
+        return None;
+    }
+    let (days, parts) = match duration {
+        iso8601::Duration::YMDHMS {
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            second,
+            millisecond,
+        } => (
+            u64::from(year) * 365 + u64::from(month) * 30 + u64::from(day),
+            [
+                (hour, "h"),
+                (minute, "m"),
+                (second, "s"),
+                (millisecond, "ms"),
+            ],
+        ),
+        iso8601::Duration::Weeks(weeks) => (u64::from(weeks) * 7, [(0, "h"); 4]),
+    };
+    let spelled: String = std::iter::once((days, "d"))
+        .chain(
+            parts
+                .into_iter()
+                .map(|(count, unit)| (u64::from(count), unit)),
+        )
+        .filter(|(count, _)| *count != 0)
+        .map(|(count, unit)| format!("{count}{unit}"))
+        .collect();
+    Some(if spelled.is_empty() {
+        "0ms".to_string()
+    } else {
+        spelled
+    })
+}
+
+/// Whether a whole number in `text` is too large for the `u32` that `iso8601` parses it into and
+/// panics past, ignoring the fraction after a `.` or `,`, which it truncates instead.
+fn has_count_past_u32(text: &str) -> bool {
+    text.split(['.', ','])
+        .enumerate()
+        .flat_map(|(index, part)| {
+            let counted = if index == 0 {
+                part
+            } else {
+                part.trim_start_matches(|character: char| character.is_ascii_digit())
+            };
+            counted.split(|character: char| !character.is_ascii_digit())
+        })
+        .any(|digits| !digits.is_empty() && digits.parse::<u32>().is_err())
+}
+
 /// Whether Cedar's constructor for the extension type `name` accepts `text`.
 fn extension_accepts(name: &str, text: &str) -> bool {
     if !EXTENSION_TYPES.contains(&name)
@@ -378,7 +495,7 @@ fn extension_accepts(name: &str, text: &str) -> bool {
     {
         return false;
     }
-    let constructor = if name == "ipaddr" { "ip" } else { name };
+    let constructor = extension_constructor(name);
     let Ok(expression) = format!("{constructor}(\"{text}\")").parse::<cedar_policy::Expression>()
     else {
         return false;
@@ -396,4 +513,87 @@ fn extension_accepts(name: &str, text: &str) -> bool {
         return false;
     };
     cedar_policy::eval_expression(&request, &cedar_policy::Entities::empty(), &expression).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn arg(name: &str, text: &str) -> Option<String> {
+        let value = extension_value(name, text)?;
+        Some(value.pointer("/__extn/arg")?.as_str()?.to_string())
+    }
+
+    #[test]
+    fn a_datetime_cedar_rejects_is_rewritten_to_the_instant_it_names() {
+        for (text, cedar) in [
+            ("2023-06-01T00:00:00Z", "2023-06-01T00:00:00Z"),
+            ("2023-06-01T00:00:00+00:00", "2023-06-01T00:00:00.000Z"),
+            ("2023-06-01T00:00:00.123456Z", "2023-06-01T00:00:00.123Z"),
+            ("2023-06-01T00:00:00", "2023-06-01T00:00:00.000Z"),
+            ("2023-06-01t00:00:00z", "2023-06-01T00:00:00.000Z"),
+            ("2023-06-01T02:30:00+02:30", "2023-06-01T02:30:00.000+0230"),
+            ("2023-06-01T00:00:00.5-0100", "2023-06-01T00:00:00.500-0100"),
+            ("2023-06-01", "2023-06-01"),
+        ] {
+            assert_eq!(arg("datetime", text).as_deref(), Some(cedar), "{text}");
+        }
+        for text in [
+            "yesterday",
+            "2023-13-01",
+            "2023-06-01T25:00:00Z",
+            "2023-06-01T00:00:00Z trailing",
+            "2023-06-01 00:00:00",
+            "2023-6-1",
+            "2023-12-31T23:59:60Z",
+        ] {
+            assert_eq!(arg("datetime", text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn an_iso_8601_duration_is_rewritten_to_cedar_units() {
+        for (text, cedar) in [
+            ("1h30m", "1h30m"),
+            ("PT1H", "1h"),
+            ("PT1H30M", "1h30m"),
+            ("PT0.5S", "500ms"),
+            ("P1DT2H", "1d2h"),
+            ("P2W", "14d"),
+            ("P1Y2M", "425d"),
+            ("PT0S", "0ms"),
+        ] {
+            assert_eq!(arg("duration", text).as_deref(), Some(cedar), "{text}");
+        }
+        assert_eq!(
+            arg("duration", "PT1.123456789012S").as_deref(),
+            Some("1s123ms"),
+            "a long fraction is cut, not counted"
+        );
+        for text in [
+            "an hour",
+            "PT1Hx",
+            "-PT1H",
+            "P",
+            "P99999999999D",
+            "PT4294967296M",
+            "P4294967296W",
+            "P999999999Y",
+        ] {
+            assert_eq!(arg("duration", text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_typed_value_carries_cedar_constructor_name() {
+        assert_eq!(
+            extension_value("ipaddr", "10.0.0.1"),
+            Some(json!({"__extn": {"fn": "ip", "arg": "10.0.0.1"}}))
+        );
+        assert_eq!(
+            extension_value("decimal", "1.5"),
+            Some(json!({"__extn": {"fn": "decimal", "arg": "1.5"}}))
+        );
+        assert_eq!(extension_value("ipaddr", "010.0.0.1"), None);
+    }
 }

@@ -159,6 +159,17 @@ per-tool actions and their argument types:
 arguments of each tool. A JSON `integer` or `number` is a `Long`, and an `enum` is its base type.
 A `type` list of one type and `null` is that type.
 
+A string with `format: date-time` is a `datetime`, and one with `format: duration` is a `duration`,
+so a rule compares it with `datetime("…")` or `duration("…")`, as in
+`context.input.since < datetime("2024-01-01")`. Box reads an RFC 3339 date or date-time, including
+an offset such as `+00:00`, more than three fractional digits, or no offset, which it reads as UTC.
+A leap second (`:60`) is not read. Box reads an ISO 8601 duration such as `PT1H30M` or `P2W`, and
+counts a year as 365 days and a month as 30. Both drop digits past the millisecond, so
+`2024-01-01T00:00:00.0001Z` reads as `datetime("2024-01-01")`: compare with `<` or `>=` at a
+boundary. A value that is not one is refused with `internal_fault`, unless the argument's union
+also allows a plain string. Per-tool history holds the same Cedar value, for an argument and for a
+field of the tool's `structuredContent`.
+
 An object argument exposes its declared properties to policy. If its schema allows extra fields
 (`additionalProperties` is absent, `true`, or a schema), those fields reach the server but are absent
 from policy input and per-tool history. For a free-form object with no declared properties, a rule
