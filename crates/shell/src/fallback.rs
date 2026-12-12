@@ -361,9 +361,11 @@ impl ShellKernel {
 #[async_trait::async_trait]
 impl CommandFallback for ShellKernel {
     /// `python` and `python3` name Monty ahead of `PATH`
-    /// (docs/design/decisions.md#a-bare-python-name-always-means-monty).
+    /// (docs/design/decisions.md#a-bare-python-name-always-means-monty), and a declared tool's
+    /// name runs its file ahead of `PATH`, so `hash`, `command -v`, and `type` find it.
     fn serves(&self, name: &str) -> bool {
-        matches!(name, "python" | "python3") && self.commands.script.is_some()
+        (matches!(name, "python" | "python3") && self.commands.script.is_some())
+            || crate::program::declares(&self.commands.programs, name)
     }
 
     async fn run(&self, context: &mut CommandContext) -> io::Result<Option<i32>> {
