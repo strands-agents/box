@@ -1806,6 +1806,14 @@ fn a_starter_refuses_a_source_or_detect_that_it_cannot_read() {
         ),
         "is not absolute and does not start with `~/`",
     );
+    refused(
+        &fixture,
+        &DETECTING.replace(
+            "file = \"~/.agent/settings.json\", kind = \"json\", key = [\"permissions\"",
+            "file = \"~//etc/settings.json\", kind = \"json\", key = [\"permissions\"",
+        ),
+        "has a second `/` after `~`",
+    );
 }
 
 #[test]

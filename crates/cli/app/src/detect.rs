@@ -1,7 +1,7 @@
 //! The host values a starter reads once, when it creates a profile.
 
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde_json::Value;
 
@@ -179,6 +179,12 @@ fn parse_place(value: &toml::Value, owner: &str) -> Result<Place, String> {
             let file = string(table, "file", &at)?;
             if file.contains("${{") {
                 return Err(format!("the `file` of {at} holds a placeholder"));
+            }
+            if crate::host::is_double_slash_home(file.as_ref()) {
+                return Err(format!(
+                    "the `file` of {at}, {file:?}, has a second `/` after `~`, so it names no \
+                     path under the home; write one `/` after `~`"
+                ));
             }
             if !file.starts_with("~/") && !Path::new(&file).is_absolute() {
                 return Err(format!(
@@ -433,10 +439,7 @@ pub(crate) fn read(source: &Source, host: &Host, refusals: &Refusals) -> Reading
                 kind,
                 key,
             } => {
-                let mut path = match file.strip_prefix("~/") {
-                    Some(rest) => host.home.join(rest),
-                    None => PathBuf::from(file),
-                };
+                let mut path = crate::host::expand_home(&host.home, Path::new(file));
                 if let Some((name, value)) = directory_env.as_ref().and_then(|name| {
                     host.variable(name)
                         .filter(|value| !value.is_empty())
