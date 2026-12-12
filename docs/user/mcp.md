@@ -512,8 +512,8 @@ it:
    [filesystem](#filesystem) and [network](#network).
 3. Start a new run. Box starts the server again the next time the agent connects to it.
 
-A server that exits after the agent closes its input has finished normally, and is not a
-`B0404`.
+Box treats a server that exits after the agent closes its input as the end of the session, so that
+exit is not a `B0404`.
 
 ### HTTP request and catalog errors
 
