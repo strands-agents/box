@@ -977,7 +977,7 @@ fn require_nothing_sensitive_stays_reachable(
         let inside = grants.iter().find(|grant| {
             grant.operation == Operation::Write
                 && grant.resolved.starts_with(path)
-                && !protected.excepts(&grant.resolved)
+                && !protected.admits_grant(&grant.resolved)
                 && !refused(&grant.resolved)
         });
         let encloses = reaching(path).filter(|grant| grant.resolved != *path);
@@ -2348,6 +2348,7 @@ mod tests {
         let protected = crate::record::config::protected::Protected {
             paths: vec![trusted.clone()],
             except: vec![open.clone()],
+            grants: Vec::new(),
         };
         let context = FilesystemContext {
             protected: &protected,
@@ -2372,6 +2373,22 @@ mod tests {
         fixture.reach(
             &context,
             &format!("read = [{0:?}]\nwrite = [{0:?}]", text(&open)),
+        );
+        // A `grants` entry admits a process's own write grant as `except` does.
+        let cache = trusted.join("cache");
+        std::fs::create_dir_all(&cache).expect("a granted directory");
+        let granted = crate::record::config::protected::Protected {
+            paths: vec![trusted.clone()],
+            except: Vec::new(),
+            grants: vec![cache.clone()],
+        };
+        let granting = FilesystemContext {
+            protected: &granted,
+            ..fixture.context()
+        };
+        fixture.reach(
+            &granting,
+            &format!("read = [{0:?}]\nwrite = [{0:?}]", text(&cache)),
         );
         fixture.reach(
             &context,

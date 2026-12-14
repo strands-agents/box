@@ -276,12 +276,14 @@ Reading a protected path is still up to the policy and the filesystem lists.
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `paths` | string array | empty | Each protected file or directory. An absolute path in its canonical spelling, with no link in it, that exists when the run starts. Create a folder before the run if a later run trusts it. |
-| `except` | string array | empty | Each directory strictly inside a `paths` entry that stays changeable, such as an agent's own state. A `write` grant inside one is allowed. It may not hold a `paths` entry or lie inside another `except` entry. |
+| `except` | string array | empty | Each directory strictly inside a `paths` entry that stays changeable, such as an agent's own state. A `write` grant inside one is allowed. It may not hold a `paths` entry or lie inside another `except` or `grants` entry. |
+| `grants` | string array | empty | Each directory strictly inside a `paths` entry that a process's own `write` grant may reach, such as an MCP server's package cache. Strands Shell and Monty still can't change it. It follows the same rules as `except`. |
 
 ```toml
 [protected]
 paths  = ["/home/me/.local/state/launcher", "/home/me/.local/bin"]
 except = ["/home/me/.local/state/launcher/storage/claude"]
+grants = ["/home/me/.local/state/launcher/storage/mcp-cache"]
 ```
 
 An exception is matched by its spelling. If the workload replaces an excepted directory with a link
@@ -298,8 +300,8 @@ Startup refuses each of these with `invalid Box configuration: [protected] <reas
 stores anything for a new box:
 
 - an entry that is relative, `/`, or spelled with `.`, `..`, `//`, or a trailing `/`
-- an `except` entry that isn't strictly inside a `paths` entry, that holds one, or that lies inside
-  another `except` entry
+- an `except` or `grants` entry that isn't strictly inside a `paths` entry, that holds one, or that
+  lies inside another `except` or `grants` entry
 - a `paths` entry that doesn't exist
 - an entry whose existing part isn't its canonical spelling, such as one through a link
 

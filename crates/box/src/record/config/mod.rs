@@ -4670,13 +4670,18 @@ env = {}
     #[test]
     fn a_protected_table_is_stored_at_its_own_record_version() {
         let mut stored = pinned_record(
-            "[protected]\npaths = [\"/var/lib/trusted\"]\nexcept = [\"/var/lib/trusted/open\"]\n",
+            "[protected]\npaths = [\"/var/lib/trusted\"]\nexcept = [\"/var/lib/trusted/open\"]\n\
+             grants = [\"/var/lib/trusted/cache\"]\n",
         );
         assert_eq!(stored.version, PROTECTED_RECORD_VERSION);
         assert_eq!(stored.protected.paths, [PathBuf::from("/var/lib/trusted")]);
         assert_eq!(
             stored.protected.except,
             [PathBuf::from("/var/lib/trusted/open")]
+        );
+        assert_eq!(
+            stored.protected.grants,
+            [PathBuf::from("/var/lib/trusted/cache")]
         );
         let text = stored.to_toml().unwrap();
         assert_eq!(

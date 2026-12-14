@@ -804,7 +804,8 @@ credential list that the sandbox uses, which is not built.
 ### A caller names the paths a later run trusts, and Box refuses changes to them beneath policy
 
 `[protected]` lists host paths that a later run trusts, with `except` holes for state the workload
-owns. The interpreters refuse a change to one, or to a folder above one, after policy decides and in
+owns and `grants` holes that only a process's own `write` grant reaches, such as an MCP server's
+package cache, which the interpreters still may not change. The interpreters refuse a change to one, or to a folder above one, after policy decides and in
 every mode, and startup refuses a process `write` grant that reaches one. A launcher such as the
 `box` CLI names its profiles, packs, and installation there, so a
 [log-only](#log-only-mode-turns-only-a-recorded-policy-denial-into-an-allow) trial cannot rewrite

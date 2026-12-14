@@ -17,6 +17,11 @@ pub(crate) struct Protected {
     /// Each directory strictly inside a protected path that this box may still change.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) except: Vec<PathBuf>,
+
+    /// Each directory strictly inside a protected path that a process's own `write` grant may reach,
+    /// and that the Shell and Monty still may not change.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) grants: Vec<PathBuf>,
 }
 
 /// The table that protects nothing, for a check that names no configuration.
@@ -27,47 +32,60 @@ impl Protected {
     pub(crate) const NONE: Self = Self {
         paths: Vec::new(),
         except: Vec::new(),
+        grants: Vec::new(),
     };
 
     /// Whether the table protects nothing.
     pub(crate) fn is_empty(&self) -> bool {
-        self.paths.is_empty() && self.except.is_empty()
+        self.paths.is_empty() && self.except.is_empty() && self.grants.is_empty()
     }
 
-    /// Refuse a table whose entries are not plain absolute paths, or an exception outside every path.
+    /// Each `except` and `grants` entry, beside the key that names it.
+    fn holes(&self) -> impl Iterator<Item = (&'static str, &PathBuf)> {
+        self.except
+            .iter()
+            .map(|entry| ("except", entry))
+            .chain(self.grants.iter().map(|entry| ("grants", entry)))
+    }
+
+    /// Refuse a table whose entries are not plain absolute paths, or an exception outside every path,
+    /// inside another exception, or holding a protected path.
     pub(crate) fn validate(&self) -> Result<(), ConfigError> {
-        for (key, entries) in [("paths", &self.paths), ("except", &self.except)] {
+        for (key, entries) in [
+            ("paths", &self.paths),
+            ("except", &self.except),
+            ("grants", &self.grants),
+        ] {
             for entry in entries {
                 plain_absolute(key, entry)?;
             }
         }
-        for except in &self.except {
+        for (key, hole) in self.holes() {
             if !self
                 .paths
                 .iter()
-                .any(|path| except != path && except.starts_with(path))
+                .any(|path| hole != path && hole.starts_with(path))
             {
                 return Err(refused(format!(
-                    "`except` entry {} lies strictly inside no `paths` entry, so it excepts nothing",
-                    except.display()
+                    "`{key}` entry {} lies strictly inside no `paths` entry, so it excepts nothing",
+                    hole.display()
                 )));
             }
-            if let Some(outer) = self
-                .except
-                .iter()
-                .find(|outer| *outer != except && except.starts_with(outer))
+            if let Some((outer_key, outer)) = self
+                .holes()
+                .find(|(_, outer)| *outer != hole && hole.starts_with(outer))
             {
                 return Err(refused(format!(
-                    "`except` entry {} lies inside `except` entry {}, which already excepts it",
-                    except.display(),
+                    "`{key}` entry {} lies inside `{outer_key}` entry {}, which already covers it",
+                    hole.display(),
                     outer.display()
                 )));
             }
-            if let Some(path) = self.paths.iter().find(|path| path.starts_with(except)) {
+            if let Some(path) = self.paths.iter().find(|path| path.starts_with(hole)) {
                 return Err(refused(format!(
-                    "`paths` entry {} lies at or inside `except` entry {}, so it protects nothing",
+                    "`paths` entry {} lies at or inside `{key}` entry {}, so it protects nothing",
                     path.display(),
-                    except.display()
+                    hole.display()
                 )));
             }
         }
@@ -78,8 +96,8 @@ impl Protected {
     /// canonical spelling on this host.
     ///
     /// A protected path must be there because the check matches an absent one by spelling alone, and
-    /// a case-insensitive volume would let the workload create it under another case. An `except`
-    /// entry is judged by the folders above it only: the workload may replace the excepted folder
+    /// a case-insensitive volume would let the workload create it under another case. An `except` or
+    /// `grants` entry is judged by the folders above it only: the workload may replace that folder
     /// itself, and a link there excepts nothing at run time, so it must not stop a later start.
     pub(crate) fn check_host(&self) -> Result<(), ConfigError> {
         for path in &self.paths {
@@ -90,13 +108,13 @@ impl Protected {
                 return Err(not_canonical("paths", path, &resolved));
             }
         }
-        for except in &self.except {
-            let (Some(parent), Some(leaf)) = (except.parent(), except.file_name()) else {
+        for (key, hole) in self.holes() {
+            let (Some(parent), Some(leaf)) = (hole.parent(), hole.file_name()) else {
                 continue;
             };
             let resolved = crate::record::layout::resolved_to_its_deepest_existing_ancestor(parent);
             if resolved != parent {
-                return Err(not_canonical("except", except, &resolved.join(leaf)));
+                return Err(not_canonical(key, hole, &resolved.join(leaf)));
             }
         }
         for path in &self.paths {
@@ -117,6 +135,11 @@ impl Protected {
     /// link to a protected directory, whose identity would then match.
     pub(crate) fn excepts(&self, path: &Path) -> bool {
         self.except.iter().any(|except| path.starts_with(except))
+    }
+
+    /// Whether a process's own `write` grant at `path` stays inside an `except` or `grants` entry.
+    pub(crate) fn admits_grant(&self, path: &Path) -> bool {
+        self.holes().any(|(_, hole)| path.starts_with(hole))
     }
 }
 
@@ -165,6 +188,7 @@ mod tests {
         Protected {
             paths: paths.iter().map(PathBuf::from).collect(),
             except: except.iter().map(PathBuf::from).collect(),
+            grants: Vec::new(),
         }
     }
 
@@ -216,12 +240,14 @@ mod tests {
         Protected {
             paths: vec![canonical.clone()],
             except: vec![root.join("state/absent/deeper")],
+            grants: Vec::new(),
         }
         .check_host()
         .expect("a canonical entry and an absent exception");
         let refusal = Protected {
             paths: vec![root.join("state/absent")],
             except: Vec::new(),
+            grants: Vec::new(),
         }
         .check_host()
         .expect_err("an absent protected path");
@@ -234,6 +260,7 @@ mod tests {
             let refusal = Protected {
                 paths: vec![entry.clone()],
                 except: Vec::new(),
+                grants: Vec::new(),
             }
             .check_host()
             .expect_err("a linked spelling");
@@ -243,6 +270,39 @@ mod tests {
                 entry.display()
             );
         }
+    }
+
+    /// **A `grants` entry follows the `except` rules, and neither may lie inside the other.**
+    #[test]
+    fn a_grants_entry_lies_inside_a_path_and_no_other_hole() {
+        let with = |paths: &[&str], except: &[&str], grants: &[&str]| Protected {
+            paths: paths.iter().map(PathBuf::from).collect(),
+            except: except.iter().map(PathBuf::from).collect(),
+            grants: grants.iter().map(PathBuf::from).collect(),
+        };
+        with(&["/a"], &["/a/e"], &["/a/g"])
+            .validate()
+            .expect("a grants entry beside an exception");
+        for (except, grants) in [
+            (&[][..], &["/b/g"][..]),
+            (&[], &["/a"]),
+            (&["/a/e"], &["/a/e/g"]),
+            (&["/a/g/e"], &["/a/g"]),
+            (&[], &["/a/g", "/a/g/h"]),
+        ] {
+            let refusal = with(&["/a"], except, grants)
+                .validate()
+                .expect_err("refused");
+            assert!(
+                refusal.to_string().contains("[protected]"),
+                "{except:?} {grants:?}: {refusal}"
+            );
+        }
+        let table = with(&["/a"], &["/a/e"], &["/a/g"]);
+        assert!(table.admits_grant(Path::new("/a/g/cache")));
+        assert!(table.admits_grant(Path::new("/a/e/state")));
+        assert!(!table.excepts(Path::new("/a/g/cache")));
+        assert!(!table.admits_grant(Path::new("/a/profiles")));
     }
 
     /// **An exception the workload replaced with a link does not stop a later start**, and the
@@ -258,6 +318,7 @@ mod tests {
         Protected {
             paths: vec![root.join("box")],
             except: vec![root.join("box/storage/a")],
+            grants: Vec::new(),
         }
         .check_host()
         .expect("a linked exception excepts nothing and does not stop the start");
@@ -266,6 +327,7 @@ mod tests {
         let refusal = Protected {
             paths: vec![root.join("box")],
             except: vec![root.join("alias/storage/a")],
+            grants: Vec::new(),
         }
         .check_host()
         .expect_err("an exception below a link");

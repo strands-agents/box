@@ -1445,9 +1445,12 @@ mod linked_command_mutation_tests {
                 home.join("output/profile.toml"),
             ],
             except: vec![home.join("state/box/storage/a")],
+            grants: vec![home.join("state/box/storage/cache")],
         });
         for (relative, reported_as) in [
             ("state/box/profiles/p/policy.dw", "policy.dw"),
+            // A `grants` entry admits only a process's own write grant, not the interpreters.
+            ("state/box/storage/cache/code.js", "code.js"),
             ("output/profile.toml", "profile.toml"),
             ("output/alias.toml", "alias.toml"),
             ("state/box/new.toml", "new.toml"),
@@ -1505,6 +1508,7 @@ mod linked_command_mutation_tests {
                 home.join("state/box/storage/a"),
                 home.join("state/box/storage/b"),
             ],
+            grants: Vec::new(),
         });
         mutation_refused_for(
             &reach,
