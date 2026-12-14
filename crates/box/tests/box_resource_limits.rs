@@ -219,12 +219,10 @@ fn a_fork_bomb_stops_at_the_process_limit_and_the_trusted_process_keeps_working(
     ] {
         assert_eq!(knob(name), value, "the box cgroup's {name}");
     }
-    let high: u64 = knob("memory.high")
-        .parse()
-        .expect("a finite soft memory limit");
-    assert!(
-        (1_073_741_824 / 10 * 9 - 65_536..=1_073_741_824 / 10 * 9).contains(&high),
-        "the soft memory limit defaults to 90% of the cap, rounded to a page: {high}"
+    assert_eq!(
+        knob("memory.high"),
+        "max",
+        "without `limits.memory_soft`, nothing slows the workload before the cap"
     );
     let leaf = knob("cgroup.procs");
     assert!(

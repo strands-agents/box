@@ -102,11 +102,12 @@ impl ResourceLimits {
     pub(crate) fn summary(&self) -> String {
         let processes = self.processes.map(|count| format!("processes {count}"));
         let memory = self.memory.map(|bytes| {
-            format!(
-                "memory {} (soft {}%)",
-                format_bytes(bytes.get()),
-                self.memory_soft
-            )
+            let memory = format!("memory {}", format_bytes(bytes.get()));
+            if self.memory_soft < 100 {
+                format!("{memory} (soft {}%)", self.memory_soft)
+            } else {
+                memory
+            }
         });
         let cpu = self
             .cpu
@@ -139,8 +140,9 @@ fn refuse_off_linux(limits: &Limits, linux: bool) -> Result<(), crate::error::Co
     }
 }
 
-/// The soft memory limit, as a percent of `limits.memory`, when `limits.memory_soft` is unset.
-pub(crate) const DEFAULT_MEMORY_SOFT_PERCENT: u8 = 90;
+/// The soft memory limit, as a percent of `limits.memory`, when `limits.memory_soft` is unset: 100,
+/// so `memory.high` stays `max` and nothing slows the workload before the cap.
+pub(crate) const DEFAULT_MEMORY_SOFT_PERCENT: u8 = 100;
 
 /// A soft memory limit as a percent of the memory cap, written as a string such as `"80%"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -538,15 +540,22 @@ mod tests {
     }
 
     #[test]
-    fn a_soft_memory_limit_is_a_percent_of_the_memory_cap_and_defaults_to_90() {
+    fn a_soft_memory_limit_is_an_opt_in_percent_of_the_memory_cap() {
         let parse = |text: &str| toml::from_str::<Limits>(text);
         let default = parse("memory = \"1G\"\n").unwrap();
-        assert_eq!(default.resources().unwrap().memory_soft, 90);
-        for (value, percent) in [("\"1%\"", 1), ("\"80%\"", 80), ("\"100%\"", 100)] {
+        // Without the key, nothing slows the workload before the cap.
+        let resources = default.resources().unwrap();
+        assert_eq!(resources.memory_soft, 100);
+        assert_eq!(resources.summary(), "memory 1G");
+        for (value, percent, summary) in [
+            ("\"1%\"", 1, "memory 1G (soft 1%)"),
+            ("\"80%\"", 80, "memory 1G (soft 80%)"),
+            ("\"100%\"", 100, "memory 1G"),
+        ] {
             let limits = parse(&format!("memory = \"1G\"\nmemory_soft = {value}\n")).unwrap();
             let resources = limits.resources().unwrap();
             assert_eq!(resources.memory_soft, percent, "{value}");
-            assert_eq!(resources.summary(), format!("memory 1G (soft {percent}%)"));
+            assert_eq!(resources.summary(), summary, "{value}");
             let stored = toml::to_string(&limits).unwrap();
             assert_eq!(parse(&stored).unwrap(), limits, "{stored}");
         }
@@ -638,12 +647,12 @@ mod tests {
     #[test]
     fn memory_accepts_bytes_or_a_power_of_1024_unit_and_stores_bytes() {
         for (value, bytes, summary) in [
-            ("1048576", 1_048_576, "memory 1M (soft 90%)"),
-            ("\"512M\"", 512 << 20, "memory 512M (soft 90%)"),
-            ("\"8G\"", 8 << 30, "memory 8G (soft 90%)"),
-            ("\"1T\"", 1 << 40, "memory 1T (soft 90%)"),
-            ("\"3K\"", 3 << 10, "memory 3K (soft 90%)"),
-            ("1000", 1000, "memory 1000 bytes (soft 90%)"),
+            ("1048576", 1_048_576, "memory 1M"),
+            ("\"512M\"", 512 << 20, "memory 512M"),
+            ("\"8G\"", 8 << 30, "memory 8G"),
+            ("\"1T\"", 1 << 40, "memory 1T"),
+            ("\"3K\"", 3 << 10, "memory 3K"),
+            ("1000", 1000, "memory 1000 bytes"),
         ] {
             let limits: Limits = toml::from_str(&format!("memory = {value}\n")).unwrap();
             let resources = limits.resources().unwrap();

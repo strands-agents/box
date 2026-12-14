@@ -202,7 +202,7 @@ Linux prints no line.
 | `shell.max_stdin` | positive integer | `1048576` | Bytes of standard input that one command run through the `zsh`, `bash`, or `sh` alias receives from outside the Shell. Past it, the rest is discarded and the command gets no end of input, so a command that reads past it fails at the Shell timeout; a command that acts as its input arrives has acted on the first part by then. `0` is a load error. |
 | `processes` | positive integer, at most 4194304 | none | Linux only. The most processes and threads the box's workload holds at once. See [Process and memory limits](#process-and-memory-limits). |
 | `memory` | positive integer, or string | none | Linux only. The most memory the box's workload uses, in bytes, or as a string such as `"512M"` or `"8G"`. See [Process and memory limits](#process-and-memory-limits). |
-| `memory_soft` | string | `"90%"` | Linux only. Where Linux starts slowing the workload to reclaim memory, as a percent of `memory` from `"1%"` to `"100%"`. Needs `memory`. See [Process and memory limits](#process-and-memory-limits). |
+| `memory_soft` | string | none | Linux only. Where Linux starts slowing the workload to reclaim memory, as a percent of `memory` from `"1%"` to `"100%"`. Needs `memory`. See [Process and memory limits](#process-and-memory-limits). |
 | `cpu` | number | none | Linux only. The most CPU time the box's workload uses, in CPUs, from `0.01` to `4096`, such as `2` or `0.5`. See [Process and memory limits](#process-and-memory-limits). |
 
 To allow ten minutes, add `[limits]` with `shell.timeout = 600`. The equivalent nested table is
@@ -275,10 +275,10 @@ cpu = 4
   above the box ran short, `error[B1004]` says so, and raising the cap does not help. Box blames
   the cap only when the cgroup's `memory.events` shows the workload reached it.
 - **`memory_soft`** sets a soft limit below `memory`, as a percent of it from `"1%"` to `"100%"`.
-  It defaults to `"90%"` and needs `memory`. Above it, Linux slows the workload to reclaim memory
-  before the cap ends it, and Box prints `warning[B1007]` when the run ends. A workload that holds
-  memory it can't give back runs slower there, so lower it to slow the workload sooner, or set
-  `"100%"` to turn it off.
+  It needs `memory`, and without it nothing slows the workload before the cap. Above it, Linux
+  slows the workload to reclaim memory before the cap ends it, and Box prints `warning[B1007]` when
+  the run ends. A workload that holds memory it can't give back runs slower there. `"100%"` is the
+  same as leaving it out.
 - **`cpu`** takes a number of CPUs. The workload's processes together get that much CPU time in each
   100 ms period, and at the cap Linux pauses them until the next period. Nothing is killed. When the
   run ends, Box prints `warning[B1006]` with how often and how long the workload was paused.
@@ -288,7 +288,7 @@ What each cap does when the workload reaches it, and how to tell:
 | Cap | At the cap | What Box prints | Kernel counter |
 |---|---|---|---|
 | `processes` | The next process or thread start fails with `EAGAIN`, and Box refuses a tool start. Nothing is killed. | `warning[B1005]` | `pids.events` `max` |
-| `memory_soft` (90% of `memory` unless set) | Linux slows the workload to reclaim memory. | `warning[B1007]` | `memory.events` `high` |
+| `memory_soft`, when set | Linux slows the workload to reclaim memory. | `warning[B1007]` | `memory.events` `high` |
 | `memory` | Linux ends the whole workload together. | `error[B1004]` | `memory.events` `oom` and `oom_kill` |
 | `cpu` | Linux pauses the workload until the next 100 ms period. Nothing is killed. | `warning[B1006]` | `cpu.stat` `nr_throttled` and `throttled_usec` |
 

@@ -6,7 +6,7 @@
 //! | `memory.max` | `limits.memory` |
 //! | `memory.swap.max = 0` | Box, whenever `limits.memory` is set |
 //! | `memory.oom.group = 1` | Box, whenever `limits.memory` is set |
-//! | `memory.high` | `limits.memory_soft` of `limits.memory`, 90% unless set; `max` at 100% |
+//! | `memory.high` | `limits.memory_soft` of `limits.memory`; `max` when unset or at 100% |
 //! | `cpu.max` | `limits.cpu`, per 100 ms period |
 
 use std::ffi::CString;

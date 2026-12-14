@@ -851,7 +851,7 @@ such as Docker's, is outside this check: that daemon starts what it is asked to 
 | `memory.max` | `memory` | At the cap, the kernel ends the workload. |
 | `memory.swap.max = 0` | Box | The workload can't pass the cap through swap. |
 | `memory.oom.group = 1` | Box | The kernel ends the whole workload together, not one process it picks. |
-| `memory.high` | `memory_soft` of `memory`, 90% unless set; `max` at `"100%"` | Above it, the kernel slows the workload to reclaim memory before the cap. |
+| `memory.high` | `memory_soft` of `memory`; `max` when unset or `"100%"` | Above it, the kernel slows the workload to reclaim memory before the cap. |
 | `cpu.max` | `cpu` | The workload's processes together get that much CPU time per 100 ms period; at the cap they pause. |
 
 The trusted process stays outside the cgroup, so a workload at its cap can't stop the process that

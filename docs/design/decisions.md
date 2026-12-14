@@ -1492,6 +1492,12 @@ in one cgroup v2, outside the trusted process. A cap the host cannot enforce ref
 failed apply does, because an operator who wrote a cap relies on it. With none of `processes`,
 `memory`, and `cpu`, Box creates no cgroup. macOS has no per-tree cap, so it refuses all three.
 
+`memory` sets only `memory.max`; the soft limit, `memory.high`, stays `max` unless `memory_soft`
+asks for one. systemd's `MemoryMax=` and Docker's `--memory` don't set a soft limit either, and
+Kubernetes [dropped its 0.9 default](https://github.com/kubernetes/enhancements/blob/master/keps/sig-node/2570-memory-qos/README.md)
+for the same reason: a 90% default would throttle a box with `memory = "8G"` at 7.2G, which the
+operator never asked for.
+
 **Rejected.** A cgroup for each sandbox: no measured case shows one sandbox starving another, and
 it adds a cgroup to every tool launch. Running without the cap and saying so: the operator's ceiling
 would silently not exist.
