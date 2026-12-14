@@ -624,6 +624,20 @@ mod tests {
             self.accepted.load(Ordering::SeqCst)
         }
 
+        /// The accept count once it reaches `want`, or after five seconds. `connect` can return
+        /// before the kernel queues the connection for `accept`, as macOS loopback does, so one
+        /// sweep can miss a connection that has already been made.
+        fn accepted_reaching(&self, want: usize) -> usize {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let counted = self.accepted();
+                if counted >= want || std::time::Instant::now() >= deadline {
+                    return counted;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+
         fn assert_healthy(&self) {
             let error = self.accept_error.lock().unwrap().clone();
             if let Some(error) = error {
@@ -631,18 +645,23 @@ mod tests {
             }
         }
 
-        /// Independent endpoint control: the host itself reaches this recorder and is counted.
+        /// Independent endpoint control: the host itself reaches this recorder and is counted. A
+        /// connection made just before, such as `confirm_closed`'s, can be queued after `before`
+        /// is read, so the count must rise rather than equal `before + 1`. The settling sweep
+        /// leaves no connection made before this call to inflate a caller's next snapshot.
         fn assert_live(&self) {
             let before = self.accepted();
             drop(
                 TcpStream::connect_timeout(&self.addr, std::time::Duration::from_secs(2))
                     .expect("the host reaches the recorder"),
             );
-            assert_eq!(
-                self.accepted(),
-                before + 1,
-                "the recorder counts a direct connection"
+            let counted = self.accepted_reaching(before + 1);
+            assert!(
+                counted > before,
+                "the recorder counts a direct connection: {counted} after {before}"
             );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            self.accepted();
         }
     }
 
@@ -756,7 +775,10 @@ mod tests {
             .expect("the permitted address connects");
         assert_eq!(upstream.peer_addr().unwrap(), SocketAddr::new(a, port));
         assert_eq!(policy.seen(), vec![(SocketAddr::new(a, port), true)]);
-        assert_eq!(permitted.accepted(), permitted_before + 1);
+        assert_eq!(
+            permitted.accepted_reaching(permitted_before + 1),
+            permitted_before + 1
+        );
         assert_eq!(refused.accepted(), refused_before);
         drop(upstream);
     }
@@ -887,7 +909,7 @@ mod tests {
             vec![(dead, true), (SocketAddr::new(b, port), true)]
         );
         assert_eq!(
-            refused.accepted(),
+            refused.accepted_reaching(refused_before + 1),
             refused_before + 1,
             "the recorder at the second answer is live"
         );
@@ -1029,7 +1051,7 @@ mod tests {
             SocketAddr::new(backend_ip, backend_port)
         );
         assert_eq!(
-            backend.accepted(),
+            backend.accepted_reaching(before + 1),
             before + 1,
             "the backend was dialled once"
         );
