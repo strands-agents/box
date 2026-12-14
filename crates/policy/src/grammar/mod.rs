@@ -73,6 +73,18 @@ pub(crate) enum GrammarRefusal {
     UndeclaredEffect { place: Place, effect: String },
     #[error("{place}: {fault}")]
     BadOption { place: Place, fault: OptionFault },
+    #[error(
+        "{place}: an entry with `not_like` cannot carry `removes`, because every value outside its patterns would remove the effect"
+    )]
+    NegatedRemoval { place: Place },
+    #[error(
+        "{place}: `not_like` pattern {pattern:?} has a `*`, and a `not_like` pattern must be exact, because a value could hold the text it names and lose the effect"
+    )]
+    WildcardNotLike { place: Place, pattern: String },
+    #[error("{place}: a `when` entry needs `like` or `not_like`")]
+    WhenWithoutPattern { place: Place },
+    #[error("{place}: sets `case`, but has no `like` or `not_like` pattern")]
+    CaseWithoutPattern { place: Place },
     #[error("{place}: flag {flag:?} is also a flag of {other}")]
     FlagTaken {
         place: Place,
@@ -97,6 +109,8 @@ pub(crate) enum GrammarRefusal {
         spelling: String,
         other: Box<Place>,
     },
+    #[error("{place}: has a usage with no command word, and so does {other}")]
+    SecondBareAction { place: Place, other: Box<Place> },
     #[error("{place} {fault}")]
     BadUsage { place: Place, fault: UsageFault },
     #[error("{place}: declares `options`, but its usage has no `[options]`")]
@@ -119,12 +133,22 @@ pub(crate) enum GrammarRefusal {
         "{place}: sets `overrides`, but the usage has no `[global options]` with an `anywhere` option of this name"
     )]
     NothingToOverride { place: Place },
+    #[error("{place}: `options_first` cannot go with a `--` in the usage")]
+    OptionsFirstWithSeparator { place: Place },
+    #[error(
+        "{place}: `options_first` cannot go with `[global options]` that hold an `anywhere` option"
+    )]
+    OptionsFirstWithAnywhere { place: Place },
     #[error("{place}: two fields have the name {field:?}")]
     FieldTaken { place: Place, field: String },
     #[error("{place}: the name is reserved for a command that no action matches")]
     ReservedAction { place: Place },
     #[error("{place}: field {field:?} has a name that the schema gives every action")]
     ReservedField { place: Place, field: String },
+    #[error(
+        "{place}: a `when` entry with `unmodeled = true` cannot also carry `adds` or `removes`"
+    )]
+    UnmodeledWithEffects { place: Place },
     #[error("{place}: field {field:?} starts with `__`, which Box reserves for Cedar record keys")]
     CedarReservedField { place: Place, field: String },
 }
@@ -136,9 +160,9 @@ pub(crate) enum OptionFault {
     NoFlag,
     #[error("flag {0:?} must be `--` and a name with no `=`, or `-` and one character")]
     MalformedFlag(String),
-    #[error("takes no value, so it cannot carry `like` or `when`")]
+    #[error("records a Bool, so it cannot carry `like`, `not_like`, `case`, or `when`")]
     PatternWithoutValue,
-    #[error("takes no value, so it cannot be `repeated`")]
+    #[error("records a Bool, so it cannot be `repeated`")]
     RepeatedWithoutValue,
     #[error("only a `global` option can set `anywhere`")]
     AnywhereOnAction,
@@ -236,7 +260,8 @@ impl GrammarRefusal {
             Self::FlagTaken { place, other, .. }
             | Self::SpellingTaken { place, other, .. }
             | Self::PlusBesideToolchain { place, other, .. }
-            | Self::BadOverride { place, other } => {
+            | Self::BadOverride { place, other }
+            | Self::SecondBareAction { place, other } => {
                 place.under(table);
                 other.under(table);
             }
@@ -250,6 +275,10 @@ impl GrammarRefusal {
             | Self::UsageDisagrees { place, .. }
             | Self::UndeclaredEffect { place, .. }
             | Self::BadOption { place, .. }
+            | Self::NegatedRemoval { place }
+            | Self::WildcardNotLike { place, .. }
+            | Self::WhenWithoutPattern { place }
+            | Self::CaseWithoutPattern { place }
             | Self::BadAlias { place, .. }
             | Self::BadUsage { place, .. }
             | Self::OptionsNotInUsage { place }
@@ -257,8 +286,11 @@ impl GrammarRefusal {
             | Self::OperandNotInUsage { place }
             | Self::BadRest { place }
             | Self::ToolchainPattern { place, .. }
+            | Self::OptionsFirstWithSeparator { place }
+            | Self::OptionsFirstWithAnywhere { place }
             | Self::FieldTaken { place, .. }
             | Self::ReservedAction { place }
+            | Self::UnmodeledWithEffects { place }
             | Self::ReservedField { place, .. }
             | Self::CedarReservedField { place, .. } => place.under(table),
         }

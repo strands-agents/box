@@ -1,0 +1,35 @@
+# stash, the CLI of Stash, as the operator's PATH finds it. The Stash daemon runs outside the box,
+# and the tool reaches it through its control socket.
+[pack]
+name = "@box/stash"
+version = 1
+kind = "tool"
+
+[inputs.stash.path]
+description = "The stash program."
+type = "program"
+program = "stash"
+search = [{ env = "PATH" }]
+
+[inputs.stash.data-root]
+description = "The path of the Stash daemon's data root"
+from = "env:STASH_DATA_ROOT"
+default = "${{ home }}/.stash"
+
+[inputs.stash.control-root]
+description = "The path of the Stash daemon's control root"
+from = "env:STASH_CONTROL_ROOT"
+default = "/tmp/stash-control"
+
+[run]
+command = ["${{ inputs.stash.path }}"]
+# npm's stash is a Node.js launcher for the binary in its platform package.
+installation = ["npm"]
+
+[env]
+STASH_DATA_ROOT = "${{ inputs.stash.data-root }}"
+STASH_CONTROL_ROOT = "${{ inputs.stash.control-root }}"
+
+[filesystem]
+read = ["${{ inputs.stash.data-root }}", "${{ inputs.stash.control-root }}"]
+write = ["${{ inputs.stash.data-root }}", "${{ inputs.stash.control-root }}"]

@@ -310,6 +310,25 @@ Direct content and write checks still apply, except that a root process can dele
 They do not provide filename or activity confidentiality through this service.
 The [configuration reference](../user/config.md#file-watching) gives the option and its startup disclosure.
 
+### Mach services on macOS
+
+A tool or local MCP server's profile allows no Mach registration and no lookup beyond the services
+Box adds itself. A `[tool.<name>.mach]` or `[mcp.<name>.mach]` table adds one
+`(allow mach-register ...)` or `(allow mach-lookup ...)` rule per entry, with a `global-name`
+filter for an exact name or a `global-name-prefix` filter for an entry ending in `*`. It changes no
+filesystem, network, or other service rule, and the agent's profile never carries one.
+
+The grant is per process because a service name is a channel out of the sandbox: a lookup reaches
+whoever registered the name, inside the box or not, and policy does not judge the messages. A
+register reaches the operator's whole bootstrap namespace. A process holding a prefix grant can take
+every name under it before a host program does, and so stop that program starting while the box
+runs; launchd limits how many names one process holds, not which ones. The
+containment crate validates each name when the grant is built and again when the trampoline loads
+the config. It refuses a bare `*`, a prefix of fewer than two segments, any character outside
+`[A-Za-z0-9._-]`, and any entry that could match a `com.apple.` name, in any letter case. Apple's
+services reach the clipboard, the keychain, and app launch. Linux ignores the table.
+The [configuration reference](../user/config.md#mach-services) gives the table and its startup disclosure.
+
 ### Linux root sandbox launches
 
 Linux accepts sandbox directory write grants from root and non-root launchers.
@@ -337,6 +356,76 @@ Those checks govern the requested operation, not later actions by a separate pro
 
 macOS also retains root file creation inside granted directories.
 Seatbelt path denials govern the sandboxed process's own access.
+
+### Linux incoming mounts
+
+Box launches build a private filesystem view except at explicitly selected
+`filesystem.receive_mounts` directories. At those directories, Box establishes a one-way receiving
+connection before the process starts. Linux propagates later mounts directly; no background watcher,
+copy of file contents, or Runtime readiness handshake is involved. See
+[the configuration reference](../user/config.md#incoming-mount-declarations) for the permission contract.
+
+The Linux mount planner receives each selected storage directory through `ContainmentConfig`. Each directory must already be a dedicated mount point with an upstream
+connection. This implementation pins and verifies each selected mount by its own mount ID.
+A shared parent alone cannot satisfy that check. This is a planner requirement, not a Linux
+limitation on receiving mounts beneath an ordinary directory. The internal planner requires
+covering writable and executable grants and rejects intersecting protected paths; these checks
+do not replace Core's per-process permission checks.
+
+During setup, this path keeps sources attached, binds the selected subtrees into the sandbox,
+and makes unrelated mounts private. A bind makes the same filesystem visible at another path;
+it does not copy file contents. Source identity and child-mount checks reject a changed source
+or an incomplete bind. An unbindable child, which Linux omits from recursive binds, causes
+startup refusal. A source that changes during setup can require a startup retry. Checks after
+the root switch verify that each selected directory remains connected and unrelated paths do not.
+
+Setup preserves existing source restrictions within selected storage. Ordinary parent and
+sibling grants must still provide their requested permissions; Box refuses startup if they
+cannot. Shared mount-table parsing and descriptor-based mount identity checks support both
+ordinary grants and selected storage.
+
+Future mounts retain the trusted publisher's
+options and contents: Box does not add read-only, `noexec`, `nosuid`, or `nodev` restrictions to
+those arrivals. These options respectively block writes, executable file mappings, privilege
+gains through executable file attributes, and device-node use. Core's per-process checks
+are described below. Omitting the selection leaves ordinary launches unchanged.
+
+### Core validation of incoming mount selections
+
+Core checks the directories in one process's `filesystem.receive_mounts`
+selection. It runs during run-wide judgment and again when translating an agent, configured tool,
+or local MCP server's launch. The agent must grant the whole directory read, write, and execute
+access. A tool or local MCP server must grant read and write access; its existing execution rules
+already cover those grants. A covering parent grant is sufficient. Child and exact-file grants are not.
+Provider read-only or execution restrictions do not reduce these configuration requirements.
+
+The checker rejects overlapping selections and any intersection with a denied path, a write-protected
+path, Box's state directory, or loaded authority sources. Restrictions on absent descendants also
+cause rejection. Existing configured-command and installed-program protections still run. The
+native filesystem policy cannot be combined with a nonempty selection. No mount feature flag is
+required on Linux. macOS rejects declarations through its existing configuration checks.
+
+Each selected directory stays open while the checker compares permissions and protected paths.
+Coverage and identity comparisons follow parent directories from this open object, rather than
+reopening the selected pathname. Path comparisons also preserve restrictions on future descendants.
+These checks visit permission paths and their ancestors; they do not list all storage contents.
+Existing command-alias scans retain their separate behavior.
+
+The translated boundary passes each already-open directory to
+`ContainmentConfig::receive_mounts_from`. This method records its canonical path and mandatory object
+identity separately from access grants. Core retains the open object through launch; the serialized
+configuration cannot silently adopt another directory at the same pathname. The existing opened
+configuration file and digest bind the handoff to the bytes Core prepared.
+
+The trampoline loads the configuration and checks each identity again. The Linux planner checks
+the selected directory against the lowered grants, then captures the corresponding mount in its
+current namespace. It retains the existing mount-ID and connection checks before and after setup.
+The setup process releases its pins through the existing cleanup before workload execution; the
+workload gains no source descriptor. Core retains its own approved objects through launch. A failed
+check prevents that process from running.
+
+The startup disclosure names each selected path and its whole-directory permission contract.
+On-demand local MCP servers are disclosed before the agent starts and again when the server starts.
 
 ### Linux filesystem metadata
 
@@ -647,6 +736,10 @@ under the home. On macOS, it has the following access:
   runtime needs these to list network interfaces. Neither is outbound network access. The account
   lookup the same runtime needs is granted to the agent too. See [startup runtime
   services](decisions.md#a-leaf-reaches-the-host-startup-runtime-services).
+- It can read the macOS version and memory size, which Chromium reads at startup. [How the profile
+  for a tool or local MCP server differs](macos-enforcement.md#how-a-leaf-boxs-profile-differs)
+  states what that reaches. Chromium's Mach names come from the tool's
+  [`mach` table](#mach-services-on-macos), not from this grant.
 
 That's also why a `[tool.<name>.filesystem]` table holds six lists: `read`, `write`, `read_file`,
 `write_file`, `list`, and `deny`. Box refuses `exec` and `metadata` there, because the tool's

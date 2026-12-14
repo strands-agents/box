@@ -1004,6 +1004,54 @@ mod tests {
         assert!(total < MAXIMUM_DISCOVERY_RESPONSE_BYTES);
     }
 
+    /// Run in a child process, so the lowered and the raised limit stay out of the test binary.
+    #[tokio::test]
+    #[ignore = "run by an_mcp_server_starts_with_the_limit_the_box_started_with"]
+    async fn mcp_server_limit_child() {
+        use crate::run::descriptor_limit::testing::{lower_soft_limit, soft_limit};
+        use tokio::io::AsyncReadExt as _;
+
+        lower_soft_limit(256);
+        let started_with = soft_limit();
+        let raised = crate::run::descriptor_limit::raise().expect("the limit is read");
+        if raised == started_with {
+            println!("skipping: the hard limit is {started_with}, so nothing was raised");
+            return;
+        }
+        let admitted = McpServer {
+            argument_wildcards: false,
+            name: "limit-server".to_string(),
+            command: vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "ulimit -n".to_string(),
+            ],
+        };
+        let (_running, mut stdout) =
+            RunningMcpServer::start(&admitted, Path::new("/tmp"), Path::new("/tmp"))
+                .await
+                .expect("the server starts");
+        let mut printed = String::new();
+        tokio::time::timeout(Duration::from_secs(10), stdout.read_to_string(&mut printed))
+            .await
+            .expect("the server prints its limit and exits")
+            .expect("the server's output is read");
+        assert_eq!(
+            printed.trim(),
+            started_with.to_string(),
+            "the server starts with the limit the box started with, not the raised {raised}"
+        );
+    }
+
+    /// **A stdio MCP server starts with the open-file limit the box started with**, not the limit
+    /// the box raised for its gateway.
+    #[test]
+    fn an_mcp_server_starts_with_the_limit_the_box_started_with() {
+        crate::run::descriptor_limit::testing::run_child(
+            "run::broker::mcp::server::tests::mcp_server_limit_child",
+        );
+    }
+
     #[tokio::test]
     async fn discovery_timeout_stops_and_reaps_the_server_before_returning() {
         let admitted = McpServer {

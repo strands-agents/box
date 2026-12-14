@@ -87,11 +87,12 @@ By default, every release publishes these files, with the selected tag in place 
 | Box Core, macOS (`Box.app`) | `box-<tag>-aarch64-apple-darwin.tar.gz` |
 | Box Core, Linux ARM64 | `box-<tag>-linux-arm64.tar.gz` |
 | Box Core, Linux x86-64 | `box-<tag>-linux-x86_64.tar.gz` |
+| CLI installer, macOS Apple silicon | `box-cli-<tag>-aarch64-apple-darwin.pkg` |
 | CLI, macOS | `box-cli-<tag>-aarch64-apple-darwin.tar.gz` |
 | CLI, Linux ARM64 | `box-cli-<tag>-aarch64-unknown-linux-gnu.tar.gz` |
 | CLI, Linux x86-64 | `box-cli-<tag>-x86_64-unknown-linux-gnu.tar.gz` |
 
-One `SHA256SUMS.txt` lists every published archive.
+One `SHA256SUMS.txt` lists every published archive and the macOS installer.
 `download.sh` reads only Box Core's archives, and `install.sh` reads only the CLI's.
 
 Setting `publish_linux_x86=false` omits both x86-64 archives and their checksum entries.
@@ -100,7 +101,19 @@ The x86-64 build and package checks run for either setting. A failure blocks pub
 
 Box Core's Linux release archives use `linux-arm64` and `linux-x86_64` in their names.
 The CLI's archives, compilation, and intermediate workflow artifacts retain the Rust targets `aarch64-unknown-linux-gnu` and `x86_64-unknown-linux-gnu`.
-`SHA256SUMS.txt` contains a checksum for each published archive.
+`SHA256SUMS.txt` contains a checksum for each published archive and the macOS installer.
+After approval, the attest job attests every published asset, `SHA256SUMS.txt` included, with GitHub build provenance.
+Check an asset with:
+
+```sh
+gh attestation verify <asset> --repo strands-agents/box \
+  --signer-workflow strands-agents/box/.github/workflows/deploy-box-artifact.yml \
+  --source-ref refs/heads/main
+```
+
+Without `--signer-workflow` and `--source-ref`, the check accepts an attestation from any workflow on any branch of the repository.
+The attestation names the commit the workflow ran from, not the tagged commit. They differ when the `sha` input pins an older commit, so the tag names the source.
+Dry runs publish nothing, so they make no attestations.
 Box Core's build jobs display `Linux ARM64`, `Linux x86_64`, or `macOS ARM64`.
 
 The final workflow check verifies asset names and prerelease metadata.

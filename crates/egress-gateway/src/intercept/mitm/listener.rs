@@ -194,8 +194,9 @@ pub(crate) fn open_governed_upstream(
         host: &connect.host,
         port: connect.port,
     };
-    match state.effect_interceptor.intercept(&resolve) {
-        Ok(_decided) => {}
+    // The host permit is kept so a failed lookup is recorded as a connect that did not open.
+    let host_permit = match state.effect_interceptor.intercept(&resolve) {
+        Ok(permit) => permit,
         Err(error) => {
             emit_connect_decision(
                 state,
@@ -211,7 +212,7 @@ pub(crate) fn open_governed_upstream(
             };
             return Err(refusal);
         }
-    }
+    };
 
     // A backend re-routes the dial to a different host and port. Box resolves and dials only the
     // backend; it never resolves or dials the original destination. The host decision above already
@@ -248,6 +249,8 @@ pub(crate) fn open_governed_upstream(
 
     // Resolve-once + pin, honoring any supervisor DNS override. A resolution failure
     // is a hard 502, never a retry — and never a fallback to the original destination.
+    // Policy permitted the host, so the failure is that permit's outcome, a connect that did not
+    // open, as for an address that refuses the dial below; it is not a deny.
     let override_ip = state.dns_override(resolve_host);
     let pinned =
         match PinnedDestination::resolve_with_override(resolve_host, resolve_port, override_ip) {
@@ -256,10 +259,27 @@ pub(crate) fn open_governed_upstream(
                 emit_connect_decision(
                     state,
                     connect,
-                    AuditDecision::Deny,
+                    AuditDecision::Allow,
                     &error.to_string(),
                     correlation.clone(),
                 );
+                // A permit carries no reason, so the resolver's error goes to stderr, as for a
+                // request that fails after it is admitted.
+                let via = backend
+                    .as_ref()
+                    .map(|dial| format!(" (backend {}:{})", dial.host, dial.port))
+                    .unwrap_or_default();
+                diagnostics::diag!(
+                    B0501,
+                    "egress request to {}:{}{via} failed: {error}",
+                    connect.host,
+                    connect.port
+                );
+                // `NotFound` names a host that did not resolve; `PinnedDestination` keeps only the
+                // resolver's message, not its kind.
+                host_permit
+                    .record_outcome(EffectOutcome::ConnectFailed(io::ErrorKind::NotFound))
+                    .map_err(|_| OpenUpstreamError::Failed)?;
                 return Err(OpenUpstreamError::Failed);
             }
         };
@@ -1093,6 +1113,71 @@ mod tests {
         );
     }
 
+    /// An authority that permits everything and keeps each outcome recorded on a host decision.
+    #[derive(Default)]
+    struct HostOutcomes {
+        recorded: Arc<Mutex<Vec<EffectOutcome>>>,
+    }
+
+    struct HostPermit(Arc<Mutex<Vec<EffectOutcome>>>);
+    impl EffectPermit for HostPermit {
+        fn record_outcome(self: Box<Self>, outcome: EffectOutcome) -> io::Result<()> {
+            self.0.lock().unwrap().push(outcome);
+            Ok(())
+        }
+        fn mark_indeterminate(self: Box<Self>) {}
+    }
+
+    impl EffectInterceptor for HostOutcomes {
+        fn intercept(&self, attempt: &EffectAttempt<'_>) -> io::Result<Box<dyn EffectPermit>> {
+            Ok(match attempt {
+                EffectAttempt::Resolve { .. } => Box::new(HostPermit(Arc::clone(&self.recorded))),
+                _ => Box::new(NoopPermit),
+            })
+        }
+    }
+
+    /// A permitted host that fails to resolve is a connect that did not open: its host decision
+    /// records the failure, and its decision is the permit policy gave, not a deny.
+    #[test]
+    fn a_permitted_host_that_fails_to_resolve_records_a_failed_connect_not_a_deny() {
+        let policy = Arc::new(HostOutcomes::default());
+        let recorded = Arc::clone(&policy.recorded);
+        let mut shared = state(policy);
+        let emitter = StubEmitter::new();
+        shared.emitter = Box::new(emitter.clone());
+
+        // `.invalid` is reserved to never resolve (RFC 2606), so this is deterministic and offline.
+        let result = open_governed_upstream(
+            &shared,
+            &connect_to("no-such-host.invalid", 443),
+            &RequestId::new("t"),
+        );
+
+        assert!(
+            matches!(result, Err(OpenUpstreamError::Failed)),
+            "the workload still gets the failure's 502"
+        );
+        assert!(
+            matches!(
+                recorded.lock().unwrap().as_slice(),
+                [EffectOutcome::ConnectFailed(_)]
+            ),
+            "the host decision records the failed lookup: {:?}",
+            recorded.lock().unwrap()
+        );
+        let decisions: Vec<_> = emitter
+            .records()
+            .into_iter()
+            .map(|record| record.decision)
+            .collect();
+        assert_eq!(
+            decisions,
+            vec![AuditDecision::Allow],
+            "the connection decision is the permit policy gave"
+        );
+    }
+
     /// A CONNECT to a backend host on a port no backend entry covers fails closed, rather than fall
     /// through and dial the ORIGINAL destination. A bare-host pattern covers only 443/80, so `:8443`
     /// matches no backend; without the guard the box would reach `api.github.com:8443` directly.
@@ -1126,6 +1211,48 @@ mod tests {
             before,
             "the backend was not dialled either — the port matched no entry"
         );
+    }
+
+    #[test]
+    fn a_host_a_non_canonical_backend_pattern_names_fails_closed() {
+        for written in ["api.github.com.", ".api.github.com", "API.GitHub.com.."] {
+            let backend =
+                Recorder::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
+            backend.assert_live();
+            let before = backend.accepted();
+            let dial = BackendDial {
+                host: backend.addr.ip().to_string(),
+                port: backend.addr.port(),
+                tls: false,
+                path_prefix: String::new(),
+            };
+            let pattern = credentials::DestinationPattern::parse(written).unwrap();
+            let shared = state_with_backends(AddressPolicy::permit_all(), vec![(pattern, dial)]);
+            assert!(shared.host_reroutes("api.github.com"), "{written:?}");
+            assert!(shared.host_reroutes("API.github.com."), "{written:?}");
+            assert!(!shared.host_reroutes("github.com"), "{written:?}");
+
+            let result = open_governed_upstream(
+                &shared,
+                &connect_to("api.github.com", 443),
+                &RequestId::new("t"),
+            );
+            assert!(
+                matches!(result, Err(OpenUpstreamError::Denied(_))),
+                "{written:?}: the host is refused, not dialled directly"
+            );
+            assert_eq!(backend.accepted(), before, "{written:?}");
+        }
+    }
+
+    #[test]
+    fn a_remote_mcp_server_classifies_in_any_case_and_with_a_trailing_dot() {
+        let mut shared = state(AddressPolicy::permit_all());
+        shared.config.mcp_servers = vec![("mcp.example.com".to_string(), "tools".to_string())];
+        for host in ["mcp.example.com", "MCP.Example.com", "mcp.example.com."] {
+            assert_eq!(shared.mcp_server_for(host), Some("tools"), "{host:?}");
+        }
+        assert_eq!(shared.mcp_server_for("example.com"), None);
     }
 
     /// A destination with no backend returns no backend leg, so the upstream leg stays on the

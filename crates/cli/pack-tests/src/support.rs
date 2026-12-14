@@ -72,9 +72,61 @@ hosts through the box's proxy. On macOS, a tool that the profile lets connect di
 exception.
 ";
 
+/// How each agent pack handles a remote tool call refused for a missing list.
+pub(crate) const MCP_REFRESH_NOTE: &str =
+    "- If Box asks you to refresh a remote tool list, use `tools/list` at the same address with the
+  current session ID, if present. Fetch one complete list, up to 256 pages. If the tool is listed
+  and your inputs match its definition, retry the call once. If you cannot finish the list, the
+  tool or inputs no longer match, or the retry fails, stop and report the server and error.";
+
 /// What each agent pack tells its agent about when a change takes effect.
 pub(crate) const RESTART_NOTE: &str = "With the box banner on, a change to a policy
 file takes effect in this session: the banner says UPDATE READY, and the user presses Ctrl+Alt+R.
 Without the banner, and for a change to the profile's startup settings (its packs, tools, folders,
 or egress routes), the user starts a new run.
 ";
+
+/// Assert that `path` is `<storage>/tool/<tool>/<dir>` in the profile's storage, which names no
+/// project, that the tool can read and write it, and that no entry of the agent's filesystem table
+/// reaches it or a folder above it.
+pub(crate) fn assert_in_tool_storage(generated: &Trialed, host: &FakeHost, path: &str, end: &str) {
+    let storage = storage_root(&host.home().join(".strands/box"), "claude");
+    assert_eq!(
+        path,
+        text(&storage.join(end.trim_start_matches('/'))),
+        "one folder for every project of the profile"
+    );
+    assert!(!path.starts_with(&text(&host.project())), "{path}");
+    let tool_name = end
+        .trim_start_matches("/tool/")
+        .split('/')
+        .next()
+        .expect("a tool");
+    let filesystem = &tool(generated, tool_name)["filesystem"];
+    assert!(
+        strings(&filesystem["read"]).iter().any(|read| read == path),
+        "{filesystem}"
+    );
+    assert!(
+        strings(&filesystem["write"])
+            .iter()
+            .any(|write| write == path),
+        "{filesystem}"
+    );
+    let file: toml::Value = toml::from_str(generated.box_toml()).expect("TOML");
+    let agent = file["agent"]["filesystem"]
+        .as_table()
+        .expect("the agent's filesystem table");
+    for (list, entries) in agent {
+        for entry in entries.as_array().into_iter().flatten() {
+            let entry = entry
+                .as_str()
+                .or_else(|| entry.get("path").and_then(toml::Value::as_str))
+                .unwrap_or_default();
+            assert!(
+                entry.is_empty() || !Path::new(path).starts_with(entry),
+                "the agent's `{list}` entry {entry} reaches {path}"
+            );
+        }
+    }
+}

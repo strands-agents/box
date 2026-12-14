@@ -73,6 +73,25 @@ an input's value. A pack makes an agent run as it runs on the host, and never ex
 binds `${{ pack }}` in it to that file's folder. Then it merges the files and fills in every other
 placeholder.
 
+### Incoming mount selections
+
+`filesystem.receive_mounts` selects directories for one agent, tool, or local MCP server.
+`lang::is_receive_mounts` keeps this selection separate from access lists, so it never adds
+a read, write, or execute grant. Pack composition appends selections for the same process;
+resolution fills path placeholders, expands `~/`, and removes duplicate strings without
+resolving links or expanding wildcards. Box Core validates the selected directories and
+pins their identities when it prepares each process.
+
+`profile::Filesystem` stores an optional list so compilation preserves explicit `[]` separately
+from omission. After evaluating `when`, the resolver rejects a present selection on macOS,
+including an empty list. Compilation carries the selection to the same process in `box.toml`
+and adds no experimental feature switch or policy rule. The CLI accepts native read, write, and execute access only for an `exec` entry that exactly
+matches the same process's selected directory. A covering ancestor `exec` entry is refused with
+an instruction to name the selected directory and other executable directories separately.
+The exception applies only to generic executable-directory checks. Configured commands,
+command files, search-path directories, secret sources, and protected state keep their existing
+write protections, even when they overlap a selection. There is no deferred filesystem resolution.
+
 ## An example
 
 `box profile create claude --with bedrock --option bedrock.region=us-east-1 --policy open` writes
@@ -389,6 +408,9 @@ A `search` entry is one of these:
 2. `box` follows each link to the real file.
 3. `box` passes over a candidate that is not an executable file, that is a script whose `#!` line
    runs node, or that lies in the workspace, the run's storage, or `~/.strands/box`, as written or real.
+   With `installation = ["npm"]`, a node script that an npm global installation holds is replaced by
+   the program it starts ([A layout that resolves the program](#a-layout-that-resolves-the-program)),
+   and a launcher of another package manager is passed over with its manager's name.
 4. The first candidate that remains is the value, as its real path.
 
 An `[options]` or `from` value of an input with `program` passes the same checks, and its value
@@ -512,11 +534,11 @@ extend = ["@box/base"]
 | Tables | Merge key by key. |
 | Tool replacement | A profile's `[tool.<name>]` with `command` and no `program` replaces the whole inherited table when that table has `program`. The inherited grammar and tool-pack source are removed with it. |
 | Operator commands | A command without `program` in an operator pack (a name without `@box/`) replaces a shipped program-form tool in either order. Each shipped table and grammar for that tool is omitted, including separate additions to it. Other tool tables and other pack settings keep the normal merge rules. |
-| Lists | Filesystem lists, `dependency`, `[storage] directories`, `[[storage.files]]`, and `[[agent.ingress]]` join. A filesystem list, `dependency`, and `[storage] directories` drop a repeat. Every other list is replaced, so `command` keeps its order and its repeated flags. An `[agent] command` element `{ slot = "agent-args" }` marks where the profile's `agent-args` go, and each file's slot is checked when that file loads. A slot in a `[tool]` or `[mcp]` command stops the load. Only the profile holds `agent-args`, so no merge order decides it, and each element is a string with no `when`. |
+| Lists | Filesystem lists, an MCP server's `mach` lists, `dependency`, `[storage] directories`, `[[storage.files]]`, and `[[agent.ingress]]` join. A filesystem list, `dependency`, and `[storage] directories` drop a repeat. A `mach` list drops a repeat only as the layers merge, before `when` resolves. Every other list is replaced, so `command` keeps its order and its repeated flags. An `[agent] command` element `{ slot = "agent-args" }` marks where the profile's `agent-args` go, and each file's slot is checked when that file loads. A slot in a `[tool]` or `[mcp]` command stops the load. Only the profile holds `agent-args`, so no merge order decides it, and each element is a string with no `when`. |
 | Strings, numbers, booleans | The later file wins. |
 | Inputs | See [One input in two packs](#one-input-in-two-packs). |
 | Copies | Two `[[storage.files]]` rows without a `when`, with one `target` or with one target inside the other, stop the load, and the error names both files. Two rows that both apply, where one has a `when`, stop the run, and the error names both targets and the input that turns the row off. So a profile cannot replace or remove a pack's copy while it applies. A pack that lets an operator turn a copy off gives it a `when` on a `bool` input, and a profile that turns it off can copy to that target itself. |
-| MCP sources | `[[mcp-servers]]` rows join. A later row replaces a server of the same name from an earlier row. An `[mcp.<name>]` table with a `type`, which only the profile holds, wins over a detected server of that name. A table with no `type`, in a pack (grants only) or the profile, merges over it in merge order, so the packs' tables apply first and the profile wins on a key. Its `destinations` join the detected list, and it gives the server no key ([MCP servers](profiles.md#mcp-servers)). A table with no `type` that no detected server takes is dropped and reported, with the pack that holds it as its source, or the profile when the profile holds it too. |
+| MCP sources | `[[mcp-servers]]` rows join. A later row replaces a server of the same name from an earlier row. An `[mcp.<name>]` table with a `type`, which only the profile holds, wins over a detected server of that name. A table with no `type`, in a pack (grants only) or the profile, merges over it in merge order, so the packs' tables apply first and the profile wins on a key. Its `destinations` join the detected list, and it gives the server no key ([MCP servers](profiles.md#mcp-servers)). A table with no `type` that no detected server takes is dropped and reported, with the pack that holds it as its source, or the profile when the profile holds it too. On a remote server, detected or declared with `type = "http"`, the merged `filesystem`, `mach`, and `network` are dropped, because Box Core refuses them on an `http` server and they configure no process. The report names each one, with every file that sets it. |
 | Routes | Two packs that declare one `[egress.<name>]` stop the load, and the error names both packs. Two packs whose routes read one `env://` variable also stop the load, and the error names both routes. One pack can read one variable from several routes. The operator's own profile can change a key of an inherited route, such as `secret.ref`, and can declare a route that reads a pack's variable. |
 | Agents | The profile names one agent pack, and each other agent pack in it is one that this pack extends, directly or not (`lang::refuse_two_agents`, [decision](decisions.md#a-profile-runs-one-agent)). Two packs that declare `[agent] command` where neither extends the other, or two agent packs that no agent pack of the profile extends, stop the merge, and the error names two of them. A pack that extends an agent pack and declares its own `command` replaces it, by the list rule. The profile's own `[agent] command` is not counted. |
 | `pack` | Bound to each file's own real folder before the merge. |
@@ -732,6 +754,52 @@ A layout that does not match adds nothing, so `["node", "homebrew"]` serves Node
 Node from Homebrew. The npm layout takes the first `node_modules` folder in the physical path;
 the other named folder matches take the last occurrence. Every match needs at least one folder
 before it. A path component is literal: a `*` in a host path matches only a folder of that name.
+
+#### A layout that resolves the program
+
+A `program` input can name `installation = ["npm"]` beside `program` and `search`. `npm` is the
+only layout that resolves a program; another value, a duplicate, or an empty list stops the load,
+and `installation` without `program` stops it too. It grants nothing by itself, and the agent gets
+no `node_modules` tree from it. When a candidate of the search, or an `[options]` or `from` value,
+is a node script, `install_layout::resolve_program` reads which native program it starts:
+
+1. The launcher's real file lies in `<prefix>/lib/node_modules/<package>/`, and the package's
+   `package.json` `bin`, normalized as npm does, maps the program name to that file.
+2. Each key of `optionalDependencies` is looked up from the package folder up to
+   `<prefix>/lib/node_modules`, in Node's ancestor order. The nearest existing folder shadows the
+   others.
+3. A platform package fits the host when npm's `checkList` accepts its `os`, `cpu`, and `libc`
+   for the host in npm's names. The host's libc comes from the text of `/usr/bin/ldd`, as npm reads
+   it, and a declared `libc` with no known host libc does not fit. On macOS on arm64 an `x64`
+   package fits too, because macOS runs it; an `arm64` package that fits comes first. Two that fit
+   stop the search.
+4. The program is the platform package's own `bin` entry for the name, else the `entrypoint` of a
+   `vendor/<target>/codex-package.json` with `layoutVersion` 1 and a `target` that names its
+   folder. No other file is the program.
+
+Steps 1 to 3 and the `bin` entry of step 4 read only npm's own metadata, so they apply to any
+package that ships its program in platform packages. The `codex-package.json` manifest is the one
+entry point that a single package defines; another package with no `bin` in its platform package
+needs its own entry point in `install_layout::entrypoint`. A package whose install script replaces
+its `bin` file with the native program needs no resolution, because the candidate is not a node
+script.
+
+Each folder and file is opened by descriptor below the installation, and a link, a special file,
+a file over 1 MiB, or a folder of over 1024 entries stops the resolution with the reason. The
+launcher, each `package.json`, the manifest, each folder that the lookup tried, and the program
+are checked like a program: none may lie in the workspace, the run's storage, `~/.strands/box`, or
+under a write grant of the agent, a tool, or an MCP server. The resolver runs no program. A host
+process that replaces a file after the check and before the box starts is not detected.
+
+These launchers are not resolved, and the search names each one's manager: a pnpm `#!/bin/sh`
+wrapper or a path in a pnpm store, a Volta shim, a Yarn Classic global, and a Bun global. A Yarn
+Plug'n'Play launcher is a node script outside `node_modules`, and the search passes over it. Any
+other native program in these installations passes as on any other path. A manager whose tree
+holds real `node_modules` folders with no links, such as Bun or Yarn Classic, needs a new step 1
+that finds its package folder; steps 2 to 4 stay the same. A pnpm store links each dependency,
+and the resolver refuses every link, so pnpm needs a lookup that follows its links. A Volta shim
+and a pnpm `#!/bin/sh` wrapper are not node scripts, so each needs its own way to name its
+package.
 
 A Homebrew receipt stays below the keg's physical root. Each dependency name consists of safe path
 components, and its last component names the formula. `<prefix>/opt/<formula>` must resolve below
@@ -1012,8 +1080,9 @@ packs do something that the sections above do not show:
   key.
 - [`@box/pi`](../../../resources/packs/pi/pack.toml) is started by node. A `[tool.pi]` table finds
   the script that npm installs, and the agent's command names it by `tool.pi.root`.
-- `@box/go` keeps GOPATH and its caches in the project, and `@box/uv` its cache and the Pythons it
-  downloads.
+- `@box/go`, `@box/cargo`, and `@box/npm` keep their download caches in their own
+  [tool storage](#tool-storage). `@box/uv` keeps its cache and the Pythons it downloads in the
+  project.
 - `@box/npx`, `@box/uvx`, `@box/pnpx`, and `@box/bunx` also start MCP servers
   ([Launcher packs](#launcher-packs)).
 
@@ -1330,7 +1399,7 @@ When `when` holds, the run does this:
 A pack names the host files that hold its agent's MCP servers
 ([decisions.md](decisions.md#a-pack-names-where-its-agents-mcp-servers-are)), and declares no
 server itself ([decisions.md](decisions.md#a-pack-makes-an-agent-run-and-never-extends-it)). A
-pack's `[mcp.<name>]` table holds only `filesystem` and `network`, and a `when` goes only on one filesystem entry, because a table's `when` is read after the merge and would drop the profile's keys too. It adds grants to a
+pack's `[mcp.<name>]` table holds only `filesystem`, `network`, and `mach`, and a `when` goes only on one entry of a list, because a table's `when` is read after the merge and would drop the profile's keys too. It adds grants to a
 server that the run finds, as a profile table with no `type` does, and `check_kind` refuses any
 other key:
 

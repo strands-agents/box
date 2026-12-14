@@ -220,14 +220,27 @@ Codex's default shell tool does not kill a command at a timeout. After 10 second
   an `mcp_tool` hook. [Your hooks](#your-hooks) says which hooks do.
 - `box` doesn't read `[features] hooks = false` in your `~/.codex/config.toml`. To run Codex in the
   box without your hooks, leave `codex.import-hooks` off.
+- The agent in the box can change `.codex/config.toml`, `.codex/hooks.json`, and `.codex/rules/` in
+  your project, and Codex uses them the next time you run it there.
+  For more info, check [the limitations section](../../../docs/cli/limitations.md#the-agent-can-plant-code-that-runs-outside-the-box-later).
 
 ## Troubleshooting
 
 ### Codex isn't found
 
-`npm install` puts Codex on your Mac as a Node.js script, and the box stops with
-`a node script, which the box cannot start`. Install Codex's own program for macOS instead of the
-npm package.
+`box` runs Codex's own program from an npm global install (`npm i -g @openai/codex`), under the
+default prefix, a custom prefix, nvm, or fnm. It does not run the Node.js launcher, so Codex
+reports its install method from the program's path: an npm install under `/opt/homebrew` reads
+as Homebrew in Codex's update messages. Bundled voice and its resources are not available in a box.
+
+| Installed with | In a box |
+| --- | --- |
+| npm (`npm i -g`) | Runs the program of the platform package for this machine. |
+| pnpm, Volta, Yarn Classic, Bun | Its launcher is refused: `a launcher of <manager>, which box does not resolve to its program`. Set `codex.path` to Codex's own program in that install. |
+| Codex's own program from its release page | Runs. |
+
+If the box says `npm installed @openai/codex without a platform package for ...`, install the npm
+package again.
 
 If Codex lives somewhere `box` doesn't look, set `codex.path` under `[options]`, as
 [The agent isn't found](../../../docs/cli/troubleshooting.md#the-agent-isnt-found) shows for

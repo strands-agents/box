@@ -1,8 +1,8 @@
 # Install Box
 
-The installer downloads a Box release from `strands-agents/box` on GitHub, checks it, and puts
-`box` on your `PATH`. On macOS, the checks include Apple's signing and notarization. To build
-`box` yourself instead, see [Build from source](#build-from-source).
+Use [Homebrew](#install-with-homebrew) or [install Box in your home directory](#install-for-your-account) with
+`install.sh`. On an Apple silicon Mac, you can also [install one copy for all users](#install-for-all-users-on-a-mac)
+with the `.pkg`. To build `box` yourself, see [Build from source](#build-from-source).
 
 ## Requirements
 
@@ -10,23 +10,34 @@ An Apple Silicon Mac with macOS 15 or later. On Linux, ARM64 or x86_64, you need
 later, `libgcc`, Python 3, `curl`, and GNU utilities (`coreutils`, `diffutils`, `findutils`, `tar`,
 `gzip`, `awk`, `sed`, and `grep`).
 See [How Linux differs](limitations.md#how-linux-differs) for what is different from a Mac.
-The installer refuses Intel Macs, older macOS versions, and other Linux architectures.
+The install script refuses Intel Macs, older macOS versions, and other Linux architectures.
 
-The installer downloads releases from GitHub with `curl`, so you don't need a GitHub account. You
-don't need sudo, Rust, or a checkout of the source either.
+The install script downloads releases from GitHub with `curl`. You can run it without administrator
+access, a GitHub account, Rust, or a checkout of the source.
 
 Install your agent, such as Claude Code, and set up its credentials first. The installer does
 neither.
 
 ## Install
 
-Download the installer and run it:
+Install `box` with Homebrew:
+
+```sh
+brew install --cask strands-agents/tap/box
+```
+
+[Install with Homebrew](#install-with-homebrew) says what this adds and how to upgrade and
+uninstall.
+
+### Install for your account
+
+To install Box for your account without administrator access, run:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/strands-agents/box/main/install.sh | sh
 ```
 
-Example output on a Mac:
+Example output of the installer on a Mac:
 
 ```text
 Downloading box-cli-v0.3.0-aarch64-apple-darwin.tar.gz...
@@ -53,7 +64,8 @@ the check line is `Verified checksum and archive`, because there are no Apple ch
 telemetry lines appear only while telemetry is on, so if you've already
 [turned it off](cli.md#box-telemetry), a new install keeps that choice and leaves them out.
 
-Open a new terminal as it says, and check that `box` runs:
+Open a new terminal and run `command -v box`. For a script installation, it should show
+`.local/bin/box` in your home directory. Check the version:
 
 ```console
 $ box --version
@@ -146,6 +158,79 @@ curl -fsSL https://raw.githubusercontent.com/strands-agents/box/main/install.sh 
 This leaves your shell's startup files alone, so put `~/.local/bin` on your `PATH` in your own
 setup.
 
+## Install for all users on a Mac
+
+On an Apple silicon Mac, use the `.pkg` to install one copy of Box for everyone on that Mac.
+You need administrator access to install or upgrade this copy. Each user runs `box` with their own
+account permissions. To install only for yourself, use [`install.sh`](#install-for-your-account).
+
+1. Open the [Box releases](https://github.com/strands-agents/box/releases) and choose a release
+   that includes `box-cli-<tag>-aarch64-apple-darwin.pkg`.
+2. Download the `.pkg`, open it in macOS Installer, and authorize the installation when prompted.
+   If you manage a fleet of Macs, you can deploy the same file through Jamf.
+   The package carries Apple's notarization ticket so macOS
+   can verify it offline. Your organization's software policy still applies.
+3. Run `/Library/Strands/Box/cli/box --version` to check the shared copy. To select it when you
+   type `box`, put `/Library/Strands/Box/cli` first on your `PATH`. The package leaves `PATH` as it is.
+
+To upgrade, install the next release's `.pkg`. The `cli` link selects the new release's files.
+Profiles and run records stay in each user's home directory.
+To reclaim disk space, remove inactive directories under `/Library/Strands/Box/cli-versions`
+after users have stopped Box. Keep the directory selected by `readlink /Library/Strands/Box/cli`.
+
+## Install with Homebrew
+
+On macOS and Linux, install `box` from the
+[Strands Homebrew tap](https://github.com/strands-agents/homebrew-tap):
+
+```sh
+brew install --cask strands-agents/tap/box
+```
+
+This adds the tap, trusts the `box` cask, and puts `box` in Homebrew's `bin` folder. For Linux, see
+[Linux requirements](../user/linux-requirements.md). To install by the short name `box`, see the
+tap's [Install by short name](https://github.com/strands-agents/homebrew-tap#install-by-short-name).
+
+`box` keeps a box from changing the release folder of the `box` you run, in Homebrew's Caskroom,
+but not the rest of Homebrew's prefix. The default prefix (`/opt/homebrew`, `/usr/local`, or
+`/home/linuxbrew/.linuxbrew`) is outside your home, so a write rule over your home doesn't reach
+it. A prefix inside your home, such as `~/.linuxbrew`, is reached by such a rule too. Either way,
+keep your write grants and `permit` rules out of `$(brew --prefix)`
+([Keep write rules narrow](policies.md#keep-write-rules-narrow)).
+
+Run `command -v box` to check that your shell selects `bin/box` in the directory printed by
+`brew --prefix`. Then check the version:
+
+```console
+$ box --version
+box 0.3.1
+```
+
+`box` sends usage telemetry. To opt out, run `box telemetry off`.
+[Usage telemetry](../../CLI_TELEMETRY.md) says what it sends. Next,
+[create a Claude Code profile](getting-started.md#2-create-a-claude-code-profile), and skip that
+page's install step.
+
+### Upgrade with Homebrew
+
+```sh
+brew update
+brew upgrade --cask box
+```
+
+The cask follows Box's stable releases and skips pre-releases. A new release reaches the tap when
+the tap's bump pull request for it is merged. The installer variables, such as `BOX_VERSION`, don't
+apply.
+
+### Uninstall with Homebrew
+
+```sh
+brew uninstall --cask box
+```
+
+This removes `box` and its release files. Your profiles, packs, storage, and run records stay in
+`~/.strands/box`. To remove them too, delete that folder.
+
 ## Build from source
 
 To run your own build, you need [Rust](https://rustup.rs/) and
@@ -165,7 +250,13 @@ this terminal, so add `target/debug` to your `PATH` in your shell's startup file
 
 ## Uninstall
 
-Remove the releases and the link:
+If a device management policy would reinstall the `.pkg`, exclude this Mac from that deployment first.
+As an administrator, remove the `/Library/Strands/Box/cli` link and the package trees in
+`/Library/Strands/Box/cli-versions`. Run
+`sudo pkgutil --forget org.strandsagents.box.cli` to remove the installation receipt.
+Remove the directory from your `PATH` if you added it. Users keep their profiles and run records.
+
+For an `install.sh` installation, remove its releases and link:
 
 ```sh
 rm -rf ~/.strands/box/packages

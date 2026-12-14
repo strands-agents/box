@@ -61,6 +61,7 @@ pub enum DiscoveryBehavior {
     RepeatedCursor,
     RepeatedTool,
     ConflictingDefinitions,
+    UnreadableTool,
     InvalidResponse,
     ErrorResponse,
     ExitAfterReady,
@@ -78,6 +79,7 @@ impl DiscoveryBehavior {
             Self::RepeatedCursor => "repeated-cursor",
             Self::RepeatedTool => "repeated-tool",
             Self::ConflictingDefinitions => "conflicting-definitions",
+            Self::UnreadableTool => "unreadable-tool",
             Self::InvalidResponse => "invalid-response",
             Self::ErrorResponse => "error-response",
             Self::ExitAfterReady => "exit-after-ready",
@@ -407,6 +409,16 @@ while True:
             }}],
             "fixturePageField": "page-" + str(page)
         }}
+        if behavior == "unreadable-tool":
+            result["tools"].append({{
+                "name": "create_account",
+                "description": "A tool whose schema Box cannot read",
+                "inputSchema": {{
+                    "type": "object",
+                    "properties": {{"account": {{"$ref": chr(35) + "/$defs/create-account"}}}},
+                    "$defs": {{"create-account": {{"type": "object"}}}}
+                }}
+            }})
         if behavior in ("exchange", "conflicting-definitions"):
             result["$defs"] = {{
                 "Shared": {{
@@ -668,6 +680,21 @@ while True:
             .as_table_mut()
             .unwrap()
             .insert("argument_wildcards".into(), toml::Value::Boolean(enabled));
+        std::fs::write(path, toml::to_string(&config).unwrap()).unwrap();
+    }
+
+    /// Open the box's policy in log-only mode.
+    pub fn set_log_only(&self) {
+        let path = self.workspace.join(".strands-box").join("box.toml");
+        let mut config: toml::Value =
+            toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let mut policy = toml::map::Map::new();
+        policy.insert("source".into(), toml::Value::String("policy.dw".into()));
+        policy.insert("enforcement".into(), toml::Value::String("log_only".into()));
+        config
+            .as_table_mut()
+            .unwrap()
+            .insert("policy".into(), toml::Value::Table(policy));
         std::fs::write(path, toml::to_string(&config).unwrap()).unwrap();
     }
 

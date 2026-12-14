@@ -102,6 +102,8 @@ pull request that changes what an entry says fixes that entry.
   - [A command that removes state never also starts a box](#removing-state-never-starts-a-box)
   - [Each `box profile` removal command removes one kind of state, by name or `--all`](#reset-with-no-name-removes-every-profile)
   - [A starter answers from the host first, and `box` asks only at a terminal](#box-asks-only-at-a-terminal)
+- **Corpus**
+  - [The corpus's scripted layer gates pack coverage, and a toolchain's first pack is a corpus pack](#the-scripted-layer-gates-pack-coverage)
 
 ## Box Core
 
@@ -243,11 +245,13 @@ or when the operator's host configuration holds the value.
 `box` then becomes a runner with its own features, not an invisible one. So `box` refuses an
 `[mcp.<name>]` table with a `type` in a `pack.toml`: a pack names where its harness keeps the
 operator's servers, and only the profile declares a server. A pack's `[mcp.<name>]` table adds no
-server: it holds only `filesystem` and `network`, and a `when` goes only on one filesystem entry. It merges over a server that the
-operator configured, and a run that finds no server of that name drops it. So a pack can grant
-what a known server needs to start in a box, as a pack grants what a host tool needs, and it
-cannot change the program, the arguments, the environment, the destinations, or the key of the
-server.
+server: it holds only `filesystem`, `network`, and `mach`, and a `when` goes only on one entry of
+a list. It merges over a server that the operator configured, and a run that finds no server of
+that name drops it. A remote server drops its `filesystem`, `mach`, and `network`, which configure nothing there. So a pack can grant what a known server needs to start in a box, as a pack
+grants what a host tool needs, and it cannot change the program, the arguments, the environment,
+the destinations, or the key of the server. A `mach` grant is one such need: it applies only to
+that server's processes, and a server has none unless a table names it, so a pack can let a
+browser that the server starts hand Mach ports between its own processes.
 
 A copy of the operator's own instructions and skills into storage
 ([copies](#a-copy-belongs-to-the-box)) is not an added capability: it is the configuration the
@@ -262,7 +266,9 @@ host. From the agent's settings file, only the display preferences, the model, t
 variables, and the permission settings that its pack names come into the box. Its other settings, hooks, and sessions stay outside.
 The agent receives the selected MCP entries with their command arguments. Box Core holds
 the environment values of declared local servers
-([MCP import](#mcp-import-does-not-require-generated-policy)).
+([MCP import](#mcp-import-does-not-require-generated-policy)). A pack's `mach` lookup reaches
+whichever process registered that name, on the host too, with no policy decision over its
+messages ([Mach services](../../user/config.md#mach-services)).
 
 <a id="an-agent-pack-tells-its-agent-about-the-box"></a>
 ### An agent pack tells its agent about the box in the agent's command
@@ -491,18 +497,24 @@ fix then needs two changes.
 child-execution boundary.
 
 <a id="an-installation-pack-names-a-layout"></a>
-### Installation layouts are host discovery in code, and a tool names the ones that apply
+### Installation layouts are host discovery in code, and a tool or a program input names the ones that apply
 
 `install_layout::Layout` discovers Homebrew kegs and receipts, Python environments, and npm
 trees. Discovery is code, not pack data. Tools name layouts with `installation`; detected MCP
 servers get every layout. The npm read boundary includes the containing `node_modules` tree so
-dependencies beside the package are readable.
+dependencies beside the package are readable. A layout can also resolve which file is the
+program: a `program` input's `installation = ["npm"]` replaces an npm launcher with the native
+program of its platform package, from npm's own metadata and the package's entry point, and adds
+no read.
 
 **Rejected.** Installation packs: matching rules add fields and patterns that can overgrant,
 while a pack that only names a layout repeats its name. Per-package grants from manifests:
 narrower reads require more dependency resolution logic.
 
-**Cost.** A new layout needs a `box` change, and a reviewer audits its grants in Rust. An npm
+**Cost.** A new layout needs a `box` change, and a reviewer audits its grants in Rust. The npm
+resolution follows npm's own metadata for any package, but finds the program only through a `bin`
+entry of the platform package or the one package-specific manifest it knows, Codex's; other
+package managers' launchers are refused by name. An npm
 read grant includes unrelated packages in that tree. An unmatched server reads its program's
 whole folder through `directory`, and a profile cannot narrow a server's layouts.
 
@@ -1586,8 +1598,8 @@ agent keeps between runs, such as its configuration directory and its temporary 
 the workspace: tried first, and each directory that a run started in got new folders.
 `<workspace>/.claude-config` and `<workspace>/.tmp` failed the same way.
 
-**Cost.** A tool pack's `CARGO_HOME`, `CARGO_TARGET_DIR`, or `npm_config_cache` are paths in
-the workspace, so that tool writes there. A tool's `TMPDIR`, which `box` sets, is its own
+**Cost.** A tool pack's cache or build output, such as `CARGO_TARGET_DIR` or `@box/node`'s
+`npm_config_cache`, can be a path in the workspace, so that tool writes there. A tool's `TMPDIR`, which `box` sets, is its own
 folder `tool-tmp/<tool>` in the run's directory, beside the box folder, emptied when the run
 starts. So it adds nothing to the workspace, and neither the agent, another tool, nor another run
 can read or change a tool's temporary files. The agent and the tools still share the workspace.
@@ -1970,3 +1982,27 @@ that asks before it reads outside its project asks for one more folder. Each hel
 starts with one line that a person does not need. The guide repeats rules that `docs/cli/` also
 states. Tests keep the parts a parser or the command line can check aligned, and review keeps
 the rest.
+
+## Corpus
+
+<a id="the-scripted-layer-gates-pack-coverage"></a>
+### The corpus's scripted layer gates pack coverage, and a toolchain's first pack is a corpus pack
+
+The scripted layer runs each cell's fixed commands in a box under the `corpus` profile, with no
+model, so its result changes only when a pack, the profile, or Box Core changes. It is the gate on
+pack coverage: dispatch it on a branch before a pack change merges, and it runs each night, and a
+row that differs from its `expect` fails ([corpus](corpus.md#where-each-layer-runs)). The agent
+layer runs a real harness on the cell's prompt. It is the real measure of a first-use session, and
+it runs on a schedule. A toolchain that `box` ships no pack for gets a pack in `test-corpus/packs/`
+first, and the pack moves to `resources/packs/` when `box` ships it to operators.
+
+**Rejected.** Gate on the agent layer: a model takes another path on each run, so a changed result
+does not point at a pack change. Write each new pack in `resources/packs/`: a pack there joins
+`box profile create`'s `--tools` list, so every operator is offered a pack that only the corpus uses.
+Run the bench on each pull request that changes a pack: a run takes about 35 minutes of macOS
+runners, the same runners that pull request CI waits on.
+
+**Cost.** A green scripted cell proves only the commands that its script names. A model that runs
+another command can still meet a wall that only the agent layer finds. Nothing runs the bench on a
+pull request, so the gate holds only when the author dispatches it on the branch. A regression it
+misses shows on the next scheduled run, after the change has merged.

@@ -18,7 +18,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::error::{BoxError, ConfigError, TrampolineError};
 use crate::record::config::filesystem::{self, DirectGrant, DirectReach, FilesystemContext};
-use crate::record::config::process::ProcessSpec;
+use crate::record::config::process::{MachTable, ProcessSpec};
 use crate::record::config::{AuthoritySource, ProcessTables, Record};
 use crate::record::layout::{BoxRoot, disk_identity, lies_within, respelled_under};
 use crate::run::contain::executable;
@@ -60,6 +60,7 @@ pub(crate) struct Launch<'a> {
 #[derive(Debug)]
 pub(crate) struct ApprovedReach {
     tables: BTreeMap<String, DirectReach>,
+    hosted_mount_roots: Vec<PathBuf>,
     commands: std::sync::Arc<crate::run::commands::ConfiguredCommands>,
     installation: std::sync::Arc<crate::run::installation::TrustedInstallation>,
 }
@@ -86,23 +87,45 @@ impl ApprovedReach {
         // The tables that the early check of a secret source program judges, so no table reaches
         // one judgement and not the other.
         let judged = stored.process_tables();
+        let mut hosted_mount_roots = Vec::new();
         let tables = judged
             .tables
             .iter()
-            .map(|(table, spec)| {
-                let mut reach = judge_lists(spec, table, &judged, protected_sources)?;
-                commands.validate_reach(table, &reach)?;
-                installation.validate_reach(table, &reach)?;
+            .map(|table| {
+                let mut reach = judge_lists(&table.spec, &table.name, &judged, protected_sources)?;
+                commands.validate_reach(&table.name, &reach)?;
+                installation.validate_reach(&table.name, &reach)?;
+                let receiving = super::mounts::prepare(
+                    &table.spec,
+                    &table.name,
+                    table.runtime_reach,
+                    stored,
+                    &reach,
+                    protected_sources,
+                )?;
+                if matches!(table.runtime_reach, RuntimeReach::Agent) {
+                    hosted_mount_roots.extend(
+                        receiving
+                            .iter()
+                            .map(|mount| mount.resolved_path().to_path_buf()),
+                    );
+                }
                 reach.installation = Some(std::sync::Arc::clone(&installation));
-                reach.command = commands.get(table).cloned();
-                Ok((table.clone(), reach))
+                reach.command = commands.get(&table.name).cloned();
+                Ok((table.name.clone(), reach))
             })
             .collect::<Result<BTreeMap<_, _>, BoxError>>()?;
         Ok(Self {
             tables,
+            hosted_mount_roots,
             commands,
             installation,
         })
+    }
+
+    /// The agent's canonical receiving roots that hosted interpreters may access under policy.
+    pub(crate) fn hosted_mount_roots(&self) -> &[PathBuf] {
+        &self.hosted_mount_roots
     }
 
     pub(crate) fn commands(&self) -> &std::sync::Arc<crate::run::commands::ConfiguredCommands> {
@@ -288,6 +311,8 @@ pub(crate) enum ShebangInterpreters {
 /// The translated boundary for one process.
 pub(crate) struct Boundary {
     installation: std::sync::Arc<crate::run::installation::TrustedInstallation>,
+    /// Approved sources, held through launch so serialized identities cannot be reused.
+    _receiving_mounts: Vec<super::mounts::ApprovedMount>,
     #[cfg(any(
         all(target_os = "macos", feature = "native-filesystem-policy"),
         all(target_os = "linux", feature = "native-filesystem-policy")
@@ -321,7 +346,7 @@ pub(crate) struct Boundary {
     working_directory: PathBuf,
 
     /// What the caller prints before the process starts.
-    disclosure: String,
+    disclosure: Vec<DisclosureMessage>,
 
     /// Every localhost port the containment config grants, in grant order, for the Linux relay.
     #[cfg(target_os = "linux")]
@@ -500,7 +525,8 @@ impl Boundary {
         let mut containment = ContainmentConfig::new().set_network(network)?;
         // A leaf may run a bundled JS/Node runtime that touches host services at
         // startup — `getifaddrs` (net.* sysctls + a routing socket) and `getpwuid` (identity
-        // resolution) — dying with no diagnostic without them. Grant those to a leaf.
+        // resolution) — dying with no diagnostic without them. On macOS the same grant also covers
+        // the two host sysctls Chromium reads at startup. Grant those to a leaf.
         if launch.runtime_reach == RuntimeReach::Leaf {
             containment = containment.allow_runtime_services();
         }
@@ -522,6 +548,17 @@ impl Boundary {
             None => std::sync::Arc::new(crate::run::installation::TrustedInstallation::load()?),
         };
         installation.validate_reach(table, reach)?;
+        let receiving_mounts = super::mounts::prepare(
+            spec,
+            table,
+            launch.runtime_reach,
+            stored,
+            reach,
+            site.protected_sources,
+        )?;
+        for source in &receiving_mounts {
+            containment = source.forward_into(containment)?;
+        }
         let exec_trees: Vec<&Path> = reach
             .grants
             .iter()
@@ -720,6 +757,7 @@ impl Boundary {
         if spec.file_watching {
             containment = containment.allow_file_watching();
         }
+        containment = spec.mach.grant(containment)?;
 
         // **Every refusal the grants need, applied before the grants themselves.** macOS renders
         // these after every allow and Linux overmounts them empty, so each subtracts from the grant
@@ -833,6 +871,7 @@ impl Boundary {
             table,
             grants: &reach.grants,
             write_protections: &reach.write_protections,
+            receiving_mounts: &receiving_mounts,
             minimum: &minimum,
             interpreters: &interpreters,
             interpreter_aliases: &interpreter_aliases,
@@ -845,6 +884,7 @@ impl Boundary {
             broad_exec,
             file_attributes: cfg!(target_os = "macos") && stored.file_attributes,
             file_watching: cfg!(target_os = "macos") && spec.file_watching,
+            mach: cfg!(target_os = "macos").then_some(&spec.mach),
             native_egress: launch.egress == EgressMode::Native,
             native_filesystem_policy: spec
                 .native_filesystem_policy
@@ -878,6 +918,7 @@ impl Boundary {
             .map(|spelled| spelled.display().to_string());
         Ok(Self {
             installation,
+            _receiving_mounts: receiving_mounts,
             #[cfg(any(
                 all(target_os = "macos", feature = "native-filesystem-policy"),
                 all(target_os = "linux", feature = "native-filesystem-policy")
@@ -973,9 +1014,22 @@ impl Boundary {
         &self.working_directory
     }
 
-    /// What the caller prints on stderr before the process starts.
-    pub(crate) fn disclosure(&self) -> &str {
-        &self.disclosure
+    /// Write what the caller states before the process starts to stderr, one message per part.
+    pub(crate) fn disclose(&self) {
+        for (kind, text) in &self.disclosure {
+            ::diagnostics::diag!({ *kind }, "{text}");
+        }
+    }
+
+    /// The disclosure as stderr shows it.
+    #[cfg(test)]
+    pub(crate) fn disclosure(&self) -> String {
+        let mut output = Vec::new();
+        for (kind, text) in &self.disclosure {
+            ::diagnostics::diag!(into output, { *kind }, "{text}")
+                .expect("a Vec takes every write");
+        }
+        String::from_utf8(output).expect("each message is UTF-8")
     }
 
     /// Where the box listens for the agent, and the agent's own port, one pair per entry.
@@ -995,6 +1049,7 @@ struct DisclosureInputs<'a> {
     table: &'a str,
     grants: &'a [DirectGrant],
     write_protections: &'a [PathBuf],
+    receiving_mounts: &'a [super::mounts::ApprovedMount],
     minimum: &'a [MinimumCell],
     interpreters: &'a [PathBuf],
     interpreter_aliases: &'a [(PathBuf, PathBuf)],
@@ -1007,15 +1062,17 @@ struct DisclosureInputs<'a> {
     broad_exec: bool,
     file_attributes: bool,
     file_watching: bool,
+    /// The Mach table to state, on macOS only, because Linux ignores it.
+    mach: Option<&'a MachTable>,
     native_egress: bool,
     native_filesystem_policy: bool,
 }
 
-/// The line a box prints for a `table` that selects file watching, at startup and again
-/// when the process starts.
+/// The message a box prints for a `table` that selects file watching, at startup and again
+/// when the process starts; `B0206`.
 pub(crate) fn file_watching_disclosure(table: &str) -> String {
     format!(
-        "strands-box: {table} file watching: macOS FSEvents may disclose denied names \
+        "{table} file watching: macOS FSEvents may disclose denied names \
          and event metadata, including outside the workspace and from past events, as well \
          as the host-wide event count and each volume's history identifier; file-content and \
          write restrictions still apply, except that a root process can delete any volume's \
@@ -1023,17 +1080,54 @@ pub(crate) fn file_watching_disclosure(table: &str) -> String {
     )
 }
 
-/// The text a box prints for one spec: its grants, selected policy checks, Core's own additions,
-/// and the effective `HOME` and `PATH`.
-fn disclosure(inputs: &DisclosureInputs<'_>) -> String {
+/// The Mach services a `table` may register and look up, or `None` when it names none; `B0215`.
+pub(crate) fn mach_disclosure(table: &str, mach: &MachTable) -> Option<String> {
+    if mach.is_empty() {
+        return None;
+    }
+    let mut lines = vec![format!("{table} Mach services:")];
+    lines.extend(
+        mach.register
+            .iter()
+            .map(|name| format!("  register    {name}")),
+    );
+    lines.extend(
+        mach.lookup
+            .iter()
+            .map(|name| format!("  lookup      {name}")),
+    );
+    Some(lines.join("\n"))
+}
+
+/// The selected sources and the whole-directory contract, including on-demand servers.
+pub(crate) fn incoming_mounts_disclosure(table: &str, paths: &[PathBuf]) -> String {
+    let paths = paths
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "{table} incoming mounts: {paths}; this process permits read, write, and execution throughout each selected directory. New mounts keep the trusted publisher's options; Box does not add restrictions to them"
+    )
+}
+
+/// One startup message of a spec's disclosure: its code, and its text without the source.
+type DisclosureMessage = (::diagnostics::Kind, String);
+
+/// The messages a box prints for one spec: its grants, selected policy checks, Core's own
+/// additions, and the effective `HOME` and `PATH`.
+fn disclosure(inputs: &DisclosureInputs<'_>) -> Vec<DisclosureMessage> {
+    use ::diagnostics::{Code, Kind};
+    let grant = Kind::Coded(Code::B0201);
     let table = inputs.table;
     let coverage = if inputs.native_filesystem_policy {
         "with experimental native policy checks for open, create, unlink, rename, and truncate over these paths"
     } else {
         "with no policy decision over these paths"
     };
+    let mut messages = Vec::new();
     let mut lines = vec![format!(
-        "strands-box: {table} runs {} {coverage}:",
+        "{table} runs {} {coverage}:",
         inputs.program.display()
     )];
     if inputs.grants.is_empty() {
@@ -1052,10 +1146,19 @@ fn disclosure(inputs: &DisclosureInputs<'_>) -> String {
             inputs.program.display()
         ));
     }
+    messages.push((grant, lines.join("\n")));
+    if !inputs.receiving_mounts.is_empty() {
+        let paths: Vec<_> = inputs
+            .receiving_mounts
+            .iter()
+            .map(|source| source.resolved_path().to_path_buf())
+            .collect();
+        messages.push((grant, incoming_mounts_disclosure(table, &paths)));
+    }
     if !inputs.interpreter_aliases.is_empty() {
-        lines.push(format!(
-            "strands-box: {table} interpreter aliases for configured access:"
-        ));
+        let mut lines = vec![format!(
+            "{table} interpreter aliases for configured access:"
+        )];
         for (spelled, resolved) in inputs.interpreter_aliases {
             lines.push(format!(
                 "  alias       {} -> {}  (interpreter spelling)",
@@ -1063,10 +1166,9 @@ fn disclosure(inputs: &DisclosureInputs<'_>) -> String {
                 resolved.display()
             ));
         }
+        messages.push((grant, lines.join("\n")));
     }
-    lines.push(format!(
-        "strands-box: {table} runtime minimum, added by Core:"
-    ));
+    let mut lines = vec![format!("{table} runtime minimum, added by Core:")];
     lines.extend(inputs.minimum.iter().map(MinimumCell::disclosure));
     for interpreter in inputs.interpreters {
         lines.push(format!(
@@ -1080,20 +1182,30 @@ fn disclosure(inputs: &DisclosureInputs<'_>) -> String {
             workspace.display()
         ));
     }
+    messages.push((grant, lines.join("\n")));
     if inputs.broad_exec {
-        lines.push(format!(
-            "strands-box: {table} broad exec: may run any reachable binary, and \
-             load code it writes into its writable grants above"
+        messages.push((
+            grant,
+            format!(
+                "{table} broad exec: may run any reachable binary, and \
+                 load code it writes into its writable grants above"
+            ),
         ));
     }
     if inputs.file_attributes {
-        lines.push(format!(
-            "strands-box: {table} file attributes: may set file times, set-user-ID and set-group-ID \
-             bits, the group, the owner, and access control lists on files in its writable grants"
+        messages.push((
+            grant,
+            format!(
+                "{table} file attributes: may set file times, set-user-ID and set-group-ID \
+                 bits, the group, the owner, and access control lists on files in its writable grants"
+            ),
         ));
     }
     if inputs.file_watching {
-        lines.push(file_watching_disclosure(table));
+        messages.push((Kind::Coded(Code::B0206), file_watching_disclosure(table)));
+    }
+    if let Some(text) = inputs.mach.and_then(|mach| mach_disclosure(table, mach)) {
+        messages.push((Kind::Coded(Code::B0215), text));
     }
     if inputs.native_egress {
         let arguments = if table.starts_with("[tool.") {
@@ -1101,24 +1213,33 @@ fn disclosure(inputs: &DisclosureInputs<'_>) -> String {
         } else {
             ""
         };
-        lines.push(format!(
-            "strands-box: {table} native egress: connects to the network directly{arguments} with \
-             no egress gateway, no net:connect or http:request decision, and no credential injection"
+        messages.push((
+            Kind::Coded(Code::B0210),
+            format!(
+                "{table} native egress: connects to the network directly{arguments} with \
+                 no egress gateway, no net:connect or http:request decision, and no credential injection"
+            ),
         ));
-        lines.push(format!(
-            "strands-box: {table} native trust: no proxy and no CA variable from Box, so its \
-             client uses its own defaults or its table's `env`{services}",
-            services = if cfg!(target_os = "macos") {
-                "; the trustd and SecurityServer services for the system's certificate checks"
-            } else {
-                ""
-            }
+        messages.push((
+            Kind::Coded(Code::B0211),
+            format!(
+                "{table} native trust: no proxy and no CA variable from Box, so its \
+                 client uses its own defaults or its table's `env`{services}",
+                services = if cfg!(target_os = "macos") {
+                    "; the trustd and SecurityServer services for the system's certificate checks"
+                } else {
+                    ""
+                }
+            ),
         ));
     }
-    lines.push(format!(
-        "strands-box: {table} HOME={} PATH={}",
-        inputs.home.display(),
-        inputs.path
+    messages.push((
+        grant,
+        format!(
+            "{table} HOME={} PATH={}",
+            inputs.home.display(),
+            inputs.path
+        ),
     ));
     for (identity, grant) in inputs.writable {
         let role = if identity == inputs.program {
@@ -1126,14 +1247,17 @@ fn disclosure(inputs: &DisclosureInputs<'_>) -> String {
         } else {
             "interpreter"
         };
-        lines.push(format!(
-            "strands-box: warning: {table} {role} {} lies inside the writable grant {}, so the \
-             process can replace the program it runs",
-            identity.display(),
-            grant.display()
+        messages.push((
+            Kind::Coded(Code::B0212),
+            format!(
+                "{table} {role} {} lies inside the writable grant {}, so the \
+                 process can replace the program it runs",
+                identity.display(),
+                grant.display()
+            ),
         ));
     }
-    lines.join("\n")
+    messages
 }
 
 /// Whether one of `cells` grants a read of `file`, compared by identity.
@@ -1883,6 +2007,7 @@ mod tests {
                         LeafBox::run(
                             boundary,
                             &fixture.root,
+                            None,
                             #[cfg(any(
                                 all(target_os = "macos", feature = "native-filesystem-policy"),
                                 all(target_os = "linux", feature = "native-filesystem-policy",)
@@ -1932,6 +2057,7 @@ mod tests {
                 LeafBox::run(
                     boundary,
                     &fixture.root,
+                    None,
                     #[cfg(any(
                         all(target_os = "macos", feature = "native-filesystem-policy"),
                         all(target_os = "linux", feature = "native-filesystem-policy",)
@@ -2106,6 +2232,7 @@ mod tests {
                 }
             }
             let record = Record {
+                enforcement: Default::default(),
                 version: RECORD_VERSION,
                 experimental_features: Default::default(),
                 file_attributes: false,
@@ -2174,6 +2301,7 @@ mod tests {
         fn spec(&self) -> ProcessSpec {
             ProcessSpec {
                 file_watching: false,
+                mach: Default::default(),
                 native_filesystem_policy: None,
                 command: vec!["/bin/sh".to_string(), "-c".to_string()],
                 workspace: Some(self.path("project")),
@@ -2939,7 +3067,7 @@ mod tests {
         );
         assert!(
             native.disclosure().contains(
-                "strands-box: [tool.sso-cli] native egress: connects to the network directly, with \
+                "strands-box: note[B0210]: [tool.sso-cli] native egress: connects to the network directly, with \
                  the arguments the agent passes,"
             ),
             "{}",
@@ -2956,7 +3084,7 @@ mod tests {
             "{}",
             gateway.disclosure()
         );
-        let trust = "strands-box: [tool.sso-cli] native trust: no proxy and no CA variable from \
+        let trust = "strands-box: note[B0211]: [tool.sso-cli] native trust: no proxy and no CA variable from \
                      Box, so its client uses its own defaults or its table's `env`";
         assert!(
             native.disclosure().contains(trust),
@@ -3495,6 +3623,47 @@ mod tests {
                     enabled && cfg!(target_os = "macos"),
                     "{table}: {}",
                     boundary.disclosure()
+                );
+            }
+        }
+    }
+
+    /// **A leaf's Mach names reach its own containment config, and are disclosed only where they
+    /// render.** A leaf without a `mach` table carries no Mach grant on the wire.
+    #[test]
+    fn mach_names_reach_the_leaf_config_and_are_disclosed_on_macos() {
+        let fixture = Fixture::new();
+        for table in ["[tool.browser]", "[mcp.browser]"] {
+            for selected in [false, true] {
+                let mut spec = fixture.spec();
+                if selected {
+                    spec.mach.register = vec!["org.chromium.*".into()];
+                    spec.mach.lookup = vec!["org.example.Exact".into()];
+                }
+                let boundary =
+                    fixture.translate_full(&spec, table, RuntimeReach::Leaf, EgressMode::Gateway);
+                let config: serde_json::Value =
+                    serde_json::from_str(&boundary.containment_config_text()).expect("config JSON");
+                if selected {
+                    assert_eq!(
+                        config["mach_register"],
+                        serde_json::json!(["org.chromium.*"])
+                    );
+                    assert_eq!(
+                        config["mach_lookup"],
+                        serde_json::json!(["org.example.Exact"])
+                    );
+                } else {
+                    assert!(config.get("mach_register").is_none(), "{table}");
+                    assert!(config.get("mach_lookup").is_none(), "{table}");
+                }
+                let disclosed = boundary.disclosure();
+                assert_eq!(
+                    disclosed.contains(&format!("{table} Mach services:"))
+                        && disclosed.contains("  register    org.chromium.*")
+                        && disclosed.contains("  lookup      org.example.Exact"),
+                    selected && cfg!(target_os = "macos"),
+                    "{table}: {disclosed}"
                 );
             }
         }
@@ -4149,7 +4318,7 @@ mod tests {
         let disclosure = boundary.disclosure();
 
         for needle in [
-            "strands-box: [agent] runs",
+            "strands-box: note[B0201]: [agent] runs",
             &format!("read        {}", fixture.path("vendor").display()),
             &format!("write       {}", fixture.path("scratch").display()),
             &format!("exec        {}", fixture.path("tools").display()),
@@ -4157,7 +4326,7 @@ mod tests {
                 "exec        {}  (command, implicit)",
                 Path::new("/bin/sh").canonicalize().expect("sh").display()
             ),
-            "strands-box: [agent] runtime minimum, added by Core:",
+            "strands-box: note[B0201]: [agent] runtime minimum, added by Core:",
             "/dev/null",
             &format!(
                 "enter       {}  (workspace, entry only)",
@@ -4197,7 +4366,9 @@ mod tests {
         let boundary = fixture.translate(&spec, "[agent]", &[]);
 
         assert!(
-            boundary.disclosure().contains("warning: [agent] command")
+            boundary
+                .disclosure()
+                .contains("strands-box: warning[B0212]: [agent] command")
                 && boundary
                     .disclosure()
                     .contains("can replace the program it runs"),
@@ -4225,7 +4396,7 @@ mod tests {
         let disclosure = boundary.disclosure();
 
         assert!(
-            disclosure.contains("warning: [agent] interpreter")
+            disclosure.contains("strands-box: warning[B0212]: [agent] interpreter")
                 && disclosure.contains(&interpreter.display().to_string()),
             "{disclosure}"
         );
@@ -4251,7 +4422,7 @@ mod tests {
         let disclosure = boundary.disclosure();
 
         assert!(
-            disclosure.contains("warning: [agent] interpreter")
+            disclosure.contains("strands-box: warning[B0212]: [agent] interpreter")
                 && disclosure.contains(&interpreter.display().to_string()),
             "{disclosure}"
         );
@@ -5598,6 +5769,7 @@ write = ["/Users/example/box-demo/aws-tmp"]
                 LeafBox::run(
                     boundary,
                     &fixture.root,
+                    None,
                     #[cfg(any(
                         all(target_os = "macos", feature = "native-filesystem-policy"),
                         all(target_os = "linux", feature = "native-filesystem-policy",)
@@ -6244,5 +6416,74 @@ write = ["/Users/example/box-demo/aws-tmp"]
             .to_string();
             assert!(refusal.contains("protected authority source"), "{refusal}");
         }
+    }
+
+    /// A spawn rechecks its own selected paths, including leaves prepared after run-wide judgment.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn receiving_mounts_are_checked_during_boundary_translation() {
+        for (table, role) in [
+            ("[agent]", RuntimeReach::Agent),
+            ("[tool.reader]", RuntimeReach::Leaf),
+            ("[mcp.local]", RuntimeReach::Leaf),
+        ] {
+            let fixture = Fixture::new();
+            let mut spec = fixture.spec();
+            spec.filesystem.receive_mounts = vec![fixture.path("scratch")];
+            if role == RuntimeReach::Agent {
+                spec.filesystem.exec.push(fixture.path("scratch"));
+            }
+            let boundary = fixture
+                .try_translate_full(&spec, table, role, EgressMode::Gateway)
+                .unwrap();
+            assert_eq!(boundary._receiving_mounts.len(), 1);
+            assert_eq!(
+                boundary._receiving_mounts[0].resolved_path(),
+                fixture.path("scratch")
+            );
+            spec.filesystem.write.clear();
+            let refusal = fixture
+                .try_translate_full(&spec, table, role, EgressMode::Gateway)
+                .err()
+                .expect("a selected read-only directory is incompatible")
+                .to_string();
+            assert!(
+                refusal.contains(table)
+                    && refusal.contains("`write` grant covering the whole directory"),
+                "{refusal}"
+            );
+            spec.filesystem.receive_mounts.clear();
+            fixture
+                .try_translate_full(&spec, table, role, EgressMode::Gateway)
+                .expect("ordinary read-only grants remain valid");
+        }
+    }
+
+    /// Hosted roots retain the agent's approved canonical spelling and exclude leaf selections.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hosted_mount_roots_come_only_from_the_approved_agent() {
+        let mut fixture = Fixture::new();
+        fixture.record.mcp.clear();
+        let mut agent = fixture.spec();
+        let alias = fixture.path("selected-alias");
+        std::os::unix::fs::symlink(fixture.path("scratch"), &alias).unwrap();
+        agent.filesystem.receive_mounts = vec![alias];
+        agent.filesystem.exec.push(fixture.path("scratch"));
+        fixture.record.agent = Some(agent);
+        let mut leaf = fixture.spec();
+        leaf.filesystem.exec.clear();
+        leaf.filesystem.metadata.clear();
+        leaf.filesystem.receive_mounts = vec![fixture.path("scratch")];
+        fixture.record.tool.insert("reader".to_string(), leaf);
+        let operator_home = fixture.operator.path().to_path_buf();
+        let selected = fixture.path("scratch");
+        crate::test_support::with_operator_home(&operator_home, || {
+            let approved = ApprovedReach::judge(&fixture.record, &[]).unwrap();
+            assert_eq!(approved.hosted_mount_roots(), [selected]);
+            fixture.record.agent = None;
+            let leaf_only = ApprovedReach::judge(&fixture.record, &[]).unwrap();
+            assert!(leaf_only.hosted_mount_roots().is_empty());
+        });
     }
 }

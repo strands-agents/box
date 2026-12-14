@@ -13,6 +13,7 @@ mod credsd;
 mod env;
 mod file;
 mod op;
+mod vm_generation;
 
 /// Shared test support for the few source tests that mutate the process environment, which is
 /// global to the test binary.
@@ -62,7 +63,11 @@ pub(crate) use aws::{
     sign_request,
 };
 pub(crate) use command::CommandSource;
-pub(crate) use credsd::{CREDSD_SCHEME, CredsdClient, resolve_credsd_socket};
+pub(crate) use credsd::{
+    ACCESS_TOKEN_TYPE, CREDSD_SCHEME, CredsdClient, GetFailure, LONGEST_READ,
+    SESSION_CREDENTIALS_TYPE, credsd_access_token, credsd_access_token_class,
+    resolve_credsd_socket,
+};
 pub(crate) use env::{EnvSource, SCHEME as ENV_SCHEME};
 pub(crate) use file::{FileSource, SCHEME as FILE_SCHEME};
 pub(crate) use op::OnePasswordSource;

@@ -6,7 +6,9 @@ use serde::Serialize;
 
 use crate::error::Error;
 use crate::host::unique;
-use crate::host::{expand_home, find_on, is_executable_file, tilde, utf8, within};
+use crate::host::{
+    drop_files_in_folders, expand_home, find_on, is_executable_file, tilde, utf8, within,
+};
 use crate::lang::Storage;
 use crate::mcp::Servers;
 use crate::profile::{PROJECT_CONFIGURATION, Process, ProjectAccess, RECORDS, Resolved};
@@ -162,6 +164,18 @@ pub fn compile(run: &Run<'_>) -> Result<Compiled, Error> {
             fresh
         });
     }
+    drop_files_in_folders(
+        &mut filesystem.read_file,
+        &filesystem.read,
+        run.home,
+        &resolve,
+    );
+    drop_files_in_folders(
+        &mut filesystem.write_file,
+        &filesystem.write,
+        run.home,
+        &resolve,
+    );
     let writes: Vec<PathBuf> = filesystem
         .write
         .iter()
@@ -179,6 +193,9 @@ pub fn compile(run: &Run<'_>) -> Result<Compiled, Error> {
         add(&mut process.filesystem.deny, &deny);
     }
     for (name, tool) in &mut profile.tool {
+        let lists = &mut tool.filesystem;
+        drop_files_in_folders(&mut lists.read_file, &lists.read, run.home, &resolve);
+        drop_files_in_folders(&mut lists.write_file, &lists.write, run.home, &resolve);
         refuse_file_protections(
             &format!("[tool.{name}.filesystem] deny_write"),
             &tool.filesystem.deny_write,
@@ -257,6 +274,28 @@ pub fn compile(run: &Run<'_>) -> Result<Compiled, Error> {
             });
             if list.is_empty() {
                 filesystem.remove("deny_write");
+            }
+        }
+        for (files, folders) in [("read_file", "read"), ("write_file", "write")] {
+            let folders: Vec<String> = strings_in(filesystem.get(folders))
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+            let Some(toml::Value::Array(list)) = filesystem.get_mut(files) else {
+                continue;
+            };
+            let mut kept: Vec<String> = list
+                .iter()
+                .filter_map(toml::Value::as_str)
+                .map(str::to_string)
+                .collect();
+            if kept.len() != list.len() {
+                continue;
+            }
+            drop_files_in_folders(&mut kept, &folders, run.home, &resolve);
+            *list = kept.into_iter().map(toml::Value::String).collect();
+            if list.is_empty() {
+                filesystem.remove(files);
             }
         }
         let list = filesystem
@@ -1033,8 +1072,11 @@ struct Reach {
     /// The table the process comes from, as `agent`, `tool.<name>`, or `mcp.<name>`.
     table: String,
     command: Vec<String>,
+    /// Each element of `command` that a reference completes, with that reference.
+    completed: Vec<(String, String)>,
     arguments: Vec<String>,
     exec: Vec<String>,
+    receive_mounts: Vec<String>,
     write: Vec<String>,
     /// The `deny_write` folders that the process's own write grants cannot change.
     write_protected: Vec<String>,
@@ -1048,8 +1090,14 @@ fn reaches(profile: &mut Resolved) -> Vec<Reach> {
         .map(|(table, process)| Reach {
             table,
             command: process.command.clone(),
+            completed: Vec::new(),
             arguments: Vec::new(),
             exec: process.filesystem.exec.clone(),
+            receive_mounts: process
+                .filesystem
+                .receive_mounts
+                .clone()
+                .unwrap_or_default(),
             write: process
                 .filesystem
                 .write
@@ -1095,8 +1143,10 @@ fn reaches(profile: &mut Resolved) -> Vec<Reach> {
         found.push(Reach {
             table: format!("mcp.{name}"),
             command,
+            completed: Vec::new(),
             arguments,
             exec: list("exec"),
+            receive_mounts: list("receive_mounts"),
             write: list("write")
                 .into_iter()
                 .chain(list("write_file"))
@@ -1120,11 +1170,15 @@ fn reaches(profile: &mut Resolved) -> Vec<Reach> {
             .filter_map(|path| path.to_str().map(str::to_string))
             .collect();
         command.extend(interpreters);
+        let completed = completed_by(profile, scheme, source);
+        command.extend(completed.iter().map(|(path, _)| path.clone()));
         found.push(Reach {
             table: format!("secret-source.{scheme}"),
             command,
+            completed,
             arguments: Vec::new(),
             exec: Vec::new(),
+            receive_mounts: Vec::new(),
             write: Vec::new(),
             write_protected: Vec::new(),
             search_path: None,
@@ -1147,6 +1201,81 @@ fn with_flag_values(mut command: Vec<String>) -> Vec<String> {
         .collect();
     command.extend(values);
     command
+}
+
+/// Each path that a reference of `references` completes in `command`, the `command` of a secret
+/// source as its table writes it, as `(the path, the reference)`: each element after the program
+/// that holds `{ref}`, with the name of the reference in its place, as Box Core writes it when it
+/// runs the program, and the value of such a `<flag>=<value>` element, when it is a full path or
+/// a path under the home, and each other such element or value as the path that it names from
+/// the folder that Box Core starts the program in. A path with a `..` step is there once more
+/// without it, because the reach check cannot follow that step through a folder that is absent.
+fn completed_paths(command: &[String], references: &[(String, String)]) -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    for element in command
+        .iter()
+        .skip(1)
+        .filter(|element| element.contains(REF))
+    {
+        for (reference, name) in references {
+            let element = element.replace(REF, name);
+            let value = element.split_once('=').map(|(_, value)| value);
+            for path in [Some(element.as_str()), value].into_iter().flatten() {
+                // Box Core starts the program in `/`, so a relative path is read from there.
+                let path = if names_a_host_path(path) {
+                    path.to_string()
+                } else {
+                    format!("{SOURCE_DIRECTORY}{path}")
+                };
+                let plain = without_parent_steps(&path);
+                found.push((path.clone(), reference.clone()));
+                if plain != path {
+                    found.push((plain, reference.clone()));
+                }
+            }
+        }
+    }
+    found
+}
+
+/// What Box Core replaces with the name of a reference in the `command` of a secret source. Keep
+/// it equal to Box Core's `SECRET_REFERENCE_TOKEN`, which Box Core does not export.
+const REF: &str = "{ref}";
+
+/// The folder that Box Core starts the program of a secret source in. Keep it equal to Box Core's
+/// `WORKING_DIRECTORY` of a command source, which Box Core does not export.
+const SOURCE_DIRECTORY: &str = "/";
+
+/// `path` with each `<name>/..` pair and each `.` step removed, as text. A leading `~` is the
+/// home, not a name, so `~/..` stays.
+fn without_parent_steps(path: &str) -> String {
+    use std::path::Component;
+    let mut kept: Vec<Component<'_>> = Vec::new();
+    for step in Path::new(path).components() {
+        match step {
+            Component::CurDir => {}
+            Component::ParentDir
+                if matches!(kept.last(), Some(Component::Normal(name))
+                    if kept.len() > 1 || *name != OsStr::new("~")) =>
+            {
+                kept.pop();
+            }
+            step => kept.push(step),
+        }
+    }
+    kept.iter().collect::<PathBuf>().display().to_string()
+}
+
+/// The paths that the references of `profile` complete in the `command` of its secret source
+/// `source`, whose scheme is `scheme` ([`completed_paths`]).
+fn completed_by(profile: &Resolved, scheme: &str, source: &toml::Value) -> Vec<(String, String)> {
+    let references =
+        crate::plugin::reference_names(&profile.egress, &profile.mcp, &profile.telemetry);
+    let command: Vec<String> = strings_in(source.get("command"))
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    completed_paths(&command, references.get(scheme).map_or(&[], Vec::as_slice))
 }
 
 /// Whether `element` of a secret source's `command` is a full path, the home, or a path under the
@@ -1297,7 +1426,23 @@ fn refuse_reach(profile: &Resolved, run: &Run<'_>) -> Result<(), Error> {
         }
     }
     for reach in &reaches {
+        let receiving: Vec<PathBuf> = reach
+            .receive_mounts
+            .iter()
+            .map(|entry| expand(entry))
+            .collect();
         for exec in reach.exec.iter().map(|entry| expand(entry)) {
+            // Selecting this directory explicitly accepts native read, write, and execute access.
+            if receiving.contains(&exec) {
+                continue;
+            }
+            if let Some(selected) = receiving.iter().find(|selected| within(selected, &exec)) {
+                return Err(Error::IncomingMountExecAncestor {
+                    table: reach.table.clone(),
+                    exec,
+                    selected: selected.clone(),
+                });
+            }
             if let Some(grant) = grants.iter().find(|grant| within(grant, &exec)) {
                 return Err(Error::WriteUnderExec {
                     exec,
@@ -1324,7 +1469,12 @@ fn refuse_reach(profile: &Resolved, run: &Run<'_>) -> Result<(), Error> {
                         || expand(program).is_file())
             })
             .map(|(_, program)| program)
-            .chain(&reach.exec)
+            .chain(
+                reach
+                    .exec
+                    .iter()
+                    .filter(|entry| !receiving.contains(&expand(entry))),
+            )
             .map(|entry| expand(entry))
             .chain(argument_files(&reach.arguments, run))
             .chain(
@@ -1354,6 +1504,11 @@ fn refuse_reach(profile: &Resolved, run: &Run<'_>) -> Result<(), Error> {
             {
                 return Err(Error::SourceProgramUnderWrite {
                     holds: !within(&program, grant),
+                    reference: reach
+                        .completed
+                        .iter()
+                        .find(|(path, _)| expand(path) == program)
+                        .map(|(_, reference)| reference.clone()),
                     program,
                     grant: grant.clone(),
                     writer: owner.table.clone(),
@@ -1417,24 +1572,31 @@ fn refuse_reach(profile: &Resolved, run: &Run<'_>) -> Result<(), Error> {
                 reason: format!("its program {reason}; a secret source runs outside every sandbox"),
             })?
             .unwrap_or_default();
-        let files = command
-            .into_iter()
-            .enumerate()
-            .map(|(index, file)| {
-                let what = if index == 0 {
-                    "its program"
-                } else {
-                    "its file"
-                };
-                (what, expand_home(run.home, Path::new(&file)))
-            })
-            .chain(
-                interpreters
-                    .into_iter()
-                    .map(|interpreter| ("its interpreter", interpreter)),
-            )
-            .filter(|(_, file)| file.is_absolute());
-        for (what, file) in files {
+        let files =
+            command
+                .into_iter()
+                .enumerate()
+                .map(|(index, file)| {
+                    let what = if index == 0 {
+                        "its program"
+                    } else {
+                        "its file"
+                    };
+                    (what, expand_home(run.home, Path::new(&file)), None)
+                })
+                .chain(
+                    interpreters
+                        .into_iter()
+                        .map(|interpreter| ("its interpreter", interpreter, None)),
+                )
+                .chain(completed_by(&profile, scheme, source).into_iter().map(
+                    |(file, reference)| {
+                        let file = expand_home(run.home, Path::new(&file));
+                        ("its file", file, Some(reference))
+                    },
+                ))
+                .filter(|(_, file, _)| file.is_absolute());
+        for (what, file, reference) in files {
             let refused = |reason: String| Error::Profile {
                 path: PathBuf::from(crate::plugin::command_name(
                     scheme,
@@ -1445,15 +1607,23 @@ fn refuse_reach(profile: &Resolved, run: &Run<'_>) -> Result<(), Error> {
             };
             if let Some(root) = writable_root(&file, &profile, run) {
                 return Err(refused(format!(
-                    "{what} {} lies in {root}, which a box can write; a secret source runs \
+                    "{what} {}{} lies in {root}, which a box can write; a secret source runs \
                      outside every sandbox",
-                    file.display()
+                    file.display(),
+                    crate::error::completed(reference.as_deref())
                 )));
             }
             let Some(real) = crate::host::canonical(&file) else {
                 continue;
             };
-            crate::mcp::check_links(&file, &real, what, run.home, &grants).map_err(refused)?;
+            crate::mcp::check_links(&file, &real, what, run.home, &grants).map_err(|reason| {
+                refused(match &reference {
+                    Some(reference) => {
+                        format!("{reason}; the reference {reference} completes that path")
+                    }
+                    None => reason,
+                })
+            })?;
         }
     }
     Ok(())

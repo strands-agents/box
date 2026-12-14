@@ -81,11 +81,20 @@ pub enum PolicyError {
     #[error("policy names only a reserved action: {0}")]
     ReservedAction(String),
 
+    /// A rule carries an annotation other than `@id` or `@description`, which Box never reads.
+    #[error("policy uses an unknown annotation: {0}")]
+    UnknownAnnotation(String),
+
+    /// A rule carries `@id` or `@description` more than once, and lowering would keep only the last.
+    #[error("policy repeats an annotation on one rule: {0}")]
+    RepeatedAnnotation(String),
+
     /// A permit's temporal clause sits beside an unconditioned permit for the same principal and action.
     #[error("policy writes a cap as a permit: {0}")]
     InertTemporalPermit(String),
 
-    /// A temporal predicate names an action group, which no recorded event matches.
+    /// A temporal predicate names an action group, which no recorded event matches, or a rule reads
+    /// a path, program, or host attribute in a shape the spelling check cannot read.
     #[error("policy uses an unsupported clause: {0}")]
     UnsupportedClause(String),
 

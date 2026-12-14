@@ -70,6 +70,7 @@ fn http_request() -> Request<'static> {
         path: "/v1",
         body_bytes: 10,
         intercepted: true,
+        websocket: false,
     }
 }
 
@@ -337,6 +338,74 @@ when { context.input.path == "/workspace/secret" };
         matches!(&permitted, Decision::Allow { rule, .. } if rule.as_str() != RuleId::DEFAULT_DENY),
         "a path the forbid does not name must stay allowed by the staged per-tool permit itself, \
          not refused by a stale mark and not riding the coarse grant: {permitted:?}"
+    );
+}
+
+/// A rule that names a left-out tool cannot stage, so the tool degrades and stays refused while the
+/// server's other tool is decided as usual.
+#[test]
+fn a_rule_on_a_left_out_tool_degrades_it_and_the_rest_of_the_server_works() {
+    let (schema, omitted) = policy::generate_mcp_schema_with_omissions(
+        "repro",
+        r##"{"result":{"tools":[
+            {"name":"get_zone","inputSchema":{"type":"object",
+                "properties":{"zone_id":{"type":"string"}}}},
+            {"name":"create_account","inputSchema":{"type":"object",
+                "properties":{"account":{"$ref":"#/$defs/create-account"}},
+                "$defs":{"create-account":{"type":"object"}}}}
+        ]}}"##,
+    )
+    .expect("the server generates without its bad tool");
+    assert_eq!(omitted.len(), 1, "{omitted:?}");
+    let history = tempfile::tempdir().expect("history directory");
+    let authority = staged(
+        vec![source(
+            "left-out.dw",
+            r#"
+permit(principal, action == Box::Action::"mcp:call", resource)
+when { context.input.server == "repro" };
+forbid(principal, action == repro::Action::"create_account", resource)
+when { context.input has account };
+"#,
+        )],
+        &history.path().join("dogwood.redb"),
+    );
+    authority
+        .stage_mcp_schema("repro", schema)
+        .expect("the schema is not a terminal fault");
+    assert_eq!(
+        authority
+            .finish_mcp_discovery()
+            .expect("completion degrades rather than fataling"),
+        vec!["repro".to_string()],
+        "the rule on the left-out tool never stages"
+    );
+    let call = |tool: &str| {
+        authority
+            .refine_tool_call(
+                &GovernedBox::assigned("test-box"),
+                &Principal::agent(),
+                "repro",
+                tool,
+                &json!({}),
+            )
+            .0
+    };
+    let refused = call("create_account");
+    assert!(
+        matches!(
+            refused,
+            Decision::Deny {
+                reason: DenyReason::NoMatch,
+                ..
+            }
+        ),
+        "a call that omits the forbid's argument is still refused: {refused:?}"
+    );
+    let allowed = call("get_zone");
+    assert!(
+        matches!(allowed, Decision::Allow { .. }),
+        "the server's other tool is decided as usual: {allowed:?}"
     );
 }
 
@@ -1727,7 +1796,8 @@ permit(principal, action == zones::Action::"list_records", resource);
                     "properties": {
                         "zone-id": {"type": "string"},
                         "zone_id": {"type": "string"}
-                    }
+                    },
+                    "additionalProperties": false
                 }
             }]
         }
@@ -2779,6 +2849,7 @@ fn partial_staging_retains_the_unchanged_authority_and_adds_the_staged_tool() {
                     delivery: Delivery::Completed { bytes: 10 },
                     status: Some(200),
                     intercepted: true,
+                    websocket: false,
                 },
             )
             .expect("the existing authority records history");
@@ -2940,6 +3011,7 @@ fn discovering_record_observes_an_outcome() {
                 delivery: Delivery::Completed { bytes: 10 },
                 status: Some(200),
                 intercepted: true,
+                websocket: false,
             },
         )
         .expect("record observes an outcome while discovering");
@@ -3330,6 +3402,7 @@ fn an_existing_store_uses_one_batch_and_retains_temporal_state() {
                     delivery: Delivery::Completed { bytes: 150 },
                     status: Some(200),
                     intercepted: true,
+                    websocket: false,
                 },
             )
             .expect("the delivery records");

@@ -1,0 +1,14 @@
+# expect: `<grammar>.shell.fetch.operands.toolchain`: pattern "+stable" starts with `+`, but a `[+<name>]` word is matched without its `+`
+# The selector is matched without its `+`, so this exclusion would add `unstable` to stable too.
+
+name    = "cargo"
+program = "cargo"
+format  = 1
+version = 1
+
+[effects]
+unstable = "Runs a non-stable toolchain"
+
+[shell.fetch]
+usage = "cargo [+<toolchain>] fetch"
+operands.toolchain = { not_like = "+stable", adds = ["unstable"] }

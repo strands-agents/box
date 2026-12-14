@@ -62,6 +62,40 @@ fn box_under(policy_text: &str, name: &str) -> Configured {
 }
 
 #[test]
+fn shell_preserves_relative_link_targets_in_the_workspace() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let box_ = box_under(
+        r#"permit(principal == Box::Agent::"self", action == Box::Action::"shell:exec", resource);
+           permit(principal, action in [Box::Action::"fs:read", Box::Action::"fs:write"], resource)
+           when { context.input.path like "{workspace}*" };"#,
+        "relative-link-targets",
+    );
+    let workspace = box_.workspace();
+    std::fs::create_dir(workspace.join("v2")).unwrap();
+    std::fs::write(workspace.join("v2/notes"), "sample").unwrap();
+    std::os::unix::fs::symlink("v2", workspace.join("latest")).unwrap();
+
+    let output =
+        box_.bash(r#"zsh -lc 'ln -s future/build/notes planned && ln -s latest/notes current'"#);
+    assert!(output.status.success(), "{output:?}");
+    for (link, target) in [
+        ("planned", "future/build/notes"),
+        ("current", "latest/notes"),
+    ] {
+        assert_eq!(
+            std::fs::read_link(workspace.join(link)).unwrap(),
+            std::path::Path::new(target),
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("current")).unwrap(),
+        "sample"
+    );
+}
+
+#[test]
 fn configured_shell_input_limits_apply_independently_of_output() {
     if !fixture::namespace_launcher_is_usable() {
         return;
@@ -937,7 +971,7 @@ fn the_mount_scope_is_a_floor_policy_cannot_widen() {
 /// rather than implying. `[[bind]]` used to carry it — a bind kept its mount point, so a policy
 /// checked into a repository named `/workspace` on every clone — and the shared operator home
 /// removed binds. A path in an authored policy is a host path, so it holds only on the machine that
-/// wrote it. `box/AGENTS.md` records this.
+/// wrote it.
 #[test]
 fn the_shell_reaches_workload_files_under_the_workloads_own_spelling() {
     if !fixture::namespace_launcher_is_usable() {
@@ -2815,13 +2849,13 @@ zsh -lc 'touch "{leaf_write}"'
         "the selected touch leaf must write the credential cache: {output:?}"
     );
     let read_announcement = errors
-        .find("strands-box: [tool.wc]: exposes ~/.aws (read)")
+        .find("strands-box: note[B0202]: [tool.wc]: exposes ~/.aws (read)")
         .expect("the read announcement is present");
     let write_announcement = errors
-        .find("strands-box: [tool.touch]: exposes ~/.aws/sso/cache (write)")
+        .find("strands-box: note[B0202]: [tool.touch]: exposes ~/.aws/sso/cache (write)")
         .expect("the write announcement is present");
     let started_at = errors
-        .find("strands-box: starting workload")
+        .find("strands-box: note[B0302]: starting workload")
         .expect("the workload start line is present");
     assert!(
         read_announcement < started_at && write_announcement < started_at,

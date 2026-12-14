@@ -56,7 +56,7 @@ class ReleaseBundleTests(unittest.TestCase):
                             entry.mode = 0o755
                             archive.addfile(entry, io.BytesIO(b"test"))
                 environment = {
-                    **os.environ, "NEW_TAG": tag, "SIGNED": "false",
+                    **os.environ, "NEW_TAG": tag, "SIGNED": "false", "INCLUDE_INSTALLER": "false",
                     "PUBLISH_LINUX_X86": str(publish_x86).lower(),
                 }
                 for step in [
@@ -97,7 +97,7 @@ class ReleaseBundleTests(unittest.TestCase):
                         (root / "assets" / f"box-cli-v0.3.0-{triple}.tar.gz").write_bytes(b"x")
                 result = subprocess.run(
                     ["bash", "-c", workflow_command("Collect the CLI tarballs")], cwd=root,
-                    env={**os.environ, "NEW_TAG": "v0.3.0", "SIGNED": "false",
+                    env={**os.environ, "NEW_TAG": "v0.3.0", "SIGNED": "false", "INCLUDE_INSTALLER": "false",
                          "PUBLISH_LINUX_X86": "false"},
                     capture_output=True, text=True,
                 )

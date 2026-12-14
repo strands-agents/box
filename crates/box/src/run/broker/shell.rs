@@ -332,17 +332,12 @@ impl ReachFloor {
                 from,
                 to,
                 operation,
-            } => match operation {
-                box_shell::FsPairOperation::Rename { .. } => self
-                    .approve_one(from, true)
-                    .and_then(|()| self.approve_one(to, true)),
-                box_shell::FsPairOperation::Symlink => self
-                    .approve_one(from, false)
-                    .and_then(|()| self.approve_one(to, true)),
-                _ => self
-                    .approve_one(from, true)
-                    .and_then(|()| self.approve_one(to, true)),
-            },
+            } => {
+                let mutates_source = !matches!(operation, box_shell::FsPairOperation::Symlink);
+                // A relative symlink target is stored as text. The host checks it against the mount.
+                self.approve_one(from, mutates_source)?;
+                self.approve_one(to, true)
+            }
             // An attempt this box does not map never reaches here: the policy adapter
             // beneath refuses it with `PermissionDenied` before the floor is asked.
             _ => Ok(()),
@@ -350,18 +345,37 @@ impl ReachFloor {
     }
 
     /// Approve one path, or pass a name the host does not back.
-    fn approve_one(&self, named: &str, mutates: bool) -> Result<(), Refused> {
-        let named = Path::new(named);
+    fn approve_one(&self, reported_as: &str, mutates: bool) -> Result<(), Refused> {
+        let named = Path::new(reported_as);
         if !self.reach.names_a_host_path(named) {
             return Ok(());
         }
         let approved = if mutates {
-            self.reach.approve_mutation(named, &named.to_string_lossy())
+            self.reach.approve_mutation(named, reported_as)
         } else {
-            self.reach.approve(named, &named.to_string_lossy())
+            self.reach.approve(named, reported_as)
         };
         approved.map(|_approved| ())
     }
+}
+
+/// A relative symlink target starts at the link's parent directory.
+fn pair_source<'a>(
+    from: &'a str,
+    to: &str,
+    operation: box_shell::FsPairOperation,
+) -> std::borrow::Cow<'a, str> {
+    if matches!(operation, box_shell::FsPairOperation::Symlink)
+        && !from.is_empty()
+        && Path::new(from).is_relative()
+    {
+        let parent = Path::new(to).parent().unwrap_or(Path::new("/"));
+        return strands_shell::vfs::normalize(
+            parent.join(from).to_str().expect("UTF-8 link source"),
+        )
+        .into();
+    }
+    from.into()
 }
 
 fn is_metadata_read(effect: &EffectAttempt<'_>) -> bool {
@@ -470,13 +484,10 @@ fn fs_action(operation: FsOperation) -> &'static str {
 }
 
 fn reported_path(path: &str, home: Option<&Path>) -> String {
-    let Some(home) = home else {
-        return path.to_string();
-    };
-    match Path::new(path).strip_prefix(home) {
-        Ok(relative) if relative.as_os_str().is_empty() => "~".to_string(),
-        Ok(relative) => format!("~/{}", relative.display()),
-        Err(_) => path.to_string(),
+    // The policy crate spells the path, so the record names what the rule saw.
+    match home {
+        Some(home) => policy::reported_under(Path::new(path), home),
+        None => path.to_string(),
     }
 }
 
@@ -551,34 +562,77 @@ impl EffectInterceptor for ReachFloor {
                 ),
                 _ => None,
             };
-            let checked = match (effect, spawn_directory.as_ref()) {
-                (
-                    EffectAttempt::ShellSpawn {
+            let named_source;
+            let primary;
+            let secondary;
+            let policy_effect = match effect {
+                EffectAttempt::ShellRun {
+                    command,
+                    program,
+                    args,
+                    literal,
+                    cwd,
+                } => {
+                    primary = self.reach.host_identity(Path::new(cwd));
+                    &EffectAttempt::ShellRun {
                         command,
                         program,
-                        program_path,
                         args,
                         literal,
-                        ..
-                    },
-                    Some(directory),
-                ) => Some(EffectAttempt::ShellSpawn {
+                        cwd: primary.to_str().expect("UTF-8 working directory"),
+                    }
+                }
+                EffectAttempt::ShellSpawn {
                     command,
                     program,
                     program_path,
                     args,
                     literal,
-                    cwd: directory.to_str().expect("the checked directory is UTF-8"),
-                }),
-                _ => None,
+                    cwd,
+                } => {
+                    primary = self.reach.host_identity(Path::new(program_path));
+                    secondary = self.reach.host_identity(
+                        spawn_directory.as_deref().unwrap_or_else(|| Path::new(cwd)),
+                    );
+                    &EffectAttempt::ShellSpawn {
+                        command,
+                        program,
+                        args,
+                        literal,
+                        program_path: primary.to_str().expect("UTF-8 program path"),
+                        cwd: secondary.to_str().expect("UTF-8 working directory"),
+                    }
+                }
+                EffectAttempt::Filesystem { path, operation } => {
+                    primary = self.reach.host_identity(Path::new(path));
+                    &EffectAttempt::Filesystem {
+                        path: primary.to_str().expect("UTF-8 effect path"),
+                        operation: *operation,
+                    }
+                }
+                EffectAttempt::FilesystemPair {
+                    from,
+                    to,
+                    operation,
+                } => {
+                    named_source = pair_source(from, to, *operation);
+                    primary = self.reach.host_identity(Path::new(named_source.as_ref()));
+                    secondary = self.reach.host_identity(Path::new(to));
+                    &EffectAttempt::FilesystemPair {
+                        from: primary.to_str().expect("UTF-8 source"),
+                        to: secondary.to_str().expect("UTF-8 destination"),
+                        operation: *operation,
+                    }
+                }
+                _ => effect,
             };
-            let effect = checked.as_ref().unwrap_or(effect);
-            let subject =
-                decision_subject(effect, self.reach.reported_home().map(std::path::Path::new));
-            // PolicyEngine first, always. The floor cannot widen what policy refused, and asking
-            // it first would let an unreachable path skip the decision — so a rule counting
+            let subject = decision_subject(
+                policy_effect,
+                self.reach.reported_home().map(std::path::Path::new),
+            );
+            // Evaluate policy first so rules that count attempts also see unreachable paths.
             let capture = ObservationCapture::begin();
-            let intercepted = self.inner.intercept(effect).await;
+            let intercepted = self.inner.intercept(policy_effect).await;
             let determined = capture.last();
             // A grammar action decides a bound spawn in place of `shell:spawn`
             // (docs/design/decisions.md#a-grammar-action-replaces-shell-spawn).
@@ -1183,7 +1237,7 @@ mod tests {
             .expect("this box's private directory");
         std::fs::write(&refused, "secret").expect("the refused file");
         let reach = Arc::new(crate::test_support::with_operator_home(&shared, || {
-            Reach::over_box(&home, Some(&shared), Some(&shared), &box_root, &[])
+            Reach::over_box(&home, Some(&shared), Some(&shared), &box_root, &[], &[])
                 .expect("the reachable set is usable")
         }));
         let policy = Arc::new(
@@ -1240,6 +1294,97 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn linked_home_uses_one_policy_decision_for_both_names() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().canonicalize().unwrap();
+        let home = root.join("actual");
+        let visible = root.join("visible");
+        std::fs::create_dir(&home).unwrap();
+        std::os::unix::fs::symlink(&home, &visible).unwrap();
+        let reach = Reach::over(&visible, Some(&home), None).unwrap();
+        assert_eq!(reach.host_identity(&visible).as_os_str(), home.as_os_str());
+        let policy = open_policy(vec![Policy {
+            origin: PathBuf::from("fixture.dw"),
+            text: r#"permit(principal, action in [Box::Action::"fs:read", Box::Action::"fs:write"], resource)
+                     when { context.input.path == "~/allowed" || context.input.path == "~/link" };
+                     permit(principal, action == Box::Action::"shell:exec", resource)
+                     when { context.input.program == "pwd" && context.input.cwd == "~/work" };
+                     permit(principal, action == Box::Action::"shell:spawn", resource)
+                     when { context.input.cwd == "~/work" && context.input.program_path == "~/bin/pwd" };"#
+                .into(),
+        }]);
+        let floor = ReachFloor {
+            host_spawner: None,
+            reach: Arc::new(reach),
+            inner: ShellPolicyInterceptor::into_handle_reporting_under(
+                Arc::new(policy),
+                Principal::agent(),
+                GovernedBox::assigned("fixture"),
+                &home,
+            ),
+            recorder: DecisionRecorder::discarding(),
+        };
+        for prefix in [&home, &visible] {
+            let cwd = prefix.join("work");
+            let program_path = prefix.join("bin/pwd");
+            floor
+                .intercept(&EffectAttempt::ShellRun {
+                    command: "pwd",
+                    program: "pwd",
+                    args: &[],
+                    literal: &[],
+                    cwd: cwd.to_str().unwrap(),
+                })
+                .await
+                .expect("shell:exec recognizes the permitted working directory");
+            floor
+                .intercept(&EffectAttempt::ShellSpawn {
+                    command: "pwd",
+                    program: "pwd",
+                    program_path: program_path.to_str().unwrap(),
+                    args: &[],
+                    literal: &[],
+                    cwd: cwd.to_str().unwrap(),
+                })
+                .await
+                .expect("shell:spawn recognizes the permitted program and working directory");
+            for (leaf, allowed) in [("allowed", true), ("other", false)] {
+                let path = prefix.join(leaf);
+                let decision = floor
+                    .intercept(&EffectAttempt::Filesystem {
+                        path: path.to_str().unwrap(),
+                        operation: FsOperation::ReadContent,
+                    })
+                    .await;
+                assert_eq!(decision.is_ok(), allowed, "{}", path.display());
+            }
+        }
+        let destination = home.join("link");
+        for (from, allowed) in [("../visible/allowed", true), ("../visible/other", false)] {
+            let decision = floor
+                .intercept(&EffectAttempt::FilesystemPair {
+                    from,
+                    to: destination.to_str().unwrap(),
+                    operation: box_shell::FsPairOperation::Symlink,
+                })
+                .await;
+            assert_eq!(decision.is_ok(), allowed, "{from}");
+        }
+        let source = visible.join("allowed");
+        let destination = visible.join("other");
+        assert!(
+            floor
+                .intercept(&EffectAttempt::FilesystemPair {
+                    from: source.to_str().unwrap(),
+                    to: destination.to_str().unwrap(),
+                    operation: box_shell::FsPairOperation::Symlink,
+                })
+                .await
+                .is_err()
+        );
+    }
+
     /// **A metadata read the reach floor refuses meets no `::response` precondition**, and an
     /// answered one does.
     #[tokio::test]
@@ -1256,7 +1401,7 @@ mod tests {
         let checked = shared.join("checked.txt");
         std::fs::write(&checked, "checked").expect("the checked file");
         let reach = Arc::new(crate::test_support::with_operator_home(&shared, || {
-            Reach::over_box(&shared, Some(&shared), Some(&shared), &box_root, &[])
+            Reach::over_box(&shared, Some(&shared), Some(&shared), &box_root, &[], &[])
                 .expect("the reachable set is usable")
         }));
         let policy = Arc::new(open_policy(vec![Policy {
@@ -1327,7 +1472,7 @@ mod tests {
     /// A floor over `shared` whose read of `~/gated.txt` needs an earlier `operation` response.
     fn precondition_floor(shared: &Path, box_root: &Path, operation: &str) -> ReachFloor {
         let reach = Arc::new(crate::test_support::with_operator_home(shared, || {
-            Reach::over_box(shared, Some(shared), Some(shared), box_root, &[])
+            Reach::over_box(shared, Some(shared), Some(shared), box_root, &[], &[])
                 .expect("the reachable set is usable")
         }));
         let policy = Arc::new(open_policy(vec![Policy {
@@ -1451,8 +1596,15 @@ mod tests {
         std::fs::create_dir_all(box_root.join("bin")).expect("the box directory's bin");
         std::fs::write(box_root.join("bin/tool"), "#!/bin/sh\n").expect("a planted candidate");
         let reach = Arc::new(crate::test_support::with_operator_home(&shared, || {
-            Reach::over_box(&shared, Some(&shared), Some(&workspace), &box_root, &[])
-                .expect("the reachable set is usable")
+            Reach::over_box(
+                &shared,
+                Some(&shared),
+                Some(&workspace),
+                &box_root,
+                &[],
+                &[],
+            )
+            .expect("the reachable set is usable")
         }));
         let permit = format!(
             r#"@id("workspace") permit(principal, action == Box::Action::"fs:read", resource)
@@ -1519,6 +1671,7 @@ mod tests {
                 Some(&workspace),
                 &box_root,
                 &sources,
+                &[],
             )
             .expect("the reachable set is usable")
         }));

@@ -32,7 +32,7 @@ writes. `packs`, `plugins`, `policies`, `agent-args`, and `file-attributes` go a
 | `[experimental-features]` | See [Experimental native filesystem policy](#experimental-native-filesystem-policy). |
 | `[agent]`, `[tool.<name>]`, `[egress.<name>]`, `[mcp.<name>]`, [`[storage]`](packs-reference.md#storage) | Additions to what the packs say, such as a second project folder in `[agent.filesystem]` or your own credential in `[egress.bedrock.secret]`. They merge over the packs, as [Merge order](#merge-order) states. |
 | `[telemetry]` | Where the box exports its records, such as to an OTLP collector. Box's [`[telemetry.<label>]` reference](../user/config.md#telemetrylabel) lists the keys. A target's `project`, `region`, `log_group`, and `log_stream` can hold [placeholders](#which-fields-take-a-placeholder), so a target can read them from your machine. So can its `destination`, unless it's a `file` target. |
-| `[secret-source.<scheme>]` | A [secret source](plugins.md) of your own, with the full path of its program as the first element of `command`. It reads no input of a pack or a plugin, and no `${{ root }}` or `${{ tool.<name>.root }}`, so you write each value of `command` yourself. A program, the interpreter that its `#!` line starts, or a path that its `command` names in full, such as the path in `-config=<path>`, that sits in your project, in `~/.strands/box`, or in a folder the agent can write, even through a link, stops the run, whatever the project access, and a `deny_write` doesn't change that. The path can be a file, a folder, or a path where nothing is yet, and a folder in `command` that holds a folder the agent can write stops the run too. `box` doesn't check a path that `{ref}` completes. Use a plugin instead when more than one profile needs it. A profile file that you run by its path can't hold one ([Rules](plugins-reference.md#a-profile-file-that-runs-by-its-path)). Its keys are Box's: Box's [`[secret-source.<scheme>]` reference](../user/config.md#secret-sourcescheme) lists them, and [A message from Box Core](plugins-reference.md#a-message-from-box-core) maps them to the keys of a plugin. |
+| `[secret-source.<scheme>]` | A [secret source](plugins.md) of your own, with the full path of its program as the first element of `command`. It reads no input of a pack or a plugin, and no `${{ root }}` or `${{ tool.<name>.root }}`, so you write each value of `command` yourself. A program, the interpreter that its `#!` line starts, or a path that its `command` names in full, such as the path in `-config=<path>`, that sits in your project, in `~/.strands/box`, or in a folder the agent can write, even through a link, stops the run, whatever the project access, and a `deny_write` doesn't change that. The path can be a file, a folder, or a path where nothing is yet, and a folder in `command` that holds a folder the agent can write stops the run too. `box` checks each element that holds `{ref}` once more for each reference that your profile names in that scheme, with the name of the reference in place of `{ref}`. When the completed element doesn't start with `/` or `~/`, `box` reads it as a path from `/`, where Box starts the program. Use a plugin instead when more than one profile needs it. A profile file that you run by its path can't hold one ([Rules](plugins-reference.md#a-profile-file-that-runs-by-its-path)). Its keys are Box's: Box's [`[secret-source.<scheme>]` reference](../user/config.md#secret-sourcescheme) lists them, and [A message from Box Core](plugins-reference.md#a-message-from-box-core) maps them to the keys of a plugin. |
 
 A profile holds no `extend`, `[inputs]`, `[pack]`, or `[[mcp-servers]]`, and `box` stops at any
 other key it does not know. `box run` sets a few keys for each run, so `box` refuses a profile that
@@ -90,7 +90,7 @@ agent pack's.
 | `command` | The agent's program and its arguments, as in [An agent pack's `[run]`](packs-reference.md#an-agent-packs-run). |
 | `dependency` | A list of other tables. It changes nothing about the run. |
 | `env` | The agent's variables, by name. A value is a string, a `{ value = ..., when = ... }` table, or a `{ from = "env:<NAME>" }` table ([A variable from the shell](#a-variable-from-the-shell)). |
-| `filesystem` | The paths the agent reaches, in the lists below. Each entry is a [path](#paths) or an [entry table](#entry-tables). |
+| `filesystem` | The access lists below and [incoming mount selections](#incoming-storage-mounts-on-linux). Access entries are [paths](#paths) or [entry tables](#entry-tables). |
 | `file-watching` | See [`file-watching`](#file-watching). |
 | `ingress` | Only in `[agent]`, so not in an agent pack. A port where the box takes callers and relays them to a server that the agent runs in the box, written as one `[[agent.ingress]]` table for each port, up to five. `listen` is the address that `box` binds, such as `"127.0.0.1:8080"`, and `workload_port` is the port of the agent's server, such as `8081`. A profile's tables add to the packs'. A profile table whose `when` holds replaces the packs' tables for its `workload_port`, such as to listen on `127.0.0.1` instead of `0.0.0.0`. The values hold no placeholder. Ingress is experimental in Box Core, so `box` turns it on for the run. Box's [`[[agent.ingress]]` reference](../user/config.md#agentingress) has the rules. |
 | `native-filesystem-policy` | Only in a profile. See [Experimental native filesystem policy](#experimental-native-filesystem-policy). |
@@ -99,7 +99,7 @@ agent pack's.
 | List | What an entry does |
 | --- | --- |
 | `read`, `write` | Grants reading or writing the path, and everything below a folder. Pair a `write` entry with a `read` entry for the same path. |
-| `read_file`, `write_file` | Grants reading or writing one file. |
+| `read_file`, `write_file` | Grants reading or writing one file. In `[agent]`, `[tool.<name>]`, and `[mcp.<name>]`, `box` leaves out an entry for an existing file that lies inside a folder the same table's `read` or `write` names, unless the file is a link that points outside that folder. The folder entry covers the file, and a `deny` entry still refuses it. |
 | `list` | Grants listing a folder without reading its files, on macOS. Linux refuses this list. |
 | `metadata` | Grants reading file properties below a folder, on macOS. Linux ignores it. Not in a tool table. |
 | `exec` | Grants running the path, or the programs below a folder. Not in a tool table. |
@@ -111,6 +111,66 @@ Box's
 has the details of each list. The agent never gets your shell's environment, and `box` gives it
 read and write on its storage and, with [Project access](#project-access), your project. Add only
 what else the agent needs.
+
+### Incoming storage mounts on Linux
+
+To receive filesystems that a trusted storage process mounts later, select the receiving
+directory in that process's `filesystem.receive_mounts` list:
+
+```toml
+[agent.filesystem]
+read = ["/mnt/data"]
+write = ["/mnt/data"]
+exec = ["/mnt/data"]
+receive_mounts = ["/mnt/data"]
+```
+
+The selected directory must exist when the process starts. The storage process must prepare it
+for Linux mount propagation before Box starts. Box connects that directory during process
+startup; it does not wait for storage to arrive or signal that data is ready. Arrange data
+readiness separately before the workload uses it.
+
+| Setting | What it does |
+| --- | --- |
+| `receive_mounts` | Selects directories whose later mounts reach this process. It adds no native filesystem grant or policy permission. Use `[agent.filesystem]`, `[tool.<name>.filesystem]`, or a local `type = "stdio"` server's `[mcp.<name>.filesystem]`. |
+
+Give the agent whole-directory `read`, `write`, and `exec` access to each selected directory.
+A tool or local MCP server needs whole-directory `read` and `write` access; its existing
+execution rules still apply. A `read` or `write` grant on a covering parent also satisfies these requirements. In CLI
+profiles, the agent's `exec` entry must name the exact selected directory; list other executable
+directories separately. Selection does not make configured programs, their files, or `PATH`
+directories safe to write.
+Selections do not copy between the agent, tools, or servers. Each tool or server connects its
+own selection when that process starts, including a process started after storage arrives.
+
+The agent's selected directories also become host filesystem paths for the built-in Strands
+Shell and Monty interpreters. Each hosted file operation still needs policy permission and
+must pass Box's protected-path checks. A selection for a tool or server does not extend hosted
+access. Ordinary native `read`, `write`, or `exec` grants outside the home and workspace do not
+extend it either; those grants control the native process, not the hosted interpreters.
+Use the [hosted path spelling](../user/config.md#hosted-filesystem-roots) in commands and policy,
+including when the profile selects storage through a symbolic link.
+
+Use absolute directory paths, `~/` paths, or [path placeholders](#paths). Selection entries
+are strings, not `{ path, optional }` entry tables. Box refuses `/`, overlapping selections,
+wildcards, and selections that conflict with denied paths, protected programs or credentials,
+Box's state, or native filesystem policy. The [Core configuration reference](../user/config.md#incoming-mount-declarations)
+owns the complete startup checks.
+
+A pack's selections and a profile's selections add together within the same process. Duplicate
+paths are removed after expansion; `[]` does not clear a pack's selections. Omit the setting
+for the ordinary private mount view. Linux needs no experimental feature flag. On macOS,
+Box rejects the setting even when its list is empty. For a shared profile, guard the setting:
+
+```toml
+[agent.filesystem]
+receive_mounts = { value = ["/mnt/data"], when = "linux" }
+```
+
+Trust the storage process to publish only the intended filesystems. Later mounts retain that
+process's mount flags, including read-only or no-execution flags. Box does not add restrictions
+to each arriving mount. The connection carries mounts into the receiving process; it does
+not grant that process permission to publish mounts back.
 
 ### Entry tables
 
@@ -240,7 +300,8 @@ element) or that starts with a path name, such as `${{ home }}` or a `program` i
 2. Each later placeholder fills one folder or file name. Its value holds no `/`, and it is not `.`
    or `..`.
 3. The result is an absolute path, or a path that starts with `~/` for your home directory, and it
-   holds no `..`.
+   holds no `..`. `box` refuses a path, a `command` element, or a telemetry `destination` that
+   starts with `~//`, because it names no path under your home; write one `/` after `~`.
 
 `box` refuses a path that goes through a link inside a folder the box can write, because the agent
 could change that link. Those folders are your project, the run's storage, `~/.strands/box`, and
@@ -308,7 +369,7 @@ names the version to update to. A requirement that this `box` does not know is r
 
 `box` merges each name in `packs` after its own `extend`, left to right, each pack once, then each
 [plugin](plugins.md) in `plugins`, and your profile last, so the profile wins. Tables merge key by key, and a later file can change a key but
-cannot remove one. These lists join: the filesystem lists, `dependency`, `[storage] directories`,
+cannot remove one. These lists join: the filesystem lists, the `mach` lists of `[mcp.<name>]`, `dependency`, `[storage] directories`,
 the `[[storage.files]]` and `[[storage.hooks]]` rows, the `[[mcp-servers]]` rows, and a tool's own
 `directories` and `files` in `[tool.<name>.storage]`. Every other list is replaced, `command`
 included, so add arguments to the agent with `agent-args`.
@@ -335,7 +396,7 @@ secret.ref = "env://GITHUB_TOKEN"
 | Key | What it does |
 | --- | --- |
 | `destinations` | Required. Up to 100 hosts, each with an optional `:port`, such as `api.github.com`. Not a URL. On a route with a credential, an entry can also hold a path, such as `api.example.com/v1`, and `*.example.com` matches every host below `example.com`, but not `example.com` itself. A route with no credential takes neither, as the list below says. |
-| `secret.ref` | Where the credential comes from: `env://<NAME>` for a variable in the shell where you run `box run`, `aws://<profile>` for an AWS profile, `aws://` with no profile to sign with your default AWS identity, or a reference in a scheme that a [plugin](plugins.md) or your profile declares, such as `op://`, which that source's program reads when the box starts. An input's `from` spells a variable `env:<NAME>`, with no `//`. Without it, the route has no credential. |
+| `secret.ref` | Where the credential comes from: `env://<NAME>` for a variable in the shell where you run `box run`, `aws://<profile>` for an AWS profile, `aws://` with no profile to sign with your default AWS identity, `credsd://<credential>` for a credential in the [credentials daemon](credentials.md#the-credentials-daemon), or a reference in a scheme that a [plugin](plugins.md) or your profile declares, such as `op://`, which that source's program reads when the box starts. [Credentials](credentials.md) explains each source. An input's `from` spells a variable `env:<NAME>`, with no `//`. Without it, the route has no credential. |
 | `secret.header` | The request header that carries the credential, such as `x-api-key`. The default is `Authorization`. |
 | `secret.prefix` | The text before the credential in the header, such as `"token "` for `gh`. The default is `Bearer ` on `Authorization`, and nothing on another header. |
 | `secret.phantom_prefix` | The start of the placeholder key, such as `sk-ant-`, for an agent that checks the format of its key. The default is `strands_box_`. |
@@ -368,34 +429,6 @@ A route with any other key is a route with a credential, so a typo such as `secr
 run instead of opening the hosts. For the same reason, a route's `secret` takes no `when`: to use a
 credential on one system only, write two routes, each with its own `when`. Your profile can replace
 a pack's `destinations`, or add `secret.ref` to give a route a credential.
-
-### `aws://` credentials
-
-A provider pack's route names where its key comes from. Your profile can point it elsewhere with
-`[egress.<route>.secret] ref`, and `box profile show --full` names the routes.
-
-`aws://<PROFILE>` works only on a route that takes a signed request. It signs with the profile's
-static keys, `credential_process`, assume-role, or web identity. `aws://` with no profile name
-signs with the first credentials that the AWS SDK finds outside the box, in this order:
-
-1. The `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` variables in the shell where you run
-   `box run`.
-2. The profile in `~/.aws/config` and `~/.aws/credentials` that `AWS_PROFILE` names, or
-   `default`.
-3. Web identity, such as an EKS service account.
-4. The ECS or EKS container credentials endpoint.
-5. EC2 instance metadata.
-
-So on a cloud machine, `aws://` can sign as the machine's own role. The box prints a
-[warning](../user/egress.md#credential-sources) about it.
-
-Neither form signs with an AWS SSO or `aws login` profile
-([AWS credentials resolve to nothing](troubleshooting.md#aws-credentials-resolve-to-nothing)).
-
-Both `aws://` forms run any `credential_process` in your AWS configuration outside the box. The box
-can't write `~/.aws`, but if you move that configuration with `AWS_CONFIG_FILE` or
-`AWS_SHARED_CREDENTIALS_FILE`, keep the new place out of your project and every other folder the box
-can write.
 
 ## Project access
 
@@ -438,7 +471,7 @@ letters, digits, `.`, `_`, and `-`, or `box` declares no server for it.
 | Table | Who holds it | What it does |
 | --- | --- | --- |
 | With a `type` (`"stdio"` or `"http"`) | Only a profile. | Declares the server yourself, with Box's [`[mcp.<name>]`](../user/config.md#mcpname) keys. It takes the place of the server `box` would declare. |
-| Without a `type` | A profile, or a pack (only `filesystem` and `network`). | Adds to a server that `box` declares: grants in `filesystem`, and `destinations` for a server at a URL. The packs' tables apply first, then your profile's. If `box` declares no server of that name, it leaves the table out and says so. It gives the server no key: a `secret` that adds to or changes the server's own key leaves the server out. To give a server a key, declare it with a `type` and its own `destinations`. |
+| Without a `type` | A profile, or a pack (only `filesystem`, `network`, and `mach`). | Adds to a server that `box` declares: grants in `filesystem` and `mach`, and `destinations` for a server at a URL. The packs' tables apply first, then your profile's. If `box` declares no server of that name, it leaves the table out and says so. It gives the server no key: a `secret` that adds to or changes the server's own key leaves the server out. To give a server a key, declare it with a `type` and its own `destinations`. |
 
 ```toml
 [mcp.fetch.filesystem]
@@ -466,7 +499,23 @@ destinations = ["cdn.example.com"]
   that a program in the box can write, such as `--db-path=data.sqlite` in your project, the run
   stops. The arguments the agent supplies are not checked, so give the server only the grants
   those calls need.
-- In a pack, a `when` goes on one filesystem entry, not on the table.
+- `mach` takes `register` and `lookup`, the lists of macOS Mach services that one local server may
+  use, as Box Core's [Mach services](../user/config.md#mach-services) says. `box` writes them into
+  `box.toml` as you wrote them, and Box Core refuses a name that could reach Apple's services
+  before the run starts. Linux ignores the table.
+
+  ```toml
+  [mcp.playwright.mach]
+  register = ["org.chromium.Chromium.MachPortRendezvousServer.*"]
+  lookup = ["org.chromium.Chromium.MachPortRendezvousServer.*"]
+  ```
+
+- A server at a URL runs no program in the box, so `box` leaves `filesystem`, `mach`, and
+  `network` out of it, whether `box` finds the server or your profile declares it with
+  `type = "http"`. `box profile show` lists each one it leaves out and the files that set it, and
+  the run goes on.
+
+- In a pack, a `when` goes on one entry of a list, not on the table.
 
 ### Install an MCP server from a private npm registry
 
@@ -571,8 +620,7 @@ With native filesystem policy, your policy also decides the file operations that
 tools, and its local MCP servers make directly, on top of their filesystem grants. It needs a
 `box` built with the `native-filesystem-policy` Cargo feature, and:
 
-- On macOS: macOS 27 or later, and a `box` built with the macOS 27 SDK or later, with a valid
-  signature and Apple's Endpoint Security entitlement.
+- On macOS: the [native policy requirements](../user/native-filesystem-policy.md#macos-requirements).
 - On Linux: an ARM64 machine with the required kernel support, and the `CAP_BPF` and
   `CAP_PERFMON` capabilities for `box`, which a normal install does not give it. Linux x86-64
   refuses selection.
@@ -580,6 +628,9 @@ tools, and its local MCP servers make directly, on top of their filesystem grant
 See the
 [prerequisites in Box's own guide](../user/native-filesystem-policy.md)
 and the [build instructions](../dev/manual-testing.md#build-the-native-filesystem-policy-experiment).
+
+These prerequisites apply only when you enable this feature. With it disabled, the
+[standard installation requirements](install.md#requirements) apply.
 
 Turn it on in `profile.toml`. Only a profile holds this table:
 

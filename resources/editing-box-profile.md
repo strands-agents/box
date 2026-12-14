@@ -247,6 +247,7 @@ when { context.input.host like "*dynamodb*" };
 | `fs:move` | `path`, and `operation`: `rename` |
 | `net:connect` | `host`, `port`, and optional `ip4`, `ip6` |
 | `http:request` | `host`, `port`, `method`, `path` (the URL path), `body_bytes`, `intercepted` |
+| `websocket:connect` | The `http:request` fields without `body_bytes`, for a WebSocket handshake |
 | `shell:exec` | `program`, `command`, `arg_count`, `cwd`, and optional `arg1`, `arg2` |
 | `shell:spawn` | The `shell:exec` fields, `program_path`, and optional `credential_reads` |
 | `mcp:call` | `server`, `method`, and optional `tool`, `prompt`, `uri` |
@@ -273,7 +274,8 @@ is 2. The box decides a program that a tool table declares, such as `npm` from `
 5. To refuse one case of something that is permitted, write a `forbid`. A narrow `permit` does not
    limit a broad one.
 6. A host needs both `net:connect` and `http:request`. A route in `profile.toml` writes both, so
-   prefer a route to hand-written network permits.
+   prefer a route to hand-written network permits. A WebSocket also needs a permit on
+   `websocket:connect`, which a route does not write.
 7. Keep the `shell_commands` and `dev_null` rules of the copied `policy.dw` unless the operator
    asks to change them.
 8. An `fs:*` rule decides only the Shell and Monty. The agent's own file tools, each tool, and
@@ -329,6 +331,43 @@ by its `@id`, action, or field.
 Repair the cause in the file that owns it. Do not delete a rule or a grant only to make the
 message go away. Then do [Check a change](#check-a-change).
 
+## Select incoming storage mounts
+
+In `profile.toml`, set `filesystem.receive_mounts` only for the agent, tool, or local stdio MCP
+server that needs incoming Linux mounts. The setting adds no native filesystem grant or policy
+permission and does not inherit between processes. Give the agent whole-directory `read`,
+`write`, and `exec` access, or give a tool or server whole-directory `read` and `write` access. A covering parent `read` or `write`
+grant is enough, but the agent's `exec` entry must name the exact selected directory. Keep
+configured programs, their files, and `PATH` directories outside writable selections.
+
+```toml
+[agent.filesystem]
+read = ["/mnt/data"]
+write = ["/mnt/data"]
+exec = ["/mnt/data"]
+receive_mounts = { value = ["/mnt/data"], when = "linux" }
+```
+
+Use existing absolute directories prepared by the trusted storage process for Linux mount
+propagation. `~/` and path placeholders expand; entry tables, wildcards, and overlapping
+selections are not supported. Pack selections append within the same process and duplicates
+are removed; `[]` cannot remove a pack selection. Omission keeps the ordinary private view.
+On macOS the setting is refused even as `[]`, so guard it with `when = "linux"` for shared profiles.
+No experimental feature flag is required.
+
+The agent's selected directories also become host filesystem paths for Strands Shell and
+Monty. Hosted operations still need policy permission and must pass protected-path checks.
+Tool or server selections and ordinary native grants do not extend hosted access outside the
+home and workspace.
+Hosted commands and policy use the canonical path after symbolic links are resolved. Policy names
+paths below the operator home as `~/<relative path>`. A rule naming a symbolic link does not
+restrict operations that name its canonical target.
+
+Box connects mounts during each process's startup. It does not wait for data or report storage
+readiness. Later mounts keep the publisher's flags; Box adds no restrictions to each arrival.
+Keep selections separate from denied paths, protected programs or credentials, Box state, and
+native filesystem policy. Check the complete rules in the profile reference before adding one.
+
 ## File boundaries and merge rules
 
 In a profile, keep top-level TOML keys, such as `packs`, `policies`, and `agent-args`, before
@@ -339,7 +378,7 @@ has no top-level keys: every key is in a table, and the file starts with `[pack]
 | --- | --- |
 | Profile | `packs`, `plugins`, `policies`, `agent-args`, `file-attributes`; `[profile]`, `[requires]`, `[options]`, `[limits]`, `[project]`, `[filesystem]` with only `deny` and `deny_write`, `[banner]`, `[experimental-features]`, `[agent]`, `[[agent.ingress]]`, `[tool.<name>]`, `[egress.<name>]`, `[mcp.<name>]`, `[storage]`, `[telemetry]`, `[secret-source.<scheme>]` |
 | Agent pack | `[pack]`, `[requires]`, `[inputs.<name>]`, `[run]` with `command`, `dependency`, `file-watching`, and `when`, then `[env]` and `[filesystem]` for the agent, which `box` reads as `[agent]`, plus `[tool.<name>]`, `[egress.<name>]`, `[storage]`, `[telemetry]`, and `[[mcp-servers]]`. It writes no `[agent]` table. |
-| Support pack | `[pack]`, `[requires]`, `[inputs.<name>]`, `[agent]`, `[[agent.ingress]]`, `[tool.<name>]`, `[egress.<name>]`, `[storage]`, `[telemetry]`, `[[mcp-servers]]`; `[mcp.<name>]` may add only `filesystem` and `network` grants. No `[run]`, `[env]`, or `[filesystem]`. |
+| Support pack | `[pack]`, `[requires]`, `[inputs.<name>]`, `[agent]`, `[[agent.ingress]]`, `[tool.<name>]`, `[egress.<name>]`, `[storage]`, `[telemetry]`, `[[mcp-servers]]`; `[mcp.<name>]` may add only `filesystem`, `network`, and `mach` grants. No `[run]`, `[env]`, or `[filesystem]`. |
 | Tool pack | `[pack]`, `[requires]`, `[inputs.<name>]` with the program input, `[run]` with `command` and the tool's other keys, then the tool's tables, such as `[env]` and `[filesystem]`. See [Tools](#tools-and-program-trust). |
 | Plugin | `[plugin]` with `name`, `version`, `kind = "secret-source"`, and `scheme`; optional `[requires]`; `[inputs.<name>]`; `[run]` with `command` and optional `output`; `[env]`, where each entry is `NAME = { from = "env:NAME" }` and nothing else; `[protect]` with only `env`, a list of names of `[env]`, and `paths`, a list of path strings. Nothing else: no `[filesystem]` and no `[secret-source.<scheme>]` table. |
 
@@ -363,7 +402,7 @@ scheme. Put it on the route in the profile, and name the agent's variable in `se
 plugin's `[run] command` is `${{ inputs.<name> }}` for its `program` input, which `[options]` can set to
 another path, and one argument holds `{ref}`. A profile file that runs by its path holds no `[secret-source.<scheme>]`, and in `[options]` it sets no plugin's `program` input, and a plugin's other input only when it is a `bool` or the plugin lists its `values`: use a plugin in `~/.strands/box/plugins/<name>/`, the program on `PATH`, or a profile in `~/.strands/box/profiles/<name>/`. Such a file lists no plugin whose `[inputs]` or `[run] command` reads `${{ profile }}` or `${{ profile.file }}`, which there name that file and its folder: write a fixed path in the plugin. A plugin's `[run] command` and its own `[inputs]` read only the plugin's inputs, and no
 pack and no second plugin declares one of them. A `[secret-source.<scheme>]` in the profile reads no input: write its
-program's full path and each other value of `command`. No source reads `${{ root }}` or `${{ tool.<name>.root }}`. Keep a source's program, its `#!` interpreter, and each full path in its `command`, a folder and a file that is not there yet included, outside the project, `~/.strands/box`, and every write grant, and pass no folder that holds a write grant. A source takes no `when`. No input or `env` entry of a pack or the profile reads a variable that a plugin lists in `[protect] env`, or that a profile's source lists in `pass-secret-env`. An imported MCP server that reads one, or holds your value of one in its `env` or an argument, is
+program's full path and each other value of `command`. No source reads `${{ root }}` or `${{ tool.<name>.root }}`. Keep a source's program, its `#!` interpreter, and each full path in its `command`, a folder and a file that is not there yet included, outside the project, `~/.strands/box`, and every write grant, and pass no folder that holds a write grant. Each element that holds `{ref}` passes the same checks with the name of each reference of that scheme in place of `{ref}`, read from `/` when it is a relative path. A source takes no `when`. No input or `env` entry of a pack or the profile reads a variable that a plugin lists in `[protect] env`, or that a profile's source lists in `pass-secret-env`. An imported MCP server that reads one, or holds your value of one in its `env` or an argument, is
 left out. A `[[storage.files]]` row whose `source` is, holds, or lies in a path that a plugin's
 `[protect] paths` names, or that a profile's source lists in `reads` or `deny`, fails.
 Neither file sets run-owned `name`, `box_dir`, `workspace`, `policy`, or `[telemetry.records]`.
@@ -520,6 +559,7 @@ Read the complete declaration before changing an option or its constraints in a 
 | `values` | Allowed values |
 | `program` | For `type = "program"`, the executable name to discover; cannot be combined with `default` |
 | `search` | With `program`, ordered search folders; defaults to `PATH`. Entries may contain placeholders or `*`; `{ env = "PATH" }` expands the host's search path. Version matches are tried newest first. |
+| `installation` | With `program`, `["npm"]`: an npm global launcher resolves to the native program its platform package names. Grants nothing by itself. |
 | `warning` | What choosing a value permits. Creation shows it with the input's question and saves the answer even when it is the default. Cannot combine with `from` or program discovery. |
 
 The value precedence is the profile's option, then a nonempty `from` variable (with `key`, a
@@ -668,6 +708,9 @@ read_file = [
 
 The only entry keys are required `path`, optional `optional` (default `false`), and `when`.
 An optional missing path or broken link is dropped.
+A `read_file` or `write_file` entry for an existing file inside a folder that the same table's
+`read` or `write` names is dropped too, unless the file is a link that points outside that
+folder. The folder entry covers the file, and a `deny` entry still refuses it.
 
 ### Conditions
 
@@ -1024,8 +1067,13 @@ imported agent configuration:
 read = ["${{ home }}/notes"]
 ```
 
-A pack can add only `filesystem` and `network`; a profile can add other server settings. If the
-server is absent, an extension is omitted and reported. A profile table with `type` replaces the
+A pack can add only `filesystem`, `network`, and `mach`; a profile can add other server settings.
+`mach` holds `register` and `lookup`, the macOS Mach services a local server may use, and these
+lists join across packs and the profile like the filesystem lists. Box Core checks each name, by
+the rules under Mach services in its configuration reference, and a name it refuses stops the run
+with the reason, before the agent starts. If the
+server is absent, an extension is omitted and reported. If the server is remote (`http`), found or
+declared, its `filesystem`, `mach`, and `network` are omitted and reported. A profile table with `type` replaces the
 discovered declaration. The host entry remains in the agent configuration import; the profile
 table supplies its permissions and Box configuration. If the host has no entry, supply the
 agent-side configuration separately. When the table changes the executable filename or

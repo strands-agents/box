@@ -356,7 +356,8 @@ pub enum Error {
     /// what is in it. The path can be a file, a folder, or absent. A `deny_write` does not keep it,
     /// because the program runs outside every sandbox.
     #[error(
-        "{program} {} the write grant {grant} of `[{writer}]`, so the workload can {}; keep the program of each secret source, its `#!` interpreter, and each path in its `command`, outside every write grant",
+        "{program}{} {} the write grant {grant} of `[{writer}]`, so the workload can {}; keep the program of each secret source, its `#!` interpreter, and each path in its `command`, outside every write grant",
+        completed(.reference.as_deref()),
         if *.holds { "holds" } else { "lies under" },
         if *.holds { "change what is in it" } else { "replace it" }
     )]
@@ -369,6 +370,20 @@ pub enum Error {
         writer: String,
         /// Whether the path is a folder that holds the grant, and does not lie under it.
         holds: bool,
+        /// The reference whose name completes the path, when `command` writes it with `{ref}`.
+        reference: Option<String>,
+    },
+    /// An incoming selection requires its own exact executable directory entry.
+    #[error(
+        "the `[{table}.filesystem] exec` folder {exec} contains incoming mount selection {selected}; replace that exec entry with the exact selected directory and list any other executable directories separately"
+    )]
+    IncomingMountExecAncestor {
+        /// The process table that selects the incoming directory.
+        table: String,
+        /// The executable ancestor that must retain its ordinary restrictions.
+        exec: PathBuf,
+        /// The selected directory that needs its own executable entry.
+        selected: PathBuf,
     },
     /// An `exec` folder holds a write grant, where the workload can write a program and run it.
     #[error(
@@ -560,6 +575,27 @@ pub enum Error {
         source: std::io::Error,
     },
 
+    /// `box explain` named a well-formed code that this `box` does not know.
+    #[error(
+        "{code} is not a message code that box {version} knows. A newer box may know it; see:\n  {page}"
+    )]
+    UnknownCode {
+        /// The code as given, in capitals.
+        code: String,
+        /// The version of this `box`.
+        version: &'static str,
+        /// The message codes page on `main`.
+        page: String,
+    },
+
+    /// An explanation could not be written.
+    #[error("cannot write the explanation to stdout: {source}")]
+    ExplainOutput {
+        /// The write failure.
+        #[source]
+        source: std::io::Error,
+    },
+
     /// Decision output or its warnings could not be written.
     #[error("cannot write records to {stream}: {source}")]
     RecordsOutput {
@@ -649,4 +685,12 @@ fn located(path: &Path, line: Option<usize>) -> String {
         Some(line) => format!("{}:{line}", path.display()),
         None => path.display().to_string(),
     }
+}
+
+/// The clause after a path that `reference` completes in the `command` of a secret source, or
+/// nothing for a path that the `command` writes in full.
+pub(crate) fn completed(reference: Option<&str>) -> String {
+    reference.map_or_else(String::new, |reference| {
+        format!(", which the reference {reference} completes,")
+    })
 }

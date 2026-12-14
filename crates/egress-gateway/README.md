@@ -15,7 +15,7 @@ operators inspecting egress decisions.
 
 ## Public Interface
 
-The crate root is the complete public API — 37 names, 31 unconditional and 6
+The crate root is the complete public API — 38 names, 32 unconditional and 6
 behind the `tls-intercept` feature:
 
 | Area | Items |
@@ -24,7 +24,7 @@ behind the `tls-intercept` feature:
 | Boundary values | `HeaderMap`, `InterceptedRequest`, `InterceptedResponse`, `Mutation`, `MutationTarget`, `Target` |
 | Credential mutators | `CapabilitySet`, `CredentialCapability` |
 | Host spelling | `is_bindable_host`, `normalize_host` |
-| Effect lifecycle | `EffectAttempt`, `EffectInterceptor`, `EffectOutcome`, `EffectPermit`, `McpFrame`, `McpListReply`, `ReplyObserver` |
+| Effect lifecycle | `EffectAttempt`, `EffectInterceptor`, `EffectOutcome`, `EffectPermit`, `McpFrame`, `McpListReply`, `McpSource`, `ReplyObserver` |
 | Remote MCP | `McpTarget`, `McpTargetIdentity`, `canonicalize_mcp_frame`, `mcp_denial_response`, `refuse_duplicate_mcp_keys` |
 | Audit seam | `Emitter`, `StubEmitter` |
 | Errors | `PROXY_ORIGIN_HEADER`, `PROXY_ORIGIN_VALUE`, `ProxyError`, `Result` |
@@ -65,18 +65,32 @@ kinds, and the proxy presents each one immediately before its effect:
 | Attempt | Fields | Reported when |
 |---|---|---|
 | `EffectAttempt::Connect` | `host`, `port`, `address`, `http_visibility` | before one upstream socket opens, once per pinned address |
-| `EffectAttempt::HttpRequest` | `host`, `port`, `method`, `path`, `body_bytes` | after the request is serialized, before it is written |
+| `EffectAttempt::HttpRequest` | `host`, `port`, `method`, `path`, `body_bytes`, `intercepted`, `mcp`, `mcp_source`, `websocket` | after the request is serialized, before it is written |
 | `EffectAttempt::ResponseRelease` | `host`, `port`, `method`, `path`, `status` | after header controls and required catalog capture, before the workload receives bytes |
 
-No attempt carries a header, a body, or credential material. `path` excludes the
+HTTP routing fields carry no credential header or body content. `path` excludes the
 query string and is the path the workload sent, captured before any credential
 edit. `HttpRequest::body_bytes` is the complete request body length. Response release requires
 no upfront body length.
 
+For an MCP request, `HttpRequest::mcp_source` identifies the HTTP method, upstream scheme, host, port,
+and the forwarded path and query after credential edits and any backend prefix. Backend routing and
+HTTP-to-HTTPS upgrades determine these upstream values; the logical policy routing fields stay unchanged.
+The source metadata contains an endpoint digest rather than the forwarded path and query. The effect's
+existing `path` field still carries the original path. The source also carries the request's single
+`Mcp-Session-Id`, when present. Its `Debug` implementation redacts that value.
+
+The corresponding `McpListReply` carries the same endpoint digest and session, the request's
+JSON-RPC identifier as JSON text, and its pagination cursor. The consumer must match the reply
+identifier and keep catalogs separate by source. A `tools/list` request must name JSON-RPC 2.0,
+carry a string or integer identifier, and use a string cursor when present. The gateway refuses
+ambiguous or invalid session headers before forwarding the request.
+
 Both `EffectPermit` methods consume `self: Box<Self>`, so one permit reaches
 exactly one terminal transition. The proxy reports `EffectOutcome::Connected`,
 `ConnectFailed`, `Replied`, `Completed`, `Failed`, `Partial`, or `Indeterminate`. A dropped
-permit becomes `mark_indeterminate`, so an early return or a panic still reports.
+permit becomes `mark_indeterminate`, so an early return or a panic still reports. A host that
+fails to resolve reports `ConnectFailed` on its `Resolve` permit.
 
 For an MCP `tools/call`, a permit can return a `ReplyObserver` from `reply_observer`, and the
 proxy asks the server for an uncompressed reply. The proxy copies the reply as it passes to the
@@ -109,6 +123,10 @@ list of its own. A metadata or link-local address is refused by a policy `forbid
 A capability returns either its mutations — empty when it does not apply to the
 exchange — or a fault on a credential integrity failure such as a phantom
 mismatch, an ambiguous binding, or a signer error. It cannot authorize.
+
+The intercepting gateway keeps the scrubber for a rotating token with the request through
+response delivery. The separate `apply_to_request` and `apply_to_response` calls cannot carry
+that state. `apply_to_request` refuses rotating credentials before applying any edits.
 
 Any fault denies the exchange, whatever the order of the capabilities.
 `apply_to_request` and `apply_to_response` apply the mutations only when no
@@ -247,6 +265,8 @@ certificate that does not parse as a root is skipped. `upstream_read_deadline` s
 upstream TLS, request transmission, and complete response receipt.
 Arriving chunks do not reset it. If delivery has started, expiry closes the incomplete response.
 Once upstream receipt finishes, this deadline does not bound the final workload write.
+After a WebSocket opens, the same value is also its idle limit. The gateway ends both connections
+when no byte moves in either direction for that long, and each byte starts the wait again.
 `box.toml` exposes no key for it.
 
 Responses stream through bounded buffers, including credentialed responses and ordinary HTTP MCP

@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
-#[cfg(feature = "experimental-idle-flush")]
 use std::time::Duration;
 
 use dogwood_language::{
@@ -21,7 +20,7 @@ use dogwood_local_engine::{
     PolicyToken, Verb, Write,
 };
 
-use crate::check::{Finding, Refused, RuleRef, annotated_id};
+use crate::check::{Finding, Refused, RuleRef, annotated_id, annotations};
 use crate::error::{PolicyError, PolicyStagingError};
 use crate::outcome::Delivery;
 use crate::request::{ActionRequest, Principal, Request, RequestId};
@@ -77,15 +76,53 @@ pub(crate) struct DogwoodEngine {
     engine: Mutex<DurableTemporalEngine>,
     request_scope: Arc<()>,
     rule_ids: HashMap<PolicyToken, RuleId>,
-    request_schema: cedar_policy::Schema,
-    tool_actions: std::collections::HashSet<cedar_policy::EntityUid>,
-    tool_inputs: crate::mcp_input::ToolInputs,
-    /// The locations a filesystem event reports, from the request schema.
-    locations: Locations,
+    request_schema: RequestSchema,
     /// Outcome events the history refused, recorded before the next decision.
     pending_outcomes: Mutex<Vec<EventBuilder>>,
     #[cfg(test)]
     fixed_clock: Option<Arc<AtomicI64>>,
+}
+
+/// The validated request gate and tool input/output types for one schema selection.
+#[derive(Debug)]
+pub(crate) struct RequestSchema {
+    cedar: cedar_policy::Schema,
+    tool_actions: std::collections::HashSet<cedar_policy::EntityUid>,
+    tool_inputs: Arc<crate::mcp_input::ToolInputs>,
+    /// The locations a filesystem event reports.
+    locations: Locations,
+}
+
+impl From<ActionSchema> for RequestSchema {
+    fn from(schema: ActionSchema) -> Self {
+        Self {
+            cedar: schema.cedar,
+            tool_actions: schema.tool_actions,
+            tool_inputs: Arc::new(schema.tool_inputs),
+            locations: schema.locations,
+        }
+    }
+}
+
+impl RequestSchema {
+    pub(crate) fn declares_tool_action(&self, action: &cedar_policy::EntityUid) -> bool {
+        self.tool_actions.contains(action)
+    }
+
+    /// Retains the selected output schema and conformed input until the reply arrives.
+    pub(crate) fn pending_tool_response(
+        &self,
+        request_id: RequestId,
+        identity: ActionIdentity,
+        input: Value,
+    ) -> crate::PendingToolResponse {
+        crate::PendingToolResponse {
+            request_id,
+            identity,
+            input,
+            output_schema: Arc::clone(&self.tool_inputs),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -169,13 +206,17 @@ impl Drop for DogwoodEngine {
         let mut pending = match self.pending_outcomes.get_mut() {
             Ok(pending) => std::mem::take(pending),
             Err(_) => {
-                eprintln!("policy: warn: pending outcome lock poisoned; kept outcomes are lost");
+                diagnostics::diag!(
+                    P0301,
+                    "pending outcome lock poisoned; kept outcomes are lost"
+                );
                 return;
             }
         };
         if let Err(error) = self.submit_pending(&mut pending) {
-            eprintln!(
-                "policy: warn: {} kept outcome(s) not recorded at shutdown: {error}",
+            diagnostics::diag!(
+                P0301,
+                "{} kept outcome(s) not recorded at shutdown: {error}",
                 pending.len()
             );
         }
@@ -333,10 +374,7 @@ impl DogwoodEngine {
                 rule_ids: rule_ids(&engine),
                 engine: Mutex::new(engine),
                 request_scope: Arc::new(()),
-                request_schema: effective_schema.cedar,
-                tool_actions: effective_schema.tool_actions,
-                tool_inputs: effective_schema.tool_inputs,
-                locations: effective_schema.locations,
+                request_schema: effective_schema.into(),
                 pending_outcomes: Mutex::new(Vec::new()),
                 #[cfg(test)]
                 fixed_clock: None,
@@ -354,7 +392,7 @@ impl DogwoodEngine {
         let effective_schema = composed_action_schema(operator.locations(), &[], &[])?;
         let engine = open_history(history, durable_config())
             .map_err(|error| PolicyStagingError::Durable(error.to_string()))?;
-        Self::from_staging_engine(engine, effective_schema)
+        Self::from_staging_engine(engine, effective_schema.into())
     }
 
     pub(crate) fn open_for_staging_file(
@@ -368,7 +406,7 @@ impl DogwoodEngine {
         drop(history);
         let engine = recover_history(log, label, durable_config(), SNAPSHOT_INTERVAL)
             .map_err(|error| PolicyStagingError::Durable(error.to_string()))?;
-        Self::from_staging_engine(engine, effective_schema)
+        Self::from_staging_engine(engine, effective_schema.into())
     }
 
     #[cfg(test)]
@@ -380,12 +418,12 @@ impl DogwoodEngine {
         let config = durable_config().with_fault_injector(faults);
         let engine = open_history(history, config)
             .map_err(|error| PolicyStagingError::Durable(error.to_string()))?;
-        Self::from_staging_engine(engine, effective_schema)
+        Self::from_staging_engine(engine, effective_schema.into())
     }
 
     fn from_staging_engine(
         engine: DurableTemporalEngine,
-        request_schema: ActionSchema,
+        request_schema: RequestSchema,
     ) -> Result<Self, PolicyStagingError> {
         if engine.has_policy() && engine.event_schema().as_deref() != Some(EVENTS_DWSCHEMA) {
             return Err(PolicyStagingError::Durable(
@@ -397,10 +435,7 @@ impl DogwoodEngine {
             rule_ids: rule_ids(&engine),
             engine: Mutex::new(engine),
             request_scope: Arc::new(()),
-            request_schema: request_schema.cedar,
-            tool_actions: request_schema.tool_actions,
-            tool_inputs: request_schema.tool_inputs,
-            locations: request_schema.locations,
+            request_schema,
             pending_outcomes: Mutex::new(Vec::new()),
             #[cfg(test)]
             fixed_clock: None,
@@ -408,7 +443,23 @@ impl DogwoodEngine {
     }
 
     pub(crate) fn declares_tool_action(&self, action: &cedar_policy::EntityUid) -> bool {
-        self.tool_actions.contains(action)
+        self.request_schema.declares_tool_action(action)
+    }
+
+    pub(crate) fn request_schema(&self) -> &RequestSchema {
+        &self.request_schema
+    }
+
+    /// Retain the request's schema until its reply arrives, even if another source is selected.
+    #[cfg(test)]
+    pub(crate) fn pending_tool_response(
+        &self,
+        request_id: RequestId,
+        identity: ActionIdentity,
+        input: Value,
+    ) -> crate::PendingToolResponse {
+        self.request_schema
+            .pending_tool_response(request_id, identity, input)
     }
 
     /// Record the `::response` of one per-tool `tools/call`, with its request's `input` and `output.reply`.
@@ -422,6 +473,7 @@ impl DogwoodEngine {
             request_id,
             identity,
             input,
+            output_schema,
         } = response;
         self.verify_request_id(&request_id)?;
         let mut output = vec![(attr::REPLY, Value::String(reply.eid().to_string()))];
@@ -431,7 +483,7 @@ impl DogwoodEngine {
             && let Some(projected) = identity
                 .cedar_uid()
                 .ok()
-                .and_then(|action| self.tool_inputs.project_output(&action, structured))
+                .and_then(|action| output_schema.project_output(&action, structured))
         {
             output.push((attr::STRUCTURED, json_value(&projected)));
         }
@@ -446,7 +498,7 @@ impl DogwoodEngine {
 
     /// A tool call's arguments with each union member placed in its declared `typeChoice` record.
     fn conformed_arguments(
-        &self,
+        request_schema: &RequestSchema,
         request: ActionRequest<'_>,
         identity: &ActionIdentity,
     ) -> Result<Option<serde_json::Value>, PolicyError> {
@@ -457,7 +509,9 @@ impl DogwoodEngine {
         else {
             return Ok(None);
         };
-        self.tool_inputs.conform(&identity.cedar_uid()?, arguments)
+        request_schema
+            .tool_inputs
+            .conform(&identity.cedar_uid()?, arguments)
     }
 
     /// Parse, lower, and strict-validate sources against canonical plus MCP schemas.
@@ -493,10 +547,7 @@ impl DogwoodEngine {
         reconcile_staged_policy_set(&mut engine, canonical_policies, installed_schema)?;
         self.rule_ids = rule_ids(&engine);
         drop(engine);
-        self.request_schema = request_schema.cedar;
-        self.tool_actions = request_schema.tool_actions;
-        self.tool_inputs = request_schema.tool_inputs;
-        self.locations = request_schema.locations;
+        self.request_schema = request_schema.into();
         Ok(())
     }
 
@@ -541,10 +592,7 @@ impl DogwoodEngine {
             rule_ids: rule_ids(&engine),
             engine: Mutex::new(engine),
             request_scope: Arc::new(()),
-            request_schema: effective_schema.cedar,
-            tool_actions: effective_schema.tool_actions,
-            tool_inputs: effective_schema.tool_inputs,
-            locations: effective_schema.locations,
+            request_schema: effective_schema.into(),
             pending_outcomes: Mutex::new(Vec::new()),
             fixed_clock: None,
         })
@@ -604,10 +652,7 @@ impl DogwoodEngine {
             rule_ids: rule_ids(&engine),
             engine: Mutex::new(engine),
             request_scope: Arc::new(()),
-            request_schema: effective_schema.cedar,
-            tool_actions: effective_schema.tool_actions,
-            tool_inputs: effective_schema.tool_inputs,
-            locations: effective_schema.locations,
+            request_schema: effective_schema.into(),
             pending_outcomes: Mutex::new(Vec::new()),
             fixed_clock: Some(now),
         })
@@ -648,22 +693,37 @@ impl DogwoodEngine {
         principal: &Principal,
         request: ActionRequest<'_>,
     ) -> (Decision, Option<RequestId>, Option<Value>) {
+        self.decide_recording_with_schema(governed, principal, request, &self.request_schema)
+    }
+
+    /// Records and decides through a selected request gate without changing the installed policy.
+    pub(crate) fn decide_recording_with_schema(
+        &self,
+        governed: &GovernedBox,
+        principal: &Principal,
+        request: ActionRequest<'_>,
+        request_schema: &RequestSchema,
+    ) -> (Decision, Option<RequestId>, Option<Value>) {
         let recorded = match self.pending_outcomes.lock() {
             Ok(mut pending) => self.submit_pending(&mut pending),
             Err(_) => Err("pending outcome lock poisoned".to_string()),
         };
         if let Err(error) = recorded {
-            eprintln!("policy: warn: an earlier outcome is not recorded yet: {error}; denying");
+            diagnostics::diag!(
+                P0202,
+                "an earlier outcome is not recorded yet: {error}; denying"
+            );
             return (Decision::internal_fault(), None, None);
         }
         let identity = request.identity();
-        let conformed_arguments = match self.conformed_arguments(request, &identity) {
-            Ok(arguments) => arguments,
-            Err(error) => {
-                eprintln!("policy: warn: {error}; denying");
-                return (Decision::internal_fault(), None, None);
-            }
-        };
+        let conformed_arguments =
+            match Self::conformed_arguments(request_schema, request, &identity) {
+                Ok(arguments) => arguments,
+                Err(error) => {
+                    diagnostics::diag!(P0202, "{error}; denying");
+                    return (Decision::internal_fault(), None, None);
+                }
+            };
         let conformed = conformed_arguments
             .as_ref()
             .and_then(|arguments| with_arguments(request, arguments));
@@ -688,25 +748,25 @@ impl DogwoodEngine {
                 principal,
                 request,
                 &identity,
-                &self.request_schema,
-                &self.locations,
+                &request_schema.cedar,
+                &request_schema.locations,
             )
             .map(|_| ()),
             ActionRequest::Grammar(request) => crate::schema::to_cedar_input_request(
                 principal,
                 &identity,
                 request.input(),
-                &self.request_schema,
+                &request_schema.cedar,
             )
             .map(|_| ()),
         };
         if let Err(error) = gate {
-            eprintln!("policy: warn: {error}; denying");
+            diagnostics::diag!(P0202, "{error}; denying");
             return (Decision::internal_fault(), None, None);
         }
         let fs_locations = match request {
             ActionRequest::Request(Request::Fs { path, .. }) => {
-                Some(location_value(&self.locations, &path.reported()))
+                Some(location_value(&request_schema.locations, &path.reported()))
             }
             _ => None,
         };
@@ -753,7 +813,7 @@ impl DogwoodEngine {
                 tool_input,
             ),
             Err(error) => {
-                eprintln!("policy: warn: {error}; denying");
+                diagnostics::diag!(P0202, "{error}; denying");
                 (Decision::internal_fault(), None, None)
             }
         }
@@ -769,9 +829,10 @@ impl DogwoodEngine {
     ) -> Result<(), PolicyError> {
         self.verify_request_id(request_id)?;
         let locations = match outcome {
-            Outcome::Fs { path, .. } => {
-                Some(location_value(&self.locations, &path.to_string_lossy()))
-            }
+            Outcome::Fs { path, .. } => Some(location_value(
+                &self.request_schema.locations,
+                &path.to_string_lossy(),
+            )),
             _ => None,
         };
         self.record_outcome(with_request_id(
@@ -845,7 +906,6 @@ impl DogwoodEngine {
         }
     }
 
-    #[cfg(feature = "experimental-idle-flush")]
     pub(crate) fn set_periodic_history(
         &self,
         max_events: u32,
@@ -863,17 +923,14 @@ impl DogwoodEngine {
             .map_err(|error| PolicyError::Evaluation(error.to_string()))
     }
 
-    #[cfg(feature = "experimental-idle-flush")]
     pub(crate) fn flush_history(&self) -> Result<(), PolicyError> {
         self.flush_history_mode(false)
     }
 
-    #[cfg(feature = "experimental-idle-flush")]
     pub(crate) fn flush_history_for_timer(&self) -> Result<(), PolicyError> {
         self.flush_history_mode(true)
     }
 
-    #[cfg(feature = "experimental-idle-flush")]
     fn flush_history_mode(&self, retry_clock: bool) -> Result<(), PolicyError> {
         let mut pending = self
             .pending_outcomes
@@ -916,7 +973,13 @@ impl DogwoodEngine {
         if std::thread::current().name() == Some("linux-native-policy")
             && std::env::var("BOX_NATIVE_TEST_FAULT").as_deref() == Ok("policy-lock")
         {
-            eprintln!("NATIVE_TEST_FAULT=policy-lock");
+            #[allow(
+                clippy::print_stderr,
+                reason = "a test-harness protocol line, not a message"
+            )]
+            {
+                eprintln!("NATIVE_TEST_FAULT=policy-lock");
+            }
             loop {
                 std::thread::park();
             }
@@ -953,7 +1016,7 @@ impl DogwoodEngine {
         let attribution = match attribution {
             Ok(attribution) => attribution,
             Err(error) => {
-                eprintln!("policy: warn: {error}; denying");
+                diagnostics::diag!(P0202, "{error}; denying");
                 return Ok((Some(Decision::internal_fault()), offset));
             }
         };
@@ -961,7 +1024,7 @@ impl DogwoodEngine {
         let mut errors = response.diagnostics().errors().peekable();
         if errors.peek().is_some() {
             let joined = errors.collect::<Vec<_>>().join("; ");
-            eprintln!("policy: warn: dogwood evaluation failed: {joined}; denying");
+            diagnostics::diag!(P0201, "dogwood evaluation failed: {joined}; denying");
             return Ok((
                 Some(Decision::Deny {
                     reason: DenyReason::InternalFault,
@@ -1036,8 +1099,13 @@ pub(crate) fn expand_policy_source(source: &str) -> Result<Vec<ExpandedPolicy>, 
     let service = service_schema()?;
     let parsed = dogwood_language::ParsedPolicySet::parse(source, &service)
         .map_err(|error| parse_refused(source, &error, true))?;
+    // Lowering keeps only the last value of a repeated annotation, and the refusals below name
+    // a rule by its first `@id`, so this pass runs first.
+    refuse_repeated_annotations(&parsed, &[])?;
     refuse_providers(&parsed, &[])?;
+    refuse_unknown_annotations(&parsed, &[])?;
     refuse_unrecorded_mcp_errors(&parsed, &[])?;
+    refuse_unrecorded_connect_errors(&parsed, &[])?;
     refuse_unknown_mcp_replies(&parsed, &[])?;
     Ok(parsed
         .policies()
@@ -1397,8 +1465,13 @@ pub(crate) fn check_against(
     let service = service_schema()?;
     let parsed = dogwood_language::ParsedPolicySet::parse(source, &service)
         .map_err(|error| parse_refused(source, &error, authored))?;
+    // Lowering keeps only the last value of a repeated annotation, and the refusals below name
+    // a rule by its first `@id`, so this pass runs first.
+    refuse_repeated_annotations(&parsed, positions)?;
     refuse_providers(&parsed, positions)?;
+    refuse_unknown_annotations(&parsed, positions)?;
     refuse_unrecorded_mcp_errors(&parsed, positions)?;
+    refuse_unrecorded_connect_errors(&parsed, positions)?;
     refuse_unknown_mcp_replies(&parsed, positions)?;
     let canonical_policies = parsed
         .policies()
@@ -1531,10 +1604,160 @@ fn refuse_providers(
     ))
 }
 
+/// What the refusal of a repeated annotation tells its author to do.
+const ONE_OF_EACH: &str = "a rule carries `@id` and `@description` at most once each, so keep one";
+
+/// Refuse a bundle in which a rule carries `@id` or `@description` more than once.
+fn refuse_repeated_annotations(
+    parsed: &dogwood_language::ParsedPolicySet,
+    positions: &[usize],
+) -> Result<(), Refused> {
+    let mut reasons = Vec::new();
+    let mut findings = Vec::new();
+    for policy in parsed.policies() {
+        let index = authored_index(positions, policy.index());
+        let source = policy.expanded_source();
+        let annotations = annotations(&source);
+        let values = |key: &str| -> Vec<String> {
+            annotations
+                .iter()
+                .filter(|(name, _)| name == key)
+                .map(|(_, value)| format!("{:?}", value.as_deref().unwrap_or_default()))
+                .collect()
+        };
+        let ids = values("id");
+        let id_repeated = ids.len() > 1;
+        // A repeated `@id` has no one value to name the rule by.
+        let id = if id_repeated {
+            None
+        } else {
+            annotated_id(&source)
+        };
+        let position = index.saturating_add(1);
+        let rule = if id_repeated {
+            format!("rule {position}")
+        } else {
+            format!(
+                "{} (rule {position})",
+                parsed_rule_name(&source, id.as_deref())
+            )
+        };
+        let repeated: Vec<String> = [("id", ids), ("description", values("description"))]
+            .into_iter()
+            .filter(|(_, values)| values.len() > 1)
+            .map(|(key, values)| format!("`@{key}` {} times ({})", values.len(), values.join(", ")))
+            .collect();
+        if repeated.is_empty() {
+            continue;
+        }
+        let reason = format!("{rule} carries {}", repeated.join(" and "));
+        findings.push(
+            Finding::new(reason.clone())
+                .with_help(Some(ONE_OF_EACH.to_string()))
+                .with_rules(vec![RuleRef::new(index, id)]),
+        );
+        reasons.push(reason);
+    }
+    if findings.is_empty() {
+        return Ok(());
+    }
+    Err(Refused::new(
+        PolicyError::RepeatedAnnotation(format!("{}; {ONE_OF_EACH}", reasons.join("; "))),
+        findings,
+    ))
+}
+
+/// What the refusal of an unknown annotation tells its author to do with any other note.
+const KNOWN_ANNOTATIONS: &str =
+    "Box reads only `@id` and `@description`; keep any other note as a `//` comment";
+
+/// Refuse a bundle in which a rule carries an annotation other than `@id` or `@description`.
+fn refuse_unknown_annotations(
+    parsed: &dogwood_language::ParsedPolicySet,
+    positions: &[usize],
+) -> Result<(), Refused> {
+    let mut reasons = Vec::new();
+    let mut findings = Vec::new();
+    for policy in parsed.policies() {
+        let index = authored_index(positions, policy.index());
+        let source = policy.expanded_source();
+        let id = annotated_id(&source);
+        let rule = format!(
+            "{} (rule {})",
+            parsed_rule_name(&source, id.as_deref()),
+            index.saturating_add(1)
+        );
+        let annotations = annotations(&source);
+        let names = annotations.iter().map(|(name, _)| name.as_str());
+        let mut unknown: Vec<String> = Vec::new();
+        for name in names.filter(|name| !matches!(*name, "id" | "description")) {
+            // `@id` names the rule and `@description` holds its text, so only `id` in another
+            // case is taken for `@id`.
+            let known = if name.eq_ignore_ascii_case("id") {
+                "id"
+            } else {
+                "description"
+            };
+            unknown.push(format!("`@{name}` (did you mean `@{known}`?)"));
+            findings.push(
+                Finding::new(format!("{rule} carries the unknown annotation `@{name}`"))
+                    .with_help(Some(format!(
+                        "did you mean `@{known}`? {KNOWN_ANNOTATIONS}"
+                    )))
+                    .with_rules(vec![RuleRef::new(index, id.clone())]),
+            );
+        }
+        if !unknown.is_empty() {
+            let plural = if unknown.len() > 1 { "s" } else { "" };
+            reasons.push(format!(
+                "{rule} carries the unknown annotation{plural} {}",
+                unknown.join(" and ")
+            ));
+        }
+    }
+    if findings.is_empty() {
+        return Ok(());
+    }
+    Err(Refused::new(
+        PolicyError::UnknownAnnotation(format!("{}; {KNOWN_ANNOTATIONS}", reasons.join("; "))),
+        findings,
+    ))
+}
+
 /// Refuse a temporal predicate on an MCP action's `::error`, which Box never records.
 fn refuse_unrecorded_mcp_errors(
     parsed: &dogwood_language::ParsedPolicySet,
     positions: &[usize],
+) -> Result<(), Refused> {
+    refuse_unrecorded_errors(
+        parsed,
+        positions,
+        is_mcp_event,
+        "Box records every MCP outcome as `::response`, so the predicate cannot match; name \
+         `::response` instead",
+    )
+}
+
+/// Refuse a temporal predicate on `net:connect::error`, which Box never records.
+fn refuse_unrecorded_connect_errors(
+    parsed: &dogwood_language::ParsedPolicySet,
+    positions: &[usize],
+) -> Result<(), Refused> {
+    refuse_unrecorded_errors(
+        parsed,
+        positions,
+        is_connect_event,
+        "Box records every connect outcome as `::response`, so the predicate cannot match; name \
+         `::response{ output.connected: false }` for a connect that failed",
+    )
+}
+
+/// Refuse a temporal predicate on the `::error` of an action `unrecorded` selects, with `advice`.
+fn refuse_unrecorded_errors(
+    parsed: &dogwood_language::ParsedPolicySet,
+    positions: &[usize],
+    unrecorded: fn(&[String], &str) -> bool,
+    advice: &str,
 ) -> Result<(), Refused> {
     let mut findings = Vec::new();
     for policy in parsed.policies() {
@@ -1544,9 +1767,7 @@ fn refuse_unrecorded_mcp_errors(
         }
         let mut named: Vec<String> = predicates
             .into_iter()
-            .filter(|(namespace, action, kind)| {
-                kind == KIND_ERROR && is_mcp_event(namespace, action)
-            })
+            .filter(|(namespace, action, kind)| kind == KIND_ERROR && unrecorded(namespace, action))
             .map(|(namespace, action, kind)| {
                 format!("{}::{action:?}::{kind}", namespace.join("::"))
             })
@@ -1573,11 +1794,7 @@ fn refuse_unrecorded_mcp_errors(
     }
     let named = findings.iter().map(Finding::message).collect::<Vec<_>>();
     Err(Refused::new(
-        PolicyError::UnsupportedClause(format!(
-            "{}; Box records every MCP outcome as `::response`, so the predicate cannot match; \
-             name `::response` instead",
-            named.join("; ")
-        )),
+        PolicyError::UnsupportedClause(format!("{}; {advice}", named.join("; "))),
         findings,
     ))
 }
@@ -1902,6 +2119,11 @@ fn is_mcp_event(namespace: &[String], action: &str) -> bool {
         [_, kind] => kind == "Action",
         _ => false,
     }
+}
+
+/// Whether a predicate's action is `net:connect`.
+fn is_connect_event(namespace: &[String], action: &str) -> bool {
+    namespace == FIXED_ACTION_NAMESPACE && action == crate::schema::action::NET_CONNECT
 }
 
 /// Collect the namespace, action, and kind of every predicate in a temporal condition.
@@ -2517,8 +2739,7 @@ fn entity_json_value(value: &serde_json::Value) -> Value {
     }
 }
 
-/// Build the history-kind event for one observed effect: a `response` when the
-/// effect happened, an `error` when it did not.
+/// Build the history-kind event for one observed effect, of the kind `outcome_kind` gives it.
 fn outcome_event(
     governed: &GovernedBox,
     principal: &Principal,
@@ -2542,16 +2763,12 @@ fn outcome_event(
 /// excludes the guess on `output.result` instead.
 ///
 /// A non-zero exit status is still a `response`: the command ran, and its status is
-/// the workload's outcome, not a mediation failure.
+/// the workload's outcome, not a mediation failure. A connect that failed is a `response`
+/// for the same reason, so a connect cap counts it, and `output.connected` separates it
+/// from an open socket.
 fn outcome_kind(outcome: &Outcome<'_>) -> &'static str {
     match outcome {
-        Outcome::Connect { connected, .. } => {
-            if *connected {
-                KIND_RESPONSE
-            } else {
-                KIND_ERROR
-            }
-        }
+        Outcome::Connect { .. } | Outcome::Unresolved { .. } => KIND_RESPONSE,
         Outcome::Http { delivery, .. } => {
             if matches!(delivery, Delivery::Failed) {
                 KIND_ERROR
@@ -2607,8 +2824,8 @@ fn with_fields(
 /// the request it completes, so a rule correlates the two by action.
 fn outcome_action_id(outcome: &Outcome<'_>) -> &'static str {
     match outcome {
-        Outcome::Connect { .. } => action::NET_CONNECT,
-        Outcome::Http { .. } => action::HTTP_REQUEST,
+        Outcome::Connect { .. } | Outcome::Unresolved { .. } => action::NET_CONNECT,
+        Outcome::Http { websocket, .. } => crate::schema::http_action_id(*websocket),
         Outcome::ShellRun { .. } => action::SHELL_EXEC,
         Outcome::ShellSpawn { .. } => action::SHELL_SPAWN,
         // The response names the SAME coarse action as the request, so a rule joining
@@ -2671,14 +2888,15 @@ fn request_fields(request: &Request<'_>, locations: Option<Value>) -> Vec<(&'sta
             path,
             body_bytes,
             intercepted,
-        } => vec![
-            (attr::HOST, Value::String((*host).to_string())),
-            (attr::PORT, Value::Int(i64::from(*port))),
-            (attr::METHOD, Value::String((*method).to_string())),
-            (attr::PATH, Value::String((*path).to_string())),
-            (attr::BODY_BYTES, Value::Int(clamp(*body_bytes))),
-            (attr::INTERCEPTED, Value::Bool(*intercepted)),
-        ],
+            websocket,
+        } => http_fields(
+            host,
+            *port,
+            method,
+            path,
+            (!websocket).then(|| clamp(*body_bytes)),
+            *intercepted,
+        ),
         Request::McpCall {
             server,
             method,
@@ -2780,7 +2998,7 @@ fn credential_read_fields(paths: &[String]) -> Vec<(&'static str, Value)> {
 /// The `input` fields of a response or error event.
 fn outcome_fields(outcome: &Outcome<'_>, locations: Option<Value>) -> Vec<(&'static str, Value)> {
     match outcome {
-        // Whether the socket opened is carried by the event KIND (`response` vs `error`).
+        // Whether the socket opened is carried by `output.connected`.
         Outcome::Connect {
             host,
             port,
@@ -2794,6 +3012,11 @@ fn outcome_fields(outcome: &Outcome<'_>, locations: Option<Value>) -> Vec<(&'sta
             fields.extend(address_fields(address.ip()));
             fields
         }
+        // No address resolved, as the host request carries none.
+        Outcome::Unresolved { host, port } => vec![
+            (attr::HOST, Value::String((*host).to_string())),
+            (attr::PORT, Value::Int(i64::from(*port))),
+        ],
         Outcome::Http {
             host,
             port,
@@ -2801,20 +3024,18 @@ fn outcome_fields(outcome: &Outcome<'_>, locations: Option<Value>) -> Vec<(&'sta
             path,
             delivery,
             intercepted,
+            websocket,
             ..
-        } => vec![
-            (attr::HOST, Value::String((*host).to_string())),
-            (attr::PORT, Value::Int(i64::from(*port))),
-            (attr::METHOD, Value::String((*method).to_string())),
-            (attr::PATH, Value::String((*path).to_string())),
+        } => http_fields(
+            host,
+            *port,
+            method,
+            path,
             // The DELIVERED count, carried on the schema's `body_bytes`. A budget rule
             // sums this, so it must be what left the box, not what was offered.
-            (
-                attr::BODY_BYTES,
-                Value::Int(clamp(delivery.accepted_bytes())),
-            ),
-            (attr::INTERCEPTED, Value::Bool(*intercepted)),
-        ],
+            (!websocket).then(|| clamp(delivery.accepted_bytes())),
+            *intercepted,
+        ),
         Outcome::ShellRun {
             command,
             program,
@@ -2891,7 +3112,8 @@ fn outcome_fields(outcome: &Outcome<'_>, locations: Option<Value>) -> Vec<(&'sta
 }
 
 /// The `output` fields of a response event: `result` on every filesystem response,
-/// `status` on an HTTP response whose reply arrived, and `status` on every shell response.
+/// `status` on an HTTP response whose reply arrived, `status` on every shell response, and
+/// `connected` on every connect response.
 fn output_fields(outcome: &Outcome<'_>) -> Vec<(&'static str, Value)> {
     match outcome {
         Outcome::Fs { result, .. } => match result.response_result() {
@@ -2911,8 +3133,30 @@ fn output_fields(outcome: &Outcome<'_>) -> Vec<(&'static str, Value)> {
         Outcome::ShellRun { status, .. } | Outcome::ShellSpawn { status, .. } => {
             vec![(attr::STATUS, Value::Int(i64::from(*status)))]
         }
+        Outcome::Connect { connected, .. } => vec![(attr::CONNECTED, Value::Bool(*connected))],
+        // A host that did not resolve opened no socket.
+        Outcome::Unresolved { .. } => vec![(attr::CONNECTED, Value::Bool(false))],
         _ => Vec::new(),
     }
+}
+
+fn http_fields(
+    host: &str,
+    port: u16,
+    method: &str,
+    path: &str,
+    body_bytes: Option<i64>,
+    intercepted: bool,
+) -> Vec<(&'static str, Value)> {
+    let mut fields = vec![
+        (attr::HOST, Value::String(host.to_string())),
+        (attr::PORT, Value::Int(i64::from(port))),
+        (attr::METHOD, Value::String(method.to_string())),
+        (attr::PATH, Value::String(path.to_string())),
+    ];
+    fields.extend(body_bytes.map(|bytes| (attr::BODY_BYTES, Value::Int(bytes))));
+    fields.push((attr::INTERCEPTED, Value::Bool(intercepted)));
+    fields
 }
 
 /// Narrow a byte count to Cedar's `Long`, saturating rather than wrapping.
@@ -3832,11 +4076,11 @@ when temporal { formerly within 1h ( desk::Action::"reset"::response{ input.user
         assert!(decision.is_allow());
         let (decision, request_id, input) = refine(&engine);
         assert!(decision.is_allow(), "the first reset is in budget");
-        let pending = crate::PendingToolResponse {
-            request_id: request_id.expect("a tool request id"),
-            identity: crate::schema::ActionIdentity::mcp_tool("desk", "reset"),
-            input: input.expect("the recorded input"),
-        };
+        let pending = engine.pending_tool_response(
+            request_id.expect("a tool request id"),
+            crate::schema::ActionIdentity::mcp_tool("desk", "reset"),
+            input.expect("the recorded input"),
+        );
 
         engine.advance_clock(-400);
         let coarse = engine.observe_outcome(
@@ -3896,7 +4140,6 @@ when temporal { formerly within 1h ( desk::Action::"reset"::response{ input.user
         }
     }
 
-    #[cfg(feature = "experimental-idle-flush")]
     fn history_with_a_kept_outcome() -> (tempfile::TempDir, Arc<DogwoodEngine>) {
         let history = tempfile::tempdir().expect("history directory");
         let engine = Arc::new(
@@ -3926,7 +4169,6 @@ when temporal { formerly within 1h ( desk::Action::"reset"::response{ input.user
         (history, engine)
     }
 
-    #[cfg(feature = "experimental-idle-flush")]
     #[test]
     fn explicit_flush_persists_accepted_events_while_an_outcome_waits_for_clock() {
         let history = tempfile::tempdir().expect("history directory");
@@ -3978,7 +4220,6 @@ when temporal { formerly within 1h ( desk::Action::"reset"::response{ input.user
         engine.advance_clock(410);
     }
 
-    #[cfg(feature = "experimental-idle-flush")]
     #[test]
     fn explicit_history_flush_reports_an_outcome_that_is_still_refused() {
         let (_history, engine) = history_with_a_kept_outcome();
@@ -3998,7 +4239,6 @@ when temporal { formerly within 1h ( desk::Action::"reset"::response{ input.user
         engine.advance_clock(410);
     }
 
-    #[cfg(feature = "experimental-idle-flush")]
     #[test]
     fn explicit_history_flush_persists_a_kept_outcome_before_engine_drop() {
         let (history, engine) = history_with_a_kept_outcome();
@@ -4243,6 +4483,7 @@ when temporal {
             delivery: crate::Delivery::Completed { bytes },
             status: Some(200),
             intercepted: true,
+            websocket: false,
         }
     }
 
@@ -4254,6 +4495,7 @@ when temporal {
             path: "/v1",
             body_bytes: 10,
             intercepted: true,
+            websocket: false,
         }
     }
 
@@ -4328,6 +4570,7 @@ when temporal {
                         delivery: crate::Delivery::Completed { bytes: 10 },
                         status: Some(200),
                         intercepted: true,
+                        websocket: false,
                     }
                 )
                 .is_err(),
@@ -4429,6 +4672,7 @@ when temporal {
             delivery: crate::Delivery::Completed { bytes: 150 },
             status: Some(200),
             intercepted: true,
+            websocket: false,
         };
         let request_id = permitted_http_request(&engine);
         engine
@@ -4552,6 +4796,11 @@ when temporal {{
         let minute = grow_history(&counting_window(60), EVENTS);
         let day = grow_history(&counting_window(24 * 3600), EVENTS);
         for (name, growth) in [("60 s window", &minute), ("24 h window", &day)] {
+            // Past the harness capture, so a hand run shows the measurement.
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "a test measurement, not a box message"
+            )]
             let _ = writeln!(
                 std::io::stderr().lock(),
                 "NFR-06 {name}: {} bytes after {} events, {} bytes after {EVENTS}; reopen {:?} then \

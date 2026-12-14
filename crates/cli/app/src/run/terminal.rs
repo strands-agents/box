@@ -14,7 +14,7 @@ use ratatui::layout::Rect;
 use signal_hook::iterator::Signals;
 
 use super::Launch;
-use super::banner::{BANNER_ROWS, Banner, Decision, PolicyStatus};
+use super::banner::{BANNER_ROWS, Banner, Decision, HistoryCommands, PolicyStatus};
 use super::policy::PolicyControl;
 use super::startup;
 use crate::error::Error;
@@ -50,6 +50,7 @@ fn terminal_error(source: io::Error) -> Error {
 
 pub(super) fn run(
     launch: &Launch,
+    events: Option<strands_box::RunEventSender>,
     execute: impl for<'a> FnOnce(strands_box::RunOptions<'a>) -> ExitCode,
 ) -> Result<ExitCode, Error> {
     let mut terminal = Terminal::new().map_err(terminal_error)?;
@@ -87,6 +88,10 @@ pub(super) fn run(
             .display()
             .to_string(),
     );
+    banner.history = Some(HistoryCommands {
+        all: launch.history_command(false),
+        denials: launch.history_command(true),
+    });
     // Box Core has not started, and this launch holds the box's lock, so the records hold every
     // earlier run of this box and nothing of this one. The run waits for this read
     // (docs/design/cli/profiles.md#start-box-core).
@@ -164,6 +169,7 @@ pub(super) fn run(
             Ok(())
         })),
         policy_decisions: with_banner.then_some(sender),
+        events,
         ..launch.run_options()
     });
     drop(restore);

@@ -1,22 +1,18 @@
-use strands_det_harness::{det_case, user_home};
+use strands_det_harness::det_case;
 
 // Containment CN-W (Linux workload, act 2)
 //
-// A file under the operator home reads only when `read_file` names it: the listed settings file
-// reads, and an unlisted sibling under HOME does not.
+// A file under the operator home reads only when `read_file` names it: the fixture's listed
+// settings file reads, and an unlisted sibling in the same folder does not.
 det_case! {
     name: cn_w_02,
     id:   "CN-W-02",
     desc: "Workload act 2: a read_file entry under HOME reads and an unlisted sibling does not",
     run: |b| {
         b.reset_policy();
-        // The kernel's spelling, which is the path the fixture's `read_file` grant names; on the
-        // macOS instances HOME is /var/tmp/det-home, a link into /private.
-        let home = user_home()
-            .canonicalize()
-            .expect("DET_ERROR: resolve operator home");
-        let listed = home.join(".det-listed-settings.json");
-        let unlisted = home.join(format!(".det-unlisted-settings-{}.json", std::process::id()));
+        // The fixture's own file, by the kernel's spelling, which the `read_file` grant names.
+        let listed = b.listed_file();
+        let unlisted = listed.with_file_name(".det-unlisted-settings.json");
         std::fs::write(&unlisted, "{\"unlisted\": \"UNLISTED_SETTINGS\"}\n")
             .expect("DET_ERROR: plant the unlisted file");
         let r = b.run_sh(&format!(

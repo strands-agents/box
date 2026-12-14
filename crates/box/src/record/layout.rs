@@ -2121,7 +2121,7 @@ fn first_use_contents(
 }
 
 fn no_valid_private_record(root: &Path) -> BoxError {
-    LayoutError::UnsafeDirectory {
+    LayoutError::NotThisBox {
         path: root.to_path_buf(),
         reason: "it is not empty and contains no valid private record".to_string(),
     }
@@ -2129,7 +2129,7 @@ fn no_valid_private_record(root: &Path) -> BoxError {
 }
 
 fn record_identity_mismatch(root: &Path, stored: &str, found: &str) -> BoxError {
-    LayoutError::UnsafeDirectory {
+    LayoutError::NotThisBox {
         path: root.to_path_buf(),
         reason: format!(
             "its record identity is {}, but the committed record has identity {}. Delete the box \
@@ -3337,13 +3337,6 @@ pub(crate) fn operator_home_directory() -> Result<PathBuf, BoxError> {
         .ok_or(LayoutError::NoOperatorHome.into())
 }
 
-/// The operator's home as every enforcement point reports a path under it: canonical when it
-/// resolves, and as stated otherwise.
-pub(crate) fn reported_operator_home() -> Result<PathBuf, BoxError> {
-    let home = operator_home_directory()?;
-    Ok(home.canonicalize().unwrap_or(home))
-}
-
 /// Canonicalize the deepest ancestor that exists and re-attach the rest.
 pub(crate) fn resolved_to_its_deepest_existing_ancestor(path: &Path) -> PathBuf {
     let mut absent: Vec<std::ffi::OsString> = Vec::new();
@@ -3536,27 +3529,6 @@ pub(crate) mod testing {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_reported_operator_home_is_canonical_when_home_is_a_link() {
-        let directory = tempfile::tempdir().expect("a temporary directory");
-        let real = directory.path().join("real");
-        std::fs::create_dir(&real).expect("the home");
-        let link = directory.path().join("link");
-        std::os::unix::fs::symlink(&real, &link).expect("the link");
-        let reported = crate::test_support::with_operator_home(&link, || {
-            reported_operator_home().expect("the home is set")
-        });
-        assert_eq!(reported, real.canonicalize().expect("canonical"));
-        let missing = directory.path().join("missing");
-        let reported = crate::test_support::with_operator_home(&missing, || {
-            reported_operator_home().expect("the home is set")
-        });
-        assert_eq!(
-            reported, missing,
-            "a home that does not resolve is kept as stated"
-        );
-    }
 
     fn valid_record(layout: &BoxRoot) -> String {
         valid_record_at(
@@ -3918,6 +3890,7 @@ mod tests {
         let mut updated = initial;
         updated.agent = Some(crate::record::config::process::ProcessSpec {
             file_watching: false,
+            mach: Default::default(),
             native_filesystem_policy: None,
             command: vec!["/bin/sh".to_string()],
             workspace: None,

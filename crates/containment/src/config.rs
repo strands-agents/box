@@ -5,10 +5,12 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::ContainmentError;
+use crate::mach::MachService;
 use crate::model::{
     BackendOverride, CommandIdentity, IpcMode, Network, Operation, PathGrant,
     PreparedFilesystemPath, ProcessInfoMode, Scope, SignalMode, WriteProtection,
 };
+use crate::receiving::ReceivingMount;
 
 type Result<T> = std::result::Result<T, ContainmentError>;
 
@@ -23,6 +25,13 @@ type Result<T> = std::result::Result<T, ContainmentError>;
 #[serde(deny_unknown_fields)]
 pub struct ContainmentConfig {
     paths: Vec<PathGrant>,
+    /// Approved sources for incoming Linux mounts. Selecting a source grants no access.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::receiving::deserialize_sources"
+    )]
+    receiving_mounts: Vec<ReceivingMount>,
     identity_requirements: Vec<WriteProtection>,
     write_protections: Vec<WriteProtection>,
     /// Directories inside a write grant whose whole tree the workload may read but not write.
@@ -58,14 +67,21 @@ pub struct ContainmentConfig {
     file_attributes: bool,
     /// Whether the process may reach the host services a bundled JS/Node runtime touches at startup:
     /// `getifaddrs` (the `net.*` sysctls it reads and the routing socket it opens) and `getpwuid`
-    /// (identity resolution via `opendirectoryd`). Leaf-only; the agent box never sets it. It grants
-    /// read-only host information, identity lookup, and a routing socket — never egress (the profile's
-    /// `(deny network*)` still stands and AF_INET/AF_UNIX are unaffected).
+    /// (identity resolution via `opendirectoryd`), plus the OS version and memory size Chromium
+    /// reads. Leaf-only; the agent box never sets it. It grants read-only host information,
+    /// identity lookup, and a routing socket — never egress (the profile's `(deny network*)` still
+    /// stands and AF_INET/AF_UNIX are unaffected).
     #[serde(default)]
     runtime_services: bool,
     /// Whether macOS FSEvents is permitted. [`Self::allow_file_watching`] states its reach.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     file_watching: bool,
+    /// Mach services the process may register on macOS. [`Self::allow_mach_register`] states the rules.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    mach_register: Vec<MachService>,
+    /// Mach services the process may look up on macOS. [`Self::allow_mach_lookup`] states the rules.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    mach_lookup: Vec<MachService>,
 }
 
 /// One credential-store floor exception, tied to its matching path grant.
@@ -93,6 +109,7 @@ impl ContainmentConfig {
     pub fn new() -> Self {
         Self {
             paths: Vec::new(),
+            receiving_mounts: Vec::new(),
             identity_requirements: Vec::new(),
             write_protections: Vec::new(),
             write_protected_trees: Vec::new(),
@@ -108,6 +125,8 @@ impl ContainmentConfig {
             file_attributes: false,
             runtime_services: false,
             file_watching: false,
+            mach_register: Vec::new(),
+            mach_lookup: Vec::new(),
         }
     }
 
@@ -164,9 +183,10 @@ impl ContainmentConfig {
     /// Let the process reach the host services a bundled JS/Node runtime touches at startup:
     /// `getifaddrs` (the `net.*` sysctls and a routing socket) and `getpwuid` (identity resolution
     /// via `opendirectoryd`). A contained leaf running such a runtime calls both
-    /// before any workload code and dies with no diagnostic without them. Leaf-only; the agent box
-    /// never calls this. Read-only host info, identity lookup, and a routing socket — never egress.
-    /// macOS renders it; Linux defers.
+    /// before any workload code and dies with no diagnostic without them. On macOS it also grants
+    /// the `kern.osproductversion` and `hw.memsize` sysctls that Chromium's browser process reads
+    /// at startup. Leaf-only; the agent box never calls this. Read-only host info, identity lookup,
+    /// and a routing socket — never egress. macOS renders it; Linux defers.
     #[must_use]
     pub fn allow_runtime_services(mut self) -> Self {
         self.runtime_services = true;
@@ -191,9 +211,54 @@ impl ContainmentConfig {
         self.file_watching
     }
 
+    /// Let the process register the macOS Mach service `name`, or every name under a prefix written
+    /// with a trailing `*`. Refuses a bare `*`, a prefix of fewer than two segments, and any
+    /// `com.apple.` name or prefix. Linux ignores this setting.
+    pub fn allow_mach_register(mut self, name: &str) -> Result<Self> {
+        self.mach_register.push(MachService::new(name)?);
+        Ok(self)
+    }
+
+    /// Let the process look up the macOS Mach service `name`, under the rules of
+    /// [`Self::allow_mach_register`]. Linux ignores this setting.
+    pub fn allow_mach_lookup(mut self, name: &str) -> Result<Self> {
+        self.mach_lookup.push(MachService::new(name)?);
+        Ok(self)
+    }
+
+    pub(crate) fn mach_register(&self) -> &[MachService] {
+        &self.mach_register
+    }
+
+    pub(crate) fn mach_lookup(&self) -> &[MachService] {
+        &self.mach_lookup
+    }
+
     /// Resolve one existing filesystem path before an authorization decision.
     pub fn prepare_filesystem_path(path: impl AsRef<Path>) -> Result<PreparedFilesystemPath> {
         PreparedFilesystemPath::new(path)
+    }
+
+    /// Receive incoming Linux mounts at an already-approved directory.
+    ///
+    /// `path` must be the directory's canonical absolute path. The opened `directory` fixes the
+    /// approved object identity; this call retains a duplicate and refuses a replaced path. It adds
+    /// no access grants. The Linux backend separately requires whole-directory permissions and a
+    /// dedicated source mount with an upstream connection. Other platforms refuse this setting.
+    pub fn receive_mounts_from(
+        mut self,
+        path: impl AsRef<Path>,
+        directory: &std::fs::File,
+    ) -> Result<Self> {
+        let source = ReceivingMount::from_opened(path.as_ref(), directory)?;
+        source.require_disjoint(&self.receiving_mounts)?;
+        self.receiving_mounts.push(source);
+        Ok(self)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn receiving_mounts(&self) -> &[ReceivingMount] {
+        &self.receiving_mounts
     }
 
     /// Authorize one operation at one scope on one path.
@@ -623,6 +688,9 @@ impl ContainmentConfig {
     /// `pub(crate)` because each backend re-runs it at its own last safe point, which is this crate's
     /// stated pattern: validate at the façade, then again where the rule is built.
     pub(crate) fn require_live_path_identities(&self) -> Result<()> {
+        for source in &self.receiving_mounts {
+            source.validate_live_identity()?;
+        }
         for granted in &self.paths {
             granted.validate_live_identity()?;
         }

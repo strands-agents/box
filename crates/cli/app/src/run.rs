@@ -374,6 +374,7 @@ pub(crate) fn compile_run(
         box_dir: &instance.box_directory,
         storage: &storage,
         os: host.os,
+        arch: host.arch,
         packs: packs_at.vendored.as_deref(),
     };
     let layers = source.profile.layers(source.policy, &packs_at)?;
@@ -502,6 +503,8 @@ pub struct Launcher {
 pub struct Launch {
     name: String,
     home: PathBuf,
+    /// The box home, when `BOX_HOME` moves it from `~/.strands/box`.
+    box_home: Option<PathBuf>,
     reused: bool,
     moved: Option<(PathBuf, PathBuf)>,
     profile_name: String,
@@ -1285,6 +1288,8 @@ impl Launcher {
             Ok(Launch {
                 name: instance.name.clone(),
                 home: home.clone(),
+                box_home: (self.host.box_home != default_box_home(&self.host.home))
+                    .then(|| self.host.box_home.clone()),
                 reused,
                 moved,
                 profile_name: name.to_string(),
@@ -2485,6 +2490,30 @@ impl Launch {
         format!("box: to reuse this box run: {}", self.reuse_command())
     }
 
+    /// The `box runs history` command for this run, with `--deny` when `deny` is set. When
+    /// `BOX_HOME` moves the box home, the command sets it too, so it also works in a shell that
+    /// does not have it. A box home that a shell word cannot hold as typed is left out.
+    pub(crate) fn history_command(&self, deny: bool) -> String {
+        let box_home = self
+            .box_home
+            .as_deref()
+            .and_then(Path::to_str)
+            .filter(|path| banner::clean(path) == *path)
+            .map(|path| {
+                if path
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"_./:-".contains(&byte))
+                {
+                    format!("BOX_HOME={path} ")
+                } else {
+                    format!("BOX_HOME='{}' ", path.replace('\'', "'\\''"))
+                }
+            })
+            .unwrap_or_default();
+        let deny = if deny { " --deny" } else { "" };
+        format!("{box_home}box runs history {}{deny}", self.name)
+    }
+
     /// The command that runs this profile in this box again.
     fn reuse_command(&self) -> String {
         let argument = &self.policy.argument;
@@ -2568,7 +2597,7 @@ impl Launch {
             );
             eprintln!("{}", self.reuse_instruction());
         }
-        eprintln!("box: policy history: box runs history {id}");
+        eprintln!("box: policy history: {}", self.history_command(false));
     }
 
     /// The options every Box Core run of this launch starts from: its box ID, and defaults otherwise.
@@ -2581,7 +2610,7 @@ impl Launch {
 
     /// Run the engine, which appends `args` to the agent's command.
     pub fn run(self, args: &[OsString]) -> Result<ExitCode, Error> {
-        self.run_inner(args)
+        self.run_inner(args, None)
     }
 
     /// Run the engine and finish telemetry with the box's instance lock retained.
@@ -2590,22 +2619,28 @@ impl Launch {
         args: &[OsString],
         telemetry: Option<Session>,
     ) -> Result<ExitCode, Error> {
-        self.run_observed(telemetry, |launch| launch.run_inner(args))
+        self.run_observed(telemetry, |launch, events| {
+            launch.run_inner(args, Some(events))
+        })
     }
 
     fn run_observed(
         self,
         mut telemetry: Option<Session>,
-        execute: impl FnOnce(&Self) -> Result<ExitCode, Error>,
+        execute: impl FnOnce(&Self, strands_box::RunEventSender) -> Result<ExitCode, Error>,
     ) -> Result<ExitCode, Error> {
         if let Some(session) = telemetry.as_mut()
             && let Ok(journal) = Journal::start_locked(&self.journal, self._claim.clone())
         {
             session.observe(journal, ActionCatalog::new(self.mcp_names.iter().cloned()));
         }
-        let result = execute(&self);
+        let (events, received) = strands_box::run_events();
+        let result = execute(&self, events);
         let completed = Instant::now();
         if let Some(session) = telemetry {
+            if let Some(code) = core_failure_code(&received) {
+                session.core_failure_code(code);
+            }
             let outcome = if result.as_ref().is_ok_and(|code| *code == ExitCode::SUCCESS) {
                 ExitOutcome::Zero
             } else {
@@ -2616,9 +2651,13 @@ impl Launch {
         result
     }
 
-    fn run_inner(&self, args: &[OsString]) -> Result<ExitCode, Error> {
+    fn run_inner(
+        &self,
+        args: &[OsString],
+        events: Option<strands_box::RunEventSender>,
+    ) -> Result<ExitCode, Error> {
         let result = if terminal::attached() {
-            terminal::run(self, |options| {
+            terminal::run(self, events, |options| {
                 strands_box::run(self.config.clone(), args.to_vec(), options)
             })
         } else {
@@ -2626,7 +2665,10 @@ impl Launch {
             Ok(strands_box::run(
                 self.config.clone(),
                 args.to_vec(),
-                self.run_options(),
+                strands_box::RunOptions {
+                    events,
+                    ..self.run_options()
+                },
             ))
         };
         if self.unused(*result.as_ref().unwrap_or(&ExitCode::FAILURE))
@@ -2637,6 +2679,36 @@ impl Launch {
             eprintln!("box: could not remove unused run: {error}");
         }
         result
+    }
+}
+
+/// The message code of the failure that ended Core's run, as the run's event channel reports
+/// it: `None` when Core sent none, because the run succeeded or never reached Core.
+fn core_failure_code(received: &strands_box::RunEventReceiver) -> Option<&'static str> {
+    while let Ok(event) = received.try_recv() {
+        if let strands_box::RunEvent::Refused { code } = event {
+            return Some(match code {
+                diagnostics::Kind::Coded(code) => code.as_str(),
+                diagnostics::Kind::Uncoded(_) => "uncoded",
+            });
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+#[test]
+fn every_core_failure_code_fits_the_telemetry_schema_pattern() {
+    // The schema's `core_failure_code` pattern is `^([A-Z][0-9]{4}|uncoded)$`.
+    for code in diagnostics::Code::ALL {
+        let text = code.as_str();
+        let (prefix, digits) = text.split_at(1);
+        assert!(
+            prefix.bytes().all(|b| b.is_ascii_uppercase())
+                && digits.len() == 4
+                && digits.bytes().all(|b| b.is_ascii_digit()),
+            "{text} does not fit the shutdown event's core_failure_code pattern"
+        );
     }
 }
 
@@ -2806,6 +2878,7 @@ mod tests {
             box_home: home.join(".strands/box"),
             search_path: "/usr/bin:/bin".into(),
             os: std::env::consts::OS,
+            arch: std::env::consts::ARCH,
             variables: Some(Vec::new()),
             answers: Vec::new(),
             root: false,

@@ -24,6 +24,7 @@ pub struct Session {
 
 enum Command {
     Observe(Box<Observation>),
+    CoreFailureCode(&'static str),
     Finish(Instant, ExitOutcome, Option<Instant>),
 }
 
@@ -31,6 +32,7 @@ struct Observation {
     journal: Journal,
     interval: DecisionInterval,
     next: Instant,
+    /// `Confirmed` once Core recorded that the workload started, which ends startup.
     launch: LaunchOutcome,
     core_outcome: Option<CoreOutcome>,
 }
@@ -102,6 +104,12 @@ impl Session {
         }
     }
 
+    /// Report the message code of the failure that ended Core's run, such as `B0114`, or
+    /// `uncoded` for a Box defect. The shutdown event carries it; call it before `finish`.
+    pub fn core_failure_code(&self, code: &'static str) {
+        let _ = self.commands.send(Command::CoreFailureCode(code));
+    }
+
     /// Observe the journal while the caller retains the box's instance lock.
     pub fn observe(&mut self, journal: Journal, catalog: ActionCatalog) {
         self.observe_from(journal, catalog, Instant::now());
@@ -153,10 +161,12 @@ fn capture(
     emit: &dyn Fn(Vec<Event>, Option<Instant>),
 ) {
     let mut run_sent = false;
+    let mut core_failure_code = None;
     let mut observation: Option<Box<Observation>> = None;
     loop {
         match commands.recv_timeout(Duration::from_secs(1)) {
             Ok(Command::Observe(observed)) => observation = Some(observed),
+            Ok(Command::CoreFailureCode(code)) => core_failure_code = Some(code),
             Ok(Command::Finish(completed, exit, deadline)) => {
                 let expired = || deadline.is_some_and(|deadline| Instant::now() >= deadline);
                 if expired() {
@@ -178,7 +188,12 @@ fn capture(
                 if let Some(interval) = final_interval {
                     events.push(invocation.polling_event(interval));
                 }
-                events.push(invocation.shutdown_event(completed, exit, core_outcome));
+                events.push(invocation.shutdown_event(
+                    completed,
+                    exit,
+                    core_outcome,
+                    core_failure_code,
+                ));
                 emit(events, deadline);
                 return;
             }
@@ -216,7 +231,7 @@ impl Observation {
 
     fn read(&mut self) {
         self.journal.read(|record| match record {
-            Record::BoxStarted(started_at) => {
+            Record::WorkloadStarted(started_at) => {
                 if matches!(self.launch, LaunchOutcome::Unknown) {
                     self.launch = LaunchOutcome::Confirmed(started_at);
                 }
@@ -659,7 +674,8 @@ mod tests {
     }
 
     fn append_start(path: &Path) {
-        append_control(path, "box_started", "ok", Some("1700000001234567890"));
+        append_control(path, "box_started", "ok", Some("1700000000000000000"));
+        append_control(path, "workload_started", "ok", Some("1700000001234567890"));
     }
 
     fn append_control(path: &Path, operation: &str, outcome: &str, timestamp: Option<&str>) {
@@ -778,8 +794,8 @@ mod tests {
             let path = directory.path().join("records.jsonl");
             let (mut session, events) = capture(LaunchOutcome::Unknown);
             let journal = Journal::start(&path).unwrap();
-            append_control(&path, "box_started", "ok", timestamp);
-            append_control(&path, "box_started", "ok", Some("1700000009876543210"));
+            append_control(&path, "workload_started", "ok", timestamp);
+            append_control(&path, "workload_started", "ok", Some("1700000009876543210"));
             session.observe(journal, catalog());
             session.finish(Instant::now(), ExitOutcome::Zero);
             let run = events.try_recv().unwrap();
@@ -879,12 +895,35 @@ mod tests {
     }
 
     #[test]
+    fn a_box_whose_workload_never_starts_sends_its_run_at_completion_without_launch_or_latency() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("records.jsonl");
+        let (mut session, events) = capture(LaunchOutcome::Unknown);
+        session.observe(Journal::start(&path).unwrap(), catalog());
+        append_control(&path, "box_started", "ok", Some("1700000001234567890"));
+        assert!(
+            events.recv_timeout(Duration::from_millis(2500)).is_err(),
+            "startup is not over until the workload starts"
+        );
+        append_control(&path, "box_stopped", "refused", None);
+        session.finish(Instant::now(), ExitOutcome::Nonzero);
+        let event = events.try_recv().unwrap();
+        assert_eq!(
+            event["data"],
+            json!({"box_launched":null,"failure_reason":null,"startup_latency_ms":null})
+        );
+        assert_empty_polling(&events);
+        assert_shutdown(&events, &event, "nonzero", Some("refused"));
+    }
+
+    #[test]
     fn startup_without_a_usable_timestamp_still_precedes_shutdown() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("records.jsonl");
         let (mut session, events) = capture(LaunchOutcome::Unknown);
         session.observe(Journal::start(&path).unwrap(), catalog());
         append_control(&path, "box_started", "ok", None);
+        append_control(&path, "workload_started", "ok", None);
         session.finish(Instant::now(), ExitOutcome::Zero);
         let event = events.try_recv().unwrap();
         assert_eq!(
