@@ -91,6 +91,17 @@ not, use `header` placement only if the API accepts the key in a header of its o
 replaces a short or common password wherever it appears in a response. On any other `basic_auth`
 route whose server accepts any password, use a long one that does not occur in ordinary responses.
 
+The gateway removes every `Set-Cookie` header from a response, including a WebSocket `101`,
+whenever it takes over the request's `Cookie` header. That is a route with
+`secret.header = "Cookie"`, in any letter case, including a re-routed one whose placeholder the
+gateway strips before the backend sees the request, and a backend whose `backends.auth.header` is
+`Cookie`. On such a route the gateway replaces or removes the request's whole `Cookie` header, or
+refuses a request whose `Cookie` holds anything beside the placeholder, so the agent cannot send a
+cookie of its own there. A new credential can still reach the agent on a route that puts its
+credential elsewhere, in a response body, in a `Location` URL, or in another header. The gateway
+does not carry forward a session that the server rotates. The route keeps sending the value from
+`secret.ref`.
+
 ## Destinations
 
 Each entry in `destinations` is a host, with an optional port and path.

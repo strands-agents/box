@@ -1396,7 +1396,7 @@ fn a_plain_echo_of_the_real_secret_is_redacted() {
 }
 
 // ============================================================================================
-// MEASUREMENT: what an upstream `Set-Cookie` does on a credential route today
+// `Set-Cookie` on a credential route
 // ============================================================================================
 
 /// An upstream reply that sets a new session cookie.
@@ -1443,7 +1443,7 @@ fn set_cookie_exchange(
 }
 
 #[test]
-fn a_new_set_cookie_session_value_reaches_the_workload_on_a_cookie_route() {
+fn a_cookie_route_removes_a_new_set_cookie_session_value_from_the_response() {
     let (seen, response) = set_cookie_exchange(
         InjectMode::header("session={}", Some("Cookie".to_string())).unwrap(),
         PhantomCheck::Strict,
@@ -1456,13 +1456,14 @@ fn a_new_set_cookie_session_value_reaches_the_workload_on_a_cookie_route() {
     let sent = seen.header("cookie");
     assert_eq!(sent.as_deref(), Some("session=session-old-0123"));
     assert!(response.starts_with("HTTP/1.1 200"), "{response:?}");
-    // Today's behaviour: a new session value reaches the workload; the scrub knows only the injected secret.
-    let set_cookie = harness::header_value(&response, "set-cookie");
-    assert_eq!(set_cookie, Some("session=session-new-4567; Path=/"));
+    assert_eq!(harness::header_value(&response, "set-cookie"), None);
+    assert!(!response.contains("session-new-4567"), "{response:?}");
+    // The body is unchanged.
+    assert!(response.ends_with("ok"), "{response:?}");
 }
 
 #[test]
-fn a_set_cookie_echo_of_the_injected_secret_is_redacted_not_removed() {
+fn a_cookie_route_removes_a_set_cookie_echo_of_the_injected_secret() {
     let (_, response) = set_cookie_exchange(
         InjectMode::header("session={}", Some("Cookie".to_string())).unwrap(),
         PhantomCheck::Strict,
@@ -1473,13 +1474,13 @@ fn a_set_cookie_echo_of_the_injected_secret_is_redacted_not_removed() {
     );
 
     assert!(response.starts_with("HTTP/1.1 200"), "{response:?}");
-    let set_cookie = harness::header_value(&response, "set-cookie");
-    assert_eq!(set_cookie, Some("session=[REDACTED]; Path=/"));
+    assert_eq!(harness::header_value(&response, "set-cookie"), None);
     assert!(!response.contains("session-old-0123"), "{response:?}");
+    assert!(!response.contains("[REDACTED]"), "{response:?}");
 }
 
 #[test]
-fn two_set_cookie_echoes_of_the_injected_secret_refuse_the_response() {
+fn a_cookie_route_removes_two_set_cookie_echoes_and_does_not_refuse_the_response() {
     let (_, response) = set_cookie_exchange(
         InjectMode::header("session={}", Some("Cookie".to_string())).unwrap(),
         PhantomCheck::Strict,
@@ -1489,13 +1490,10 @@ fn two_set_cookie_echoes_of_the_injected_secret_refuse_the_response() {
         TWO_ECHO_SET_COOKIE_RESPONSE,
     );
 
-    // Today's behaviour: two redaction edits of one header name collide, so the whole response is refused.
-    assert!(response.starts_with("HTTP/1.1 403"), "{response:?}");
-    assert!(
-        response.contains("response blocked by egress control"),
-        "{response:?}"
-    );
+    assert!(response.starts_with("HTTP/1.1 200"), "{response:?}");
+    assert_eq!(harness::header_value(&response, "set-cookie"), None);
     assert!(!response.contains("session-old-0123"), "{response:?}");
+    assert!(response.ends_with("ok"), "{response:?}");
 }
 
 #[test]
@@ -1509,7 +1507,7 @@ fn a_new_set_cookie_session_value_reaches_the_workload_on_basic_auth_and_query_p
         NEW_SET_COOKIE_RESPONSE,
     );
     assert!(seen.raw.contains("key=session-old-0123"));
-    // Today's behaviour: a new session value reaches the workload; the scrub knows only the injected secret.
+    // The route does not take over the `Cookie` header, so `Set-Cookie` still reaches the workload.
     let set_cookie = harness::header_value(&response, "set-cookie");
     assert_eq!(set_cookie, Some("session=session-new-4567; Path=/"));
 
@@ -1549,7 +1547,7 @@ fn set_cookie_reaches_the_workload_unchanged_with_no_credential_route() {
 const ONE_ECHO_OF_THREE_SET_COOKIE_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nSet-Cookie: session=session-new-4567; Path=/\r\nSet-Cookie: session=session-old-0123; Path=/\r\nSet-Cookie: theme=dark\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
 
 #[test]
-fn one_set_cookie_echo_of_three_reaches_the_workload_redacted_and_the_other_two_are_dropped() {
+fn a_cookie_route_removes_all_three_set_cookie_headers() {
     let (_, response) = set_cookie_exchange(
         InjectMode::header("session={}", Some("Cookie".to_string())).unwrap(),
         PhantomCheck::Strict,
@@ -1560,13 +1558,273 @@ fn one_set_cookie_echo_of_three_reaches_the_workload_redacted_and_the_other_two_
     );
 
     assert!(response.starts_with("HTTP/1.1 200"), "{response:?}");
-    // Today's behaviour: the redaction edit replaces every header of that name, so the new session value and the unrelated cookie are dropped.
     let set_cookies: Vec<&str> = response
         .split("\r\n")
         .filter(|line| line.to_ascii_lowercase().starts_with("set-cookie:"))
         .collect();
-    assert_eq!(set_cookies, ["Set-Cookie: session=[REDACTED]; Path=/"]);
-    assert!(!response.contains("session-new-4567"), "{response:?}");
+    assert!(set_cookies.is_empty(), "{set_cookies:?}");
+    assert!(response.ends_with("ok"), "{response:?}");
+}
+
+/// An upstream redirect that sets a new session cookie.
+const REDIRECT_SET_COOKIE_RESPONSE: &[u8] = b"HTTP/1.1 302 Found\r\nLocation: /v1/next\r\nSet-Cookie: session=session-new-4567; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+#[test]
+fn a_cookie_route_removes_set_cookie_from_a_302_and_keeps_location() {
+    let (_, response) = set_cookie_exchange(
+        InjectMode::header("session={}", Some("Cookie".to_string())).unwrap(),
+        PhantomCheck::Strict,
+        "session-old-0123",
+        "/v1/x",
+        Some(("Cookie", "session={}")),
+        REDIRECT_SET_COOKIE_RESPONSE,
+    );
+
+    assert!(response.starts_with("HTTP/1.1 302"), "{response:?}");
+    assert_eq!(harness::header_value(&response, "set-cookie"), None);
+    let location = harness::header_value(&response, "location");
+    assert_eq!(location, Some("/v1/next"));
+}
+
+#[test]
+fn a_cookie_route_is_matched_without_regard_to_the_case_of_its_header_name() {
+    for name in ["cookie", "COOKIE"] {
+        let (seen, response) = set_cookie_exchange(
+            InjectMode::header("session={}", Some(name.to_string())).unwrap(),
+            PhantomCheck::Strict,
+            "session-old-0123",
+            "/v1/x",
+            Some(("Cookie", "session={}")),
+            NEW_SET_COOKIE_RESPONSE,
+        );
+
+        let sent = seen.header("cookie");
+        assert_eq!(sent.as_deref(), Some("session=session-old-0123"), "{name}");
+        let set_cookie = harness::header_value(&response, "set-cookie");
+        assert_eq!(set_cookie, None, "{name}");
+    }
+}
+
+#[test]
+fn a_cookie_route_with_inject_always_removes_set_cookie() {
+    let (seen, response) = set_cookie_exchange(
+        InjectMode::header("session={}", Some("Cookie".to_string())).unwrap(),
+        PhantomCheck::Advisory,
+        "session-old-0123",
+        "/v1/x",
+        None,
+        NEW_SET_COOKIE_RESPONSE,
+    );
+
+    let sent = seen.header("cookie");
+    assert_eq!(sent.as_deref(), Some("session=session-old-0123"));
+    assert!(response.starts_with("HTTP/1.1 200"), "{response:?}");
+    assert_eq!(harness::header_value(&response, "set-cookie"), None);
+}
+
+#[test]
+fn a_cookie_route_matched_second_of_two_still_removes_set_cookie() {
+    let host = "api.cookie.test";
+    let upstream = TlsUpstream::start_with_response(host, NEW_SET_COOKIE_RESPONSE);
+    let port = upstream.port();
+    let other = Vault::open(
+        VaultConfig::new(Backend::local(), "tenant").route(RouteSpec::opaque(
+            pat("other.test", port),
+            env_locator("other-secret-0123"),
+            InjectMode::header("Bearer {}", None).unwrap(),
+        )),
+    )
+    .unwrap();
+    let opened = Vault::open(VaultConfig::new(Backend::local(), "tenant").route(
+        RouteSpec::opaque(
+            pat(host, port),
+            env_locator("session-old-0123"),
+            InjectMode::header("session={}", Some("Cookie".to_string())).unwrap(),
+        ),
+    ))
+    .unwrap();
+    let phantom = opened.phantoms()[0].token().to_string();
+    // The first capability matches and attaches nothing, so the `Cookie` route's flag must survive
+    // being captured second.
+    let controls = CapabilitySet::new(vec![
+        CredentialCapability::new(
+            DestinationPattern::parse(&format!("{host}:{port}/v1")).unwrap(),
+            Arc::new(other.into_vault()),
+        ),
+        CredentialCapability::new(pat(host, port), Arc::new(opened.into_vault())),
+    ]);
+    let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+    let cookie = format!("session={phantom}");
+    client.send_request("GET", "/v1/x", &[("Cookie", &cookie)], b"");
+    let response = client.read_response();
+
+    let sent = upstream.last_request().header("cookie");
+    assert_eq!(sent.as_deref(), Some("session=session-old-0123"));
+    assert!(response.starts_with("HTTP/1.1 200"), "{response:?}");
+    assert_eq!(harness::header_value(&response, "set-cookie"), None);
+}
+
+#[test]
+fn a_new_set_cookie_session_value_reaches_the_workload_on_other_header_routes() {
+    let routes = [
+        (
+            InjectMode::header("Bearer {}", None),
+            ("Authorization", "Bearer {}"),
+        ),
+        (
+            InjectMode::header("{}", Some("X-Api-Key".to_string())),
+            ("X-Api-Key", "{}"),
+        ),
+    ];
+    for (inject, header) in routes {
+        let (_, response) = set_cookie_exchange(
+            inject.unwrap(),
+            PhantomCheck::Strict,
+            "session-old-0123",
+            "/v1/x",
+            Some(header),
+            NEW_SET_COOKIE_RESPONSE,
+        );
+
+        let set_cookie = harness::header_value(&response, "set-cookie");
+        assert_eq!(set_cookie, Some("session=session-new-4567; Path=/"));
+    }
+}
+
+#[test]
+fn a_backend_credential_in_the_cookie_header_removes_set_cookie_from_the_response() {
+    let backend_host = "gw.example.test";
+    let upstream = TlsUpstream::start_with_response(backend_host, NEW_SET_COOKIE_RESPONSE);
+    let port = upstream.port();
+    let original = "api.github.test";
+
+    let opened = Vault::open(
+        VaultConfig::new(Backend::local(), "tenant")
+            .route(RouteSpec::strip_phantom(
+                pat(original, port),
+                InjectMode::header("Bearer {}", None).unwrap(),
+            ))
+            .route(RouteSpec::box_owned(
+                pat(original, port),
+                env_locator("gw-session-0123"),
+                InjectMode::header("session={}", Some("Cookie".to_string())).unwrap(),
+            )),
+    )
+    .unwrap();
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(
+        pat(original, port),
+        Arc::new(opened.into_vault()),
+    )]);
+    let config = MitmConfig {
+        upstream_ca_pems: vec![upstream.ca_pem()],
+        dns_overrides: vec![(backend_host.to_string(), "127.0.0.1".parse().unwrap())],
+        backends: vec![(
+            pat(original, port),
+            BackendDial {
+                host: backend_host.to_string(),
+                port,
+                tls: true,
+                path_prefix: "/github".to_string(),
+            },
+        )],
+        ..MitmConfig::default()
+    };
+    let emitter = Box::new(RECORDS.with(Clone::clone));
+    let handle = MitmInterceptor::start_with(
+        config,
+        controls,
+        FixedPolicy::allowing(&[original]),
+        emitter,
+        None,
+    )
+    .unwrap();
+
+    let mut client = WorkloadClient::connect(proxy_port(&handle), original, port);
+    client.send_request(
+        "GET",
+        "/zen",
+        &[
+            ("Authorization", "Bearer strands_box_workloadphantom"),
+            ("Cookie", "mine=1"),
+        ],
+        b"",
+    );
+    let response = client.read_response();
+
+    let seen = upstream.last_request();
+    let sent = seen.header("cookie");
+    assert_eq!(sent.as_deref(), Some("session=gw-session-0123"));
+    assert!(!seen.raw.contains("mine=1"), "{:?}", seen.raw);
+    assert!(response.starts_with("HTTP/1.1 200"), "{response:?}");
+    assert_eq!(harness::header_value(&response, "set-cookie"), None);
+}
+
+#[test]
+fn a_rerouted_cookie_route_strips_the_workloads_cookie_and_removes_set_cookie() {
+    let backend_host = "gw.example.test";
+    let upstream = TlsUpstream::start_with_response(backend_host, NEW_SET_COOKIE_RESPONSE);
+    let port = upstream.port();
+    let original = "api.github.test";
+
+    let opened = Vault::open(
+        VaultConfig::new(Backend::local(), "tenant")
+            .route(RouteSpec::strip_phantom(
+                pat(original, port),
+                InjectMode::header("session={}", Some("Cookie".to_string())).unwrap(),
+            ))
+            .route(RouteSpec::box_owned(
+                pat(original, port),
+                env_locator("gw-token-0123"),
+                InjectMode::header("Bearer {}", None).unwrap(),
+            )),
+    )
+    .unwrap();
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(
+        pat(original, port),
+        Arc::new(opened.into_vault()),
+    )]);
+    let config = MitmConfig {
+        upstream_ca_pems: vec![upstream.ca_pem()],
+        dns_overrides: vec![(backend_host.to_string(), "127.0.0.1".parse().unwrap())],
+        backends: vec![(
+            pat(original, port),
+            BackendDial {
+                host: backend_host.to_string(),
+                port,
+                tls: true,
+                path_prefix: "/github".to_string(),
+            },
+        )],
+        ..MitmConfig::default()
+    };
+    let emitter = Box::new(RECORDS.with(Clone::clone));
+    let handle = MitmInterceptor::start_with(
+        config,
+        controls,
+        FixedPolicy::allowing(&[original]),
+        emitter,
+        None,
+    )
+    .unwrap();
+
+    let mut client = WorkloadClient::connect(proxy_port(&handle), original, port);
+    // A strip-phantom route mints no placeholder, so the workload's is a fake one.
+    client.send_request(
+        "GET",
+        "/zen",
+        &[("Cookie", "session=strands_box_workloadphantom; mine=1")],
+        b"",
+    );
+    let response = client.read_response();
+
+    let seen = upstream.last_request();
+    let sent = seen.header("authorization");
+    assert_eq!(sent.as_deref(), Some("Bearer gw-token-0123"));
+    assert_eq!(seen.header("cookie"), None);
+    assert!(response.starts_with("HTTP/1.1 200"), "{response:?}");
+    assert_eq!(harness::header_value(&response, "set-cookie"), None);
 }
 
 #[test]
@@ -1587,7 +1845,9 @@ fn a_cookie_beside_the_placeholder_is_refused_on_a_cookie_route_before_the_upstr
     client.send_request("GET", "/v1/x", &[("Cookie", &cookie)], b"");
     let response = client.read_response();
 
-    // Today's behaviour: `<placeholder>; other=1` does not match the placeholder, so the request is refused.
+    // The request is refused because `<placeholder>; other=1` does not match the placeholder. This
+    // pins the premise the `Set-Cookie` removal depends on: the workload cannot send a cookie of its
+    // own on such a route.
     assert!(response.starts_with("HTTP/1.1 403"), "{response:?}");
     assert!(
         response.contains("blocked by egress control"),
@@ -1608,7 +1868,9 @@ fn an_advisory_cookie_route_replaces_the_whole_cookie_header_and_drops_the_workl
     );
 
     assert!(response.starts_with("HTTP/1.1 200"), "{response:?}");
-    // Today's behaviour: the injection replaces the whole `Cookie` header, so the workload's `other=1` is dropped.
+    // The injection replaces the whole `Cookie` header, so the workload's `other=1` is dropped. This
+    // pins the premise the `Set-Cookie` removal depends on: the workload cannot send a cookie of its
+    // own on such a route.
     let sent = seen.header("cookie");
     assert_eq!(sent.as_deref(), Some("session=session-old-0123"));
     assert!(!seen.raw.contains("other=1"), "{:?}", seen.raw);

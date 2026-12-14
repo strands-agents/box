@@ -1254,7 +1254,7 @@ fn a_cookie_header_route_passes_a_new_set_cookie_session_value_through() {
         InjectMode::header("session={}", Some("Cookie".to_string())).unwrap(),
         &[cookie],
     );
-    // Today's behaviour: a new session value reaches the workload; the scrub knows only the injected secret.
+    // The scrub knows only the injected secret, so a new session value passes it; the gateway removes `Set-Cookie` on a `Cookie` route.
     assert_eq!(streamed, [cookie]);
     assert!(whole.is_empty(), "{whole:?}");
 }
@@ -1286,7 +1286,7 @@ fn a_cookie_header_route_redacts_one_set_cookie_and_passes_the_new_one_through()
         InjectMode::header("session={}", Some("Cookie".to_string())).unwrap(),
         &["session=session-old-0123; Path=/", new],
     );
-    // Today's behaviour: the new session value passes this scrub, and the edit names the header only, so the caller decides which `Set-Cookie` it replaces.
+    // The new session value passes this scrub, which knows only the injected secret; the gateway removes `Set-Cookie` on a `Cookie` route.
     let redacted = "session=[REDACTED]; Path=/";
     assert_eq!(streamed, [redacted, new]);
     assert_eq!(whole, [("Set-Cookie".to_string(), redacted.to_string())]);
@@ -1310,7 +1310,7 @@ fn basic_auth_and_query_param_routes_pass_a_new_set_cookie_session_value_through
     ] {
         let cookie = "session=session-new-4567; Path=/";
         let (streamed, whole) = scrubbed_set_cookies(var, secret, inject, &[cookie]);
-        // Today's behaviour: a new session value reaches the workload; the scrub knows only the injected secret.
+        // The scrub knows only the injected secret, so a new session value passes it.
         assert_eq!(streamed, [cookie], "{var}");
         assert!(whole.is_empty(), "{var}: {whole:?}");
     }
