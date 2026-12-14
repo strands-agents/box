@@ -248,8 +248,9 @@ adding a location never changes what an existing rule matches.
 
 `context.input.locations.project` means exactly
 `context.input.path == "<root>" || context.input.path like "<root>/*"`, for each directory listed
-under `project`. The directories are written the way `path` spells a path and aren't resolved, so
-a location never matches more or less than the rule an author would write by hand. For example,
+under `project`. The directories are written the way `path` spells a path, matched as written, and
+checked against the disk at load, so a location never matches more or less than the rule an author
+would write by hand. For example,
 with `project = ["~/src/app"]`, these two rules match the same files:
 
 ```text

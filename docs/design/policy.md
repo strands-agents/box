@@ -215,8 +215,9 @@ so a rule that reads an undeclared location, such as `context.input.locations.pr
 load, and a rule that tests `has` first loads in any box. A location is shorthand for two
 comparisons of `path`: `locations.project` is true exactly when
 `path == "<root>" || path like "<root>/*"` holds for one of its roots, with `*` read as a plain
-character. Roots are written as `path` spells a path (`~/…` under the home) and are not resolved,
-so the request and its outcome compare the same reported text and always agree. A root no
+character. Roots are written as `path` spells a path (`~/…` under the home), matched as written,
+and checked against the disk at load, so the request and its outcome compare the same reported
+text and always agree. A root no
 reported path can match, such as one through a symbolic link or an absolute one under the home, is
 refused at load with the spelling to write instead. A history rule
 reads one location as a field, such as `input.locations.project: true`, so a budget on `project`
