@@ -1573,13 +1573,12 @@ pub(crate) fn read_checked_policy(
     ))
 }
 
-/// The operator a policy loads for, anchored at the home every enforcement point reports paths
-/// under, with the roots of `locations` as written, and those roots.
+/// The operator a policy loads for, anchored at the operator's home as `$HOME` states it, with
+/// the roots of `locations` as written, and those roots.
 pub(crate) fn policy_operator(
     locations: &Locations,
 ) -> Result<(policy::Operator, LocationRoots), BoxError> {
     let home = crate::record::layout::operator_home_directory()?;
-    let home = home.canonicalize().unwrap_or(home);
     let operator = locations.operator(&home)?;
     let roots = operator.locations().clone();
     Ok((operator, roots))
@@ -4738,6 +4737,48 @@ env = {}
 
             forbid("~/workspace/secrets.env");
             load().expect("the ~ spelling loads");
+        });
+    }
+
+    /// The load judges a path literal against the home as `$HOME` states it when that is a link,
+    /// so a rule spelled through the link is refused rather than loading and matching nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_literal_under_a_linked_home_is_refused_in_both_spellings() {
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let real = directory.path().join("real");
+        std::fs::create_dir(&real).expect("the home");
+        let link = directory.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).expect("the link");
+        let policy_path = directory.path().join("policy.dw");
+        crate::test_support::with_operator_home(&link, || {
+            let (operator, _) =
+                policy_operator(&Locations::default()).expect("the operator builds");
+            let check = |literal: String| {
+                std::fs::write(
+                    &policy_path,
+                    format!(
+                        "forbid(principal, action == Box::Action::\"fs:read\", resource)\n\
+                         when {{ context.input.path like \"{literal}\" }};\n"
+                    ),
+                )
+                .expect("write policy");
+                read_authored_policy(
+                    Some(&policy_path),
+                    true,
+                    &operator,
+                    &policy::ToolGrammars::default(),
+                )
+                .map(|_| ())
+            };
+            for home in [&link, &real.canonicalize().expect("canonical home")] {
+                let refusal = check(format!("{}/.ssh/*", home.display()))
+                    .err()
+                    .unwrap_or_else(|| panic!("{} is a spelling of the home", home.display()))
+                    .to_string();
+                assert!(refusal.contains("write \"~/.ssh/*\""), "{refusal}");
+            }
+            check("~/.ssh/*".to_string()).expect("the ~ spelling loads");
         });
     }
 
