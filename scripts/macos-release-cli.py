@@ -29,6 +29,8 @@ IDENTIFIERS = {
     "strands-box-contain-trampoline": APPLICATION,
 }
 BINARIES = tuple(IDENTIFIERS)
+INSTALL_LOCATION = "/Library/Strands/Box"
+INSTALLER_ID = "org.strandsagents.box.cli"
 SIGNED = "EXECUTABLES_TO_SIGN"
 OBJECT_PREFIX = "box-release/boxy"
 HARDENED_RUNTIME = 0x10000
@@ -490,10 +492,11 @@ def notarize(directory, auth, evidence):
     evidence.mkdir(parents=True, exist_ok=True)
     archive = evidence / "box.zip"
     subprocess.run(["ditto", "-c", "-k", "--keepParent", str(directory), str(archive)], check=True)
-    return submit_notarization(archive, auth, evidence)
+    return notarize_file(archive, auth, evidence)
 
 
-def submit_notarization(archive, auth, evidence):
+def notarize_file(archive, auth, evidence):
+    evidence.mkdir(parents=True, exist_ok=True)
     submitted = notarytool(auth, "submit", str(archive), "--wait",
                            "--timeout", NOTARY_TIMEOUT, "--output-format", "json")
     try:
@@ -533,9 +536,7 @@ def sign_disk_image(signer, package, image, work, auth):
     configuration["outputs"][0]["path"] = image.name
     signed = signer.sign(unsigned, configuration, work, "disk-image-signing") / image.name
     verify_image_signature(signed, signer.team)
-    evidence = work / "disk-image-notarization"
-    evidence.mkdir()
-    submission = submit_notarization(signed, auth, evidence)
+    submission = notarize_file(signed, auth, work / "disk-image-notarization")
     staple_ticket(signed)
     image.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(signed, image)
@@ -601,6 +602,62 @@ def stage_package(signed, kept, destination):
     shutil.copytree(kept, destination)
     for name in BINARIES:
         shutil.copy2(signed / name, destination / name)
+
+
+def build_installer(package, version, output):
+    require(re.fullmatch(VERSION, version), "Invalid installer version")
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory) / "payload"
+        # Installer overlays directories during upgrades. Give each build its own tree,
+        # including when a signed dry run rebuilds the same release version.
+        tree = Path("cli-versions") / f"{version}-{uuid.uuid4().hex}"
+        shutil.copytree(package, root / tree)
+        # Installer preserves directory modes. All users must be able to traverse
+        # the payload, even when the signing process has a private umask.
+        root.chmod(0o755)
+        for path in root.rglob("*"):
+            if path.is_dir():
+                path.chmod(0o755)
+        (root / "cli").symlink_to(tree)
+        subprocess.run(["pkgbuild", "--root", str(root), "--install-location", INSTALL_LOCATION,
+                        "--identifier", INSTALLER_ID, "--version", version,
+                        "--ownership", "recommended", str(output)], check=True)
+
+
+def verify_installer_signature(installer, team):
+    chain = subprocess.check_output(["pkgutil", "--check-signature", str(installer)], text=True)
+    leaf = rf"^\s*1\.\s+Developer ID Installer: [^\n]+ \({re.escape(team)}\)\s*$"
+    require(re.search(leaf, chain, re.MULTILINE), "Unexpected installer signing identity")
+
+
+def sign_installer(signer, package, version, work, output):
+    unsigned = work / "installer-input"
+    unsigned.mkdir()
+    name = output.name
+    build_installer(package, version, unsigned / name)
+    configuration = {
+        "type": "app", "os": "osx", "name": name,
+        "outputs": [{"label": "macos", "path": name}],
+        "app": {"identifier": APPLICATION, "signing_requirements": {
+            "team_id": signer.team, "certificate_type": "developerIDInstallerDistribution",
+        }},
+    }
+    signed = signer.sign(unsigned, configuration, work, "installer-signing") / name
+    verify_installer_signature(signed, signer.team)
+    before, after = work / "installer-before", work / "installer-after"
+    for source, destination in ((unsigned / name, before), (signed, after)):
+        subprocess.run(["pkgutil", "--expand", str(source), str(destination)], check=True)
+    subprocess.run(["diff", "-qr", str(before), str(after)], check=True)
+    return signed
+
+
+def staple_installer(installer):
+    for delay in (0, 15, 30):
+        time.sleep(delay)
+        if subprocess.run(["xcrun", "stapler", "staple", str(installer)]).returncode == 0:
+            break
+    subprocess.run(["xcrun", "stapler", "validate", str(installer)], check=True)
+    subprocess.run(["spctl", "--assess", "--type", "install", str(installer)], check=True)
 
 
 class Signer:
@@ -679,6 +736,18 @@ class Signer:
         raise TimeoutError(f"Signing task {task} exceeded 15 minutes")
 
 
+def load_notary_credential(signer, secret_arn):
+    credential = None
+    if secret_arn:
+        region = secret_arn.split(":")[3]
+        secret = signer.session.client("secretsmanager", region_name=region).get_secret_value(
+            SecretId=secret_arn)
+        credential = notary_credential(secret.get("SecretString", ""))
+        print("Notarization credential: " + ("an Apple ID with an app-specific password"
+              if credential[0] == "apple-id" else "an App Store Connect API key"), flush=True)
+    return credential
+
+
 def release(args):
     native = getattr(args, "native_filesystem_policy", False)
     profile = native_profile() if native else None
@@ -698,29 +767,31 @@ def release(args):
             "box_version", "box_commit", "core_version", "core_commit", "target")),
             "Packaged release metadata differs from build metadata")
     signer = Signer()
-    credential = None
-    if args.notary_secret:
-        region = args.notary_secret.split(":")[3]
-        secret = signer.session.client("secretsmanager", region_name=region).get_secret_value(
-            SecretId=args.notary_secret)
-        credential = notary_credential(secret.get("SecretString", ""))
-        print("Notarization credential: " + ("an Apple ID with an app-specific password"
-              if credential[0] == "apple-id" else "an App Store Connect API key"), flush=True)
+    credential = load_notary_credential(signer, args.notary_secret)
     with notary_auth(args.notary_keychain_profile, credential, signer.team) as auth:
         checked = notarytool(auth, "history", "--output-format", "json")
     require(checked.returncode == 0,
             f"Notarization credentials were refused: {(checked.stderr or checked.stdout)[-500:]}")
     stage = work / "package"
+    installer = getattr(args, "installer_output", None)
+    require(not (native and installer), "Installer requires the standard CLI package")
     if native:
         with notary_auth(args.notary_keychain_profile, credential, signer.team) as auth:
             signed, submission, resources = sign_native(signer, unsigned, kept, work, args, profile, auth)
     else:
         signed = signer.sign(unsigned.parent, manifest(signer.team), work, "executables") / SIGNED
         verify(signed, signer.team, work / "verification")
+        stage_package(signed, kept, stage)
+        if installer:
+            signed_installer = sign_installer(signer, stage, args.version, work, installer)
         with notary_auth(args.notary_keychain_profile, credential, signer.team) as auth:
             submission = notarize(signed, auth, work / "notarization")
+            if installer:
+                installer_submission = notarize_file(signed_installer, auth, work / "installer-notarization")
+                staple_installer(signed_installer)
+                installer.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(signed_installer, installer)
         verify_notarization(signed, work / "verification")
-        stage_package(signed, kept, stage)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(["gtar", "-czf", str(args.output.resolve()), "-C", str(stage), "."], check=True)
     receipt = {
@@ -729,15 +800,25 @@ def release(args):
         "binaries": {name: digest(signed / name) for name in BINARIES},
         "notarized": True, "notarization_id": submission,
     }
-    if getattr(args, "disk_image", None):
-        with notary_auth(args.notary_keychain_profile, credential, signer.team) as auth:
-            receipt["disk_image_notarization_id"] = sign_disk_image(signer, stage, args.disk_image, work, auth)
-        receipt["disk_image_sha256"] = digest(args.disk_image)
+    if installer:
+        receipt.update(installer_sha256=digest(installer), installer_notarization_id=installer_submission)
     if native:
         receipt.update(native_filesystem_policy=True, cargo_features=metadata["cargo_features"],
                        profile=profile, team=signer.team, resources=resources,
                        package_files=native_inventory(stage))
     save(work / "receipt.json", receipt)
+
+
+def release_disk_image(args):
+    work = args.work.resolve()
+    receipt_path = work / "receipt.json"
+    receipt = json.loads(receipt_path.read_text())
+    signer = Signer()
+    credential = load_notary_credential(signer, args.notary_secret)
+    with notary_auth(args.notary_keychain_profile, credential, signer.team) as auth:
+        submission = sign_disk_image(signer, work / "package", args.disk_image, work, auth)
+    receipt.update(disk_image_notarization_id=submission, disk_image_sha256=digest(args.disk_image))
+    save(receipt_path, receipt)
 
 
 def verify_package(args):
@@ -766,17 +847,21 @@ if __name__ == "__main__":
     sign = sub.add_parser("sign")
     for name in ("input", "output", "work"):
         sign.add_argument("--" + name, required=True, type=Path)
-    sign.add_argument("--disk-image", type=Path)
     sign.add_argument("--version", required=True)
     sign.add_argument("--source-sha", required=True)
     sign.add_argument("--native-filesystem-policy", action="store_true")
     sign.add_argument("--build-metadata", type=Path)
-    notary = sign.add_mutually_exclusive_group(required=True)
-    notary.add_argument("--notary-secret",
-                        help="ARN of a Secrets Manager secret that holds an App Store Connect API key, "
-                             "or an Apple ID and an app-specific password")
-    notary.add_argument("--notary-keychain-profile",
-                        help="notarytool keychain profile for a local run")
+    sign.add_argument("--installer-output", type=Path)
+    disk = sub.add_parser("sign-image")
+    disk.add_argument("--disk-image", required=True, type=Path)
+    disk.add_argument("--work", required=True, type=Path)
+    for command in (sign, disk):
+        notary = command.add_mutually_exclusive_group(required=True)
+        notary.add_argument("--notary-secret",
+                            help="ARN of a Secrets Manager secret that holds an App Store Connect API key, "
+                                 "or an Apple ID and an app-specific password")
+        notary.add_argument("--notary-keychain-profile",
+                            help="notarytool keychain profile for a local run")
     check = sub.add_parser("verify")
     check.add_argument("--package", required=True, type=Path)
     check.add_argument("--evidence", required=True, type=Path)
@@ -788,13 +873,16 @@ if __name__ == "__main__":
     image.add_argument("--disk-image", required=True, type=Path)
     image.add_argument("--archive", required=True, type=Path)
     args = parser.parse_args()
-    if args.command == "sign":
-        require(re.fullmatch(r"[0-9a-f]{40}", args.source_sha), "Expected a full source SHA")
-        require(re.fullmatch(VERSION, args.version), "Invalid release version")
+    if args.command in ("sign", "sign-image"):
         require(bool(args.notary_keychain_profile)
                 or re.fullmatch(SECRET_ARN, args.notary_secret or ""),
                 "Expected a notarization secret ARN or keychain profile")
+    if args.command == "sign":
+        require(re.fullmatch(r"[0-9a-f]{40}", args.source_sha), "Expected a full source SHA")
+        require(re.fullmatch(VERSION, args.version), "Invalid release version")
         release(args)
+    elif args.command == "sign-image":
+        release_disk_image(args)
     elif args.command == "verify-image":
         verify_disk_image(args.disk_image, args.archive, os.environ["CD_SIGNER_TEAM_ID"])
     else:

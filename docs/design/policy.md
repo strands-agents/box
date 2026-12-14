@@ -347,7 +347,9 @@ other arms would go unenforced. It also
 refuses a temporal predicate on `mcp:call::error` or a per-tool `::error`, because an MCP call records only
 `::response`, and one on `net:connect::error`, because a connect records only `::response`. It also
 refuses a rule that carries an annotation other than `@id` or `@description`, because Box reads no
-other: a denial message written as `@reason` would load and never reach the agent.
+other: a denial message written as `@reason` would load and never reach the agent. It also refuses
+a rule that carries `@id` or `@description` twice, because lowering keeps only the last value: the
+rule would be named, or would deny, with a value its author did not choose.
 
 The `run` verb validates the policy before it writes any box state. A box with no local MCP server
 validates against the complete action schema. Passing this check confirms the policy text;
