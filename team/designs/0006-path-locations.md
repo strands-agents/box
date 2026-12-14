@@ -264,6 +264,11 @@ It costs some spellings. A directory through a symlink, or one under the home wr
 absolute path, would match nothing, and one that holds the home would miss the files in the home.
 Box refuses each when it loads the policy and says what to write instead (section 2).
 
+Box doesn't rewrite a root into the spelling it would accept, so `box.toml` always shows the text
+policy compares. The author writes that spelling, such as `~/src/app` for a project in the home. A
+tool that generates `box.toml` from absolute paths, such as the Box CLI writing a location for
+`${{ workspace }}`, converts each path under the home to `~/…` itself.
+
 ## 8. Limitations
 
 1. **The policy alone doesn't show the paths.** Someone reviewing `policy.dw` sees `project`, not
