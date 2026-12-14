@@ -335,6 +335,24 @@ fn the_credential_is_removed_from_the_101_and_server_frames_pass_as_they_are() {
 }
 
 #[test]
+fn a_new_set_cookie_on_the_101_reaches_the_workload() {
+    let mut session = Session::start(true, 50, |tls, _| {
+        let head = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+             Sec-WebSocket-Accept: {ACCEPT}\r\nSet-Cookie: session=session-new-4567; Path=/\r\n\r\n"
+        );
+        tls.write_all(head.as_bytes()).unwrap();
+        while read_frame_masked(tls, true).is_some() {}
+    });
+    let head = session.handshake_with_credential();
+    // Today's behaviour: a new session value on the 101 reaches the workload; the scrub knows only the injected secret.
+    assert_eq!(
+        header_value(&head, "set-cookie"),
+        Some("session=session-new-4567; Path=/")
+    );
+}
+
+#[test]
 fn a_handshake_to_an_mcp_server_host_is_refused_with_403() {
     let mut session = Session::open(
         false,
