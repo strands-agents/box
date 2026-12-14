@@ -52,16 +52,16 @@ these four kinds, which follow [the Box contract](../../../crates/box/AGENTS.md#
 | `stored` | Records, history, the canonical Cedar schema, event schema, anything a later run or an older binary reads |
 | `reach` | What the workload can read, write, spawn or connect to: containment, mounts, the composed environment |
 
-Include a boundary only when its before and after differ. List the frozen surfaces the change leaves
-alone in `unchanged` (from the root `AGENTS.md`), so the reviewer knows what not to look for. A
-refactor with no boundary change still gets one boundary: the `interaction` it preserves, with
-matching sides and a summary that says so.
+Include a boundary only when its before and after differ, and never describe what the change leaves
+alone. A refactor with no boundary change still gets one boundary: the `interaction` it preserves,
+with matching sides and a summary that says so.
 
 ## 3. Write each side
 
 For each boundary, write `before` and `after`:
 
-- `summary`: one or two sentences on what happens, seen from outside.
+- `summary`: one sentence on what happens, seen from outside. The comment shows the two as
+  `before → after` on one line, so state the behavior, not the problem the change solves.
 - `outcome`: `ok` (it works), `warning` (it works and the user is warned), `refused` (it is stopped
   and the user is told), `error` (it fails and the user is told), or `silent` (it goes wrong and
   nobody is told).
@@ -88,7 +88,7 @@ prose still cites symbols, as the root `AGENTS.md` says.
 
 ## 5. Write the checklist
 
-Two to four points the reviewer must check, most consequential first. Prefer cases the change
+One to four points the reviewer must check, most consequential first. Prefer cases the change
 handles wrongly or did not consider: an input that was accepted before and is refused now, an error
 that blames the wrong input, a catch-all arm, a cost paid on every run. Each point names the case
 and cites the code. Do not restate what the views already show.
@@ -102,13 +102,18 @@ documentation.
 The view is read before the diff, so every line costs the reviewer time. Scale it to the change:
 
 - A change of a few lines in one place gets one boundary, no `sequence`, at most two checklist
-  items, and one or two citations per item. Leave `unchanged` out unless a reader would expect
-  that surface to move.
+  items, and one or two citations per item. Below the gate's size (`--gate`, step 6) the reviewer
+  workflow posts no view, unless the pull request has the `change-view` label.
 - Add a `sequence` only when the order of calls is what changed. An `output` block often says more
   than a diagram.
 - Write each summary in one sentence. Do not repeat in the summary what the before and after
   sides show.
 - A checklist item that only restates the change is noise. Drop it; one real item beats three.
+- The comment links only the first citation of each boundary and each checklist item; the page
+  shows them all. Put first the citation that proves the claim, and give it a `symbol`: the
+  comment shows the symbol as the link text, or the file name and line when there is no symbol.
+- The comment keeps to a size budget. Over it, the renderer drops diagrams, then output blocks,
+  then the last boundaries, and points to the full page. Put the most important boundary first.
 
 ## 6. Check and render
 
@@ -118,6 +123,10 @@ From the root of the clone:
 python3 scripts/change_view.py model.json --check . \
   --html /tmp/change-view-<N>.html --markdown /tmp/change-view-<N>.md
 ```
+
+To see whether the reviewer workflow would post a view, run
+`python3 scripts/change_view.py --gate "$BASE" "$HEAD" --check .`. It prints `post` or `skip` and
+counts neither tests, docs nor lock files.
 
 `--check` is required, so nothing renders unchecked. `--check .` runs every check against the clone: it must have a remote for the model's `pr.repo` and
 hold both commits; `pr.base` must be an ancestor of `pr.head`; `files` must equal
@@ -134,7 +143,7 @@ The model's fields, limits and an example are in [references/model.md](reference
 
 Reply with the HTML path and the comment. Do not post the comment, attach files, or edit the pull
 request unless the user asks. When they do, post `/tmp/change-view-<N>.md` as one comment, and on
-later runs edit that comment (it starts with `<!-- change-view -->`) instead of adding another.
+later runs edit that comment (it starts with `<!-- change-view`) instead of adding another.
 
 ## Rules
 
