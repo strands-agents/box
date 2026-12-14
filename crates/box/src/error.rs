@@ -444,8 +444,8 @@ pub(crate) enum ConfigError {
     ExperimentalFeatureUnavailable { feature: &'static str },
 
     #[error(
-        "{keys} is Linux only: macOS has no way to cap a whole process tree's processes or \
-         memory, so the box did not start. Remove the key, or run the box on Linux"
+        "{keys} is Linux only: macOS has no way to cap a whole process tree's processes, \
+         memory, or CPU time, so the box did not start. Remove the key, or run the box on Linux"
     )]
     ResourceLimitsUnsupported { keys: &'static str },
 

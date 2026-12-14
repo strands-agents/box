@@ -115,7 +115,7 @@ codes! {
     B0120 => strands_box error, "workloads that could not be executed", "The sandbox was applied, but executing the workload's program failed, so the workload did not start.";
     B0121 => strands_box error, "hosts without native filesystem policy", "Native filesystem policy needs macOS 27 or later and a build with the macOS 27 SDK, so the box did not start.";
     B0122 => strands_box error, "unusable box directories", "The box directory cannot be created, read, or used safely, or `HOME` is not set, so the box did not start.";
-    B0123 => strands_box error, "resource limits this host cannot enforce", "`[limits]` sets `processes` or `memory`, and this host cannot give the box a cgroup with that cap, so the box did not start.";
+    B0123 => strands_box error, "resource limits this host cannot enforce", "`[limits]` sets `processes`, `memory`, or `cpu`, and this host cannot give the box a cgroup with that cap, so the box did not start.";
     B0124 => strands_box error, "a limit the box would take its workload out of", "`[limits]` sets a cap, and a cgroup between the box and `user@<uid>.service` sets a limit that the box can't keep for its workload: the box's own cap there is larger, or the box sets none and `user@<uid>.service` doesn't delegate that controller. The box did not start.";
     // Box: startup disclosures.
     B0201 => strands_box note, "filesystem grant disclosures", "A process reaches these paths directly, with no policy decision.";

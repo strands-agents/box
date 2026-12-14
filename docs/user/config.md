@@ -309,8 +309,8 @@ At startup the box prints the caps it applied, as
 `strands-box: note[B0216]: resource limits for the agent, its tools, and its MCP servers together: processes 4096, memory 8G (cgroup <path>); the trusted process is outside them`.
 
 When a cap is set and the host can't enforce it, the box doesn't start, and `error[B0123]` names the
-reason and its fix: no cgroup v2, no delegated subtree, a delegated subtree without the `pids` or
-`memory` controller, a read-only cgroup file system as in most containers, or active swap without
+reason and its fix: no cgroup v2, no delegated subtree, a delegated subtree without the `pids`,
+`memory`, or `cpu` controller a cap needs, a read-only cgroup file system as in most containers, or active swap without
 swap accounting.
 
 The box's own cgroup sits directly under `user@<uid>.service`, so the workload leaves any cgroup
@@ -326,6 +326,11 @@ limit and what the box does with it:
 - When the box's own cap is larger, it refuses to start with `error[B0124]`, which names the cgroup
   and its limit. It refuses too when it would carry a limit over but `user@<uid>.service` doesn't
   delegate that controller.
+
+Box checks `memory.max`, `memory.high`, `memory.swap.max`, `pids.max`, and `cpu.max` there. A
+launcher's CPU pinning (`AllowedCPUs=`, `cpuset.cpus`) and I/O
+limits (`IOReadBandwidthMax=` and the like, `io.max`) don't follow the workload into the box's
+cgroup.
 
 A box with a cap also refuses a `write` grant that reaches `/sys/fs/cgroup`, and any
 grant that reaches the user's runtime directory `/run/user/<uid>`, where the user's service manager
@@ -1048,7 +1053,7 @@ happen after the box directory is created and before the workload starts.
 | A writable grant that reaches a file or directory that `SSL_CERT_FILE` or `SSL_CERT_DIR` names for `box run` | ``` `write` reaches <path>, which `SSL_CERT_FILE` or `SSL_CERT_DIR` names, and the egress gateway trusts every root certificate there. Remove the write, subtract the path with `deny`, or run without that variable``` See [networks that re-sign TLS](./egress.md#networks-that-re-sign-tls). |
 | A writable grant at or above a directory on the operator's `PATH` | `<path> is at or above <path>, which is on the search path this box resolves a bare-name MCP program against` (excerpt). Keep the directory and its parents outside write grants. |
 | A writable grant can change an installed Box program, a hard-link name, or an enclosing directory | `this write grant can change trusted Box executable <path> or its path. Keep the Box installation outside every process's write grants` |
-| With `[limits]` `processes`, `memory`, or `cpu` set, on Linux: a `write` grant that reaches `/sys/fs/cgroup`, or any grant that reaches `/run/user/<uid>` (for root, also `/run/systemd/private` or `/run/dbus/system_bus_socket`) | ``` it can write the cgroup file system at /sys/fs/cgroup, so the workload could move itself out of the cgroup that `[limits]` caps. Remove the grant, or remove `limits.processes` and `limits.memory` ```, or ``` it reaches /run/user/1000, where a service manager listens that starts programs outside the box's cgroup, so the workload could move itself out of the cgroup that `[limits]` caps. ... ``` (excerpts). See [process and memory limits](#process-and-memory-limits). |
+| With `[limits]` `processes`, `memory`, or `cpu` set, on Linux: a `write` grant that reaches `/sys/fs/cgroup`, or any grant that reaches `/run/user/<uid>` (for root, also `/run/systemd/private` or `/run/dbus/system_bus_socket`) | ``` it can write the cgroup file system at /sys/fs/cgroup, so the workload could move itself out of the cgroup that `[limits]` caps. Remove the grant, or remove `limits.processes`, `limits.memory`, and `limits.cpu` ```, or ``` it reaches /run/user/1000, where a service manager listens that starts programs outside the box's cgroup, so the workload could move itself out of the cgroup that `[limits]` caps. ... ``` (excerpts). See [process and memory limits](#process-and-memory-limits). |
 | A system directory or a credential store the box always refuses | `<path> is refused beneath every grant: <reason>` |
 | A path that a [`[secret-source.<scheme>]`](#what-box-protects) table lists in `reads` or `deny`, a path inside it, or a folder that holds it | ``this grant reaches <path>, which the secret source `<scheme>` keeps from each workload (its `reads` entry "<entry>"). Keep each grant outside the paths that a secret source names in `reads` and `deny` `` |
 

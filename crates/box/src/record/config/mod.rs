@@ -867,7 +867,7 @@ const SECRET_TYPE_RECORD_VERSION: u32 = 43;
 /// The record version of a record whose process declares a `mach` table, so an older build refuses
 /// the box rather than resuming it with those Mach services refused.
 const MACH_RECORD_VERSION: u32 = 44;
-/// The record version of a record that sets `limits.processes` or `limits.memory`, so an older build
+/// The record version of a record that sets any resource key in `[limits]`, so an older build
 /// refuses the box rather than resuming it with its workload uncapped.
 const RESOURCE_LIMITS_RECORD_VERSION: u32 = 45;
 

@@ -1469,7 +1469,7 @@ the box's whole workload](#one-cgroup-caps-the-whole-workload).
 <a id="one-cgroup-caps-the-whole-workload"></a>
 ### One cgroup caps the box's whole workload, and a cap the host cannot enforce refuses the run
 
-On Linux, `[limits]` `processes` and `memory` put the agent, every tool, and every local MCP server
+On Linux, `[limits]` `processes`, `memory`, and `cpu` put the agent, every tool, and every local MCP server
 in one cgroup v2, outside the trusted process. A cap the host cannot enforce refuses the run, as a
 failed apply does, because an operator who wrote a cap relies on it. With none of `processes`,
 `memory`, and `cpu`, Box creates no cgroup. macOS has no per-tree cap, so it refuses all three.

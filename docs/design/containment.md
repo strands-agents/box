@@ -833,7 +833,7 @@ trampoline's launch joins in the child, before `exec`, so the program's first in
 runs inside the cap. Linux checks `pids.max` when a process is created, not when one moves in, so
 the child then reads `pids.current`, which counts it, and fails the spawn with `EAGAIN` when that is
 above `pids.max`. Of launches that race for the last free slot, at most one sees a count within
-the cap. A refused child stays a member until it exits, so the cgroup can hold one process over its cap
+the cap, and all of them can be refused. A refused child stays a member until it exits, so the cgroup can hold one process over its cap
 for each launch being refused; the workload's own starts meet the kernel's check. Creating the child
 directly in the cgroup, with `clone3` and `CLONE_INTO_CGROUP`, would close that window, at the cost
 of a launcher Box writes itself instead of the standard library's. Descendants land in the same cgroup, and the workload can't move itself out

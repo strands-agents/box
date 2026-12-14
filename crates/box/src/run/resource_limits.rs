@@ -181,25 +181,8 @@ impl WorkloadCgroup {
                 Ok::<_, Unenforceable>((file("pids.current")?, file("pids.max")?))
             })
             .transpose()?;
-        let mut ends = [0; 2];
-        // SAFETY: pipe writes two descriptors into the two-element array it receives.
-        if unsafe { libc::pipe(ends.as_mut_ptr()) } == -1 {
-            return Err(Unenforceable::io(
-                "creating",
-                Path::new("pipe"),
-                std::io::Error::last_os_error(),
-            ));
-        }
-        // SAFETY: pipe returned two new descriptors that nothing else owns.
-        let refused = unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) };
-        for end in [&refused.0, &refused.1] {
-            use std::os::fd::AsRawFd as _;
-            // SAFETY: fcntl takes no pointer; each descriptor is one this function just opened.
-            unsafe {
-                libc::fcntl(end.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
-                libc::fcntl(end.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK);
-            }
-        }
+        let refused = refusal_pipe()
+            .map_err(|source| Unenforceable::io("creating", Path::new("pipe"), source))?;
         Ok(Join {
             procs,
             cap,
@@ -475,7 +458,7 @@ impl Drop for WorkloadCgroup {
 /// processes and threads. So once the child is a member, it reads the cgroup's `pids.current`,
 /// which now counts the child itself, and fails the spawn with `EAGAIN`, the error a refused
 /// `fork` gives, when that is above `pids.max`. Of starts that race for the last free slot, at
-/// most one sees a count within the cap. A refused child stays a member until it exits, so for that
+/// most one sees a count within the cap, and all of them can be refused. A refused child stays a member until it exits, so for that
 /// moment the cgroup holds one process over its cap for each start being refused.
 pub(crate) fn join_in_child(command: &mut tokio::process::Command) {
     use std::os::fd::AsRawFd as _;
@@ -510,6 +493,37 @@ pub(crate) fn join_in_child(command: &mut tokio::process::Command) {
             Ok(())
         });
     }
+}
+
+/// A pipe whose ends close on `exec` and never block, made atomically where the platform allows,
+/// so no other thread's spawn inherits an end: the reader end, then the writer end.
+fn refusal_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    let mut ends = [0; 2];
+    #[cfg(target_os = "linux")]
+    // SAFETY: pipe2 writes two descriptors into the two-element array it receives.
+    let made = unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) };
+    #[cfg(not(target_os = "linux"))]
+    // SAFETY: pipe writes two descriptors into the two-element array it receives. Off Linux no
+    // box cgroup is ever created, so this path only keeps the module building.
+    let made = unsafe { libc::pipe(ends.as_mut_ptr()) };
+    if made == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the pipe call returned two new descriptors that nothing else owns.
+    let ends = unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) };
+    #[cfg(not(target_os = "linux"))]
+    for end in [&ends.0, &ends.1] {
+        use std::os::fd::AsRawFd as _;
+        // SAFETY: fcntl takes no pointer; each descriptor is one this function just opened.
+        let set = unsafe {
+            libc::fcntl(end.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) != -1
+                && libc::fcntl(end.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) != -1
+        };
+        if !set {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(ends)
 }
 
 /// One value of a cgroup `pids` file.
@@ -579,7 +593,7 @@ pub(crate) fn refuse_escaping_grants<'a>(
             entry: grant.authored.clone(),
             reason: format!(
                 "{reason}, so the workload could move itself out of the cgroup that `[limits]` \
-                 caps. Remove the grant, or remove `limits.processes` and `limits.memory`"
+                 caps. Remove the grant, or remove `limits.processes`, `limits.memory`, and `limits.cpu`"
             ),
         }),
         None => Ok(()),

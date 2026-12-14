@@ -99,8 +99,8 @@ the table, and gives your values of the `pass-secret-env` variables to that prog
 
 Box does not provide the following protections:
 
-- A box does not limit CPU or disk use. It limits process creation and memory only on Linux, and only
-  when `[limits]` sets `processes` or `memory`; macOS has no such cap. A program can exhaust an
+- A box does not limit disk use. It limits process creation, memory, and CPU time only on Linux,
+  and only when `[limits]` sets `processes`, `memory`, or `cpu`; macOS has no such cap. A program can exhaust an
   unlimited resource while staying inside its grants. A box with a cap refuses grants on a service
   manager's sockets, but a grant on another daemon's socket, such as Docker's, lets the workload have
   that daemon start processes outside the cap. See [process and memory

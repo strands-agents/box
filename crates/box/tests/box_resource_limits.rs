@@ -962,7 +962,7 @@ fn a_grant_out_of_the_cgroup_is_refused_with_a_limit() {
     }
 }
 
-/// Without `processes` or `memory`, the box creates no cgroup: the workload stays in the cgroup its
+/// Without a resource cap, the box creates no cgroup: the workload stays in the cgroup its
 /// caller started it in.
 #[cfg(target_os = "linux")]
 #[test]
