@@ -59,22 +59,13 @@ pub(super) struct Reach {
     installation: Option<std::sync::Arc<crate::run::installation::TrustedInstallation>>,
 
     /// The host trust the egress gateway reads, which no interpreter may change.
-    upstream_trust: Vec<PathBuf>,
-
-    /// The on-disk identities of the host trust paths that existed when the set was declared.
-    upstream_trust_identities: Vec<(u64, u64)>,
-
-    /// The on-disk identities of each host trust path and its existing ancestors.
-    upstream_trust_enclosing: Vec<(u64, u64)>,
+    upstream_trust: MutationFloor,
 
     /// The host paths `[protected]` names, which no interpreter may change.
-    protected: crate::record::config::protected::Protected,
+    protected: MutationFloor,
 
-    /// The on-disk identities of the protected paths that existed when the set was declared.
-    protected_identities: Vec<(u64, u64)>,
-
-    /// The on-disk identities of each protected path and its existing ancestors, sorted.
-    protected_enclosing: Vec<(u64, u64)>,
+    /// The directories inside `protected` that `[protected] except` leaves changeable.
+    protected_except: crate::record::config::protected::Protected,
 
     /// The operator home both interpreters may name under policy.
     shared: Option<String>,
@@ -84,6 +75,61 @@ pub(super) struct Reach {
 
     /// Canonical agent receiving roots retained from the run's filesystem approval.
     receiving: Vec<String>,
+}
+
+/// Host paths no interpreter may change, with their on-disk identities taken once.
+///
+/// Taken once because judging each path with `lies_within` stats it and each ancestor per
+/// mutation: with `SSL_CERT_DIR=/etc/ssl/certs` (366 trust paths) that measured about 6.5 ms per
+/// mutation, against 20 µs without them.
+#[derive(Debug, Default)]
+struct MutationFloor {
+    /// The paths, as named.
+    paths: Vec<PathBuf>,
+    /// The on-disk identities of the paths that existed when the floor was declared, sorted.
+    identities: Vec<(u64, u64)>,
+    /// The on-disk identities of each path and its existing ancestors, sorted.
+    enclosing: Vec<(u64, u64)>,
+}
+
+impl MutationFloor {
+    fn over(paths: &[PathBuf]) -> Self {
+        let mut identities: Vec<_> = paths
+            .iter()
+            .filter_map(|path| disk_identity(path))
+            .collect();
+        let mut enclosing: Vec<_> = paths
+            .iter()
+            .flat_map(|path| path.ancestors().filter_map(disk_identity))
+            .collect();
+        for set in [&mut identities, &mut enclosing] {
+            set.sort_unstable();
+            set.dedup();
+        }
+        Self {
+            paths: paths.to_vec(),
+            identities,
+            enclosing,
+        }
+    }
+
+    /// Whether changing `path` changes, replaces, or moves one of the paths: `path` is one or lies
+    /// within one, or encloses one, by spelling or on-disk identity.
+    fn changes(&self, path: &Path) -> bool {
+        if self.paths.is_empty() {
+            return false;
+        }
+        self.paths
+            .iter()
+            .any(|floor| path.starts_with(floor) || floor.starts_with(path))
+            || has_ancestor_among(path, &self.identities)
+            || disk_identity(path).is_some_and(|id| self.enclosing.binary_search(&id).is_ok())
+    }
+
+    /// Whether `path` is a second name for one of the paths itself.
+    fn names(&self, path: &Path) -> bool {
+        disk_identity(path).is_some_and(|id| self.identities.binary_search(&id).is_ok())
+    }
 }
 
 impl Reach {
@@ -246,12 +292,9 @@ impl Reach {
             forbidden_exactly: protected_sources.to_vec(),
             commands: std::sync::Arc::default(),
             installation: None,
-            upstream_trust: Vec::new(),
-            upstream_trust_identities: Vec::new(),
-            upstream_trust_enclosing: Vec::new(),
-            protected: crate::record::config::protected::Protected::NONE,
-            protected_identities: Vec::new(),
-            protected_enclosing: Vec::new(),
+            upstream_trust: MutationFloor::default(),
+            protected: MutationFloor::default(),
+            protected_except: crate::record::config::protected::Protected::NONE,
             shared: shared
                 .map(|home| utf8(&home, "the operator home"))
                 .transpose()?,
@@ -277,22 +320,7 @@ impl Reach {
     }
 
     pub(super) fn with_upstream_trust(mut self, upstream_trust: &[PathBuf]) -> Self {
-        // The identities are taken once, as the deny floor's are. Judging each trust path with
-        // `lies_within` stats it and each ancestor per mutation: with `SSL_CERT_DIR=/etc/ssl/certs`
-        // (366 trust paths) that measured about 6.5 ms per mutation, against 20 µs without them.
-        let mut identities = Vec::new();
-        let mut enclosing = Vec::new();
-        for trust in upstream_trust {
-            identities.extend(disk_identity(trust));
-            enclosing.extend(trust.ancestors().filter_map(disk_identity));
-        }
-        for set in [&mut identities, &mut enclosing] {
-            set.sort_unstable();
-            set.dedup();
-        }
-        self.upstream_trust = upstream_trust.to_vec();
-        self.upstream_trust_identities = identities;
-        self.upstream_trust_enclosing = enclosing;
+        self.upstream_trust = MutationFloor::over(upstream_trust);
         self
     }
 
@@ -301,60 +329,23 @@ impl Reach {
         mut self,
         protected: &crate::record::config::protected::Protected,
     ) -> Self {
-        // The identities are taken once, as the host trust's are, so a mutation costs a lookup per
-        // ancestor rather than one per protected path.
-        let mut identities: Vec<_> = protected
-            .paths
-            .iter()
-            .filter_map(|path| disk_identity(path))
-            .collect();
-        let mut enclosing: Vec<_> = protected
-            .paths
-            .iter()
-            .flat_map(|path| path.ancestors().filter_map(disk_identity))
-            .collect();
-        for set in [&mut identities, &mut enclosing] {
-            set.sort_unstable();
-            set.dedup();
-        }
-        self.protected = protected.clone();
-        self.protected_identities = identities;
-        self.protected_enclosing = enclosing;
+        self.protected = MutationFloor::over(&protected.paths);
+        self.protected_except = protected.clone();
         self
     }
 
-    /// Whether changing `path` would change, replace, or move a protected path: `path` is one or
-    /// lies within one, or encloses one, by spelling or on-disk identity. Inside an exception, only
-    /// a second name for a protected path itself counts.
+    /// Whether changing `path` would change, replace, or move a protected path. Inside an
+    /// exception, only a second name for a protected path itself counts.
     fn changes_protected(&self, path: &Path) -> bool {
-        if self.protected.paths.is_empty() {
-            return false;
+        if self.protected_except.excepts(path) {
+            return self.protected.names(path);
         }
-        if self.protected.excepts(path) {
-            return disk_identity(path)
-                .is_some_and(|id| self.protected_identities.binary_search(&id).is_ok());
-        }
-        self.protected
-            .paths
-            .iter()
-            .any(|protected| path.starts_with(protected) || protected.starts_with(path))
-            || has_ancestor_among(path, &self.protected_identities)
-            || disk_identity(path)
-                .is_some_and(|id| self.protected_enclosing.binary_search(&id).is_ok())
+        self.protected.changes(path)
     }
 
-    /// Whether changing `path` would change, replace, or move the host trust the gateway reads:
-    /// `path` is a trust path or lies within one, or encloses one, by spelling or on-disk identity.
+    /// Whether changing `path` would change, replace, or move the host trust the gateway reads.
     fn changes_upstream_trust(&self, path: &Path) -> bool {
-        if self.upstream_trust.is_empty() {
-            return false;
-        }
-        let enclosing = &self.upstream_trust_enclosing;
-        self.upstream_trust
-            .iter()
-            .any(|trust| path.starts_with(trust) || trust.starts_with(path))
-            || has_ancestor_among(path, &self.upstream_trust_identities)
-            || disk_identity(path).is_some_and(|id| enclosing.binary_search(&id).is_ok())
+        self.upstream_trust.changes(path)
     }
 
     /// The directory a relative path means, and what the interpreters report as `PWD`.

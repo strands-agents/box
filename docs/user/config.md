@@ -285,7 +285,11 @@ except = ["/home/me/.local/state/launcher/storage/claude"]
 ```
 
 An exception is matched by its spelling. If the workload replaces an excepted directory with a link
-to a protected one, a change through the link is still refused.
+to a protected one, a change through the link is still refused, and the next start isn't stopped by
+it: the link excepts nothing.
+
+Entries are absolute host paths, not `~/…`. The table names one host's paths, so a launcher such as
+the `box` CLI writes it for each run.
 
 A file with a second hard link outside the protected paths can still be changed through that link,
 unless the file itself is a `paths` entry. Keep protected files free of extra hard links.

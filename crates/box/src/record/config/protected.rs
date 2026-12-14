@@ -67,22 +67,25 @@ impl Protected {
     /// canonical spelling on this host.
     ///
     /// A protected path must be there because the check matches an absent one by spelling alone, and
-    /// a case-insensitive volume would let the workload create it under another case.
+    /// a case-insensitive volume would let the workload create it under another case. An `except`
+    /// entry is judged by the folders above it only: the workload may replace the excepted folder
+    /// itself, and a link there excepts nothing at run time, so it must not stop a later start.
     pub(crate) fn check_host(&self) -> Result<(), ConfigError> {
-        for (key, entries) in [("paths", &self.paths), ("except", &self.except)] {
-            for entry in entries {
-                let resolved =
-                    crate::record::layout::resolved_to_its_deepest_existing_ancestor(entry);
-                let leaf_link = std::fs::symlink_metadata(entry)
-                    .is_ok_and(|metadata| metadata.file_type().is_symlink());
-                if &resolved != entry || leaf_link {
-                    return Err(refused(format!(
-                        "`{key}` entry {} is not its canonical spelling on this host; name {} \
-                         instead, because the check compares canonical paths",
-                        entry.display(),
-                        resolved.display()
-                    )));
-                }
+        for path in &self.paths {
+            let resolved = crate::record::layout::resolved_to_its_deepest_existing_ancestor(path);
+            let leaf_link = std::fs::symlink_metadata(path)
+                .is_ok_and(|metadata| metadata.file_type().is_symlink());
+            if &resolved != path || leaf_link {
+                return Err(not_canonical("paths", path, &resolved));
+            }
+        }
+        for except in &self.except {
+            let (Some(parent), Some(leaf)) = (except.parent(), except.file_name()) else {
+                continue;
+            };
+            let resolved = crate::record::layout::resolved_to_its_deepest_existing_ancestor(parent);
+            if resolved != parent {
+                return Err(not_canonical("except", except, &resolved.join(leaf)));
             }
         }
         for path in &self.paths {
@@ -126,6 +129,15 @@ fn plain_absolute(key: &str, entry: &Path) -> Result<(), ConfigError> {
          trailing `/`",
         entry.display()
     )))
+}
+
+fn not_canonical(key: &str, entry: &Path, canonical: &Path) -> ConfigError {
+    refused(format!(
+        "`{key}` entry {} is not its canonical spelling on this host; name {} instead, because \
+         the check compares canonical paths",
+        entry.display(),
+        canonical.display()
+    ))
 }
 
 fn refused(reason: String) -> ConfigError {
@@ -217,6 +229,38 @@ mod tests {
                 entry.display()
             );
         }
+    }
+
+    /// **An exception the workload replaced with a link does not stop a later start**, and the
+    /// refusal never names the protected target. An exception below a link is still refused.
+    #[test]
+    fn an_exception_replaced_by_a_link_still_starts() {
+        let scratch = tempfile::tempdir().expect("a scratch directory");
+        let root = scratch.path().canonicalize().expect("the scratch resolves");
+        std::fs::create_dir_all(root.join("box/profiles")).expect("a protected folder");
+        std::fs::create_dir_all(root.join("box/storage")).expect("the storage folder");
+        std::os::unix::fs::symlink(root.join("box/profiles"), root.join("box/storage/a"))
+            .expect("a link where the exception was");
+        Protected {
+            paths: vec![root.join("box")],
+            except: vec![root.join("box/storage/a")],
+        }
+        .check_host()
+        .expect("a linked exception excepts nothing and does not stop the start");
+
+        std::os::unix::fs::symlink(root.join("box"), root.join("alias")).expect("an alias");
+        let refusal = Protected {
+            paths: vec![root.join("box")],
+            except: vec![root.join("alias/storage/a")],
+        }
+        .check_host()
+        .expect_err("an exception below a link");
+        let text = refusal.to_string();
+        assert!(text.contains("canonical"), "{text}");
+        assert!(
+            text.contains(&root.join("box/storage/a").display().to_string()),
+            "the hint keeps the exception's own name: {text}"
+        );
     }
 
     /// **An exception is judged by spelling**, so a link planted in its place excepts nothing it
