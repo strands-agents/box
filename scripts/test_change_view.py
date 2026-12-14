@@ -908,7 +908,11 @@ class CommentTest(unittest.TestCase):
         head, folded = text.split("<details><summary>Before \u2192 after at each boundary</summary>")
         self.assertIn("**Change view** \u00b7 1 boundary \u00b7 2 files, +13 \u22120", head)
         self.assertIn("Load now refuses a thing.", head)
-        self.assertNotIn("Configs that loaded now fail", text, "the checklist is only on the page")
+        self.assertNotIn("Configs that loaded now fail", head, "the checklist is folded")
+        boundaries, checklist = folded.split("</details>", 1)
+        self.assertIn("<details><summary>Reviewer checklist</summary>\n\n1. Configs that loaded now fail.\n\n</details>",
+                      checklist)
+        self.assertNotIn("Configs that loaded now fail", boundaries)
         self.assertNotIn("](https://github.com", text, "citations are only on the page")
         self.assertIn("[Full page](https://example.com/p) \u00b7 <sub>", text)
         self.assertIn("**Loading box.toml** (fails silently \u2192 refused): It loads. \u2192 It refuses.", folded)

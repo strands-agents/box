@@ -109,8 +109,8 @@ The view is read before the diff, so every line costs the reviewer time. Scale i
 - Write each summary in one sentence. Do not repeat in the summary what the before and after
   sides show.
 - A checklist item that only restates the change is noise. Drop it; one real item beats three.
-- The comment shows only the summary and each boundary's before and after. Citations and the
-  checklist are on the page alone, so cite once, where the behavior lives.
+- The comment shows the summary, then each boundary's before and after and the checklist, both
+  folded. Citations are on the page alone, so cite once, where the behavior lives.
 - The comment keeps to a size budget. Over it, the renderer drops diagrams, then output blocks,
   then the last boundaries, and points to the full page. Put the most important boundary first.
 

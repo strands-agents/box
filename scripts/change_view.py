@@ -816,16 +816,18 @@ def _compose(model: Dict, html_link: Optional[str], diagrams: bool, outputs: boo
     if cut:
         where = "are on the full page" if html_link else "are left out to keep this short"
         out += [f"_{' and '.join(cut).capitalize()} {where}._", ""]
-    out += ["</details>", ""]
-    footer = (f"<sub>Drawn by an agent from the diff at {pr['head'][:8]}. Its citations and checklist are on "
-              f"the full page; check the code before you approve.</sub>")
+    out += ["</details>", "", "<details><summary>Reviewer checklist</summary>", ""]
+    out += [f"{i}. {_md(c['text'])}" for i, c in enumerate(model["checklist"], 1)]
+    out += ["", "</details>", ""]
+    footer = (f"<sub>Drawn by an agent from the diff at {pr['head'][:8]}. Its citations are on the full page; "
+              f"check the code before you approve.</sub>")
     out += [(_md_link("Full page", html_link) + " \u00b7 " if html_link else "") + footer, ""]
     return "\n".join(out)
 
 
 def render_markdown(model: Dict, html_link: Optional[str] = None) -> str:
-    """The pull request comment: the summary in view and each boundary's before and after folded below
-    it, kept within COMMENT_BUDGET. Citations and the checklist are only on the page."""
+    """The pull request comment: the summary in view, then each boundary's before and after and the
+    reviewer checklist, each folded, kept within COMMENT_BUDGET. Citations are only on the page."""
     total = len(model["boundaries"])
     tiers = [(True, True, total), (False, True, total), (False, False, total)]
     tiers += [(False, False, shown) for shown in range(total - 1, 0, -1)]
