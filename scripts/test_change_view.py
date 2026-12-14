@@ -398,7 +398,7 @@ class MarkdownTest(unittest.TestCase):
 
     def test_no_string_becomes_a_link_an_image_or_markup(self):
         links = re.findall(r"(?<!\\)\]\(", self.outside_code)
-        self.assertEqual(len(links), 2, "only the two evidence links are links")
+        self.assertEqual(links, [], "the comment has no links without a page")
         self.assertNotIn("![", self.outside_code)
         self.assertNotIn("https://evil", self.prose)
         self.assertNotIn("www.evil", self.prose)
@@ -415,15 +415,6 @@ class MarkdownTest(unittest.TestCase):
 
     def test_the_output_block_cannot_be_closed_from_inside(self):
         self.assertIn("~~~~text\n" + HOSTILE + "\n~~~\nbreakout\n~~~~", self.text)
-
-    def test_a_code_span_cannot_be_closed_from_inside(self):
-        for text in ("a`b", "``x``", "`lead", "plain"):
-            span = cv._code(text)
-            fence = re.match(r"`+", span).group(0)
-            inner = span[len(fence):-len(fence)]
-            self.assertNotIn(fence, inner)
-            self.assertEqual(inner.strip(" ") if text.startswith("`") or text.endswith("`") else inner, text)
-        self.assertIn("[`` `])<b> ``](", self.text)
 
     def test_mermaid_labels_cannot_add_statements_or_comments(self):
         blocks = re.findall(r"```mermaid\n(.*?)```", self.text, flags=re.S)
@@ -450,8 +441,6 @@ class MarkdownTest(unittest.TestCase):
         self.assertTrue(text.startswith(f"<!-- change-view head={HEAD} -->\n"))
         self.assertIn("[Full page](https://example.com/pr/7/) \u00b7 <sub>", text)
 
-    def test_evidence_links_are_percent_encoded(self):
-        self.assertIn(f"(https://github.com/strands-agents/box/blob/{HEAD}/a%60%5BClick%5D", self.text)
 
 
 class CliTest(RepoTest):
@@ -610,13 +599,6 @@ class MorePinsTest(unittest.TestCase):
         self.assertIn("~~~text\nplain\n~~~\n", cv.render_markdown(cv.validate(m)))
         m["boundaries"][0]["after"]["output"] = "a\n~~~~\nb"
         self.assertIn("~~~~~text\na\n~~~~\nb\n~~~~~\n", cv.render_markdown(cv.validate(m)))
-
-    def test_a_code_span_fence_beats_the_longest_backtick_run_anywhere(self):
-        for text in ("a`b``c", "a``b`c", "x`"):
-            span = cv._code(text)
-            fence = re.match(r"`+", span).group(0)
-            self.assertGreater(len(fence), max(len(r) for r in re.findall(r"`+", text)))
-            self.assertTrue(span.endswith(" " + fence) if text.endswith("`") else span.endswith(fence))
 
     def test_html_escapes_ampersands_once(self):
         self.assertEqual(cv._e("&lt;"), "&amp;lt;")
@@ -926,7 +908,13 @@ class CommentTest(unittest.TestCase):
         head, folded = text.split("<details><summary>Before \u2192 after at each boundary</summary>")
         self.assertIn("**Change view** \u00b7 1 boundary \u00b7 2 files, +13 \u22120", head)
         self.assertIn("Load now refuses a thing.", head)
-        self.assertIn("**Check before you approve**\n\n1. Configs that loaded now fail.", head)
+        self.assertNotIn("Configs that loaded now fail", head, "the checklist is folded")
+        boundaries, checklist = folded.split("</details>", 1)
+        self.assertIn("<details><summary>Reviewer checklist</summary>\n\n1. Configs that loaded now fail.\n\n</details>",
+                      checklist)
+        self.assertNotIn("Configs that loaded now fail", boundaries)
+        self.assertNotIn("](https://github.com", text, "citations are only on the page")
+        self.assertIn("[Full page](https://example.com/p) \u00b7 <sub>", text)
         self.assertIn("**Loading box.toml** (fails silently \u2192 refused): It loads. \u2192 It refuses.", folded)
         self.assertNotIn("What the user sees", text)
         self.assertNotIn("Unchanged", text)
@@ -942,25 +930,15 @@ class CommentTest(unittest.TestCase):
         b["after"]["outcome"] = "error"
         self.assertIn("**Loading box.toml** (after: error): ", cv.render_markdown(cv.validate(m)))
 
-    def test_a_citation_is_named_by_its_symbol_or_its_file(self):
-        self.assertEqual(cv.short_label({"path": "a/b/c.rs", "side": "head", "line": 4, "symbol": "go"}), "go")
-        self.assertEqual(cv.short_label({"path": "a/b/c.rs", "side": "head", "line": 4}), "c.rs:4")
-        self.assertEqual(cv.short_label({"path": "c.rs", "side": "head"}), "c.rs")
-        text = cv.render_markdown(cv.validate(model()))
-        self.assertIn(f"[`refuse`](https://github.com/strands-agents/box/blob/{HEAD}/src/lib.rs#L2)", text)
-        self.assertNotIn("src/lib.rs:2", text)
-
-    def test_the_comment_links_one_citation_per_claim_and_the_page_all(self):
+    def test_the_page_keeps_every_citation_and_the_checklist(self):
         m = model()
         m["boundaries"][0]["evidence"].append({"path": "src/lib.rs", "side": "base", "line": 1, "symbol": "second"})
-        m["checklist"][0]["evidence"].append({"path": "docs/a.md", "side": "head", "symbol": "third"})
         m = cv.validate(m)
-        text, page = cv.render_markdown(m), cv.render_html(m)
-        self.assertEqual(len(re.findall(r"(?<!\\)\]\(https://github", text)), 2)
-        self.assertNotIn("second", text)
-        self.assertNotIn("third", text)
+        page = cv.render_html(m)
+        self.assertIn("refuse (src/lib.rs:2)", page)
         self.assertIn("second (src/lib.rs:1)", page)
-        self.assertIn("third (docs/a.md)", page)
+        self.assertIn("Reviewer checklist", page)
+        self.assertIn("Configs that loaded now fail.", page)
 
     def test_a_small_model_fits_whole(self):
         text = cv.render_markdown(cv.validate(model()), "https://example.com/p")
@@ -990,7 +968,6 @@ class CommentTest(unittest.TestCase):
         self.assertIn("**Boundary 1**", text)
         self.assertNotIn("**Boundary 2**", text)
         self.assertIn("_1 more boundary and the diagrams and the output blocks are on the full page._", text)
-        self.assertIn("1. Configs that loaded now fail.", text, "the checklist always stays")
 
     def test_the_largest_model_fits_the_budget(self):
         text = cv.render_markdown(many_boundaries(10), "https://example.com/p")

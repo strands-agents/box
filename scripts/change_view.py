@@ -738,13 +738,6 @@ def _md(text: str) -> str:
     return text
 
 
-def _code(text: str) -> str:
-    """A code span that the text cannot close: its fence is longer than any backtick run in it."""
-    fence = "`" * (max((len(run) for run in re.findall(r"`+", text)), default=0) + 1)
-    pad = " " if text.startswith("`") or text.endswith("`") else ""
-    return f"{fence}{pad}{text}{pad}{fence}"
-
-
 def _md_link(text_markdown: str, url: str) -> str:
     return f"[{text_markdown}]({url})"
 
@@ -772,19 +765,6 @@ def render_mermaid(seq: Dict) -> str:
             arrow = "--x" if change == "removed" else "->>"
             lines.append(f'    {ids[step["from"]]}{arrow}{ids[step["to"]]}: {label}')
     return "\n".join(lines)
-
-
-def short_label(e: Dict) -> str:
-    """A citation's link text: its symbol, or its file name and line. The link holds the path."""
-    if e.get("symbol"):
-        return e["symbol"]
-    return e["path"].rsplit("/", 1)[-1] + (f":{e['line']}" if e.get("line") else "")
-
-
-def _md_evidence(model: Dict, items: List[Dict]) -> str:
-    """One link per claim: the first citation. The page shows every citation."""
-    e = items[0]
-    return _md_link(_code(short_label(e)), evidence_url(model, e))
 
 
 def _outcomes(b: Dict) -> str:
@@ -818,17 +798,15 @@ def _boundary_md(model: Dict, b: Dict, diagrams: bool, outputs: bool) -> List[st
             out += [f"_{side.capitalize()}:_", "", fence + "text", state["output"], fence, ""]
         if diagrams and "sequence" in state:
             out += [f"_{side.capitalize()}:_", "", "```mermaid", render_mermaid(state["sequence"]), "```", ""]
-    return out + [_md_evidence(model, b["evidence"]), ""]
+    return out
 
 
 def _compose(model: Dict, html_link: Optional[str], diagrams: bool, outputs: bool, shown: int) -> str:
     pr = model["pr"]
     boundaries = model["boundaries"]
     out = [marker_line(pr["head"]), f"**Change view** \u00b7 {count(len(boundaries), 'boundary', 'boundaries')} "
-                   f"\u00b7 {files_line(model)}", "", _md(model["summary"]), "", "**Check before you approve**", ""]
-    for i, c in enumerate(model["checklist"], 1):
-        out.append(f"{i}. {_md(c['text'])} ({_md_evidence(model, c['evidence'])})")
-    out += ["", "<details><summary>Before \u2192 after at each boundary</summary>", ""]
+                   f"\u00b7 {files_line(model)}", "", _md(model["summary"]), ""]
+    out += ["<details><summary>Before \u2192 after at each boundary</summary>", ""]
     for b in boundaries[:shown]:
         out += _boundary_md(model, b, diagrams, outputs)
     sides = [b[side] for b in boundaries for side in ("before", "after")]
@@ -838,15 +816,18 @@ def _compose(model: Dict, html_link: Optional[str], diagrams: bool, outputs: boo
     if cut:
         where = "are on the full page" if html_link else "are left out to keep this short"
         out += [f"_{' and '.join(cut).capitalize()} {where}._", ""]
-    out += ["</details>", ""]
-    footer = f"<sub>Drawn by an agent from the diff at {pr['head'][:8]}. Check the linked code before you approve.</sub>"
+    out += ["</details>", "", "<details><summary>Reviewer checklist</summary>", ""]
+    out += [f"{i}. {_md(c['text'])}" for i, c in enumerate(model["checklist"], 1)]
+    out += ["", "</details>", ""]
+    footer = (f"<sub>Drawn by an agent from the diff at {pr['head'][:8]}. Its citations are on the full page; "
+              f"check the code before you approve.</sub>")
     out += [(_md_link("Full page", html_link) + " \u00b7 " if html_link else "") + footer, ""]
     return "\n".join(out)
 
 
 def render_markdown(model: Dict, html_link: Optional[str] = None) -> str:
-    """The pull request comment: the summary and checklist in view, each boundary's before and after
-    folded below them, kept within COMMENT_BUDGET."""
+    """The pull request comment: the summary in view, then each boundary's before and after and the
+    reviewer checklist, each folded, kept within COMMENT_BUDGET. Citations are only on the page."""
     total = len(model["boundaries"])
     tiers = [(True, True, total), (False, True, total), (False, False, total)]
     tiers += [(False, False, shown) for shown in range(total - 1, 0, -1)]
