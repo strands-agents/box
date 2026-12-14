@@ -161,8 +161,8 @@ codes! {
     B1001 => strands_box warning, "shutdown failures", "Part of the box's shutdown failed.";
     B1002 => strands_box warning, "discarded messages", "Box held its messages while the workload drew on the terminal, and discarded those past its limit.";
     B1003 => strands_box error, "native enforcement failures during a run", "Native filesystem policy failed after the workload started, or did not stop cleanly, so the box stopped.";
-    B1004 => strands_box error, "workloads ended for memory", "Linux's out-of-memory killer ended workload processes. The text says whether the workload reached `limits.memory` or the host or a cgroup above the box ran short of memory.";
-    B1005 => strands_box warning, "process starts refused at the process limit", "The workload reached `limits.processes`, so some of its process or thread starts failed.";
+    B1004 => strands_box error, "workloads ended for memory", "Linux's out-of-memory killer ended workload processes. The text says whether the workload reached its memory limit, `limits.memory` or one it carried over from its launcher, or the host or a cgroup above the box ran short of memory.";
+    B1005 => strands_box warning, "process starts refused at the process limit", "The workload reached its process limit, so some of its process or thread starts failed, or Box refused a tool or MCP server start.";
     B1006 => strands_box warning, "workloads paused at their CPU limit", "The workload reached `limits.cpu`, so Linux paused it for part of each period.";
     B1007 => strands_box warning, "workloads slowed near their memory limit", "The workload passed its soft memory limit, `limits.memory_soft` of `limits.memory`, so Linux slowed it to reclaim memory before the limit.";
     // Box: broker connections.

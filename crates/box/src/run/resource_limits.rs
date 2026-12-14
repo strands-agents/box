@@ -9,8 +9,10 @@
 //! | `memory.high` | `limits.memory_soft` of `limits.memory`, 90% unless set; `max` at 100% |
 //! | `cpu.max` | `limits.cpu`, per 100 ms period |
 
+use std::ffi::CString;
 use std::fs::File;
 use std::num::NonZeroU64;
+use std::os::fd::{FromRawFd as _, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -27,8 +29,20 @@ const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 /// The prefix of each leaf Box creates; the trusted process's own pid follows it.
 const LEAF_PREFIX: &str = "strands-box-";
 
-/// The open `cgroup.procs` of this process's box leaf, which every contained spawn joins.
-static JOIN: Mutex<Option<Arc<File>>> = Mutex::new(None);
+/// What every contained spawn uses to join this process's box leaf, while the box has one.
+static JOIN: Mutex<Option<Arc<Join>>> = Mutex::new(None);
+
+/// The leaf a contained spawn joins, and the process cap it checks once it is a member.
+#[derive(Debug)]
+struct Join {
+    /// The leaf's open `cgroup.procs`.
+    procs: File,
+    /// The leaf's `pids.current` and `pids.max`, when the leaf has a process cap.
+    cap: Option<(CString, CString)>,
+    /// A pipe that holds one byte for each start Box refused because the leaf was over its
+    /// process cap: the reader end, then the writer end.
+    refused: (OwnedFd, OwnedFd),
+}
 
 /// Why this host cannot enforce the box's resource limits.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -134,15 +148,63 @@ impl WorkloadCgroup {
             carried,
         };
         cgroup.write_limits()?;
-        let procs = cgroup.path.join("cgroup.procs");
-        let join = std::fs::OpenOptions::new()
-            .write(true)
-            .open(&procs)
-            .map_err(|source| Unenforceable::io("opening", &procs, source))?;
+        let join = cgroup.join()?;
         *JOIN
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(join));
         Ok(cgroup)
+    }
+
+    /// Open what a contained spawn needs to join the leaf and check its process cap.
+    fn join(&self) -> Result<Join, Unenforceable> {
+        let procs_path = self.path.join("cgroup.procs");
+        let procs = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&procs_path)
+            .map_err(|source| Unenforceable::io("opening", &procs_path, source))?;
+        let capped = self.limits.processes.is_some()
+            || self
+                .carried
+                .iter()
+                .any(|carried| carried.knob == "pids.max");
+        let cap = capped
+            .then(|| {
+                let file = |name: &str| {
+                    use std::os::unix::ffi::OsStrExt as _;
+                    let path = self.path.join(name);
+                    CString::new(path.as_os_str().as_bytes()).map_err(|_| Unenforceable::Io {
+                        action: "naming",
+                        path: path.display().to_string(),
+                        cause: "the path holds a NUL byte".to_string(),
+                    })
+                };
+                Ok::<_, Unenforceable>((file("pids.current")?, file("pids.max")?))
+            })
+            .transpose()?;
+        let mut ends = [0; 2];
+        // SAFETY: pipe writes two descriptors into the two-element array it receives.
+        if unsafe { libc::pipe(ends.as_mut_ptr()) } == -1 {
+            return Err(Unenforceable::io(
+                "creating",
+                Path::new("pipe"),
+                std::io::Error::last_os_error(),
+            ));
+        }
+        // SAFETY: pipe returned two new descriptors that nothing else owns.
+        let refused = unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) };
+        for end in [&refused.0, &refused.1] {
+            use std::os::fd::AsRawFd as _;
+            // SAFETY: fcntl takes no pointer; each descriptor is one this function just opened.
+            unsafe {
+                libc::fcntl(end.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
+                libc::fcntl(end.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK);
+            }
+        }
+        Ok(Join {
+            procs,
+            cap,
+            refused,
+        })
     }
 
     fn write_limits(&self) -> Result<(), Unenforceable> {
@@ -206,36 +268,99 @@ impl WorkloadCgroup {
                 .and_then(|events| event_count(&events, key))
                 .unwrap_or(0)
         };
-        if let Some(memory) = self.limits.memory {
-            let limit = crate::record::config::limits::format_bytes(memory.get());
-            match memory_kill(
-                counter("memory.events", "oom"),
-                counter("memory.events", "oom_kill"),
-            ) {
-                MemoryKill::None => {}
-                MemoryKill::AtTheLimit => ::diagnostics::diag!(
-                    B1004,
-                    "Linux ended workload processes because the workload reached its memory limit \
-                     ({limit}), and the agent, its tools, and its MCP servers ended together; raise \
-                     `limits.memory` if the work needs more"
-                ),
-                MemoryKill::Elsewhere => ::diagnostics::diag!(
-                    B1004,
-                    "Linux's out-of-memory killer ended workload processes while the workload was \
-                     below its memory limit ({limit}), because the host or a cgroup above the box \
-                     ran short of memory; raising `limits.memory` does not help"
-                ),
-            }
+        let memory_cap = self
+            .limits
+            .memory
+            .map(|memory| {
+                (
+                    format!(
+                        "its memory limit ({})",
+                        crate::record::config::limits::format_bytes(memory.get())
+                    ),
+                    "`limits.memory`",
+                )
+            })
+            .or_else(|| {
+                self.carried_value("memory.max").map(|value| {
+                    let shown = value.parse().map_or_else(
+                        |_| value.to_string(),
+                        crate::record::config::limits::format_bytes,
+                    );
+                    (
+                        format!("the memory limit it carried over from the launcher ({shown})"),
+                        "that limit where the box starts",
+                    )
+                })
+            });
+        let killed = memory_kill(
+            counter("memory.events", "oom"),
+            counter("memory.events", "oom_kill"),
+        );
+        match (killed, &memory_cap) {
+            (MemoryKill::None, _) => {}
+            (MemoryKill::AtTheLimit, Some((cap, raise))) => ::diagnostics::diag!(
+                B1004,
+                "the workload reached {cap}, and Linux's out-of-memory killer ended workload \
+                 processes{}; raise {raise} if the work needs more memory",
+                if self.limits.memory.is_some() {
+                    ", so the agent, its tools, and its MCP servers ended together"
+                } else {
+                    ""
+                }
+            ),
+            (_, Some((cap, _))) => ::diagnostics::diag!(
+                B1004,
+                "Linux's out-of-memory killer ended workload processes while the workload had not \
+                 reached {cap}, because the host or a cgroup above the box ran short of memory; \
+                 raising the box's limit does not help"
+            ),
+            (_, None) => ::diagnostics::diag!(
+                B1004,
+                "Linux's out-of-memory killer ended workload processes because the host or a \
+                 cgroup above the box ran short of memory"
+            ),
         }
-        if let Some(processes) = self.limits.processes {
-            let refused = counter("pids.events", "max");
-            if refused > 0 {
+        let process_cap = self
+            .limits
+            .processes
+            .map(|processes| {
+                (
+                    format!("its process limit ({processes})"),
+                    "`limits.processes`",
+                )
+            })
+            .or_else(|| {
+                self.carried_value("pids.max").map(|value| {
+                    (
+                        format!("the process limit it carried over from the launcher ({value})"),
+                        "that limit where the box starts",
+                    )
+                })
+            });
+        if let Some((cap, raise)) = process_cap {
+            let failed = counter("pids.events", "max");
+            let refused = self.refused_starts();
+            let starts = match (failed, refused) {
+                (0, 0) => None,
+                (failed, 0) => Some(format!(
+                    "a process or thread start failed there {failed} {}",
+                    times(failed)
+                )),
+                (0, refused) => Some(format!(
+                    "Box refused a tool or MCP server start there {refused} {}",
+                    times(refused)
+                )),
+                (failed, refused) => Some(format!(
+                    "a process or thread start failed there {failed} {}, and Box refused a tool \
+                     or MCP server start there {refused} {}",
+                    times(failed),
+                    times(refused)
+                )),
+            };
+            if let Some(starts) = starts {
                 ::diagnostics::diag!(
                     B1005,
-                    "the workload reached its process limit ({processes}); a process or thread \
-                     start failed there {refused} {}. Raise `limits.processes` if the work needs \
-                     more",
-                    if refused == 1 { "time" } else { "times" }
+                    "the workload reached {cap}; {starts}. Raise {raise} if the work needs more"
                 );
             }
         }
@@ -249,7 +374,7 @@ impl WorkloadCgroup {
                      Raise `limits.memory`, or `limits.memory_soft` to slow it later",
                     self.limits.memory_soft,
                     crate::record::config::limits::format_bytes(memory.get()),
-                    if throttled == 1 { "time" } else { "times" }
+                    times(throttled)
                 );
             }
         }
@@ -262,8 +387,46 @@ impl WorkloadCgroup {
                     "the workload reached its CPU limit ({} CPUs), so Linux paused it {throttled} \
                      {} for {millis} ms in total; raise `limits.cpu` if the work needs more",
                     crate::record::config::limits::format_cpu(cpu.get()),
-                    if throttled == 1 { "time" } else { "times" }
+                    times(throttled)
                 );
+            }
+        }
+    }
+
+    /// The value the leaf carries over from a launcher for `knob`, if any.
+    fn carried_value(&self, knob: &str) -> Option<&str> {
+        self.carried
+            .iter()
+            .find(|carried| carried.knob == knob)
+            .map(|carried| carried.value.as_str())
+    }
+
+    /// How many starts Box refused because the leaf was over its process cap.
+    fn refused_starts(&self) -> u64 {
+        use std::os::fd::AsRawFd as _;
+
+        let Some(join) = JOIN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        else {
+            return 0;
+        };
+        let mut count = 0u64;
+        let mut buffer = [0u8; 512];
+        loop {
+            // SAFETY: `read` writes at most `buffer.len()` bytes into the buffer; the reader end
+            // is non-blocking, so an empty pipe returns at once.
+            let read = unsafe {
+                libc::read(
+                    join.refused.0.as_raw_fd(),
+                    buffer.as_mut_ptr().cast(),
+                    buffer.len(),
+                )
+            };
+            match u64::try_from(read) {
+                Ok(0) | Err(_) => return count,
+                Ok(read) => count += read,
             }
         }
     }
@@ -305,7 +468,15 @@ impl Drop for WorkloadCgroup {
     }
 }
 
-/// Make `command`'s child join this box's cgroup before it executes, when the box has one.
+/// Make `command`'s child join this box's cgroup before it executes, when the box has one, and
+/// refuse the start when the cgroup is then over its process cap.
+///
+/// Linux lets a process move into a cgroup that is at its `pids.max`: the cap stops only new
+/// processes and threads. So once the child is a member, it reads the cgroup's `pids.current`,
+/// which now counts the child itself, and fails the spawn with `EAGAIN`, the error a refused
+/// `fork` gives, when that is above `pids.max`. Of starts that race for the last free slot, only
+/// one sees a count within the cap. A refused child stays a member until it exits, so for that
+/// moment the cgroup holds one process over its cap for each start being refused.
 pub(crate) fn join_in_child(command: &mut tokio::process::Command) {
     use std::os::fd::AsRawFd as _;
 
@@ -316,17 +487,77 @@ pub(crate) fn join_in_child(command: &mut tokio::process::Command) {
     else {
         return;
     };
-    // SAFETY: the hook makes one `write` of a static buffer to a descriptor that the closure itself
-    // keeps open. Writing `0` moves the writing process, so the child joins before it can start
-    // anything.
+    // SAFETY: the hook makes only async-signal-safe calls (`write`, `open`, `read`, `close`), on
+    // descriptors and paths the closure itself keeps alive, into fixed buffers. Writing `0` moves
+    // the writing process, so the child joins before it can start anything.
     unsafe {
         command.pre_exec(move || {
-            if libc::write(join.as_raw_fd(), b"0".as_ptr().cast(), 1) != 1 {
+            if libc::write(join.procs.as_raw_fd(), b"0".as_ptr().cast(), 1) != 1 {
                 return Err(std::io::Error::last_os_error());
+            }
+            let Some((current, max)) = &join.cap else {
+                return Ok(());
+            };
+            let over = match (count_in_child(current)?, count_in_child(max)?) {
+                (Count::Number(current), Count::Number(max)) => current > max,
+                (_, Count::Max) => false,
+                (Count::Max, Count::Number(_)) => true,
+            };
+            if over {
+                libc::write(join.refused.1.as_raw_fd(), b"1".as_ptr().cast(), 1);
+                return Err(std::io::Error::from_raw_os_error(libc::EAGAIN));
             }
             Ok(())
         });
     }
+}
+
+/// One value of a cgroup `pids` file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Count {
+    Number(u64),
+    Max,
+}
+
+/// Read a cgroup `pids` file in a forked child, with async-signal-safe calls only.
+///
+/// # Safety
+///
+/// Call only from a forked child before it executes, or from a single-threaded process.
+unsafe fn count_in_child(path: &CString) -> std::io::Result<Count> {
+    let mut buffer = [0u8; 32];
+    // SAFETY: `path` is a NUL-terminated string the caller keeps alive.
+    let file = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    if file == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `read` writes at most `buffer.len()` bytes into the buffer.
+    let read = unsafe { libc::read(file, buffer.as_mut_ptr().cast(), buffer.len()) };
+    let error = std::io::Error::last_os_error();
+    // SAFETY: `file` is the descriptor `open` returned, closed once here.
+    unsafe { libc::close(file) };
+    let Ok(read) = usize::try_from(read) else {
+        return Err(error);
+    };
+    parse_count(&buffer[..read]).ok_or_else(|| std::io::Error::from_raw_os_error(libc::EINVAL))
+}
+
+/// Parse the text of a cgroup `pids` file: a number, or `max`, and a newline.
+fn parse_count(text: &[u8]) -> Option<Count> {
+    let text = text.strip_suffix(b"\n").unwrap_or(text);
+    if text == b"max" {
+        return Some(Count::Max);
+    }
+    if text.is_empty() {
+        return None;
+    }
+    text.iter()
+        .try_fold(0u64, |value, digit| {
+            digit
+                .is_ascii_digit()
+                .then(|| value.checked_mul(10)?.checked_add(u64::from(digit - b'0')))?
+        })
+        .map(Count::Number)
 }
 
 /// Refuse a grant through which the workload could leave its cgroup: a write grant on the cgroup
@@ -768,6 +999,11 @@ fn memory_kill(oom: u64, oom_kill: u64) -> MemoryKill {
     }
 }
 
+/// "time" or "times", for a count.
+fn times(count: u64) -> &'static str {
+    if count == 1 { "time" } else { "times" }
+}
+
 /// The value of one `key value` line of a cgroup events file.
 fn event_count(events: &str, key: &str) -> Option<u64> {
     events.lines().find_map(|line| {
@@ -1171,6 +1407,18 @@ mod tests {
         assert_eq!(memory_kill(1, 2), MemoryKill::AtTheLimit);
         // A kill with no out-of-memory event at the box's own limit came from elsewhere.
         assert_eq!(memory_kill(0, 1), MemoryKill::Elsewhere);
+    }
+
+    #[test]
+    fn a_pids_file_reads_as_a_number_or_max_and_nothing_else() {
+        assert_eq!(parse_count(b"12\n"), Some(Count::Number(12)));
+        assert_eq!(parse_count(b"0"), Some(Count::Number(0)));
+        assert_eq!(parse_count(b"max\n"), Some(Count::Max));
+        assert_eq!(parse_count(b""), None);
+        assert_eq!(parse_count(b"\n"), None);
+        assert_eq!(parse_count(b"12 \n"), None);
+        assert_eq!(parse_count(b"-1\n"), None);
+        assert_eq!(parse_count(b"18446744073709551616\n"), None);
     }
 
     #[test]

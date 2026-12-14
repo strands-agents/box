@@ -319,6 +319,116 @@ fn a_tool_joins_the_agents_cgroup() {
     );
 }
 
+/// Box checks the process cap when it starts a tool: a start into a full cgroup is refused, one
+/// into a cgroup with room for one more process is admitted, and the tool runs once it has room.
+///
+/// The test sets the leaf's `pids.max` itself between the agent's tool calls, around what the
+/// cgroup holds at that moment, so the check meets a full cgroup and one with room for one.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_tool_start_into_a_full_cgroup_is_refused() {
+    use std::io::Write as _;
+
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let Some(launcher) = delegated_launcher() else {
+        println!(
+            "skipping: this host has no delegated cgroup v2 subtree and `systemd-run --user \
+             --scope` does not give one, so a process limit cannot be enforced here"
+        );
+        return;
+    };
+    let request = fixture::Request::with_config(
+        "cap-tool-full",
+        PERMIT,
+        "[tool.probe]\ncommand = [\"box-resource-probe\"]\n",
+    );
+    let programs = request.operator_home().join("programs");
+    std::fs::create_dir(&programs).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&programs, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    std::fs::copy(probe(), programs.join("box-resource-probe")).unwrap();
+    let configured = request
+        .env("PATH", &format!("{}:/usr/bin:/bin", programs.display()))
+        .expect();
+    // Bash builtins only, so the agent starts no process but the Shell alias for each tool call.
+    let script = "read -r own < /proc/self/cgroup; echo \"agent=${own#0::}\"; \
+                  for stage in full one room; do read -r go; \
+                  zsh -c 'box-resource-probe cgroup' < /dev/null; echo \"$stage=$?\"; done";
+    let inner = limited_run_of(
+        &configured,
+        "/bin/bash",
+        "processes = 64\n",
+        |text| text,
+        &["-c", script],
+    );
+    let mut child = launched(&launcher, &inner)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start Box");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let agent = lines
+        .next()
+        .and_then(Result::ok)
+        .and_then(|line| line.strip_prefix("agent=").map(str::to_string))
+        .expect("the agent reports its cgroup");
+    let leaf = format!("/sys/fs/cgroup{agent}");
+    // Let the next tool call find `room` free slots once the agent has started its Shell alias.
+    let mut stage = |room: Option<u64>, name: &str| {
+        let max = room.map_or_else(
+            || "64".to_string(),
+            |room| {
+                let current: u64 = std::fs::read_to_string(format!("{leaf}/pids.current"))
+                    .expect("read pids.current")
+                    .trim()
+                    .parse()
+                    .unwrap();
+                (current + 1 + room).to_string()
+            },
+        );
+        std::fs::write(format!("{leaf}/pids.max"), &max).expect("set pids.max");
+        writeln!(stdin, "go").unwrap();
+        let mut seen = Vec::new();
+        for line in lines.by_ref() {
+            let line = line.expect("read the agent's output");
+            if let Some(status) = line.strip_prefix(&format!("{name}=")) {
+                return (status.to_string(), seen);
+            }
+            seen.push(line);
+        }
+        panic!("the agent ends before stage {name}: {seen:?}");
+    };
+
+    let (full, full_lines) = stage(Some(0), "full");
+    assert!(
+        full != "0" && !full_lines.iter().any(|line| line.starts_with("cgroup=")),
+        "a tool start into a full cgroup is refused: status {full}, output {full_lines:?}"
+    );
+    let _ = stage(Some(1), "one");
+    let (room, room_lines) = stage(None, "room");
+    assert!(
+        room == "0"
+            && room_lines
+                .iter()
+                .any(|line| line.strip_prefix("cgroup=") == Some(agent.as_str())),
+        "with room, the tool runs in the agent's cgroup: status {room}, output {room_lines:?}"
+    );
+    drop(stdin);
+    let output = child.wait_with_output().expect("Box ends");
+    let text = stderr(&output);
+    assert!(
+        text.contains("warning[B1005]")
+            && text.contains("Box refused a tool or MCP server start there 1 time"),
+        "Box refuses only the start into the full cgroup, and says so: {text}"
+    );
+}
+
 /// Going over the memory cap ends the workload, and Box says which cap ended it.
 #[cfg(target_os = "linux")]
 #[test]

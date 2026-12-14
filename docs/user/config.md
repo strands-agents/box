@@ -260,14 +260,20 @@ cpu = 4
 
 - **`processes`** counts processes and threads. At the cap, the workload's next process or thread
   start fails with `Resource temporarily unavailable` (`EAGAIN`), and nothing is killed. A fork bomb
-  stops there, and the rest of the machine keeps working. When the run ends, Box prints
-  `warning[B1005]` with the cap and how many starts failed.
+  stops there, and the rest of the machine keeps working. Box starts each tool and MCP server
+  process outside the cap and then moves it in, and Linux lets a process move into a full cgroup,
+  so Box checks the count once the process is a member and refuses the start, with the same
+  `EAGAIN`, when the cgroup is over its cap. A start being refused counts as a member until it
+  exits, so for that moment the workload can hold one process over its cap for each tool start Box
+  is refusing, and its own starts can fail sooner. When the run ends, Box prints `warning[B1005]`
+  with the cap, how many starts failed, and how many tool starts it refused.
 - **`memory`** takes a number of bytes, or a string of digits followed by `K`, `M`, `G`, or `T`,
   each a power of 1024. Swap does not count as room: the workload can't use swap to pass the cap.
   At the cap, the kernel ends the whole workload together, rather than one process it picks. Box
   then prints `error[B1004]` with the cap, and the run's exit status is not success. When Linux ends
   a workload process for memory while the workload is below its cap, because the host or a cgroup
-  above the box ran short, `error[B1004]` says so, and raising the cap does not help.
+  above the box ran short, `error[B1004]` says so, and raising the cap does not help. Box blames
+  the cap only when the cgroup's `memory.events` shows the workload reached it.
 - **`memory_soft`** sets a soft limit below `memory`, as a percent of it from `"1%"` to `"100%"`.
   It defaults to `"90%"` and needs `memory`. Above it, Linux slows the workload to reclaim memory
   before the cap ends it, and Box prints `warning[B1007]` when the run ends. A workload that holds
@@ -281,7 +287,7 @@ What each cap does when the workload reaches it, and how to tell:
 
 | Cap | At the cap | What Box prints | Kernel counter |
 |---|---|---|---|
-| `processes` | The next process or thread start fails with `EAGAIN`. Nothing is killed. | `warning[B1005]` | `pids.events` `max` |
+| `processes` | The next process or thread start fails with `EAGAIN`, and Box refuses a tool start. Nothing is killed. | `warning[B1005]` | `pids.events` `max` |
 | `memory_soft` (90% of `memory` unless set) | Linux slows the workload to reclaim memory. | `warning[B1007]` | `memory.events` `high` |
 | `memory` | Linux ends the whole workload together. | `error[B1004]` | `memory.events` `oom` and `oom_kill` |
 | `cpu` | Linux pauses the workload until the next 100 ms period. Nothing is killed. | `warning[B1006]` | `cpu.stat` `nr_throttled` and `throttled_usec` |
@@ -320,6 +326,7 @@ limit and what the box does with it:
 - When the box's own cap is larger, it refuses to start with `error[B0124]`, which names the cgroup
   and its limit. It refuses too when it would carry a limit over but `user@<uid>.service` doesn't
   delegate that controller.
+
 A box with a cap also refuses a `write` grant that reaches `/sys/fs/cgroup`, and any
 grant that reaches the user's runtime directory `/run/user/<uid>`, where the user's service manager
 listens, because the workload could move itself out of its cgroup through either. A box run as root
