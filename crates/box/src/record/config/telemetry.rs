@@ -71,15 +71,26 @@ fn refuse_a_workload_reachable_destination(
 }
 
 /// A destination with a leading `~/` replaced by the operator's home.
-fn expanded_home_path(destination: &str, operator_home: Option<&Path>) -> Option<String> {
+fn expanded_home_path(
+    destination: &str,
+    operator_home: Option<&Path>,
+) -> Result<String, &'static str> {
     let Some(relative) = destination
         .strip_prefix("~/")
         .or_else(|| destination.strip_prefix("~").filter(|rest| rest.is_empty()))
     else {
-        return Some(destination.to_string());
+        return Ok(destination.to_string());
     };
-    let home = operator_home?;
-    Some(home.join(relative).to_string_lossy().into_owned())
+    // A second `/` makes the rest absolute, so joining it would discard the home.
+    if relative.starts_with('/') {
+        return Err(
+            "a `~/`-relative destination names a path under the operator's home; write one `/` after `~`",
+        );
+    }
+    let home = operator_home.ok_or(
+        "a `~/`-relative destination needs the operator's home, which this box cannot resolve",
+    )?;
+    Ok(home.join(relative).to_string_lossy().into_owned())
 }
 
 /// The spelling an operator may use beside the credential vocabulary's own.
@@ -442,11 +453,8 @@ fn target_for(
     // destination names. Absolute after this, which is what the collector requires of a file target.
     let destination = match entry.kind {
         TelemetryKind::File => {
-            let expanded = expanded_home_path(entry.destination.trim(), home).ok_or_else(|| {
-                "a `~/`-relative destination needs the operator's home, which this box cannot \
-                 resolve"
-                    .to_string()
-            })?;
+            let expanded =
+                expanded_home_path(entry.destination.trim(), home).map_err(str::to_string)?;
             refuse_a_workload_reachable_destination(&expanded, box_directory)?;
             expanded
         }
@@ -1046,6 +1054,20 @@ pub(crate) fn names_tool_calls(telemetry: &BTreeMap<String, TelemetryEntry>) -> 
 mod tests {
     use super::*;
     use crate::record::config::secret_source::tests::declared;
+
+    #[test]
+    fn a_second_slash_after_tilde_is_refused() {
+        let refusal = expanded_home_path("~//etc/records.jsonl", Some(Path::new("/home/op")))
+            .expect_err("a second slash after `~` would discard the operator's home");
+        assert!(
+            refusal.contains("write one `/` after `~`"),
+            "the refusal must name why: {refusal}"
+        );
+        assert_eq!(
+            expanded_home_path("~/records.jsonl", Some(Path::new("/home/op"))).unwrap(),
+            "/home/op/records.jsonl"
+        );
+    }
 
     /// **A destination inside the box directory but outside `private/` is refused**, because a
     /// process a spec grants reach there could truncate the record of its own denials.
