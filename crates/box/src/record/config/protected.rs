@@ -52,6 +52,17 @@ impl Protected {
                     except.display()
                 )));
             }
+            if let Some(outer) = self
+                .except
+                .iter()
+                .find(|outer| *outer != except && except.starts_with(outer))
+            {
+                return Err(refused(format!(
+                    "`except` entry {} lies inside `except` entry {}, which already excepts it",
+                    except.display(),
+                    outer.display()
+                )));
+            }
             if let Some(path) = self.paths.iter().find(|path| path.starts_with(except)) {
                 return Err(refused(format!(
                     "`paths` entry {} lies at or inside `except` entry {}, so it protects nothing",
@@ -157,7 +168,9 @@ mod tests {
         }
     }
 
-    /// **An entry is a plain absolute path, and an exception lies strictly inside a protected path.**
+    /// **An entry is a plain absolute path, and an exception lies strictly inside a protected path**,
+    /// holds none, and lies inside no other exception, so each exception's parent is a folder the
+    /// workload cannot replace.
     #[test]
     fn a_protected_table_names_plain_absolute_paths_and_inner_exceptions() {
         table(
@@ -179,6 +192,7 @@ mod tests {
             (&[], &["/home/o/box/storage"]),
             (&["/a", "/a/e/b"], &["/a/e"]),
             (&["/a", "/a/b"], &["/a/b"]),
+            (&["/a"], &["/a/e", "/a/e/f"]),
         ] {
             let refusal = table(paths, except).validate().expect_err("refused");
             assert!(
