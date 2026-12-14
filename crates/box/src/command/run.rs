@@ -403,9 +403,10 @@ fn write_location_disclosures(
                     .collect()
             })
             .collect();
-        writeln!(
-            output,
-            "strands-box: [locations] {name}: {}  (a name for policy rules; grants no access)",
+        ::diagnostics::diag!(
+            into output,
+            B0216,
+            "[locations] {name}: {}  (a name for policy rules; grants no access)",
             roots.join(", ")
         )?;
     }
@@ -1285,9 +1286,9 @@ mod tests {
 
         assert_eq!(
             String::from_utf8(output).expect("the disclosure is UTF-8"),
-            "strands-box: [locations] home: ~  (a name for policy rules; grants no access)\n\
-             strands-box: [locations] odd: /srv/\\u{1b}[2J  (a name for policy rules; grants no access)\n\
-             strands-box: [locations] project: ~/src/app, /srv/shared  (a name for policy rules; grants no access)\n"
+            "strands-box: note[B0216]: [locations] home: ~  (a name for policy rules; grants no access)\n\
+             strands-box: note[B0216]: [locations] odd: /srv/\\u{1b}[2J  (a name for policy rules; grants no access)\n\
+             strands-box: note[B0216]: [locations] project: ~/src/app, /srv/shared  (a name for policy rules; grants no access)\n"
         );
     }
 

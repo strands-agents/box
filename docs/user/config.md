@@ -288,7 +288,7 @@ can be in more than one location, and a rule on each of them applies to it.
 Write each root the way `context.input.path` spells a path: `~` or `~/` for the operator's home,
 `~/…` below it, and an absolute path elsewhere. Every part of Box spells a path under the home
 `~/…` against the home with its symbolic links resolved, so a `HOME` reached through a link works
-the same way. Box doesn't expand or resolve a root. When the
+the same way. Box matches a root as written and checks it against the disk at load. When the
 spelling a path in the root is reported with differs from the root as written, for example
 because the root is under the home or crosses a symbolic link, Box refuses the root and gives the
 spelling to write:
@@ -323,8 +323,8 @@ The startup disclosure prints one line for each location, after the agent's file
 with each root as written:
 
 ```text
-strands-box: [locations] caches: ~/.cache/my-agent, /srv/cache  (a name for policy rules; grants no access)
-strands-box: [locations] project: ~/src/app  (a name for policy rules; grants no access)
+strands-box: note[B0216]: [locations] caches: ~/.cache/my-agent, /srv/cache  (a name for policy rules; grants no access)
+strands-box: note[B0216]: [locations] project: ~/src/app  (a name for policy rules; grants no access)
 ```
 
 A box that declares a location stores its record at version 45, and an older build refuses it.
