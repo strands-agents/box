@@ -8,6 +8,10 @@ link itself from the checked repository, commit and path, and the page loads not
 
 Usage:
   change_view.py MODEL.json --check REPO_DIR [--html OUT.html] [--markdown OUT.md] [--html-link URL]
+  change_view.py --gate BASE HEAD --check REPO_DIR
+
+--gate prints `post` when the diff from BASE to HEAD is big enough to earn a posted view, else
+`skip`. Tests, docs and lock files do not count toward its size.
 
 --check REPO_DIR is required. It checks the model against a git checkout of the pull request's repository that holds
 both commits: the checkout must have a remote for the model's repository, base must be an ancestor of head, the model's files and line counts must equal
@@ -183,7 +187,7 @@ def _state(value: Any, where: str, side: str) -> None:
 
 def validate(model: Any) -> Dict:
     """Return the model if it follows the schema, else raise ModelError naming the field."""
-    m = _obj(model, "model", ("version", "pr", "summary", "boundaries", "files", "checklist"), ("unchanged",))
+    m = _obj(model, "model", ("version", "pr", "summary", "boundaries", "files", "checklist"))
     if type(m["version"]) is not int or m["version"] != VERSION:
         raise ModelError(f"model.version: expected {VERSION}")
     pr = _obj(m["pr"], "pr", ("repo", "number", "title", "base", "head"), ("author",))
@@ -200,8 +204,6 @@ def validate(model: Any) -> Dict:
     if "author" in pr:
         _text(pr["author"], "pr.author", limit=60, newlines=False)
     _text(m["summary"], "summary")
-    for i, item in enumerate(_list(m.get("unchanged", []), "unchanged", maximum=12)):
-        _text(item, f"unchanged[{i}]", limit=MAX_LABEL, newlines=False)
     titles = set()
     for i, b in enumerate(_list(m["boundaries"], "boundaries", minimum=1, maximum=10)):
         at = f"boundaries[{i}]"
@@ -352,20 +354,66 @@ def check_evidence(model: Dict, repo_dir: Path) -> None:
                 raise ModelError(f"{where}: {symbol!r} is not {place} in {e['path']} at {e['side']}")
 
 
-def check(model: Dict, repo_dir: Path) -> None:
-    """Every check against the checkout, in the order that gives the clearest refusal. Paths are
-    repository paths, so every git call runs at the top of the checkout."""
+def _top(repo_dir: Path) -> Path:
+    """The top of the checkout: paths are repository paths, so every git call runs there."""
     top = _git(repo_dir, "rev-parse", "--show-toplevel")
     if top.returncode != 0:
         raise CheckError(f"{repo_dir} is not a git checkout")
-    repo_dir = Path(top.stdout.decode().strip())
-    check_repository(model, repo_dir)
-    pr = model["pr"]
-    diff = _git(repo_dir, "diff", "--numstat", "-z", "--no-renames", pr["base"], pr["head"])
+    return Path(top.stdout.decode().strip())
+
+
+def diff_numstat(repo_dir: Path, base: str, head: str) -> Dict[str, Tuple[int, int]]:
+    diff = _git(repo_dir, "diff", "--numstat", "-z", "--no-renames", base, head)
     if diff.returncode != 0:
         raise CheckError(f"git diff failed: {diff.stderr.decode(errors='replace').strip()}")
-    check_numstat(model, parse_numstat(diff.stdout))
+    return parse_numstat(diff.stdout)
+
+
+def check(model: Dict, repo_dir: Path) -> None:
+    """Every check against the checkout, in the order that gives the clearest refusal."""
+    repo_dir = _top(repo_dir)
+    check_repository(model, repo_dir)
+    check_numstat(model, diff_numstat(repo_dir, model["pr"]["base"], model["pr"]["head"]))
     check_evidence(model, repo_dir)
+
+
+# ── Gate: which changes earn a posted view ────────────────────────────────────
+
+# Below both sizes a reviewer reads the diff faster than a view of it, so no view is posted.
+GATE_FILES = 5
+GATE_LINES = 250
+# Paths that do not count toward the size: tests (including the test-* crates), docs and lock files.
+UNCOUNTED = re.compile(r"""(?x)
+    ^test-[^/]+/ | (?:^|/)(?:tests?|testdata|fixtures|docs)/ | (?:^|/)tests?\.rs$
+  | (?:^|/)test_[^/]*\.py$ | _tests?\.(?:rs|py)$ | \.(?:test|spec)\.[^/]+$
+  | \.(?:md|mdx|txt|snap|lock)$ | (?:^|/)package-lock\.json$
+""")
+
+
+def view_size(numstat: Dict[str, Tuple[int, int]]) -> Tuple[int, int]:
+    """The counted files of a diff and the lines they change."""
+    counted = [counts for path, counts in numstat.items() if not UNCOUNTED.search(path)]
+    return len(counted), sum(added + removed for added, removed in counted)
+
+
+def worth_a_view(numstat: Dict[str, Tuple[int, int]]) -> bool:
+    files, lines = view_size(numstat)
+    return files >= GATE_FILES or lines >= GATE_LINES
+
+
+def gate(repo_dir: Path, base: str, head: str) -> Tuple[bool, str]:
+    """Whether the diff from base to head earns a posted view, and why."""
+    for name, sha in (("BASE", base), ("HEAD", head)):
+        if not SHA.fullmatch(sha):
+            raise ModelError(f"--gate {name}: expected a full 40-character commit sha")
+    repo_dir = _top(repo_dir)
+    for sha in (base, head):
+        if _git(repo_dir, "cat-file", "-e", f"{sha}^{{commit}}").returncode != 0:
+            raise CheckError(f"commit {sha[:8]} is not in {repo_dir}")
+    numstat = diff_numstat(repo_dir, base, head)
+    files, lines = view_size(numstat)
+    return worth_a_view(numstat), (f"{count(files, 'counted file')}, {count(lines, 'changed line')}; "
+                                   f"a view needs {GATE_FILES} files or {GATE_LINES} lines")
 
 
 # ── Shared helpers ────────────────────────────────────────────────────────────
@@ -396,8 +444,8 @@ def totals(model: Dict) -> Tuple[int, int]:
     return sum(f["added"] for f in model["files"]), sum(f["removed"] for f in model["files"])
 
 
-def count(n: int, noun: str) -> str:
-    return f"{n} {noun}{'' if n == 1 else 's'}"
+def count(n: int, noun: str, plural: str = "") -> str:
+    return f"{n} {noun if n == 1 else plural or noun + 's'}"
 
 
 def files_line(model: Dict) -> str:
@@ -429,8 +477,6 @@ h1{font-size:26px;margin:4px 0 8px}h2{font-size:19px;margin:34px 0 12px}h3{font-
 .meta{color:var(--muted);font-size:14px}.meta span{margin-right:18px}
 .summary{font-size:16px;max-width:1100px;margin:14px 0 0}
 .caveat{margin-top:12px;font-size:13px;color:var(--muted);border-left:3px solid var(--warn);padding:2px 10px}
-.chips{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}
-.chip{border:1px solid var(--line);border-radius:999px;padding:2px 10px;font-size:13px;background:var(--panel)}
 .boundary{border:1px solid var(--line);border-radius:10px;margin:18px 0;overflow:hidden}
 .boundary>.head{padding:12px 16px;border-bottom:1px solid var(--line);background:var(--panel);display:flex;gap:12px;align-items:baseline;flex-wrap:wrap}
 .kind{font-size:12px;font-weight:600;text-transform:uppercase;letter-spacing:.05em;color:var(--muted)}
@@ -625,9 +671,6 @@ def render_html(model: Dict) -> str:
         '<div class="caveat">An agent drew this from the diff at the head commit. Each claim links to '
         "the code it rests on; check the code before you approve.</div>",
     ]
-    if model.get("unchanged"):
-        body.append('<div class="chips"><span class="chip"><b>Unchanged</b></span>' +
-                    "".join(f'<span class="chip">{_e(u)}</span>' for u in model["unchanged"]) + "</div>")
     body.append("</header>")
     body.append(f"<h2>Boundaries this change crosses ({len(model['boundaries'])})</h2>")
     # The legend explains the diagrams' line styles, so it shows only when there is a diagram.
@@ -662,24 +705,44 @@ def render_html(model: Dict) -> str:
 
 # ── Markdown (a pull request comment) ─────────────────────────────────────────
 
-MARKER = "<!-- change-view -->"
-PUNCTUATION = re.compile(r"([!-/:-@\[-`{-~])")
+# Every change view comment starts with MARKER; the full line names the head it describes, so a
+# later run can tell a view of this head from a stale one.
+MARKER = "<!-- change-view"
+
+
+def marker_line(head: str) -> str:
+    return f"{MARKER} head={head} -->"
+# Characters that can start markup anywhere in a line: escapes, code, emphasis, strikethrough,
+# links and images, HTML and entities, and table cells.
+INLINE = re.compile(r"([\\`*_~\[\]<>&|])")
 
 
 def _md(text: str) -> str:
-    """Make text inert in a GitHub comment: every ASCII punctuation mark is backslash-escaped, so no
-    link, image, autolink, HTML, emphasis or table break survives, and a zero-width space after `@`
-    and `#` stops mentions and issue references."""
-    text = PUNCTUATION.sub(r"\\\1", text.replace("\n", " ").replace("\t", " "))
-    return text.replace("\\@", "\\@\u200b").replace("\\#", "\\#\u200b")
+    """Make text inert in a GitHub comment while leaving ordinary punctuation readable.
+
+    Every mark that can start inline markup is backslash-escaped, so no link, image, HTML, entity,
+    emphasis or table break survives. The `:` of `://` and the `.` of `www.` are escaped, so no bare
+    URL becomes a link. A leading mark and a leading `1.` are escaped, so no block starts. A
+    zero-width space after `@`, `#` and `GH-` stops mentions and issue references. GitHub reads
+    math from the rendered text, where a backslash is gone, so each `$` is wrapped in a span."""
+    # Leading spaces would indent a code block.
+    text = INLINE.sub(r"\\\1", text.replace("\n", " ").replace("\t", " ").lstrip(" "))
+    text = re.sub(r":(?=//)", r"\\:", text)
+    text = re.sub(r"(?i)(?<![A-Za-z0-9])(www)\.", r"\1\\.", text)
+    text = re.sub(r"[@#]", lambda found: "\\" + found.group(0) + "\u200b", text)
+    text = re.sub(r"(?i)(?<![A-Za-z0-9])(gh-)(?=\d)", "\\1\u200b", text)
+    text = text.replace("$", "<span>$</span>")
+    text = re.sub(r"^(\d{1,9})([.)])", r"\1\\\2", text)
+    if text and text[0] in "!\"%'()+,-./:;=?^{}":
+        text = "\\" + text
+    return text
 
 
-def _code(text: str, in_table: bool = False) -> str:
+def _code(text: str) -> str:
     """A code span that the text cannot close: its fence is longer than any backtick run in it."""
     fence = "`" * (max((len(run) for run in re.findall(r"`+", text)), default=0) + 1)
     pad = " " if text.startswith("`") or text.endswith("`") else ""
-    body = text.replace("|", "\\|") if in_table else text
-    return f"{fence}{pad}{body}{pad}{fence}"
+    return f"{fence}{pad}{text}{pad}{fence}"
 
 
 def _md_link(text_markdown: str, url: str) -> str:
@@ -711,45 +774,87 @@ def render_mermaid(seq: Dict) -> str:
     return "\n".join(lines)
 
 
+def short_label(e: Dict) -> str:
+    """A citation's link text: its symbol, or its file name and line. The link holds the path."""
+    if e.get("symbol"):
+        return e["symbol"]
+    return e["path"].rsplit("/", 1)[-1] + (f":{e['line']}" if e.get("line") else "")
+
+
 def _md_evidence(model: Dict, items: List[Dict]) -> str:
-    return ", ".join(_md_link(_code(evidence_label(e)), evidence_url(model, e)) for e in items)
+    """One link per claim: the first citation. The page shows every citation."""
+    e = items[0]
+    return _md_link(_code(short_label(e)), evidence_url(model, e))
+
+
+def _outcomes(b: Dict) -> str:
+    """The outcomes of a boundary, shown only when one side does not simply work."""
+    before, after = (b[side].get("outcome") for side in ("before", "after"))
+    if before in (None, "ok") and after in (None, "ok"):
+        return ""
+    if before and after:
+        return f" ({OUTCOME_TEXT[before]} \u2192 {OUTCOME_TEXT[after]})"
+    side, outcome = ("before", before) if before else ("after", after)
+    return f" ({side}: {OUTCOME_TEXT[outcome]})"
+
+
+# The comment's visible length, not counting link targets. Above it, diagrams go first, then
+# output blocks, then boundaries from the end; the full page keeps everything.
+COMMENT_BUDGET = 3000
+
+
+def visible_length(text: str) -> int:
+    # Only the renderer's own links: _md escapes every `]` that comes from the model.
+    return len(re.sub(r"(?<!\\)\]\(https://[^)\s]*\)", "]", text))
+
+
+def _boundary_md(model: Dict, b: Dict, diagrams: bool, outputs: bool) -> List[str]:
+    out = [f"**{_md(b['title'])}**{_outcomes(b)}: {_md(b['before']['summary'])} \u2192 "
+           f"{_md(b['after']['summary'])}", ""]
+    for side in ("before", "after"):
+        state = b[side]
+        if outputs and "output" in state:
+            fence = "~" * max(3, max((len(r) for r in re.findall(r"~+", state["output"])), default=0) + 1)
+            out += [f"_{side.capitalize()}:_", "", fence + "text", state["output"], fence, ""]
+        if diagrams and "sequence" in state:
+            out += [f"_{side.capitalize()}:_", "", "```mermaid", render_mermaid(state["sequence"]), "```", ""]
+    return out + [_md_evidence(model, b["evidence"]), ""]
+
+
+def _compose(model: Dict, html_link: Optional[str], diagrams: bool, outputs: bool, shown: int) -> str:
+    pr = model["pr"]
+    boundaries = model["boundaries"]
+    out = [marker_line(pr["head"]), f"**Change view** \u00b7 {count(len(boundaries), 'boundary', 'boundaries')} "
+                   f"\u00b7 {files_line(model)}", "", _md(model["summary"]), "", "**Check before you approve**", ""]
+    for i, c in enumerate(model["checklist"], 1):
+        out.append(f"{i}. {_md(c['text'])} ({_md_evidence(model, c['evidence'])})")
+    out += ["", "<details><summary>Before \u2192 after at each boundary</summary>", ""]
+    for b in boundaries[:shown]:
+        out += _boundary_md(model, b, diagrams, outputs)
+    sides = [b[side] for b in boundaries for side in ("before", "after")]
+    cut = [count(len(boundaries) - shown, "more boundary", "more boundaries")] if shown < len(boundaries) else []
+    cut += [] if diagrams or not any("sequence" in state for state in sides) else ["the diagrams"]
+    cut += [] if outputs or not any("output" in state for state in sides) else ["the output blocks"]
+    if cut:
+        where = "are on the full page" if html_link else "are left out to keep this short"
+        out += [f"_{' and '.join(cut).capitalize()} {where}._", ""]
+    out += ["</details>", ""]
+    footer = f"<sub>Drawn by an agent from the diff at {pr['head'][:8]}. Check the linked code before you approve.</sub>"
+    out += [(_md_link("Full page", html_link) + " \u00b7 " if html_link else "") + footer, ""]
+    return "\n".join(out)
 
 
 def render_markdown(model: Dict, html_link: Optional[str] = None) -> str:
-    pr = model["pr"]
-    added, removed = totals(model)
-    out = [MARKER, f"## Change view: #{pr['number']}", "", _md(model["summary"]), ""]
-    if model.get("unchanged"):
-        out += [f"**Unchanged:** {', '.join(_md(u) for u in model['unchanged'])}", ""]
-    if html_link:
-        out += [_md_link("Open the full page", html_link), ""]
-    for b in model["boundaries"]:
-        out += [f"### {_md(b['title'])}", f"_{KIND_LABELS[b['kind']]}_", ""]
-        for side in ("before", "after"):
-            state = b[side]
-            badge = f" ({OUTCOME_TEXT[state['outcome']]})" if state.get("outcome") else ""
-            out += [f"**{side.capitalize()}{badge}:** {_md(state['summary'])}", ""]
-            if "output" in state:
-                fence = "~" * max(3, max((len(r) for r in re.findall(r"~+", state["output"])), default=0) + 1)
-                out += [fence + "text", state["output"], fence, ""]
-            if "sequence" in state:
-                out += ["```mermaid", render_mermaid(state["sequence"]), "```", ""]
-        out += ["Evidence: " + _md_evidence(model, b["evidence"]), ""]
-    out += ["### Reviewer checklist", ""]
-    for i, c in enumerate(model["checklist"], 1):
-        out.append(f"{i}. {_md(c['text'])} ({_md_evidence(model, c['evidence'])})")
-    if len(model["files"]) < CHART_MIN_FILES:
-        out += ["", "Files: " + ", ".join(f"{_code(f['path'])} +{f['added']} \u2212{f['removed']}"
-                                          for f in sorted_files(model["files"]))]
-    else:
-        out += ["", f"<details><summary>{files_line(model)}</summary>", "",
-                "| File | Group | + | \u2212 |", "|---|---|---:|---:|"]
-        for f in sorted_files(model["files"]):
-            out.append(f"| {_code(f['path'], in_table=True)} | {f['group']} | {f['added']} | {f['removed']} |")
-        out += ["", "</details>"]
-    out += ["",
-            f"<sub>Drawn by an agent from the diff at {pr['head'][:8]}. Check the linked code before you approve.</sub>", ""]
-    return "\n".join(out)
+    """The pull request comment: the summary and checklist in view, each boundary's before and after
+    folded below them, kept within COMMENT_BUDGET."""
+    total = len(model["boundaries"])
+    tiers = [(True, True, total), (False, True, total), (False, False, total)]
+    tiers += [(False, False, shown) for shown in range(total - 1, 0, -1)]
+    for diagrams, outputs, shown in tiers:
+        text = _compose(model, html_link, diagrams, outputs, shown)
+        if visible_length(text) <= COMMENT_BUDGET:
+            return text
+    return text
 
 
 # ── CLI ───────────────────────────────────────────────────────────────────────
@@ -759,13 +864,33 @@ HTTPS_LINK = re.compile(r"https://[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::\
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Check and render a change view model.")
-    parser.add_argument("model", type=Path)
+    parser.add_argument("model", type=Path, nargs="?")
     parser.add_argument("--check", type=Path, metavar="REPO_DIR", required=True,
                         help="a clone of the pull request's repository holding both commits")
+    parser.add_argument("--gate", nargs=2, metavar=("BASE", "HEAD"),
+                        help="print post if the diff from BASE to HEAD earns a posted view, else skip")
     parser.add_argument("--html", type=Path, help="write the page here")
     parser.add_argument("--markdown", type=Path, help="write a pull request comment here")
     parser.add_argument("--html-link", help="an https URL of the page, linked from the comment")
     args = parser.parse_args(argv)
+    if args.gate:
+        if args.model or args.html or args.markdown or args.html_link:
+            print("change-view: --gate takes no model and writes nothing", file=sys.stderr)
+            return 2
+        try:
+            post, reason = gate(args.check, *args.gate)
+        except ModelError as error:
+            print(f"change-view: {error}", file=sys.stderr)
+            return 2
+        except CheckError as error:
+            print(f"change-view: cannot check: {error}", file=sys.stderr)
+            return 3
+        print("post" if post else "skip")
+        print(f"change-view: {reason}", file=sys.stderr)
+        return 0
+    if not args.model:
+        print("change-view: give a model, or --gate BASE HEAD", file=sys.stderr)
+        return 2
     if args.html_link and not HTTPS_LINK.fullmatch(args.html_link):
         print("change-view: --html-link must be a plain https URL", file=sys.stderr)
         return 2
