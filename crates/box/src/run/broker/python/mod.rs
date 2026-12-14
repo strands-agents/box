@@ -568,6 +568,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_file_larger_than_one_allocation_stops_its_read_and_not_the_box() {
+        let policy = permissive();
+        let (root, reach) = fixture();
+        let home = root
+            .path()
+            .canonicalize()
+            .expect("the root resolves")
+            .join("home");
+        std::fs::File::create(home.join("big.bin"))
+            .and_then(|file| file.set_len(4 * SCRIPT_MAX_ALLOCATION as u64))
+            .expect("a sparse file four times the limit");
+
+        let outcome = run_script_in(
+            "from pathlib import Path\ntry:\n    Path('big.bin').read_bytes()\nexcept MemoryError:\n    print('refused')",
+            &policy,
+            &reach,
+        )
+        .await;
+        assert_eq!(outcome.status, 0, "{}", outcome.stderr);
+        assert_eq!(outcome.stdout.trim(), "refused", "{}", outcome.stderr);
+
+        let after = run_script_in("print('still serving')", &policy, &reach).await;
+        assert_eq!(after.stdout.trim(), "still serving");
+    }
+
+    #[tokio::test]
     async fn a_sleep_longer_than_the_total_raises_at_once() {
         let started = std::time::Instant::now();
         let outcome = run_script(
