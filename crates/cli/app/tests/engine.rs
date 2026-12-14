@@ -2156,6 +2156,49 @@ fn the_base_name_is_not_a_profile() {
     assert!(scene.runs().is_empty());
 }
 
+/// **`box run` creates `~/.local/bin` and names it and the box home in `[protected]`**, so Box Core
+/// keeps the box's shell and Python from changing either whatever policy is installed.
+#[test]
+fn a_run_protects_the_box_home_and_creates_the_local_bin_it_trusts() {
+    let scene = Scene::new();
+    scene.profile(
+        "plain",
+        r#"
+[agent]
+command = ["/bin/bash", "--noprofile", "--norc"]
+env.PATH = "/usr/bin:/bin"
+"#,
+        PROBE_POLICY,
+    );
+    let bin = scene.home().join(".local/bin");
+    assert!(!bin.exists(), "a fresh home has no ~/.local/bin");
+    let output = scene
+        .command(&scene.workspace(), "plain", &["-c", "true"])
+        .output()
+        .expect("box runs");
+    succeeded(&output);
+    assert!(bin.is_dir(), "the run creates ~/.local/bin");
+    let [run] = scene.runs().try_into().expect("one run");
+    let config: toml::Table = std::fs::read_to_string(run.join("box.toml"))
+        .expect("the run's box.toml")
+        .parse()
+        .expect("TOML");
+    let paths: Vec<&str> = config["protected"]["paths"]
+        .as_array()
+        .expect("the protected paths")
+        .iter()
+        .map(|path| path.as_str().expect("a path"))
+        .collect();
+    for trusted in [scene.home().join(".strands/box"), bin] {
+        let trusted = trusted.canonicalize().expect("the folder resolves");
+        assert!(
+            paths.contains(&trusted.display().to_string().as_str()),
+            "{} is protected: {paths:?}",
+            trusted.display()
+        );
+    }
+}
+
 #[test]
 fn the_agent_writes_its_own_storage_and_no_other_part_of_the_box_home() {
     let scene = Scene::new();

@@ -1616,6 +1616,17 @@ The output contains these parts, in order:
    `"read"`, all four for `"write"`, and none for `"none"` or no `[project]`.
 7. The `forbid` rules for `<workspace>/.box`.
 
+The compiled `box.toml` also carries a `[protected]` table (`protected_table` in `compile.rs`): the
+box homes, the protected roots, the resources directory, and the trusted profile and policy files
+that exist, canonical, with each storage directory, tool storage, and the run's tool scratch as
+`except` entries and each launcher cache as a `grants` entry: the folders that `refuse_reach` lets a
+write grant reach. A `grants` entry admits only a process's own write grant, so the Shell and Monty
+can't change the code a server runs from its cache. Box Core
+refuses a change to those paths through the Shell and Monty beneath policy, so the protection
+holds in a mode that lets policy denials through. A policy edit that changes only this table
+reloads without a restart (`same_configuration` in `run/policy.rs`); the running box keeps the
+table it started with.
+
 `box` writes no permit that no table declares. The rules for
 the shell's commands and `/dev/null` are in each policy starter, so they reach the run through the
 profile's copy in part 1. No generated rule forbids a cloud metadata service. `@box/open` forbids

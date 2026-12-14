@@ -111,6 +111,20 @@ pub(crate) fn protected(host: &Host, install: Option<&Path>, extra: &[PathBuf]) 
         .collect()
 }
 
+/// Create the box home and `~/.local/bin` under the home when they are not there yet, because a
+/// later run trusts what lands there and Box Core protects only a folder that exists.
+///
+/// Best effort: a folder that cannot be made as a real directory, such as one below a link, is left
+/// out of `[protected]` as any missing path is, and the run goes on. `~/.strands/box` is left alone
+/// when the box home is elsewhere, as `box` never creates it then.
+fn create_trusted_folders(host: &Host) {
+    for folder in [host.box_home.clone(), host.home.join(".local/bin")] {
+        if folder.symlink_metadata().is_err() && folder.starts_with(&host.home) {
+            let _ = create_real_directory(&folder, &host.home);
+        }
+    }
+}
+
 /// The installed package directory of this `box`, which a later run trusts.
 pub(crate) fn install_root() -> Option<PathBuf> {
     crate::installation::executable()
@@ -1155,6 +1169,7 @@ impl Launcher {
         };
         refuse_linked_project_configuration(&workspace)?;
         refuse_workspace_holding_profiles(&self.host.box_home, &workspace)?;
+        create_trusted_folders(&self.host);
         let trusted = profile_file_protections(file.as_deref(), &profile, &workspace)?;
         let extra: Vec<PathBuf> = trusted.clone();
         let runs = runs_root(&self.host.box_home);
@@ -2751,6 +2766,46 @@ fn answer_yes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **`box run` creates the box home and `~/.local/bin` when they are missing**, because Box Core
+    /// protects only a path that exists, and leaves `~/.strands/box` alone when the box home is
+    /// elsewhere.
+    #[test]
+    fn a_run_creates_the_folders_a_later_run_trusts() {
+        let root = tempfile::tempdir().expect("a root");
+        let mut host = Host::current();
+        host.set_home(root.path().join("home"));
+        std::fs::create_dir(&host.home).expect("the home");
+        host.box_home = host.home.join("elsewhere/box");
+        create_trusted_folders(&host);
+        assert!(host.box_home.is_dir(), "the box home is created");
+        assert!(
+            host.home.join(".local/bin").is_dir(),
+            "~/.local/bin is created"
+        );
+        assert!(
+            !host.home.join(".strands/box").exists(),
+            "~/.strands/box is not created when the box home is elsewhere"
+        );
+
+        // A `~/.local` that is a link, and a box home outside the home, are left alone.
+        let mut linked = Host::current();
+        linked.set_home(root.path().join("linked-home"));
+        std::fs::create_dir(&linked.home).expect("a second home");
+        std::fs::create_dir(root.path().join("target")).expect("a link target");
+        std::os::unix::fs::symlink(root.path().join("target"), linked.home.join(".local"))
+            .expect("a linked ~/.local");
+        linked.box_home = root.path().join("outside/box");
+        create_trusted_folders(&linked);
+        assert!(
+            !root.path().join("target/bin").exists(),
+            "nothing is made through the link"
+        );
+        assert!(
+            !linked.box_home.exists(),
+            "a box home outside the home is not made here"
+        );
+    }
 
     #[test]
     fn operator_packs_come_from_the_box_home() {

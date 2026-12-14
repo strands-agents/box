@@ -104,6 +104,19 @@ struct EngineConfig<'a> {
         skip_serializing_if = "toml::Table::is_empty"
     )]
     experimental_features: toml::Table,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    protected: Option<ProtectedTable>,
+}
+
+/// Box Core's `[protected]` table: the paths a later run trusts, which nothing in the box may change
+/// in any policy mode, and the storage inside them that the box writes.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+struct ProtectedTable {
+    paths: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    except: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    grants: Vec<String>,
 }
 
 /// Compile a resolved profile for one run in `workspace`.
@@ -405,6 +418,7 @@ pub fn compile(run: &Run<'_>) -> Result<Compiled, Error> {
     if !upgrade_http.is_empty() {
         gateway.insert("upgrade_http".into(), toml::Value::Array(upgrade_http));
     }
+    let protected = protected_table(&profile.storage, run)?;
     let config = EngineConfig {
         name: &run.instance.name,
         box_dir: utf8(&run.instance.box_directory)?,
@@ -419,6 +433,7 @@ pub fn compile(run: &Run<'_>) -> Result<Compiled, Error> {
         telemetry,
         secret_source: profile.secret_source,
         experimental_features,
+        protected,
     };
     let tool_text = run.tool_rules.text();
     let generated_text = generated.text();
@@ -1764,9 +1779,168 @@ fn installation_sources(profile: &Resolved) -> String {
     text
 }
 
+/// The `[protected]` table for a run: each existing path a later run trusts, canonical, and each
+/// folder inside them that this run's processes write.
+///
+/// The paths are the box homes, the installation, the resources, and the profile and policy files
+/// outside the workspace. The exceptions are the folders `refuse_reach` lets a write grant reach:
+/// storage, tool states, and this run's tool scratch as `except`, and each launcher cache as
+/// `grants`, which only its servers' own write grant reaches. Box Core refuses a path that
+/// is not there, so `box run` creates the folders it trusts first, and a path still missing is left
+/// out.
+fn protected_table(storage: &Storage, run: &Run<'_>) -> Result<Option<ProtectedTable>, Error> {
+    let paths: Vec<PathBuf> = run
+        .protected
+        .iter()
+        .chain(run.trusted)
+        .chain(run.resources.map(Path::to_path_buf).as_ref())
+        .filter(|path| std::fs::symlink_metadata(path).is_ok())
+        .map(|path| (run.resolve)(path))
+        .collect();
+    let except: Vec<PathBuf> = storage
+        .directories
+        .iter()
+        .chain(&storage.tool_states)
+        .cloned()
+        .chain(std::iter::once(
+            run.instance.directory.join(crate::tool::SCRATCH),
+        ))
+        .map(|folder| (run.resolve)(&folder))
+        .collect();
+    // A launcher cache holds code its servers run, so only their own write grant reaches it: the
+    // Shell and Monty may not change it.
+    let grants: Vec<PathBuf> = storage
+        .launcher_caches
+        .iter()
+        .map(|cache| (run.resolve)(cache))
+        .collect();
+    let Some(entries) = protected_entries(paths, except, grants) else {
+        return Ok(None);
+    };
+    let text = |paths: &[PathBuf]| {
+        paths
+            .iter()
+            .map(|path| utf8(path))
+            .collect::<Result<_, _>>()
+    };
+    Ok(Some(ProtectedTable {
+        paths: text(&entries.paths)?,
+        except: text(&entries.except)?,
+        grants: text(&entries.grants)?,
+    }))
+}
+
+/// The `[protected]` entries Box Core accepts, from canonical candidates.
+#[derive(Debug, PartialEq, Eq)]
+struct ProtectedEntries {
+    paths: Vec<PathBuf>,
+    except: Vec<PathBuf>,
+    grants: Vec<PathBuf>,
+}
+
+/// Each path once, with a path inside another left out; each exception and grant once, strictly
+/// inside a path, outside every other exception and grant; and a grant that is also an exception
+/// kept as the exception. `None` when no path remains.
+fn protected_entries(
+    paths: Vec<PathBuf>,
+    except: Vec<PathBuf>,
+    grants: Vec<PathBuf>,
+) -> Option<ProtectedEntries> {
+    let unique = |entries: Vec<PathBuf>| {
+        let mut kept: Vec<PathBuf> = Vec::new();
+        for entry in entries {
+            if !kept.contains(&entry) {
+                kept.push(entry);
+            }
+        }
+        kept
+    };
+    let all = unique(paths);
+    let paths: Vec<PathBuf> = all
+        .iter()
+        .filter(|path| {
+            !all.iter()
+                .any(|outer| outer != *path && within(path, outer))
+        })
+        .cloned()
+        .collect();
+    if paths.is_empty() {
+        return None;
+    }
+    let inside = |folder: &PathBuf| {
+        paths
+            .iter()
+            .any(|path| path != folder && within(folder, path))
+    };
+    let except: Vec<PathBuf> = unique(except).into_iter().filter(inside).collect();
+    let grants: Vec<PathBuf> = unique(grants)
+        .into_iter()
+        .filter(|folder| inside(folder) && !except.contains(folder))
+        .collect();
+    let holes: Vec<PathBuf> = except.iter().chain(&grants).cloned().collect();
+    let nested = |folder: &PathBuf| {
+        holes
+            .iter()
+            .any(|outer| outer != folder && within(folder, outer))
+    };
+    Some(ProtectedEntries {
+        except: except
+            .iter()
+            .filter(|folder| !nested(folder))
+            .cloned()
+            .collect(),
+        grants: grants
+            .iter()
+            .filter(|folder| !nested(folder))
+            .cloned()
+            .collect(),
+        paths,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn paths(entries: &[&str]) -> Vec<PathBuf> {
+        entries.iter().map(PathBuf::from).collect()
+    }
+
+    /// **The `[protected]` entries are the ones Box Core accepts**: a path inside another and a
+    /// repeated entry are left out, an exception or grant outside every path is left out, one
+    /// inside another exception or grant is left out, and a folder named as both stays an
+    /// exception.
+    #[test]
+    fn protected_entries_keep_only_what_box_core_accepts() {
+        let entries = protected_entries(
+            paths(&["/h/box", "/h/box/resources", "/h/bin", "/h/bin"]),
+            paths(&[
+                "/h/box/storage/a",
+                "/h/box/storage/a/deep",
+                "/elsewhere/s",
+                "/h/box/storage/a",
+            ]),
+            paths(&[
+                "/h/box/storage/a/mcp-cache",
+                "/h/box/cache/npx",
+                "/elsewhere/cache",
+                "/h/box/storage/a",
+            ]),
+        )
+        .expect("entries");
+        assert_eq!(
+            entries,
+            ProtectedEntries {
+                paths: paths(&["/h/box", "/h/bin"]),
+                except: paths(&["/h/box/storage/a"]),
+                grants: paths(&["/h/box/cache/npx"]),
+            }
+        );
+        assert_eq!(
+            protected_entries(Vec::new(), paths(&["/a/b"]), Vec::new()),
+            None
+        );
+    }
 
     #[test]
     fn a_source_interpreter_through_env_is_found_on_box_cores_search_path() {

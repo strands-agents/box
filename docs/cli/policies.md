@@ -49,7 +49,15 @@ Each run's policy comes from three places:
    [toolchain](profiles.md#toolchains), an MCP server, and the project access each come with the
    rules they need, written again on every run ([Rules from packs and profiles](#rules-from-packs-and-profiles)).
 3. **Box Core's own checks.** Box Core runs the box. Whatever your rules permit, no request reaches
-   the box's own folder or the configuration and policy the run loaded.
+   the box's own folder or the configuration and policy the run loaded. `box` also asks Box Core
+   to keep the box's shell and Python from changing what a later run trusts: the box home, the
+   `box` command's folder, and your profile and rule files. Box Core refuses those changes even
+   where a rule would allow them. The folders the run itself writes stay writable: its storage,
+   its tools' storage, and its scratch folder. Only the MCP server that uses a launcher cache can
+   write to it. Box Core protects only a folder that exists, so `box run` creates the box home and
+   `~/.local/bin` when they're missing. When it can't, such as when `~/.local` is a link, or when
+   you set `BOX_HOME` and `~/.strands/box` doesn't exist, that folder is protected by the rules
+   alone.
 
 So even when `policy.dw` names no host, the agent reaches its model and its toolchains' package
 hosts: the agent's packs and its tool packs ask for them.

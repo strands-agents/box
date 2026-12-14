@@ -35,6 +35,26 @@ pub(super) struct ProfilePolicy {
     generated: String,
 }
 
+/// Whether two compiled `box.toml` texts configure the same box, apart from `[protected]`.
+///
+/// A policy edit can name another policy file, which changes the `[protected]` paths. The running
+/// box keeps the paths it started with, and while the box enforces its policy, the reloaded
+/// policy's `profile_*` forbids cover the new file, so that change alone needs no restart. A run
+/// that lets policy denials through would leave the new file to policy alone, so it must restart
+/// instead.
+fn same_configuration(compiled: &str, running: &str) -> bool {
+    let parse = |text: &str| {
+        text.parse::<toml::Table>().ok().map(|mut table| {
+            table.remove("protected");
+            table
+        })
+    };
+    match (parse(compiled), parse(running)) {
+        (Some(compiled), Some(running)) => compiled == running,
+        _ => compiled == running,
+    }
+}
+
 /// A compiled policy that waits for a reload, and the forbids in it that `box` writes for every
 /// box.
 #[derive(Debug, Clone, PartialEq)]
@@ -117,7 +137,7 @@ impl ProfilePolicy {
             },
         )
         .map_err(|error| error.to_string())?;
-        if compiled.box_toml != self.config {
+        if !same_configuration(&compiled.box_toml, &self.config) {
             return Err(RESTART.into());
         }
         if compiled.policy == self.text {
@@ -799,6 +819,18 @@ pub(super) mod tests {
             .compile()
             .expect("a policy update, not a restart");
         assert!(updated.is_some_and(|policy| policy.text.contains("edited")));
+    }
+
+    /// **A change to `[protected]` alone needs no restart**, and any other change still does.
+    #[test]
+    fn only_a_protected_change_is_not_a_configuration_change() {
+        let running =
+            "name = \"b\"\n[agent]\ncommand = [\"/usr/bin/true\"]\n[protected]\npaths = [\"/a\"]\n";
+        let moved = "name = \"b\"\n[agent]\ncommand = [\"/usr/bin/true\"]\n[protected]\npaths = [\"/a\", \"/b\"]\n";
+        let changed =
+            "name = \"c\"\n[agent]\ncommand = [\"/usr/bin/true\"]\n[protected]\npaths = [\"/a\"]\n";
+        assert!(same_configuration(moved, running));
+        assert!(!same_configuration(changed, running));
     }
 
     #[test]

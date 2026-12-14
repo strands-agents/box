@@ -1762,10 +1762,15 @@ and is refused. Other Strands tools can receive write grants for their own subfo
 It also refuses programs under write grants: existing absolute `command` files (except the
 arguments of [a detected server that no profile extends](#a-detected-servers-arguments-are-not-programs)),
 `exec` entries, `PATH` directories, and an `exec` folder that holds a write grant. Containment denies `<workspace>/.box`; policy forbids cover it, each box home outside the run's storage directories and each tool's storage (so each launcher cache too), the resources directory when it lies outside every box home, as with `BOX_RESOURCES`, and each other protected root outside every box home, such as `~/.local/bin` and the install root of the running `box`, so an operator permit cannot let the Shell or Monty change a root that no write grant may reach. They cover only the protected roots: a program, an `exec` entry, a `PATH` directory, and a source file are refused as write grants but get no forbid, so an operator permit reaches them.
+`box` also names the protected roots and the trusted profile and policy files that exist in Box
+Core's `[protected]` table, with the storage directories, each tool's storage, and the run's tool
+scratch as `except` entries and each launcher cache as a `grants` entry. Box Core then refuses a
+Shell or Monty change to them beneath policy, so the protection holds even when policy lets a
+denial through.
 A program inside a `deny_write` folder passes when every process that holds the write grant has that folder in its `deny_write`, as a profile's `[filesystem] deny_write` gives each of them ([below](#an-agents-deny-write-folder-is-closed-to-the-shell-and-monty)), so a tool that can write it without one still refuses the run. `box` adds forbids on `fs:write`, `fs:delete`, and `fs:move` for each `deny_write` folder, as it does for `.box`, forbids moving or deleting each folder between it and its write grant, so its path cannot change, and drops a `deny_write` folder that no agent write grant reaches.
 
-**Rejected.** The `deny` entries alone: the Strands Shell and Monty run outside the cage, so only
-the policy governs them. Protecting only `BOX_HOME` when it is set: a box could then write the
+**Rejected.** The `deny` entries alone: the Strands Shell and Monty run outside the cage, so the
+`deny` entries never reach them; the policy and Box Core's `[protected]` table do. Protecting only `BOX_HOME` when it is set: a box could then write the
 installed `box` that the operator runs next. Leaving launcher caches out of the forbids, or letting
 another process's write grant reach one: an operator permit or such a grant then lets the Shell, Monty, or the agent
 put code in the cache that a later run's server runs with its keys.

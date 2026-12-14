@@ -182,6 +182,31 @@ impl Scene {
         self.compile_in(&self.workspace(), profile, policy, "/usr/bin:/bin")
     }
 
+    /// Compile `profile` as a run that also trusts `trusted` and reads `resources`.
+    fn compile_trusting(
+        &self,
+        profile: &Profile,
+        trusted: &[PathBuf],
+        resources: Option<&Path>,
+    ) -> Result<Compiled, Error> {
+        let resolved_profile = self.resolve_with(profile, &self.context())?;
+        compile(&Run {
+            profile: &resolved_profile,
+            policy: Some(&resolved_profile.policy),
+            tool_rules: &crate::render::Rules::default(),
+            workspace: &self.workspace(),
+            instance: &self.instance(),
+            home: &self.home(),
+            box_homes: &[self.home().join(".strands/box")],
+            trusted,
+            protected: &self.protected(),
+            resources,
+            search_path: "/usr/bin:/bin".as_ref(),
+            resolve: &resolved,
+            root: self.as_root,
+        })
+    }
+
     fn compile_in(
         &self,
         workspace: &Path,
@@ -1315,6 +1340,95 @@ fn the_agent_enters_reads_and_writes_the_workspace() {
         scene.instance().box_directory.to_str()
     );
     assert_eq!(file["policy"].as_str(), Some("policy.dw"));
+}
+
+/// **The box home is a `[protected]` path, with the run's storage and tool scratch excepted**, so
+/// Box Core keeps the Shell and Monty from changing what a later run trusts in any policy mode,
+/// while the run's own processes still write their storage. A trusted path that is not there is
+/// left out, because Box Core refuses one.
+#[test]
+fn the_box_home_is_protected_with_the_runs_storage_and_scratch_excepted() {
+    let scene = Scene::new();
+    let text = "[storage]\ndirectories = [\"state\"]\n[agent]\ncommand = [\"/usr/bin/true\"]";
+    let absent = scene.compile(&profile(text), None).expect("a compile");
+    assert!(
+        table(&absent).get("protected").is_none(),
+        "a box home that is not there is left out: {}",
+        absent.box_toml
+    );
+
+    let box_home = scene.home().join(".strands/box");
+    std::fs::create_dir_all(&box_home).expect("the box home");
+    let compiled = scene.compile(&profile(text), None).expect("a compile");
+    let file = table(&compiled);
+    let protected = &file["protected"];
+    assert_eq!(
+        protected["paths"],
+        toml::Value::Array(vec![box_home.display().to_string().into()]),
+        "{}",
+        compiled.box_toml
+    );
+    let except: Vec<&str> = protected["except"]
+        .as_array()
+        .expect("the exceptions")
+        .iter()
+        .map(|entry| entry.as_str().expect("a path"))
+        .collect();
+    for folder in compiled
+        .storage
+        .directories
+        .iter()
+        .cloned()
+        .chain([scene.instance().directory.join("tool-tmp")])
+    {
+        assert!(
+            except.contains(&folder.display().to_string().as_str()),
+            "{} is excepted: {except:?}",
+            folder.display()
+        );
+    }
+    assert!(
+        except
+            .iter()
+            .all(|entry| Path::new(entry).starts_with(&box_home)),
+        "every exception lies in the box home: {except:?}"
+    );
+}
+
+/// **A trusted profile file and the resources folder are `[protected]` paths too, each by its
+/// canonical spelling**, because Box Core compares canonical paths.
+#[test]
+fn trusted_files_and_resources_are_protected_by_their_canonical_spelling() {
+    let scene = Scene::new();
+    let real = scene.root.join("profiles");
+    std::fs::create_dir_all(&real).expect("a profile folder");
+    std::fs::write(real.join("profile.toml"), "").expect("a profile file");
+    std::os::unix::fs::symlink(&real, scene.root.join("linked")).expect("a link to it");
+    let resources = scene.root.join("resources");
+    std::fs::create_dir_all(&resources).expect("the resources folder");
+    let compiled = scene
+        .compile_trusting(
+            &profile(MINIMAL),
+            &[scene.root.join("linked/profile.toml")],
+            Some(&resources),
+        )
+        .expect("a compile");
+    let file = table(&compiled);
+    let listed: Vec<&str> = file["protected"]["paths"]
+        .as_array()
+        .expect("the paths")
+        .iter()
+        .map(|entry| entry.as_str().expect("a path"))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            real.join("profile.toml").display().to_string(),
+            resources.display().to_string()
+        ],
+        "{}",
+        compiled.box_toml
+    );
 }
 
 #[test]
@@ -15064,6 +15178,60 @@ fn launcher_cache_scene() -> (Scene, PathBuf) {
     )
     .expect("the host configuration");
     (scene, bin)
+}
+
+/// **A launcher cache is a `[protected] grants` entry, not an `except` one**, so its server's own
+/// write grant still reaches it while the Shell and Monty stay refused there in every mode.
+#[test]
+fn a_launcher_cache_is_a_protected_grant_and_storage_is_an_exception() {
+    let (scene, bin) = launcher_cache_scene();
+    std::fs::create_dir_all(scene.home().join(".strands/box")).expect("the box home");
+    let (resolved, compiled) = scene
+        .compile_using(
+            &profile(LAUNCHER_CACHE_PROFILE),
+            &mut OnPath(bin),
+            "/usr/bin:/bin",
+        )
+        .expect("a compile");
+    let file = table(&compiled);
+    let list = |key: &str| -> Vec<String> {
+        file["protected"]
+            .get(key)
+            .and_then(toml::Value::as_array)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .map(|entry| entry.as_str().expect("a path").to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let cache = resolved
+        .storage
+        .root
+        .join("mcp-cache/npx")
+        .display()
+        .to_string();
+    assert_eq!(
+        list("grants"),
+        std::slice::from_ref(&cache),
+        "{}",
+        compiled.box_toml
+    );
+    assert!(!list("except").contains(&cache), "{}", compiled.box_toml);
+    for spared in resolved
+        .storage
+        .directories
+        .iter()
+        .chain(&resolved.storage.tool_states)
+    {
+        assert!(
+            list("except").contains(&spared.display().to_string()),
+            "{} is excepted: {}",
+            spared.display(),
+            compiled.box_toml
+        );
+    }
 }
 
 /// **The Shell and Monty cannot write a launcher cache**, which a later run's MCP server runs
