@@ -48,7 +48,7 @@ credential the box can't deliver is refused at
 load](./decisions.md#an-undeliverable-credential-is-refused-at-load).
 
 A `[secret-source.<scheme>]` table names a host program that reads a secret, such as the 1Password
-CLI. The table is experimental. Box checks the table and stores it in
+CLI. Box checks the table and stores it in
 the record when the configuration loads. A route in that scheme then works as an `env://NAME` route
 does, with two differences: the program supplies the secret, and `secret.env` names the variable
 that holds the placeholder.
@@ -163,19 +163,19 @@ scrubbed with the token its request carried, even after another request has refr
 routes can read one token under two placeholder variables, with one read for each variable. A
 `token_type` other than `Bearer` is refused, because Box cannot make a DPoP proof.
 
-`secret.env` is stable, not experimental. It only names the variable that holds a placeholder, and
-it runs no program. The `[experimental-features] secret-sources` switch guards a
-`[secret-source.<scheme>]` table, which runs a host program outside every sandbox. A record that
-holds `secret.env` still stores its own record version, so an older build refuses it.
+Neither `secret.env` nor a `[secret-source.<scheme>]` table needs a switch in
+`[experimental-features]`: [the `secret-sources` key selects
+nothing](./decisions.md#a-secret-source-loads-without-an-experimental-switch). A record that holds
+either one stores its own record version, so an older build refuses it.
 
 Before either read, the credential preflight lists the caller's credentials once and checks that
 each named one exists with the kind its routes name. A telemetry target always signs, so it needs a
 `session_credentials` credential. A route with no `secret.type` warns with `B0214`.
 
-Three limits stay, each with a follow-up. `policy generate-schema` cannot read a credsd secret,
+Two limits stay, each with a follow-up. `policy generate-schema` cannot read a credsd secret,
 because its backend has no credsd source, so it refuses that server by name. A token route with no
 placeholder logs an advisory line on each request, as an `env://` route with `inject = "always"`
-does. With `basic_auth`, response redaction matches only the whole `user:password` credential.
+does.
 
 A credsd plugin, a `[secret-source]` table that runs `creds get`, could later replace the built-in
 token reader. Today a plugin reads text once, can't say which kind of credential it returned, and
@@ -245,8 +245,11 @@ flowchart TD
    request goes out only if policy permits it.
 5. The gateway refuses a compressed response to a credentialed request, because it can't scan one.
    For an `env://` route, it replaces each copy of the real secret in the headers and the body with
-   `[REDACTED]`. It scans body chunks before delivery, retaining a trailing window bounded by the
-   credential length across chunks.
+   `[REDACTED]`. With `basic_auth`, the secret reaches the server in more than one form, so the
+   gateway replaces [each form the user page lists](../user/egress.md#placement). A credsd token
+   route is scanned the same way.
+   It scans body chunks before delivery, retaining a trailing window bounded by the credential
+   length across chunks.
 
 A refusal is an HTTP 403 with the header `x-strands-box-egress: refused`, and a body that says why.
 See [the error table](../user/egress.md#errors-and-exit-codes).
@@ -390,7 +393,7 @@ instead. With `always`, a plain `git ls-remote` works.
 | No process in a box can read a real `env://` or `aws://` secret | A secret an operator writes into an `env` table |
 | A secret goes only to its route's destinations | A credential file a filesystem grant exposes, such as `~/.aws/credentials`. See [containment](./containment.md) |
 | A secret goes only over TLS, except to `host.box.internal` | Keeping one route from one process in the box. Every process gets every route. |
-| A copy of an `env://` secret in a response is redacted | A server that returns the secret in a form the scrub can't match, for example re-encoded, or inside a [WebSocket](./egress.md#websocket) message after its `101` |
+| A copy of an `env://` secret in a response is redacted | A server that returns the secret in a form the scrub can't match, for example re-encoded, or inside a [WebSocket](./egress.md#websocket) message after its `101`. When two forms of a `basic_auth` credential overlap in a response, part of one can pass. |
 | A request goes out only if policy permits it | What a permitted request does with the credential at the server |
 
 ## Failures

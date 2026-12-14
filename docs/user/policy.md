@@ -57,6 +57,10 @@ From the top:
 - **`when { … }`** is the condition. It reads the request's `context.input` fields, and `path` is
   one of the fields `fs:read` carries.
 
+`@id` and `@description` are the only annotations a rule may carry, each at most once. [Any other
+annotation](#an-annotation-the-box-does-not-know) and [a repeated
+one](#an-annotation-written-twice-on-one-rule) refuse to load.
+
 A rule with a `when temporal { … }` clause also reads the box's recorded history, so it can count
 earlier events or require one. [A budget over time](#a-budget-over-time) and [commit only after
 the tests passed](#commit-only-after-the-tests-passed) show the two shapes.
@@ -1115,6 +1119,48 @@ when { context.input.path like "~/project/*" };
 ```text
 policy gives one @id to more than one rule: @id("project_read") is on rules 1, 2; a denial and a telemetry record name a rule by its @id, so give each rule its own @id
 ```
+
+### An annotation the box does not know
+
+The box reads `@id` and `@description` and no other annotation. A denial message written under
+another name would never reach the agent, so the load refuses the rule and names the annotation to
+write:
+
+```text
+@id("no_new_dependencies")
+@reason("New dependencies need review by the team.")
+forbid (principal, action == Box::Action::"fs:write", resource)
+when { context.input.path == "~/project/package.json" };
+```
+
+```text
+policy uses an unknown annotation: rule @id("no_new_dependencies") (rule 1) carries the unknown annotation `@reason` (did you mean `@description`?); Box reads only `@id` and `@description`; keep any other note as a `//` comment
+```
+
+The refusal suggests `@id` for `id` written in another case, such as `@ID`, and `@description` for
+every other name. A note that is not the denial message, such as `@owner("team-a")` or a bare
+`@reviewed`, belongs in a `//` comment: renamed to `@description` on a `forbid`, it becomes the text
+the agent reads on a denial.
+
+### An annotation written twice on one rule
+
+A rule carries one `@id` and one `@description`. A rule that writes either twice could keep only one
+of the two values, and the author would not learn which, so the load refuses the rule and lists both
+values:
+
+```text
+@id("no_secrets")
+@description("Secrets stay unread.")
+@description("Ask the team before you read a secret.")
+forbid (principal, action == Box::Action::"fs:read", resource);
+```
+
+```text
+policy repeats an annotation on one rule: rule @id("no_secrets") (rule 1) carries `@description` 2 times ("Secrets stay unread.", "Ask the team before you read a secret."); a rule carries `@id` and `@description` at most once each, so keep one
+```
+
+A rule with two `@id` values is named by its position alone, such as `rule 2`, because neither
+value is its name.
 
 ### A rule that names only the reserved action
 

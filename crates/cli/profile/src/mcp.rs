@@ -117,12 +117,12 @@ fn written_as_path(part: &str) -> bool {
             .any(|start| part.starts_with(start))
 }
 
-/// The path in the operator's home that `text` names, when it is `~` or opens with `~/`.
+/// The path in the operator's home that `text` names, when it is `~` or opens with `~/` and one
+/// `/`.
 fn in_home(text: &str, home: &Path) -> Option<PathBuf> {
-    match text.strip_prefix('~')? {
-        "" => Some(home.to_path_buf()),
-        rest => rest.strip_prefix('/').map(|rest| home.join(rest)),
-    }
+    (text == "~" || text.starts_with("~/"))
+        .then(|| crate::host::expand_home(home, Path::new(text)))
+        .filter(|path| path.is_absolute())
 }
 
 /// Why `box` declares no server whose variable `name` holds `value`, when a part of `value` is a
@@ -7259,6 +7259,7 @@ mod tests {
                 ("as-written", r#"{"NOTES": "/usr/lib:~/lib"}"#),
                 ("as-written-part", r#"{"NOTES": "site,~/lib"}"#),
                 ("empty-and-tilde", r#"{"NOTES": ":~"}"#),
+                ("double-slash", r#"{"NOTES": "~//usr/lib"}"#),
             ],
         );
         let found: Vec<(&str, String)> = servers
@@ -7274,6 +7275,7 @@ mod tests {
                 ("any-name", not_full("NOTES")),
                 ("as-written", not_full("NOTES")),
                 ("as-written-part", not_full("NOTES")),
+                ("double-slash", not_full("NOTES")),
                 ("empty-and-home", not_full("NOTES")),
                 ("empty-and-tilde", not_full("NOTES")),
                 ("empty-element", not_full("NOTES")),

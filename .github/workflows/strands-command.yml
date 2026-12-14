@@ -220,15 +220,19 @@ jobs:
 
   change-view:
     name: Change view
-    needs: [authorization-check, execute-readonly-agent]
-    if: needs.execute-readonly-agent.outputs.change-view-model != ''
+    needs: [authorization-check, setup-and-process, execute-readonly-agent]
+    # Every review runs it, even when the agent fails: with no model, it removes a view of an
+    # earlier head.
+    if: >-
+      !cancelled() && needs.setup-and-process.result == 'success' &&
+      needs.setup-and-process.outputs.risk-head != ''
     permissions:
       contents: read
       pull-requests: write
     uses: ./.github/workflows/change-view.yml
     with:
       pr: ${{ fromJSON(inputs.issue_id || github.event.issue.number) }}
-      model-artifact: change-view-model
+      model-artifact: ${{ needs.execute-readonly-agent.outputs.change-view-model != '' && 'change-view-model' || '' }}
       # The commit the reviewer reviewed; the model must describe exactly this head.
       head: ${{ inputs.head_sha || needs.authorization-check.outputs.head-sha }}
 

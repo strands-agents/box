@@ -66,7 +66,7 @@ fn attach_fixed(
     paired: bool,
 ) -> Option<ResponseRedactor> {
     crate::legs::attach_secret(inject, secret.as_str(), attachment);
-    paired.then(|| ResponseRedactor::new(secret))
+    paired.then(|| ResponseRedactor::new(secret, inject))
 }
 
 /// One resolved opaque binding: the secret, how it attaches, and the phantom standing in for it.
@@ -637,20 +637,24 @@ impl Vault {
 
     /// Scan for the fixed secret bound to this destination, if any.
     pub fn redact_leaks(&self, res: Inbound<'_>) -> Option<Redactions> {
-        Redactions::scan(&res, self.response_secret(&res.destination)?)
+        let (secret, inject) = self.response_secret(&res.destination)?;
+        Redactions::scan(&res, secret, inject)
     }
 
     /// Create a scrubber for a fixed secret, or use [`Self::attach_with_redactor`] for a rotating token.
     pub fn response_redactor(&self, destination: Destination<'_>) -> Option<ResponseRedactor> {
-        Some(ResponseRedactor::new(self.response_secret(&destination)?))
+        let (secret, inject) = self.response_secret(&destination)?;
+        Some(ResponseRedactor::new(secret, inject))
     }
 
-    fn response_secret(&self, destination: &Destination<'_>) -> Option<&Secret> {
+    /// Return the fixed secret bound to `destination` and the placement that puts it on the wire.
+    fn response_secret(&self, destination: &Destination<'_>) -> Option<(&Secret, &InjectMode)> {
         if let Some(owner) = Self::first_match(&self.box_owned, destination) {
-            return Some(&owner.secret);
+            return Some((&owner.secret, &owner.inject));
         }
-        match &self.resolve_opaque(destination).ok()??.secret {
-            BoundSecret::Fixed(secret) => Some(secret),
+        let binding = self.resolve_opaque(destination).ok()??;
+        match &binding.secret {
+            BoundSecret::Fixed(secret) => Some((secret, &binding.inject)),
             BoundSecret::Rotating(_) => None,
         }
     }
@@ -1372,6 +1376,89 @@ mod tests {
         assert_eq!(
             redactor.unwrap().redact_header("fixed-token").as_deref(),
             Some("[REDACTED]")
+        );
+    }
+
+    /// The `Authorization` value a `basic_auth` credsd token route sends for a rotating
+    /// `fake-user:fake-pass-0123` token, and the scrubber paired with that request.
+    fn basic_auth_token_exchange(name: &str) -> (String, ResponseRedactor) {
+        use base64::Engine;
+        let host = "first.example.com";
+        let socket = credsd_answering_once(
+            name,
+            token_reply(r#""2099-01-01T00:00:00Z""#)
+                .replace("ghp_vault_example", "fake-user:fake-pass-0123"),
+        );
+        let opened = Vault::open(
+            VaultConfig::new(Backend::local(), "t")
+                .credsd_socket(socket.clone())
+                .route(RouteSpec::opaque(
+                    DestinationPattern::parse(host).unwrap(),
+                    Locator::parse_uri("credsd://github").unwrap(),
+                    InjectMode::basic_auth(),
+                )),
+        )
+        .unwrap();
+        let placeholder = base64::engine::general_purpose::STANDARD
+            .encode(format!("fake-user:{}", opened.phantoms()[0].token()));
+        let vault = opened.into_vault();
+        // Panics unless the route holds a rotating token rather than a fixed secret.
+        let _ = rotating_token(&vault, host);
+        let headers = [("authorization".into(), format!("Basic {placeholder}"))];
+        let (attachment, redactor) = vault
+            .attach_with_redactor(token_request(&headers))
+            .unwrap()
+            .unwrap();
+        let _ = std::fs::remove_file(&socket);
+        let sent = attachment
+            .set_headers()
+            .next()
+            .unwrap()
+            .1
+            .as_str()
+            .to_owned();
+        (sent, redactor.unwrap())
+    }
+
+    /// What `redactor` leaves of `echo` in a response header and in a body split inside the echo.
+    fn scrubbed_echo(mut redactor: ResponseRedactor, echo: &str) -> [String; 2] {
+        let text = format!("echo {echo} end");
+        let header = redactor
+            .redact_header(&text)
+            .unwrap_or_else(|| text.clone());
+        let (first, second) = text.as_bytes().split_at("echo ".len() + echo.len() / 2);
+        let mut body = redactor.push(first);
+        body.extend(redactor.push(second));
+        body.extend(redactor.finish());
+        [String::from_utf8(body).unwrap(), header]
+    }
+
+    #[test]
+    fn a_basic_auth_token_route_redacts_an_echoed_pair() {
+        let (_, redactor) = basic_auth_token_exchange("basic-pair");
+        assert_eq!(
+            scrubbed_echo(redactor, "fake-user:fake-pass-0123"),
+            ["echo [REDACTED] end"; 2]
+        );
+    }
+
+    #[test]
+    fn a_basic_auth_token_route_redacts_an_echoed_password() {
+        let (_, redactor) = basic_auth_token_exchange("basic-password");
+        assert_eq!(
+            scrubbed_echo(redactor, "fake-pass-0123"),
+            ["echo [REDACTED] end"; 2]
+        );
+    }
+
+    /// The echoed value is the `Authorization` header exactly as `attach_secret` sent it.
+    #[test]
+    fn a_basic_auth_token_route_redacts_an_echoed_base64_value() {
+        let (sent, redactor) = basic_auth_token_exchange("basic-base64");
+        assert!(sent.starts_with("Basic "), "a Basic header is sent");
+        assert_eq!(
+            scrubbed_echo(redactor, &sent),
+            ["echo Basic [REDACTED] end"; 2]
         );
     }
 

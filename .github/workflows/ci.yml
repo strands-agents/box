@@ -96,6 +96,7 @@ jobs:
               - 'scripts/smoke_telemetry.py'
               - 'scripts/test_distribution.py'
               - 'scripts/test_macos_package.py'
+              - 'scripts/test_macos_release_cli.py'
               # A release change runs the CLI jobs, so the release filter can add the package.
               - '.github/workflows/cli-release.yml'
               - '.github/workflows/deploy-box-artifact.yml'
@@ -111,6 +112,7 @@ jobs:
               - 'scripts/smoke_telemetry.py'
               - 'scripts/test_distribution.py'
               - 'scripts/test_macos_package.py'
+              - 'scripts/test_macos_release_cli.py'
             shared:
               - '.cargo/**'
               - 'Cargo.toml'

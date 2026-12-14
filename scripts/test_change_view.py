@@ -10,6 +10,7 @@ import re
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 import change_view as cv
 
@@ -24,7 +25,6 @@ def model():
         "pr": {"repo": "strands-agents/box", "number": 7, "title": "refuse a thing", "base": BASE,
                "head": HEAD, "author": "someone"},
         "summary": "Load now refuses a thing.",
-        "unchanged": ["policy API"],
         "boundaries": [{
             "kind": "user",
             "title": "Loading box.toml",
@@ -285,8 +285,7 @@ def hostile_model():
     m["pr"]["title"] = HOSTILE
     m["pr"]["author"] = "<b onmouseover=x>me"
     m["summary"] = (HOSTILE + " [Click](https://evil.example/x) ![t](https://evil.example/p.png) "
-                    "https://evil.example www.evil.example #1234 **bold** cc @maintainers | pipe &amp;")
-    m["unchanged"] = [HOSTILE]
+                    "https://evil.example www.evil.example #1234 GH-1234 $x$ **bold** cc @maintainers | pipe &amp;")
     b = m["boundaries"][0]
     b["title"] = HOSTILE
     b["before"]["summary"] = HOSTILE
@@ -398,32 +397,24 @@ class MarkdownTest(unittest.TestCase):
         self.outside_code = re.sub(r"(`+)(?!`).*?(?<!`)\1(?!`)", "", self.prose)
 
     def test_no_string_becomes_a_link_an_image_or_markup(self):
-        self.assertEqual(self.outside_code.count("]("), 2, "only the two evidence links are links")
+        links = re.findall(r"(?<!\\)\]\(", self.outside_code)
+        self.assertEqual(links, [], "the comment has no links without a page")
         self.assertNotIn("![", self.outside_code)
         self.assertNotIn("https://evil", self.prose)
         self.assertNotIn("www.evil", self.prose)
         self.assertNotIn("**bold**", self.prose)
         for tag in re.findall(r"(?<!\\)</?([A-Za-z!]+)", self.outside_code):
-            self.assertIn(tag, ("!", "details", "summary", "sub"))
+            self.assertIn(tag, ("!", "details", "summary", "sub", "span"))
 
     def test_mentions_and_issue_references_are_broken(self):
         self.assertNotIn("@maintainers", self.text)
         self.assertNotRegex(self.prose, r"(?<!\\)#1234")
         self.assertIn("\\#\u200b1234", self.text)
+        self.assertNotIn("GH-1234", self.text)
+        self.assertNotIn("$x$", self.text)
 
     def test_the_output_block_cannot_be_closed_from_inside(self):
         self.assertIn("~~~~text\n" + HOSTILE + "\n~~~\nbreakout\n~~~~", self.text)
-
-    def test_a_code_span_cannot_be_closed_from_inside(self):
-        for text in ("a`b", "``x``", "`lead", "plain"):
-            span = cv._code(text)
-            fence = re.match(r"`+", span).group(0)
-            inner = span[len(fence):-len(fence)]
-            self.assertNotIn(fence, inner)
-            self.assertEqual(inner.strip(" ") if text.startswith("`") or text.endswith("`") else inner, text)
-        row = [line for line in self.text.splitlines() if line.startswith("| ``")][0]
-        self.assertIn("\\|#", row)
-        self.assertEqual(row.count(" | "), 3)
 
     def test_mermaid_labels_cannot_add_statements_or_comments(self):
         blocks = re.findall(r"```mermaid\n(.*?)```", self.text, flags=re.S)
@@ -438,7 +429,7 @@ class MarkdownTest(unittest.TestCase):
         m = model()
         m["summary"] = "line one\n# not a heading\n- not a list"
         text = cv.render_markdown(cv.validate(m))
-        self.assertIn("line one \\#\u200b not a heading \\- not a list", text)
+        self.assertIn("line one \\#\u200b not a heading - not a list", text)
 
     def test_a_removed_step_is_a_crossed_arrow(self):
         m = model()
@@ -447,11 +438,9 @@ class MarkdownTest(unittest.TestCase):
 
     def test_the_comment_starts_with_its_marker_and_links_the_page(self):
         text = cv.render_markdown(cv.validate(model()), "https://example.com/pr/7/")
-        self.assertTrue(text.startswith("<!-- change-view -->\n"))
-        self.assertIn("[Open the full page](https://example.com/pr/7/)", text)
+        self.assertTrue(text.startswith(f"<!-- change-view head={HEAD} -->\n"))
+        self.assertIn("[Full page](https://example.com/pr/7/) \u00b7 <sub>", text)
 
-    def test_evidence_links_are_percent_encoded(self):
-        self.assertIn(f"(https://github.com/strands-agents/box/blob/{HEAD}/a%60%5BClick%5D", self.text)
 
 
 class CliTest(RepoTest):
@@ -533,7 +522,6 @@ class MorePinsTest(unittest.TestCase):
         sites = {
             "pr.title": lambda m, v: m["pr"].update(title=v),
             "pr.author": lambda m, v: m["pr"].update(author=v),
-            "unchanged[0]": lambda m, v: m.update(unchanged=[v]),
             "before.summary": lambda m, v: m["boundaries"][0]["before"].update(summary=v),
             "after.output": lambda m, v: m["boundaries"][0]["after"].update(output=v),
             "actors[0].label": lambda m, v: m["boundaries"][0]["after"]["sequence"]["actors"][0].update(label=v),
@@ -576,7 +564,7 @@ class MorePinsTest(unittest.TestCase):
         refused(self, lambda m: m["boundaries"][0]["after"]["sequence"].update(
             steps=[{"from": "cfg", "to": "load", "label": "x"}] * 17), "steps: expected 1 to 16")
         refused(self, lambda m: m.update(boundaries=[]), "boundaries: expected 1 to 10")
-        refused(self, lambda m: m.update(unchanged=["x"] * 13), "unchanged: expected 0 to 12")
+        refused(self, lambda m: m.update(unchanged=["x"]), "model: unknown field 'unchanged'")
         refused(self, lambda m: m["boundaries"][0].update(evidence=m["boundaries"][0]["evidence"] * 9),
                 "evidence: expected 1 to 8")
 
@@ -584,13 +572,26 @@ class MorePinsTest(unittest.TestCase):
         refused(self, lambda m: step(m, "after", 2).update(over=[]), "steps[2].over: unknown actor")
         refused(self, lambda m: step(m, "after", 0).update(to={}), "steps[0].to: unknown actor")
 
-    def test_markdown_escapes_every_ascii_punctuation_mark(self):
-        punctuation = "".join(chr(c) for c in range(33, 127) if not chr(c).isalnum())
-        escaped = cv._md(punctuation)
-        for char in punctuation:
-            self.assertIn("\\" + char, escaped, char)
+    def test_markdown_escapes_each_mark_that_starts_markup_and_no_other(self):
+        for char in "\\`*_~[]<>&|":
+            with self.subTest(char=char):
+                self.assertEqual(cv._md("a" + char), "a\\" + char)
+        for char in "@#":
+            self.assertEqual(cv._md("a" + char), "a\\" + char + "\u200b")
+        plain = "It's (mostly) fine, isn't it? a-b/c; d: e. 50% {x} = y + z ^ \"q\" !"
+        self.assertEqual(cv._md("x " + plain), "x " + plain)
+        self.assertEqual(cv._md("$x$"), "<span>$</span>x<span>$</span>")
+        self.assertEqual(cv._md("GH-12 gh-3 sigh-4"), "GH-\u200b12 gh-\u200b3 sigh-4")
         self.assertEqual(cv._md("a\tb\nc"), "a b c")
         self.assertIn("\\\\\\[x\\]", cv._md("\\[x]"))
+
+    def test_markdown_breaks_bare_urls_and_block_starts(self):
+        self.assertEqual(cv._md("see https://e.x and WWW.e.x, not awww.e"), "see https\\://e.x and WWW\\.e.x, not awww.e")
+        for text, want in (("- item", "\\- item"), ("+ item", "\\+ item"), ("12. item", "12\\. item"),
+                           ("3) item", "3\\) item"), ("= x", "\\= x"), ("    code", "code"),
+                           ("> quote", "\\> quote"), ("# head", "\\#\u200b head")):
+            with self.subTest(text=text):
+                self.assertEqual(cv._md(text), want)
 
     def test_the_output_fence_is_at_least_three_and_longer_than_any_tilde_run(self):
         m = model()
@@ -598,13 +599,6 @@ class MorePinsTest(unittest.TestCase):
         self.assertIn("~~~text\nplain\n~~~\n", cv.render_markdown(cv.validate(m)))
         m["boundaries"][0]["after"]["output"] = "a\n~~~~\nb"
         self.assertIn("~~~~~text\na\n~~~~\nb\n~~~~~\n", cv.render_markdown(cv.validate(m)))
-
-    def test_a_code_span_fence_beats_the_longest_backtick_run_anywhere(self):
-        for text in ("a`b``c", "a``b`c", "x`"):
-            span = cv._code(text)
-            fence = re.match(r"`+", span).group(0)
-            self.assertGreater(len(fence), max(len(r) for r in re.findall(r"`+", text)))
-            self.assertTrue(span.endswith(" " + fence) if text.endswith("`") else span.endswith(fence))
 
     def test_html_escapes_ampersands_once(self):
         self.assertEqual(cv._e("&lt;"), "&amp;lt;")
@@ -786,7 +780,7 @@ class SmallChangeTest(unittest.TestCase):
         page = cv.render_html(cv.validate(m))
         self.assertIn('<span class="outcome o-warning">warning</span>', page)
         self.assertIn(".o-warning", page)
-        self.assertIn("**After (warning):**", cv.render_markdown(cv.validate(m)))
+        self.assertIn("**Loading box.toml** (fails silently \u2192 warning): ", cv.render_markdown(cv.validate(m)))
 
     def test_the_legend_shows_only_with_a_diagram(self):
         m = model()
@@ -801,16 +795,16 @@ class SmallChangeTest(unittest.TestCase):
         self.assertNotIn("Lines changed per file", page)
         self.assertNotIn("<h2>Files</h2>", page)
         self.assertIn('<p class="files">Files: <code>src/lib.rs</code> +12 \u22120, <code>docs/a.md</code> +1 \u22120</p>', page)
-        self.assertNotIn("<details>", text)
-        self.assertIn("Files: `src/lib.rs` +12 \u22120, `docs/a.md` +1 \u22120", text)
+        self.assertIn("\u00b7 2 files, +13 \u22120\n", text)
+        self.assertNotIn("src/lib.rs`", text)
 
     def test_three_files_get_the_chart_and_the_table(self):
         m = cv.validate(three_files(model()))
         page, text = cv.render_html(m), cv.render_markdown(m)
         self.assertIn("Lines changed per file", page)
         self.assertIn("tests: 1 file (+2 \u22121)", page)
-        self.assertIn("<details><summary>3 files, +15 \u22121</summary>", text)
-        self.assertNotIn("Files: `", text)
+        self.assertIn("\u00b7 3 files, +15 \u22121\n", text)
+        self.assertNotIn("| File |", text)
 
     def test_counts_are_singular_for_one(self):
         m = model()
@@ -829,6 +823,162 @@ class SmallChangeTest(unittest.TestCase):
             self.assertGreater(int(x) - 30, label_end, "the removed count sits clear of the path")
         for x in re.findall(r'<text x="(\d+)" y="\d+" font-size="12" fill="var\(--ok\)">', chart):
             self.assertLessEqual(int(x) + 30, 470 + 600 + 40)
+
+
+class GateTest(RepoTest):
+    """Only a change big enough to earn a view gets one posted; tests, docs and locks do not count."""
+
+    def gate(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cv.main([str(a) for a in argv])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_tests_docs_and_lock_files_do_not_count(self):
+        uncounted = ["tests/a.rs", "crates/x/tests/b.rs", "src/run_tests.rs", "src/a_test.rs",
+                     "scripts/test_x.py", "web/a.test.ts", "web/a.spec.js", "docs/x.html", "README.md",
+                     "Cargo.lock", "web/package-lock.json", "test-corpus/x/y.py", "a/fixtures/b.json",
+                     "snap/a.snap", "requirements.txt", "crates/cli/app/src/tests.rs", "src/test.rs",
+                     "test-integ/tests/a.rs", "test-common/src/lib.rs"]
+        for path in uncounted:
+            with self.subTest(path=path):
+                self.assertEqual(cv.view_size({path: (500, 0)}), (0, 0))
+        counted = ["src/lib.rs", "src/testing.rs", "scripts/latest_x.py", "crates/test-x/src/lib.rs", "src/contests.rs", ".github/workflows/ci.yml", "scripts/change_view.py",
+                   "src/latest/a.rs", "Cargo.toml"]
+        for path in counted:
+            with self.subTest(path=path):
+                self.assertEqual(cv.view_size({path: (3, 2)}), (1, 5))
+
+    def test_either_size_earns_a_view(self):
+        files = {f"src/{i}.rs": (1, 0) for i in range(cv.GATE_FILES)}
+        self.assertTrue(cv.worth_a_view(files))
+        self.assertFalse(cv.worth_a_view(dict(list(files.items())[1:])))
+        self.assertTrue(cv.worth_a_view({"src/a.rs": (cv.GATE_LINES - 1, 1)}))
+        self.assertFalse(cv.worth_a_view({"src/a.rs": (cv.GATE_LINES - 2, 1), "tests/a.rs": (900, 0)}))
+
+    def test_the_gate_reads_the_diff_from_git(self):
+        pr = self.model["pr"]
+        code, out, err = self.gate("--gate", pr["base"], pr["head"], "--check", self.repo)
+        self.assertEqual((code, out), (0, "skip\n"))
+        self.assertIn("1 counted file, 12 changed lines", err)
+        self.commit({"src/big.rs": b"x\n" * cv.GATE_LINES})
+        code, out, _ = self.gate("--gate", pr["base"], self.model["pr"]["head"], "--check", self.repo)
+        self.assertEqual((code, out), (0, "post\n"))
+
+    def test_the_gate_takes_shas_only_and_no_model_or_output(self):
+        pr = self.model["pr"]
+        code, out, err = self.gate("--gate", "HEAD~1", pr["head"], "--check", self.repo)
+        self.assertEqual((code, out), (2, ""))
+        self.assertIn("--gate BASE: expected a full 40-character commit sha", err)
+        code, _, err = self.gate("--gate", "3" * 40, pr["head"], "--check", self.repo)
+        self.assertEqual(code, 3)
+        self.assertIn("is not in", err)
+        model_path = Path(self.dir.name) / "m.json"
+        model_path.write_text(json.dumps(self.model))
+        for extra in ([model_path], ["--markdown", Path(self.dir.name) / "c.md"],
+                      ["--html", Path(self.dir.name) / "c.md"], ["--html-link", "https://example.com/p"]):
+            with self.subTest(extra=extra):
+                code, out, err = self.gate(*extra, "--gate", pr["base"], pr["head"], "--check", self.repo)
+                self.assertEqual((code, out), (2, ""))
+                self.assertIn("--gate takes no model and writes nothing", err)
+        self.assertFalse((Path(self.dir.name) / "c.md").exists())
+        code, _, err = self.gate("--check", self.repo, "--markdown", Path(self.dir.name) / "c.md")
+        self.assertEqual(code, 2)
+        self.assertIn("give a model, or --gate BASE HEAD", err)
+
+
+def many_boundaries(n):
+    m = model()
+    first = m["boundaries"][0]
+    m["boundaries"] = []
+    for i in range(n):
+        b = copy.deepcopy(first)
+        b["title"] = f"Boundary {i}"
+        b["before"]["summary"] = "x" * 400
+        b["after"]["summary"] = "y" * 400
+        m["boundaries"].append(b)
+    return cv.validate(m)
+
+
+class CommentTest(unittest.TestCase):
+    """The comment leads with what the reviewer acts on and keeps the rest folded and short."""
+
+    def test_the_summary_and_checklist_are_in_view_and_the_boundaries_folded(self):
+        text = cv.render_markdown(cv.validate(model()), "https://example.com/p")
+        head, folded = text.split("<details><summary>Before \u2192 after at each boundary</summary>")
+        self.assertIn("**Change view** \u00b7 1 boundary \u00b7 2 files, +13 \u22120", head)
+        self.assertIn("Load now refuses a thing.", head)
+        self.assertNotIn("Configs that loaded now fail", head, "the checklist is folded")
+        boundaries, checklist = folded.split("</details>", 1)
+        self.assertIn("<details><summary>Reviewer checklist</summary>\n\n1. Configs that loaded now fail.\n\n</details>",
+                      checklist)
+        self.assertNotIn("Configs that loaded now fail", boundaries)
+        self.assertNotIn("](https://github.com", text, "citations are only on the page")
+        self.assertIn("[Full page](https://example.com/p) \u00b7 <sub>", text)
+        self.assertIn("**Loading box.toml** (fails silently \u2192 refused): It loads. \u2192 It refuses.", folded)
+        self.assertNotIn("What the user sees", text)
+        self.assertNotIn("Unchanged", text)
+        self.assertNotIn("| File |", text)
+
+    def test_outcomes_show_only_when_a_side_does_not_simply_work(self):
+        m = model()
+        b = m["boundaries"][0]
+        b["before"]["outcome"] = b["after"]["outcome"] = "ok"
+        self.assertIn("**Loading box.toml**: It loads.", cv.render_markdown(cv.validate(m)))
+        del b["before"]["outcome"]
+        self.assertIn("**Loading box.toml**: It loads.", cv.render_markdown(cv.validate(m)))
+        b["after"]["outcome"] = "error"
+        self.assertIn("**Loading box.toml** (after: error): ", cv.render_markdown(cv.validate(m)))
+
+    def test_the_page_keeps_every_citation_and_the_checklist(self):
+        m = model()
+        m["boundaries"][0]["evidence"].append({"path": "src/lib.rs", "side": "base", "line": 1, "symbol": "second"})
+        m = cv.validate(m)
+        page = cv.render_html(m)
+        self.assertIn("refuse (src/lib.rs:2)", page)
+        self.assertIn("second (src/lib.rs:1)", page)
+        self.assertIn("Reviewer checklist", page)
+        self.assertIn("Configs that loaded now fail.", page)
+
+    def test_a_small_model_fits_whole(self):
+        text = cv.render_markdown(cv.validate(model()), "https://example.com/p")
+        self.assertLessEqual(cv.visible_length(text), cv.COMMENT_BUDGET)
+        self.assertIn("```mermaid", text)
+        self.assertIn("~~~text", text)
+        self.assertNotIn("full page._", text)
+
+    def test_over_budget_diagrams_go_first_then_outputs_then_boundaries(self):
+        m, link = many_boundaries(3), "https://example.com/p"
+        sizes = [cv.visible_length(cv._compose(m, link, d, o, n))
+                 for d, o, n in ((True, True, 3), (False, True, 3), (False, False, 3), (False, False, 2))]
+        self.assertEqual(sizes, sorted(sizes, reverse=True))
+        with mock.patch.object(cv, "COMMENT_BUDGET", sizes[1]):
+            text = cv.render_markdown(m, link)
+        self.assertNotIn("```mermaid", text)
+        self.assertIn("~~~text", text)
+        self.assertIn("_The diagrams are on the full page._", text)
+        with mock.patch.object(cv, "COMMENT_BUDGET", sizes[2]):
+            text = cv.render_markdown(m, link)
+        self.assertNotIn("~~~text", text)
+        self.assertIn("**Boundary 2**", text)
+        self.assertIn("_The diagrams and the output blocks are on the full page._", text)
+        with mock.patch.object(cv, "COMMENT_BUDGET", sizes[3]):
+            text = cv.render_markdown(m, link)
+            self.assertIn("are left out to keep this short._", cv.render_markdown(m))
+        self.assertIn("**Boundary 1**", text)
+        self.assertNotIn("**Boundary 2**", text)
+        self.assertIn("_1 more boundary and the diagrams and the output blocks are on the full page._", text)
+
+    def test_the_largest_model_fits_the_budget(self):
+        text = cv.render_markdown(many_boundaries(10), "https://example.com/p")
+        self.assertLessEqual(cv.visible_length(text), cv.COMMENT_BUDGET)
+        self.assertIn("**Boundary 0**", text)
+        self.assertIn("more boundaries and the diagrams and the output blocks are on the full page._", text)
+
+    def test_link_targets_do_not_count_toward_the_budget(self):
+        self.assertEqual(cv.visible_length("[`a`](https://github.com/x/y/blob/z/p#L1) b"), len("[`a`] b"))
+        hidden = cv._md("](https://" + "a" * 500 + ")")
+        self.assertEqual(cv.visible_length(hidden), len(hidden), "model text cannot hide from the budget")
 
 
 if __name__ == "__main__":

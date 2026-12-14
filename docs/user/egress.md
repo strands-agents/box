@@ -82,6 +82,15 @@ when { context.input.host == "api.github.com" };
 | `basic_auth` | `Authorization: Basic <base64 of the credential>`. The credential is `user:password`. | The password, in `Authorization: Basic <base64 of user:placeholder>` |
 | `query_param` | `<param>=<credential>` in the query string | `<param>=<placeholder>` |
 
+With `basic_auth`, the gateway replaces three forms of the credential with `[REDACTED]` in a
+response from the route's destinations: the whole `user:password` text, its base64 value, and the
+password alone. When the password is empty, the gateway replaces the user name alone instead.
+Otherwise it never replaces the user name alone. For an API that takes its key as the user name,
+store the credential as `<key>:` with an empty password when the server accepts one. When it does
+not, use `header` placement only if the API accepts the key in a header of its own. The gateway
+replaces a short or common password wherever it appears in a response. On any other `basic_auth`
+route whose server accepts any password, use a long one that does not occur in ordinary responses.
+
 ## Destinations
 
 Each entry in `destinations` is a host, with an optional port and path.
@@ -210,7 +219,7 @@ A remote MCP server re-routes the same way: attach `[[mcp.<name>.backends]]` to 
 | `aws://` (no profile) | The AWS SDK default credential provider chain on the host | On each request. The gateway signs the request with SigV4, under the host's ambient identity. |
 | `credsd://NAME`, with `secret.type = "aws"` or no `secret.type` | The credential `NAME` in the [AWS Credential Daemon](https://github.com/aws/credential-daemon) (credsd), over its socket: `CREDSD_SOCKET`, or the [platform default](#the-credsd-socket) | On each request. The gateway signs the request with SigV4, using the credential's AWS session credentials, and never falls back to the host's ambient identity. Before the workload starts, `box run` checks that the daemon answers and lists `NAME`, and stops the box if it doesn't. Needs credsd 0.2.0 or later. With no `secret.type`, the box warns when it starts. |
 | `credsd://NAME`, with `secret.type = "token"` | The access token that the credsd daemon serves as `NAME`, such as a token stored with `creds bootstrap --credential github static-secret` | At startup. If the token has an expiry, the first request near expiry starts a new read, and requests keep the old token until the new one arrives. If that read fails, Box keeps attaching the old token until it expires, and then refuses requests until a read succeeds. A token without an expiry stays in use for the run. With `secret.env`, the workload gets a placeholder in that variable. Without it, the workload holds none, and the route needs `secret.inject = "always"`. |
-| `<scheme>://NAME[#FIELD]`, for a scheme that a [`[secret-source.<scheme>]`](config.md#secret-sourcescheme) table declares | The host program that the table names | Experimental. Once, when the box starts: Box runs the program and reads the secret from its stdout. The agent, each tool, each stdio MCP server, and the Shell get a placeholder in the variable that `secret.env` names. You don't set that variable. See [how a run reads the secrets](config.md#how-a-run-reads-the-secrets). |
+| `<scheme>://NAME[#FIELD]`, for a scheme that a [`[secret-source.<scheme>]`](config.md#secret-sourcescheme) table declares | The host program that the table names | Once, when the box starts: Box runs the program and reads the secret from its stdout. The agent, each tool, each stdio MCP server, and the Shell get a placeholder in the variable that `secret.env` names. You don't set that variable. See [how a run reads the secrets](config.md#how-a-run-reads-the-secrets). |
 
 Box checks expiry when it attaches a token. It keeps the workload's placeholder and asks
 the daemon for a token during the last fifth of the remaining lifetime measured at acquisition,

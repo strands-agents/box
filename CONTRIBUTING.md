@@ -218,3 +218,5 @@ English for a person in `docs/cli/`, and precise engineering prose everywhere el
   automated signing, notarization, package verification, and release gates.
 - The [fuzzing guide](docs/dev/fuzzing.md) covers the long libFuzzer run of the tool grammar shell
   parser.
+- The [upstream sync guide](docs/dev/upstream-sync.md) covers keeping a fork's `main` and tags in
+  step with this repository.

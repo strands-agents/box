@@ -63,14 +63,20 @@ class CliTestWorkflowTests(unittest.TestCase):
                                         capture_output=True, text=True)
                 self.assertEqual(result.returncode == 0, success, result.stdout)
 
-    def test_every_checkout_tests_the_requested_commit_and_only_main_pushes_save_the_cache(self):
+    def test_source_checkouts_test_the_requested_commit_and_only_main_pushes_save_the_cache(self):
         # The release passes the commit it releases as `ref`. A checkout of an input ref in a job
         # that saves the Rust cache is cache poisoning, so, as in rust-test-lint.yml, only a push
         # to main saves it, and that run checks out github.sha.
         text = CLI_TEST.read_text()
-        checkouts = text.count("uses: actions/checkout@")
-        self.assertEqual(checkouts, 3)
-        self.assertEqual(text.count("          ref: ${{ inputs.ref || github.sha }}\n"), checkouts)
+        for name in ("build-test-lint", "macos", "package"):
+            source = job(CLI_TEST, name)
+            self.assertEqual(source.count("uses: actions/checkout@"), 1)
+            self.assertIn("          ref: ${{ inputs.ref || github.sha }}\n", source)
+            self.assertNotIn("scripts/test_macos_release_cli.py", source)
+        verifier = job(CLI_TEST, "verify-package")
+        self.assertEqual(verifier.count("uses: actions/checkout@"), 1)
+        self.assertIn("          ref: ${{ github.sha }}\n", verifier)
+        self.assertNotIn("ref: ${{ inputs.ref", verifier)
         caches = text.count("uses: Swatinem/rust-cache@")
         self.assertEqual(caches, 3)
         self.assertEqual(text.count(
@@ -78,6 +84,22 @@ class CliTestWorkflowTests(unittest.TestCase):
             caches)
         # CI tests the commit that triggered it.
         self.assertNotIn("      ref:", job(CLI_TEST.with_name("ci.yml"), "cli"))
+
+    def test_installer_changes_run_both_native_tests_from_the_workflow_revision(self):
+        for section in ("cli", "release"):
+            # Each filter ends at the next key at the same indentation.
+            block = re.search(rf"(?m)^            {section}:\n((?:              .*\n)+)", CI.read_text())
+            self.assertIn("              - 'scripts/test_macos_release_cli.py'\n", block.group(1))
+        verifier = job(CLI_TEST, "verify-package")
+        name = "Test managed installer upgrades"
+        self.assertLess(verifier.index("ref: ${{ github.sha }}"), verifier.index(f"      - name: {name}"))
+        step = verifier.split(f"      - name: {name}\n", 1)[1].split("      - name:", 1)[0]
+        self.assertNotIn("        if:", step)
+        self.assertIn('        env:\n          BOX_TEST_INSTALLER_UPGRADE: "1"\n', step)
+        command = step_run(CLI_TEST, "verify-package", name).replace("\\\n", " ").split()
+        self.assertEqual(command, ["python3", "scripts/test_macos_release_cli.py",
+                                   "MacOSReleaseTests.test_installer_preserves_version_location_and_payload",
+                                   "MacOSReleaseTests.test_installer_upgrade_selects_only_the_new_payload"])
 
 
 def step_run(path, job_name, step_name):

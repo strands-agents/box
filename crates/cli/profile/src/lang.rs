@@ -3852,11 +3852,23 @@ fn check_path(value: &str, at: &str) -> Result<(), String> {
         return Ok(());
     }
     let path = Path::new(value);
+    refuse_double_slash_home(value, at)?;
     if !(path.is_absolute() || value.starts_with("~/")) {
         return Err(format!("`{at}` = {value:?} is not an absolute path"));
     }
     if path.components().any(|part| part == Component::ParentDir) {
         return Err(format!("`{at}` = {value:?} holds `..`"));
+    }
+    Ok(())
+}
+
+/// Refuse `value` when it starts with `~//`, which names no path under the home.
+fn refuse_double_slash_home(value: &str, at: &str) -> Result<(), String> {
+    if crate::host::is_double_slash_home(value.as_ref()) {
+        return Err(format!(
+            "`{at}` = {value:?} has a second `/` after `~`, so it names no path under the home; \
+             write one `/` after `~`"
+        ));
     }
     Ok(())
 }
@@ -4425,10 +4437,7 @@ pub fn write_grants(table: &toml::Table, home: &Path) -> Vec<PathBuf> {
                 .flatten()
         })
         .filter_map(toml::Value::as_str)
-        .map(|entry| match entry.strip_prefix("~/") {
-            Some(rest) => home.join(rest),
-            None => PathBuf::from(entry),
-        })
+        .map(|entry| crate::host::expand_home(home, Path::new(entry)))
         .filter(|grant| grant.is_absolute())
         .collect()
 }
@@ -4811,10 +4820,7 @@ impl<S: Sources> Resolver<'_, S> {
                 let source = self.text(&raw, &format!("{at} source"), true);
                 self.tool = None;
                 let source = source?;
-                let source = match source.strip_prefix("~/") {
-                    Some(rest) => self.inputs.home.join(rest),
-                    None => PathBuf::from(source),
-                };
+                let source = crate::host::expand_home(self.inputs.home, Path::new(&source));
                 if !source.is_absolute() {
                     return Err(format!("`{at} source` is not a full path"));
                 }
@@ -5424,10 +5430,7 @@ impl<S: Sources> Resolver<'_, S> {
         {
             return Err(format!("`{at}` = {raw:?} holds `..`"));
         }
-        let source = match source.strip_prefix("~/") {
-            Some(rest) => self.inputs.home.join(rest),
-            None => PathBuf::from(source),
-        };
+        let source = crate::host::expand_home(self.inputs.home, Path::new(&source));
         Ok((source, refused))
     }
 
@@ -5778,6 +5781,12 @@ impl<S: Sources> Resolver<'_, S> {
         match value {
             toml::Value::String(text) => {
                 if !has_placeholder(text) {
+                    if is_command(at)
+                        || is_receive_mounts(&at[..at.len().saturating_sub(1)])
+                        || is_telemetry_destination(at)
+                    {
+                        refuse_double_slash_home(text, &here)?;
+                    }
                     *text = self.text(text, &here, false)?;
                     return Ok(());
                 }
@@ -6050,10 +6059,7 @@ impl<S: Sources> Resolver<'_, S> {
         let path = self.text(&raw, at, true);
         self.globbing = false;
         let path = path?;
-        let expanded = match path.strip_prefix("~/") {
-            Some(rest) => self.inputs.home.join(rest),
-            None => PathBuf::from(&path),
-        };
+        let expanded = crate::host::expand_home(self.inputs.home, Path::new(&path));
         let Some(tool) = tool else {
             if optional && std::fs::metadata(&expanded).is_err() {
                 return Ok(Vec::new());
@@ -6152,11 +6158,15 @@ impl<S: Sources> Resolver<'_, S> {
         }
     }
 
-    /// `text` with each placeholder filled in, checked as a path when `path` is set.
+    /// `text` with each placeholder filled in, checked as a path when `path` is set. A `command`
+    /// element that starts with `~//` is refused too, because a tool or a secret source names its
+    /// program and its files there.
     fn text(&mut self, text: &str, at: &str, path: bool) -> Result<String, String> {
         let out = self.substitute(text, at, path)?;
         if path {
             check_path(&out, at)?;
+        } else if self.commanding {
+            refuse_double_slash_home(&out, at)?;
         }
         Ok(out)
     }

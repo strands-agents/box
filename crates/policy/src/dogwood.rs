@@ -20,7 +20,7 @@ use dogwood_local_engine::{
     PolicyToken, Verb, Write,
 };
 
-use crate::check::{Finding, Refused, RuleRef, annotated_id};
+use crate::check::{Finding, Refused, RuleRef, annotated_id, annotations};
 use crate::error::{PolicyError, PolicyStagingError};
 use crate::outcome::Delivery;
 use crate::request::{ActionRequest, Principal, Request, RequestId};
@@ -1058,7 +1058,11 @@ pub(crate) fn expand_policy_source(source: &str) -> Result<Vec<ExpandedPolicy>, 
     let service = service_schema()?;
     let parsed = dogwood_language::ParsedPolicySet::parse(source, &service)
         .map_err(|error| parse_refused(source, &error, true))?;
+    // Lowering keeps only the last value of a repeated annotation, and the refusals below name
+    // a rule by its first `@id`, so this pass runs first.
+    refuse_repeated_annotations(&parsed, &[])?;
     refuse_providers(&parsed, &[])?;
+    refuse_unknown_annotations(&parsed, &[])?;
     refuse_unrecorded_mcp_errors(&parsed, &[])?;
     refuse_unrecorded_connect_errors(&parsed, &[])?;
     refuse_unknown_mcp_replies(&parsed, &[])?;
@@ -1410,7 +1414,11 @@ pub(crate) fn check_against(
     let service = service_schema()?;
     let parsed = dogwood_language::ParsedPolicySet::parse(source, &service)
         .map_err(|error| parse_refused(source, &error, authored))?;
+    // Lowering keeps only the last value of a repeated annotation, and the refusals below name
+    // a rule by its first `@id`, so this pass runs first.
+    refuse_repeated_annotations(&parsed, positions)?;
     refuse_providers(&parsed, positions)?;
+    refuse_unknown_annotations(&parsed, positions)?;
     refuse_unrecorded_mcp_errors(&parsed, positions)?;
     refuse_unrecorded_connect_errors(&parsed, positions)?;
     refuse_unknown_mcp_replies(&parsed, positions)?;
@@ -1542,6 +1550,126 @@ fn refuse_providers(
     Err(Refused::new(
         PolicyError::Parse(text.to_string()),
         vec![Finding::new(text).with_rules(rules)],
+    ))
+}
+
+/// What the refusal of a repeated annotation tells its author to do.
+const ONE_OF_EACH: &str = "a rule carries `@id` and `@description` at most once each, so keep one";
+
+/// Refuse a bundle in which a rule carries `@id` or `@description` more than once.
+fn refuse_repeated_annotations(
+    parsed: &dogwood_language::ParsedPolicySet,
+    positions: &[usize],
+) -> Result<(), Refused> {
+    let mut reasons = Vec::new();
+    let mut findings = Vec::new();
+    for policy in parsed.policies() {
+        let index = authored_index(positions, policy.index());
+        let source = policy.expanded_source();
+        let annotations = annotations(&source);
+        let values = |key: &str| -> Vec<String> {
+            annotations
+                .iter()
+                .filter(|(name, _)| name == key)
+                .map(|(_, value)| format!("{:?}", value.as_deref().unwrap_or_default()))
+                .collect()
+        };
+        let ids = values("id");
+        let id_repeated = ids.len() > 1;
+        // A repeated `@id` has no one value to name the rule by.
+        let id = if id_repeated {
+            None
+        } else {
+            annotated_id(&source)
+        };
+        let position = index.saturating_add(1);
+        let rule = if id_repeated {
+            format!("rule {position}")
+        } else {
+            format!(
+                "{} (rule {position})",
+                parsed_rule_name(&source, id.as_deref())
+            )
+        };
+        let repeated: Vec<String> = [("id", ids), ("description", values("description"))]
+            .into_iter()
+            .filter(|(_, values)| values.len() > 1)
+            .map(|(key, values)| format!("`@{key}` {} times ({})", values.len(), values.join(", ")))
+            .collect();
+        if repeated.is_empty() {
+            continue;
+        }
+        let reason = format!("{rule} carries {}", repeated.join(" and "));
+        findings.push(
+            Finding::new(reason.clone())
+                .with_help(Some(ONE_OF_EACH.to_string()))
+                .with_rules(vec![RuleRef::new(index, id)]),
+        );
+        reasons.push(reason);
+    }
+    if findings.is_empty() {
+        return Ok(());
+    }
+    Err(Refused::new(
+        PolicyError::RepeatedAnnotation(format!("{}; {ONE_OF_EACH}", reasons.join("; "))),
+        findings,
+    ))
+}
+
+/// What the refusal of an unknown annotation tells its author to do with any other note.
+const KNOWN_ANNOTATIONS: &str =
+    "Box reads only `@id` and `@description`; keep any other note as a `//` comment";
+
+/// Refuse a bundle in which a rule carries an annotation other than `@id` or `@description`.
+fn refuse_unknown_annotations(
+    parsed: &dogwood_language::ParsedPolicySet,
+    positions: &[usize],
+) -> Result<(), Refused> {
+    let mut reasons = Vec::new();
+    let mut findings = Vec::new();
+    for policy in parsed.policies() {
+        let index = authored_index(positions, policy.index());
+        let source = policy.expanded_source();
+        let id = annotated_id(&source);
+        let rule = format!(
+            "{} (rule {})",
+            parsed_rule_name(&source, id.as_deref()),
+            index.saturating_add(1)
+        );
+        let annotations = annotations(&source);
+        let names = annotations.iter().map(|(name, _)| name.as_str());
+        let mut unknown: Vec<String> = Vec::new();
+        for name in names.filter(|name| !matches!(*name, "id" | "description")) {
+            // `@id` names the rule and `@description` holds its text, so only `id` in another
+            // case is taken for `@id`.
+            let known = if name.eq_ignore_ascii_case("id") {
+                "id"
+            } else {
+                "description"
+            };
+            unknown.push(format!("`@{name}` (did you mean `@{known}`?)"));
+            findings.push(
+                Finding::new(format!("{rule} carries the unknown annotation `@{name}`"))
+                    .with_help(Some(format!(
+                        "did you mean `@{known}`? {KNOWN_ANNOTATIONS}"
+                    )))
+                    .with_rules(vec![RuleRef::new(index, id.clone())]),
+            );
+        }
+        if !unknown.is_empty() {
+            let plural = if unknown.len() > 1 { "s" } else { "" };
+            reasons.push(format!(
+                "{rule} carries the unknown annotation{plural} {}",
+                unknown.join(" and ")
+            ));
+        }
+    }
+    if findings.is_empty() {
+        return Ok(());
+    }
+    Err(Refused::new(
+        PolicyError::UnknownAnnotation(format!("{}; {KNOWN_ANNOTATIONS}", reasons.join("; "))),
+        findings,
     ))
 }
 
