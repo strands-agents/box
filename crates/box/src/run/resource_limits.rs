@@ -474,8 +474,8 @@ impl Drop for WorkloadCgroup {
 /// Linux lets a process move into a cgroup that is at its `pids.max`: the cap stops only new
 /// processes and threads. So once the child is a member, it reads the cgroup's `pids.current`,
 /// which now counts the child itself, and fails the spawn with `EAGAIN`, the error a refused
-/// `fork` gives, when that is above `pids.max`. Of starts that race for the last free slot, only
-/// one sees a count within the cap. A refused child stays a member until it exits, so for that
+/// `fork` gives, when that is above `pids.max`. Of starts that race for the last free slot, at
+/// most one sees a count within the cap. A refused child stays a member until it exits, so for that
 /// moment the cgroup holds one process over its cap for each start being refused.
 pub(crate) fn join_in_child(command: &mut tokio::process::Command) {
     use std::os::fd::AsRawFd as _;

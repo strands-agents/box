@@ -321,15 +321,11 @@ fn a_tool_joins_the_agents_cgroup() {
 
 /// Box checks the process cap when it starts a tool: a start into a full cgroup is refused, one
 /// into a cgroup with room for one more process is admitted, and the tool runs once it has room.
-///
-/// The test sets the leaf's `pids.max` itself between the agent's tool calls, around what the
-/// cgroup holds at that moment, so the check meets a full cgroup and one with room for one.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_tool_start_into_a_full_cgroup_is_refused() {
-    use std::io::Write as _;
-
     if !fixture::namespace_launcher_is_usable() {
+        println!("skipping: this host cannot create the box's namespaces");
         return;
     }
     let Some(launcher) = delegated_launcher() else {
@@ -339,8 +335,51 @@ fn a_tool_start_into_a_full_cgroup_is_refused() {
         );
         return;
     };
+    tool_starts_meet_the_cap(&launcher, "cap-tool-full", "processes = 64\n");
+}
+
+/// The same check holds when the box's process cap is one it carried over from its launcher.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_tool_start_into_a_cgroup_full_at_a_carried_limit_is_refused() {
+    if !fixture::namespace_launcher_is_usable() {
+        println!("skipping: this host cannot create the box's namespaces");
+        return;
+    }
+    if delegated_launcher().is_none() {
+        println!(
+            "skipping: this host has no delegated cgroup v2 subtree and `systemd-run --user \
+             --scope` does not give one, so no launcher scope can carry a limit here"
+        );
+        return;
+    }
+    let launcher: Vec<String> = [
+        "systemd-run",
+        "--user",
+        "--scope",
+        "--quiet",
+        "-p",
+        "TasksMax=64",
+        "--",
+    ]
+    .map(String::from)
+    .into();
+    tool_starts_meet_the_cap(&launcher, "cap-tool-carried", "memory = \"1G\"\n");
+}
+
+/// Run an agent that makes three tool calls, and between them set the leaf's `pids.max`, around
+/// what the cgroup holds at that moment, to 64 or less: full, room for one more process, then 64.
+/// Box must refuse only the start into the full cgroup.
+///
+/// The test rewrites `pids.max` itself, so it relies on the check reading the cap at each start.
+#[cfg(target_os = "linux")]
+fn tool_starts_meet_the_cap(launcher: &[String], name: &str, limits: &str) {
+    use std::io::Write as _;
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::time::Duration;
+
     let request = fixture::Request::with_config(
-        "cap-tool-full",
+        name,
         PERMIT,
         "[tool.probe]\ncommand = [\"box-resource-probe\"]\n",
     );
@@ -361,26 +400,48 @@ fn a_tool_start_into_a_full_cgroup_is_refused() {
     let inner = limited_run_of(
         &configured,
         "/bin/bash",
-        "processes = 64\n",
+        limits,
         |text| text,
         &["-c", script],
     );
-    let mut child = launched(&launcher, &inner)
+    let mut child = launched(launcher, &inner)
+        .env("TOKIO_WORKER_THREADS", "2")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("start Box");
     let mut stdin = child.stdin.take().unwrap();
-    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-    let agent = lines
-        .next()
-        .and_then(Result::ok)
-        .and_then(|line| line.strip_prefix("agent=").map(str::to_string))
+    let mut stderr_pipe = child.stderr.take().unwrap();
+    let errors = std::thread::spawn(move || {
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut stderr_pipe, &mut text).ok();
+        text
+    });
+    let (sender, lines) = std::sync::mpsc::channel();
+    let stdout = child.stdout.take().unwrap();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            if sender.send(line.unwrap_or_default()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut next_line = |seen: &[String]| match lines.recv_timeout(Duration::from_secs(60)) {
+        Ok(line) => line,
+        Err(RecvTimeoutError::Timeout) => {
+            child.kill().ok();
+            panic!("the agent says nothing for 60 s after {seen:?}")
+        }
+        Err(RecvTimeoutError::Disconnected) => panic!("the agent ends after {seen:?}"),
+    };
+    let agent = next_line(&[])
+        .strip_prefix("agent=")
+        .map(str::to_string)
         .expect("the agent reports its cgroup");
     let leaf = format!("/sys/fs/cgroup{agent}");
     // Let the next tool call find `room` free slots once the agent has started its Shell alias.
-    let mut stage = |room: Option<u64>, name: &str| {
+    let mut stage = |room: Option<u64>, stage: &str| {
         let max = room.map_or_else(
             || "64".to_string(),
             |room| {
@@ -395,20 +456,21 @@ fn a_tool_start_into_a_full_cgroup_is_refused() {
         std::fs::write(format!("{leaf}/pids.max"), &max).expect("set pids.max");
         writeln!(stdin, "go").unwrap();
         let mut seen = Vec::new();
-        for line in lines.by_ref() {
-            let line = line.expect("read the agent's output");
-            if let Some(status) = line.strip_prefix(&format!("{name}=")) {
+        loop {
+            let line = next_line(&seen);
+            if let Some(status) = line.strip_prefix(&format!("{stage}=")) {
                 return (status.to_string(), seen);
             }
             seen.push(line);
         }
-        panic!("the agent ends before stage {name}: {seen:?}");
     };
 
+    // The tool fails here either way; what tells Box's refusal from a later kernel refusal is the
+    // B1005 count asserted below.
     let (full, full_lines) = stage(Some(0), "full");
     assert!(
         full != "0" && !full_lines.iter().any(|line| line.starts_with("cgroup=")),
-        "a tool start into a full cgroup is refused: status {full}, output {full_lines:?}"
+        "a tool start into a full cgroup does not run: status {full}, output {full_lines:?}"
     );
     let _ = stage(Some(1), "one");
     let (room, room_lines) = stage(None, "room");
@@ -420,8 +482,8 @@ fn a_tool_start_into_a_full_cgroup_is_refused() {
         "with room, the tool runs in the agent's cgroup: status {room}, output {room_lines:?}"
     );
     drop(stdin);
-    let output = child.wait_with_output().expect("Box ends");
-    let text = stderr(&output);
+    child.wait().expect("Box ends");
+    let text = errors.join().expect("read Box's stderr");
     assert!(
         text.contains("warning[B1005]")
             && text.contains("Box refused a tool or MCP server start there 1 time"),
@@ -720,7 +782,9 @@ fn a_launcher_limit_the_box_sets_no_cap_for_still_bounds_the_workload() {
     .into();
     let configured = unlimited("cap-launcher-carried");
     let inner = limited_run(&configured, "memory = \"1G\"\n", &["fork", "4096"]);
+    // Box's own process stays in the scope, so keep its threads well inside the 40.
     let output = launched(&launcher, &inner)
+        .env("TOKIO_WORKER_THREADS", "2")
         .stdin(Stdio::null())
         .output()
         .expect("run Box");
