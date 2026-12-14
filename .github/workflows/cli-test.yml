@@ -412,13 +412,13 @@ jobs:
             MacOSReleaseTests.test_installer_upgrade_selects_only_the_new_payload
 
       - name: Download unsigned package
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: macos-package
           path: ${{ runner.temp }}/distribution
 
       - name: Download package test and expected source inputs
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: macos-package-test
           path: ${{ runner.temp }}/package-test
