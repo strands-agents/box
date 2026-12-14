@@ -835,10 +835,14 @@ pub(crate) enum LauncherGap {
 
 impl LauncherGap {
     fn fix(self, knob: &str, uid: u32) -> String {
+        let lift = format!(
+            "`systemd-run --user --scope -p {} -- strands-box run ...`",
+            lifting_property(knob)
+        );
         match self {
             Self::Larger => format!(
                 "The box's own cap there is larger. Set {} at or below that limit, or start the \
-                 box in a cgroup without it",
+                 box in a scope without it, such as {lift}",
                 key_for(knob)
             ),
             Self::Undelegated => {
@@ -847,10 +851,21 @@ impl LauncherGap {
                     "The box sets no cap there, and `user@{uid}.service` does not delegate the \
                      `{controller}` controller, so the box's cgroup cannot carry the limit over. \
                      Ask the administrator to delegate `{controller}` to user sessions, or start \
-                     the box in a cgroup without that limit"
+                     the box in a scope without that limit, such as {lift}"
                 )
             }
         }
+    }
+}
+
+/// The systemd scope property that lifts the limit `knob` sets.
+fn lifting_property(knob: &str) -> &'static str {
+    match knob {
+        "pids.max" => "TasksMax=infinity",
+        "memory.high" => "MemoryHigh=infinity",
+        "memory.swap.max" => "MemorySwapMax=infinity",
+        "cpu.max" => "CPUQuota=",
+        _ => "MemoryMax=infinity",
     }
 }
 

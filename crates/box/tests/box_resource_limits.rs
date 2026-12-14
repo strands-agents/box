@@ -742,8 +742,13 @@ fn a_limit_on_the_launchers_own_cgroup_refuses_the_box() {
         );
         assert!(
             text.contains("error[B0124]")
+                && text.contains("would take the workload out of a launcher's limit")
                 && text.contains(&format!("sets `{knob}` to"))
-                && text.contains("own cap there is larger"),
+                && text.contains("own cap there is larger")
+                && text.contains(&format!(
+                    "systemd-run --user --scope -p {}=",
+                    property.split_once('=').map_or(property, |(name, _)| name)
+                )),
             "{name}: the refusal names the launcher's limit: {text}"
         );
         assert!(

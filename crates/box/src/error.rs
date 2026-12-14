@@ -133,10 +133,7 @@ impl Internal {
             ) => Code::B0115.into(),
             Self::Containment(_) => Code::B0108.into(),
             #[cfg(target_os = "linux")]
-            Self::ResourceLimits {
-                reason: crate::run::resource_limits::Unenforceable::LauncherLimit { .. },
-                ..
-            } => Code::B0124.into(),
+            Self::LauncherLimit { .. } => Code::B0124.into(),
             #[cfg(target_os = "linux")]
             Self::ResourceLimits { .. } => Code::B0123.into(),
             Self::Telemetry(_) => Code::T0103.into(),
@@ -313,6 +310,16 @@ pub(crate) enum Internal {
     #[cfg(target_os = "linux")]
     #[error("this host cannot enforce {keys}, so the box did not start: {reason}")]
     ResourceLimits {
+        keys: &'static str,
+        reason: crate::run::resource_limits::Unenforceable,
+    },
+
+    /// `[limits]` sets a cap that would take the workload out of a limit its launcher sets.
+    #[cfg(target_os = "linux")]
+    #[error(
+        "{keys} would take the workload out of a launcher's limit, so the box did not start: {reason}"
+    )]
+    LauncherLimit {
         keys: &'static str,
         reason: crate::run::resource_limits::Unenforceable,
     },

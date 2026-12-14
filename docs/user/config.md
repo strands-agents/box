@@ -325,7 +325,9 @@ limit and what the box does with it:
   that caps only memory or CPU keeps that process limit.
 - When the box's own cap is larger, it refuses to start with `error[B0124]`, which names the cgroup
   and its limit. It refuses too when it would carry a limit over but `user@<uid>.service` doesn't
-  delegate that controller.
+  delegate that controller. To keep a cap above the launcher's limit, lift that limit on the scope,
+  for example `systemd-run --user --scope -p TasksMax=infinity -- strands-box run --config box.toml`
+  for `limits.processes` (`MemoryMax=infinity` for `limits.memory`, `CPUQuota=` for `limits.cpu`).
 
 Box checks `memory.max`, `memory.high`, `memory.swap.max`, `pids.max`, and `cpu.max` there. A
 launcher's CPU pinning (`AllowedCPUs=`, `cpuset.cpus`) and I/O

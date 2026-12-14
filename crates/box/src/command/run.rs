@@ -423,9 +423,12 @@ pub(crate) async fn execute(
     if let Some(limits) = locked.record.limits.resources() {
         let cgroup =
             crate::run::resource_limits::WorkloadCgroup::create(limits).map_err(|reason| {
-                crate::error::Internal::ResourceLimits {
-                    keys: limits.keys(),
-                    reason,
+                let keys = limits.keys();
+                match reason {
+                    crate::run::resource_limits::Unenforceable::LauncherLimit { .. } => {
+                        crate::error::Internal::LauncherLimit { keys, reason }
+                    }
+                    reason => crate::error::Internal::ResourceLimits { keys, reason },
                 }
             })?;
         ::diagnostics::diag!(B0216, "{}", cgroup.disclosure());
