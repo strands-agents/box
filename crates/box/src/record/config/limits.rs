@@ -190,6 +190,9 @@ pub enum ResourceLimitRefusal {
 
 /// Check workload cap values as `[limits]` reads them, whatever this platform can enforce. Each value
 /// is TOML text, such as `64`, `"8G"`, or `0.5`.
+///
+/// Text keeps `toml` types out of the public API. The cost is that the check parses
+/// `{key} = {value}` and refuses a value that adds a second key, such as `1\nprocesses = 0`.
 pub(crate) fn check_resource_limits(
     values: &[(ResourceLimit, &str)],
 ) -> Result<(), ResourceLimitRefusal> {

@@ -2559,7 +2559,7 @@ impl Launch {
             eprintln!("box: skipped tool {tool}: {why}");
         }
         if let Some(line) = self.limits_dropped() {
-            eprintln!("box: ignored {line}");
+            eprintln!("box: warning: ignored {line}");
         }
         for (server, why) in self.mcp_unstarted() {
             eprintln!("box: no permit to start MCP server {server}: {why}");

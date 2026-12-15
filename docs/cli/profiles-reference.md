@@ -97,8 +97,9 @@ shows an example.
 Box checks each value as Box Core reads it, and a refusal names the profile's key, such as
 `` `limits.workload.memory` must be a positive number of bytes ``. Only Linux can cap a whole process
 tree, so on macOS `box run` and `box profile show` leave the caps out and say
-`ignored [limits] workload.memory: only Linux caps a box's processes, memory, and CPU`. A profile
-with caps runs on both.
+`ignored [limits] workload.memory: only Linux caps a box's processes, memory, and CPU`, which
+`box run` prints as a warning. A profile with caps runs on both, and nothing caps the agent on
+macOS.
 
 On Linux, Box Core sets the caps on a cgroup when the box starts, and its messages name its own
 keys:

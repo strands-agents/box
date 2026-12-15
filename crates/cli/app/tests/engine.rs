@@ -5938,7 +5938,7 @@ fn a_capped_profile_runs_on_macos_and_says_the_caps_are_ignored() {
     succeeded(&output);
     assert_eq!(stdout(&output), "ran\n");
     assert!(
-        stderr(&output).contains(&format!("box: {CAPS_IGNORED}\n")),
+        stderr(&output).contains(&format!("box: warning: {CAPS_IGNORED}\n")),
         "{}",
         stderr(&output)
     );
