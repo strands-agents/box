@@ -1541,3 +1541,48 @@ fn continuation_lifecycle_releases_a_policy_denied_retry() {
         program.stop_and_wait().await.unwrap();
     }));
 }
+
+/// A request the client cancelled gets no stopped-server answer when its server stops.
+#[test]
+fn modern_cancelled_request_is_not_answered_when_its_server_stops() {
+    let (runtime, local) = local_runtime();
+    runtime.block_on(local.run_until(async {
+        let fixture = fixture(PERMIT_ALL_MCP);
+        let log = tempfile::NamedTempFile::new().expect("frame log");
+        let mut command = modern_server(log.path());
+        command[2] = command[2].replace(
+            "case \"$frame\" in",
+            "case \"$frame\" in\n  *'\"method\":\"tools/call\"'*'\"value\":\"wait\"'*) continue ;;\n  *'\"method\":\"tools/call\"'*'\"value\":\"stop\"'*) exit 9 ;;",
+        );
+        let (mut program, mut output) = exchange(command, &fixture).await;
+        send(&program, modern_request(1, "tools/list", json!({}))).await;
+        assert!(next_output(&mut output).await["result"]["tools"].is_array());
+        let wait = modern_request(
+            2,
+            "tools/call",
+            json!({"name": "Search", "arguments": {"value": "wait"}}),
+        );
+        let cancel = json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 2}});
+        let stop = modern_request(
+            3,
+            "tools/call",
+            json!({"name": "Search", "arguments": {"value": "stop"}}),
+        );
+        program
+            .input(format!("{wait}\n{cancel}\n{stop}\n").into_bytes())
+            .await
+            .unwrap();
+
+        let result = tokio::time::timeout(TEST_WAIT_TIMEOUT, program.join())
+            .await
+            .expect("the exchange ends after its server stops");
+        assert!(is_server_stop(&result.expect_err("the exchange fails")));
+        let frames = remaining_outputs(&mut output);
+        let stopped: Vec<_> = frames
+            .iter()
+            .filter(|frame| frame["error"]["code"] == SERVER_STOPPED_CODE)
+            .map(|frame| frame["id"].clone())
+            .collect();
+        assert_eq!(stopped, [json!(3)], "a cancelled request stays unanswered: {frames:?}");
+    }));
+}

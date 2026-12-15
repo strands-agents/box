@@ -315,7 +315,7 @@ A `when temporal { … }` clause reads recorded events. The box records three ev
 | `A::error` | The operation did not happen | `requestId` and the `input` fields |
 
 `requestId` is a nonempty string that identifies one policy request within this box's history.
-Its recorded response or error carries the same identifier. Separate requests receive separate identifiers, even when their inputs are identical.
+Its recorded response or error carries the same identifier. A Shell write that writes a file records two responses under one identifier, `descriptor_issued` when it opens and how it ended when it closes, so a pairing on `requestId` matches it twice. Separate requests receive separate identifiers, even when their inputs are identical.
 Bind the same variable to `requestId` in two predicates to require events from the same request.
 Treat the identifier's spelling as opaque.
 Older events that lack this field remain in history, but cannot match a predicate that requires it.
@@ -346,8 +346,17 @@ What each caller records as a response:
 | `mcp:call` | For `tools/call`, `prompts/get`, and `resources/read`: when the call completes or ends indeterminately over stdio, or when the upstream response completes, fails, or reaches its deadline over HTTP | none |
 | A per-tool action, `<server>::Action::"<tool>"` | Beside each `mcp:call::response` for a `tools/call` that the per-tool action decided and allowed. Its `input` is the call's arguments, as its `::request` recorded them | `reply`, a string: `result`, `tool_error`, or `protocol_error` for the server's answer; `cancelled`; or `indeterminate` when the connection ended, when the reply only accepted an MCP task or asked for input (`resultType` other than `complete`), or when Box couldn't read an http reply in full (over 16 MiB, compressed, or cut off). `structured`, when the tool declares an `outputSchema` and the reply is a `result`: the reply's `structuredContent`, keeping only the fields the `outputSchema` declares, converted like `input`. An optional field that doesn't match its declared type is left out. Box records no `structured` when a required field doesn't match |
 
-In the Shell, a content write (a redirect, `tee`, or `cp`) records `descriptor_issued` when it
-opens the file, and nothing when it finishes. A time change from `touch` records `completed`.
+In the Shell, a write (a redirect, `tee`, or `cp`) records `descriptor_issued` when it opens its
+file, so a rule about a write to a path sees it before the write ends. When the file closes, the
+write records a second response: `completed` when every byte landed, or `indeterminate` when the
+write failed partway. A rule that counts content writes names
+`output.result: Box::FsResponseResult::"completed"`, so it counts each write once. Any `>`
+redirect onto a file records `completed`, even when it writes no bytes; a write to a device such as
+`/dev/null` records only its `descriptor_issued`. An append that writes nothing, such as
+the open by which `touch` creates a file, records only its `descriptor_issued`, and so does an open
+to read. A read-write open (`<>`) of a file outside every
+host folder records `descriptor_issued` too, and nothing when it closes. A time change from
+`touch` records `completed`.
 In Python, `open()` in a mode that writes or appends records `descriptor_issued` too, and `"w"`
 empties the file at that point. Each write on the handle then records `completed`.
 
