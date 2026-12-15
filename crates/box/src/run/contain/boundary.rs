@@ -1941,6 +1941,41 @@ pub(crate) mod environment {
 mod tests {
     use super::*;
 
+    /// **A `[protected] grants` folder admits a tool's or a server's own write grant, never the
+    /// agent's**: `judge_lists` takes the table's `RuntimeReach`, so the agent's grant there gets
+    /// the `[protected]` refusal and a server's is judged as usual.
+    #[test]
+    fn a_grants_folder_admits_a_servers_write_grant_and_refuses_the_agents() {
+        let operator = tempfile::tempdir().expect("an operator home");
+        let home = operator.path().canonicalize().expect("a canonical home");
+        let trusted = home.join("trusted");
+        let cache = trusted.join("mcp-cache");
+        std::fs::create_dir_all(&cache).expect("a cache in a protected folder");
+        let quoted = toml::Value::String(cache.display().to_string()).to_string();
+        let spec: ProcessSpec = toml::from_str(&format!(
+            "command = [\"/bin/bash\"]\n[filesystem]\nread = [{quoted}]\nwrite = [{quoted}]\n"
+        ))
+        .expect("a table that writes the cache");
+        let tables = ProcessTables {
+            tables: Vec::new(),
+            policy: None,
+            declares_stdio_mcp: false,
+            source_paths: Vec::new(),
+            protected: crate::record::config::protected::Protected {
+                paths: vec![trusted.clone()],
+                except: Vec::new(),
+                grants: vec![cache.clone()],
+            },
+        };
+        crate::test_support::with_operator_home(&home, || {
+            judge_lists(&spec, "[mcp.server]", RuntimeReach::Leaf, &tables, &[])
+                .expect("a server's own grant reaches its cache");
+            let refusal = judge_lists(&spec, "[agent]", RuntimeReach::Agent, &tables, &[])
+                .expect_err("the agent's grant is refused");
+            assert!(refusal.to_string().contains("[protected]"), "{refusal}");
+        });
+    }
+
     use crate::record::config::RECORD_VERSION;
     use crate::record::config::mcp::McpServer;
     use crate::record::config::process::{ContainedMcp, Filesystem};
