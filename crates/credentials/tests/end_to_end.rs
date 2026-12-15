@@ -1183,7 +1183,7 @@ fn a_basic_auth_env_route_keeps_part_of_a_password_that_overlaps_an_echoed_pair(
 }
 
 /// Known limit, not a goal: each form is scanned over the previous pass's output, so a password
-/// that is part of the marker text is replaced inside the marker an earlier pass wrote.
+/// that matches text overlapping a marker an earlier pass wrote is replaced there.
 #[test]
 fn a_basic_auth_env_route_rewrites_a_marker_that_holds_the_password() {
     // The pair pass writes `[REDACTED]`, and the password pass then replaces the `RED` inside it.
@@ -1194,6 +1194,15 @@ fn a_basic_auth_env_route_rewrites_a_marker_that_holds_the_password() {
         "fake-user:RED",
     );
     assert_eq!(scrubbed, ["echo [[REDACTED]ACTED] end"; 4]);
+
+    // The password pass also matches the marker's `]` together with the `x1` after it.
+    let scrubbed = scrubbed_echo(
+        "E2E_BASIC_ECHO_MARKER_EDGE",
+        "fake-user:]x1",
+        InjectMode::basic_auth(),
+        "fake-user:]x1x1",
+    );
+    assert_eq!(scrubbed, ["echo [REDACTED[REDACTED] end"; 4]);
 }
 
 /// A box-owned `basic_auth` route redacts the password an upstream echoes without its user name.
