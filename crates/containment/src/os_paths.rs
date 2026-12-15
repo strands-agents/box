@@ -475,6 +475,31 @@ mod tests {
         }
     }
 
+    /// **A file cell is kept only where a file is there to read**: a regular file, or a link that
+    /// leads to one in whichever directory. A missing path, a dangling link, and a directory at the
+    /// name are dropped.
+    #[test]
+    fn a_file_cell_is_kept_only_where_a_file_is_there() {
+        let directory = tempfile::tempdir().expect("a directory");
+        let elsewhere = tempfile::tempdir().expect("another directory");
+        let at = |name: &str| directory.path().join(name);
+        std::fs::write(at("file"), b"contents").expect("a file");
+        std::fs::write(elsewhere.path().join("target"), b"contents").expect("a link target");
+        std::os::unix::fs::symlink(elsewhere.path().join("target"), at("link")).expect("a link");
+        std::os::unix::fs::symlink(at("gone"), at("dangling")).expect("a dangling link");
+        std::fs::create_dir(at("folder")).expect("a folder");
+
+        let stated = ["missing", "dangling", "folder", "file", "link"]
+            .map(|name| (at(name), Operation::Read, Scope::File));
+        assert_eq!(
+            present(stated.to_vec()),
+            vec![
+                (at("file"), Operation::Read, Scope::File),
+                (at("link"), Operation::Read, Scope::File),
+            ]
+        );
+    }
+
     /// Neither runtime set reaches the active developer directory.
     #[cfg(target_os = "macos")]
     #[test]

@@ -3236,6 +3236,60 @@ mod tests {
         }
     }
 
+    /// **Only a native-egress leaf reads the host's resolver files (Linux).** The agent and a
+    /// gateway leaf get none of the three, and an operator's own entry replaces Core's cell.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_a_native_egress_leaf_reads_the_resolver_files() {
+        let fixture = Fixture::new();
+        let spec = fixture.spec();
+        let reads = |boundary: &Boundary, identity: &Path| {
+            cells(boundary)
+                .into_iter()
+                .filter(|(path, operation, scope)| {
+                    path == identity && *operation == Operation::Read && *scope == Scope::File
+                })
+                .count()
+        };
+        let agent =
+            fixture.translate_full(&spec, "[agent]", RuntimeReach::Agent, EgressMode::Native);
+        let gateway =
+            fixture.translate_full(&spec, "[tool.gh]", RuntimeReach::Leaf, EgressMode::Gateway);
+        let native =
+            fixture.translate_full(&spec, "[tool.gh]", RuntimeReach::Leaf, EgressMode::Native);
+        for file in ["/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf"] {
+            let Some(identity) = Path::new(file)
+                .canonicalize()
+                .ok()
+                .filter(|path| path.is_file())
+            else {
+                println!("skipping: this host has no {file}");
+                continue;
+            };
+            assert_eq!(reads(&agent, &identity), 0, "the agent reads no {file}");
+            assert_eq!(
+                reads(&gateway, &identity),
+                0,
+                "a gateway leaf reads no {file}"
+            );
+            assert_eq!(reads(&native, &identity), 1, "a native leaf reads {file}");
+
+            let mut stated = fixture.spec();
+            stated.filesystem.read_file.push(PathBuf::from(file));
+            let translated = fixture.translate_full(
+                &stated,
+                "[tool.gh]",
+                RuntimeReach::Leaf,
+                EgressMode::Native,
+            );
+            assert_eq!(
+                reads(&translated, &identity),
+                1,
+                "the operator's entry for {file} is the only cell"
+            );
+        }
+    }
+
     /// **A native-egress launch translates to `Network::AllowAll` (macOS render).** `EgressMode::Native`
     /// renders outbound to any IP host and no pathless outbound allow; the default
     /// `EgressMode::Gateway` renders neither — its egress is the localhost proxy connect. This
