@@ -8,7 +8,7 @@ import re
 
 
 # Keep this text aligned with crates/credentials/tests/end_to_end.rs.
-MISSING_DAEMON = "no credsd daemon at /run/credsd/credsd.sock"
+MISSING_DAEMON = "CREDSD_TEST_CREDENTIAL is absent"
 # Keep this text aligned with crates/credentials/tests/end_to_end.rs and
 # crates/box/tests/box_credentials.rs, whose live token tests each print it once.
 MISSING_TOKEN_FIXTURE = (
