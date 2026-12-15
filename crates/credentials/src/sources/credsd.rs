@@ -1055,8 +1055,10 @@ mod tests {
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn the_linux_user_socket_sits_beneath_xdg_data_home() {
-        let path = linux_user_socket(linux_variables(Some("/data"), Some("/home/example")));
-        assert_eq!(path, Some(PathBuf::from("/data/credsd/credsd.sock")));
+        for home in [Some("/home/example"), None, Some(""), Some("home")] {
+            let path = linux_user_socket(linux_variables(Some("/data"), home));
+            assert_eq!(path, Some(PathBuf::from("/data/credsd/credsd.sock")));
+        }
     }
 
     /// On Linux an absent, empty, or relative `XDG_DATA_HOME` puts the user socket beneath
@@ -1089,13 +1091,15 @@ mod tests {
     }
 
     /// On Linux the default read from the process environment is the user socket only when a
-    /// socket exists there, and the system socket for a missing path or a regular file.
+    /// socket exists there, and the system socket for a missing path or a regular file, while
+    /// `CREDSD_SOCKET` wins over a present user socket.
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn the_linux_default_dials_the_user_socket_only_when_a_socket_exists_there() {
         static COUNTER: AtomicU32 = AtomicU32::new(0);
         let _guard = crate::sources::test_env::lock_env();
-        let _restore = crate::sources::test_env::EnvRestore::capture(&["XDG_DATA_HOME"]);
+        let _restore =
+            crate::sources::test_env::EnvRestore::capture(&["XDG_DATA_HOME", "CREDSD_SOCKET"]);
         let nonce = COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("cd-{}-{nonce}", std::process::id()));
         let socket = dir.join("credsd/credsd.sock");
@@ -1109,6 +1113,9 @@ mod tests {
         std::fs::remove_file(&socket).expect("remove the regular file");
         let listener = UnixListener::bind(&socket).expect("bind a socket");
         let bound = default_socket();
+        // SAFETY: `_guard` holds `ENV_LOCK` and `_restore` restores the value on drop.
+        unsafe { std::env::set_var("CREDSD_SOCKET", "/elsewhere/credsd.sock") };
+        let named = resolve_credsd_socket(None);
 
         drop(listener);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1116,6 +1123,10 @@ mod tests {
         assert_eq!(missing.expect("the platform default"), system);
         assert_eq!(regular.expect("the platform default"), system);
         assert_eq!(bound.expect("the platform default"), socket);
+        assert_eq!(
+            named.expect("the named socket"),
+            PathBuf::from("/elsewhere/credsd.sock")
+        );
     }
 
     /// On macOS a present per-user socket wins, resolving beneath `HOME`.
@@ -1149,14 +1160,21 @@ mod tests {
         }
     }
 
-    /// The probe recognises a bound socket, and rejects a regular file and a missing path,
-    /// so a stray file at the user path cannot be mistaken for a live user install.
+    /// The probe recognises a bound socket and a symlink to one, and rejects a regular file and a
+    /// missing path, so a stray file at the user path cannot be mistaken for a live user install.
     #[test]
     fn path_is_socket_recognises_only_a_bound_socket() {
         let socket = socket_path();
         let _ = std::fs::remove_file(&socket);
         let listener = UnixListener::bind(&socket).expect("bind a socket");
         assert!(path_is_socket(&socket), "a bound socket is a socket");
+        let link = socket_path().with_extension("link");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&socket, &link).expect("link to the socket");
+        assert!(
+            path_is_socket(&link),
+            "a symlink to a bound socket is a socket"
+        );
 
         let regular = socket_path().with_extension("file");
         std::fs::write(&regular, b"not a socket").expect("write a regular file");
@@ -1167,6 +1185,7 @@ mod tests {
 
         drop(listener);
         let _ = std::fs::remove_file(&socket);
+        let _ = std::fs::remove_file(&link);
         let _ = std::fs::remove_file(&regular);
     }
 
