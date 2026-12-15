@@ -10,7 +10,10 @@ the agent a credential for a service. For how the gateway decides and forwards e
 
 A tool or local MCP server with `network.contain_egress = false` can connect directly, outside
 gateway policy. On Linux, this includes IPv4 access to reachable private networks, loopback
-services, and instance metadata endpoints. See [server network settings](./mcp.md#network).
+services, and instance metadata endpoints. On Linux, the program also reads the host's
+`/etc/resolv.conf`, `/etc/hosts`, and `/etc/nsswitch.conf`, each when the host has it, and the
+startup report lists them with its runtime minimum. See [server network
+settings](./mcp.md#network).
 
 Such a program connects as it would on the host. Box sets no proxy variable and no CA file for it,
 so it uses its own defaults and verifies the real server's certificate. Its table's `env` may set

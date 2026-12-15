@@ -8,6 +8,7 @@
 //! | [`os_runtime_cells`] | what any process needs to load and run, which is the agent set |
 //! | [`os_leaf_cells`] | what leaf containment needs in addition, which is the leaf set |
 //! | [`os_minimum_cells`] | both, which is what leaf containment reaches
+//! | [`os_native_egress_cells`] | what a leaf with native egress reads in addition, which is the native-egress set |
 //! | [`forbidden_paths`] | every path no grant may reach, for every backend |
 
 use std::path::{Path, PathBuf};
@@ -58,7 +59,7 @@ impl Set {
     }
 }
 
-/// The two sets this operating system states, each named for the process that receives it.
+/// The three sets this operating system states, each named for the process that receives it.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OsPaths {
@@ -68,6 +69,8 @@ struct OsPaths {
     agent: Set,
     /// What leaf containment receives in addition to agent containment, never instead of it.
     leaf: Set,
+    /// What a leaf with native egress reads in addition to leaf containment.
+    native_egress: Set,
 }
 
 #[cfg(target_os = "macos")]
@@ -100,6 +103,11 @@ pub fn os_minimum_cells() -> Vec<(PathBuf, Operation, Scope)> {
     let mut cells = os_runtime_cells();
     cells.extend(os_leaf_cells());
     one_per_identity(cells)
+}
+
+/// What a leaf with native egress additionally reads.
+pub fn os_native_egress_cells() -> Vec<(PathBuf, Operation, Scope)> {
+    present(os_paths().native_egress.cells())
 }
 
 /// The cells this host actually has, one per identity.
@@ -387,23 +395,44 @@ mod tests {
                 .collect::<Vec<_>>(),
             "the leaf set changed"
         );
+        #[cfg(target_os = "macos")]
+        let native_egress: Vec<(&str, Operation, Scope)> = Vec::new();
+        #[cfg(not(target_os = "macos"))]
+        let native_egress = vec![
+            ("/etc/resolv.conf", Operation::Read, Scope::File),
+            ("/etc/hosts", Operation::Read, Scope::File),
+            ("/etc/nsswitch.conf", Operation::Read, Scope::File),
+        ];
+        assert_eq!(
+            os_paths().native_egress.cells(),
+            native_egress
+                .into_iter()
+                .map(|(path, operation, scope)| (PathBuf::from(path), operation, scope))
+                .collect::<Vec<_>>(),
+            "the native-egress set changed"
+        );
     }
 
-    /// **The two sets are disjoint**, so the union is each stated once and no path is in both sets.
+    /// **The three sets are disjoint**, so a union states each cell once and no path is in two sets.
     #[test]
-    fn no_path_is_in_both_sets() {
-        for (path, operation, scope) in os_paths().agent.cells() {
-            assert!(
-                !os_paths()
-                    .leaf
-                    .cells()
-                    .iter()
-                    .any(|(other, other_operation, other_scope)| other == &path
-                        && *other_operation == operation
-                        && *other_scope == scope),
-                "{} at {operation:?}/{scope:?} is in both sets",
-                path.display()
-            );
+    fn no_path_is_in_two_sets() {
+        let sets = [
+            os_paths().agent.cells(),
+            os_paths().leaf.cells(),
+            os_paths().native_egress.cells(),
+        ];
+        for (index, set) in sets.iter().enumerate() {
+            for (path, operation, scope) in set {
+                assert!(
+                    !sets[index + 1..].iter().flatten().any(
+                        |(other, other_operation, other_scope)| other == path
+                            && other_operation == operation
+                            && other_scope == scope
+                    ),
+                    "{} at {operation:?}/{scope:?} is in two sets",
+                    path.display()
+                );
+            }
         }
     }
 
@@ -423,7 +452,7 @@ mod tests {
             "cells",
         ] {
             let text = format!(
-                r#"{{"description":"a","agent":{{"description":"b","{absent}":["/dev/null"]}},"leaf":{{"description":"c"}}}}"#
+                r#"{{"description":"a","agent":{{"description":"b","{absent}":["/dev/null"]}},"leaf":{{"description":"c"}},"native_egress":{{"description":"d"}}}}"#
             );
             assert!(
                 serde_json::from_str::<OsPaths>(&text).is_err(),
@@ -432,7 +461,7 @@ mod tests {
         }
         // The control: the same shape with a list the schema does hold parses, so the cases above
         // fail on the name rather than on the surrounding text.
-        let text = r#"{"description":"a","agent":{"description":"b","read_file":["/dev/null"]},"leaf":{"description":"c"}}"#;
+        let text = r#"{"description":"a","agent":{"description":"b","read_file":["/dev/null"]},"leaf":{"description":"c"},"native_egress":{"description":"d"}}"#;
         let parsed: OsPaths = serde_json::from_str(text).expect("a stated list parses");
         assert_eq!(
             parsed.agent.cells(),
@@ -443,7 +472,11 @@ mod tests {
     /// Only the null device is written, which is the one claim the schema cannot carry by itself.
     #[test]
     fn only_the_null_device_is_written() {
-        for (name, set) in [("agent", &os_paths().agent), ("leaf", &os_paths().leaf)] {
+        for (name, set) in [
+            ("agent", &os_paths().agent),
+            ("leaf", &os_paths().leaf),
+            ("native_egress", &os_paths().native_egress),
+        ] {
             assert!(
                 set.write_file.iter().all(|path| path == "/dev/null"),
                 "{name} writes more than the null device: {:?}",
@@ -455,7 +488,8 @@ mod tests {
     /// Every cell the host reports exists, in the kind its scope names, and once per identity.
     #[test]
     fn every_reported_cell_exists_in_the_kind_its_scope_names() {
-        let reported = os_minimum_cells();
+        let mut reported = os_minimum_cells();
+        reported.extend(os_native_egress_cells());
         assert!(
             reported
                 .iter()

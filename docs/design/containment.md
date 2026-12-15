@@ -212,8 +212,14 @@ agent set contains the null device, time zone data, and system libraries. The to
 what a compiler or version control tool reads, such as locale data, linker caches, and the
 certificate authority bundle. The agent gets only the agent set, and a tool or a local MCP server
 gets both. See [the runtime minimum is two
-sets](decisions.md#the-runtime-minimum-is-two-sets-and-the-agent-takes-the-smaller-one). A path the
-surrounding OS does not have is left out. Each platform's paths are listed in
+sets](decisions.md#the-runtime-minimum-is-two-sets-and-the-agent-takes-the-smaller-one). On Linux,
+a tool or a local MCP server with `contain_egress = false` also reads `/etc/resolv.conf`,
+`/etc/hosts`, and `/etc/nsswitch.conf`, the files the C library reads to resolve a host name. That
+process connects from the surrounding OS's network namespace, so the C library finds the same name
+servers and host names as a process outside the box. A process that uses the gateway gets none of
+the three, because the gateway resolves names for it. On macOS, the same process asks the system
+resolver through the `mDNSResponder` socket. A path the surrounding OS does not have is left out.
+Each platform's paths are listed in
 [`os-paths.macos.json`](../../crates/containment/src/containment-data/os-paths.macos.json) and
 [`os-paths.linux.json`](../../crates/containment/src/containment-data/os-paths.linux.json).
 

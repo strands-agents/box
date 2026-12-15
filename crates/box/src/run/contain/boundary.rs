@@ -505,14 +505,16 @@ impl Boundary {
             EgressMode::Gateway => vec![attachment.proxy_port, attachment.telemetry_port],
         };
         // Native egress bypasses the gateway (AllowAll); the default routes through it (Localhost on
-        // the proxy port). Filesystem containment is unchanged either way.
+        // the proxy port). Filesystem containment is unchanged either way, except for the resolver
+        // files a native-egress leaf reads, added with the runtime minimum below.
         let network = match launch.egress {
             // `contain_egress = false` is an operator trust grant for a named server: run it with the
             // host's network rather than the box's gateway. macOS renders `AllowAll` as
             // outbound to any IP host and the system resolver; the Linux namespace backend joins the host network namespace
             // (no private netns for this leaf), so the server reaches whatever the host can — the
             // public internet, the VPC, and the host's own services. Every other containment axis
-            // (filesystem, PID, user, IPC, seccomp) is unchanged, so the grant is network-only.
+            // (PID, user, IPC, seccomp) is unchanged, and the filesystem view gains only the host's
+            // resolver files.
             EgressMode::Native => Network::AllowAll,
             EgressMode::Gateway => Network::Localhost {
                 connect: served_ports.clone(),
@@ -654,7 +656,13 @@ impl Boundary {
         let mut minimum: Vec<MinimumCell> = Vec::new();
         // By identity, because a minimum cell can name a link, such as `/tmp`.
         let mut minimum_covers_workspace = false;
-        for cell in launch.runtime_reach.cells() {
+        let mut cells = launch.runtime_reach.cells();
+        // A native-egress leaf looks names up as a process on the host does, so it also reads the
+        // host's resolver files. The set is empty on macOS, where the profile allows the resolver.
+        if launch.runtime_reach == RuntimeReach::Leaf && launch.egress == EgressMode::Native {
+            cells.extend(runtime_minimum::native_egress_cells());
+        }
+        for cell in cells {
             let resolved = cell
                 .path
                 .canonicalize()
