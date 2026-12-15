@@ -61,7 +61,7 @@ impl ResponseRedactor {
     /// Consume a body chunk and return safe bytes, with allocation bounded by the chunk and credential sizes.
     pub fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
         let needle = self.secret.as_bytes();
-        let mut output = Vec::with_capacity(self.pending.len() + chunk.len());
+        let mut output = Vec::with_capacity(self.pending.len() + self.matched + chunk.len());
         output.extend_from_slice(&self.pending);
         self.pending.clear();
         for &byte in chunk {
@@ -86,7 +86,8 @@ impl ResponseRedactor {
         self.pending.extend_from_slice(&output[ready..]);
         output.truncate(ready);
         match &mut self.next {
-            // A later form can still sit in this output, so wipe the copy once it is scanned.
+            // A later form can still sit in this output, so the copy is wiped when dropped. Best effort:
+            // a form shorter than the marker can grow `output` and release an unwiped allocation.
             Some(next) => next.push(&Zeroizing::new(output)),
             None => output,
         }
@@ -322,6 +323,17 @@ mod tests {
         }
         emitted += redactor.finish().len();
         assert_eq!(emitted, chunk.len() * 256);
+    }
+
+    /// A prefix held from an earlier chunk is released into the buffer `push` already sized for it.
+    #[test]
+    fn a_released_prefix_does_not_grow_the_output_buffer() {
+        let mut redactor = ResponseRedactor::new(&secret("private-value"), &bearer());
+        assert!(redactor.push(b"private-valu").is_empty());
+        // The mismatch releases the twelve held bytes beside the one-byte chunk.
+        let released = redactor.push(b"X");
+        assert_eq!(released, b"p");
+        assert!(released.capacity() <= 12 + 1);
     }
 
     #[test]
