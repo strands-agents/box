@@ -5108,7 +5108,7 @@ dependencies = [
 [[package]]
 name = "strands-shell"
 version = "0.0.0"
-source = "git+https://github.com/strands-agents/shell?rev=754a534e49f54c9a02e76331280a10fd545fa2c3#754a534e49f54c9a02e76331280a10fd545fa2c3"
+source = "git+https://github.com/strands-agents/shell?rev=80cc57d5ae3160c0e1c3f26193f9e6719cafc63d#80cc57d5ae3160c0e1c3f26193f9e6719cafc63d"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -5134,7 +5134,7 @@ dependencies = [
 [[package]]
 name = "strands-shell-macros"
 version = "0.1.0"
-source = "git+https://github.com/strands-agents/shell?rev=754a534e49f54c9a02e76331280a10fd545fa2c3#754a534e49f54c9a02e76331280a10fd545fa2c3"
+source = "git+https://github.com/strands-agents/shell?rev=80cc57d5ae3160c0e1c3f26193f9e6719cafc63d#80cc57d5ae3160c0e1c3f26193f9e6719cafc63d"
 dependencies = [
  "proc-macro2",
  "quote",

@@ -157,6 +157,17 @@ fn a_hash_guard_keeps_the_declared_tool() {
     );
 }
 
+/// The `command -v` guard finds a declared tool and prints nothing, because its `>/dev/null` holds.
+#[test]
+fn a_silenced_command_v_guard_finds_a_declared_tool() {
+    let dir = tempfile::tempdir().expect("dir");
+    let file = tool_file(dir.path());
+    let guard = "if command -v rg >/dev/null 2>&1; then echo HAVE; else echo MISSING; fi";
+    let (out, _) = run(&file, &[guard]).remove(0);
+    assert_eq!(out.status, 0, "{}", out.stderr);
+    assert_eq!((out.stdout.as_str(), out.stderr.as_str()), ("HAVE\n", ""));
+}
+
 /// A declared name runs its file ahead of a file of that name on the Shell's `PATH`, and the Shell
 /// neither looks for nor decides the `PATH` file.
 #[test]

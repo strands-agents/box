@@ -1944,6 +1944,31 @@ fn an_alias_run_from_a_subfolder_runs_in_that_subfolder() {
     );
 }
 
+/// **An alias run from a subfolder exports `OLDPWD`, as `cd` does,** so a program the call runs
+/// sees the folder the call left as well as the one it started in.
+#[test]
+fn an_alias_run_from_a_subfolder_exports_its_folder() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let box_ = box_with_a_sub_folder(PERMISSIVE_POLICY, "alias-exports-folder");
+    let workspace = box_.workspace().display().to_string();
+    let sub = box_.workspace().join("sub").display().to_string();
+
+    let output = box_.bash("cd sub || exit 9\nzsh -c env");
+
+    let out = stdout(&output);
+    let lines: Vec<&str> = out.lines().collect();
+    assert!(
+        lines.contains(&format!("PWD={sub}").as_str()),
+        "the call must export the folder it starts in: {output:?}"
+    );
+    assert!(
+        lines.contains(&format!("OLDPWD={workspace}").as_str()),
+        "the call must export the folder it left: {output:?}"
+    );
+}
+
 /// **A folder the policy refuses fails the call, and the command runs nowhere.** The folder meets
 /// the same `fs:read` `change_dir` decision a typed `cd` gets.
 #[test]
