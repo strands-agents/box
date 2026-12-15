@@ -92,7 +92,13 @@ impl ApprovedReach {
             .tables
             .iter()
             .map(|table| {
-                let mut reach = judge_lists(&table.spec, &table.name, &judged, protected_sources)?;
+                let mut reach = judge_lists(
+                    &table.spec,
+                    &table.name,
+                    table.runtime_reach,
+                    &judged,
+                    protected_sources,
+                )?;
                 commands.validate_reach(&table.name, &reach)?;
                 installation.validate_reach(&table.name, &reach)?;
                 let receiving = super::mounts::prepare(
@@ -148,16 +154,24 @@ impl ApprovedReach {
 fn judge_filesystem(
     spec: &ProcessSpec,
     table: &str,
+    runtime_reach: RuntimeReach,
     stored: &Record,
     protected_sources: &[AuthoritySource],
 ) -> Result<DirectReach, BoxError> {
-    judge_lists(spec, table, &stored.process_tables(), protected_sources)
+    judge_lists(
+        spec,
+        table,
+        runtime_reach,
+        &stored.process_tables(),
+        protected_sources,
+    )
 }
 
 /// The direct reach of one process table of the configuration whose tables are `tables`.
 pub(crate) fn judge_lists(
     spec: &ProcessSpec,
     table: &str,
+    runtime_reach: RuntimeReach,
     tables: &ProcessTables,
     protected_sources: &[AuthoritySource],
 ) -> Result<DirectReach, BoxError> {
@@ -188,6 +202,9 @@ pub(crate) fn judge_lists(
         authority_directories,
         upstream_trust: upstream_trust().to_vec(),
         protected: &tables.protected,
+        // The workload drives the agent itself, so only a tool's or a server's own write grant
+        // may reach a `[protected] grants` folder.
+        admits_grants: runtime_reach == RuntimeReach::Leaf,
         // Only when the box declares a server at all: the search path matters because
         // `broker/mcp` execs the declared name against the operator's own `PATH`, outside
         // containment, and every declared name is bare.
@@ -540,7 +557,13 @@ impl Boundary {
                 approved
             }
             None => {
-                judged = judge_filesystem(spec, table, stored, site.protected_sources)?;
+                judged = judge_filesystem(
+                    spec,
+                    table,
+                    launch.runtime_reach,
+                    stored,
+                    site.protected_sources,
+                )?;
                 &judged
             }
         };
@@ -5197,7 +5220,13 @@ write = ["/Users/example/box-demo/aws-tmp"]
         let mut hook_spec = example.spec(CONTRACT_RECORD_EDIT);
         if cfg!(target_os = "linux") {
             let error = crate::test_support::with_operator_home(fixture.operator.path(), || {
-                judge_filesystem(&hook_spec, "[tool.record-edit]", &fixture.record, &[])
+                judge_filesystem(
+                    &hook_spec,
+                    "[tool.record-edit]",
+                    RuntimeReach::Leaf,
+                    &fixture.record,
+                    &[],
+                )
             })
             .expect_err("the example requests unsupported write-only access");
             assert!(
