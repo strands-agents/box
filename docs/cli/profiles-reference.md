@@ -95,7 +95,7 @@ trusted process. [Cap the box's processes and memory](profiles.md#cap-the-boxs-p
 shows an example.
 
 Box checks each value as Box Core reads it, and a refusal names the profile's key, such as
-``limits.workload.memory` must be a positive number of bytes``. Only Linux can cap a whole process
+`` `limits.workload.memory` must be a positive number of bytes ``. Only Linux can cap a whole process
 tree, so on macOS `box run` and `box profile show` leave the caps out and say
 `ignored [limits] workload.memory: only Linux caps a box's processes, memory, and CPU`. A profile
 with caps runs on both.

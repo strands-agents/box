@@ -143,6 +143,7 @@ fn refuse_off_linux(limits: &Limits, linux: bool) -> Result<(), crate::error::Co
 /// One of the workload caps that `[limits]` sets: the agent, its tools, and its MCP servers
 /// together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ResourceLimit {
     /// `processes`: the most processes and threads at once.
     Processes,
@@ -179,6 +180,7 @@ impl ResourceLimit {
 
 /// Why `[limits]` would refuse a set of workload cap values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ResourceLimitRefusal {
     /// The value is not one the key takes; [`ResourceLimit::requirement`] says what it takes.
     Invalid(ResourceLimit),

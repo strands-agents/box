@@ -5878,3 +5878,67 @@ fn box_git_rewrites_github_ssh_remotes_to_https() {
         "https://github.com/owner/repo.git\nhttps://github.com/owner/repo.git\n"
     );
 }
+
+/// The `[limits] workload.*` caps of the profile behind the capped probe.
+const WORKLOAD_CAPS: &str = "\n[limits]\nworkload.processes = 64\nworkload.memory = \"256M\"\n";
+
+/// The `ignored` line for [`WORKLOAD_CAPS`] off Linux.
+const CAPS_IGNORED: &str = "ignored [limits] workload.processes, workload.memory: \
+                            only Linux caps a box's processes, memory, and CPU";
+
+/// **`box profile show` hands the caps to Box Core on Linux and says it leaves them out
+/// elsewhere**, in the text and the JSON.
+#[test]
+fn show_puts_the_workload_caps_in_box_toml_on_linux_and_says_ignored_elsewhere() {
+    let scene = Scene::new();
+    scene.profile("probe", &format!("{PROBE}{WORKLOAD_CAPS}"), PROBE_POLICY);
+    let show = |args: &[&str]| {
+        let output = scene
+            .process(Path::new(env!("CARGO_BIN_EXE_box")))
+            .args(["profile", "show"])
+            .args(args)
+            .current_dir(scene.workspace())
+            .output()
+            .expect("box runs");
+        succeeded(&output);
+        stdout(&output)
+    };
+    let full = show(&["--full", "probe"]);
+    let json: serde_json::Value =
+        serde_json::from_str(&show(&["--full", "--format", "json", "probe"])).expect("JSON");
+    let limits = &json["box_toml"]["limits"];
+    if cfg!(target_os = "linux") {
+        assert!(!full.contains("ignored [limits]"), "{full}");
+        assert!(full.contains("processes = 64\n"), "{full}");
+        assert!(full.contains("memory = \"256M\"\n"), "{full}");
+        assert_eq!(json["limits_ignored"], serde_json::Value::Null, "{json}");
+        assert_eq!(limits["processes"], 64, "{json}");
+        assert_eq!(limits["memory"], "256M", "{json}");
+    } else {
+        assert!(full.contains(&format!("  ! {CAPS_IGNORED}\n")), "{full}");
+        assert!(!full.contains("processes = 64"), "{full}");
+        assert_eq!(
+            json["limits_ignored"],
+            CAPS_IGNORED.strip_prefix("ignored ").unwrap(),
+            "{json}"
+        );
+        assert_eq!(limits["processes"], serde_json::Value::Null, "{json}");
+    }
+}
+
+/// **A capped profile still starts on macOS**: `box run` leaves the caps out, which Box Core would
+/// refuse there, and says so.
+#[test]
+#[cfg(target_os = "macos")]
+fn a_capped_profile_runs_on_macos_and_says_the_caps_are_ignored() {
+    let scene = Scene::new();
+    scene.profile("probe", &format!("{PROBE}{WORKLOAD_CAPS}"), PROBE_POLICY);
+    let output = scene.probe(&scene.workspace(), "echo ran");
+    succeeded(&output);
+    assert_eq!(stdout(&output), "ran\n");
+    assert!(
+        stderr(&output).contains(&format!("box: {CAPS_IGNORED}\n")),
+        "{}",
+        stderr(&output)
+    );
+}
