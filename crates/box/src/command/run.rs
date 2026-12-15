@@ -165,7 +165,7 @@ impl NativeSetup {
                     reason: format!("native filesystem setup failed: {source}"),
                 })?
                 .ok_or_else(|| crate::error::SuperviseError::Native {
-                    reason: "native filesystem interception requires CAP_BPF and CAP_PERFMON"
+                    reason: "native filesystem interception requires CAP_BPF and CAP_PERFMON, or CAP_SYS_ADMIN"
                         .to_string(),
                 })?,
         ))
@@ -1358,7 +1358,7 @@ mod tests {
                         };
                         assert_eq!(error.code(), expected_code.into());
                         let expected = if prepared_native {
-                            "native filesystem interception requires CAP_BPF and CAP_PERFMON"
+                            "native filesystem interception requires CAP_BPF and CAP_PERFMON, or CAP_SYS_ADMIN"
                         } else {
                             "native filesystem selection changed after capability preparation; restart with native filesystem policy already enabled"
                         };
