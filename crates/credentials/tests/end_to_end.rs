@@ -1182,6 +1182,52 @@ fn a_basic_auth_env_route_keeps_part_of_a_password_that_overlaps_an_echoed_pair(
     assert_eq!(scrubbed, ["echo abc[REDACTED] end"; 4]);
 }
 
+/// Known limit, not a goal: each form is scanned over the previous pass's output, so a password
+/// that matches text overlapping a marker an earlier pass wrote is replaced there.
+#[test]
+fn a_basic_auth_env_route_rewrites_a_marker_that_holds_the_password() {
+    // The pair pass writes `[REDACTED]`, and the password pass then replaces the `RED` inside it.
+    let scrubbed = scrubbed_echo(
+        "E2E_BASIC_ECHO_MARKER",
+        "fake-user:RED",
+        InjectMode::basic_auth(),
+        "fake-user:RED",
+    );
+    assert_eq!(scrubbed, ["echo [[REDACTED]ACTED] end"; 4]);
+
+    // The password pass also matches the marker's `]` together with the `x1` after it.
+    let scrubbed = scrubbed_echo(
+        "E2E_BASIC_ECHO_MARKER_EDGE",
+        "fake-user:]x1",
+        InjectMode::basic_auth(),
+        "fake-user:]x1x1",
+    );
+    assert_eq!(scrubbed, ["echo [REDACTED[REDACTED] end"; 4]);
+}
+
+/// A box-owned `basic_auth` route redacts the password an upstream echoes without its user name.
+#[test]
+fn a_basic_auth_box_owned_route_redacts_an_echoed_password() {
+    set_var("E2E_BASIC_BOX_OWNED_ECHO", FAKE_PAIR);
+    let store = Vault::open(VaultConfig::new(Backend::local(), "tenant-a").route(
+        RouteSpec::box_owned(
+            DestinationPattern::parse("api.echo.example").unwrap(),
+            Locator::parse_uri("env://E2E_BASIC_BOX_OWNED_ECHO").unwrap(),
+            InjectMode::basic_auth(),
+        ),
+    ))
+    .expect("the box-owned route resolves")
+    .into_vault();
+    clear_var("E2E_BASIC_BOX_OWNED_ECHO");
+
+    let mut redactor = store
+        .response_redactor(dest("api.echo.example", 443, "/"))
+        .expect("a box-owned secret has a streaming scrubber");
+    let mut streamed = redactor.push(b"echo fake-pass-0123 end");
+    streamed.extend(redactor.finish());
+    assert_eq!(streamed, b"echo [REDACTED] end");
+}
+
 /// A placement other than `basic_auth` scans only the literal secret, even one shaped like a pair.
 #[test]
 fn a_header_env_route_redacts_only_the_literal_secret() {
