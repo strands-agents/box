@@ -497,6 +497,13 @@ struct SpawnDirectoryPermit {
 }
 
 impl EffectPermit for SpawnDirectoryPermit {
+    fn record_opened(&mut self) -> io::Result<()> {
+        self.inner
+            .as_mut()
+            .expect("the checked spawn owns its policy permit")
+            .record_opened()
+    }
+
     fn spawn_working_directory(&self) -> Option<&Path> {
         Some(&self.working_directory)
     }
@@ -750,6 +757,10 @@ mod tests {
     }
 
     impl EffectPermit for RecordingPermit {
+        fn record_opened(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+
         fn record_outcome<'future>(
             self: Box<Self>,
             outcome: EffectOutcome,

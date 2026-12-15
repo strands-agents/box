@@ -39,13 +39,17 @@ const READ_CHUNK_BYTES: usize = 8192;
 /// The per-read socket timeout, bounding one `read` syscall.
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The bound on connecting to the socket, so a stuck daemon cannot hold the caller forever.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// The overall wall-clock bound on reading the one response, so a slow-drip peer cannot hold the
 /// request hot path across many under-timeout reads.
 const RESPONSE_DEADLINE: Duration = Duration::from_secs(10);
 
-/// The longest one read can take once it is connected: the overall deadline plus one last blocked
-/// socket read.
-pub(crate) const LONGEST_READ: Duration = RESPONSE_DEADLINE.saturating_add(RESPONSE_TIMEOUT);
+/// The longest one read can take: the connect bound, the overall deadline, and one blocked read.
+pub(crate) const LONGEST_READ: Duration = CONNECT_TIMEOUT
+    .saturating_add(RESPONSE_DEADLINE)
+    .saturating_add(RESPONSE_TIMEOUT);
 
 /// The URI scheme a `credsd://<credential>` reference carries.
 pub(crate) const CREDSD_SCHEME: &str = "credsd";
@@ -192,12 +196,7 @@ impl CredsdClient {
     /// Connect, set the read and write timeouts, and write one request line, returning the open
     /// stream for the caller to read the response from. `context` names the operation in every error.
     fn send(&self, request: &str, context: &str) -> Result<UnixStream> {
-        let stream = UnixStream::connect(&self.socket).map_err(|source| {
-            CredentialError::KeystoreAccess(format!(
-                "cannot reach the credsd socket {socket} for {context}: {source}",
-                socket = self.socket.display()
-            ))
-        })?;
+        let stream = connect(&self.socket, CONNECT_TIMEOUT, context)?;
         stream
             .set_read_timeout(Some(RESPONSE_TIMEOUT))
             .and_then(|()| stream.set_write_timeout(Some(RESPONSE_TIMEOUT)))
@@ -219,6 +218,76 @@ impl CredsdClient {
         Ok(stream)
     }
 }
+
+/// Connect to `socket` within `timeout`, naming `context` in every error.
+fn connect(socket: &Path, timeout: Duration, context: &str) -> Result<UnixStream> {
+    // `SockAddr::unix` copies an interior NUL into `sun_path`, where the kernel stops at it and
+    // dials a shorter path than the one named; refuse it, as std's `UnixStream::connect` does.
+    if std::os::unix::ffi::OsStrExt::as_bytes(socket.as_os_str()).contains(&0) {
+        let source = std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "a socket path must not contain a NUL byte",
+        );
+        return Err(unreachable(socket, context, &source));
+    }
+    let address =
+        socket2::SockAddr::unix(socket).map_err(|source| unreachable(socket, context, &source))?;
+    // std has no connect timeout for a Unix socket, but a Linux connect waits while the accept
+    // queue is full and honours `SO_SNDTIMEO`, failing with `EAGAIN` at the bound; macOS refuses
+    // such a connect at once.
+    connect_retrying(Instant::now() + timeout, |remaining| {
+        // A fresh socket per attempt: POSIX lets an interrupted connect finish asynchronously, so
+        // retrying on the same socket could report `EALREADY`. `Socket::new` sets close-on-exec.
+        let attempt = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
+        attempt.set_write_timeout(Some(remaining))?;
+        attempt.connect(&address)?;
+        Ok(UnixStream::from(attempt))
+    })
+    .map_err(|source| match source.kind() {
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
+            CredentialError::KeystoreAccess(format!(
+                "the credsd socket {socket} did not accept a connection within {timeout:?} for \
+                 {context}; the daemon may be stuck",
+                socket = socket.display()
+            ))
+        }
+        _ => unreachable(socket, context, &source),
+    })
+}
+
+/// The refusal for a socket the client cannot connect to.
+fn unreachable(socket: &Path, context: &str, source: &std::io::Error) -> CredentialError {
+    CredentialError::KeystoreAccess(format!(
+        "cannot reach the credsd socket {socket} for {context}: {source}",
+        socket = socket.display()
+    ))
+}
+
+/// Run `attempt` with the time left before `deadline`, again after each signal interruption.
+fn connect_retrying(
+    deadline: Instant,
+    mut attempt: impl FnMut(Duration) -> std::io::Result<UnixStream>,
+) -> std::io::Result<UnixStream> {
+    loop {
+        let Some(remaining) = attempt_budget(deadline, Instant::now()) else {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        };
+        match attempt(remaining) {
+            Err(source) if source.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
+}
+
+/// The time one connect attempt may take at `now`, or `None` once too little is left to bound it.
+fn attempt_budget(deadline: Instant, now: Instant) -> Option<Duration> {
+    // `SO_SNDTIMEO` truncates to whole microseconds and reads zero as no bound, so a smaller
+    // remainder would connect unbounded.
+    Some(deadline.saturating_duration_since(now)).filter(|remaining| *remaining >= MIN_ATTEMPT)
+}
+
+/// The shortest time left that still bounds a connect attempt.
+const MIN_ATTEMPT: Duration = Duration::from_millis(1);
 
 /// What one request addresses, which each of its error messages names.
 #[derive(Clone, Copy)]
@@ -1099,6 +1168,151 @@ mod tests {
             let _ = stream.flush();
         });
         (rx, handle)
+    }
+
+    /// A daemon that never accepts, with its accept queue already full, makes a request fail at the
+    /// connect bound rather than hang. On Linux such a connect waits for room in the queue, so this
+    /// pins the `SO_SNDTIMEO` bound on the client's own path; macOS refuses it at once. The request
+    /// runs on its own thread so that a missing bound fails the test instead of hanging it.
+    #[test]
+    fn a_connect_to_a_full_accept_queue_fails_within_the_bound() {
+        let path = socket_path();
+        let _ = std::fs::remove_file(&path);
+        let listener =
+            socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None).unwrap();
+        listener
+            .bind(&socket2::SockAddr::unix(&path).unwrap())
+            .expect("bind the listener");
+        // A backlog of 0 holds one pending connection on Linux; fill the queue and never accept.
+        listener.listen(0).expect("listen");
+        let fill: Vec<UnixStream> = (0..2)
+            .map_while(|_| {
+                let filler =
+                    socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)
+                        .ok()?;
+                filler.set_nonblocking(true).ok()?;
+                filler.connect(&socket2::SockAddr::unix(&path).ok()?).ok()?;
+                Some(UnixStream::from(filler))
+            })
+            .collect();
+        assert!(!fill.is_empty(), "at least one connection fills the queue");
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let client = CredsdClient::new(path.clone());
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let result = client.health();
+            let _ = tx.send((result, started.elapsed()));
+        });
+        let (result, elapsed) = rx
+            .recv_timeout(CONNECT_TIMEOUT + Duration::from_secs(10))
+            .expect("the request returns instead of hanging on a full accept queue");
+        let error = result.expect_err("a connect to a full queue is refused");
+        assert!(
+            elapsed < CONNECT_TIMEOUT + Duration::from_secs(3),
+            "the connect gives up near its bound: {elapsed:?}"
+        );
+        if cfg!(target_os = "linux") {
+            let message = error.to_string();
+            assert!(
+                message.contains(&format!(
+                    "did not accept a connection within {CONNECT_TIMEOUT:?}"
+                )) && message.contains(HEALTH_METHOD)
+                    && message.contains(&path.display().to_string()),
+                "the refusal names the bound, the operation, and the socket: {message}"
+            );
+            assert!(
+                elapsed >= CONNECT_TIMEOUT,
+                "the connect waits out its bound: {elapsed:?}"
+            );
+        }
+        drop((fill, listener));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A socket path with a NUL byte is refused before the connect, which would otherwise dial the
+    /// shorter path before the NUL while every error named the full one.
+    #[test]
+    fn a_socket_path_with_a_nul_byte_is_refused() {
+        let listener_path = socket_path();
+        let _ = std::fs::remove_file(&listener_path);
+        let listener = UnixListener::bind(&listener_path).expect("bind the prefix socket");
+        let mut named = listener_path.clone().into_os_string();
+        named.push("\0suffix");
+        let named = PathBuf::from(named);
+        let error = connect(&named, Duration::from_secs(1), HEALTH_METHOD)
+            .expect_err("a path with a NUL byte is refused");
+        assert!(
+            error.to_string().contains("must not contain a NUL byte"),
+            "the refusal names the NUL byte: {error}"
+        );
+        drop(listener);
+        let _ = std::fs::remove_file(&listener_path);
+    }
+
+    /// A connect a signal interrupts is tried again with only the time left, and interruptions up to
+    /// the deadline end in a timeout rather than an unbounded retry.
+    #[test]
+    fn an_interrupted_connect_is_retried_within_the_deadline() {
+        let spent = Duration::from_millis(50);
+        let deadline = Instant::now() + Duration::from_millis(200);
+        let mut budgets = Vec::new();
+        let error = connect_retrying(deadline, |remaining| {
+            budgets.push(remaining);
+            assert!(budgets.len() < 1000, "the retries stop at the deadline");
+            // The first attempt spends a known slice of the budget; the rest spend all they get.
+            std::thread::sleep(if budgets.len() == 1 { spent } else { remaining });
+            Err(std::io::ErrorKind::Interrupted.into())
+        })
+        .expect_err("interruptions until the deadline end in a timeout");
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            budgets.len() >= 2,
+            "an interrupted connect is tried again: {budgets:?}"
+        );
+        assert!(
+            budgets[1] <= budgets[0] - spent,
+            "a retry gets only the time left: {budgets:?}"
+        );
+
+        let (left, right) = UnixStream::pair().expect("a connected pair");
+        let mut tries = 0;
+        let stream = connect_retrying(Instant::now() + Duration::from_secs(1), |_| {
+            tries += 1;
+            if tries == 1 {
+                Err(std::io::ErrorKind::Interrupted.into())
+            } else {
+                left.try_clone()
+            }
+        })
+        .expect("a retry after an interruption connects");
+        assert_eq!(tries, 2, "one interruption costs one retry");
+        drop((stream, right));
+    }
+
+    /// Too little time left is no attempt at all, because `SO_SNDTIMEO` truncates to whole
+    /// microseconds and a zero means no bound: a sub-microsecond budget would connect unbounded.
+    #[test]
+    fn a_budget_too_small_to_bound_a_connect_is_a_timeout() {
+        let now = Instant::now();
+        for left in [
+            Duration::ZERO,
+            Duration::from_nanos(500),
+            Duration::from_micros(999),
+        ] {
+            assert_eq!(
+                attempt_budget(now + left, now),
+                None,
+                "{left:?} left is a timeout"
+            );
+        }
+        assert_eq!(
+            attempt_budget(now, now + Duration::from_secs(1)),
+            None,
+            "a passed deadline"
+        );
+        let left = Duration::from_millis(2);
+        assert_eq!(attempt_budget(now + left, now), Some(left));
     }
 
     /// The client connects, sends `credential/get` with the credential, and returns the material.

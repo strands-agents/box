@@ -152,6 +152,11 @@ pub trait EffectPermit: Send {
         None
     }
 
+    /// Record that a write's descriptor was issued, before its close records how the write ended.
+    ///
+    /// After this, an outcome of `DescriptorIssued` records nothing more.
+    fn record_opened(&mut self) -> io::Result<()>;
+
     /// Record how the effect ended.
     async fn record_outcome(self: Box<Self>, outcome: EffectOutcome) -> io::Result<()>;
 
