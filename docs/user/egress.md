@@ -96,10 +96,13 @@ whenever it takes over the request's `Cookie` header. That is a route with
 `secret.header = "Cookie"`, in any letter case, including a re-routed one whose placeholder the
 gateway strips before the backend sees the request, and a backend whose `backends.auth.header` is
 `Cookie`. On such a route no cookie of the agent's own reaches the server, because the gateway
-replaces or removes the request's `Cookie` header, or refuses the request. A new credential can
-still reach the agent on a route that puts its credential elsewhere, in a response body, in a
-`Location` URL, or in another header. The gateway does not carry forward a session that the server
-rotates. The route keeps sending the value from `secret.ref`.
+replaces or removes the request's `Cookie` header, or refuses the request. A value that the
+server sends only in `Set-Cookie`, such as a CSRF token that the agent copies into a request
+header, does not reach the agent on such a route, so a request that needs that value fails, and no
+setting keeps the header. A new credential can still reach the agent on a route that puts its
+credential elsewhere, in a response body, in a `Location` URL, or in another header. The gateway
+does not carry forward a session that the server rotates. The route keeps sending the value from
+`secret.ref`.
 
 ## Destinations
 
