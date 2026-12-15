@@ -1068,7 +1068,7 @@ its kind and what it holds, and the [user guide](../../cli/README.md#packs) list
 packs do something that the sections above do not show:
 
 - Each agent pack extends [`@box/base`](../../../resources/packs/base/pack.toml), which holds shared
-  terminal settings and `PATH`. A profile names an agent pack with
+  terminal settings, `PATH`, and on Linux the reads on the system library folders. A profile names an agent pack with
   one [provider](#providers) pack.
 - [`@box/codex`](../../../resources/packs/codex/pack.toml) reaches its model through
   `@box/bedrock-mantle`, Amazon Bedrock's OpenAI-compatible endpoint, `@box/bedrock`, or

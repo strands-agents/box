@@ -256,14 +256,6 @@ BOX_PROFILE = "${{ profile }}"
 read = [
     "${{ inputs.kiro.path }}",
     "${{ inputs.kiro.runtime }}",
-    # The runtime's node loads libstdc++.so.6 from the system's library folders: /usr/lib on Debian
-    # and Ubuntu, /usr/lib64 on Amazon Linux, Fedora, and RHEL. An exec grant on node alone would
-    # bring in only its own libraries, but a file inside the runtime's exec grant is refused. So the
-    # agent reads the four folders, and on Linux it can also run each program in them.
-    { path = "/lib", when = "linux" },
-    { path = "/usr/lib", when = "linux" },
-    { path = "/lib64", optional = true, when = "linux" },
-    { path = "/usr/lib64", optional = true, when = "linux" },
 ]
 exec = ["${{ inputs.kiro.path }}", "${{ inputs.kiro.runtime }}"]
 

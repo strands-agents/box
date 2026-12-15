@@ -1,4 +1,4 @@
-# What every agent shares: terminal settings and a starting PATH.
+# What every agent shares: terminal settings, a starting PATH, and the system library folders on Linux.
 [pack]
 name = "@box/base"
 version = 1
@@ -18,3 +18,16 @@ default = "truecolor"
 TERM = "${{ inputs.terminal.term }}"
 COLORTERM = "${{ inputs.terminal.colorterm }}"
 PATH = "/usr/bin:/bin"
+
+# On Linux the box builds the agent's view from nothing, and walks only the agent program's own
+# declared libraries. A runtime that loads a system library the walk misses, such as Kiro CLI's
+# node loading libstdc++.so.6, then does not start. The library folders are /usr/lib on Debian and
+# Ubuntu, and /usr/lib64 on Amazon Linux, Fedora, and RHEL. On Linux a read is also a run, so the
+# agent can run each program in these folders. macOS loads system libraries from its shared cache.
+[agent.filesystem]
+read = [
+    { path = "/lib", when = "linux" },
+    { path = "/usr/lib", when = "linux" },
+    { path = "/lib64", optional = true, when = "linux" },
+    { path = "/usr/lib64", optional = true, when = "linux" },
+]

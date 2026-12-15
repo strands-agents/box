@@ -3,6 +3,7 @@
 
 mod support;
 
+mod base;
 mod bedrock;
 mod cargo;
 mod claude;

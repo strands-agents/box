@@ -347,29 +347,6 @@ fn a_kiro_box_runs_its_runtime_from_a_host_folder_it_cannot_write() {
 }
 
 #[test]
-fn a_kiro_box_reads_the_system_library_folders_on_linux_only() {
-    let host = FakeHost::new();
-    let folders = ["/lib", "/usr/lib", "/lib64", "/usr/lib64"];
-    for os in ["linux", "macos"] {
-        let generated = kiro(&host).os(os).generate().expect("a configuration");
-        let file: toml::Value = toml::from_str(generated.box_toml()).expect("TOML");
-        let read = string_list(file["agent"]["filesystem"].get("read"));
-        // The box resolves links, so on a host where /lib links to usr/lib the two are one entry.
-        for folder in folders {
-            let Ok(resolved) = std::fs::canonicalize(folder) else {
-                continue;
-            };
-            let resolved = resolved.display().to_string();
-            assert_eq!(
-                read.contains(&resolved),
-                os == "linux",
-                "{os} {folder}: {read:?}"
-            );
-        }
-    }
-}
-
-#[test]
 fn a_kiro_box_names_its_profile_for_the_guidance() {
     let host = FakeHost::new();
     let generated = kiro(&host).generate().expect("a configuration");

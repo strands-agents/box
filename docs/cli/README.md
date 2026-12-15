@@ -79,7 +79,7 @@ fixes keeps them in a README, linked here.
 
 **Shared settings**
 
-- [`@box/base`](../../resources/packs/base/README.md): the terminal settings that every shipped agent pack includes
+- [`@box/base`](../../resources/packs/base/README.md): the terminal settings, and on Linux the system library folders, that every shipped agent pack includes
 
 **Agents**
 
