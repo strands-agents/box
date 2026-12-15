@@ -24,6 +24,8 @@ struct Scene {
     workspace: String,
     /// Whether the run has effective user ID 0.
     as_root: bool,
+    /// Whether the run is log-only.
+    log_only: bool,
 }
 
 /// What one resolve reads besides the profile.
@@ -45,6 +47,7 @@ impl Scene {
             root,
             workspace: name.to_string(),
             as_root: false,
+            log_only: false,
         };
         std::fs::create_dir_all(scene.workspace()).expect("a workspace");
         scene
@@ -204,6 +207,7 @@ impl Scene {
             search_path: "/usr/bin:/bin".as_ref(),
             resolve: &resolved,
             root: self.as_root,
+            log_only: self.log_only,
         })
     }
 
@@ -240,6 +244,7 @@ impl Scene {
             search_path: search_path.as_ref(),
             resolve: &resolved,
             root: self.as_root,
+            log_only: self.log_only,
         })
     }
 
@@ -276,6 +281,7 @@ impl Scene {
             resolve: &resolved,
             tool_rules: &crate::render::Rules::default(),
             root: self.as_root,
+            log_only: self.log_only,
         })?;
         Ok((resolved_profile, compiled))
     }
@@ -1348,50 +1354,64 @@ fn the_agent_enters_reads_and_writes_the_workspace() {
 /// left out, because Box Core refuses one.
 #[test]
 fn the_box_home_is_protected_with_the_runs_storage_and_scratch_excepted() {
-    let scene = Scene::new();
+    let mut scene = Scene::new();
     let text = "[storage]\ndirectories = [\"state\"]\n[agent]\ncommand = [\"/usr/bin/true\"]";
-    let absent = scene.compile(&profile(text), None).expect("a compile");
-    assert!(
-        table(&absent).get("protected").is_none(),
-        "a box home that is not there is left out: {}",
-        absent.box_toml
-    );
-
     let box_home = scene.home().join(".strands/box");
     std::fs::create_dir_all(&box_home).expect("the box home");
+    std::fs::create_dir_all(scene.workspace().join(".box")).expect("the project's .box");
+    let enforced = scene.compile(&profile(text), None).expect("a compile");
+    assert!(
+        table(&enforced).get("protected").is_none(),
+        "an enforcing run's forbids protect these paths, so it names no table: {}",
+        enforced.box_toml
+    );
+
+    scene.log_only = true;
     let compiled = scene.compile(&profile(text), None).expect("a compile");
-    let file = table(&compiled);
-    let protected = &file["protected"];
+    let canonical = |path: PathBuf| {
+        toml::Value::String(
+            path.canonicalize()
+                .expect("the path resolves")
+                .display()
+                .to_string(),
+        )
+    };
+    let expected: toml::Value = toml::Value::Table(toml::Table::from_iter([
+        (
+            "paths".to_string(),
+            toml::Value::Array(vec![
+                canonical(box_home),
+                canonical(scene.workspace().join(".box")),
+            ]),
+        ),
+        (
+            "except".to_string(),
+            toml::Value::Array(
+                compiled
+                    .storage
+                    .directories
+                    .iter()
+                    .map(|folder| toml::Value::String(folder.display().to_string()))
+                    .collect(),
+            ),
+        ),
+        (
+            "grants".to_string(),
+            toml::Value::Array(vec![toml::Value::String(
+                scene
+                    .instance()
+                    .directory
+                    .join("tool-tmp")
+                    .display()
+                    .to_string(),
+            )]),
+        ),
+    ]));
     assert_eq!(
-        protected["paths"],
-        toml::Value::Array(vec![box_home.display().to_string().into()]),
+        table(&compiled)["protected"],
+        expected,
         "{}",
         compiled.box_toml
-    );
-    let except: Vec<&str> = protected["except"]
-        .as_array()
-        .expect("the exceptions")
-        .iter()
-        .map(|entry| entry.as_str().expect("a path"))
-        .collect();
-    for folder in compiled
-        .storage
-        .directories
-        .iter()
-        .cloned()
-        .chain([scene.instance().directory.join("tool-tmp")])
-    {
-        assert!(
-            except.contains(&folder.display().to_string().as_str()),
-            "{} is excepted: {except:?}",
-            folder.display()
-        );
-    }
-    assert!(
-        except
-            .iter()
-            .all(|entry| Path::new(entry).starts_with(&box_home)),
-        "every exception lies in the box home: {except:?}"
     );
 }
 
@@ -1399,17 +1419,24 @@ fn the_box_home_is_protected_with_the_runs_storage_and_scratch_excepted() {
 /// canonical spelling**, because Box Core compares canonical paths.
 #[test]
 fn trusted_files_and_resources_are_protected_by_their_canonical_spelling() {
-    let scene = Scene::new();
+    let mut scene = Scene::new();
+    scene.log_only = true;
     let real = scene.root.join("profiles");
     std::fs::create_dir_all(&real).expect("a profile folder");
     std::fs::write(real.join("profile.toml"), "").expect("a profile file");
     std::os::unix::fs::symlink(&real, scene.root.join("linked")).expect("a link to it");
+    // A dangling link is left out: Box Core would refuse it, and nothing is there to change.
+    std::os::unix::fs::symlink(scene.root.join("gone"), scene.root.join("dangling.dw"))
+        .expect("a dangling link");
     let resources = scene.root.join("resources");
     std::fs::create_dir_all(&resources).expect("the resources folder");
     let compiled = scene
         .compile_trusting(
             &profile(MINIMAL),
-            &[scene.root.join("linked/profile.toml")],
+            &[
+                scene.root.join("linked/profile.toml"),
+                scene.root.join("dangling.dw"),
+            ],
             Some(&resources),
         )
         .expect("a compile");
@@ -2258,6 +2285,47 @@ fn generated_rule<'a>(policy: &'a str, id: &str) -> Option<&'a str> {
 /// **A `deny_write` folder in the workspace may hold the agent's programs**, with no switch, when
 /// every process that can write the folder protects it. A tool that can write it without its own
 /// `deny_write` refuses the run.
+/// **A log-only run refuses a program that only `deny_write` keeps from the box's shell**, because
+/// log-only mode lets the `deny_write_*` forbids through; the same profile runs enforced.
+#[test]
+fn a_log_only_run_refuses_a_program_only_deny_write_keeps_safe() {
+    let mut scene = Scene::new();
+    let workspace = scene.workspace().display().to_string();
+    std::fs::create_dir_all(scene.workspace().join(".venv/bin")).expect("a venv");
+    let text = format!(
+        "[agent]\ncommand = [\"/usr/bin/true\"]\nfilesystem.exec = [\"{workspace}/.venv\"]\n\
+         filesystem.deny_write = [\"{workspace}/.venv\"]"
+    );
+    scene
+        .compile(&profile(&text), None)
+        .expect("an enforced run");
+    scene.log_only = true;
+    let error = scene
+        .compile(&profile(&text), None)
+        .expect_err("a log-only refusal");
+    let venv = std::fs::canonicalize(scene.workspace().join(".venv")).expect("a real path");
+    assert!(
+        matches!(&error, Error::LogOnlyProgramUnderDenyWrite { folder, .. } if *folder == venv),
+        "{error}"
+    );
+}
+
+/// **The `mkdir -p` a log-only refusal suggests is one shell word**, so a path with a space makes
+/// the right folder.
+#[test]
+fn a_missing_folder_refusal_quotes_its_mkdir_path() {
+    let error = Error::LogOnlyFolderMissing {
+        path: PathBuf::from("/Users/me/My Project/.box"),
+        reason: "a later run reads it",
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("`mkdir -p '/Users/me/My Project/.box'`"),
+        "{error}"
+    );
+}
+
 #[test]
 fn a_program_under_the_agents_deny_write_is_not_under_its_write_grant() {
     let scene = Scene::new();
@@ -4113,6 +4181,7 @@ fn a_moved_box_home_and_the_installed_one_are_both_forbidden() {
             search_path: "/usr/bin:/bin".as_ref(),
             resolve: &resolved,
             root: false,
+            log_only: false,
         })
     };
     let text = "[agent]\ncommand = [\"/usr/bin/true\"]";
@@ -4167,6 +4236,7 @@ fn the_resources_directory_outside_the_box_home_is_forbidden_to_the_shell_and_mo
             search_path: "/usr/bin:/bin".as_ref(),
             resolve: &resolved,
             root: false,
+            log_only: false,
         })
     };
 
@@ -4324,6 +4394,7 @@ fn each_protected_root_outside_the_box_home_is_forbidden_to_the_shell_and_monty(
         search_path: "/usr/bin:/bin".as_ref(),
         resolve: &resolved,
         root: false,
+        log_only: false,
     })
     .expect("a compile");
     let install = install.display().to_string();
@@ -4400,6 +4471,7 @@ fn each_protected_root_outside_the_box_home_is_forbidden_to_the_shell_and_monty(
         search_path: "/usr/bin:/bin".as_ref(),
         resolve: &resolved,
         root: false,
+        log_only: false,
     })
     .expect("a compile");
     assert!(
@@ -15184,7 +15256,8 @@ fn launcher_cache_scene() -> (Scene, PathBuf) {
 /// write grant still reaches it while the Shell and Monty stay refused there in every mode.
 #[test]
 fn a_launcher_cache_is_a_protected_grant_and_storage_is_an_exception() {
-    let (scene, bin) = launcher_cache_scene();
+    let (mut scene, bin) = launcher_cache_scene();
+    scene.log_only = true;
     std::fs::create_dir_all(scene.home().join(".strands/box")).expect("the box home");
     let (resolved, compiled) = scene
         .compile_using(
@@ -15212,9 +15285,15 @@ fn a_launcher_cache_is_a_protected_grant_and_storage_is_an_exception() {
         .join("mcp-cache/npx")
         .display()
         .to_string();
+    let scratch = scene
+        .instance()
+        .directory
+        .join("tool-tmp")
+        .display()
+        .to_string();
     assert_eq!(
         list("grants"),
-        std::slice::from_ref(&cache),
+        [cache.clone(), scratch],
         "{}",
         compiled.box_toml
     );

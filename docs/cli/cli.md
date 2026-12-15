@@ -42,13 +42,14 @@ Set up the model's sign-in in the same shell first, such as your AWS credentials
 `box profile create` told you which when you made the profile.
 
 ```text
-box run [<profile>] [--box-id <box ID>] [--banner | --no-banner] [-- <agent arguments>...]
+box run [<profile>] [--box-id <box ID>] [--log-only] [--banner | --no-banner] [-- <agent arguments>...]
 ```
 
 | Flag | What it does |
 | --- | --- |
 | `<profile>` | The profile to run: a name, or the path of a profile file, such as `../box/profile.toml` ([Run a profile file](#run-a-profile-file)). Leave it out at a terminal to pick one. If you have no profile with that name but `box` has a starter for it, such as `claude`, `box` makes the profile first. |
 | `--box-id <box ID>` | Run in an earlier run's box, so rules that count over time keep counting ([Run in the same box again](#run-in-the-same-box-again)). |
+| `--log-only` | Record what your policy would deny and let it go ahead, to see what a task needs before you enforce a policy ([Try a policy in log-only mode](policies.md#try-a-policy-in-log-only-mode)). |
 | `--no-banner` | Give the agent the whole terminal, without the [activity banner](#the-activity-banner). |
 | `--banner` | Show the banner, even when the profile or `~/.strands/box/config.toml` turns it off. |
 | `-- <agent arguments>` | Pass the rest of the line to the agent. `box run claude -- --continue` continues Claude Code's last conversation. |
@@ -98,8 +99,8 @@ box just allowed or denied. A new denial stays highlighted for five seconds.
 | Press | To |
 | --- | --- |
 | **Ctrl+]** | Open or close the banner's full view, with the latest denials and operations. |
-| **Ctrl+Alt+R** | Apply a policy edit you just saved, without restarting the agent. The banner says **UPDATE READY** when one is waiting. |
-| **Ctrl+\\** | Turn policy off or on, without restarting the agent. [What a box does not protect](limitations.md#before-turning-permission-prompts-off) says what policy off still limits. |
+| **Ctrl+Alt+R** | Apply a policy edit you just saved, without restarting the agent. The banner says **UPDATE READY** when one is waiting, or **LOG-ONLY (update ready)** in a log-only run. |
+| **Ctrl+\\** | Turn policy off or on, without restarting the agent. [What a box does not protect](limitations.md#before-turning-permission-prompts-off) says what policy off still limits. In a [log-only run](policies.md#try-a-policy-in-log-only-mode), it leaves policy on. |
 
 Click **Config File** or **Policy File** in the banner to copy that file's path. An edit to a
 folder or a program the agent can use takes effect on the next run.

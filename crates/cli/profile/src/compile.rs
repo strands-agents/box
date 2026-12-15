@@ -41,6 +41,9 @@ pub struct Run<'a> {
     pub resolve: &'a dyn Fn(&Path) -> PathBuf,
     /// Whether the box runs with effective user ID 0.
     pub root: bool,
+    /// Whether the run records each policy denial and lets the action go ahead, as `box run
+    /// --log-only` asks.
+    pub log_only: bool,
 }
 
 /// One run's `box.toml`, `policy.dw`, and the storage `box run` prepares before the launch.
@@ -79,7 +82,7 @@ fn with_default_shell_timeout(mut limits: toml::Table) -> toml::Table {
 struct EngineConfig<'a> {
     name: &'a str,
     box_dir: String,
-    policy: &'static str,
+    policy: PolicyKey,
     #[serde(rename = "file-attributes")]
     file_attributes: bool,
     #[serde(skip_serializing_if = "toml::Table::is_empty")]
@@ -106,6 +109,17 @@ struct EngineConfig<'a> {
     experimental_features: toml::Table,
     #[serde(skip_serializing_if = "Option::is_none")]
     protected: Option<ProtectedTable>,
+}
+
+/// Box Core's `policy` key: the file alone, or a `[policy]` table that asks for log-only mode.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum PolicyKey {
+    File(&'static str),
+    Table {
+        source: &'static str,
+        enforcement: &'static str,
+    },
 }
 
 /// Box Core's `[protected]` table: the paths a later run trusts, which nothing in the box may change
@@ -422,7 +436,14 @@ pub fn compile(run: &Run<'_>) -> Result<Compiled, Error> {
     let config = EngineConfig {
         name: &run.instance.name,
         box_dir: utf8(&run.instance.box_directory)?,
-        policy: "policy.dw",
+        policy: if run.log_only {
+            PolicyKey::Table {
+                source: "policy.dw",
+                enforcement: "log_only",
+            }
+        } else {
+            PolicyKey::File("policy.dw")
+        },
         file_attributes: profile.file_attributes.unwrap_or(!run.root),
         limits: with_default_shell_timeout(profile.limits),
         agent: profile.agent,
@@ -1416,6 +1437,29 @@ fn refuse_reach(profile: &Resolved, run: &Run<'_>) -> Result<(), Error> {
                     .map(|directory| (run.resolve)(&directory)),
             );
         for program in programs {
+            // A log-only run lets the `deny_write_*` forbids through, so a program that only they
+            // keep the box's shell and Python from changing is not safe there.
+            if run.log_only
+                && let Some((grant, folder)) = grants.iter().find_map(|grant| {
+                    reaches.iter().find_map(|owner| {
+                        (owner.write.iter().any(|entry| expand(entry) == *grant)
+                            && within(&program, grant))
+                        .then_some(())?;
+                        owner
+                            .write_protected
+                            .iter()
+                            .map(|tree| expand(tree))
+                            .find(|tree| within(&program, tree))
+                            .map(|tree| (grant, tree))
+                    })
+                })
+            {
+                return Err(Error::LogOnlyProgramUnderDenyWrite {
+                    program,
+                    folder,
+                    grant: grant.clone(),
+                });
+            }
             let writer = grants
                 .iter()
                 .filter(|grant| within(&program, grant) || (source && within(grant, &program)))
@@ -1779,40 +1823,52 @@ fn installation_sources(profile: &Resolved) -> String {
     text
 }
 
-/// The `[protected]` table for a run: each existing path a later run trusts, canonical, and each
-/// folder inside them that this run's processes write.
+/// The `[protected]` table for a log-only run: each existing path a later run trusts, canonical, and
+/// each folder inside them that this run's processes write.
 ///
-/// The paths are the box homes, the installation, the resources, and the profile and policy files
-/// outside the workspace. The exceptions are the folders `refuse_reach` lets a write grant reach:
-/// storage, tool states, and this run's tool scratch as `except`, and each launcher cache as
-/// `grants`, which only its servers' own write grant reaches. Box Core refuses a path that
-/// is not there, so `box run` creates the folders it trusts first, and a path still missing is left
-/// out.
+/// The paths are the box homes, the installation, the resources, the profile and policy files
+/// outside the workspace, and the project's `.box`. The exceptions are the folders `refuse_reach`
+/// lets a write grant reach: storage and tool states as `except`, and each launcher cache and this
+/// run's tool scratch as `grants`, which only their own tool's or server's write grant reaches. Box
+/// Core refuses a path that is not there or is a link, so such a path is left out; `box run
+/// --log-only` refuses first when a folder it must protect is missing.
 fn protected_table(storage: &Storage, run: &Run<'_>) -> Result<Option<ProtectedTable>, Error> {
+    // An enforcing run's forbids already keep these paths from the Shell and Monty, so only a
+    // log-only run, which lets them through, names the table.
+    if !run.log_only {
+        return Ok(None);
+    }
+    // The project's `.box`, which every process is denied, is protected too, because log-only
+    // mode lets its `project_configuration_*` forbids through.
+    let project_configuration = run.workspace.join(PROJECT_CONFIGURATION);
     let paths: Vec<PathBuf> = run
         .protected
         .iter()
         .chain(run.trusted)
         .chain(run.resources.map(Path::to_path_buf).as_ref())
-        .filter(|path| std::fs::symlink_metadata(path).is_ok())
+        .chain(std::iter::once(&project_configuration))
         .map(|path| (run.resolve)(path))
+        // Box Core refuses a path that is not there or is a link, such as a dangling one.
+        .filter(|path| {
+            std::fs::symlink_metadata(path).is_ok_and(|metadata| !metadata.file_type().is_symlink())
+        })
         .collect();
     let except: Vec<PathBuf> = storage
         .directories
         .iter()
         .chain(&storage.tool_states)
+        .map(|folder| (run.resolve)(folder))
+        .collect();
+    // A launcher cache holds code its servers run, and a tool's scratch holds its own files, so only
+    // their own write grant reaches each: the Shell and Monty may not change it.
+    let grants: Vec<PathBuf> = storage
+        .launcher_caches
+        .iter()
         .cloned()
         .chain(std::iter::once(
             run.instance.directory.join(crate::tool::SCRATCH),
         ))
         .map(|folder| (run.resolve)(&folder))
-        .collect();
-    // A launcher cache holds code its servers run, so only their own write grant reaches it: the
-    // Shell and Monty may not change it.
-    let grants: Vec<PathBuf> = storage
-        .launcher_caches
-        .iter()
-        .map(|cache| (run.resolve)(cache))
         .collect();
     let Some(entries) = protected_entries(paths, except, grants) else {
         return Ok(None);

@@ -305,6 +305,19 @@ pub(crate) fn drop_files_in_folders(
     });
 }
 
+/// `path` as one shell word: as it is when it holds only safe characters, else in single quotes.
+pub(crate) fn shell_quoted(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if text
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || b"_./:-".contains(&byte))
+    {
+        text.into_owned()
+    } else {
+        format!("'{}'", text.replace('\'', "'\\''"))
+    }
+}
+
 pub(crate) fn utf8(path: &Path) -> Result<String, Error> {
     path.to_str()
         .map(str::to_string)

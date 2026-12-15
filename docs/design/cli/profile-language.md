@@ -1616,16 +1616,17 @@ The output contains these parts, in order:
    `"read"`, all four for `"write"`, and none for `"none"` or no `[project]`.
 7. The `forbid` rules for `<workspace>/.box`.
 
-The compiled `box.toml` also carries a `[protected]` table (`protected_table` in `compile.rs`): the
-box homes, the protected roots, the resources directory, and the trusted profile and policy files
-that exist, canonical, with each storage directory, tool storage, and the run's tool scratch as
-`except` entries and each launcher cache as a `grants` entry: the folders that `refuse_reach` lets a
-write grant reach. A `grants` entry admits only a process's own write grant, so the Shell and Monty
-can't change the code a server runs from its cache. Box Core
-refuses a change to those paths through the Shell and Monty beneath policy, so the protection
-holds in a mode that lets policy denials through. A policy edit that changes only this table
-reloads without a restart (`same_configuration` in `run/policy.rs`); the running box keeps the
-table it started with.
+A log-only run's compiled `box.toml` (`box run --log-only`) also carries a `[protected]` table
+(`protected_table` in `compile.rs`): the box homes, the protected roots, the resources directory,
+the trusted profile and policy files, and `<workspace>/.box` that exist and are not links,
+canonical, with each storage directory and tool storage as `except` entries and each launcher cache
+and the run's tool scratch as `grants` entries: the folders that `refuse_reach` lets a write grant
+reach. A `grants` entry admits only a tool's or a server's own write grant, so the Shell and Monty
+can't change the code a server runs from its cache. Box Core refuses a change to those paths
+through the Shell and Monty beneath policy, which holds while log-only mode lets the forbids
+through. An enforcing run names no table. A policy edit in a log-only run that names a path the
+table doesn't hold needs a restart (`same_configuration` in `run/policy.rs`); the running box keeps
+the table it started with.
 
 `box` writes no permit that no table declares. The rules for
 the shell's commands and `/dev/null` are in each policy starter, so they reach the run through the

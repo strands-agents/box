@@ -65,6 +65,10 @@ Tip: Create a new profile with {}.", styled(true, Report::ACCENT, "box profile c
         /// Use the full terminal without the banner.
         #[arg(long, overrides_with = "banner")]
         no_banner: bool,
+        /// Record what the policy would deny and let it go ahead. The sandbox and the protection of
+        /// box's own files still apply.
+        #[arg(long)]
+        log_only: bool,
         /// Arguments for the agent, after `--`.
         #[arg(last = true)]
         args: Vec<OsString>,
@@ -490,12 +494,13 @@ fn main() -> ExitCode {
             args,
             banner,
             no_banner,
+            log_only,
         } => {
             let banner = flag(banner, no_banner);
             return finish(
                 profile
                     .map_or_else(|| choose_profile(box_id.as_deref(), context), Ok)
-                    .and_then(|profile| run(&profile, box_id.as_deref(), &args, banner)),
+                    .and_then(|profile| run(&profile, box_id.as_deref(), &args, banner, log_only)),
                 context,
             );
         }
@@ -537,7 +542,7 @@ fn main() -> ExitCode {
     };
     match result {
         Ok(Some(name)) => finish(
-            run(&name, None, &[], None),
+            run(&name, None, &[], None, false),
             command.find_subcommand_mut("run").expect("run command"),
         ),
         result => finish(result.map(|_| ExitCode::SUCCESS), context),
@@ -915,9 +920,10 @@ fn run(
     box_id: Option<&str>,
     args: &[OsString],
     banner: Option<bool>,
+    log_only: bool,
 ) -> Result<ExitCode, Error> {
     let started = Instant::now();
-    let launcher = run_launcher(banner);
+    let launcher = run_launcher(banner).log_only(log_only);
     let (launch, session) = prepare_run(
         name,
         box_id,

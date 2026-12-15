@@ -111,18 +111,82 @@ pub(crate) fn protected(host: &Host, install: Option<&Path>, extra: &[PathBuf]) 
         .collect()
 }
 
-/// Create the box home and `~/.local/bin` under the home when they are not there yet, because a
-/// later run trusts what lands there and Box Core protects only a folder that exists.
-///
-/// Best effort: a folder that cannot be made as a real directory, such as one below a link, is left
-/// out of `[protected]` as any missing path is, and the run goes on. `~/.strands/box` is left alone
-/// when the box home is elsewhere, as `box` never creates it then.
-fn create_trusted_folders(host: &Host) {
-    for folder in [host.box_home.clone(), host.home.join(".local/bin")] {
-        if folder.symlink_metadata().is_err() && folder.starts_with(&host.home) {
-            let _ = create_real_directory(&folder, &host.home);
+/// Refuse a log-only run when a folder a later run trusts is not there as a folder, because Box
+/// Core protects only a path that exists and log-only mode lets the rules that guard it through.
+/// `box` creates none of them: the error says how.
+fn refuse_unprotectable_folders(host: &Host, workspace: &Path) -> Result<(), Error> {
+    let installed = host.home.join(".strands/box");
+    let folders = [
+        (
+            Some(workspace.join(PROJECT_CONFIGURATION)),
+            "a later run in this project reads the profiles and policies in it",
+        ),
+        (
+            Some(host.home.join(".local/bin")),
+            "`install.sh` puts the `box` command there, and a later run can start what lands in it",
+        ),
+        (
+            (host.box_home != installed).then_some(installed),
+            "a later run without `BOX_HOME` reads the profiles and the installed `box` in it",
+        ),
+    ];
+    for (folder, reason) in folders {
+        let Some(path) = folder else { continue };
+        // Through a link to a folder is fine; a missing or dangling one is not.
+        if !std::fs::metadata(&path).is_ok_and(|metadata| metadata.is_dir()) {
+            return Err(Error::LogOnlyFolderMissing { path, reason });
         }
     }
+    Ok(())
+}
+
+/// Whether the saved run in `instance` ran in log-only mode, from its compiled `box.toml`, or
+/// `None` when that file does not say.
+fn ran_log_only(instance: &Instance) -> Option<bool> {
+    let config = std::fs::read_to_string(instance.directory.join("box.toml"))
+        .ok()?
+        .parse::<toml::Table>()
+        .ok()?;
+    match config.get("policy")? {
+        toml::Value::String(_) => Some(false),
+        toml::Value::Table(policy) => match policy.get("enforcement").map(toml::Value::as_str) {
+            None | Some(Some("enforce")) => Some(false),
+            Some(Some("log_only")) => Some(true),
+            Some(_) => None,
+        },
+        _ => None,
+    }
+}
+
+/// Refuse to reuse a saved run of the other policy mode, whose history this run would inherit, or
+/// one whose mode its `box.toml` does not say.
+fn refuse_other_mode(instance: &Instance, id: &str, log_only: bool) -> Result<(), Error> {
+    let Some(saved) = ran_log_only(instance) else {
+        return Err(Error::BoxIdOtherMode {
+            id: id.to_string(),
+            saved: "in a mode its box.toml does not say",
+            asked: if log_only {
+                "in log-only mode"
+            } else {
+                "with policy enforced"
+            },
+        });
+    };
+    if saved == log_only {
+        return Ok(());
+    }
+    let mode = |log_only: bool| {
+        if log_only {
+            "in log-only mode"
+        } else {
+            "with policy enforced"
+        }
+    };
+    Err(Error::BoxIdOtherMode {
+        id: id.to_string(),
+        saved: mode(saved),
+        asked: mode(log_only),
+    })
 }
 
 /// The installed package directory of this `box`, which a later run trusts.
@@ -343,6 +407,8 @@ pub(crate) struct RunSettings<'a> {
     pub(crate) resources: Option<&'a Path>,
     /// The installed package directory of the running `box`, which later runs trust.
     pub(crate) install: Option<&'a Path>,
+    /// Whether the run records each policy denial and lets the action go ahead.
+    pub(crate) log_only: bool,
 }
 
 /// Refuse a workspace that is `home` or holds it.
@@ -453,6 +519,7 @@ pub(crate) fn compile_run(
         search_path: &host.search_path,
         resolve: &resolved_path,
         root: host.root,
+        log_only: settings.log_only,
     })?;
     Ok(CompiledRun {
         compiled,
@@ -510,6 +577,8 @@ pub struct Launcher {
     display: Display,
     banner: Option<bool>,
     terminal: bool,
+    /// Whether runs record each policy denial and let the action go ahead, as `--log-only` asks.
+    log_only: bool,
 }
 
 /// One compiled run, ready to hand to the engine.
@@ -637,6 +706,7 @@ impl Launcher {
             display: Display::Direct,
             banner: None,
             terminal: false,
+            log_only: false,
         }
     }
 
@@ -646,6 +716,12 @@ impl Launcher {
     pub fn banner(mut self, flag: Option<bool>) -> Self {
         self.banner = flag;
         self.terminal = terminal::attached();
+        self
+    }
+
+    /// Run in log-only mode: Box Core records each policy denial and lets the action go ahead.
+    pub fn log_only(mut self, log_only: bool) -> Self {
+        self.log_only = log_only;
         self
     }
 
@@ -1169,13 +1245,19 @@ impl Launcher {
         };
         refuse_linked_project_configuration(&workspace)?;
         refuse_workspace_holding_profiles(&self.host.box_home, &workspace)?;
-        create_trusted_folders(&self.host);
+        if self.log_only {
+            refuse_unprotectable_folders(&self.host, &workspace)?;
+        }
         let trusted = profile_file_protections(file.as_deref(), &profile, &workspace)?;
         let extra: Vec<PathBuf> = trusted.clone();
         let runs = runs_root(&self.host.box_home);
         let base = box_home_base(&self.host.home, &self.host.box_home);
         let (instance, reused, mut minted) = match box_id {
-            Some(id) => (existing(&runs, base, name, id)?, true, None),
+            Some(id) => {
+                let instance = existing(&runs, base, name, id)?;
+                refuse_other_mode(&instance, id, self.log_only)?;
+                (instance, true, None)
+            }
             None => {
                 let (instance, claim) = mint_claimed(&runs, name, base)?;
                 (instance, false, Some(claim))
@@ -1201,6 +1283,7 @@ impl Launcher {
                     observations: observations.as_deref_mut(),
                     resources: launcher.resources.as_deref(),
                     install: launcher.install.as_deref(),
+                    log_only: launcher.log_only,
                 },
             )?;
             let refresh = policy::ProfilePolicy::new(
@@ -1888,6 +1971,7 @@ impl Launcher {
                 observations: None,
                 resources: self.resources.as_deref(),
                 install: self.install.as_deref(),
+                log_only: self.log_only,
             },
         )?;
         let CopyLines {
@@ -2525,7 +2609,12 @@ impl Launch {
                 }
             })
             .unwrap_or_default();
-        let deny = if deny { " --deny" } else { "" };
+        // A log-only run's denials went ahead, and `--deny` lists only the ones Box enforced.
+        let deny = match (deny, self.policy.log_only()) {
+            (false, _) => "",
+            (true, false) => " --deny",
+            (true, true) => " --would-deny",
+        };
         format!("{box_home}box runs history {}{deny}", self.name)
     }
 
@@ -2533,6 +2622,12 @@ impl Launch {
     fn reuse_command(&self) -> String {
         let argument = &self.policy.argument;
         let id = self.name();
+        // `--box-id` refuses a saved run of the other mode, so the command keeps this run's.
+        let id = if self.policy.log_only() {
+            format!("{id} --log-only")
+        } else {
+            id.to_string()
+        };
         if banner::clean(argument) != *argument
             || argument.contains('\\')
             || self.profile.to_str().is_none()
@@ -2767,44 +2862,64 @@ fn answer_yes(
 mod tests {
     use super::*;
 
-    /// **`box run` creates the box home and `~/.local/bin` when they are missing**, because Box Core
-    /// protects only a path that exists, and leaves `~/.strands/box` alone when the box home is
-    /// elsewhere.
+    /// **A log-only run refuses a folder a later run trusts that is not there**: the project's
+    /// `.box`, `~/.local/bin` whether missing or a dangling link, and `~/.strands/box` when the box
+    /// home is elsewhere. `box` creates none of them.
     #[test]
-    fn a_run_creates_the_folders_a_later_run_trusts() {
+    fn a_log_only_run_refuses_the_folders_it_cannot_protect() {
         let root = tempfile::tempdir().expect("a root");
         let mut host = Host::current();
         host.set_home(root.path().join("home"));
-        std::fs::create_dir(&host.home).expect("the home");
         host.box_home = host.home.join("elsewhere/box");
-        create_trusted_folders(&host);
-        assert!(host.box_home.is_dir(), "the box home is created");
-        assert!(
-            host.home.join(".local/bin").is_dir(),
-            "~/.local/bin is created"
-        );
-        assert!(
-            !host.home.join(".strands/box").exists(),
-            "~/.strands/box is not created when the box home is elsewhere"
-        );
+        let workspace = host.home.join("project");
+        std::fs::create_dir_all(&workspace).expect("a project");
+        let missing = |host: &Host| match refuse_unprotectable_folders(host, &workspace) {
+            Err(Error::LogOnlyFolderMissing { path, .. }) => Some(path),
+            Err(other) => panic!("{other}"),
+            Ok(()) => None,
+        };
+        assert_eq!(missing(&host), Some(workspace.join(".box")));
+        std::fs::create_dir(workspace.join(".box")).expect("the .box");
+        assert_eq!(missing(&host), Some(host.home.join(".local/bin")));
+        std::fs::create_dir(host.home.join(".local")).expect("~/.local");
+        std::os::unix::fs::symlink(root.path().join("gone"), host.home.join(".local/bin"))
+            .expect("a dangling ~/.local/bin");
+        assert_eq!(missing(&host), Some(host.home.join(".local/bin")));
+        std::fs::remove_file(host.home.join(".local/bin")).expect("the link removed");
+        std::fs::create_dir(root.path().join("bin")).expect("a real folder");
+        std::os::unix::fs::symlink(root.path().join("bin"), host.home.join(".local/bin"))
+            .expect("a ~/.local/bin link to a folder");
+        assert_eq!(missing(&host), Some(host.home.join(".strands/box")));
+        std::fs::create_dir_all(host.home.join(".strands/box")).expect("the installed box home");
+        assert_eq!(missing(&host), None);
+        assert!(!host.box_home.exists(), "box creates nothing");
+    }
 
-        // A `~/.local` that is a link, and a box home outside the home, are left alone.
-        let mut linked = Host::current();
-        linked.set_home(root.path().join("linked-home"));
-        std::fs::create_dir(&linked.home).expect("a second home");
-        std::fs::create_dir(root.path().join("target")).expect("a link target");
-        std::os::unix::fs::symlink(root.path().join("target"), linked.home.join(".local"))
-            .expect("a linked ~/.local");
-        linked.box_home = root.path().join("outside/box");
-        create_trusted_folders(&linked);
-        assert!(
-            !root.path().join("target/bin").exists(),
-            "nothing is made through the link"
-        );
-        assert!(
-            !linked.box_home.exists(),
-            "a box home outside the home is not made here"
-        );
+    /// **`--box-id` refuses a saved run whose `box.toml` does not say its mode**, in either mode.
+    #[test]
+    fn box_id_refuses_a_saved_run_of_an_unknown_mode() {
+        let root = tempfile::tempdir().expect("a root");
+        let saved = Instance {
+            name: "b-0000000000000000".to_string(),
+            directory: root.path().join("saved"),
+            box_directory: root.path().join("saved/box"),
+        };
+        std::fs::create_dir_all(&saved.directory).expect("a saved run");
+        for text in [
+            "not toml =",
+            "[policy]\nsource = \"policy.dw\"\nenforcement = \"other\"\n",
+        ] {
+            std::fs::write(saved.directory.join("box.toml"), text).expect("its box.toml");
+            for log_only in [false, true] {
+                assert!(
+                    matches!(
+                        refuse_other_mode(&saved, &saved.name, log_only),
+                        Err(Error::BoxIdOtherMode { .. })
+                    ),
+                    "{text:?} {log_only}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -2976,6 +3091,7 @@ mod tests {
                     observations: None,
                     resources: None,
                     install: None,
+                    log_only: false,
                 },
             )
             .unwrap()

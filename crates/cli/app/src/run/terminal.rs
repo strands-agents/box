@@ -88,6 +88,8 @@ pub(super) fn run(
             .display()
             .to_string(),
     );
+    // A log-only run says so from its first frame, before the policy worker reports.
+    banner.policy.log_only = launch.policy.log_only();
     banner.history = Some(HistoryCommands {
         all: launch.history_command(false),
         denials: launch.history_command(true),
@@ -261,13 +263,7 @@ impl BannerWorker {
         Self::spawn(initial, move |request| {
             for _ in 0..DECISIONS_PER_FRAME {
                 let Some(decision) = decisions() else { break };
-                banner.record(
-                    decision.permitted,
-                    &decision.action,
-                    &decision.resource,
-                    decision.reason.as_deref(),
-                    &decision.rule,
-                );
+                banner.record_decision(&decision);
             }
             banner.activity = request.activity;
             banner.policy = request.policy;
@@ -420,7 +416,10 @@ fn relay(
     let mut drawn = None;
     let mut dirty = true;
     let mut activity = ActivityView::default();
-    let mut policy_status = PolicyStatus::default();
+    let mut policy_status = PolicyStatus {
+        log_only: policy.is_some_and(|policy| policy.log_only),
+        ..PolicyStatus::default()
+    };
     let mut pending_input = PendingInput::default();
     let mut forwarded_input = Vec::new();
     let mut bytes = [0_u8; 16 * 1024];
@@ -1106,6 +1105,7 @@ mod tests {
                     resource: format!("host-{index}:443"),
                     reason: Some("no permit matched".into()),
                     rule: "<default-deny>".into(),
+                    let_through: false,
                 })
                 .unwrap();
         }

@@ -79,6 +79,7 @@ pull request that changes what an entry says fixes that entry.
   - [The telemetry choice lives with the installation ID](#the-telemetry-choice-lives-with-the-installation-id)
   - [A banner failure keeps the agent running](#banner-failure-keeps-the-agent-running)
   - [Policy off turns off what the operator adds, and keeps each forbid `box` writes for every box or to protect itself](#policy-off-keeps-the-forbids-box-writes)
+  - [`box run --log-only` trials a policy for one run, and refuses what it can't keep safe](#log-only-is-one-runs-choice)
   - [A run's grants and rules are what the profile says, so `box run` sets no input](#box-run-takes-no-option-values)
   - [The workspace is the current directory, and `[project] access` decides the grants `box` adds there](#the-workspace-is-the-current-directory)
   - [The profile's project access is one level that sets the project grants and permits `box` adds](#project-access-is-one-profile-level)
@@ -1438,6 +1439,29 @@ choices.
 **Cost.** While policy is off, the Shell and Monty can read a `deny` path and change a `deny_write`
 folder, including a program a later run runs. The agent's sandbox still holds both.
 
+<a id="log-only-is-one-runs-choice"></a>
+### `box run --log-only` trials a policy for one run, and refuses what it can't keep safe
+
+`--log-only` compiles `[policy] enforcement = "log_only"` for that run, so Box Core records each
+policy denial and lets the action go ahead. It changes how the rules apply, not a grant or a rule.
+The run also lists the project's `.box` in `[protected]`, and refuses to start when a folder a
+later run trusts isn't there to protect: the project's `.box`, and `~/.strands/box` when
+`BOX_HOME` moves the box home, and `~/.local/bin`; `box` creates none of them. It also refuses a program under a write grant that only a
+`deny_write` folder keeps from the Shell and Monty, because log-only lets the `deny_write_*`
+forbids through. Ctrl+\ leaves policy on, because policy off would replace the
+policy on trial. `--box-id` refuses a saved run of the other mode, because a box keeps one history
+and a trial's actions would count toward an enforced run's rules. A policy edit that names a rule
+file the run doesn't protect needs a restart.
+
+**Rejected.** A profile setting: it persists, so a profile could quietly stop enforcing. Creating
+a missing `.box` or `~/.strands/box`: `box` would leave folders the operator didn't ask for.
+Keeping Ctrl+\ working: while policy is off, the records stop showing what the trial policy would
+deny. Letting `--box-id` cross modes: an enforced run would inherit the trial's history.
+
+**Cost.** The policy protects nothing during a log-only run: the Shell and Monty can read the
+operator's home and credentials, and the gateway attaches a bound credential to a request the policy
+would deny. A first log-only run in a project without `.box` stops until the operator makes it.
+
 <a id="box-run-takes-no-option-values"></a>
 ### A run's grants and rules are what the profile says, so `box run` sets no input
 
@@ -1445,8 +1469,10 @@ folder, including a program a later run runs. The agent's sandbox still holds bo
 [flags](../../cli/cli.md#box-run) changes a grant or a rule. An
 operator's value lives only in the profile's `[options]`, where `box profile create --option`
 writes it. `--box-id` picks only the box: `name`, `box_dir`, `${{ box }}`, the records path, and
-so the history that `when temporal` rules read. When `box` shows its banner, it sets the agent's
-`TERM` and `COLORTERM`.
+so the history that `when temporal` rules read. `--log-only` changes only how the rules apply and
+adds protections, never a grant or a rule
+([log-only is one run's choice](#log-only-is-one-runs-choice)). When `box` shows its banner, it
+sets the agent's `TERM` and `COLORTERM`.
 
 **Rejected.** `box run --option name=value` for one run: tried first, and two runs of one profile
 could then get different grants or rules with no record in the profile.
@@ -1761,16 +1787,18 @@ starts. A write grant over `~/.strands` covers the protected box home
 and is refused. Other Strands tools can receive write grants for their own subfolders.
 It also refuses programs under write grants: existing absolute `command` files (except the
 arguments of [a detected server that no profile extends](#a-detected-servers-arguments-are-not-programs)),
-`exec` entries, `PATH` directories, and an `exec` folder that holds a write grant. Containment denies `<workspace>/.box`; policy forbids cover it, each box home outside the run's storage directories and each tool's storage (so each launcher cache too), the resources directory when it lies outside every box home, as with `BOX_RESOURCES`, and each other protected root outside every box home, such as `~/.local/bin` and the install root of the running `box`, so an operator permit cannot let the Shell or Monty change a root that no write grant may reach. They cover only the protected roots: a program, an `exec` entry, a `PATH` directory, and a source file are refused as write grants but get no forbid, so an operator permit reaches them.
-`box` also names the protected roots and the trusted profile and policy files that exist in Box
-Core's `[protected]` table, with the storage directories, each tool's storage, and the run's tool
-scratch as `except` entries and each launcher cache as a `grants` entry. Box Core then refuses a
-Shell or Monty change to them beneath policy, so the protection holds even when policy lets a
-denial through.
+`exec` entries, `PATH` directories, and an `exec` folder that holds a write grant. Containment denies `<workspace>/.box`; policy forbids cover it, and in a log-only run `[protected]` does too, each box home outside the run's storage directories and each tool's storage (so each launcher cache too), the resources directory when it lies outside every box home, as with `BOX_RESOURCES`, and each other protected root outside every box home, such as `~/.local/bin` and the install root of the running `box`, so an operator permit cannot let the Shell or Monty change a root that no write grant may reach. They cover only the protected roots: a program, an `exec` entry, a `PATH` directory, and a source file are refused as write grants but get no forbid, so an operator permit reaches them.
+A [log-only run](#log-only-is-one-runs-choice), whose policy lets these forbids through, also names
+the protected roots, the trusted profile and policy files, and `<workspace>/.box` in Box Core's
+`[protected]` table, with the storage directories and each tool's storage as `except` entries and
+each launcher cache and the run's tool scratch as `grants` entries. Box Core then refuses a Shell
+or Monty change to them beneath policy. An enforcing run names no table, because the forbids hold
+there.
 A program inside a `deny_write` folder passes when every process that holds the write grant has that folder in its `deny_write`, as a profile's `[filesystem] deny_write` gives each of them ([below](#an-agents-deny-write-folder-is-closed-to-the-shell-and-monty)), so a tool that can write it without one still refuses the run. `box` adds forbids on `fs:write`, `fs:delete`, and `fs:move` for each `deny_write` folder, as it does for `.box`, forbids moving or deleting each folder between it and its write grant, so its path cannot change, and drops a `deny_write` folder that no agent write grant reaches.
 
 **Rejected.** The `deny` entries alone: the Strands Shell and Monty run outside the cage, so the
-`deny` entries never reach them; the policy and Box Core's `[protected]` table do. Protecting only `BOX_HOME` when it is set: a box could then write the
+`deny` entries never reach them; the policy does, and Box Core's `[protected]` table in a log-only
+run. Protecting only `BOX_HOME` when it is set: a box could then write the
 installed `box` that the operator runs next. Leaving launcher caches out of the forbids, or letting
 another process's write grant reach one: an operator permit or such a grant then lets the Shell, Monty, or the agent
 put code in the cache that a later run's server runs with its keys.

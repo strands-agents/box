@@ -17,6 +17,10 @@ pub(super) struct PolicyStatus {
     pub(super) failed: bool,
     pub(super) reloaded: bool,
     pub(super) pending: bool,
+    /// Whether the run records each policy denial and lets the action go ahead.
+    pub(super) log_only: bool,
+    /// Whether the last Ctrl+\ was refused because the run is log-only.
+    pub(super) toggle_refused: bool,
 }
 
 impl Default for PolicyStatus {
@@ -27,6 +31,8 @@ impl Default for PolicyStatus {
             failed: false,
             reloaded: false,
             pending: false,
+            log_only: false,
+            toggle_refused: false,
         }
     }
 }
@@ -39,11 +45,17 @@ pub(super) struct Decision {
     pub(super) resource: String,
     pub(super) reason: Option<String>,
     pub(super) rule: String,
+    /// Whether log-only mode let a denied operation go ahead, rather than Box refusing it.
+    pub(super) let_through: bool,
 }
 
 impl From<strands_box::PolicyDecision> for Decision {
     fn from(decision: strands_box::PolicyDecision) -> Self {
         Self {
+            let_through: matches!(
+                decision.enforcement,
+                strands_box::DecisionEnforcement::LetThrough { .. }
+            ),
             permitted: decision.permitted,
             action: decision.action,
             resource: decision.resource,
@@ -72,6 +84,8 @@ pub(super) struct Banner {
     /// The `box runs history` commands for this run, which the full view offers to copy.
     pub(super) history: Option<HistoryCommands>,
     blocked: u64,
+    /// How many of the `blocked` operations log-only mode let go ahead.
+    let_through: u64,
     total: u64,
     denials: VecDeque<Arc<Operation>>,
     operations: VecDeque<Arc<Operation>>,
@@ -111,6 +125,7 @@ impl Banner {
             copied: None,
             history: None,
             blocked: 0,
+            let_through: 0,
             total: 0,
             denials: VecDeque::new(),
             operations: VecDeque::new(),
@@ -119,6 +134,7 @@ impl Banner {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn record(
         &mut self,
         permitted: bool,
@@ -127,7 +143,19 @@ impl Banner {
         reason: Option<&str>,
         rule: &str,
     ) {
-        self.add(permitted, action, resource, reason, rule, None);
+        self.record_decision(&Decision {
+            permitted,
+            action: action.to_owned(),
+            resource: resource.to_owned(),
+            reason: reason.map(str::to_owned),
+            rule: rule.to_owned(),
+            let_through: false,
+        });
+    }
+
+    /// Add one decision of this run, as Box Core reported it.
+    pub(super) fn record_decision(&mut self, decision: &Decision) {
+        self.add(decision, None);
     }
 
     /// Add the decisions earlier runs of this box recorded, before this run makes any, so the
@@ -135,40 +163,41 @@ impl Banner {
     pub(super) fn restore(&mut self, saved: crate::records::Saved) {
         saved.each(|decision| {
             self.add(
-                decision.permitted,
-                decision.action,
-                decision.resource,
-                decision.reason,
-                decision.rule,
+                &Decision {
+                    permitted: decision.permitted,
+                    action: decision.action.to_owned(),
+                    resource: decision.resource.to_owned(),
+                    reason: decision.reason.map(str::to_owned),
+                    rule: decision.rule.to_owned(),
+                    let_through: false,
+                },
                 Some(decision.time.unwrap_or(UNIX_EPOCH)),
             );
         });
     }
 
-    fn add(
-        &mut self,
-        permitted: bool,
-        action: &str,
-        resource: &str,
-        reason: Option<&str>,
-        rule: &str,
-        recorded: Option<SystemTime>,
-    ) {
+    fn add(&mut self, decision: &Decision, recorded: Option<SystemTime>) {
+        let permitted = decision.permitted;
         self.total = self.total.saturating_add(1);
-        let operation = Arc::new(Operation::at(
+        let mut operation = Operation::at(
             self.total,
             permitted,
-            action,
-            resource,
-            reason,
-            rule,
+            &decision.action,
+            &decision.resource,
+            decision.reason.as_deref(),
+            &decision.rule,
             recorded.unwrap_or_else(SystemTime::now),
-        ));
+        );
+        operation.let_through = decision.let_through && !permitted;
+        let operation = Arc::new(operation);
         if !permitted {
             if recorded.is_none() {
                 self.denial_at = Some(Instant::now());
             }
             self.blocked = self.blocked.saturating_add(1);
+            if operation.let_through {
+                self.let_through = self.let_through.saturating_add(1);
+            }
             if self.denials.len() == HISTORY_LIMIT {
                 self.denials.pop_front();
             }
@@ -225,15 +254,41 @@ impl Banner {
     }
 
     fn count(&self) -> String {
-        format!(
-            "{} {} denied",
-            self.blocked,
-            if self.blocked == 1 {
+        let operations = |count: u64| {
+            if count == 1 {
                 "operation"
             } else {
                 "operations"
             }
-        )
+        };
+        if !self.policy.log_only {
+            return format!("{} {} denied", self.blocked, operations(self.blocked));
+        }
+        // In log-only mode a policy denial goes ahead, and what Box still refuses is counted apart.
+        let refused = self.blocked - self.let_through;
+        let would = format!(
+            "{} {} would be denied",
+            self.let_through,
+            operations(self.let_through)
+        );
+        if refused == 0 {
+            would
+        } else {
+            format!("{would} • {refused} refused")
+        }
+    }
+
+    /// The short count beside the activity title.
+    fn short_count(&self) -> String {
+        if !self.policy.log_only {
+            return format!("{} denied", self.blocked);
+        }
+        let refused = self.blocked - self.let_through;
+        if refused == 0 {
+            format!("{} would be denied", self.let_through)
+        } else {
+            format!("{} would be denied • {refused} refused", self.let_through)
+        }
     }
 
     pub(super) fn recent_denial(&self) -> Option<&Operation> {
@@ -254,12 +309,40 @@ impl Banner {
             "○ box"
         };
         let profile = format!(" • {}", self.profile);
-        let policy_notice = self
+        let recent = self
             .policy
             .changed_at
-            .is_some_and(|at| !self.policy.enabled || at.elapsed() < Duration::from_secs(5));
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(5));
+        let policy_notice = self.policy.log_only
+            || self
+                .policy
+                .changed_at
+                .is_some_and(|_| !self.policy.enabled || recent);
         let message = policy_notice
             .then(|| {
+                if self.policy.log_only {
+                    let denial = self.recent_denial().filter(|_| minimized);
+                    return match (self.policy.pending, self.policy.failed, denial) {
+                        _ if recent && self.policy.toggle_refused => {
+                            " LOG-ONLY • Ctrl+\\ is off ".to_owned()
+                        }
+                        (true, false, _) => " LOG-ONLY (update ready) ".to_owned(),
+                        (true, true, _) => " LOG-ONLY (reload failed) ".to_owned(),
+                        (false, _, Some(operation)) => format!(
+                            " LOG-ONLY • {} {} {} ({}) ",
+                            if operation.let_through {
+                                "WOULD DENY"
+                            } else {
+                                "BLOCKED"
+                            },
+                            operation.action,
+                            operation.resource,
+                            operation.reason
+                        ),
+                        (false, true, None) => " LOG-ONLY (update failed) ".to_owned(),
+                        (false, false, None) => " LOG-ONLY ".to_owned(),
+                    };
+                }
                 match (self.policy.enabled, self.policy.failed) {
                     (true, false) if self.policy.pending => " UPDATE READY • Ctrl+Alt+R reload ",
                     (true, true) if self.policy.pending => " RELOAD FAILED • Ctrl+Alt+R retry ",
@@ -285,7 +368,7 @@ impl Banner {
         let notice_width =
             policy_notice.then(|| display_width(identity) + display_width(&profile) + policy_width);
         let title = self.activity.title();
-        let compact_activity = format!("{title} • {} denied", self.blocked);
+        let compact_activity = format!("{title} • {}", self.short_count());
         let minimum_controls = display_width(r" Ctrl+\ • Ctrl+] ");
         let reload_hint = if self.policy.pending && self.policy.enabled && !policy_notice {
             fit(
@@ -342,7 +425,12 @@ impl Banner {
             activity_start.map_or(left_width, |start| start + display_width(title) + 2)
                 + hint_width,
         );
-        let (policy, minimize) = [r"Ctrl+\ policy on/off", r"Ctrl+\"]
+        let toggle_label = if self.policy.log_only {
+            r"Ctrl+\ off in log-only"
+        } else {
+            r"Ctrl+\ policy on/off"
+        };
+        let (policy, minimize) = [toggle_label, r"Ctrl+\"]
             .into_iter()
             .find_map(|policy| {
                 [compact_activity.as_str(), title]
@@ -697,6 +785,73 @@ mod tests {
                 .line
                 .contains(" • ~/project • 2 operations denied")
         );
+    }
+
+    /// **A log-only run's banner says so and words each denial as one that would be made**, because
+    /// Box Core lets the action go ahead; a refused Ctrl+\ says the toggle is off.
+    #[test]
+    fn a_log_only_banner_names_the_mode_and_words_denials_as_would_be() {
+        let mut banner = Banner::new("custom", "/run/box.toml", "/run/policy.dw");
+        banner.cwd = "~/project".into();
+        let decision = |resource: &str, let_through: bool| Decision {
+            permitted: false,
+            action: "fs:write".into(),
+            resource: resource.into(),
+            reason: Some("no permit".into()),
+            rule: "<default-deny>".into(),
+            let_through,
+        };
+        banner.policy.log_only = true;
+        banner.record_decision(&decision("/x", true));
+        let recent = banner.heading(120, None, true);
+        assert!(recent.policy_notice, "a log-only run always shows its mode");
+        assert!(
+            recent
+                .line
+                .contains(" LOG-ONLY • WOULD DENY fs:write /x (no permit) "),
+            "{}",
+            recent.line
+        );
+        let wide = banner.heading(200, None, true).line;
+        assert!(wide.contains(r"Ctrl+\ off in log-only"), "{wide}");
+
+        // What Box still refuses in log-only mode, such as a protected path, is not a would-deny.
+        banner.record_decision(&decision("/.box/x", false));
+        let refused = banner.heading(160, None, true).line;
+        assert!(
+            refused.contains(" LOG-ONLY • BLOCKED fs:write /.box/x (no permit) "),
+            "{refused}"
+        );
+        banner.denial_at = None;
+        let quiet = banner.heading(160, None, true).line;
+        assert!(quiet.contains(" LOG-ONLY "), "{quiet}");
+        assert!(
+            quiet.contains("1 operation would be denied • 1 refused"),
+            "{quiet}"
+        );
+
+        banner.policy.toggle_refused = true;
+        banner.policy.changed_at = Some(Instant::now());
+        let off = banner.heading(120, None, true).line;
+        assert!(off.contains(r" LOG-ONLY • Ctrl+\ is off "), "{off}");
+        banner.policy.toggle_refused = false;
+        for (pending, failed, notice) in [
+            (true, false, " LOG-ONLY (update ready) "),
+            (true, true, " LOG-ONLY (reload failed) "),
+            (false, true, " LOG-ONLY (update failed) "),
+        ] {
+            banner.policy.pending = pending;
+            banner.policy.failed = failed;
+            let line = banner.heading(160, None, true).line;
+            assert!(line.contains(notice), "{notice}: {line}");
+        }
+
+        banner.policy = PolicyStatus::default();
+        banner.policy.enabled = false;
+        banner.policy.changed_at = Some(Instant::now());
+        let enforcing = banner.heading(120, None, true).line;
+        assert!(enforcing.contains("2 operations denied"), "{enforcing}");
+        assert!(enforcing.contains(r"Ctrl+\ policy on/off"), "{enforcing}");
     }
 
     #[test]
