@@ -748,10 +748,7 @@ mod tests {
         let record = Record {
             enforcement: Default::default(),
             version: crate::record::config::RECORD_VERSION,
-            experimental_features: crate::record::config::ExperimentalFeatures {
-                secret_sources: true,
-                ..Default::default()
-            },
+            experimental_features: Default::default(),
             file_attributes: false,
             gateway: Default::default(),
             limits: Default::default(),
@@ -787,8 +784,8 @@ mod tests {
             telemetry: BTreeMap::new(),
             secret_source: entries(&program.table("op", std::path::Path::new("/bin/sh"))),
         };
-        let checked = SecretSources::check_for_tests(&record, std::io::sink())
-            .expect("the program is checked");
+        let checked =
+            SecretSources::check(&record, &[], std::io::sink()).expect("the program is checked");
         // A clone that a later step kept shares the one set of sources.
         let kept = checked.backend().clone();
         let (_, telemetry) = checked.fetch_telemetry(std::io::sink());

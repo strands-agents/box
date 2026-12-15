@@ -82,11 +82,11 @@ The file carries fourteen keys. `name` and `box_dir` are required.
 | `[agent]` | table | The one process the box runs. |
 | `[tool.<name>]` | tables | One process each, which the agent selects by invocation. The label takes the same characters as `name`. |
 | `[egress.<name>]` | tables | Which secret attaches to which outbound destination. |
-| `[secret-source.<scheme>]` | tables | Experimental: the host program that reads the secret of a reference in `<scheme>://`. See [`[secret-source.<scheme>]`](#secret-sourcescheme). |
+| `[secret-source.<scheme>]` | tables | The host program that reads the secret of a reference in `<scheme>://`. See [`[secret-source.<scheme>]`](#secret-sourcescheme). |
 | `[mcp.<name>]` | tables | The MCP servers this box declares. |
 | `[telemetry.<label>]` | tables | Where this box's decision records and agent spans go. |
 | `file-attributes` | boolean | Whether write folders on macOS may also set file times, and with them set-ID bits, the group, the owner, and access control lists. `false` by default. |
-| `[experimental-features]` | table | Optional experimental features: native filesystem policy checks, tool grammars, ingress, and secret sources. Each is disabled by default. |
+| `[experimental-features]` | table | Optional experimental features: native filesystem policy checks, tool grammars, and ingress. Each is disabled by default. |
 | `[limits]` | table | Execution limits for Strands Shell. |
 | `monty` | boolean | Whether a bare `python3` or `python` in the Shell runs Monty, Box's built-in Python subset. `true` by default. With `false`, both names resolve like any other program: a `[tool.python3]` or `[tool.python]`, else the host's `PATH`. |
 | `[gateway]` | table | Settings for every request through the egress gateway: `upgrade_http`, the hosts whose plain `http://` on port 80 the gateway sends as `https://` on port 443. See [`[gateway]`](#gateway). |
@@ -341,8 +341,10 @@ by default.
 `ingress = true` turns on [`[[agent.ingress]]`](#agentingress), which is experimental and off by
 default.
 
-`secret-sources = true` turns on [`[secret-source.<scheme>]`](#secret-sourcescheme), which is
-experimental and off by default.
+`secret-sources = true` has no effect. A [`[secret-source.<scheme>]`](#secret-sourcescheme) table
+loads without it, and a configuration from an earlier build, which required the key for a table,
+still loads. `secret-sources = false` has no effect in a file with no table, and it is refused
+beside a table.
 
 The former `linux-storage-mounts` key is rejected even when its value is `false`.
 Remove that key. On Linux, use the per-process `filesystem.receive_mounts` setting described in
@@ -1275,18 +1277,12 @@ because Box strips that placeholder.
 
 ## `[secret-source.<scheme>]`
 
-> **Status.** Experimental.
-
 Each table declares one host program that reads a secret, and the table's name is the scheme of
 the references that the program serves. Box runs the program itself, outside every sandbox, with
 your rights. A route, a remote MCP server, a backend `auth`, or a telemetry target then names a
-secret in that scheme, and the workload gets a placeholder. Set `secret-sources = true` in
-[`[experimental-features]`](#experimental-features) to load the table.
+secret in that scheme, and the workload gets a placeholder.
 
 ```toml
-[experimental-features]
-secret-sources = true
-
 [secret-source.op]
 protocol        = "box.secret-source.v1"
 command         = ["/opt/homebrew/bin/op", "read", "op://{ref}"]
@@ -1319,8 +1315,9 @@ A reference in a declared scheme can end with `#FIELD`, such as
 
 Each of these is refused when the configuration loads:
 
-- A table while `secret-sources` is off: ``invalid `[secret-source.op]` table: a secret source is
-  experimental: set `secret-sources = true` in `[experimental-features]` to load it``.
+- A table beside `secret-sources = false` in [`[experimental-features]`](#experimental-features):
+  ``invalid `[secret-source.op]` table: `secret-sources = false` in `[experimental-features]` does
+  not stop a secret source: remove this table to stop the source, or remove the key``.
 - A reserved scheme, an absent `protocol`, another `protocol`, an empty `command`, a program that
   is not an absolute path, a `command` with no `{ref}` in its arguments, an `output` other than
   `text` or `json`, and an unknown key.
@@ -1347,7 +1344,9 @@ Each of these is refused when the configuration loads:
   permits to that route's destinations is signed as the identity that reads the vault.
 
 A box that declares a source stores its record at version 39, and so does a box with a
-`secret.env` key. An older build refuses that record.
+`secret.env` key. A build that knows no secret source refuses that record. The record that this
+build stores also holds `secret-sources = true`, whatever `box.toml` holds, so an earlier build
+that required that key can read the record. That build still requires the key in `box.toml`.
 
 ### How a run reads the secrets
 
