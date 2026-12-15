@@ -1728,6 +1728,120 @@ mod credsd_e2e {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// The session token, holding `/`, `+`, and `=` so its percent-encoding differs from its text.
+    const SIGNED_TOKEN: &str = "e2eSession/Token+Example=";
+    const SIGNED_KEY_ID: &str = "ASIASIGNEDE2E";
+    const SIGNED_SECRET: &str = "e2eSignedSecretKeyExample";
+
+    /// Sign one request over the fake daemon, which vends the `SIGNED_*` credentials, and return
+    /// the response scrubber that the signed attachment carries.
+    fn signed_redactor() -> credentials::ResponseRedactor {
+        let path = socket_path();
+        let mut response = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"result":{{"credential":"login","material":{{"type":"session_credentials","access_key_id":"{SIGNED_KEY_ID}","secret_access_key":"{SIGNED_SECRET}","session_token":"{SIGNED_TOKEN}"}},"expires_at":"2027-01-01T00:00:00Z","provenance":"minted_for_request"}}}}"#
+        )
+        .into_bytes();
+        response.push(b'\n');
+        let (_rx, handle) = fake_daemon(path.as_path(), response);
+
+        let (_, redactor) = credsd_vault(path.clone())
+            .attach_with_redactor(bedrock_request(&[]))
+            .expect("the signed resolve succeeds against the fake daemon")
+            .expect("the amazonaws.com destination is bound");
+
+        handle.join().expect("the daemon thread joins");
+        let _ = std::fs::remove_file(&path);
+        redactor.expect("a signed attachment carries a scrubber for its credentials")
+    }
+
+    /// Scan `body` as a response with `status`, in two chunks split mid-body.
+    fn scrub(redactor: credentials::ResponseRedactor, status: u16, body: &str) -> String {
+        let Some(mut redactor) = redactor.for_status(status) else {
+            return body.to_string();
+        };
+        let (first, second) = body.as_bytes().split_at(body.len() / 2);
+        let mut out = redactor.push(first);
+        out.extend(redactor.push(second));
+        out.extend(redactor.finish());
+        String::from_utf8(out).expect("the scrubbed body stays UTF-8")
+    }
+
+    /// The bytes of `value` as S3 writes them in `<CanonicalRequestBytes>`.
+    fn s3_hex(value: &str) -> String {
+        value
+            .bytes()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// A signed route's `SignatureDoesNotMatch` echo reaches the workload with the session token,
+    /// the key id, and the secret key redacted from the text, the hex bytes, and the query.
+    #[test]
+    fn a_signed_route_error_echo_is_redacted_in_every_form() {
+        let canonical = format!("x-amz-security-token:{SIGNED_TOKEN}\n");
+        let percent = SIGNED_TOKEN
+            .replace('/', "%2F")
+            .replace('+', "%2B")
+            .replace('=', "%3D");
+        let body = format!(
+            "<Error><Code>SignatureDoesNotMatch</Code><AWSAccessKeyId>{SIGNED_KEY_ID}</AWSAccessKeyId>\
+             <CanonicalRequest>{canonical}</CanonicalRequest>\
+             <CanonicalRequestBytes>{}</CanonicalRequestBytes>\
+             <Query>X-Amz-Security-Token={percent}</Query><Secret>{SIGNED_SECRET}</Secret></Error>",
+            s3_hex(&canonical),
+        );
+
+        let scrubbed = scrub(signed_redactor(), 403, &body);
+
+        for (form, leaked) in [
+            ("token text", SIGNED_TOKEN.to_string()),
+            ("token hex", s3_hex(SIGNED_TOKEN)),
+            ("token percent-encoded", percent.clone()),
+            ("key id", SIGNED_KEY_ID.to_string()),
+            ("secret key", SIGNED_SECRET.to_string()),
+        ] {
+            assert!(!scrubbed.contains(&leaked), "the {form} leaked: {scrubbed}");
+        }
+        assert!(scrubbed.contains("<Code>SignatureDoesNotMatch</Code>"));
+    }
+
+    /// A success response is scanned for the credentials' text only, so a streamed reply holds back
+    /// no more than the credentials' length.
+    #[test]
+    fn a_signed_route_success_response_is_scanned_for_the_text_only() {
+        let hex = s3_hex(SIGNED_TOKEN);
+        let body =
+            format!("{{\"echo\":\"{SIGNED_TOKEN}\",\"hex\":\"{hex}\",\"id\":\"{SIGNED_KEY_ID}\"}}");
+
+        let scrubbed = scrub(signed_redactor(), 200, &body);
+
+        assert!(
+            !scrubbed.contains(SIGNED_TOKEN),
+            "the token leaked: {scrubbed}"
+        );
+        assert!(
+            !scrubbed.contains(SIGNED_KEY_ID),
+            "the key id leaked: {scrubbed}"
+        );
+        assert!(
+            scrubbed.contains(&hex),
+            "a success response is not scanned for the hex form: {scrubbed}"
+        );
+    }
+
+    /// The signed credentials are redacted from a response header too.
+    #[test]
+    fn a_signed_route_response_header_is_redacted() {
+        let redactor = signed_redactor()
+            .for_status(200)
+            .expect("the text forms are scanned in a success response");
+        let echoed = redactor
+            .redact_header(&format!("token={SIGNED_TOKEN}; key={SIGNED_KEY_ID}"))
+            .expect("the header held the credentials");
+        assert_eq!(echoed, "token=[REDACTED]; key=[REDACTED]");
+    }
+
     /// A relative credsd socket is refused when the vault opens, naming the path.
     #[test]
     fn a_relative_credsd_socket_is_refused_at_open() {

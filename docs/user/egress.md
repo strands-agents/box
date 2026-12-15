@@ -257,6 +257,14 @@ global `<service>.amazonaws.com` (signed for `us-east-1`), or an API Gateway
 `<id>.execute-api.<region>.amazonaws.com`. Any other shape, such as a PrivateLink (`vpce`) host or an
 AgentCore gateway host, can't be signed, and the gateway refuses the request.
 
+The gateway replaces the credentials it signed a request with, wherever they appear in the response,
+with `[REDACTED]`. That covers the session token, the access key ID, and the secret access key, in
+the headers and the body. In an error response, status 400 or above, it also replaces their
+percent-encoded forms and the space-separated hex bytes that S3 writes in a
+`SignatureDoesNotMatch` error. A streamed response from a signed route waits for a tail as long as
+those credentials, about 1 KB for a session credential, before each chunk reaches the workload. This
+applies to a [backend](#backends) signed with `aws://` too.
+
 Both forms resolve through the AWS SDK, so they share one capability. A bare `aws://` resolves the
 default credential provider chain, in order: the `AWS_*` environment variables, the profile files
 (including `credential_process`), web identity, the ECS or EKS container endpoint, then EC2 instance

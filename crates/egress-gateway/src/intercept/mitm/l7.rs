@@ -207,7 +207,7 @@ async fn run_l7_legs(
         ));
     }
 
-    let response_checks = match state.controls.apply_exchange_request(&mut req) {
+    let mut response_checks = match state.controls.apply_exchange_request(&mut req) {
         Ok(response_checks) => response_checks,
         Err(reason) => {
             return Ok(refuse(
@@ -331,10 +331,12 @@ async fn run_l7_legs(
             &fwd_target,
             &forwarded_body,
         ) {
-            Ok(mutations) => {
+            Ok((mutations, redactors)) => {
                 for mutation in mutations {
                     mutation.apply(&mut req.headers, &mut req.target);
                 }
+                // The backend can echo its signing credentials, so its response is scanned too.
+                response_checks.extend(redactors);
             }
             Err(reason) => {
                 return Ok(refuse(
@@ -462,7 +464,7 @@ async fn run_l7_legs(
     // line as the reason.
     head.headers.remove(crate::PROXY_ORIGIN_HEADER);
 
-    let controls = match response_checks.controls(&mut head.headers) {
+    let controls = match response_checks.controls(head.status, &mut head.headers) {
         Ok(controls) => controls,
         Err(_) => {
             return Ok(WorkloadResponse::refusal(
