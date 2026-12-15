@@ -65,8 +65,9 @@ Tip: Create a new profile with {}.", styled(true, Report::ACCENT, "box profile c
         /// Use the full terminal without the banner.
         #[arg(long, overrides_with = "banner")]
         no_banner: bool,
-        /// Record what the policy would deny and let it go ahead. The sandbox and the protection of
-        /// box's own files still apply.
+        /// Record what the policy would deny and let it go ahead. Your policy protects nothing: the
+        /// box's shell can change your home. The sandbox and the protection of box's own files still
+        /// apply.
         #[arg(long)]
         log_only: bool,
         /// Arguments for the agent, after `--`.

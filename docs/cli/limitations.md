@@ -54,10 +54,12 @@ audit log.
 ## A log-only run protects nothing
 
 In a [log-only run](policies.md#try-a-policy-in-log-only-mode), a request your policy would deny
-goes ahead. The box's shell and Python can read your home and your credential files, and the box
-sends a request with its credential even when your policy would deny it. The sandbox, the box's
-grants, and the protection of what a later run trusts still hold. Run log-only only where that's
-acceptable, such as a machine with no credentials you care about.
+goes ahead. The box's shell and Python can read and change your home: your credential files, and
+files that run later outside any box, such as your shell's startup files, `~/.ssh`, and your git
+configuration. The box also sends a request with its credential even when your policy would deny
+it. The sandbox, the box's grants, and the protection of what a later run of `box` trusts still
+hold. Run log-only only in a disposable machine, such as a virtual machine or a container, that
+holds nothing you'd mind the agent changing.
 
 ## File rules decide only the box's shell
 
