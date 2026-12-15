@@ -514,9 +514,9 @@ mod tests {
         }
     }
 
-    /// **The native-egress set reports a file only where one is there to read**: a regular file,
-    /// or a link that leads to one in whichever directory. A missing path, a dangling link, and a
-    /// directory at the name are left out.
+    /// **The native-egress set reports a file only where one is there to read**: a file that is
+    /// not a directory, or a link that leads to one in whichever directory. A missing path, a
+    /// dangling link, and a directory at the name are left out.
     #[test]
     fn the_native_egress_set_reports_a_file_only_where_one_is_there() {
         let directory = tempfile::tempdir().expect("a directory");
