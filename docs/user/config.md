@@ -277,7 +277,7 @@ Reading a protected path is still up to the policy and the filesystem lists.
 |---|---|---|---|
 | `paths` | string array | empty | Each protected file or directory. An absolute path in its canonical spelling, with no link in it, that exists when the run starts. Create a folder before the run if a later run trusts it. |
 | `except` | string array | empty | Each directory strictly inside a `paths` entry that stays changeable, such as an agent's own state. A `write` grant inside one is allowed. It may not hold a `paths` entry or lie inside another `except` or `grants` entry. |
-| `grants` | string array | empty | Each directory strictly inside a `paths` entry that a process's own `write` grant may reach, such as an MCP server's package cache. Strands Shell and Monty still can't change it. It follows the same rules as `except`. |
+| `grants` | string array | empty | Each directory strictly inside a `paths` entry that a tool's or a local MCP server's own `write` grant may reach, such as a server's package cache. It grants nothing: it only lets startup accept such a grant. The agent's `write` grant there is still refused, and Strands Shell and Monty still can't change it. It follows the same rules as `except`. |
 
 ```toml
 [protected]

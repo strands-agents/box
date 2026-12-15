@@ -176,6 +176,9 @@ pub(crate) struct FilesystemContext<'a> {
     pub(crate) upstream_trust: Vec<PathBuf>,
     /// The host paths that no process of this box may change, from `[protected]`.
     pub(crate) protected: &'a crate::record::config::protected::Protected,
+    /// Whether this table's write grant may reach a `[protected] grants` folder: a tool's or an
+    /// MCP server's, never the agent's.
+    pub(crate) admits_grants: bool,
     /// Every directory a declared MCP program is searched for in, which is the operator's own
     /// `PATH`. A declared program is always a bare name, so the box resolves it there, outside
     /// containment, and a writable directory on that path is a program the workload chose.
@@ -661,6 +664,7 @@ pub(crate) fn judge_read_grant(path: &Path) -> Result<bool, (GrantRefusal, BoxEr
         authority_directories: Vec::new(),
         upstream_trust: Vec::new(),
         protected: &crate::record::config::protected::UNPROTECTED,
+        admits_grants: false,
         program_search_directories: Vec::new(),
         source_paths: &[],
     };
@@ -977,7 +981,8 @@ fn require_nothing_sensitive_stays_reachable(
         let inside = grants.iter().find(|grant| {
             grant.operation == Operation::Write
                 && grant.resolved.starts_with(path)
-                && !protected.admits_grant(&grant.resolved)
+                && !protected.excepts(&grant.resolved)
+                && !(context.admits_grants && protected.admits_grant(&grant.resolved))
                 && !refused(&grant.resolved)
         });
         let encloses = reaching(path).filter(|grant| grant.resolved != *path);
@@ -1157,6 +1162,7 @@ mod tests {
                 authority_directories: Vec::new(),
                 upstream_trust: Vec::new(),
                 protected: &crate::record::config::protected::UNPROTECTED,
+                admits_grants: false,
                 program_search_directories: Vec::new(),
                 source_paths: &[],
             }
@@ -2374,7 +2380,7 @@ mod tests {
             &context,
             &format!("read = [{0:?}]\nwrite = [{0:?}]", text(&open)),
         );
-        // A `grants` entry admits a process's own write grant as `except` does.
+        // A `grants` entry admits a tool's or a server's own write grant, never the agent's.
         let cache = trusted.join("cache");
         std::fs::create_dir_all(&cache).expect("a granted directory");
         let granted = crate::record::config::protected::Protected {
@@ -2382,14 +2388,19 @@ mod tests {
             except: Vec::new(),
             grants: vec![cache.clone()],
         };
-        let granting = FilesystemContext {
+        let writes_cache = format!("read = [{0:?}]\nwrite = [{0:?}]", text(&cache));
+        let server = FilesystemContext {
+            protected: &granted,
+            admits_grants: true,
+            ..fixture.context()
+        };
+        fixture.reach(&server, &writes_cache);
+        let agent = FilesystemContext {
             protected: &granted,
             ..fixture.context()
         };
-        fixture.reach(
-            &granting,
-            &format!("read = [{0:?}]\nwrite = [{0:?}]", text(&cache)),
-        );
+        let refusal = fixture.refusal(&agent, &writes_cache);
+        assert!(refusal.contains("[protected]"), "{refusal}");
         fixture.reach(
             &context,
             &format!(

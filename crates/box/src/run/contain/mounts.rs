@@ -243,6 +243,7 @@ mod tests {
                     authority_directories: vec![],
                     upstream_trust: vec![],
                     protected: &crate::record::config::protected::UNPROTECTED,
+                    admits_grants: false,
                     program_search_directories: vec![],
                     source_paths: &[],
                 },
