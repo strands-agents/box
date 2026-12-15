@@ -1810,7 +1810,7 @@ fn a_rerouted_cookie_route_strips_the_workloads_cookie_and_removes_set_cookie() 
     .unwrap();
 
     let mut client = WorkloadClient::connect(proxy_port(&handle), original, port);
-    // A strip-phantom route mints no placeholder, so the workload's is a fake one.
+    // The strip is unconditional, so the workload can send a made-up placeholder.
     client.send_request(
         "GET",
         "/zen",

@@ -391,7 +391,7 @@ fn a_rerouted_cookie_route_removes_set_cookie_from_the_101() {
     };
     let idle = MitmConfig::default().upstream_read_deadline;
     let mut session = Session::open(true, 50, Route::BackendCookie, idle, handler);
-    // A strip-phantom route mints no placeholder, so the workload's is a fake one.
+    // The strip is unconditional, so the workload can send a made-up placeholder.
     let head = session.handshake("Cookie: session=strands_box_workloadphantom; mine=1\r\n");
     assert!(head.starts_with("HTTP/1.1 101"), "{head}");
     let seen = session.upstream.last_request();
