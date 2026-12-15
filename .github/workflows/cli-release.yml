@@ -5,6 +5,8 @@ name: CLI release
 #
 #   box-cli-<tag>-<triple>.tar.gz   e.g. box-cli-v0.1.0-aarch64-apple-darwin.tar.gz
 #
+# Signed standard builds also produce box-cli-<tag>-aarch64-apple-darwin.pkg.
+#
 # Three targets build: macOS on Apple Silicon, and Linux (glibc) on x86_64 and aarch64. Both
 # Linux targets build against Amazon Linux 2023 and run their package in a container. The
 # cli-release-bundle artifact holds the macOS and ARM64 Linux archives, and the x86_64 Linux
@@ -72,6 +74,13 @@ jobs:
           - triple: aarch64-apple-darwin
             runner: ${{ inputs.native_filesystem_policy && 'xcode-27' || 'macos-latest' }}
     steps:
+      - name: Check approval settings for installer signing
+        if: matrix.target.triple == 'aarch64-apple-darwin' && inputs.sign && !inputs.native_filesystem_policy
+        run: |
+          curl --fail --silent --show-error "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/environments/macos-signing" |
+            jq -e 'any(.protection_rules[]; .type == "required_reviewers" and (.reviewers | length > 0))' ||
+            { echo "::error::Configure a required reviewer for macos-signing before signing installers."; exit 1; }
+
       - name: Checkout code
         uses: actions/checkout@v7
         with:
@@ -301,12 +310,13 @@ jobs:
       inputs.sign == true
     cache-mode: none
     runs-on: macos-latest
-    timeout-minutes: 90
+    timeout-minutes: 125
     environment: macos-signing
     outputs:
       team_id: ${{ vars.CD_SIGNER_TEAM_ID }}
       cli_profile_name: ${{ vars.CD_SIGNER_PROFILE_NAME }}
       package_sha256: ${{ steps.package.outputs.sha256 }}
+      installer_sha256: ${{ steps.package.outputs.installer_sha256 }}
     permissions:
       contents: read
       id-token: write
@@ -392,6 +402,8 @@ jobs:
           set --
           if [ "$NATIVE_FILESYSTEM_POLICY" = true ]; then
             set -- --native-filesystem-policy --build-metadata unsigned-features/native-filesystem-policy.json
+          else
+            set -- --installer-output "signed/box-cli-${NEW_TAG}-aarch64-apple-darwin.pkg"
           fi
           "$RUNNER_TEMP/signing-venv/bin/python" scripts/macos-release-cli.py sign \
             --input "unsigned/box-cli-${NEW_TAG}-aarch64-apple-darwin.tar.gz" \
@@ -402,11 +414,16 @@ jobs:
       - name: Record the signed package's hash
         id: package
         env:
+          BUILD_INSTALLER: ${{ inputs.native_filesystem_policy != true }}
           NEW_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
           sha256=$(shasum -a 256 "signed/box-cli-${NEW_TAG}-aarch64-apple-darwin.tar.gz" | cut -d ' ' -f 1)
           echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
+          if [ "$BUILD_INSTALLER" = true ]; then
+            hash=$(shasum -a 256 "signed/box-cli-${NEW_TAG}-aarch64-apple-darwin.pkg" | cut -d ' ' -f 1)
+            echo "installer_sha256=$hash" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Retain signing evidence
         if: always()
@@ -429,7 +446,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cli-macos-signed-package
-          path: signed/*.tar.gz
+          path: signed/
           if-no-files-found: error
           retention-days: 7
 
@@ -494,6 +511,20 @@ jobs:
 
       # The probe is the engine suite's PROBE profile. Creating a profile from the claude starter
       # reads the shipped packs. Neither step needs an agent or a model key.
+      - name: Install the stapled package on a clean runner
+        if: inputs.native_filesystem_policy != true
+        env:
+          NEW_TAG: ${{ inputs.tag }}
+          INSTALLER_SHA256: ${{ needs.sign-macos.outputs.installer_sha256 }}
+        run: |
+          set -euo pipefail
+          installer="signed/box-cli-${NEW_TAG}-aarch64-apple-darwin.pkg"
+          printf '%s  %s\n' "$INSTALLER_SHA256" "$installer" | shasum -a 256 -c -
+          xcrun stapler validate "$installer"
+          spctl --assess --type install --verbose=2 "$installer"
+          test ! -e /Library/Strands/Box/cli
+          sudo /usr/sbin/installer -pkg "$installer" -target /
+
       - name: Verify the package and run a box with it
         env:
           VERSION: ${{ inputs.version }}
@@ -514,7 +545,11 @@ jobs:
           fi
           python3 scripts/macos-release-cli.py verify --package "$package" \
             --evidence "$RUNNER_TEMP/package-verification" "$@"
-          "$package/box" --version | grep -F "$VERSION"
+          if [ "$NATIVE_FILESYSTEM_POLICY" != true ]; then
+            diff -qr "$package" /Library/Strands/Box/cli
+            package=/Library/Strands/Box/cli
+          fi
+          "$package/box" --version | grep -Fx "box $VERSION"
           home="$RUNNER_TEMP/home"
           mkdir -p "$home/.strands/box/profiles" "$home/project"
           python3 -c 'import json, os; print("installation_id = " + json.dumps(os.environ.get("BOX_TEST_INSTALLATION_ID", "")))' \
@@ -593,6 +628,8 @@ jobs:
           NEW_TAG: ${{ inputs.tag }}
           SIGNED: ${{ needs.verify-macos.result == 'success' }}
           SIGNED_SHA256: ${{ needs.sign-macos.outputs.package_sha256 }}
+          INSTALLER_SHA256: ${{ needs.sign-macos.outputs.installer_sha256 }}
+          INCLUDE_INSTALLER: ${{ inputs.sign && !inputs.native_filesystem_policy }}
           PUBLISH_LINUX_X86: ${{ inputs.publish_linux_x86 }}
         run: |
           set -euo pipefail
@@ -622,6 +659,11 @@ jobs:
             echo "::error::missing the x86_64 Linux tarball $linux_x86"
             exit 1
           fi
+          if [ "$INCLUDE_INSTALLER" = true ]; then
+            installer="signed/box-cli-${NEW_TAG}-aarch64-apple-darwin.pkg"
+            printf '%s  %s\n' "$INSTALLER_SHA256" "$installer" | sha256sum -c -
+            cp "$installer" release/
+          fi
           cp "$darwin" "$linux" release/
           if [ "$PUBLISH_LINUX_X86" = "true" ]; then
             cp "$linux_x86" release/
@@ -629,12 +671,13 @@ jobs:
           echo "Built tarballs:"
           ls -la built
           echo
-          echo "Bundled tarballs:"
+          echo "Bundled CLI assets:"
           ls -la release
 
       - name: Assert the expected tarballs, each carrying box
         env:
           NEW_TAG: ${{ inputs.tag }}
+          INCLUDE_INSTALLER: ${{ inputs.sign && !inputs.native_filesystem_policy }}
           PUBLISH_LINUX_X86: ${{ inputs.publish_linux_x86 }}
         run: |
           set -euo pipefail
@@ -668,6 +711,9 @@ jobs:
           )
           if [ "$PUBLISH_LINUX_X86" = "true" ]; then
             bundle_assets+=("box-cli-${NEW_TAG}-x86_64-unknown-linux-gnu.tar.gz")
+          fi
+          if [ "$INCLUDE_INSTALLER" = true ]; then
+            bundle_assets+=("box-cli-${NEW_TAG}-aarch64-apple-darwin.pkg")
           fi
           expected_bundle=$(printf '%s\n' "${bundle_assets[@]}" | sort)
           if [ "$bundled" != "$expected_bundle" ]; then

@@ -222,11 +222,11 @@ impl ProcessTables {
     }
 }
 
-/// The secret sources of one workspace config: its `[secret-source.<scheme>]` tables, whether its
-/// `[experimental-features] secret-sources` is on, and its process tables.
+/// The secret sources of one workspace config: its `[secret-source.<scheme>]` tables and its
+/// process tables.
 pub(crate) fn read_secret_sources(
     path: &Path,
-) -> Result<(BTreeMap<String, SecretSourceEntry>, bool, ProcessTables), BoxError> {
+) -> Result<(BTreeMap<String, SecretSourceEntry>, ProcessTables), BoxError> {
     let file = ConfigFile::read(path)?;
     let contained = mcp::contained_specs(&file.mcp);
     let tables = ProcessTables::of(
@@ -237,11 +237,7 @@ pub(crate) fn read_secret_sources(
         !contained.is_empty(),
         &file.secret_source,
     );
-    Ok((
-        file.secret_source,
-        file.experimental_features.secret_sources,
-        tables,
-    ))
+    Ok((file.secret_source, tables))
 }
 
 /// Each remote MCP server as the egress entry that routes it, keyed by the server's name.
@@ -634,7 +630,9 @@ impl RunContract {
                         .map_or(Enforcement::Enforce, |key| key.enforcement),
                     egress::holds_secret_type(&egress, &remote_mcp),
                 ),
-                experimental_features: self.file.experimental_features.clone(),
+                experimental_features: self.file.experimental_features.in_record(
+                    holds_secret_source_keys(&self.file.secret_source, &egress, &remote_mcp),
+                ),
                 file_attributes: self.file.file_attributes,
                 monty: self.file.monty,
                 gateway: self.file.gateway.clone(),
@@ -878,16 +876,46 @@ pub(crate) struct ExperimentalFeatures {
     pub(crate) tool_grammars: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) ingress: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) secret_sources: bool,
+    /// The former switch of `[secret-source.<scheme>]`, which a configuration or a stored record
+    /// can still hold.
+    #[serde(default, skip_serializing_if = "FormerSwitch::is_absent")]
+    secret_sources: FormerSwitch,
+}
+
+/// A key of `[experimental-features]` whose feature needs no switch: `true` selects nothing,
+/// `false` beside a table is refused, and a record holds `true` only so that a build that needed
+/// the switch reads the record.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+struct FormerSwitch(Option<bool>);
+
+impl FormerSwitch {
+    fn is_absent(&self) -> bool {
+        self.0.is_none()
+    }
+
+    /// Whether a configuration wrote `false`, which no build read as "load the table".
+    fn is_off(&self) -> bool {
+        self.0 == Some(false)
+    }
 }
 
 impl ExperimentalFeatures {
+    /// These features as a record holds them: the former `secret-sources` switch is `true` when
+    /// the record holds a secret source or a `secret.env` key, and absent otherwise, whatever
+    /// the configuration wrote.
+    fn in_record(&self, holds_secret_source_keys: bool) -> Self {
+        Self {
+            secret_sources: FormerSwitch(holds_secret_source_keys.then_some(true)),
+            ..self.clone()
+        }
+    }
+
     fn is_disabled(&self) -> bool {
         !self.native_filesystem_policy
             && !self.tool_grammars
             && !self.ingress
-            && !self.secret_sources
+            && self.secret_sources.is_absent()
     }
 
     fn record_version(&self) -> u32 {
@@ -1300,10 +1328,19 @@ impl Record {
             });
         }
 
-        let record: Self = toml::from_str(text).map_err(|source| ConfigError::Parse {
+        let mut record: Self = toml::from_str(text).map_err(|source| ConfigError::Parse {
             path: path.to_path_buf(),
             source,
         })?;
+        // A record equals the record of its configuration with the former switch or without it.
+        record.experimental_features =
+            record
+                .experimental_features
+                .in_record(holds_secret_source_keys(
+                    &record.secret_source,
+                    &record.egress,
+                    &record.remote_mcp,
+                ));
         if !valid_box_identity(&record.box_id) {
             return Err(ConfigError::RecordIdentity {
                 found: record.box_id,
@@ -1409,10 +1446,7 @@ impl Record {
 
     /// The stored `[secret-source.<scheme>]` tables, checked again.
     pub(crate) fn declared_sources(&self) -> Result<DeclaredSources, ConfigError> {
-        DeclaredSources::check(
-            &self.secret_source,
-            self.experimental_features.secret_sources,
-        )
+        DeclaredSources::check(&self.secret_source)
     }
 
     /// The credential routes for each backend entry, grouped per entry so each opens in one vault
@@ -1886,12 +1920,20 @@ impl ConfigFile {
         routes_for(&self.egress, &self.declared_sources()?)
     }
 
-    /// The `[secret-source.<scheme>]` tables, checked.
+    /// The `[secret-source.<scheme>]` tables, checked, and refused beside
+    /// `secret-sources = false`, which no build read as "load the table".
     fn declared_sources(&self) -> Result<DeclaredSources, ConfigError> {
-        DeclaredSources::check(
-            &self.secret_source,
-            self.experimental_features.secret_sources,
-        )
+        if let Some(scheme) = self.secret_source.keys().next()
+            && self.experimental_features.secret_sources.is_off()
+        {
+            return Err(ConfigError::SecretSource {
+                scheme: scheme.clone(),
+                reason: "`secret-sources = false` in `[experimental-features]` does not stop a \
+                         secret source: remove this table to stop the source, or remove the key"
+                    .to_string(),
+            });
+        }
+        DeclaredSources::check(&self.secret_source)
     }
 
     /// Reject a config no run could honor, before anything is stored.
@@ -2611,7 +2653,7 @@ native-filesystem-policy = false
                         native_filesystem_policy,
                         tool_grammars: true,
                         ingress: false,
-                        secret_sources: false,
+                        ..ExperimentalFeatures::default()
                     };
                     for override_value in [None, Some(false)] {
                         spec.native_filesystem_policy = override_value;
@@ -4763,7 +4805,7 @@ env = {}
             format!("name = \"test\"\nbox_dir = \"/var/lib/box\"\n{BODY}"),
         )
         .unwrap();
-        let (_, _, read) = read_secret_sources(&path).unwrap();
+        let (_, read) = read_secret_sources(&path).unwrap();
         assert_eq!(roles(&read), expected);
         assert!(read.declares_stdio_mcp);
         assert_eq!(read.policy, None);
@@ -5443,8 +5485,8 @@ command = ["mcp-server-fetch"]
         );
     }
 
-    /// The switch that turns on `[secret-source.<scheme>]`.
-    const SECRET_SOURCES_ON: &str = "[experimental-features]\nsecret-sources = true\n";
+    /// The switch that `[secret-source.<scheme>]` needed in an earlier build.
+    const FORMER_SWITCH: &str = "[experimental-features]\nsecret-sources = true\n";
 
     /// One declared source, with each key that the table takes.
     const OP_SOURCE: &str = "[secret-source.op]\nprotocol = \"box.secret-source.v1\"\n\
@@ -5463,36 +5505,270 @@ command = ["mcp-server-fetch"]
          [telemetry.otlp]\nkind = \"otlp\"\ndestination = \"https://otlp.example.com\"\n\
          secret.ref = \"op://Personal/Otlp/key\"\nsecret.header = \"x-api-key\"\n";
 
-    /// **`[secret-source.<scheme>]` needs the `secret-sources` switch.**
+    /// A route that names a secret of the declared `op://` source.
+    const OP_ROUTE: &str = "[egress.github]\ndestinations = [\"api.github.com\"]\n\
+         secret.ref = \"op://Personal/GitHub/token\"\nsecret.env = \"GH_TOKEN\"\n";
+
+    /// **A `[secret-source.<scheme>]` table loads with no `[experimental-features]` entry**, and
+    /// a route in its scheme builds.
     #[test]
-    fn a_secret_source_table_needs_the_secret_sources_switch() {
-        let without = load(OP_SOURCE).expect_err("the switch is off").to_string();
-        let with = load(&format!("{SECRET_SOURCES_ON}{OP_SOURCE}"));
-        assert_eq!(
-            without,
-            "invalid `[secret-source.op]` table: a secret source is experimental: set \
-             `secret-sources = true` in `[experimental-features]` to load it"
-        );
-        let file = with.expect("the switch is on");
+    fn a_secret_source_table_loads_with_no_experimental_switch() {
+        let file = load(&format!("{OP_SOURCE}{OP_ROUTE}")).expect("the table needs no switch");
         assert_eq!(
             file.secret_source.keys().collect::<Vec<_>>(),
             ["op"],
             "the table is kept under its scheme"
         );
-        // The switch alone declares nothing.
-        let file = load(SECRET_SOURCES_ON).expect("the switch alone loads");
-        assert!(file.experimental_features.secret_sources);
-        assert!(file.secret_source.is_empty());
+        let routes = file.egress_routes().expect("the route builds");
+        assert_eq!(routes[0].provisioned_name(), Some("GH_TOKEN"));
+    }
+
+    /// **`secret-sources` in `[experimental-features]` selects nothing**: beside a table at
+    /// `true`, and with no table at each value, the configuration stores the record that it
+    /// stores with no key.
+    #[test]
+    fn the_secret_sources_key_selects_nothing() {
+        let body = format!("{OP_SOURCE}{OP_USE_SITES}");
+        let plain = pinned_record(&body);
+        let empty = pinned_record("");
+        let stored = pinned_record(&format!("{FORMER_SWITCH}{body}"));
+        assert_eq!(stored, plain, "secret-sources = true beside a table");
+        assert_eq!(stored.to_toml().unwrap(), plain.to_toml().unwrap());
+        // A `secret.env` key with no table loads beside each value, with one record.
+        let variable = present_variable();
+        let route = format!(
+            "[egress.github]\ndestinations = [\"api.github.com\"]\n\
+             secret.ref = \"env://{variable}\"\nsecret.env = {variable:?}\n"
+        );
+        let routed = pinned_record(&route);
+        for value in [true, false] {
+            let key = format!("[experimental-features]\nsecret-sources = {value}\n");
+            let stored = pinned_record(&format!("{key}{route}"));
+            assert_eq!(
+                stored, routed,
+                "secret-sources = {value} beside `secret.env`"
+            );
+            assert_eq!(stored.to_toml().unwrap(), routed.to_toml().unwrap());
+            // The key alone declares nothing and stores nothing.
+            let alone = pinned_record(&key);
+            assert!(alone.secret_source.is_empty());
+            assert_eq!(alone.version, RECORD_VERSION);
+            assert_eq!(
+                alone.to_toml().unwrap(),
+                empty.to_toml().unwrap(),
+                "secret-sources = {value} alone"
+            );
+        }
+        let text = plain.to_toml().unwrap();
+        assert!(
+            text.contains(
+                "[experimental-features]\nnative-filesystem-policy = false\n\
+                 secret-sources = true\n\n[secret-source.op]\n"
+            ),
+            "the record of a box with a source holds the key: {text}"
+        );
+        assert!(
+            !empty.to_toml().unwrap().contains("experimental-features"),
+            "a record with no source holds no key"
+        );
+        // The key beside another experimental key stores the record of the other key alone.
+        let ingress = "[agent]\ncommand = [\"/bin/true\"]\n\
+             [[agent.ingress]]\nlisten = \"127.0.0.1:8080\"\nworkload_port = 8081\n";
+        let other = pinned_record(&format!("{INGRESS_ON}{ingress}"));
+        let beside = pinned_record(&format!("{INGRESS_ON}secret-sources = true\n{ingress}"));
+        assert!(other.experimental_features.ingress);
+        assert_eq!(beside, other);
+        assert_eq!(beside.to_toml().unwrap(), other.to_toml().unwrap());
+        assert!(!other.to_toml().unwrap().contains("secret-sources"));
+        // The key still takes a boolean alone.
+        let error = ConfigFile::parse(
+            "name = \"codex\"\nbox_dir = \"/var/lib/box\"\n\
+             [experimental-features]\nsecret-sources = \"on\"\n",
+            Path::new("box.toml"),
+        )
+        .expect_err("the key takes `true` or `false`");
+        assert!(matches!(error, ConfigError::Parse { .. }), "{error}");
+        assert!(
+            error.to_string().contains("invalid type: string \"on\""),
+            "{error}"
+        );
+    }
+
+    /// **`secret-sources = false` beside a table is refused**, as each build that needed the
+    /// switch refused it, so the key never turns from a refusal into a start of the program.
+    #[test]
+    fn the_secret_sources_key_at_false_beside_a_table_is_refused() {
+        let off = "[experimental-features]\nsecret-sources = false\n";
+        assert_eq!(
+            load(&format!("{off}{OP_SOURCE}{OP_ROUTE}"))
+                .expect_err("`false` beside a table")
+                .to_string(),
+            "invalid `[secret-source.op]` table: `secret-sources = false` in \
+             `[experimental-features]` does not stop a secret source: remove this table to stop \
+             the source, or remove the key"
+        );
+        // A table that no route names is refused in the same way.
+        assert!(load(&format!("{off}{OP_SOURCE}")).is_err());
+        // The control: the same file with `true`, and with no key, loads.
+        load(&format!("{FORMER_SWITCH}{OP_SOURCE}{OP_ROUTE}")).expect("`true` beside a table");
+        load(&format!("{OP_SOURCE}{OP_ROUTE}")).expect("no key beside a table");
+        load(off).expect("`false` with no table");
+    }
+
+    /// The record of `OP_SOURCE` and `OP_ROUTE` as a build that needed the switch stored it.
+    const RECORD_STORED_WITH_THE_SWITCH: &str = "version = 39\n\
+         box_id = \"box-0123456789abcdef\"\n\
+         box_dir = \"/var/lib/boxes/codex\"\n\
+         name = \"codex\"\n\
+         policy = \"/etc/boxes/policy.dw\"\n\
+         \n\
+         [experimental-features]\n\
+         native-filesystem-policy = false\n\
+         secret-sources = true\n\
+         \n\
+         [secret-source.op]\n\
+         protocol = \"box.secret-source.v1\"\n\
+         command = [\n    \"/opt/homebrew/bin/op\",\n    \"read\",\n    \"op://{ref}\",\n]\n\
+         output = \"text\"\n\
+         pass-env = [\"OP_ACCOUNT\"]\n\
+         pass-secret-env = [\"OP_SERVICE_ACCOUNT_TOKEN\"]\n\
+         reads = [\"~/.config/op\"]\n\
+         deny = [\"/var/run/op\"]\n\
+         \n\
+         [egress.github]\n\
+         destinations = [\"api.github.com\"]\n\
+         \n\
+         [egress.github.secret]\n\
+         ref = \"op://Personal/GitHub/token\"\n\
+         env = \"GH_TOKEN\"\n";
+
+    /// **A record that an earlier build stored with the switch still opens**, and this build
+    /// stores the same text for the same configuration with the switch or without it. So the
+    /// next run of that box rewrites nothing, and the earlier build reopens what this build
+    /// stores.
+    #[test]
+    fn a_record_that_an_earlier_build_stored_with_the_switch_still_opens() {
+        let opened = Record::parse(RECORD_STORED_WITH_THE_SWITCH, Path::new("record.toml"))
+            .expect("the stored key is accepted");
+        assert_eq!(opened.version, SECRET_SOURCE_RECORD_VERSION);
+        assert_eq!(opened.secret_source.keys().collect::<Vec<_>>(), ["op"]);
+        let body = format!("{OP_SOURCE}{OP_ROUTE}");
+        assert_eq!(
+            opened,
+            pinned_record(&format!("{FORMER_SWITCH}{body}")),
+            "the operator keeps the switch in `box.toml`"
+        );
+        assert_eq!(
+            opened,
+            pinned_record(&body),
+            "the operator removes the switch from `box.toml`"
+        );
+        for switch in [FORMER_SWITCH, ""] {
+            assert_eq!(
+                pinned_record(&format!("{switch}{body}")).to_toml().unwrap(),
+                RECORD_STORED_WITH_THE_SWITCH,
+                "{switch:?}: this build stores the text that the earlier build stored"
+            );
+        }
+        // The record of the switch alone, which held the key at the ordinary version.
+        let alone = Record::parse(
+            "version = 21\nbox_id = \"box-0123456789abcdef\"\n\
+             box_dir = \"/var/lib/boxes/codex\"\nname = \"codex\"\n\
+             policy = \"/etc/boxes/policy.dw\"\n\n\
+             [experimental-features]\nnative-filesystem-policy = false\nsecret-sources = true\n",
+            Path::new("record.toml"),
+        )
+        .expect("the stored key is accepted");
+        assert_eq!(alone, pinned_record(""));
+    }
+
+    /// **A record of a declared source opens with the key and without it**: this build reads
+    /// its own record, and it reads a record that holds the table and no key.
+    #[test]
+    fn a_record_with_a_declaration_and_no_switch_opens() {
+        let stored = pinned_record(&format!("{OP_SOURCE}{OP_ROUTE}"));
+        assert_eq!(stored.version, SECRET_SOURCE_RECORD_VERSION);
+        let text = stored.to_toml().unwrap();
+        assert_eq!(
+            Record::parse(&text, Path::new("record.toml"))
+                .expect("this build reads its own record"),
+            stored
+        );
+        let table = "[experimental-features]\nnative-filesystem-policy = false\n\
+             secret-sources = true\n\n";
+        assert!(text.contains(table), "{text}");
+        assert_eq!(
+            Record::parse(&text.replace(table, ""), Path::new("record.toml"))
+                .expect("a record with a table and no key opens"),
+            stored
+        );
+        // An earlier build that knows no secret source still refuses the record by its version.
+        let mut forged = stored.clone();
+        forged.version = RECORD_VERSION;
+        assert!(matches!(
+            Record::parse(&forged.to_toml().unwrap(), Path::new("record.toml")),
+            Err(ConfigError::RecordVersion {
+                expected: SECRET_SOURCE_RECORD_VERSION,
+                ..
+            })
+        ));
+    }
+
+    /// **Each other key of `[experimental-features]` still gates its feature and is still
+    /// stored**: the change to `secret-sources` moves none of them.
+    #[test]
+    fn each_other_experimental_key_still_gates_its_feature_and_is_stored() {
+        let ingress = "[agent]\ncommand = [\"/bin/true\"]\n\
+             [[agent.ingress]]\nlisten = \"127.0.0.1:8080\"\nworkload_port = 8081\n";
+        assert_eq!(
+            load(ingress).expect_err("ingress is off").to_string(),
+            "invalid `[agent]` table: `ingress` is experimental: set `ingress = true` in \
+             `[experimental-features]` to load it"
+        );
+        assert_eq!(
+            load(GIT_TOOL)
+                .expect_err("tool grammars are off")
+                .to_string(),
+            "invalid `[tool.git]` table: `grammar` is experimental: set `tool-grammars = true` in \
+             `[experimental-features]` to load it"
+        );
+        // A stored record keeps each key.
+        let stored = pinned_record(&format!("{INGRESS_ON}{ingress}"));
+        assert!(stored.experimental_features.ingress);
+        assert_eq!(stored.version, INGRESS_RECORD_VERSION);
+        let text = stored.to_toml().unwrap();
+        assert!(
+            text.contains(
+                "[experimental-features]\nnative-filesystem-policy = false\ningress = true\n\n"
+            ),
+            "{text}"
+        );
+        let stored = pinned_record("[experimental-features]\ntool-grammars = true\n");
+        assert!(stored.experimental_features.tool_grammars);
+        assert_eq!(stored.version, RECORD_VERSION);
+        let text = stored.to_toml().unwrap();
+        assert!(
+            text.ends_with(
+                "[experimental-features]\nnative-filesystem-policy = false\n\
+                 tool-grammars = true\n"
+            ),
+            "{text}"
+        );
+        // `native-filesystem-policy` alone selects the experimental record version.
+        let features = |native_filesystem_policy| ExperimentalFeatures {
+            native_filesystem_policy,
+            ..ExperimentalFeatures::default()
+        };
+        assert_eq!(features(true).record_version(), EXPERIMENTAL_RECORD_VERSION);
+        assert_eq!(features(false).record_version(), RECORD_VERSION);
+        assert!(features(false).is_disabled() && !features(true).is_disabled());
     }
 
     /// An unknown key in a `[secret-source.<scheme>]` table is a parse error that names the key.
     #[test]
     fn a_secret_source_table_refuses_an_unknown_key() {
         let error = ConfigFile::parse(
-            &format!(
-                "name = \"codex\"\nbox_dir = \"/var/lib/box\"\n{SECRET_SOURCES_ON}{OP_SOURCE}\
-                 timeout = 5\n"
-            ),
+            &format!("name = \"codex\"\nbox_dir = \"/var/lib/box\"\n{OP_SOURCE}timeout = 5\n"),
             Path::new("box.toml"),
         )
         .expect_err("the table takes seven keys");
@@ -5507,10 +5783,10 @@ command = ["mcp-server-fetch"]
     }
 
     /// **A route in a scheme that no table declares is refused when the configuration loads**,
-    /// with or without the switch.
+    /// with or without the former switch.
     #[test]
     fn a_route_in_an_undeclared_scheme_is_refused_at_load() {
-        for switch in ["", SECRET_SOURCES_ON] {
+        for switch in ["", FORMER_SWITCH] {
             let error = load(&format!(
                 "{switch}[egress.github]\ndestinations = [\"api.github.com\"]\n\
                  secret.ref = \"op://Personal/GitHub/token\"\nsecret.env = \"GH_TOKEN\"\n"
@@ -5529,10 +5805,9 @@ command = ["mcp-server-fetch"]
     /// version**, and this build reads its own record.
     #[test]
     fn a_declaration_is_stored_at_a_version_no_earlier_build_reads() {
-        let stored = pinned_record(&format!("{SECRET_SOURCES_ON}{OP_SOURCE}{OP_USE_SITES}"));
+        let stored = pinned_record(&format!("{OP_SOURCE}{OP_USE_SITES}"));
         assert_eq!(stored.version, SECRET_SOURCE_RECORD_VERSION);
         assert_eq!(SECRET_SOURCE_RECORD_VERSION, 39);
-        assert!(stored.experimental_features.secret_sources);
         assert_eq!(
             toml::to_string(&stored.secret_source).expect("the declarations serialize"),
             "[op]\nprotocol = \"box.secret-source.v1\"\n\
@@ -5652,14 +5927,33 @@ command = ["mcp-server-fetch"]
         };
         let plain = pinned_record(&route(""));
         assert_eq!(plain.version, RECORD_VERSION);
-        // The key needs no switch, and still stores the version an older build refuses.
+        assert!(!plain.to_toml().unwrap().contains("secret-sources"));
+        // The key stores the version that an older build refuses, and the former switch, which
+        // an earlier build needed for the key.
         let stored = pinned_record(&route(&format!("secret.env = {variable:?}\n")));
         assert_eq!(stored.version, SECRET_SOURCE_RECORD_VERSION);
-        assert!(!stored.experimental_features.secret_sources);
         let text = stored.to_toml().unwrap();
+        assert!(
+            text.contains(
+                "[experimental-features]\nnative-filesystem-policy = false\n\
+                 secret-sources = true\n\n[egress.github]\n"
+            ),
+            "{text}"
+        );
         assert_eq!(
             Record::parse(&text, Path::new("record.toml"))
                 .expect("this build reads its own record"),
+            stored
+        );
+        // A build that read `secret.env` with no switch stored the record with no key for it.
+        let without = text.replace(
+            "[experimental-features]\nnative-filesystem-policy = false\nsecret-sources = true\n\n",
+            "",
+        );
+        assert!(!without.contains("experimental-features"), "{without}");
+        assert_eq!(
+            Record::parse(&without, Path::new("record.toml"))
+                .expect("a record with a `secret.env` key and no stored switch opens"),
             stored
         );
         let mut forged = stored.clone();
@@ -5673,7 +5967,7 @@ command = ["mcp-server-fetch"]
         ));
         // The key beside `monty = false` takes the higher version of the two.
         let both = pinned_record(&format!(
-            "monty = false\n{SECRET_SOURCES_ON}{}",
+            "monty = false\n{}",
             route(&format!("secret.env = {variable:?}\n"))
         ));
         assert!(!both.monty);
@@ -5685,7 +5979,7 @@ command = ["mcp-server-fetch"]
         let list_alone = pinned_record(&format!("{}{denied}", route("")));
         assert_eq!(list_alone.version, DENY_WRITE_RECORD_VERSION);
         let list_and_key = pinned_record(&format!(
-            "{SECRET_SOURCES_ON}{}{denied}",
+            "{}{denied}",
             route(&format!("secret.env = {variable:?}\n"))
         ));
         assert_eq!(
@@ -5715,25 +6009,11 @@ command = ["mcp-server-fetch"]
             ),
             "the key cannot hide in a record at the `deny_write` version"
         );
-        // The switch alone keeps the ordinary version, and an earlier build refuses its key.
-        let switched = pinned_record(SECRET_SOURCES_ON);
-        assert_eq!(switched.version, RECORD_VERSION);
-        assert!(switched.to_toml().unwrap().contains(
-            "[experimental-features]\nnative-filesystem-policy = false\nsecret-sources = true\n"
-        ));
-        assert!(
-            !pinned_record("")
-                .to_toml()
-                .unwrap()
-                .contains("secret-sources"),
-            "a record without the switch writes no key for it"
-        );
     }
 
-    /// **A stored `secret.env` key builds its route with the stored switch off**: the key is not
-    /// part of the experimental feature.
+    /// **A stored `secret.env` key builds its route in a record with no declared source.**
     #[test]
-    fn a_stored_placeholder_variable_key_needs_no_stored_switch() {
+    fn a_stored_placeholder_variable_key_needs_no_stored_declaration() {
         let variable = present_variable();
         let mut stored = record(
             None,
@@ -5759,15 +6039,16 @@ command = ["mcp-server-fetch"]
             )]),
         );
         stored.version = SECRET_SOURCE_RECORD_VERSION;
-        let routes = stored.egress_routes().expect("the stored switch is off");
+        let routes = stored
+            .egress_routes()
+            .expect("the record declares no source");
         assert_eq!(routes[0].provisioned_name(), Some(variable.as_str()));
     }
 
     /// A stored record with one declaration, written by hand.
-    fn declared_record(switch: bool, command: &[&str]) -> Record {
+    fn declared_record(command: &[&str]) -> Record {
         let mut stored = record(None, BTreeMap::new());
         stored.version = SECRET_SOURCE_RECORD_VERSION;
-        stored.experimental_features.secret_sources = switch;
         stored.secret_source.insert(
             "op".to_string(),
             SecretSourceEntry {
@@ -5776,29 +6057,22 @@ command = ["mcp-server-fetch"]
                 ..SecretSourceEntry::default()
             },
         );
+        stored.experimental_features = stored.experimental_features.in_record(true);
         stored
     }
 
-    /// **A stored declaration is checked again when the record is read**: the switch and the
-    /// declaration's own rules.
+    /// **A stored declaration is checked again when the record is read**, by the rules of the
+    /// declaration.
     #[test]
     fn a_stored_declaration_is_checked_again_when_the_record_is_read() {
         let parse = |stored: Record| {
             Record::parse(&stored.to_toml().unwrap(), Path::new("record.toml"))
                 .map_err(|error| error.to_string())
         };
-        let valid = declared_record(true, &["/opt/op", "read", "op://{ref}"]);
+        let valid = declared_record(&["/opt/op", "read", "op://{ref}"]);
         assert_eq!(parse(valid.clone()), Ok(valid));
         assert_eq!(
-            parse(declared_record(false, &["/opt/op", "read", "op://{ref}"])),
-            Err(
-                "invalid `[secret-source.op]` table: a secret source is experimental: set \
-                 `secret-sources = true` in `[experimental-features]` to load it"
-                    .to_string()
-            )
-        );
-        assert_eq!(
-            parse(declared_record(true, &["op", "read", "op://{ref}"])),
+            parse(declared_record(&["op", "read", "op://{ref}"])),
             Err(
                 "invalid `[secret-source.op]` table: credential error: the secret source \
                  \"op\" names the program \"op\", which is not an absolute path"
@@ -5881,7 +6155,7 @@ command = ["mcp-server-fetch"]
         let path = directory.path().join("box.toml");
         let server = |secret: &str| {
             format!(
-                "name = \"test\"\nbox_dir = \"/var/lib/box\"\n{SECRET_SOURCES_ON}{OP_SOURCE}\
+                "name = \"test\"\nbox_dir = \"/var/lib/box\"\n{OP_SOURCE}\
                  [mcp.web]\ntype = \"http\"\ndestinations = [\"api.example.com\"]\n{secret}"
             )
         };
@@ -5903,10 +6177,9 @@ command = ["mcp-server-fetch"]
                 Some("op://Personal/Web/token".to_string())
             )])
         );
-        let (sources, enabled, tables) = read_secret_sources(&path).unwrap();
+        let (sources, tables) = read_secret_sources(&path).unwrap();
         assert!(tables.tables.is_empty() && !tables.declares_stdio_mcp);
         assert_eq!(sources.keys().collect::<Vec<_>>(), ["op"]);
-        assert!(enabled);
         // The paths of the source go with the tables of the file, as they do for a record.
         assert_eq!(
             tables.source_paths,

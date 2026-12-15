@@ -321,7 +321,7 @@ class ReleaseBundleTests(unittest.TestCase):
                 root = Path(directory)
                 tag = "v0.1.1-preview.1" if preview else "v0.1.1"
                 names = ["SHA256SUMS.txt", f"box-{tag}-aarch64-apple-darwin.tar.gz",
-                         f"box-cli-{tag}-aarch64-apple-darwin.tar.gz"]
+                         f"box-cli-{tag}-aarch64-apple-darwin.tar.gz", f"box-cli-{tag}-aarch64-apple-darwin.pkg"]
                 if arm_asset:
                     names += [f"box-{tag}-linux-arm64.tar.gz",
                               f"box-cli-{tag}-aarch64-unknown-linux-gnu.tar.gz"]
@@ -358,7 +358,7 @@ class ReleaseBundleTests(unittest.TestCase):
 
     def test_a_release_without_each_cli_archive_is_not_published(self):
         tag = "v0.3.0"
-        complete = ["SHA256SUMS.txt"] + [
+        complete = ["SHA256SUMS.txt", f"box-cli-{tag}-aarch64-apple-darwin.pkg"] + [
             f"box-{tag}-{suffix}.tar.gz"
             for suffix in ["aarch64-apple-darwin", "linux-arm64", "linux-x86_64"]
         ] + [f"box-cli-{tag}-{triple}.tar.gz" for triple in CLI_TRIPLES + [CLI_X86]]
@@ -475,7 +475,7 @@ class ReleaseBundleTests(unittest.TestCase):
                         ["bash", "-c", workflow_command("Collect tarballs and compute SHA256SUMS.txt")],
                         cwd=root,
                         env={
-                            **os.environ, "NEW_TAG": "v0.1.1", "LINUX_PREVIEW": "false",
+                            **os.environ, "NEW_TAG": "v0.1.1", "LINUX_PREVIEW": "false", "INCLUDE_INSTALLER": "false",
                             "PUBLISH_LINUX_X86": str(publish_x86).lower(),
                         },
                         capture_output=True, text=True,
@@ -497,7 +497,7 @@ class ReleaseBundleTests(unittest.TestCase):
                 result = subprocess.run(
                     ["bash", "-c", workflow_command("Collect tarballs and compute SHA256SUMS.txt")],
                     cwd=root, capture_output=True, text=True,
-                    env={**os.environ, "NEW_TAG": tag, "LINUX_PREVIEW": preview,
+                    env={**os.environ, "NEW_TAG": tag, "LINUX_PREVIEW": preview, "INCLUDE_INSTALLER": "false",
                          "PUBLISH_LINUX_X86": x86_default},
                 )
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -536,8 +536,14 @@ class ReleaseBundleTests(unittest.TestCase):
                             entry.mode = 0o755
                             archive.addfile(entry, io.BytesIO(payload))
                 cli = cli_bundle(root, tag, publish_x86)
+                installer = f"box-cli-{tag}-aarch64-apple-darwin.pkg"
+                (root / "cli-release" / installer).write_bytes(b"stapled installer")
+                cli = [*cli, installer]
+                # A retry must exclude the previous manifest when it hashes the release assets.
+                (root / "release").mkdir()
+                (root / "release/SHA256SUMS.txt").write_text("old manifest\n")
                 environment = {
-                    **os.environ, "NEW_TAG": tag,
+                    **os.environ, "NEW_TAG": tag, "INCLUDE_INSTALLER": "true",
                     "LINUX_PREVIEW": str(channel == "linux-preview").lower(),
                     "PRERELEASE": str(preview).lower(),
                     "PUBLISH_LINUX_X86": str(publish_x86).lower(),
@@ -593,6 +599,7 @@ class ReleaseBundleTests(unittest.TestCase):
                 # The installer's latest release is never a prerelease either.
                 self.assertEqual("BOX_GITHUB_REPO=example/box sh" in body, not preview)
                 self.assertIn(f"BOX_GITHUB_REPO=example/box BOX_VERSION={tag[1:]} sh", body)
+                self.assertIn(f"(https://github.com/example/box/releases/download/{tag}/{installer})", body)
                 self.assertLess(body.index("## Install box"), body.index("## Download Box Core"))
                 support = "macOS 15 or later on Apple silicon"
                 self.assertIn(support + (", ARM64 Linux, and x86-64 Linux" if publish_x86
