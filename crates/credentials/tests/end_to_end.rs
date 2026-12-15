@@ -1951,47 +1951,27 @@ mod credsd_e2e {
             .ok()
             .filter(|value| !value.trim().is_empty());
         // `CREDSD_SOCKET` alone may be set for the token test, so only this test's own credential
-        // makes it required.
-        let required = known_credential.is_some();
-        let socket = explicit_socket.unwrap_or_else(|| {
-            if cfg!(target_os = "macos") {
-                PathBuf::from("/var/run/credsd/credsd.sock")
-            } else {
-                PathBuf::from("/run/credsd/credsd.sock")
-            }
-        });
-        if !socket.exists() {
-            assert!(
-                !required,
-                "configured credsd socket is absent: {}",
-                socket.display()
-            );
-            eprintln!("skipping: no credsd daemon at {}", socket.display());
-            return;
-        }
+        // makes it run, and from here a daemon that does not answer is a failure.
         let Some(known_credential) = known_credential else {
-            assert!(
-                !required,
-                "set CREDSD_TEST_CREDENTIAL to a credential the fixture holds"
-            );
             eprintln!("skipping: CREDSD_TEST_CREDENTIAL is absent");
             return;
         };
-        credsd_preflight(Some(&socket), &[&known_credential], &[])
+        credsd_preflight(explicit_socket.as_deref(), &[&known_credential], &[])
             .expect("the fixture must answer health and authorize the caller's known credential");
         let credential = format!("strands-e2e-nonexistent-{}", std::process::id());
         assert_ne!(credential, known_credential);
-        let vault = Vault::open(
-            VaultConfig::new(credentials::Backend::local(), "tenant-e2e")
-                .credsd_socket(socket)
-                .route(RouteSpec::signed_aws(
-                    DestinationPattern::parse("*.amazonaws.com").unwrap(),
-                    Locator::parse_uri(&format!("credsd://{credential}")).unwrap(),
-                ))
-                .require_every_route(),
-        )
-        .expect("a credsd signed route registers at open without touching the daemon")
-        .into_vault();
+        let mut config = VaultConfig::new(credentials::Backend::local(), "tenant-e2e")
+            .route(RouteSpec::signed_aws(
+                DestinationPattern::parse("*.amazonaws.com").unwrap(),
+                Locator::parse_uri(&format!("credsd://{credential}")).unwrap(),
+            ))
+            .require_every_route();
+        if let Some(socket) = explicit_socket {
+            config = config.credsd_socket(socket);
+        }
+        let vault = Vault::open(config)
+            .expect("a credsd signed route registers at open without touching the daemon")
+            .into_vault();
         let error = vault
             .attach_for(bedrock_request(&[]))
             .expect_err("a credential the daemon does not hold must fail");
