@@ -511,8 +511,8 @@ impl Boundary {
             // host's network rather than the box's gateway. macOS renders `AllowAll` as
             // outbound to any IP host and the system resolver; the Linux namespace backend joins the host network namespace
             // (no private netns for this leaf), so the server reaches whatever the host can — the
-            // public internet, the VPC, and the host's own services. Every other containment axis
-            // (filesystem, PID, user, IPC, seccomp) is unchanged, so the grant is network-only.
+            // public internet, the VPC, and the host's own services. The PID, user, and IPC axes are
+            // unchanged, and the syscall filter gains only `sendmmsg`.
             EgressMode::Native => Network::AllowAll,
             EgressMode::Gateway => Network::Localhost {
                 connect: served_ports.clone(),
