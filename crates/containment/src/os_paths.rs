@@ -78,8 +78,8 @@ const OS_PATHS_JSON: &str = include_str!("containment-data/os-paths.macos.json")
 #[cfg(not(target_os = "macos"))]
 const OS_PATHS_JSON: &str = include_str!("containment-data/os-paths.linux.json");
 
-/// Both sets, parsed once. A malformed file is a mistake in this repository rather than a condition a
-/// box meets, so it panics here.
+/// The three sets, parsed once. A malformed file is a mistake in this repository rather than a
+/// condition a box meets, so it panics here.
 fn os_paths() -> &'static OsPaths {
     static PARSED: std::sync::OnceLock<OsPaths> = std::sync::OnceLock::new();
     PARSED.get_or_init(|| {
