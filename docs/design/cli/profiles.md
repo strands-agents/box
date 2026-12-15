@@ -455,7 +455,9 @@ work in this order:
    that does not parse, is not read, and the report names it with the reason. A later
    row replaces a server of the same name from an earlier row, including its import target.
    Each selected entry is held until declaration checks finish, then inserted into its target
-   once. A skipped declaration supplies no generated MCP table or policy. Its imported entry
+   once. A server that the row's `disabled-key` list names is turned off: it goes through every
+   check after the servers that run, and its entry is changed as for a server that is on, but it
+   gets no declaration. A skipped declaration supplies no generated MCP table or policy. Its imported entry
    retains the original fields, except when a final stdio declaration matches its command's
    filename and arguments, as Box Core selects a server. Then the entry gets the bare filename,
    so the agent starts that declaration's server from `PATH`, and loses `env` and each field with
@@ -593,7 +595,8 @@ work in this order:
    declares, and a detected server's host comes from the agent's settings. So is a later server whose variable an
    earlier one or a profile table with `type = "http"` takes, by `env://` or `secret.env`, because
    Box Core gives each binding its own placeholder under the one variable.
-5. **Name.** A server whose name holds a character outside `[A-Za-z0-9._-]` is skipped
+5. **Name.** Turned-off servers come after the servers that run, so a turned-off server takes no
+   program, command, host or key from one that runs. A server whose name holds a character outside `[A-Za-z0-9._-]` is skipped
    ([decisions.md](decisions.md#a-server-name-is-renamed-and-a-collision-is-skipped)). A server
    whose name a profile table with a `type` holds keeps that table and is skipped. A table with no
    `type` adds to the detected server of its name (`lang::merge_table`, so its filesystem lists

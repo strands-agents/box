@@ -870,6 +870,71 @@ fn a_claude_run_declares_the_operators_and_the_projects_mcp_servers() {
     assert!(!preview.box_toml.contains("[mcp."), "{}", preview.box_toml);
 }
 
+/// Claude Code's per-project `disabledMcpServers` names a user server and a project server:
+/// neither is declared, and the box's `.claude.json` holds both with this project's list, so
+/// Claude Code in the box shows them as off.
+#[test]
+fn a_server_turned_off_for_the_project_is_not_declared_and_its_copy_shows_it_off() {
+    let host = FakeHost::new();
+    std::fs::write(
+        host.home().join(".claude.json"),
+        serde_json::json!({
+            "mcpServers": {
+                "on": {"url": "https://on.example.com/mcp"},
+                "off": {"url": "https://off.example.com/mcp"}
+            },
+            "projects": {host.project().display().to_string(): {
+                "mcpServers": {"project-off": {"url": "https://project-off.example.com/mcp"}},
+                "disabledMcpServers": ["off", "project-off"]
+            }}
+        })
+        .to_string(),
+    )
+    .expect("a host file");
+    host.profile()
+        .with("claude")
+        .option("claude.import-mcp", "true")
+        .with("bedrock")
+        .create()
+        .expect("a profile")
+        .write(false)
+        .expect("a write");
+    let launch = host
+        .launcher()
+        .prepare("claude", &host.project(), None)
+        .expect("a launch");
+    let declared: Vec<&str> = launch
+        .mcp_servers()
+        .iter()
+        .map(|(name, _, _)| name.as_str())
+        .collect();
+    assert_eq!(declared, ["on"]);
+    let config = std::fs::read_to_string(launch.config()).expect("box.toml");
+    assert!(
+        !config.contains("off.example.com"),
+        "no host or permit for a server turned off: {config}"
+    );
+    let copy =
+        storage_root(&host.home().join(".strands/box"), "claude").join("agent/config/.claude.json");
+    let copy: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(copy).expect("generated config"))
+            .expect("JSON");
+    let project = &copy["projects"][host.project().display().to_string()];
+    assert_eq!(
+        (
+            copy["mcpServers"]["off"]["url"].as_str(),
+            project["mcpServers"]["project-off"]["url"].as_str(),
+            &project["disabledMcpServers"],
+        ),
+        (
+            Some("https://off.example.com/mcp"),
+            Some("https://project-off.example.com/mcp"),
+            &serde_json::json!(["off", "project-off"]),
+        ),
+        "{copy}"
+    );
+}
+
 #[test]
 fn claude_code_comes_from_its_install_not_the_link_to_it() {
     let host = FakeHost::new();

@@ -85,7 +85,8 @@ reads them from there in every project:
   `editorMode`, and `tui` (`default` or `fullscreen`), your model (`model`), and your permission
   mode and rules.
 - From `~/.claude.json`, that you finished onboarding, your answer to the folder trust question
-  for this project, and your interface toggles, such as `copyOnSelect`.
+  for this project, the MCP servers you turned off for this project, and your interface toggles,
+  such as `copyOnSelect`.
 - On the first run in each project, that project's folder trust answer and Claude Code's auto
   memory for that project.
 
@@ -119,7 +120,7 @@ an answer you give in the box stays.
 
 To run Claude Code without your skills, set `claude.import-skills = false` under `[options]` in the
 profile. To run it without your display preferences and permission settings, set
-`claude.import-settings = false`. For onboarding, trust, and toggles, it's
+`claude.import-settings = false`. For onboarding, trust, turned-off servers, and toggles, it's
 `claude.import-app-state = false`, and for auto memory, `claude.import-memory = false`. To keep
 the fourteen variables from your shell out, set `claude.import-env = false`. The ones in the `env`
 of `~/.claude/settings.json` come in with your display preferences, so `claude.import-settings`
@@ -174,6 +175,19 @@ agent gets a placeholder. When it is unset, Claude Code uses `public`, which rem
 the configuration inside the box. If the variable is empty or contains only whitespace, `box`
 generates no policy for the server; it does not select the fallback. Nested variables and text
 after the reference are not supported.
+
+A server you turn off for a project in `/mcp` isn't declared in that project. Claude Code keeps that
+choice in the project's `disabledMcpServers` list in `~/.claude.json`, and `box` reads the list on
+each run, so the box starts nothing for a local server in that project, and `box profile show` says it
+is turned off, unless your profile declares the server itself. Your own servers in `config/.claude.json` are shared by every project of the profile,
+so a server you turn off in one project still comes into that file and runs in your other projects.
+With `claude.import-app-state`, `box` also copies the project's list into the box while the box's copy
+has none, so Claude Code in the box shows those servers as off. Once the box's copy has a list, `box` doesn't change it:
+- If you turn off one more server, Claude Code in the box still shows it. A server on your machine
+  then fails to connect. A remote server connects only if your policy lets the agent reach its host,
+  as `@box/open` does.
+- If you turn a server back on, the box declares it again, and Claude Code in the box shows it as off
+  until you turn it on there with `/mcp`.
 
 `box` doesn't read the project's `.mcp.json`, because the agent can change it in the box. To have
 `box` read one of those servers, add it to your own configuration instead, for example with
@@ -329,7 +343,6 @@ back on, remove
   Bedrock profile WebFetch fails with `Unable to verify if domain ... is safe to fetch`. Add
   `"skipWebFetchPreflight": true` to `agent/config/settings.json` in the storage folder that
   `box profile show` prints.
-- `box` doesn't read the setting Claude Code uses when you turn off a server with `/mcp`.
 - A sign-in helper (`headersHelper`) for an MCP server may fail in the box.
 - With the Locked policy (`@box/locked`), Claude Code's Bash tool runs no command, `git` included,
   because it runs setup commands of its own before each one, such as `setopt` and `true`. Its file

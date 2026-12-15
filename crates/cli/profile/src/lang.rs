@@ -3683,12 +3683,13 @@ struct McpRow<'a> {
     keys: Vec<String>,
     env_var_locations: BTreeMap<String, mcp::Role>,
     env_var_syntax: Option<mcp::Syntax>,
+    disabled_keys: Option<Vec<String>>,
     target: Option<(String, Vec<String>)>,
     when: Option<&'a toml::Value>,
 }
 
-/// One `[[mcp-servers]]` row: its `file`, its `kind`, its `key` list, its `env-var-locations`, its
-/// `env-var-syntax`, and its `when`.
+/// One `[[mcp-servers]]` row: its `file`, its `kind`, its `key` list, its `disabled-key` list, its
+/// `env-var-locations`, its `env-var-syntax`, and its `when`.
 fn mcp_row<'a>(row: &'a toml::Value, at: &str) -> Result<McpRow<'a>, String> {
     let row = row
         .as_table()
@@ -3699,6 +3700,7 @@ fn mcp_row<'a>(row: &'a toml::Value, at: &str) -> Result<McpRow<'a>, String> {
             "file"
                 | "kind"
                 | "key"
+                | "disabled-key"
                 | "env-var-locations"
                 | "env-var-syntax"
                 | "command-prefix"
@@ -3709,8 +3711,8 @@ fn mcp_row<'a>(row: &'a toml::Value, at: &str) -> Result<McpRow<'a>, String> {
     }) {
         return Err(format!(
             "`{at}` holds the unknown key `{key}`; a row holds `file`, `kind`, `key`, \
-             `env-var-locations`, `env-var-syntax`, `command-prefix`, `target`, `target-key`, \
-             and `when`"
+             `disabled-key`, `env-var-locations`, `env-var-syntax`, `command-prefix`, `target`, \
+             `target-key`, and `when`"
         ));
     }
     let forms = match row.get("env-var-syntax") {
@@ -3802,6 +3804,17 @@ fn mcp_row<'a>(row: &'a toml::Value, at: &str) -> Result<McpRow<'a>, String> {
         _ => None,
     }
     .ok_or_else(|| format!("`{at} key` is a list of one or more keys, such as [\"mcpServers\"]"))?;
+    let disabled_keys = match row.get("disabled-key") {
+        None => None,
+        Some(toml::Value::Array(items)) if !items.is_empty() => Some(
+            items
+                .iter()
+                .map(|item| item.as_str().map(str::to_string))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| disabled_key_shape(at))?,
+        ),
+        Some(_) => return Err(disabled_key_shape(at)),
+    };
     let target_key = match row.get("target-key") {
         None => None,
         Some(toml::Value::String(key)) if !key.is_empty() && !has_placeholder(key) => {
@@ -3840,10 +3853,19 @@ fn mcp_row<'a>(row: &'a toml::Value, at: &str) -> Result<McpRow<'a>, String> {
         file,
         kind,
         keys,
+        disabled_keys,
         env_var_locations,
         env_var_syntax,
         when: row.get("when"),
     })
+}
+
+/// Why a row's `disabled-key` does not load.
+fn disabled_key_shape(at: &str) -> String {
+    format!(
+        "`{at} disabled-key` is a list of one or more keys, such as \
+         [\"projects\", \"${{{{ workspace }}}}\", \"disabledMcpServers\"]"
+    )
 }
 
 /// An absolute path without parent traversal, or a path relative to the host home.
@@ -5638,6 +5660,7 @@ impl<S: Sources> Resolver<'_, S> {
                     file: PathBuf::new(),
                     kind: written.kind,
                     key: Vec::new(),
+                    disabled_key: None,
                     env_var_locations: written.env_var_locations,
                     env_var_syntax: written.env_var_syntax,
                     refused: None,
@@ -5650,6 +5673,13 @@ impl<S: Sources> Resolver<'_, S> {
             for (place, key) in written.keys.iter().enumerate() {
                 keys.push(self.text(key, &format!("{at} key[{place}]"), false)?);
             }
+            let disabled_key = written
+                .disabled_keys
+                .iter()
+                .flatten()
+                .enumerate()
+                .map(|(place, key)| self.text(key, &format!("{at} disabled-key[{place}]"), false))
+                .collect::<Result<Vec<_>, _>>()?;
             let refused = refused.or_else(|| {
                 refusals
                     .reach(&file)
@@ -5662,6 +5692,7 @@ impl<S: Sources> Resolver<'_, S> {
                 file,
                 kind: written.kind,
                 key: keys,
+                disabled_key: (!disabled_key.is_empty()).then_some(disabled_key),
                 env_var_locations: written.env_var_locations,
                 env_var_syntax: written.env_var_syntax,
                 refused,

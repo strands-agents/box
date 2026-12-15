@@ -433,6 +433,8 @@ pub(crate) struct Source {
     pub(crate) file: PathBuf,
     pub(crate) kind: Format,
     pub(crate) key: Vec<String>,
+    /// The keys, in the same file, of a list of server names the agent turns off.
+    pub(crate) disabled_key: Option<Vec<String>>,
     /// What each harness field holds, by field.
     pub(crate) env_var_locations: BTreeMap<String, Role>,
     /// How the harness writes a variable in a string, such as `${NAME}`.
@@ -853,6 +855,8 @@ struct Candidate {
     dropped: Vec<(String, String)>,
     options: Vec<String>,
     held: BTreeMap<String, Held>,
+    /// Why the agent turns this server off here; such a server is never declared.
+    turned_off: Option<String>,
 }
 
 /// One selected host entry and the source fields that supply its environment.
@@ -952,6 +956,7 @@ pub(crate) fn detect(
             roles,
             syntax,
             target,
+            turned_off,
         },
     ) in found
     {
@@ -1002,11 +1007,12 @@ pub(crate) fn detect(
                 dropped,
                 options,
                 held,
+                turned_off,
             }),
             Err(reason) => servers.skipped.push(Skipped {
                 name,
                 source,
-                reason,
+                reason: turned_off.unwrap_or(reason),
             }),
         }
     }
@@ -1078,12 +1084,14 @@ pub(crate) fn detect(
             }
         }
     }
+    // Turned-off servers last, so none takes a program, command, host or key from a server that runs.
+    candidates.sort_by_key(|candidate| candidate.turned_off.is_some());
     for candidate in candidates {
         let name = candidate.name.clone();
         let skip = |reason: String| Skipped {
             name: candidate.name.clone(),
             source: candidate.source.clone(),
-            reason,
+            reason: candidate.turned_off.clone().unwrap_or(reason),
         };
         if !allowed_name(&name) {
             servers.skipped.push(skip(
@@ -1094,10 +1102,13 @@ pub(crate) fn detect(
             ));
             continue;
         }
+        // The profile's own table stays in `box.toml`, turned off or not.
         if declared.contains(&name) {
-            servers.skipped.push(skip(format!(
-                "the profile declares `[mcp.{name}]`, which takes its place"
-            )));
+            servers.skipped.push(Skipped {
+                name: candidate.name.clone(),
+                source: candidate.source.clone(),
+                reason: format!("the profile declares `[mcp.{name}]`, which takes its place"),
+            });
             continue;
         }
         let direct = native_egress(&candidate.table, mcp.get(&name));
@@ -1297,6 +1308,11 @@ pub(crate) fn detect(
                     fields.insert("args".into(), Value::Array(arguments));
                 }
             }
+        }
+        // The shared copy keeps the entry another project of the profile runs.
+        if let Some(reason) = candidate.turned_off.clone() {
+            servers.skipped.push(skip(reason));
+            continue;
         }
         let mut env = candidate.env;
         let mut dropped = candidate.dropped;
@@ -1532,6 +1548,8 @@ struct Found {
     roles: BTreeMap<String, Role>,
     syntax: Option<Syntax>,
     target: Option<Target>,
+    /// Why the agent runs no such server, when its row's `disabled-key` list names it.
+    turned_off: Option<String>,
 }
 
 /// Read one source into `found`, where a later server replaces an earlier one of its name. Each
@@ -1551,9 +1569,19 @@ fn read(
         Ok(document) => &*document,
         Err(reading) => return reading.clone(),
     };
+    let turned_off = match &row.disabled_key {
+        Some(path) => match listed_names(document, path) {
+            Ok(names) => names,
+            Err(reason) => return Reading::NotRead(reason),
+        },
+        None => BTreeSet::new(),
+    };
     match Reader::for_source(row).servers(document, &row.key) {
         Ok(listed) => {
             for (name, server) in listed {
+                let turned_off = turned_off
+                    .contains(&name)
+                    .then(|| format!("is turned off (listed in {})", spelled_last(row)));
                 found.insert(
                     name,
                     Found {
@@ -1562,6 +1590,7 @@ fn read(
                         roles: row.env_var_locations.clone(),
                         syntax: row.env_var_syntax.clone(),
                         target: row.target.clone(),
+                        turned_off,
                     },
                 );
             }
@@ -1569,6 +1598,38 @@ fn read(
         }
         Err(reason) => Reading::NotRead(reason),
     }
+}
+
+/// The server names in the list under the keys `path`, none when a key is missing, or why the
+/// value there is not a list of names.
+fn listed_names(document: &Value, path: &[String]) -> Result<BTreeSet<String>, String> {
+    let Some(value) = value_at(document, path) else {
+        return Ok(BTreeSet::new());
+    };
+    value
+        .as_array()
+        .and_then(|items| {
+            items
+                .iter()
+                .map(|item| item.as_str().map(str::to_string))
+                .collect()
+        })
+        .ok_or_else(|| {
+            format!(
+                "the value at {} is not a list of server names, so box cannot tell which servers \
+                 are turned off",
+                spelled(path)
+            )
+        })
+}
+
+/// The last key of a row's `disabled-key`, as a skip reason names the list.
+fn spelled_last(row: &Source) -> String {
+    row.disabled_key
+        .as_ref()
+        .and_then(|path| path.last())
+        .map(|key| format!("`{key}`"))
+        .unwrap_or_default()
 }
 
 /// The parsed text of `file` in the format `kind`, or what a run does instead of reading it.
@@ -3239,6 +3300,7 @@ mod tests {
                 Format::Json
             },
             key: key.iter().map(|key| key.to_string()).collect(),
+            disabled_key: None,
             env_var_locations: BTreeMap::new(),
             env_var_syntax: None,
             refused: None,
@@ -4318,6 +4380,126 @@ mod tests {
             .map(|skip| (skip.name.as_str(), skip.reason.clone()))
             .collect();
         assert_eq!(found, expected);
+    }
+
+    /// Two rows of one file, as Claude Code's user and project servers, whose project list turns off
+    /// a server of each: neither is declared, and the copy that every project of the profile shares
+    /// holds each one as it would with no list.
+    #[test]
+    fn a_server_its_row_lists_as_turned_off_is_copied_but_not_declared() {
+        let host = Host::new();
+        host.program("bin/tool", "/bin/sh");
+        let servers_json = r#""mcpServers": {
+                    "kept": {"command": "tool", "args": ["kept"], "env": {"A": "b"}},
+                    "turned-off": {"command": "tool", "args": ["turned-off"], "env": {"A": "b"}}},
+                "projects": {"/p": {
+                    "mcpServers": {
+                        "project-kept": {"command": "tool", "args": ["project-kept"], "env": {"A": "b"}},
+                        "project-off": {"command": "tool", "args": ["project-off"], "env": {"A": "b"}}}"#;
+        let file = host.file(
+            ".claude.json",
+            &format!(
+                r#"{{{servers_json},
+                    "disabledMcpServers": ["turned-off", "project-off", "no-such-server"]}}}}}}"#
+            ),
+        );
+        let copy = Target {
+            path: host.home().join(".strands/box/storage/agent.json"),
+            kind: Format::Json,
+            key: vec!["mcpServers".into()],
+        };
+        let list = Some(vec![
+            "projects".into(),
+            "/p".into(),
+            "disabledMcpServers".into(),
+        ]);
+        let mut user = row(&file, &["mcpServers"]);
+        user.disabled_key = list.clone();
+        user.target = Some(copy.clone());
+        let mut project = row(&file, &["projects", "/p", "mcpServers"]);
+        project.disabled_key = list;
+        project.target = Some(copy);
+        let rows = [user, project];
+        let mut mcp = toml::Table::new();
+        let servers = host.detect(&rows, &mut mcp);
+        assert_eq!(mcp.keys().collect::<Vec<_>>(), ["kept", "project-kept"]);
+        let off = "is turned off (listed in `disabledMcpServers`)";
+        assert_eq!(
+            reasons(&servers),
+            vec![("project-off", off), ("turned-off", off)]
+        );
+        host.file(".claude.json", &format!("{{{servers_json}}}}}}}"));
+        let on = host.detect(&rows, &mut toml::Table::new());
+        assert_eq!(on.configs[0].servers.len(), 4);
+        assert_eq!(servers.configs[0].servers, on.configs[0].servers);
+    }
+
+    /// A turned-off server gives that as its reason, whatever check it fails, unless the profile
+    /// declares it, and takes no command from a server that runs, even one later by name.
+    #[test]
+    fn a_turned_off_server_says_so_and_takes_no_command_from_one_that_runs() {
+        let host = Host::new();
+        host.program("bin/tool", "/bin/sh");
+        let file = host.file(
+            ".claude.json",
+            r#"{"mcpServers": {
+                    "a-off": {"command": "tool"},
+                    "kept": {"command": "tool"},
+                    "profile-off": {"url": "https://notes.example.com/mcp"},
+                    "shell-off": {"command": "bash"}},
+                "off": ["a-off", "profile-off", "shell-off"]}"#,
+        );
+        let mut user = row(&file, &["mcpServers"]);
+        user.disabled_key = Some(vec!["off".into()]);
+        let mut mcp: toml::Table = toml::from_str(
+            "[profile-off]\ntype = \"http\"\ndestinations = [\"notes.example.com\"]",
+        )
+        .expect("TOML");
+        let servers = host.detect(&[user], &mut mcp);
+        assert_eq!(mcp.keys().collect::<Vec<_>>(), ["kept", "profile-off"]);
+        let off = "is turned off (listed in `off`)";
+        assert_eq!(
+            reasons(&servers),
+            vec![
+                ("a-off", off),
+                (
+                    "profile-off",
+                    "the profile declares `[mcp.profile-off]`, which takes its place"
+                ),
+                ("shell-off", off)
+            ]
+        );
+    }
+
+    /// A value that is not a list, or a list that holds something other than names, fails closed:
+    /// box cannot tell which servers the agent turns off, so it declares none from that row.
+    #[test]
+    fn a_disabled_key_that_is_not_a_list_of_names_leaves_its_row_unread() {
+        let host = Host::new();
+        host.program("bin/tool", "/bin/sh");
+        for off in [r#""kept""#, r#"["kept", 1]"#] {
+            let file = host.file(
+                ".claude.json",
+                &format!(r#"{{"mcpServers": {{"kept": {{"command": "tool"}}}}, "off": {off}}}"#),
+            );
+            let mut user = row(&file, &["mcpServers"]);
+            user.disabled_key = Some(vec!["off".into()]);
+            let mut mcp = toml::Table::new();
+            let servers = host.detect(&[user], &mut mcp);
+            assert!(mcp.is_empty(), "{off}: {mcp:?}");
+            assert_eq!(
+                servers.sources,
+                vec![(
+                    file,
+                    Reading::NotRead(
+                        "the value at \"off\" is not a list of server names, so box cannot \
+                         tell which servers are turned off"
+                            .into()
+                    )
+                )],
+                "{off}"
+            );
+        }
     }
 
     #[test]
