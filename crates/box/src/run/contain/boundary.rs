@@ -3280,6 +3280,15 @@ mod tests {
                 "a gateway leaf reads no {file}"
             );
             assert_eq!(reads(&native, &identity), 1, "a native leaf reads {file}");
+            let listed = format!("  read        {file}");
+            assert!(
+                native.disclosure().lines().any(|line| line == listed),
+                "the startup report lists {file} for a native leaf"
+            );
+            assert!(
+                !gateway.disclosure().lines().any(|line| line == listed),
+                "the startup report lists no {file} for a gateway leaf"
+            );
 
             let mut stated = fixture.spec();
             stated.filesystem.read_file.push(PathBuf::from(file));

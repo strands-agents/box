@@ -107,7 +107,12 @@ pub fn os_minimum_cells() -> Vec<(PathBuf, Operation, Scope)> {
 
 /// What a leaf with native egress additionally reads.
 pub fn os_native_egress_cells() -> Vec<(PathBuf, Operation, Scope)> {
-    present(os_paths().native_egress.cells())
+    native_egress_cells(os_paths())
+}
+
+/// The native-egress cells of `paths` that this host has.
+fn native_egress_cells(paths: &OsPaths) -> Vec<(PathBuf, Operation, Scope)> {
+    present(paths.native_egress.cells())
 }
 
 /// The cells this host actually has, one per identity.
@@ -509,11 +514,11 @@ mod tests {
         }
     }
 
-    /// **A file cell is kept only where a file is there to read**: a regular file, or a link that
-    /// leads to one in whichever directory. A missing path, a dangling link, and a directory at the
-    /// name are dropped.
+    /// **The native-egress set reports a file only where one is there to read**: a regular file,
+    /// or a link that leads to one in whichever directory. A missing path, a dangling link, and a
+    /// directory at the name are left out.
     #[test]
-    fn a_file_cell_is_kept_only_where_a_file_is_there() {
+    fn the_native_egress_set_reports_a_file_only_where_one_is_there() {
         let directory = tempfile::tempdir().expect("a directory");
         let elsewhere = tempfile::tempdir().expect("another directory");
         let at = |name: &str| directory.path().join(name);
@@ -523,10 +528,16 @@ mod tests {
         std::os::unix::fs::symlink(at("gone"), at("dangling")).expect("a dangling link");
         std::fs::create_dir(at("folder")).expect("a folder");
 
-        let stated = ["missing", "dangling", "folder", "file", "link"]
-            .map(|name| (at(name), Operation::Read, Scope::File));
+        let stated = ["missing", "dangling", "folder", "file", "link"].map(at);
+        let paths: OsPaths = serde_json::from_value(serde_json::json!({
+            "description": "a",
+            "agent": { "description": "b" },
+            "leaf": { "description": "c" },
+            "native_egress": { "description": "d", "read_file": stated },
+        }))
+        .expect("the sets parse");
         assert_eq!(
-            present(stated.to_vec()),
+            native_egress_cells(&paths),
             vec![
                 (at("file"), Operation::Read, Scope::File),
                 (at("link"), Operation::Read, Scope::File),
