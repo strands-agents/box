@@ -1004,14 +1004,17 @@ pub(crate) struct SyscallFilters {
 pub(crate) struct SyscallPolicy {
     #[cfg(feature = "native-filesystem-policy")]
     native_filesystem: bool,
+    /// Whether the sandbox joins the surrounding OS's network namespace.
+    host_network: bool,
 }
 
 impl SyscallPolicy {
     /// Derive the policy from one request.
-    pub(crate) fn for_config(_network: &Network) -> Self {
+    pub(crate) fn for_config(network: &Network) -> Self {
         Self {
             #[cfg(feature = "native-filesystem-policy")]
             native_filesystem: false,
+            host_network: matches!(network, Network::AllowAll),
         }
     }
 
@@ -1023,7 +1026,14 @@ impl SyscallPolicy {
 
     /// Compile both filters before containment starts.
     pub(crate) fn compile(&self) -> Result<SyscallFilters, ContainmentError> {
-        let permit_rules = build_permit_rules(WORKLOAD_PERMITTED, true)?;
+        let mut permit_rules = build_permit_rules(WORKLOAD_PERMITTED, true)?;
+        // glibc sends the two questions of a `getaddrinfo` call that names no address family with
+        // one `sendmmsg`, and reads a refusal as a failed lookup. Only a sandbox on the surrounding
+        // OS's network can reach a name server, so only that one is permitted the call, which sends
+        // what `sendmsg` sends to the same sockets.
+        if self.host_network {
+            permit_rules.insert(libc::SYS_sendmmsg, Vec::new());
+        }
         #[cfg(feature = "native-filesystem-policy")]
         let permit_rules = {
             let mut rules = permit_rules;

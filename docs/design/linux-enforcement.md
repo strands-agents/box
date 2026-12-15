@@ -227,6 +227,13 @@ The kernel limits how many files one host user can have in flight in such messag
 A workload that holds many in flight can make the descriptor transfers fail for Box's later sandboxes and for any other process of that user on the host.
 On an IPv4 socket, `sendmsg` sends what `sendto` sends, under the same [network restrictions](#network-access).
 
+For a sandbox with `contain_egress = false`, the permit set also includes `sendmmsg`, which sends several messages in one call.
+glibc sends the IPv4 and IPv6 questions of one name lookup with it when the caller names no address family, as Python and Node do, and it reports a refused call as a failed lookup.
+`sendmmsg` sends what one `sendmsg` call for each message sends, on a socket the workload already has, under the same [network restrictions](#network-access).
+Every other sandbox refuses `sendmmsg`, because a private network namespace holds no name server to ask.
+The filter refuses `recvmmsg` in every sandbox, and glibc reads each answer with a separate call.
+The lookup was measured with glibc 2.34 on ARM64 only.
+
 The permit set includes `capset`, which each Chromium helper calls to drop its capabilities.
 `capset` cannot add a capability to the permitted set, which Box empties before the workload starts.
 A process in a [nested user namespace](#capabilities-inside-nested-namespaces) already holds the capabilities that namespace grants.
