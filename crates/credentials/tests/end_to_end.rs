@@ -858,7 +858,7 @@ fn a_signed_aws_route_registers_without_resolving_or_minting() {
 
     let opened = Vault::open(VaultConfig::new(Backend::local(), "tenant-a").route(
         RouteSpec::signed_aws(
-            DestinationPattern::parse("*.amazonaws.com").unwrap(),
+            DestinationPattern::parse("s3.us-west-2.amazonaws.com").unwrap(),
             Locator::structured(fields).unwrap(),
         ),
     ))
@@ -1222,7 +1222,7 @@ fn a_signed_route_strips_the_workloads_own_signing_headers() {
 
     let store = Vault::open(VaultConfig::new(Backend::local(), "tenant-a").route(
         RouteSpec::signed_aws(
-            DestinationPattern::parse("*.amazonaws.com").unwrap(),
+            DestinationPattern::parse("s3.us-west-2.amazonaws.com").unwrap(),
             Locator::structured(fields).unwrap(),
         ),
     ))
@@ -1661,7 +1661,7 @@ mod credsd_e2e {
             VaultConfig::new(credentials::Backend::local(), "tenant-e2e")
                 .credsd_socket(socket)
                 .route(RouteSpec::signed_aws(
-                    DestinationPattern::parse("*.amazonaws.com").unwrap(),
+                    DestinationPattern::parse("bedrock-runtime.us-west-2.amazonaws.com").unwrap(),
                     Locator::parse_uri("credsd://prod-inference").unwrap(),
                 ))
                 .require_every_route(),
@@ -1735,7 +1735,7 @@ mod credsd_e2e {
             VaultConfig::new(credentials::Backend::local(), "t")
                 .credsd_socket("relative/credsd.sock")
                 .route(RouteSpec::signed_aws(
-                    DestinationPattern::parse("*.amazonaws.com").unwrap(),
+                    DestinationPattern::parse("bedrock-runtime.us-west-2.amazonaws.com").unwrap(),
                     Locator::parse_uri("credsd://dev").unwrap(),
                 )),
         )
@@ -1985,7 +1985,7 @@ mod credsd_e2e {
             VaultConfig::new(credentials::Backend::local(), "tenant-e2e")
                 .credsd_socket(socket)
                 .route(RouteSpec::signed_aws(
-                    DestinationPattern::parse("*.amazonaws.com").unwrap(),
+                    DestinationPattern::parse("bedrock-runtime.us-west-2.amazonaws.com").unwrap(),
                     Locator::parse_uri(&format!("credsd://{credential}")).unwrap(),
                 ))
                 .require_every_route(),

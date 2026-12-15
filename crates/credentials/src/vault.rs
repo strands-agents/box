@@ -285,6 +285,7 @@ impl Vault {
             // Refuse before dispatching, so no branch can claim a route first and leave an unsupported
             // field unread.
             Self::refuse_unsupported(route)?;
+            Self::refuse_wildcard_signing(route)?;
 
             match route.kind() {
                 // A signed route carries a config block resolved at use, not a secret held here.
@@ -458,6 +459,22 @@ impl Vault {
                 "{destination} names a `{scheme}://` credential, which this vault cannot produce: \
                  {reason}, so the route would send an uncredentialed request. Use an `env://`, \
                  `file://`, or `op://` reference instead.",
+                destination = route.destination_display(),
+            )));
+        }
+        Ok(())
+    }
+
+    /// Refuse a signed route on a wildcard host, which would sign for hosts anyone can create.
+    fn refuse_wildcard_signing(route: &RouteSpec) -> Result<()> {
+        if matches!(route.kind(), RouteKind::SignedAws { .. })
+            && !route.destination().names_one_host()
+        {
+            return Err(CredentialError::Credential(format!(
+                "{destination} signs AWS requests for a wildcard host, which would send the \
+                 signing credentials to any host under it, including ones anyone can create, \
+                 such as an API Gateway endpoint. Name each host to sign for, such as \
+                 bedrock-runtime.us-west-2.amazonaws.com.",
                 destination = route.destination_display(),
             )));
         }
@@ -997,7 +1014,7 @@ mod tests {
         let opened = Vault::open(
             VaultConfig::new(backend_with(Box::new(FixedSource("x"))), "t").route(
                 RouteSpec::signed_aws(
-                    DestinationPattern::parse("*.amazonaws.com").unwrap(),
+                    DestinationPattern::parse("s3.us-west-2.amazonaws.com").unwrap(),
                     aws_config("prod"),
                 ),
             ),
@@ -1015,7 +1032,7 @@ mod tests {
         let opened = Vault::open(
             VaultConfig::new(backend_with(Box::new(BrokenSource)), "t").route(
                 RouteSpec::signed_aws(
-                    DestinationPattern::parse("*.amazonaws.com").unwrap(),
+                    DestinationPattern::parse("s3.us-west-2.amazonaws.com").unwrap(),
                     aws_config("prod"),
                 ),
             ),
@@ -1044,7 +1061,7 @@ mod tests {
         let error = Vault::open_with_aws_provider(
             VaultConfig::new(backend_with(Box::new(BrokenSource)), "t").route(
                 RouteSpec::signed_aws(
-                    DestinationPattern::parse("*.amazonaws.com").unwrap(),
+                    DestinationPattern::parse("s3.us-west-2.amazonaws.com").unwrap(),
                     aws_config(""),
                 ),
             ),
@@ -1065,7 +1082,7 @@ mod tests {
         let opened = Vault::open_with_aws_provider(
             VaultConfig::new(backend_with(Box::new(BrokenSource)), "t").route(
                 RouteSpec::signed_aws(
-                    DestinationPattern::parse("*.amazonaws.com").unwrap(),
+                    DestinationPattern::parse("s3.us-west-2.amazonaws.com").unwrap(),
                     aws_config("prod"),
                 ),
             ),
@@ -1076,6 +1093,38 @@ mod tests {
             opened.phantoms().is_empty(),
             "a signed route mints no phantom"
         );
+    }
+
+    /// A signed route on a wildcard host is refused at open, and the same wildcard on an opaque
+    /// route still opens.
+    #[test]
+    fn a_signed_route_on_a_wildcard_host_is_refused_at_open() {
+        for pattern in ["*.amazonaws.com", "*.us-west-2.amazonaws.com", "*"] {
+            let error = Vault::open_with_aws_provider(
+                VaultConfig::new(backend_with(Box::new(FixedSource("unused"))), "t").route(
+                    RouteSpec::signed_aws(
+                        DestinationPattern::parse(pattern).unwrap(),
+                        aws_config("prod"),
+                    ),
+                ),
+                Arc::new(FailingAwsProvider),
+            )
+            .expect_err("a wildcard signed route is refused");
+            assert!(
+                !error.is_soft(),
+                "{pattern}: the refusal is hard: {error:?}"
+            );
+            assert!(
+                error.to_string().contains("wildcard host"),
+                "{pattern}: the refusal names the rule: {error}"
+            );
+        }
+
+        let _opened = Vault::open(
+            VaultConfig::new(backend_with(Box::new(FixedSource("s3cret"))), "t")
+                .route(opaque_route("*.github.com")),
+        )
+        .expect("a wildcard opaque route opens");
     }
 
     // --- audit ---------------------------------------------------------------

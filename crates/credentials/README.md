@@ -185,6 +185,11 @@ previously loaded and registered a binding nothing dispatched, so the request we
 with no credential. One refused route aborts the whole open, so the vault never comes up with
 the other routes bound and this one silently missing.
 
+`open` also refuses a signed AWS route whose destination host is a wildcard (`*.amazonaws.com`
+or `*`). The gateway sends the signing headers, session token included, to whichever host a request
+names, and anyone can create a host under `*.amazonaws.com`, such as an API Gateway endpoint. A
+signed route names each host it signs for; `DestinationPattern::names_one_host` is the check.
+
 An OAuth2 *config block* is refused a step earlier: no `RouteSpec` constructor accepts one, so
 it cannot be expressed here at all. The `oauth2://` locator refusal at `open` covers what a
 constructor cannot see, because `open` is the one seam every route passes whatever built it.

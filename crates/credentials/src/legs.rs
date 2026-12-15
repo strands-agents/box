@@ -516,7 +516,7 @@ mod tests {
         );
         assert!(signing.is_empty(), "a bare sign warns no more: {signing:?}");
 
-        let (at_open, signing) = sign_through_fake("*.amazonaws.com", "aws://prod", 1);
+        let (at_open, signing) = sign_through_fake("s3.us-west-2.amazonaws.com", "aws://prod", 1);
         assert!(
             at_open.is_empty() && signing.is_empty(),
             "a scoped profile emits no warning: {at_open:?} {signing:?}"
@@ -558,8 +558,8 @@ mod tests {
     /// do, print its warning once.
     #[test]
     fn a_destination_warns_once_across_vaults() {
-        let (first, _) = sign_through_fake("*.us-west-2.amazonaws.com", "aws://", 0);
-        let (second, _) = sign_through_fake("*.us-west-2.amazonaws.com", "aws://", 0);
+        let (first, _) = sign_through_fake("sts.us-west-2.amazonaws.com", "aws://", 0);
+        let (second, _) = sign_through_fake("sts.us-west-2.amazonaws.com", "aws://", 0);
         assert_eq!(first.len(), 1, "{first:?}");
         assert!(
             second.is_empty(),
@@ -607,7 +607,7 @@ mod tests {
         );
         let vault = Vault::open_with_aws_provider(
             VaultConfig::new(Backend::local(), "tenant-a").route(RouteSpec::signed_aws(
-                DestinationPattern::parse("*.amazonaws.com").unwrap(),
+                DestinationPattern::parse("bedrock-runtime.us-east-1.amazonaws.com").unwrap(),
                 Locator::parse_uri("aws://prod").unwrap(),
             )),
             Arc::new(FixedProvider),
