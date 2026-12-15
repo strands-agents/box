@@ -734,6 +734,21 @@ A rule for an MCP tool can reload only after Box loads that server's tool defini
 Without them, even reloading the unchanged policy is refused. If policy blocks discovery,
 waiting will not help. The current policy stays in place.
 
+To check the workload caps a tool will write into `[limits]`, before it writes them:
+
+```rust,no_run
+use strands_box::{ResourceLimit, ResourceLimitRefusal};
+
+match strands_box::check_resource_limits(&[(ResourceLimit::Memory, "\"8GB\"")]) {
+    Ok(()) => {}
+    Err(ResourceLimitRefusal::Invalid(limit)) => eprintln!("must be {}", limit.requirement()),
+    Err(ResourceLimitRefusal::SoftWithoutMemory) => eprintln!("set memory too"),
+}
+```
+
+Each value is TOML text, read as `[limits]` reads its key. The check passes or refuses the same
+values on every platform; whether this host can enforce a cap is decided when the box starts.
+
 To generate policy schemas:
 
 ```rust,no_run

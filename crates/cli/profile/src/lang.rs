@@ -971,9 +971,19 @@ fn check_pack_additions(table: &toml::Table) -> Result<(), Refusal> {
 /// The longest Shell timeout a profile sets, one year in seconds.
 const LONGEST_SHELL_TIMEOUT: i64 = 365 * 24 * 60 * 60;
 
+/// The workload caps a profile's `[limits.workload]` sets, by the profile's key, with the Box Core
+/// key each one becomes.
+pub(crate) const WORKLOAD_LIMITS: [(&str, strands_box::ResourceLimit); 4] = [
+    ("processes", strands_box::ResourceLimit::Processes),
+    ("memory", strands_box::ResourceLimit::Memory),
+    ("memory-soft", strands_box::ResourceLimit::MemorySoft),
+    ("cpu", strands_box::ResourceLimit::Cpu),
+];
+
 /// Refuse a `[limits]` table that holds a key other than `shell.timeout`, set to whole seconds from
 /// one second to one year or to `false`, `shell.max_input` and `shell.max_output`, set to a number
-/// of bytes or to `0` for no limit, or `shell.max_stdin`, set to a positive number of bytes.
+/// of bytes or to `0` for no limit, `shell.max_stdin`, set to a positive number of bytes, or a
+/// `workload` cap that Box Core's own check refuses.
 fn check_limits(table: &toml::Table) -> Result<(), Refusal> {
     let Some(limits) = table.get(LIMITS) else {
         return Ok(());
@@ -982,16 +992,18 @@ fn check_limits(table: &toml::Table) -> Result<(), Refusal> {
         Refusal::at(
             format!(
                 "`[{LIMITS}]` holds only `shell.timeout`, `shell.max_input`, `shell.max_stdin`, \
-                 and `shell.max_output`"
+                 `shell.max_output`, `workload.processes`, `workload.memory`, \
+                 `workload.memory-soft`, and `workload.cpu`"
             ),
             at,
         )
     };
-    let shell = match limits {
-        toml::Value::Table(limits) => limits.get("shell"),
+    let (shell, workload) = match limits {
+        toml::Value::Table(limits) => (limits.get("shell"), limits.get("workload")),
         _ => return Err(shape(&[LIMITS])),
     };
-    refuse_unknown_keys(table, &[LIMITS], &["shell"])?;
+    refuse_unknown_keys(table, &[LIMITS], &["shell", "workload"])?;
+    check_workload_limits(table, workload, &shape)?;
     match shell {
         None | Some(toml::Value::Table(_)) => {}
         Some(_) => return Err(shape(&[LIMITS, "shell"])),
@@ -1042,6 +1054,56 @@ fn check_limits(table: &toml::Table) -> Result<(), Refusal> {
                  it cannot be turned off"
             ),
             &[LIMITS, "shell", "max_stdin"],
+        )),
+    }
+}
+
+/// Refuse a `[limits.workload]` that holds a key other than the four caps, or a value that Box Core's
+/// own check refuses, named by the profile's key.
+fn check_workload_limits(
+    table: &toml::Table,
+    workload: Option<&toml::Value>,
+    shape: &dyn Fn(&[&str]) -> Refusal,
+) -> Result<(), Refusal> {
+    let workload = match workload {
+        None => return Ok(()),
+        Some(toml::Value::Table(workload)) => workload,
+        Some(_) => return Err(shape(&[LIMITS, "workload"])),
+    };
+    refuse_unknown_keys(
+        table,
+        &[LIMITS, "workload"],
+        &WORKLOAD_LIMITS.map(|(key, _)| key),
+    )?;
+    let values: Vec<(strands_box::ResourceLimit, String)> = WORKLOAD_LIMITS
+        .iter()
+        .filter_map(|(key, limit)| workload.get(*key).map(|value| (*limit, value.to_string())))
+        .collect();
+    let values: Vec<_> = values
+        .iter()
+        .map(|(limit, value)| (*limit, value.as_str()))
+        .collect();
+    let key_of = |wanted: strands_box::ResourceLimit| {
+        WORKLOAD_LIMITS
+            .iter()
+            .find(|(_, limit)| *limit == wanted)
+            .map_or("", |(key, _)| *key)
+    };
+    match strands_box::check_resource_limits(&values) {
+        Ok(()) => Ok(()),
+        Err(strands_box::ResourceLimitRefusal::Invalid(limit)) => {
+            let key = key_of(limit);
+            Err(Refusal::at(
+                format!("`{LIMITS}.workload.{key}` must be {}", limit.requirement()),
+                &[LIMITS, "workload", key],
+            ))
+        }
+        Err(strands_box::ResourceLimitRefusal::SoftWithoutMemory) => Err(Refusal::at(
+            format!(
+                "`{LIMITS}.workload.memory-soft` is a share of `{LIMITS}.workload.memory`; set \
+                 `workload.memory`, or remove `workload.memory-soft`"
+            ),
+            &[LIMITS, "workload", "memory-soft"],
         )),
     }
 }

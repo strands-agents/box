@@ -140,6 +140,73 @@ fn refuse_off_linux(limits: &Limits, linux: bool) -> Result<(), crate::error::Co
     }
 }
 
+/// One of the workload caps that `[limits]` sets: the agent, its tools, and its MCP servers
+/// together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResourceLimit {
+    /// `processes`: the most processes and threads at once.
+    Processes,
+    /// `memory`: the most memory.
+    Memory,
+    /// `memory_soft`: where Linux starts slowing the workload, as a share of `memory`.
+    MemorySoft,
+    /// `cpu`: the most CPU time, in CPUs.
+    Cpu,
+}
+
+impl ResourceLimit {
+    /// The key, as `[limits]` spells it.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Processes => "processes",
+            Self::Memory => "memory",
+            Self::MemorySoft => "memory_soft",
+            Self::Cpu => "cpu",
+        }
+    }
+
+    /// What a value of the key must be, with no key name, such as `a number of CPUs from 0.01 to
+    /// 4096, such as 2 or 0.5`.
+    pub fn requirement(self) -> &'static str {
+        match self {
+            Self::Processes => PROCESSES_REQUIREMENT,
+            Self::Memory => MEMORY_REQUIREMENT,
+            Self::MemorySoft => SOFT_REQUIREMENT,
+            Self::Cpu => CPU_REQUIREMENT,
+        }
+    }
+}
+
+/// Why `[limits]` would refuse a set of workload cap values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResourceLimitRefusal {
+    /// The value is not one the key takes; [`ResourceLimit::requirement`] says what it takes.
+    Invalid(ResourceLimit),
+    /// `memory_soft` is a share of `memory`, which is unset.
+    SoftWithoutMemory,
+}
+
+/// Check workload cap values as `[limits]` reads them, whatever this platform can enforce. Each value
+/// is TOML text, such as `64`, `"8G"`, or `0.5`.
+pub(crate) fn check_resource_limits(
+    values: &[(ResourceLimit, &str)],
+) -> Result<(), ResourceLimitRefusal> {
+    for (limit, value) in values {
+        let invalid = || ResourceLimitRefusal::Invalid(*limit);
+        let line = toml::from_str::<toml::Table>(&format!("{} = {value}", limit.key()))
+            .map_err(|_| invalid())?;
+        if line.len() != 1 {
+            return Err(invalid());
+        }
+        Limits::deserialize(line).map_err(|_| invalid())?;
+    }
+    let has = |wanted| values.iter().any(|(limit, _)| *limit == wanted);
+    if has(ResourceLimit::MemorySoft) && !has(ResourceLimit::Memory) {
+        return Err(ResourceLimitRefusal::SoftWithoutMemory);
+    }
+    Ok(())
+}
+
 /// The soft memory limit, as a percent of `limits.memory`, when `limits.memory_soft` is unset: 100,
 /// so `memory.high` stays `max` and nothing slows the workload before the cap.
 pub(crate) const DEFAULT_MEMORY_SOFT_PERCENT: u8 = 100;
@@ -150,6 +217,7 @@ struct SoftPercent(u8);
 
 const SOFT_EXPECTED: &str =
     "limits.memory_soft must be a percent of limits.memory from 1% to 100%, such as \"80%\"";
+const SOFT_REQUIREMENT: &str = "a percent of the memory cap from 1% to 100%, such as \"80%\"";
 
 impl Serialize for SoftPercent {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -172,16 +240,12 @@ impl<'de> Deserialize<'de> for SoftPercent {
 
 /// The most processes and threads Linux numbers at once (`PID_MAX_LIMIT` on 64-bit kernels).
 const MOST_PROCESSES: u64 = 4_194_304;
+const PROCESSES_REQUIREMENT: &str = "a positive integer number of processes, at most 4194304";
 
 fn positive_processes<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<NonZeroU64>, D::Error> {
-    let expected = || {
-        D::Error::custom(format!(
-            "limits.processes must be a positive integer number of processes, at most \
-             {MOST_PROCESSES}"
-        ))
-    };
+    let expected = || D::Error::custom(format!("limits.processes must be {PROCESSES_REQUIREMENT}"));
     let count = u64::deserialize(deserializer).map_err(|_| expected())?;
     NonZeroU64::new(count)
         .filter(|count| count.get() <= MOST_PROCESSES)
@@ -199,6 +263,7 @@ const FEWEST_CPU_MILLIS: u64 = 10;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CpuMillis(NonZeroU64);
 
+const CPU_REQUIREMENT: &str = "a number of CPUs from 0.01 to 4096, such as 2 or 0.5";
 const CPU_EXPECTED: &str =
     "limits.cpu must be a number of CPUs from 0.01 to 4096, such as 2 or 0.5";
 
@@ -251,6 +316,8 @@ pub(crate) fn format_cpu(millis: u64) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct MemoryBytes(NonZeroU64);
 
+const MEMORY_REQUIREMENT: &str = "a positive number of bytes, or a string such as \"512M\" or \"8G\" \
+     (K, M, G, and T are powers of 1024)";
 const MEMORY_EXPECTED: &str = "limits.memory must be a positive number of bytes, or a string such as \"512M\" or \"8G\" \
      (K, M, G, and T are powers of 1024)";
 
@@ -585,6 +652,58 @@ mod tests {
             .expect_err("no memory cap")
             .to_string();
         assert!(refusal.contains("set limits.memory"), "{refusal}");
+    }
+
+    #[test]
+    fn the_public_check_reads_each_value_as_the_configuration_does() {
+        use super::{ResourceLimit as L, ResourceLimitRefusal as R};
+        assert_eq!(
+            super::check_resource_limits(&[
+                (L::Processes, "4096"),
+                (L::Memory, "\"8G\""),
+                (L::MemorySoft, "\"90%\""),
+                (L::Cpu, "0.5"),
+            ]),
+            Ok(())
+        );
+        for (limit, value) in [
+            (L::Processes, "0"),
+            (L::Processes, "\"64\""),
+            (L::Memory, "\"8GB\""),
+            (L::Memory, "-1"),
+            (L::Cpu, "0.001"),
+            (L::Cpu, "\"2\""),
+        ] {
+            assert_eq!(
+                super::check_resource_limits(&[(limit, value)]),
+                Err(R::Invalid(limit)),
+                "{value}"
+            );
+        }
+        assert_eq!(
+            super::check_resource_limits(&[(L::MemorySoft, "\"50%\"")]),
+            Err(R::SoftWithoutMemory)
+        );
+        // A value can't add a second key to the line it is checked on.
+        assert_eq!(
+            super::check_resource_limits(&[(L::Cpu, "1\nprocesses = 0")]),
+            Err(R::Invalid(L::Cpu))
+        );
+        // The configuration's own messages name the key, then the same requirement.
+        for (limit, message) in [
+            (L::Memory, super::MEMORY_EXPECTED),
+            (L::Cpu, super::CPU_EXPECTED),
+        ] {
+            assert_eq!(
+                message,
+                format!("limits.{} must be {}", limit.key(), limit.requirement())
+            );
+        }
+        assert!(
+            L::Processes
+                .requirement()
+                .ends_with(&super::MOST_PROCESSES.to_string())
+        );
     }
 
     #[test]

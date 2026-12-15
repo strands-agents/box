@@ -522,6 +522,7 @@ pub struct Launch {
     mcp_path_dropped: Vec<String>,
     mcp_skipped: Vec<(String, String, String)>,
     mcp_unread: Vec<(String, String)>,
+    limits_dropped: Option<String>,
     hooks: Vec<String>,
     project: Option<String>,
     mcp_names: Vec<String>,
@@ -1307,6 +1308,7 @@ impl Launcher {
                 mcp_path_dropped: compiled.path_dropped,
                 mcp_skipped: resolved.servers.skipped_lines(home),
                 mcp_unread: resolved.servers.unread_lines(home),
+                limits_dropped: compiled.limits_dropped,
                 hooks,
                 project,
                 mcp_names: resolved.mcp.keys().cloned().collect(),
@@ -1647,6 +1649,8 @@ pub struct Preview {
     pub mcp_skipped: Vec<(String, String, String)>,
     /// Each MCP source file the run does not read, as `(file, reason)`.
     pub mcp_unread: Vec<(String, String)>,
+    /// The `[limits.workload]` caps the run leaves out off Linux, as the end of an `ignored` line.
+    pub limits_dropped: Option<String>,
     /// Each warning that Box Core reports about the policy, in its own words.
     pub warnings: Vec<String>,
     /// Each route with no secret, which only opens its hosts, as `(route, destinations)`.
@@ -1716,6 +1720,7 @@ impl Preview {
                 json!({"tool": tool, "reason": reason})
             }),
             "dropped": rows(&self.dropped, |(tool, path)| json!({"tool": tool, "path": path})),
+            "limits_ignored": self.limits_dropped,
             "open_routes": rows(&self.open_routes, |(route, destinations)| {
                 json!({"route": route, "destinations": destinations})
             }),
@@ -1899,6 +1904,7 @@ impl Launcher {
             mcp_path_dropped: compiled.path_dropped.clone(),
             mcp_skipped: resolved.servers.skipped_lines(home),
             mcp_unread: resolved.servers.unread_lines(home),
+            limits_dropped: compiled.limits_dropped.clone(),
             box_toml: compiled.box_toml,
             policy: compiled.policy,
             inputs: resolved
@@ -2450,6 +2456,11 @@ impl Launch {
         &self.mcp_path_dropped
     }
 
+    /// The `[limits.workload]` caps the run leaves out off Linux, as the end of an `ignored` line.
+    pub fn limits_dropped(&self) -> Option<&str> {
+        self.limits_dropped.as_deref()
+    }
+
     /// Each MCP server the run does not declare, as `(name, source file, reason)`.
     pub fn mcp_skipped(&self) -> &[(String, String, String)] {
         &self.mcp_skipped
@@ -2546,6 +2557,9 @@ impl Launch {
         }
         for (tool, why) in self.skipped() {
             eprintln!("box: skipped tool {tool}: {why}");
+        }
+        if let Some(line) = self.limits_dropped() {
+            eprintln!("box: ignored {line}");
         }
         for (server, why) in self.mcp_unstarted() {
             eprintln!("box: no permit to start MCP server {server}: {why}");
@@ -3000,6 +3014,9 @@ mod tests {
                 text("needs a key"),
             )],
             mcp_unread: vec![(text("~/.gemini/settings.json"), text("not JSON"))],
+            limits_dropped: Some(text(
+                "[limits] workload.memory: only Linux caps a box's processes, memory, and CPU",
+            )),
             warnings: vec![text("rule 1 never applies")],
             open_routes: vec![(
                 text("login"),
@@ -3040,6 +3057,7 @@ mod tests {
             "inputs": [{"name": "terminal.term", "value": "vt100", "source": "your profile"}],
             "skipped": [{"tool": "cargo (@box/cargo)", "reason": "no cargo on this host"}],
             "dropped": [{"tool": "git", "path": "/opt/git/libexec"}],
+            "limits_ignored": "[limits] workload.memory: only Linux caps a box's processes, memory, and CPU",
             "open_routes": [{
                 "route": "login",
                 "destinations": ["login.example.com", "auth.example.com:8443"],

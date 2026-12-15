@@ -189,6 +189,24 @@ You have two ways out:
   from zero. For a box that was running, stop the run first, because `box profile clean` refuses a
   box that is still running.
 
+### A cap stops the box from starting
+
+```text
+strands-box: error[B0123]: this host cannot enforce `limits.memory`, so the box did not start: /sys/fs/cgroup is mounted read-only, as a container usually mounts it. ...
+```
+
+The profile sets a [workload cap](profiles-reference.md#workload-caps), and Box names it by its own
+key: `limits.memory` is your `workload.memory`. Box puts a capped box in a cgroup that systemd
+delegates to you, so it can't in most containers, where the cgroup file system is read-only or no
+service of yours manages it, or in an SSH session or a service without one.
+
+- In a container, remove the `workload.*` keys and cap the container instead, such as with
+  Docker's `--pids-limit` and `--memory`, or the memory limit of a Kubernetes pod.
+- In an SSH session, start `box` in a delegated scope, as the message says:
+  `systemd-run --user --scope -- box run <profile>`.
+
+Run `box explain B0123` for the other reasons the message can give.
+
 ### The agent could change what a later run trusts
 
 ```text

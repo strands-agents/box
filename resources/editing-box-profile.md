@@ -631,8 +631,14 @@ that holds the input, such as `x=$(cat)` or `jq`, or a loop or group with a redi
 `while read ...; done > file` or `{ cat; } > file`, also needs `[limits] shell.max_output`:
 the bytes in each Shell output buffer, including command substitution, which Shell also applies when
 it loads a script with `source`. It is a whole number, 1048576 by default, and `0` disables it. Raising
-any size lets the Shell hold more data in the box's trusted process. No other `[limits]` key is
-accepted. Profile `file-attributes` defaults to `true`, except when Box
+any size lets the Shell hold more data in the box's trusted process. On Linux, `[limits]` also
+caps everything in the box together: `workload.processes` (1 to 4194304), `workload.memory` (bytes,
+or a string such as `"8G"`), `workload.memory-soft` (a percent of `workload.memory`, such as
+`"90%"`, which needs `workload.memory`), and `workload.cpu` (CPUs from `0.01` to `4096`). None has a
+default. On macOS `box` leaves them out and says so. Box Core's messages name them `limits.processes`,
+`limits.memory`, `limits.memory_soft`, and `limits.cpu`. A capped box needs a cgroup that systemd
+delegates to the user, so in a container leave the caps out and cap the container. No other
+`[limits]` key is accepted. Profile `file-attributes` defaults to `true`, except when Box
 CLI runs as root. On macOS it permits file times, set-ID bits, group changes, and ACL changes in
 writable folders.
 
