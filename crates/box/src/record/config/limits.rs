@@ -686,11 +686,14 @@ mod tests {
             super::check_resource_limits(&[(L::MemorySoft, "\"50%\"")]),
             Err(R::SoftWithoutMemory)
         );
-        // A value can't add a second key to the line it is checked on.
-        assert_eq!(
-            super::check_resource_limits(&[(L::Cpu, "1\nprocesses = 0")]),
-            Err(R::Invalid(L::Cpu))
-        );
+        // A value can't add a second key to the line it is checked on, even a valid one.
+        for smuggled in ["1\nprocesses = 0", "1\nprocesses = 64"] {
+            assert_eq!(
+                super::check_resource_limits(&[(L::Cpu, smuggled)]),
+                Err(R::Invalid(L::Cpu)),
+                "{smuggled:?}"
+            );
+        }
         // The configuration's own messages name the key, then the same requirement.
         for (limit, message) in [
             (L::Memory, super::MEMORY_EXPECTED),
