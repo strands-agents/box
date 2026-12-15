@@ -691,21 +691,11 @@ impl Reader {
     fn servers(self, document: &Value, path: &[String]) -> Result<Vec<(String, Value)>, String> {
         match self {
             Self::Generic => {
-                let mut value = document;
-                for key in path {
-                    match value.get(key) {
-                        Some(next) => value = next,
-                        None => return Ok(Vec::new()),
-                    }
-                }
+                let Some(value) = value_at(document, path) else {
+                    return Ok(Vec::new());
+                };
                 let table = value.as_object().ok_or_else(|| {
-                    format!(
-                        "the value at {} is not a table of servers",
-                        path.iter()
-                            .map(|key| format!("{key:?}"))
-                            .collect::<Vec<_>>()
-                            .join(" > ")
-                    )
+                    format!("the value at {} is not a table of servers", spelled(path))
                 })?;
                 Ok(table
                     .iter()
@@ -714,6 +704,19 @@ impl Reader {
             }
         }
     }
+}
+
+/// The value under the keys `path` in `document`, or `None` when a key is missing.
+fn value_at<'a>(document: &'a Value, path: &[String]) -> Option<&'a Value> {
+    path.iter().try_fold(document, |value, key| value.get(key))
+}
+
+/// `path` as a reason writes it, such as `"projects" > "/src/app" > "mcpServers"`.
+fn spelled(path: &[String]) -> String {
+    path.iter()
+        .map(|key| format!("{key:?}"))
+        .collect::<Vec<_>>()
+        .join(" > ")
 }
 
 /// The text format of a source file, as its row's `kind` names it.
@@ -941,7 +944,17 @@ pub(crate) fn detect(
         });
     let mut imports = BTreeMap::new();
     let mut candidates = Vec::new();
-    for (name, Found(source, value, roles, syntax, target)) in found {
+    for (
+        name,
+        Found {
+            file: source,
+            server: value,
+            roles,
+            syntax,
+            target,
+        },
+    ) in found
+    {
         let converted = convert(
             &value,
             &roles,
@@ -1513,13 +1526,13 @@ fn program_name(program: &str) -> &str {
 }
 
 /// One server as a source holds it: the file, the server's fields, and the row's roles.
-struct Found(
-    PathBuf,
-    Value,
-    BTreeMap<String, Role>,
-    Option<Syntax>,
-    Option<Target>,
-);
+struct Found {
+    file: PathBuf,
+    server: Value,
+    roles: BTreeMap<String, Role>,
+    syntax: Option<Syntax>,
+    target: Option<Target>,
+}
 
 /// Read one source into `found`, where a later server replaces an earlier one of its name. Each
 /// file is read and parsed once, in `documents`.
@@ -1543,13 +1556,13 @@ fn read(
             for (name, server) in listed {
                 found.insert(
                     name,
-                    Found(
-                        row.file.clone(),
+                    Found {
+                        file: row.file.clone(),
                         server,
-                        row.env_var_locations.clone(),
-                        row.env_var_syntax.clone(),
-                        row.target.clone(),
-                    ),
+                        roles: row.env_var_locations.clone(),
+                        syntax: row.env_var_syntax.clone(),
+                        target: row.target.clone(),
+                    },
                 );
             }
             Reading::Read
