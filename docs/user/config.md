@@ -295,7 +295,8 @@ What each cap does when the workload reaches it, and how to tell:
 Set each cap well above what a normal run uses, so only a runaway reaches it. A coding agent with a
 parallel build and a test runner can hold a few thousand threads, and memory the workload caches
 from files counts toward `memory`. The trusted process, which runs Strands Shell, Monty, the egress
-gateway, and policy, is outside both caps.
+gateway, and policy, is outside every `[limits]` cap, `cpu` included, so a Monty loop is not
+throttled.
 
 Box puts the workload in its own cgroup, a kernel group of processes capped as one. The host needs
 cgroup v2, and systemd must delegate a cgroup subtree to the user that runs the box. A desktop
@@ -1808,7 +1809,7 @@ each [`[tool.<name>.grammar]`](#toolnamegrammar) refusal, an `ingress` outside `
 five `[[agent.ingress]]` entries, an `[[agent.ingress]] listen` that is not an IP address and port, a
 port of 0, two entries with one `listen` port or one `workload_port`, and on macOS a `listen` port
 equal to any entry's `workload_port`.
-An invalid `limits.shell.timeout`, `limits.shell.max_input`, `limits.shell.max_output`, `limits.shell.max_stdin`, `limits.processes`, or `limits.memory` is also a parse error, and so is `limits.processes` or `limits.memory` on macOS.
+An invalid `limits.shell.timeout`, `limits.shell.max_input`, `limits.shell.max_output`, `limits.shell.max_stdin`, `limits.processes`, `limits.memory`, `limits.memory_soft`, or `limits.cpu` is also a parse error, and so is `limits.memory_soft` without `limits.memory`, and any of `limits.processes`, `limits.memory`, `limits.memory_soft`, and `limits.cpu` on macOS.
 
 [Incoming mount declarations](#incoming-mount-declarations) also fail before Box creates state:
 invalid or overlapping `receive_mounts` paths, or a nonempty array combined with native filesystem

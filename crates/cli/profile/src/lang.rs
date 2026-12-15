@@ -1105,8 +1105,8 @@ fn check_workload_limits(
             ),
             &[LIMITS, "workload", "memory-soft"],
         )),
-        Err(_) => Err(Refusal::at(
-            format!("Box Core refuses the caps in `{LIMITS}.workload`"),
+        Err(refusal) => Err(Refusal::at(
+            format!("Box Core refuses the caps in `{LIMITS}.workload`: {refusal}"),
             &[LIMITS, "workload"],
         )),
     }

@@ -139,6 +139,10 @@ impl WorkloadCgroup {
         } = launcher_limits(root, &own, &base, uid, &limits)?;
         sweep_stale_leaves(&base);
         let path = base.join(format!("{LEAF_PREFIX}{}", std::process::id()));
+        // A box that was killed before it removed its leaf leaves it empty under its PID, which the
+        // sweep skips as this box's own. Only an empty cgroup can be removed, so a leaf with
+        // members stays and `create_dir` refuses it.
+        let _ = std::fs::remove_dir(&path);
         std::fs::create_dir(&path)
             .map_err(|source| Unenforceable::io("creating", &path, source))?;
         let cgroup = Self {

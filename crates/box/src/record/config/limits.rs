@@ -120,12 +120,12 @@ impl ResourceLimits {
     }
 }
 
+const SOFT_WITHOUT_MEMORY: &str = "limits.memory_soft is a share of limits.memory; set limits.memory, or remove limits.memory_soft";
+
 fn refuse_soft_without_memory(limits: &Limits) -> Result<(), crate::error::ConfigError> {
     if limits.memory_soft.is_some() && limits.memory.is_none() {
         return Err(crate::error::ConfigError::Contract {
-            reason: "limits.memory_soft is a share of limits.memory; set limits.memory, or remove \
-                     limits.memory_soft"
-                .to_string(),
+            reason: SOFT_WITHOUT_MEMORY.to_string(),
         });
     }
     Ok(())
@@ -187,6 +187,24 @@ pub enum ResourceLimitRefusal {
     /// `memory_soft` is a share of `memory`, which is unset.
     SoftWithoutMemory,
 }
+
+impl std::fmt::Display for ResourceLimitRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(limit) => {
+                write!(
+                    formatter,
+                    "limits.{} must be {}",
+                    limit.key(),
+                    limit.requirement()
+                )
+            }
+            Self::SoftWithoutMemory => formatter.write_str(SOFT_WITHOUT_MEMORY),
+        }
+    }
+}
+
+impl std::error::Error for ResourceLimitRefusal {}
 
 /// Check workload cap values as `[limits]` reads them, whatever this platform can enforce. Each value
 /// is TOML text, such as `64`, `"8G"`, or `0.5`.
@@ -697,16 +715,14 @@ mod tests {
                 "{smuggled:?}"
             );
         }
-        // The configuration's own messages name the key, then the same requirement.
+        // A refusal prints the configuration's own message: the key, then the same requirement.
         for (limit, message) in [
             (L::Memory, super::MEMORY_EXPECTED),
             (L::Cpu, super::CPU_EXPECTED),
         ] {
-            assert_eq!(
-                message,
-                format!("limits.{} must be {}", limit.key(), limit.requirement())
-            );
+            assert_eq!(R::Invalid(limit).to_string(), message);
         }
+        assert_eq!(R::SoftWithoutMemory.to_string(), super::SOFT_WITHOUT_MEMORY);
         assert!(
             L::Processes
                 .requirement()
