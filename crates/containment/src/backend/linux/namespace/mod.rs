@@ -2412,6 +2412,7 @@ mod tests {
             let filters = syscall::SyscallPolicy::for_config(&network)
                 .compile()
                 .expect("the filters compile");
+            // SAFETY: each call acts on a socket this child makes, and passes no message to read.
             let outcome = in_filtered_child(&filters, || unsafe {
                 let refused = |answer: libc::c_int| {
                     answer == -1
