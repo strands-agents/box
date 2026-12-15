@@ -404,6 +404,13 @@ scheme, a port, a path, a `*` wildcard, or an IP address when the configuration 
 The match ignores case and a trailing dot, and names one host: listing `static.rust-lang.org` does
 not upgrade `rust-lang.org`.
 
+A tool that takes its server address from a reply can't be pointed at `http://`. hf-xet, which
+`huggingface_hub` uses to download model files, is one. In 1.3.0 and later it checks certificates
+against the macOS keychain and ignores `SSL_CERT_FILE`, so each storage request from a box on macOS
+fails with `OSStatus -26276` and is retried with backoff, and the download looks hung. Set
+`[agent] env.HF_HUB_DISABLE_XET = "1"`, and `huggingface_hub` downloads the same files over HTTPS
+through the gateway. hf-xet 1.1.5 reads `SSL_CERT_FILE` and works in a box.
+
 ## Errors and exit codes
 
 `box run` exits with an error before the agent starts when a route breaks a rule on this page.
