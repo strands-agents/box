@@ -53,14 +53,15 @@ pub(crate) async fn generate_schema(
             with_secret(&server.name, secret, &secrets, |_| ())?;
         }
         // A credsd secret is judged before a stdio server starts, as `run` judges it before a
-        // workload: a token's placement and its credential, against the daemon, with the token
-        // itself read when discovery attaches it; a signed one is refused.
+        // workload: a token's placement, its credential against the daemon, and the token itself
+        // with its expiry; a signed one is refused.
         if let Some(secret) = &server.secret {
             match secret.credsd_token() {
                 Some(credential) => {
                     header_placement(&server.name, secret)?;
                     credentials::credsd_preflight(None, &[], &[credential])
                         .map_err(|source| credential_refused(&server.name, &source))?;
+                    with_secret(&server.name, secret, &secrets, |_| ())?;
                 }
                 None => {
                     if let Ok(locator) = credentials::Locator::parse_uri(&secret.reference) {

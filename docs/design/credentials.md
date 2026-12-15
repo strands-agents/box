@@ -173,7 +173,7 @@ each named one exists with the kind its routes name. A telemetry target always s
 `session_credentials` credential. A route with no `secret.type` warns with `B0214`.
 
 `policy generate-schema` has no vault, so it reads a token with `credsd_token`, after the same
-preflight, and attaches it to each discovery request. It cannot sign, so it refuses a server whose
+preflight and before any stdio server starts, and attaches it to each discovery request. It cannot sign, so it refuses a server whose
 credsd secret signs with AWS by name.
 
 One limit stays, with a follow-up. A token route with no placeholder logs an advisory line on each

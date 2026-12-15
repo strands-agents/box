@@ -431,10 +431,10 @@ refuses a `[mcp.<name>]` with a backend by name, which stops the whole run. Gene
 
 When a server's `secret.ref` is `credsd://` with `secret.type = "token"`, `policy generate-schema`
 reads the access token from the credentials daemon, as `box run` does. It checks the credential with
-the daemon before it starts a stdio server, and refuses a credential that `box run` refuses. It
-cannot sign a request with AWS credentials, so it refuses a `credsd://` server with `secret.type =
-"aws"`, or with no `secret.type`, by name, which stops the whole run. Generate the schema from a
-`box.toml` without that server.
+the daemon and reads the token before it starts a stdio server, and refuses a credential or an
+expired token that `box run` refuses. It cannot sign a request with AWS credentials, so it refuses
+a `credsd://` server with `secret.type = "aws"`, or with no `secret.type`, by name, which stops the
+whole run. Generate the schema from a `box.toml` without that server.
 
 `policy generate-schema` also runs the load checks of `box run` on each remote MCP server. A server
 whose `secret`, destinations, or name the loader rejects stops the whole run.
