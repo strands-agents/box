@@ -77,6 +77,9 @@ struct Resolved {
     host: Option<host::HostIdentity>,
 }
 
+/// The variables a new Shell process starts with; the broker composes every other name.
+const PROCESS_NAMES: [&str; 4] = ["HOME", "PATH", "PWD", "USER"];
+
 /// One Call's kernel over a [`Filesystem`], presenting each effect at one checkpoint.
 pub struct ShellKernel {
     backend: Arc<Filesystem>,
@@ -512,8 +515,17 @@ impl ShellKernel {
 
 #[async_trait::async_trait]
 impl Kernel for ShellKernel {
+    /// A new process keeps only the upstream seed's `HOME`, `PATH`, `PWD`, and `USER`, so a name
+    /// upstream adds, such as `SHELL`, never joins the composed workload environment.
     fn new_process(&self) -> Process {
-        self.backend.memory.new_process()
+        let seed = self.backend.memory.new_process();
+        let env = seed
+            .env
+            .iter()
+            .filter(|(name, _)| PROCESS_NAMES.contains(&name.as_str()))
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
+        Process::new(seed.cwd, env)
     }
 
     /// A read-write open (`<>`) is admitted as a read and as a write, because it discloses
