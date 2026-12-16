@@ -1441,6 +1441,20 @@ them when it merges the file:
   projects share that section, and the list is per project. A pack that wants the agent to show the
   server as off copies the list itself. A value there that is not a list of names leaves the row
   unread.
+- An `[[mcp-server-lists]]` row names a file with a deny list, an allow list, or both
+  ([`[[mcp-server-lists]]` in a pack](../../cli/packs-reference.md#mcp-server-lists-in-a-pack)),
+  and `entry-keys` maps the one key of each entry to a matcher: `name`, `command`, or `url`. The
+  lists filter every row's servers. `box` checks each server twice, and declares it only when both
+  checks pass: once with every file, as the harness does on the host, and once with only the files
+  that `Refusals::reach` does not cover, so a file the agent can write narrows and never adds. A
+  server refused by the second check is left out of the section that the import writes, because
+  those lists apply in every project; one refused only by the first is turned off, as a
+  `disabled-key` server is, because the harness in the box reads the project's file itself. A
+  server's transport comes from its `type`, else from its `command` or `url`. Its URL is read
+  only where a URL parser keeps it as written, because the harness compares the parsed URL. A
+  value that `box` cannot read or fill in counts against the server: it matches every deny entry
+  of its kind and no allow entry, and an allow entry `box` cannot read counts as each kind, so a
+  `name` entry stops counting.
 - Rows that share a `target` need the same `kind`, and keys where neither is inside the other. A
   section below the top level that is empty counts as absent, because an agent can write an empty
   one itself, such as Claude Code's default project entry.

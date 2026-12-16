@@ -443,6 +443,53 @@ pub(crate) struct Source {
     pub(crate) refused: Option<String>,
 }
 
+/// One `[[mcp-server-lists]]` row, resolved: a host file that may hold a list of servers the agent
+/// refuses and a list of servers it allows.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ListSource {
+    pub(crate) file: PathBuf,
+    pub(crate) kind: Format,
+    pub(crate) deny_key: Option<Vec<String>>,
+    pub(crate) allow_key: Option<Vec<String>>,
+    /// The key of a `true` that makes the allow lists of the files that set it the only ones that
+    /// count.
+    pub(crate) allow_only_key: Option<Vec<String>>,
+    /// The matcher that each key of an entry names.
+    pub(crate) entry_keys: BTreeMap<String, Matcher>,
+    /// Whether a box can write the file, so its lists only narrow what the other files allow.
+    pub(crate) writable: bool,
+    /// Why `box` does not read the file.
+    pub(crate) refused: Option<String>,
+}
+
+/// What a list entry matches a server by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Matcher {
+    /// The server's name, exactly.
+    Name,
+    /// A stdio server's command and arguments, exactly.
+    Command,
+    /// A remote server's URL, with `*` wildcards.
+    Url,
+}
+
+impl Matcher {
+    /// Each matcher, by the name a row writes.
+    pub(crate) const NAMES: &[(&str, Matcher)] = &[
+        ("name", Matcher::Name),
+        ("command", Matcher::Command),
+        ("url", Matcher::Url),
+    ];
+
+    /// The matcher `name` names.
+    pub(crate) fn named(name: &str) -> Option<Self> {
+        Self::NAMES
+            .iter()
+            .find(|(known, _)| *known == name)
+            .map(|(_, matcher)| *matcher)
+    }
+}
+
 /// What a run did with one source file.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Reading {
@@ -900,9 +947,10 @@ fn drop_local_grants(
     dropped
 }
 
-/// Read each source for import, and add each supported server to `mcp`.
+/// Read each source for import, and add each supported server to `mcp` that no list refuses.
 pub(crate) fn detect(
     rows: &[Source],
+    lists: &[ListSource],
     mcp: &mut toml::Table,
     sources: &mut impl Sources,
     context: &Context<'_>,
@@ -936,6 +984,20 @@ pub(crate) fn detect(
             servers.sources.push(entry);
         }
     }
+    let mut found_lists = Vec::new();
+    if !found.is_empty() {
+        for source in lists {
+            let (lists, reading) = read_lists(source, &mut documents);
+            found_lists.push(lists);
+            let entry = (source.file.clone(), reading);
+            if !servers.sources.contains(&entry) {
+                servers.sources.push(entry);
+            }
+        }
+    }
+    let every: Vec<&Lists> = found_lists.iter().collect();
+    // The lists the agent cannot change, which refuse a server in every project.
+    let trusted: Vec<&Lists> = found_lists.iter().filter(|lists| !lists.writable).collect();
     let path_reach = sources
         .search_path()
         .into_iter()
@@ -960,6 +1022,17 @@ pub(crate) fn detect(
         },
     ) in found
     {
+        let identity = Identity::of(&name, &value, &roles, syntax.as_ref(), &*sources);
+        // The copy that every project shares leaves out a server refused in every project.
+        if let Some(reason) = refusal(&trusted, &identity, context.home) {
+            servers.skipped.push(Skipped {
+                name,
+                source,
+                reason,
+            });
+            continue;
+        }
+        let turned_off = turned_off.or_else(|| refusal(&every, &identity, context.home));
         let converted = convert(
             &value,
             &roles,
@@ -1630,6 +1703,492 @@ fn spelled_last(row: &Source) -> String {
         .and_then(|path| path.last())
         .map(|key| format!("`{key}`"))
         .unwrap_or_default()
+}
+
+/// The lists of one `[[mcp-server-lists]]` file, as `box` reads them.
+struct Lists {
+    file: PathBuf,
+    /// Whether a box can write the file, so its lists only narrow what the other files allow.
+    writable: bool,
+    /// The last key of each list, as a reason names it, such as `deniedMcpServers`.
+    deny_name: String,
+    allow_name: String,
+    deny: Vec<Entry>,
+    /// The allow list, when the file sets one.
+    allow: Option<Vec<Entry>>,
+    /// Whether the file makes the allow lists of the files that set this the only ones that count.
+    allow_only: bool,
+}
+
+/// One list entry, as `box` reads it.
+#[derive(Debug, Clone, PartialEq)]
+enum Entry {
+    Name(String),
+    Command(Vec<String>),
+    Url(String),
+    /// An entry `box` cannot read, and why: in a deny list it matches every server, and in an
+    /// allow list it matches none and counts as each kind.
+    Unread(String),
+}
+
+/// The lists of `source`, and what the run did with its file; a file `box` cannot read refuses
+/// every server.
+fn read_lists(
+    source: &ListSource,
+    documents: &mut BTreeMap<(PathBuf, Format), Result<Value, Reading>>,
+) -> (Lists, Reading) {
+    let last = |path: &Option<Vec<String>>| {
+        path.as_ref()
+            .and_then(|path| path.last())
+            .cloned()
+            .unwrap_or_default()
+    };
+    let mut lists = Lists {
+        file: source.file.clone(),
+        writable: source.writable,
+        deny_name: last(&source.deny_key),
+        allow_name: last(&source.allow_key),
+        deny: Vec::new(),
+        allow: None,
+        allow_only: false,
+    };
+    if let Some(reason) = &source.refused {
+        lists
+            .deny
+            .push(Entry::Unread(format!("box does not read it: {reason}")));
+        return (lists, Reading::NotRead(reason.clone()));
+    }
+    let document = match documents
+        .entry((source.file.clone(), source.kind))
+        .or_insert_with(|| parse(&source.file, source.kind))
+    {
+        Ok(document) => &*document,
+        Err(reading) => {
+            if let Reading::NotRead(reason) = reading {
+                lists
+                    .deny
+                    .push(Entry::Unread(format!("box cannot read it: {reason}")));
+            }
+            return (lists, reading.clone());
+        }
+    };
+    let entries = |key: &Option<Vec<String>>| -> Option<Vec<Entry>> {
+        let path = key.as_ref()?;
+        let value = value_at(document, path)?;
+        Some(match value.as_array() {
+            Some(items) => items
+                .iter()
+                .map(|item| read_entry(item, &source.entry_keys))
+                .collect(),
+            None => vec![Entry::Unread(format!(
+                "the value at {} is not a list",
+                spelled(path)
+            ))],
+        })
+    };
+    lists.deny = entries(&source.deny_key).unwrap_or_default();
+    lists.allow = entries(&source.allow_key);
+    // A value other than `false` narrows, as `true` does.
+    lists.allow_only = source
+        .allow_only_key
+        .as_ref()
+        .and_then(|path| value_at(document, path))
+        .is_some_and(|value| *value != Value::Bool(false));
+    (lists, Reading::Read)
+}
+
+/// One list entry: a table with one key, which `entry_keys` names, or why `box` cannot read it.
+fn read_entry(item: &Value, entry_keys: &BTreeMap<String, Matcher>) -> Entry {
+    let unread = || Entry::Unread(format!("the entry {item} is not one box reads"));
+    let Some((key, value)) = item
+        .as_object()
+        .filter(|fields| fields.len() == 1)
+        .and_then(|fields| fields.iter().next())
+    else {
+        return unread();
+    };
+    let variable = || {
+        Entry::Unread(format!(
+            "the entry {item} holds a variable, which box does not fill in"
+        ))
+    };
+    match entry_keys.get(key) {
+        Some(Matcher::Name) => value
+            .as_str()
+            .map_or_else(unread, |name| Entry::Name(name.to_string())),
+        Some(Matcher::Command) => match value.as_array().and_then(|items| {
+            items
+                .iter()
+                .map(|item| item.as_str().map(str::to_string))
+                .collect::<Option<Vec<_>>>()
+        }) {
+            Some(command) if command.is_empty() => unread(),
+            Some(command) if command.iter().any(|part| has_variable(part, None)) => variable(),
+            Some(command) => Entry::Command(command),
+            None => unread(),
+        },
+        Some(Matcher::Url) => match value.as_str() {
+            Some(url) if has_variable(url, None) => variable(),
+            Some(url) => Entry::Url(url.to_string()),
+            None => unread(),
+        },
+        None => unread(),
+    }
+}
+
+/// What a list entry matches a server by: its name, and its command or its URL.
+struct Identity<'a> {
+    name: &'a str,
+    kind: Kind,
+}
+
+/// A server by its transport: a stdio server's command and arguments, or a remote server's URL,
+/// each variable filled in, or why `box` cannot compare one.
+enum Kind {
+    Stdio(Result<Vec<String>, String>),
+    Remote(Result<RemoteUrl, String>),
+    /// No `type` and both or neither of `command` and `url`, or a `type` of neither transport.
+    Unclear,
+}
+
+impl<'a> Identity<'a> {
+    /// The server `name` with the fields `server`, filled in as its row's roles and syntax say.
+    fn of(
+        name: &'a str,
+        server: &Value,
+        roles: &BTreeMap<String, Role>,
+        syntax: Option<&Syntax>,
+        sources: &impl Sources,
+    ) -> Self {
+        let fields = server.as_object();
+        let text = |field: &str| fields.and_then(|fields| fields.get(field)?.as_str());
+        let filled = |text: &str, syntax: Option<Syntax>| match syntax {
+            Some(syntax) => expand(text, &syntax, sources, &mut BTreeSet::new()).map_err(unset),
+            None => Ok(text.to_string()),
+        };
+        let remote = match fields.and_then(|fields| fields.get("type")) {
+            Some(Value::String(kind)) if kind == "stdio" => Some(false),
+            Some(Value::String(kind))
+                if matches!(kind.as_str(), "http" | "sse" | "streamable-http") =>
+            {
+                Some(true)
+            }
+            Some(_) => None,
+            None => match (text("command"), text("url")) {
+                (Some(_), None) => Some(false),
+                (None, Some(_)) => Some(true),
+                _ => None,
+            },
+        };
+        let kind = match remote {
+            Some(false) => Kind::Stdio(match text("command") {
+                Some(program) => {
+                    let args = fields
+                        .and_then(|fields| fields.get("args")?.as_array())
+                        .into_iter()
+                        .flatten()
+                        .map(|arg| arg.as_str().unwrap_or_default());
+                    let args_syntax = Syntax::for_field(syntax, roles, "args");
+                    std::iter::once(filled(program, Syntax::for_field(syntax, roles, "command")))
+                        .chain(args.map(|arg| filled(arg, args_syntax.clone())))
+                        .collect()
+                }
+                None => Err("it names no command".into()),
+            }),
+            Some(true) => Kind::Remote(match text("url") {
+                Some(url) => filled(url, syntax.and_then(Syntax::closed))
+                    .and_then(|url| RemoteUrl::read(&url)),
+                None => Err("it names no url".into()),
+            }),
+            None => Kind::Unclear,
+        };
+        Self { name, kind }
+    }
+}
+
+/// Why the lists in `view` refuse `server`: a deny entry that matches it, or allow lists that hold
+/// no entry that counts for it.
+fn refusal(view: &[&Lists], server: &Identity<'_>, home: &Path) -> Option<String> {
+    for lists in view {
+        let Some(entry) = lists.deny.iter().find(|entry| entry.denies(server)) else {
+            continue;
+        };
+        let list = format!("`{}` in {}", lists.deny_name, tilde(home, &lists.file));
+        let unsure = match (entry, &server.kind) {
+            (Entry::Unread(why), _)
+            | (Entry::Command(_), Kind::Stdio(Err(why)))
+            | (Entry::Url(_), Kind::Remote(Err(why))) => Some(why.clone()),
+            (Entry::Command(_) | Entry::Url(_), Kind::Unclear) => {
+                Some("its transport is unclear".to_string())
+            }
+            _ => None,
+        };
+        return Some(match unsure {
+            Some(why) => format!("box cannot tell whether {list} refuses it: {why}"),
+            None => format!("is refused by {list}"),
+        });
+    }
+    let only: Vec<&&Lists> = view.iter().filter(|lists| lists.allow_only).collect();
+    let counting = match only.is_empty() {
+        true => view.iter().filter(|lists| lists.allow.is_some()).collect(),
+        false => only,
+    };
+    let entries: Vec<&Entry> = counting
+        .iter()
+        .flat_map(|lists| lists.allow.iter().flatten())
+        .collect();
+    if counting.is_empty() || allows(&entries, server) {
+        return None;
+    }
+    let lists = counting
+        .iter()
+        .map(|lists| format!("`{}` in {}", lists.allow_name, tilde(home, &lists.file)))
+        .collect::<Vec<_>>()
+        .join(" or ");
+    Some(match &server.kind {
+        Kind::Stdio(Err(why)) | Kind::Remote(Err(why)) => {
+            format!("box cannot tell whether {lists} allows it: {why}")
+        }
+        Kind::Unclear => {
+            format!("box cannot tell whether {lists} allows it: its transport is unclear")
+        }
+        _ => format!("is not in {lists}"),
+    })
+}
+
+impl Entry {
+    /// Whether the entry, in a deny list, matches `server`.
+    fn denies(&self, server: &Identity<'_>) -> bool {
+        match (self, &server.kind) {
+            (Self::Name(name), _) => name == server.name,
+            (Self::Command(command), Kind::Stdio(held)) => {
+                !matches!(held, Ok(held) if held != command)
+            }
+            (Self::Url(pattern), Kind::Remote(url)) => {
+                !matches!(url, Ok(url) if !url_matches(pattern, url, true))
+            }
+            (Self::Command(_) | Self::Url(_), Kind::Unclear) | (Self::Unread(_), _) => true,
+            (Self::Command(_), Kind::Remote(_)) | (Self::Url(_), Kind::Stdio(_)) => false,
+        }
+    }
+}
+
+/// Whether the allow list `entries` holds an entry that counts for `server`: a URL entry for a
+/// remote server and a command entry for a stdio server, or its name when the list holds no entry
+/// of that kind.
+fn allows(entries: &[&Entry], server: &Identity<'_>) -> bool {
+    let typed = matches!(server.kind, Kind::Unclear)
+        || entries.iter().any(|entry| {
+            matches!(
+                (entry, &server.kind),
+                (Entry::Unread(_), _)
+                    | (Entry::Command(_), Kind::Stdio(_))
+                    | (Entry::Url(_), Kind::Remote(_))
+            )
+        });
+    entries.iter().any(|entry| match (entry, &server.kind) {
+        (Entry::Name(name), _) => !typed && name == server.name,
+        (Entry::Command(command), Kind::Stdio(Ok(held))) => held == command,
+        (Entry::Url(pattern), Kind::Remote(Ok(url))) => url_matches(pattern, url, false),
+        _ => false,
+    })
+}
+
+/// A remote server's URL, read only where a URL parser such as Claude Code's keeps it as written:
+/// the parser resolves `..`, turns `\` into `/`, and reads `127.1` as `127.0.0.1`.
+struct RemoteUrl {
+    scheme: &'static str,
+    /// Lowercase, as the parser writes it.
+    host: String,
+    port: u16,
+    default_port: u16,
+    path: String,
+    query: Option<String>,
+}
+
+impl RemoteUrl {
+    fn read(url: &str) -> Result<Self, String> {
+        let changed = || format!("a URL parser may not read its url {url:?} as written");
+        let (scheme, default_port, rest) =
+            match (url.strip_prefix("https://"), url.strip_prefix("http://")) {
+                (Some(rest), _) => ("https", 443, rest),
+                (None, Some(rest)) => ("http", 80, rest),
+                (None, None) => return Err(changed()),
+            };
+        let rest = rest.split_once('#').map_or(rest, |(rest, _)| rest);
+        let (authority, rest) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
+        let (path, query) = match rest.split_once('?') {
+            Some((path, query)) => (path, Some(query)),
+            None => (rest, None),
+        };
+        let (host, port) = match authority.rsplit_once(':') {
+            Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+                (host, port.parse().map_err(|_| changed())?)
+            }
+            Some(_) => return Err(changed()),
+            None => (authority, default_port),
+        };
+        // The parser's path and query percent-encode sets, with `^`, which parsers differ on, and
+        // its dot segments in any spelling.
+        let kept = |text: &str, encoded: &[u8]| {
+            text.bytes()
+                .all(|b| b.is_ascii_graphic() && b != b'\\' && !encoded.contains(&b))
+        };
+        let dot = |segment: &str| {
+            matches!(
+                segment.to_ascii_lowercase().as_str(),
+                "." | ".." | "%2e" | ".%2e" | "%2e." | "%2e%2e"
+            )
+        };
+        if host.is_empty()
+            || !host_kept(host, b"")
+            || !kept(path, b"\"<>`{}^")
+            || path.split('/').any(dot)
+            || query.is_some_and(|query| !kept(query, b"\"<>'"))
+        {
+            return Err(changed());
+        }
+        Ok(Self {
+            scheme,
+            host: host.to_ascii_lowercase(),
+            port,
+            default_port,
+            path: if path.is_empty() { "/" } else { path }.to_string(),
+            query: query.map(str::to_string),
+        })
+    }
+}
+
+/// Whether a URL parser keeps `host` as written, case aside: ASCII letters, digits, `.`, `-`, and
+/// the bytes `also`, and four decimal labels from 0 to 255 with no leading zero where the last
+/// label is a number.
+fn host_kept(host: &str, also: &[u8]) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    let last = host.rsplit('.').next().unwrap_or_default();
+    let number = |label: &str| {
+        !label.is_empty() && label.bytes().all(|b| b.is_ascii_digit())
+            || label.get(..2).is_some_and(|x| x.eq_ignore_ascii_case("0x"))
+                && label[2..].bytes().all(|b| b.is_ascii_hexdigit())
+    };
+    let byte = |label: &str| label == "0" || !label.starts_with('0') && label.parse::<u8>().is_ok();
+    host.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-') || also.contains(&b))
+        && (!number(last) || host.split('.').count() == 4 && host.split('.').all(byte))
+}
+
+/// Whether `url` matches `pattern`, where `*` matches any text and a lone `*` matches every URL.
+/// A deny entry with no query also matches the URL with any query, or with a final `/` added,
+/// or, when its path has no `*`, removed.
+fn url_matches(pattern: &str, url: &RemoteUrl, deny: bool) -> bool {
+    if pattern == "*" {
+        return true;
+    }
+    let Some(pattern) = UrlPattern::of(pattern) else {
+        return false;
+    };
+    // A host that a parser can rewrite, such as `bücher.example`, matches only when it denies.
+    if !host_kept(pattern.host, b"*") {
+        return deny;
+    }
+    // No port: every port under a `*` host, else the scheme's default.
+    let port_matches = match pattern.port {
+        Some("*") => true,
+        Some(wanted) => wanted.parse() == Ok(url.port),
+        None => pattern.host.contains('*') || url.port == url.default_port,
+    };
+    if !port_matches
+        || !glob(&pattern.scheme, url.scheme)
+        || !glob(
+            pattern.host.to_ascii_lowercase().trim_end_matches('.'),
+            url.host.trim_end_matches('.'),
+        )
+    {
+        return false;
+    }
+    // No path: every path and query.
+    let Some(wanted) = pattern.path else {
+        return true;
+    };
+    let path = url.path.as_str();
+    let joined = |path: &str, query: Option<&str>| match query {
+        Some(query) => format!("{path}?{query}"),
+        None => path.to_string(),
+    };
+    glob(
+        &joined(wanted, pattern.query),
+        &joined(path, url.query.as_deref()),
+    ) || deny
+        && pattern.query.is_none()
+        && (glob(wanted, path)
+            || path
+                .strip_suffix('/')
+                .is_some_and(|path| glob(wanted, path))
+            || !wanted.contains('*') && wanted.strip_suffix('/') == Some(path))
+}
+
+/// A URL pattern as `url_matches` compares it: the scheme and the host without case, the host
+/// without a final `.`, and the path and the query with case.
+struct UrlPattern<'a> {
+    scheme: String,
+    host: &'a str,
+    port: Option<&'a str>,
+    path: Option<&'a str>,
+    query: Option<&'a str>,
+}
+
+impl<'a> UrlPattern<'a> {
+    fn of(pattern: &'a str) -> Option<Self> {
+        let (scheme, rest) = pattern.split_once("://")?;
+        let rest = rest.split('#').next().unwrap_or(rest);
+        let (authority, rest) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
+        let (host, port) = match authority.rsplit_once(':') {
+            Some((host, port))
+                if port == "*"
+                    || (!port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())) =>
+            {
+                (host, Some(port))
+            }
+            _ => (authority, None),
+        };
+        let (path, query) = match rest.split_once('?') {
+            Some((path, query)) => (path, Some(query)),
+            None => (rest, None),
+        };
+        Some(Self {
+            scheme: scheme.to_ascii_lowercase(),
+            host,
+            port,
+            path: (!rest.is_empty()).then_some(if path.is_empty() { "/" } else { path }),
+            query,
+        })
+    }
+}
+
+/// Whether `text` matches `pattern`, where each `*` matches any text.
+fn glob(pattern: &str, text: &str) -> bool {
+    let (pattern, text) = (pattern.as_bytes(), text.as_bytes());
+    let (mut at, mut from, mut star) = (0, 0, None);
+    while from < text.len() {
+        match pattern.get(at) {
+            Some(b'*') => {
+                star = Some((at, from));
+                at += 1;
+            }
+            Some(&wanted) if wanted == text[from] => {
+                at += 1;
+                from += 1;
+            }
+            _ => match star {
+                Some((star_at, star_from)) => {
+                    star = Some((star_at, star_from + 1));
+                    at = star_at + 1;
+                    from = star_from + 1;
+                }
+                None => return false,
+            },
+        }
+    }
+    pattern[at..].iter().all(|&b| b == b'*')
 }
 
 /// The parsed text of `file` in the format `kind`, or what a run does instead of reading it.
@@ -3185,12 +3744,22 @@ mod tests {
         }
 
         fn detect(&self, rows: &[Source], mcp: &mut toml::Table) -> Servers {
+            self.detect_listed(rows, &[], mcp)
+        }
+
+        fn detect_listed(
+            &self,
+            rows: &[Source],
+            lists: &[ListSource],
+            mcp: &mut toml::Table,
+        ) -> Servers {
             let refusals = self.refusals();
             let home = self.home();
             let workspace = self.workspace();
             let stand_ins = stand_ins(&self.egress, mcp);
             detect(
                 rows,
+                lists,
                 mcp,
                 &mut SearchPath(
                     self.path.clone(),
@@ -4500,6 +5069,371 @@ mod tests {
                 "{off}"
             );
         }
+    }
+
+    /// A list row in `file` whose deny list is at `deny` and whose allow list is at `allow`, with
+    /// Claude Code's entry keys.
+    fn list(file: &Path) -> ListSource {
+        ListSource {
+            file: file.to_path_buf(),
+            kind: Format::Json,
+            deny_key: Some(vec!["deny".into()]),
+            allow_key: Some(vec!["allow".into()]),
+            allow_only_key: None,
+            entry_keys: BTreeMap::from([
+                ("serverName".into(), Matcher::Name),
+                ("serverCommand".into(), Matcher::Command),
+                ("serverUrl".into(), Matcher::Url),
+            ]),
+            writable: false,
+            refused: None,
+        }
+    }
+
+    /// What `box` cannot read counts against a server: a list file that does not parse and a deny
+    /// entry with a variable refuse every server, an allow entry `box` cannot read makes a name
+    /// entry stop counting, an empty allow list allows no server, and an argument with no value or
+    /// a URL that does not parse matches a deny entry of its kind.
+    #[test]
+    fn what_box_cannot_read_in_a_list_counts_against_the_server() {
+        let host = Host::new();
+        host.program("bin/tool", "/bin/sh");
+        let file = host.file(
+            ".claude.json",
+            r#"{"mcpServers": {
+                    "kept": {"command": "tool"},
+                    "docs": {"url": "https://docs.example.com/mcp"},
+                    "wild": {"command": "tool", "args": ["${BOX_TEST_UNSET}"]},
+                    "broken": {"url": "https://broken.example.com:99999/mcp"}}}"#,
+        );
+        let rows = [with_roles(
+            row(&file, &["mcpServers"]),
+            &[("command", "references"), ("args", "references")],
+        )];
+        let lists_of = |settings: &str| [list(&host.file("settings.json", settings))];
+        let declared = |settings: &str| {
+            let mut mcp = toml::Table::new();
+            host.detect_listed(&rows, &lists_of(settings), &mut mcp);
+            mcp.keys().cloned().collect::<Vec<_>>()
+        };
+        assert_eq!(declared("{}"), ["broken", "docs", "kept", "wild"]);
+        let none = Vec::<String>::new();
+        assert_eq!(declared("{"), none);
+        assert_eq!(
+            declared(r#"{"deny": [{"serverCommand": ["${HOME}/tool"]}]}"#),
+            none
+        );
+        assert_eq!(
+            declared(
+                r#"{"allow": [{"serverName": "kept"}, {"serverName": "docs"}, {"serverUrl": 1}]}"#
+            ),
+            none
+        );
+        assert_eq!(declared(r#"{"allow": []}"#), none);
+        assert_eq!(
+            declared(r#"{"deny": [{"serverUrl": "https://${HOST}/*"}]}"#),
+            none
+        );
+        let mut refused = lists_of("{}");
+        refused[0].refused = Some("it lies in a path that a secret source protects".into());
+        let mut mcp = toml::Table::new();
+        host.detect_listed(&rows, &refused, &mut mcp);
+        assert!(mcp.is_empty(), "{mcp:?}");
+        assert_eq!(
+            declared(r#"{"deny": [{"serverCommand": ["tool", "other"]}]}"#),
+            ["broken", "docs", "kept"]
+        );
+        let servers = host.detect_listed(
+            &rows,
+            &lists_of(r#"{"deny": [{"serverUrl": "https://other.example.com/*"}]}"#),
+            &mut toml::Table::new(),
+        );
+        assert!(
+            reasons(&servers).contains(&(
+                "broken",
+                "box cannot tell whether `deny` in ~/settings.json refuses it: a URL parser may \
+                 not read its url \"https://broken.example.com:99999/mcp\" as written"
+            )),
+            "{:?}",
+            reasons(&servers)
+        );
+    }
+
+    /// A server is matched as its `type` and a URL parser read it, as the host reads it: a remote
+    /// server with a stray `command` must match a URL entry, `https:/` and `\` in a URL are
+    /// repaired as a parser repairs them, and a variable in it is filled in. The copy that the
+    /// profile's projects share leaves out each refused server, and keeps one the lists allow that
+    /// the box cannot declare.
+    #[test]
+    fn a_server_is_matched_by_its_type_and_refused_where_box_cannot_read_its_url() {
+        let mut host = Host::new();
+        host.set.push(("BOX_TEST_HOST", "ok.example.com"));
+        let file = host.file(
+            ".claude.json",
+            r#"{"mcpServers": {
+                    "ok": {"url": "https://ok.example.com/mcp"},
+                    "stray": {"type": "http", "url": "https://stray.example.com/mcp", "command": "junk"},
+                    "one-slash": {"url": "https:/bad.example.com/mcp"},
+                    "backslash": {"url": "https://bad.example.com\\@ok.example.com/mcp"},
+                    "by-variable": {"url": "https://${BOX_TEST_HOST}/mcp"}}}"#,
+        );
+        let mut user = with_roles(row(&file, &["mcpServers"]), &[]);
+        user.target = Some(Target {
+            path: host.home().join(".strands/box/storage/agent.json"),
+            kind: Format::Json,
+            key: vec!["mcpServers".into()],
+        });
+        let settings = host.file(
+            "settings.json",
+            r#"{"allow": [{"serverUrl": "https://ok.example.com/*"}, {"serverName": "stray"}],
+                "deny": [{"serverUrl": "https://bad.example.com/*"}]}"#,
+        );
+        let mut mcp = toml::Table::new();
+        let servers = host.detect_listed(&[user], &[list(&settings)], &mut mcp);
+        assert_eq!(mcp.keys().collect::<Vec<_>>(), ["ok"]);
+        assert_eq!(
+            servers.configs[0].servers.keys().collect::<Vec<_>>(),
+            ["by-variable", "ok"]
+        );
+    }
+
+    /// Claude Code's documented `serverUrl` patterns, and what runs of Claude Code 2.1.347 on the
+    /// host showed, in an allow list (`false`) and a deny list (`true`): a resolved `..`, an
+    /// undecoded `%62`, an explicit default port, a final `.`, a lone `*`, a pattern with no
+    /// scheme, and a query and a final `/`, which only a deny entry with no query overlooks.
+    #[test]
+    fn a_url_pattern_matches_by_scheme_host_port_path_and_query() {
+        for (pattern, url, deny, matches) in [
+            (
+                "https://mcp.example.com/*",
+                "https://mcp.example.com/api",
+                false,
+                true,
+            ),
+            (
+                "https://mcp.example.com/*",
+                "https://MCP.example.com./api",
+                false,
+                true,
+            ),
+            (
+                "https://mcp.example.com/*",
+                "https://mcp.example.com:8443/api",
+                true,
+                false,
+            ),
+            (
+                "https://mcp.example.com/*",
+                "http://mcp.example.com/api",
+                false,
+                false,
+            ),
+            (
+                "https://mcp.example.com",
+                "https://mcp.example.com/a/b?x=1",
+                false,
+                true,
+            ),
+            (
+                "https://mcp.example.com:443/*",
+                "https://mcp.example.com/api",
+                false,
+                true,
+            ),
+            (
+                "https://mcp.example.com:8443/*",
+                "https://mcp.example.com:8443/api",
+                false,
+                true,
+            ),
+            (
+                "https://mcp.example.com:8443/*",
+                "https://mcp.example.com/api",
+                false,
+                false,
+            ),
+            (
+                "https://mcp.example.com:*/*",
+                "https://mcp.example.com/api",
+                false,
+                true,
+            ),
+            (
+                "https://*.example.com/*",
+                "https://a.b.example.com:9000/api",
+                false,
+                true,
+            ),
+            (
+                "https://*.example.com/*",
+                "https://example.com/api",
+                false,
+                false,
+            ),
+            (
+                "http://localhost:*/*",
+                "http://localhost:3000/mcp",
+                false,
+                true,
+            ),
+            (
+                "*://mcp.example.com/*",
+                "http://mcp.example.com/api",
+                false,
+                true,
+            ),
+            (
+                "*://mcp.example.com/*",
+                "http://mcp.example.com:443/api",
+                false,
+                false,
+            ),
+            (
+                "https://q.example.com/MCP",
+                "https://q.example.com/mcp",
+                false,
+                false,
+            ),
+            (
+                "https://n.example.com/b",
+                "https://n.example.com/%62",
+                true,
+                false,
+            ),
+            (
+                "https://bücher.example/*",
+                "https://xn--bcher-kva.example/mcp",
+                true,
+                true,
+            ),
+            (
+                "https://bücher.example/*",
+                "https://xn--bcher-kva.example/mcp",
+                false,
+                false,
+            ),
+            ("https://127.1/*", "https://127.0.0.1/mcp", true, true),
+            ("*", "https://any.example.com/mcp", true, true),
+            (
+                "any.example.com/*",
+                "https://any.example.com/mcp",
+                true,
+                false,
+            ),
+            (
+                "https://q.example.com/*",
+                "https://q.example.com/mcp?x=1",
+                false,
+                true,
+            ),
+            (
+                "https://q.example.com/mcp*",
+                "https://q.example.com/mcp?x=1",
+                false,
+                true,
+            ),
+            (
+                "https://q.example.com/mcp?t=*",
+                "https://q.example.com/mcp?t=b",
+                false,
+                true,
+            ),
+            (
+                "https://q.example.com/mcp?t=a",
+                "https://q.example.com/mcp?t=b",
+                true,
+                false,
+            ),
+            (
+                "https://q.example.com/mcp?t=a",
+                "https://q.example.com/mcp",
+                true,
+                false,
+            ),
+            (
+                "https://q.example.com/mcp",
+                "https://q.example.com/mcp?x=1",
+                false,
+                false,
+            ),
+            (
+                "https://q.example.com/mcp",
+                "https://q.example.com/mcp?x=1",
+                true,
+                true,
+            ),
+            (
+                "https://q.example.com/mcp",
+                "https://q.example.com/mcp/",
+                false,
+                false,
+            ),
+            (
+                "https://q.example.com/mcp",
+                "https://q.example.com/mcp/?a=1",
+                true,
+                true,
+            ),
+            (
+                "https://q.example.com/mcp/",
+                "https://q.example.com/mcp",
+                false,
+                false,
+            ),
+            (
+                "https://q.example.com/mcp/",
+                "https://q.example.com/mcp",
+                true,
+                true,
+            ),
+            (
+                "https://q.example.com/mcp/*",
+                "https://q.example.com/mcp",
+                true,
+                false,
+            ),
+        ] {
+            let read = RemoteUrl::read(url).expect("a URL box reads");
+            assert_eq!(
+                url_matches(pattern, &read, deny),
+                matches,
+                "{pattern} and {url}, deny {deny}"
+            );
+        }
+    }
+
+    #[test]
+    fn box_reads_a_server_url_only_where_a_url_parser_keeps_it() {
+        for url in [
+            "https:/one-slash.example.com/mcp",
+            "https://bad.example.com\\@ok.example.com/mcp",
+            "https://n.example.com/a/../b",
+            "https://n.example.com/a/%2E%2e/b",
+            "https://bücher.example/mcp",
+            "https://127.1/mcp",
+            "https://n.0x10/mcp",
+            "https://010.0.0.1/mcp",
+            "https://n.example.com:+443/mcp",
+            "https://n.example.com:99999/mcp",
+            "https://n.example.com/a b",
+            "https://n.example.com/a^b",
+            "https://n.example.com/mcp?t='a'",
+        ] {
+            assert!(RemoteUrl::read(url).is_err(), "{url}");
+        }
+        let read =
+            RemoteUrl::read("http://MCP.Example.com.:0080?x=1#top").expect("a URL box reads");
+        assert_eq!(
+            (
+                read.scheme,
+                read.host.as_str(),
+                read.port,
+                read.path.as_str()
+            ),
+            ("http", "mcp.example.com.", 80, "/")
+        );
+        assert_eq!(read.query.as_deref(), Some("x=1"));
+        assert!(RemoteUrl::read("https://10.0.0.5:3000/mcp").is_ok());
     }
 
     #[test]

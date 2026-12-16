@@ -257,6 +257,52 @@ its variables, and why it declares none for some, and
 [An MCP server has no automatic declaration](troubleshooting.md#an-mcp-server-has-no-automatic-declaration)
 has the fixes.
 
+## `[[mcp-server-lists]]` in a pack
+
+An `[[mcp-server-lists]]` row names a file where the agent keeps a list of MCP servers it refuses,
+a list of servers it allows, or both. `box` declares no server that the lists refuse, from any
+`[[mcp-servers]]` row of the run. This row from `@box/claude` reads your Claude Code settings:
+
+```toml
+[[mcp-server-lists]]
+file = "${{ home }}/.claude/settings.json"
+kind = "json"
+deny-key = ["deniedMcpServers"]
+allow-key = ["allowedMcpServers"]
+entry-keys = { serverName = "name", serverCommand = "command", serverUrl = "url" }
+```
+
+| Key | What it does |
+| --- | --- |
+| `file` | Required. The file that holds the lists. It is a [path](profiles-reference.md#paths). |
+| `kind` | Required. `"json"` or `"toml"`. |
+| `deny-key`, `allow-key` | The keys that lead to each list, one for each level. A row needs one or both. A key can hold a placeholder. |
+| `allow-only-key` | The keys that lead to a value that, unless it is `false`, makes the allow lists of the files that set it the only ones that count. |
+| `entry-keys` | Required. Each entry of a list is a table with one key, and this table says what each key matches: `name` (the server's name), `command` (a local server's command and arguments, exactly), or `url` (a remote server's URL, where `*` matches any text). |
+| `when` | Read the file only when the condition holds, as in [`when`](profiles-reference.md#when). |
+
+- A server that matches an entry of a deny list is refused, even when an allow list names it.
+- When any file has an allow list, a server must match one. A remote server must match a `url`
+  entry, and a local server a `command` entry. A `name` entry counts only when the lists hold no
+  entry of that kind. An empty allow list refuses every server.
+- A `url` pattern with no path matches every path and query, and a lone `*` matches every URL. A
+  pattern's path and query match the URL's, except that a deny entry with no query also matches
+  the URL with any query, or with a final `/` added or, when its path has no `*`, removed. A
+  pattern with no port matches only the scheme's default port, unless its host holds a `*`. A
+  pattern with no scheme matches nothing.
+- `box` compares a URL only where a URL parser keeps it as written. A URL with `..` in its path,
+  a `\`, a host such as `127.1` or `bücher.example`, or a character that a parser encodes counts
+  as one that `box` cannot read. A pattern with such a host matches every URL in a deny list and
+  none in an allow list.
+- A file the agent can write, such as one in your project, only narrows: its allow list never adds
+  a server that the other files leave out.
+- What `box` cannot read counts against a server. A file that does not parse, or a deny entry that
+  `box` cannot read, such as one with a variable like `${HOME}`, refuses every server. An allow
+  entry that `box` cannot read matches no server.
+- When `box` writes `target`, it leaves out a server that a file the agent cannot write refuses.
+  A server that only a file in the project refuses comes in as it does when it is on, and the box
+  starts nothing for it. A section that `target` already holds keeps a server refused later.
+
 ## Storage
 
 Storage is where an agent keeps its settings, sessions, and temporary files between runs, outside

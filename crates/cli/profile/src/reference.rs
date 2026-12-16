@@ -57,7 +57,8 @@ pub(crate) fn resolve(
     let credentials = Credentials::of(&merged.table, &merged.sources);
     let additions = merged.mcp_packs.clone();
     let grant_sources = merged.mcp_grant_sources.clone();
-    let (mut resolved, mcp_sources) = resolve_tools(merged, sources, inputs, path, &credentials)?;
+    let (mut resolved, mcp_sources, mcp_lists) =
+        resolve_tools(merged, sources, inputs, path, &credentials)?;
     let programs: Vec<(String, String)> = resolved
         .processes()
         .filter_map(|(label, process)| {
@@ -102,6 +103,7 @@ pub(crate) fn resolve(
     let stand_ins = mcp::stand_ins(&resolved.egress, &resolved.mcp);
     resolved.servers = mcp::detect(
         &mcp_sources,
+        &mcp_lists,
         &mut resolved.mcp,
         sources,
         &mcp::Context {
@@ -194,7 +196,7 @@ fn resolve_launcher(
     path: &Path,
     credentials: &Credentials,
 ) -> Result<Option<mcp::Launcher>, String> {
-    let (requirements, _) = resolve_tools(merged, sources, inputs, path, credentials)
+    let (requirements, _, _) = resolve_tools(merged, sources, inputs, path, credentials)
         .map_err(|error| format!("its launcher pack {pack} is unavailable: {error}"))?;
     let Some(process) = requirements.tool.get(program) else {
         let reason = requirements
@@ -296,7 +298,7 @@ fn resolve_tools(
     inputs: &Inputs<'_>,
     path: &Path,
     reserved_credentials: &Credentials,
-) -> Result<(Resolved, Vec<mcp::Source>), Error> {
+) -> Result<(Resolved, Vec<mcp::Source>, Vec<mcp::ListSource>), Error> {
     let invalid = |reason: String| Error::Profile {
         path: path.to_path_buf(),
         line: None,
@@ -408,7 +410,7 @@ fn resolve_tools(
     // in still finds that interpreter's table.
     tool::hide_bases(&mut resolved, &mut tools);
     resolved.tools = tools;
-    Ok((resolved, expanded.mcp_sources))
+    Ok((resolved, expanded.mcp_sources, expanded.mcp_lists))
 }
 
 /// Refuse a `dependency` on a tool that only a tool pack's `extend` brings in: that tool's table

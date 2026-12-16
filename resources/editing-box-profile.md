@@ -1141,6 +1141,13 @@ the agent supplies, including literal reference text. Other arguments remain fix
 variable arguments with a literal `*` argument prevents policy generation because both cannot be
 represented together.
 
+A pack's `[[mcp-server-lists]]` row names a file with the agent's lists of servers it refuses and
+allows: `file`, `kind`, `deny-key` or `allow-key` or both, an optional `allow-only-key`, `when`,
+and `entry-keys`, which maps the one key of each entry to `name`, `command`, or `url`. Box declares
+no server the lists refuse. A file the agent can write, such as one in the project, only narrows.
+A server that another file refuses is also left out of the section that the import writes into
+the agent configuration; a section saved earlier keeps it.
+
 Host entries enter the saved configuration even when they receive no generated policy.
 A local entry declared from host settings uses the executable's filename as its program alias,
 including the authored filename of a symlink. Box keeps the full absolute path in its server

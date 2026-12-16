@@ -12634,6 +12634,55 @@ fn an_mcp_servers_row_is_checked_where_it_is_written() {
 }
 
 #[test]
+fn an_mcp_server_lists_row_is_checked_where_it_is_written() {
+    let scene = Scene::new();
+    let packs = "packs = [\"@box/agent\"]\n[agent]\ncommand = [\"/bin/x\"]";
+    let row = "file = \"/a.json\"\nkind = \"json\"";
+    let entries = "entry-keys = { serverName = \"name\" }";
+    for (extra, expected) in [
+        (
+            format!("deny-key = [\"d\"]\n{entries}\nkey = [\"s\"]"),
+            "`mcp-server-lists[0]` holds the unknown key `key`",
+        ),
+        (
+            entries.to_string(),
+            "`mcp-server-lists[0]` needs `deny-key`, `allow-key`, or both",
+        ),
+        (
+            format!("allow-key = []\n{entries}"),
+            "`mcp-server-lists[0] allow-key` is a list of one or more keys",
+        ),
+        (
+            "deny-key = [\"d\"]\nentry-keys = { serverName = \"label\" }".to_string(),
+            "`mcp-server-lists[0] entry-keys` is a table from the key of an entry to what it \
+             matches: `name`, `command`, `url`",
+        ),
+    ] {
+        scene.share("agent", &format!("[[mcp-server-lists]]\n{row}\n{extra}"));
+        match scene.resolve(&profile(packs)) {
+            Err(Error::Profile { path, reason, .. }) => {
+                assert!(
+                    path.ends_with("packs/agent/pack.toml"),
+                    "{}",
+                    path.display()
+                );
+                assert!(reason.contains(expected), "{extra}: {reason}");
+            }
+            other => panic!("{extra}: a refusal, not {other:?}"),
+        }
+    }
+    let reason = scene.resolve_refusal(&format!(
+        "[agent]\ncommand = [\"/bin/x\"]\n[[mcp-server-lists]]\n{row}\ndeny-key = [\"d\"]\n{entries}"
+    ));
+    assert!(
+        reason.contains(
+            "a profile holds no `mcp-server-lists`; `mcp-server-lists` belongs in a pack"
+        ),
+        "{reason}"
+    );
+}
+
+#[test]
 fn an_mcp_servers_rows_kind_and_not_its_extension_selects_the_format() {
     let scene = Scene::new();
     scene.share(

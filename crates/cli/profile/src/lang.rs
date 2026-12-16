@@ -35,6 +35,7 @@ const LANGUAGE_KEYS: &[&str] = &[
     BANNER,
     PLUGINS,
     MCP_SERVERS,
+    MCP_SERVER_LISTS,
 ];
 
 /// The profile table that names a profile `box run` loads from a path.
@@ -42,6 +43,10 @@ pub(crate) const PROFILE_HEADER: &str = "profile";
 
 /// The pack key that names the host files that hold the agent's MCP servers.
 pub const MCP_SERVERS: &str = "mcp-servers";
+
+/// The pack key that names the host files that hold the agent's lists of MCP servers it refuses
+/// and allows.
+pub const MCP_SERVER_LISTS: &str = "mcp-server-lists";
 
 /// The `[pack]` key that names the packs this one builds on, merged before it.
 pub const EXTEND: &str = "extend";
@@ -1255,7 +1260,14 @@ fn check_kind(layer: &mut Layer) -> Result<(), Refusal> {
             BANNER,
         ]
     } else {
-        &[EXTEND, INCLUDE, "inputs", "pack", MCP_SERVERS]
+        &[
+            EXTEND,
+            INCLUDE,
+            "inputs",
+            "pack",
+            MCP_SERVERS,
+            MCP_SERVER_LISTS,
+        ]
     };
     if layer.shared && !is_tool_pack(&layer.table) {
         check_pack_additions(&layer.table)?;
@@ -1332,7 +1344,15 @@ fn check_kind(layer: &mut Layer) -> Result<(), Refusal> {
     let (kind, own): (&str, &[&str]) = if layer.shared {
         (
             "pack",
-            &["pack", EXTEND, INCLUDE, "inputs", "storage", MCP_SERVERS],
+            &[
+                "pack",
+                EXTEND,
+                INCLUDE,
+                "inputs",
+                "storage",
+                MCP_SERVERS,
+                MCP_SERVER_LISTS,
+            ],
         )
     } else {
         (
@@ -3658,20 +3678,28 @@ fn joins(at: &[String]) -> bool {
         || at == ["storage", "files"]
         || at == ["storage", "hooks"]
         || at == [MCP_SERVERS]
+        || at == [MCP_SERVER_LISTS]
         || at == ["agent", "ingress"]
         || matches!(at, [mcp, _, mach, list] if mcp == "mcp" && mach == MACH && MACH_LISTS.contains(&list.as_str()))
 }
 
-/// Refuse a malformed `[[mcp-servers]]` row in `table`.
+/// Refuse a malformed `[[mcp-servers]]` or `[[mcp-server-lists]]` row in `table`.
 fn check_mcp_rows(table: &toml::Table) -> Result<(), String> {
-    let Some(rows) = table.get(MCP_SERVERS) else {
-        return Ok(());
-    };
-    let rows = rows
-        .as_array()
-        .ok_or("`mcp-servers` is a list of `[[mcp-servers]]` rows")?;
-    for (index, row) in rows.iter().enumerate() {
-        mcp_row(row, &format!("mcp-servers[{index}]"))?;
+    if let Some(rows) = table.get(MCP_SERVERS) {
+        let rows = rows
+            .as_array()
+            .ok_or("`mcp-servers` is a list of `[[mcp-servers]]` rows")?;
+        for (index, row) in rows.iter().enumerate() {
+            mcp_row(row, &format!("mcp-servers[{index}]"))?;
+        }
+    }
+    if let Some(rows) = table.get(MCP_SERVER_LISTS) {
+        let rows = rows
+            .as_array()
+            .ok_or("`mcp-server-lists` is a list of `[[mcp-server-lists]]` rows")?;
+        for (index, row) in rows.iter().enumerate() {
+            mcp_list_row(row, &format!("mcp-server-lists[{index}]"))?;
+        }
     }
     Ok(())
 }
@@ -3866,6 +3894,88 @@ fn disabled_key_shape(at: &str) -> String {
         "`{at} disabled-key` is a list of one or more keys, such as \
          [\"projects\", \"${{{{ workspace }}}}\", \"disabledMcpServers\"]"
     )
+}
+
+/// One `[[mcp-server-lists]]` row as written.
+struct McpListRow<'a> {
+    file: String,
+    kind: mcp::Format,
+    deny_key: Option<&'a toml::Value>,
+    allow_key: Option<&'a toml::Value>,
+    allow_only_key: Option<&'a toml::Value>,
+    entry_keys: BTreeMap<String, mcp::Matcher>,
+    when: Option<&'a toml::Value>,
+}
+
+/// One `[[mcp-server-lists]]` row: its `file`, its `kind`, the keys of its lists, its
+/// `entry-keys`, and its `when`.
+fn mcp_list_row<'a>(row: &'a toml::Value, at: &str) -> Result<McpListRow<'a>, String> {
+    let row = row
+        .as_table()
+        .ok_or_else(|| format!("`{at}` is not a `[[mcp-server-lists]]` row"))?;
+    if let Some(key) = row.keys().find(|key| {
+        !matches!(
+            key.as_str(),
+            "file" | "kind" | "deny-key" | "allow-key" | "allow-only-key" | "entry-keys" | "when"
+        )
+    }) {
+        return Err(format!(
+            "`{at}` holds the unknown key `{key}`; a row holds `file`, `kind`, `deny-key`, \
+             `allow-key`, `allow-only-key`, `entry-keys`, and `when`"
+        ));
+    }
+    let file = string_field(row, "file", at)?.ok_or_else(|| format!("`{at}` needs `file`"))?;
+    let kind = string_field(row, "kind", at)?
+        .ok_or_else(|| format!("`{at}` needs `kind`, \"json\" or \"toml\""))?;
+    let kind = mcp::Format::named(&kind)
+        .ok_or_else(|| format!("`{at} kind = {kind:?}` is not \"json\" or \"toml\""))?;
+    let keys = |key: &str| match row.get(key) {
+        None => Ok(None),
+        Some(toml::Value::Array(items))
+            if !items.is_empty() && items.iter().all(toml::Value::is_str) =>
+        {
+            Ok(row.get(key))
+        }
+        Some(_) => Err(format!(
+            "`{at} {key}` is a list of one or more keys, such as [\"deniedMcpServers\"]"
+        )),
+    };
+    let (deny_key, allow_key) = (keys("deny-key")?, keys("allow-key")?);
+    if deny_key.is_none() && allow_key.is_none() {
+        return Err(format!("`{at}` needs `deny-key`, `allow-key`, or both"));
+    }
+    let shape = || {
+        format!(
+            "`{at} entry-keys` is a table from the key of an entry to what it matches: {}",
+            mcp::Matcher::NAMES
+                .iter()
+                .map(|(name, _)| format!("`{name}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    let entry_keys = match row.get("entry-keys") {
+        Some(toml::Value::Table(table)) if !table.is_empty() => table
+            .iter()
+            .map(|(key, matcher)| {
+                let matcher = matcher
+                    .as_str()
+                    .and_then(mcp::Matcher::named)
+                    .ok_or_else(shape)?;
+                Ok((key.clone(), matcher))
+            })
+            .collect::<Result<_, String>>()?,
+        _ => return Err(shape()),
+    };
+    Ok(McpListRow {
+        file,
+        kind,
+        deny_key,
+        allow_key,
+        allow_only_key: keys("allow-only-key")?,
+        entry_keys,
+        when: row.get("when"),
+    })
 }
 
 /// An absolute path without parent traversal, or a path relative to the host home.
@@ -4092,6 +4202,7 @@ pub(crate) struct Expanded {
     pub(crate) storage: Storage,
     pub(crate) inputs: Vec<Input>,
     pub(crate) mcp_sources: Vec<mcp::Source>,
+    pub(crate) mcp_lists: Vec<mcp::ListSource>,
     /// Each tool table path that does not exist on this host, as `(tool, path)`.
     pub(crate) dropped: Vec<(String, String)>,
 }
@@ -4207,6 +4318,15 @@ pub(crate) fn expand(
             ));
         }
     };
+    let mcp_list_rows = match table.get(MCP_SERVER_LISTS) {
+        None => Vec::new(),
+        Some(toml::Value::Array(rows)) => rows.clone(),
+        Some(_) => {
+            return Err(refused(
+                "`mcp-server-lists` is a list of `[[mcp-server-lists]]` rows".into(),
+            ));
+        }
+    };
     let mut tool_rows: Vec<(String, toml::Value)> = Vec::new();
     let mut tool_storage: BTreeMap<String, BTreeMap<String, PathBuf>> = BTreeMap::new();
     if let Some(toml::Value::Table(tools)) = table.get_mut("tool") {
@@ -4317,6 +4437,13 @@ pub(crate) fn expand(
             absent: resolver.absent,
             tool: None,
         })?;
+    let mcp_lists = resolver
+        .mcp_lists(&mcp_list_rows, &refusals)
+        .map_err(|reason| Unresolved {
+            reason,
+            absent: resolver.absent,
+            tool: None,
+        })?;
     for target in mcp_sources
         .iter()
         .filter_map(|source| source.target.as_ref())
@@ -4356,6 +4483,7 @@ pub(crate) fn expand(
         storage,
         inputs: resolver.read,
         mcp_sources,
+        mcp_lists,
         dropped: resolver.dropped,
     })
 }
@@ -5699,6 +5827,42 @@ impl<S: Sources> Resolver<'_, S> {
             });
         }
         Ok(sources)
+    }
+
+    /// Each `[[mcp-server-lists]]` row whose `when` holds, resolved, with whether a box can write
+    /// its file and why `box` does not read it.
+    fn mcp_lists(
+        &mut self,
+        rows: &[toml::Value],
+        refusals: &Refusals,
+    ) -> Result<Vec<mcp::ListSource>, String> {
+        let mut lists = Vec::new();
+        for (index, row) in rows.iter().enumerate() {
+            let at = format!("mcp-server-lists[{index}]");
+            let written = mcp_list_row(row, &at)?;
+            if let Some(when) = written.when
+                && !self.when(when, &format!("{at} when"))?
+            {
+                continue;
+            }
+            let (file, refused) =
+                self.import_source(&written.file, &format!("{at} file"), refusals)?;
+            let mut keys = |keys: Option<&toml::Value>, name: &str| {
+                keys.map(|keys| self.key_path(keys, &format!("{at} {name}")))
+                    .transpose()
+            };
+            lists.push(mcp::ListSource {
+                deny_key: keys(written.deny_key, "deny-key")?,
+                allow_key: keys(written.allow_key, "allow-key")?,
+                allow_only_key: keys(written.allow_only_key, "allow-only-key")?,
+                writable: refusals.reach(&file).is_some(),
+                refused: refused.or_else(|| refusals.protects(&file)),
+                file,
+                kind: written.kind,
+                entry_keys: written.entry_keys,
+            });
+        }
+        Ok(lists)
     }
 
     /// The path of a row's `target`: a declared storage directory, then one or more names.

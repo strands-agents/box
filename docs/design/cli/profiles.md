@@ -457,7 +457,12 @@ work in this order:
    Each selected entry is held until declaration checks finish, then inserted into its target
    once. A server that the row's `disabled-key` list names is turned off: it goes through every
    check after the servers that run, and its entry is changed as for a server that is on, but it
-   gets no declaration. A skipped declaration supplies no generated MCP table or policy. Its imported entry
+   gets no declaration. Then each `[[mcp-server-lists]]` file is read, and each server is checked
+   twice: against the lists of every file, and against the lists of only the files a box cannot
+   write. A server that the second check refuses is skipped before any other check, and its entry
+   stays out of the section that the import writes; a section saved earlier keeps it. A server
+   that only the first check refuses is turned off. A skipped declaration supplies no generated
+   MCP table or policy. Its imported entry
    retains the original fields, except when a final stdio declaration matches its command's
    filename and arguments, as Box Core selects a server. Then the entry gets the bare filename,
    so the agent starts that declaration's server from `PATH`, and loses `env` and each field with
