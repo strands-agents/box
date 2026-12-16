@@ -1,5 +1,5 @@
-//! Test-only workload that reports its cgroup, starts processes until one fails, takes memory, or
-//! keeps a CPU busy.
+//! Test-only workload that reports its cgroup, starts processes until one fails, takes memory,
+//! keeps a CPU busy, or tries to reach its user's service manager.
 
 // A test probe's stdout is the probe's own report to its test, not a Box Core message.
 #![allow(clippy::print_stdout, clippy::print_stderr)]
@@ -20,6 +20,7 @@ fn main() {
         ["fork", most] => fork(most.parse().unwrap_or_else(|_| usage())),
         ["memory", mebibytes] => memory(mebibytes.parse().unwrap_or_else(|_| usage())),
         ["spin", millis] => spin(millis.parse().unwrap_or_else(|_| usage())),
+        ["bus", uid] => bus(uid),
         _ => usage(),
     }
 }
@@ -30,7 +31,9 @@ fn main() {
 }
 
 fn usage() -> ! {
-    eprintln!("usage: box-resource-probe cgroup | fork <most> | memory <MiB> | spin <ms>");
+    eprintln!(
+        "usage: box-resource-probe cgroup | fork <most> | memory <MiB> | spin <ms> | bus <uid>"
+    );
     std::process::exit(2)
 }
 
@@ -108,4 +111,28 @@ fn spin(millis: u64) {
         turns = std::hint::black_box(turns.wrapping_add(1));
     }
     println!("spun={millis}");
+}
+
+/// Try to connect to the user bus of `uid` at its fixed path, and report the outcome and which
+/// variables that name a bus this process was given.
+#[cfg(target_os = "linux")]
+fn bus(uid: &str) {
+    let path = format!("/run/user/{uid}/bus");
+    let outcome = match std::os::unix::net::UnixStream::connect(&path) {
+        Ok(_) => "connected".to_string(),
+        Err(error) => format!("refused:{}", error.raw_os_error().unwrap_or(-1)),
+    };
+    let named: Vec<&str> = ["DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"]
+        .into_iter()
+        .filter(|name| std::env::var_os(name).is_some())
+        .collect();
+    println!(
+        "cgroup={} bus={outcome} named={}",
+        own_cgroup(),
+        if named.is_empty() {
+            "none".to_string()
+        } else {
+            named.join(",")
+        }
+    );
 }

@@ -111,8 +111,9 @@ keys:
 | `limits.memory_soft` | `workload.memory-soft` |
 | `limits.cpu` | `workload.cpu` |
 
-A box with a cap needs a cgroup that systemd delegates to you, so in an SSH session or a service,
-and in most containers, it doesn't start: [A cap stops the box from
+A box with a cap needs a cgroup that systemd delegates to you. In an SSH session or a service, it
+asks your systemd for one, which needs your user manager to run; in most containers it doesn't
+start: [A cap stops the box from
 starting](troubleshooting.md#a-cap-stops-the-box-from-starting). Box's
 [process and memory limits](../user/config.md#process-and-memory-limits) has the rest.
 

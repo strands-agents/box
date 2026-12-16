@@ -300,24 +300,40 @@ throttled.
 
 Box puts the workload in its own cgroup, a kernel group of processes capped as one. The host needs
 cgroup v2, and systemd must delegate a cgroup subtree to the user that runs the box. A desktop
-session has one. An SSH session and a service usually don't, so start the box in a delegated scope:
+session starts the box in one. An SSH session or a service starts it outside, so before anything
+contained starts, the box asks the user's systemd, once, to move its trusted process into a delegated
+scope, `strands-box-<pid>.scope`, as `systemd-run --user --scope` would. It asks over the user bus at
+`/run/user/<uid>/bus`, a path it takes from its own user id, never from `DBUS_SESSION_BUS_ADDRESS`
+or another variable it inherits, and it writes no cap until it reads back from `/proc/self/cgroup`
+that it sits in that scope. The workload never reaches that bus: a box with a cap refuses a grant on
+`/run/user/<uid>`, and the environment it composes names no bus.
+
+That needs the user's service manager and a D-Bus user bus (dbus-broker or dbus-daemon's user
+session, which most distributions install with systemd) to run. An SSH login starts them. A
+service, or a remote command with no login session, has them only while the user lingers:
 
 ```sh
-systemd-run --user --scope -- strands-box run --config box.toml
+loginctl enable-linger "$USER"
 ```
+
+Starting the box under `systemd-run --user --scope -- strands-box run --config box.toml` still
+works, and puts it in a delegated scope before it starts.
 
 At startup the box prints the caps it applied, as
 `strands-box: note[B0216]: resource limits for the agent, its tools, and its MCP servers together: processes 4096, memory 8G (cgroup <path>); the trusted process is outside them`.
 
 When a cap is set and the host can't enforce it, the box doesn't start, and `error[B0123]` names the
-reason and its fix: no cgroup v2, no delegated subtree, a delegated subtree without the `pids`,
+reason and its fix: no cgroup v2, no delegated subtree and no user manager to move the box into
+one, a delegated subtree without the `pids`,
 `memory`, or `cpu` controller a cap needs, a read-only cgroup file system as in most containers, or active swap without
 swap accounting.
 
 The box's own cgroup sits directly under `user@<uid>.service`, so the workload leaves any cgroup
 between the box and that service, and stops counting against a limit set there, such as a
-`systemd-run` scope's `MemoryMax=`, `TasksMax=`, or `CPUQuota=`. The startup note names each such
-limit and what the box does with it:
+`systemd-run` scope's `MemoryMax=`, `TasksMax=`, or `CPUQuota=`. When the user's systemd moved the
+box, it also leaves the session or service cgroup it started in, and limits set there count the same
+way; the scope it moved into is its own, so its limits don't count. The startup note says when the
+box was moved, and names each such limit and what the box does with it:
 
 - When the box caps the same resource at or below that limit, the workload counts against its own
   cap, not the launcher's.

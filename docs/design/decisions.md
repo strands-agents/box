@@ -1514,7 +1514,19 @@ it adds a cgroup to every tool launch. Running without the cap and saying so: th
 would silently not exist.
 
 Box creates the cgroup directly under the `user@<uid>.service` cgroup that systemd delegates to the
-user, and it requires its own process to sit below that cgroup.
+user, and it requires its own process to sit below that cgroup. A box started outside it, as over
+SSH or from a service, asks the user's systemd once, before anything contained starts, to move its
+trusted process into a delegated transient scope (`StartTransientUnit`, `PIDs` the trusted process,
+`Delegate=yes`), then reads `/proc/self/cgroup` back and writes no cap until it confirms the move.
+It finds the bus at `/run/user/<uid>/bus` from its own user id, never from an inherited variable, so
+whoever starts the box can't point it at another bus. With no user bus, a refused call, a failed
+job, or a placement it can't confirm, it refuses with B0123, which says a user manager is needed.
+
+**Rejected.** Leaving the move to the operator, with `systemd-run --user --scope` in front of every
+SSH or service start: the plain command refused, and the fix lived in the docs, not in Box. Moving
+itself without systemd: the move needs write access to a root-owned common ancestor, which the user
+does not have. Re-running itself under `systemd-run`: a second process start, and a dependency on a
+program on `PATH`, for what one D-Bus call does.
 
 **Rejected.** A leaf inside a cgroup that systemd marks as delegated to Box itself, as
 [systemd's delegation rules](https://systemd.io/CGROUP_DELEGATION/) prefer. Released systemd, v252
@@ -1525,8 +1537,9 @@ host can't enforce. A system service with `Delegate=yes` does carry the mark, bu
 a `user@<uid>.service` ancestor, so it refuses that service too. A path that reads the mark can
 follow once a released systemd marks a user manager's delegations, so one rule covers both.
 
-**Cost.** An SSH or service session has no delegated cgroup subtree, so a box with a cap starts there
-under `systemd-run --user --scope`. The leaf sits beside the user manager's own children, so a user
+**Cost.** A box with a cap needs the user's service manager: an SSH login starts one, and a service
+or a remote command with no login session has one only while the user lingers. Box adds a D-Bus
+client (zbus), run once in the trusted process. The leaf sits beside the user manager's own children, so a user
 manager that later turns off a controller would drop the cap; Box checks the controllers at startup
 only. The caps don't bound Strands Shell or Monty, which run in the
 trusted process.

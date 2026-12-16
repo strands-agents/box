@@ -45,3 +45,5 @@ pub(crate) mod netns_relay;
 pub(crate) mod resource_limits;
 pub(crate) mod secret_sources;
 pub(crate) mod telemetry;
+#[cfg(target_os = "linux")]
+pub(crate) mod user_scope;

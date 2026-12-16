@@ -59,11 +59,23 @@ pub(crate) enum Unenforceable {
     ReadOnly,
     #[error(
         "this process's cgroup `{own}` is not inside a cgroup subtree that systemd delegates to \
-         user {uid} (no `user@{uid}.service` ancestor), as in an SSH or service session. Start the \
-         box in a delegated scope, for example `systemd-run --user --scope -- strands-box run ...`, \
-         or remove the key"
+         user {uid} (no `user@{uid}.service` ancestor), so the box can't create its cgroup \
+         there. Start the box below that service, or remove the key"
     )]
     NotDelegated { own: String, uid: u32 },
+    #[error(
+        "this process's cgroup `{own}` is not inside a cgroup subtree that systemd delegates to \
+         user {uid} (no `user@{uid}.service` ancestor), and the user's systemd did not move it \
+         into one: {cause}. Box asks over the user bus at `/run/user/{uid}/bus`, which needs \
+         the user's service manager and a D-Bus user bus running: log in, or keep them running \
+         with `loginctl enable-linger`. Or start the box under `systemd-run --user --scope`, or \
+         remove the key"
+    )]
+    Unplaced {
+        own: String,
+        uid: u32,
+        cause: String,
+    },
     #[error(
         "the delegated cgroup `{base}` does not enable the `{controller}` controller for its \
          children (its cgroup.subtree_control holds `{enabled}`). Ask the administrator to \
@@ -75,7 +87,7 @@ pub(crate) enum Unenforceable {
         enabled: String,
     },
     #[error(
-        "this process's cgroup `{cgroup}` sets `{knob}` to {value}, and the box's cgroup sits \
+        "the launcher's cgroup `{cgroup}` sets `{knob}` to {value}, and the box's cgroup sits \
          directly under `user@{uid}.service`, outside it, so the workload would no longer count \
          against that limit. {}",
         gap.fix(knob, *uid)
@@ -110,6 +122,130 @@ impl Unenforceable {
     }
 }
 
+/// Where [`place`] left this process: where its launcher started it, or a scope the user's systemd
+/// started for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Placement {
+    /// `/proc/self/cgroup` as [`place`] last read it: where it found or confirmed this process.
+    /// The box's cgroup is built from this, not from a later read.
+    proc_self_cgroup: String,
+    /// The scope the box asked for, the last part of this process's cgroup since then, and the
+    /// cgroup its launcher started it in.
+    moved: Option<(String, String)>,
+    /// The cgroups this process left for that scope, from the cgroup root, outermost first. Their
+    /// limits no longer bound it, so the box judges them as it judges a launcher's.
+    left: Vec<String>,
+}
+
+/// Put this process below `user@<uid>.service` when it starts outside it, as over SSH, by asking
+/// the user's systemd for a delegated scope; leave it where it is otherwise. It runs once, in the
+/// trusted process, before anything contained starts, and it trusts only what it reads back from
+/// `/proc/self/cgroup` afterwards, so a box whose placement fails or can't be confirmed refuses.
+pub(crate) async fn place() -> Result<Placement, Unenforceable> {
+    let root = Path::new(CGROUP_ROOT);
+    mounted_writable_cgroup2(root)?;
+    // SAFETY: getuid has no failure mode and touches no memory.
+    let uid = unsafe { libc::getuid() };
+    let launched = read_proc_self_cgroup()?;
+    if let Some(placement) = where_launched(&launched, uid)? {
+        return Ok(placement);
+    }
+    let scope = format!("{LEAF_PREFIX}{}.scope", std::process::id());
+    if let Err(cause) = crate::run::user_scope::start(uid, &scope).await {
+        return Err(Unenforceable::Unplaced {
+            own: cgroup_path(&launched)?.to_string(),
+            uid,
+            cause,
+        });
+    }
+    confirm_move(&launched, read_proc_self_cgroup()?, uid, scope)
+}
+
+/// The placement of a process its launcher started at `launched`, a `/proc/self/cgroup` text,
+/// when that is already below `user@<uid>.service`; `None` when the box must ask to be moved.
+fn where_launched(launched: &str, uid: u32) -> Result<Option<Placement>, Unenforceable> {
+    Ok(
+        below_user_service(cgroup_path(launched)?, uid).then(|| Placement {
+            proc_self_cgroup: launched.to_string(),
+            moved: None,
+            left: Vec::new(),
+        }),
+    )
+}
+
+/// The placement of a process that started at `launched` and asked systemd for `scope`, given
+/// what `/proc/self/cgroup` says afterwards: the move counts only when this process now sits in
+/// that scope below `user@<uid>.service`.
+fn confirm_move(
+    launched: &str,
+    placed: String,
+    uid: u32,
+    scope: String,
+) -> Result<Placement, Unenforceable> {
+    let before = cgroup_path(launched)?.to_string();
+    let after = cgroup_path(&placed)?.to_string();
+    if !placed_in(&after, uid, &scope) {
+        return Err(Unenforceable::Unplaced {
+            own: before,
+            uid,
+            cause: format!(
+                "systemd said it started `{scope}`, but this process's cgroup is `{after}`"
+            ),
+        });
+    }
+    Ok(Placement {
+        left: left_for(&before, &after),
+        proc_self_cgroup: placed,
+        moved: Some((scope, before)),
+    })
+}
+
+fn read_proc_self_cgroup() -> Result<String, Unenforceable> {
+    std::fs::read_to_string("/proc/self/cgroup")
+        .map_err(|source| Unenforceable::io("reading", Path::new("/proc/self/cgroup"), source))
+}
+
+/// The cgroup v2 path in a `/proc/<pid>/cgroup` text, from the cgroup root.
+fn cgroup_path(proc_self_cgroup: &str) -> Result<&str, Unenforceable> {
+    proc_self_cgroup
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))
+        .map(str::trim)
+        .ok_or(Unenforceable::NotCgroupV2)
+}
+
+/// Whether the cgroup `own` sits in or below `user@<uid>.service`.
+fn below_user_service(own: &str, uid: u32) -> bool {
+    let marker = format!("user@{uid}.service");
+    own.split('/').any(|segment| segment == marker)
+}
+
+/// Whether `own` is the scope `scope` that the user's systemd started below
+/// `user@<uid>.service`.
+fn placed_in(own: &str, uid: u32, scope: &str) -> bool {
+    below_user_service(own, uid) && own.rsplit('/').next() == Some(scope)
+}
+
+/// The cgroups on the way from `before` up to where it meets `after`, outermost first: those a
+/// process that moves from `before` to `after` leaves.
+fn left_for(before: &str, after: &str) -> Vec<String> {
+    let segments = |path: &str| -> Vec<String> {
+        path.split('/')
+            .filter(|segment| !segment.is_empty())
+            .map(String::from)
+            .collect()
+    };
+    let (before, after) = (segments(before), segments(after));
+    let shared = before
+        .iter()
+        .zip(&after)
+        .take_while(|(left, right)| left == right)
+        .count();
+    (shared + 1..=before.len())
+        .map(|depth| format!("/{}", before[..depth].join("/")))
+        .collect()
+}
+
 /// One box's cgroup, created before its workload starts and removed after the workload ends.
 #[derive(Debug)]
 pub(crate) struct WorkloadCgroup {
@@ -123,20 +259,30 @@ pub(crate) struct WorkloadCgroup {
 }
 
 impl WorkloadCgroup {
-    /// Create this box's cgroup and make every later contained spawn join it.
-    pub(crate) fn create(limits: ResourceLimits) -> Result<Self, Unenforceable> {
+    /// Create this box's cgroup and make every later contained spawn join it. `placement` is what
+    /// [`place`] did: the cgroups it left count as the launcher's, and its own scope does not.
+    pub(crate) fn create(
+        limits: ResourceLimits,
+        placement: &Placement,
+    ) -> Result<Self, Unenforceable> {
         let root = Path::new(CGROUP_ROOT);
-        mounted_writable_cgroup2(root)?;
-        let own = std::fs::read_to_string("/proc/self/cgroup").map_err(|source| {
-            Unenforceable::io("reading", Path::new("/proc/self/cgroup"), source)
-        })?;
+        let own = &placement.proc_self_cgroup;
         // SAFETY: getuid has no failure mode and touches no memory.
         let uid = unsafe { libc::getuid() };
-        let base = delegated_base(root, &own, uid, &limits)?;
+        let base = delegated_base(root, own, uid, &limits)?;
         let Launcher {
-            notes: launcher_notes,
+            notes: mut launcher_notes,
             carried,
-        } = launcher_limits(root, &own, &base, uid, &limits)?;
+        } = launcher_limits(root, own, &base, uid, &limits, placement)?;
+        if let Some((scope, launched)) = &placement.moved {
+            launcher_notes.insert(
+                0,
+                format!(
+                    "it started in `{launched}`, outside `user@{uid}.service`, so the user's \
+                     systemd moved the trusted process into `{scope}`"
+                ),
+            );
+        }
         sweep_stale_leaves(&base);
         let path = base.join(format!("{LEAF_PREFIX}{}", std::process::id()));
         // A box that was killed before it removed its leaf leaves it empty under its PID, which the
@@ -691,11 +837,7 @@ fn delegated_base(
     uid: u32,
     limits: &ResourceLimits,
 ) -> Result<PathBuf, Unenforceable> {
-    let own = proc_self_cgroup
-        .lines()
-        .find_map(|line| line.strip_prefix("0::"))
-        .ok_or(Unenforceable::NotCgroupV2)?
-        .trim();
+    let own = cgroup_path(proc_self_cgroup)?;
     let marker = format!("user@{uid}.service");
     let mut base = root.to_path_buf();
     let mut delegated = false;
@@ -751,31 +893,44 @@ struct Carried {
 }
 
 /// Check each limit a cgroup between this process and the delegated base sets, which the box's
-/// cgroup, directly under the base, takes the workload out of. Refuse one the box's own cap is
-/// larger than, or one it can't carry over because the base doesn't delegate its controller; note
-/// each one the box's cap stays within; carry over each one the box sets no cap for.
+/// cgroup, directly under the base, takes the workload out of, and each that a cgroup the process
+/// left for its scope sets. Refuse one the box's own cap is larger than, or one it can't carry
+/// over because the base doesn't delegate its controller; note each one the box's cap stays
+/// within; carry over each one the box sets no cap for. The scope the box asked for holds only
+/// the trusted process, and its limits are systemd's defaults for a new unit, not a launcher's,
+/// so it is not judged.
 fn launcher_limits(
     root: &Path,
     proc_self_cgroup: &str,
     base: &Path,
     uid: u32,
     limits: &ResourceLimits,
+    placement: &Placement,
 ) -> Result<Launcher, Unenforceable> {
-    let own = proc_self_cgroup
-        .lines()
-        .find_map(|line| line.strip_prefix("0::"))
-        .ok_or(Unenforceable::NotCgroupV2)?
-        .trim();
+    let own = cgroup_path(proc_self_cgroup)?;
     let subtree = base.join("cgroup.subtree_control");
     let delegated = std::fs::read_to_string(&subtree)
         .map_err(|source| Unenforceable::io("reading", &subtree, source))?;
     let mut launcher = Launcher::default();
+    let mut below_base = Vec::new();
     let mut cgroup = root.to_path_buf();
     for segment in own.split('/').filter(|segment| !segment.is_empty()) {
         cgroup.push(segment);
-        if !cgroup.starts_with(base) || cgroup == base {
-            continue;
+        if cgroup.starts_with(base)
+            && cgroup != base
+            && placement
+                .moved
+                .as_ref()
+                .is_none_or(|(scope, _)| scope != segment)
+        {
+            below_base.push(cgroup.clone());
         }
+    }
+    let left = placement
+        .left
+        .iter()
+        .map(|path| root.join(path.trim_start_matches('/')));
+    for cgroup in left.chain(below_base) {
         for knob in [
             "memory.max",
             "memory.high",
@@ -1090,7 +1245,7 @@ mod tests {
     }
 
     #[test]
-    fn a_session_outside_the_users_delegated_subtree_is_refused_with_the_scope_fix() {
+    fn a_session_outside_the_users_delegated_subtree_is_refused_with_the_user_manager_fix() {
         let (root, _) = tree("memory pids\n");
         for own in [
             "0::/user.slice/user-1000.slice/session-3.scope\n",
@@ -1108,10 +1263,25 @@ mod tests {
                 "{own}: {refusal}"
             );
             assert!(
-                refusal.to_string().contains("systemd-run --user --scope"),
+                refusal
+                    .to_string()
+                    .contains("(no `user@1000.service` ancestor), so the box can't create"),
                 "{refusal}"
             );
         }
+        let unplaced = Unenforceable::Unplaced {
+            own: "/system.slice/amazon-ssm-agent.service".to_string(),
+            uid: 1000,
+            cause: "connecting to the user bus at /run/user/1000/bus failed".to_string(),
+        }
+        .to_string();
+        assert!(
+            unplaced.contains("did not move it into one: connecting to the user bus")
+                && unplaced.contains("the user bus at `/run/user/1000/bus`")
+                && unplaced.contains("D-Bus user bus")
+                && unplaced.contains("loginctl enable-linger"),
+            "{unplaced}"
+        );
     }
 
     #[test]
@@ -1274,7 +1444,14 @@ mod tests {
             for (at, value) in files {
                 std::fs::write(base.join(at), value).unwrap();
             }
-            launcher_limits(root.path(), IN_A_SCOPE, &base, 1000, &limits)
+            launcher_limits(
+                root.path(),
+                IN_A_SCOPE,
+                &base,
+                1000,
+                &limits,
+                &launched_in(IN_A_SCOPE),
+            )
         };
         let check = |files: &[(&str, &str)], limits| check_with("memory pids cpu\n", files, limits);
         let gib = 1 << 30;
@@ -1413,6 +1590,156 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    /// Where [`place`] leaves a box its launcher started below `user@<uid>.service`.
+    fn launched_in(proc_self_cgroup: &str) -> Placement {
+        Placement {
+            proc_self_cgroup: proc_self_cgroup.to_string(),
+            moved: None,
+            left: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_box_moved_into_a_scope_is_judged_by_the_limits_it_left_not_by_its_scope() {
+        // Over SSH: started in a session scope, then moved by the user's systemd.
+        let session = "/user.slice/user-1000.slice/session-3.scope";
+        let placed = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/\
+                      strands-box-7.scope\n";
+        let (root, base) = tree("memory pids cpu\n");
+        let scope = base.join("app.slice/strands-box-7.scope");
+        std::fs::create_dir_all(&scope).unwrap();
+        let slice = root.path().join("user.slice/user-1000.slice");
+        std::fs::create_dir_all(slice.join("session-3.scope")).unwrap();
+        let placement = Placement {
+            proc_self_cgroup: placed.to_string(),
+            moved: Some(("strands-box-7.scope".to_string(), session.to_string())),
+            left: left_for(session, cgroup_path(placed).unwrap()),
+        };
+        assert_eq!(placement.left, vec![session.to_string()]);
+        let check = |limits| launcher_limits(root.path(), placed, &base, 1000, &limits, &placement);
+        let gib = 1 << 30;
+        // systemd's default `TasksMax` on the new scope is not the launcher's: the box's own cap
+        // replaces it, and it is not carried over when the box sets none.
+        std::fs::write(scope.join("pids.max"), "4915\n").unwrap();
+        assert_eq!(check(limits(Some(8192), None)), Ok(Launcher::default()));
+        assert_eq!(check(limits(None, Some(gib))), Ok(Launcher::default()));
+        // A limit on the session the box left still counts, as a launcher's would.
+        std::fs::write(slice.join("session-3.scope/memory.max"), "536870912\n").unwrap();
+        let refusal = check(limits(None, Some(gib))).unwrap_err();
+        assert!(
+            matches!(
+                &refusal,
+                Unenforceable::LauncherLimit {
+                    knob: "memory.max",
+                    ..
+                }
+            ),
+            "{refusal}"
+        );
+        let carried = check(limits(Some(64), None)).unwrap();
+        assert_eq!(
+            carried.carried,
+            vec![Carried {
+                knob: "memory.max",
+                value: "536870912".to_string()
+            }]
+        );
+        // The user manager's `app.slice` the scope sits in is left too, and still judged.
+        std::fs::remove_file(slice.join("session-3.scope/memory.max")).unwrap();
+        std::fs::write(base.join("app.slice/memory.max"), "536870912\n").unwrap();
+        let refusal = check(limits(None, Some(gib))).unwrap_err();
+        assert!(
+            matches!(&refusal, Unenforceable::LauncherLimit { knob: "memory.max", cgroup, .. }
+                if cgroup.ends_with("app.slice")),
+            "{refusal}"
+        );
+        std::fs::write(slice.join("session-3.scope/memory.max"), "max\n").unwrap();
+        std::fs::remove_file(base.join("app.slice/memory.max")).unwrap();
+        // The slice above both is a common ancestor, which bounds the box wherever it is.
+        std::fs::write(slice.join("memory.max"), "536870912\n").unwrap();
+        assert_eq!(check(limits(None, Some(gib))), Ok(Launcher::default()));
+    }
+
+    #[test]
+    fn a_box_asks_to_be_moved_only_from_outside_and_trusts_only_the_move_it_reads_back() {
+        let session = "0::/user.slice/user-1000.slice/session-3.scope\n";
+        let scope = "strands-box-7.scope";
+        let service = "/user.slice/user-1000.slice/user@1000.service";
+        // Already below the user's service: nothing to ask, and nothing left behind.
+        assert_eq!(
+            where_launched(IN_A_SCOPE, 1000),
+            Ok(Some(launched_in(IN_A_SCOPE)))
+        );
+        assert_eq!(where_launched(session, 1000), Ok(None));
+        assert_eq!(
+            where_launched("12:pids:/user.slice\n", 1000),
+            Err(Unenforceable::NotCgroupV2)
+        );
+        // Moved where it asked: the read-back is what the box's cgroup is built from.
+        let placed = format!("0::{service}/app.slice/{scope}\n");
+        assert_eq!(
+            confirm_move(session, placed.clone(), 1000, scope.to_string()),
+            Ok(Placement {
+                proc_self_cgroup: placed,
+                moved: Some((
+                    scope.to_string(),
+                    "/user.slice/user-1000.slice/session-3.scope".to_string()
+                )),
+                left: vec!["/user.slice/user-1000.slice/session-3.scope".to_string()],
+            })
+        );
+        // Anywhere else, systemd's word is not enough.
+        for after in [
+            format!("0::{service}/app.slice/strands-box-8.scope\n"),
+            "0::/user.slice/user-1000.slice/session-3.scope\n".to_string(),
+            format!("0::/user.slice/user-1000.slice/{scope}\n"),
+        ] {
+            let refusal =
+                confirm_move(session, after.clone(), 1000, scope.to_string()).unwrap_err();
+            assert!(
+                matches!(&refusal, Unenforceable::Unplaced { own, .. }
+                    if own == "/user.slice/user-1000.slice/session-3.scope"),
+                "{after}: {refusal}"
+            );
+            assert!(
+                refusal.to_string().contains("but this process's cgroup is"),
+                "{refusal}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_scope_the_box_asked_for_below_its_users_service_confirms_the_move() {
+        let scope = "strands-box-7.scope";
+        let service = "/user.slice/user-1000.slice/user@1000.service";
+        assert!(placed_in(
+            &format!("{service}/app.slice/{scope}"),
+            1000,
+            scope
+        ));
+        for own in [
+            format!("{service}/app.slice/strands-box-8.scope"),
+            format!("{service}/app.slice/{scope}/inner"),
+            format!("/user.slice/user-1000.slice/{scope}"),
+            format!("/user.slice/user-1001.slice/user@1001.service/app.slice/{scope}"),
+            format!("/user.slice/user-1000.slice/xuser@1000.service/app.slice/{scope}"),
+        ] {
+            assert!(!placed_in(&own, 1000, scope), "{own}");
+        }
+        assert!(below_user_service(service, 1000));
+        assert!(!below_user_service(
+            "/user.slice/user-1000.slice/session-3.scope",
+            1000
+        ));
+        // Leaving a cgroup leaves each one up to where the paths meet, outermost first.
+        assert_eq!(
+            left_for("/a/b/c/d", "/a/b/x/y"),
+            vec!["/a/b/c".to_string(), "/a/b/c/d".to_string()]
+        );
+        assert_eq!(left_for("/", "/a/b"), Vec::<String>::new());
+        assert_eq!(left_for("/a/b", "/a/b/c"), Vec::<String>::new());
     }
 
     fn with_cpu(limits: ResourceLimits, millis: u64) -> ResourceLimits {

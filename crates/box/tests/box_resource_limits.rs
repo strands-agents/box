@@ -140,6 +140,100 @@ fn unlimited(name: &str) -> fixture::Configured {
     fixture::Request::with_config(name, PERMIT, "").expect()
 }
 
+/// This test process's user id.
+#[cfg(target_os = "linux")]
+fn uid() -> u32 {
+    // SAFETY: getuid has no failure mode.
+    unsafe { libc::getuid() }
+}
+
+/// Whether the user's service manager listens on its bus, the one Box asks for a scope.
+#[cfg(target_os = "linux")]
+fn user_manager_listens() -> bool {
+    std::os::unix::net::UnixStream::connect(format!("/run/user/{}/bus", uid())).is_ok()
+}
+
+/// Make `command` start where its user's bus can't be reached: in its own user and mount
+/// namespaces, with the same user id, and an empty file system over `/run/user/<uid>`. Box finds
+/// the bus only at that fixed path, so this is a host with no user manager as far as it can tell.
+/// `None` when this host doesn't allow the namespaces.
+#[cfg(target_os = "linux")]
+fn without_user_bus(mut command: Command) -> Option<Command> {
+    use std::ffi::CString;
+    use std::os::unix::process::CommandExt as _;
+
+    // SAFETY: getgid has no failure mode.
+    let gid = unsafe { libc::getgid() };
+    let runtime = format!("/run/user/{}", uid());
+    let hide = std::path::Path::new(&runtime).is_dir();
+    // Everything the child uses is made here, since it must not allocate between fork and exec.
+    let uid_map = format!("{0} {0} 1", uid());
+    let gid_map = format!("{gid} {gid} 1");
+    let runtime = CString::new(runtime).unwrap();
+    let hook = move || {
+        let write = |path: &std::ffi::CStr, text: &[u8]| {
+            // SAFETY: a file opened, written once, and closed, from a NUL-terminated path.
+            unsafe {
+                let file = libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+                if file < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let written = libc::write(file, text.as_ptr().cast(), text.len());
+                libc::close(file);
+                if written < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        };
+        // SAFETY: unshare and mount on this child alone, with NUL-terminated arguments.
+        unsafe {
+            if libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            write(c"/proc/self/setgroups", b"deny")?;
+            write(c"/proc/self/uid_map", uid_map.as_bytes())?;
+            write(c"/proc/self/gid_map", gid_map.as_bytes())?;
+            let none = std::ptr::null();
+            if libc::mount(
+                none,
+                c"/".as_ptr(),
+                none,
+                libc::MS_REC | libc::MS_PRIVATE,
+                none.cast(),
+            ) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            if hide
+                && libc::mount(
+                    c"tmpfs".as_ptr(),
+                    runtime.as_ptr(),
+                    c"tmpfs".as_ptr(),
+                    0,
+                    none.cast(),
+                ) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    };
+    // The same namespaces must work for a program that only reports, or this host can't do it.
+    let mut check = Command::new(probe());
+    check.arg("bus").arg(uid().to_string());
+    // SAFETY: the hook only makes system calls on its own process.
+    unsafe { check.pre_exec(hook.clone()) };
+    let checked = check.output().ok()?;
+    let report = String::from_utf8_lossy(&checked.stdout);
+    if !checked.status.success() || report.contains("bus=connected") {
+        return None;
+    }
+    // SAFETY: as above.
+    unsafe { command.pre_exec(hook) };
+    Some(command)
+}
+
 /// A fork bomb's next start fails at the cap, nothing is killed, and the trusted process stays
 /// outside the cap, alive, and reports the limit.
 #[cfg(target_os = "linux")]
@@ -575,7 +669,100 @@ fn a_workload_past_its_soft_memory_limit_is_slowed_and_box_says_so() {
     assert!(!text.contains("B1004"), "nothing was killed: {text}");
 }
 
-/// A limit this host cannot enforce refuses the run before the workload starts.
+/// Started outside the user's delegated subtree, as over SSH, a box with a limit asks the user's
+/// systemd for a scope, at the bus its user id names rather than one its environment names, and
+/// its workload runs capped below the user's service.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_box_outside_a_delegated_cgroup_asks_its_users_systemd_for_a_scope() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    if delegated_here() || !user_manager_listens() {
+        println!(
+            "skipping: this test needs to start outside a delegated cgroup with the user's \
+             service manager running, as in an SSH session; here delegated={} listening={}",
+            delegated_here(),
+            user_manager_listens()
+        );
+        return;
+    }
+    let configured = unlimited("cap-placed");
+    let mut run = limited_run(&configured, "processes = 32\n", &["cgroup"]);
+    // A bus or runtime directory the environment names is not the one Box asks.
+    run.env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/bus")
+        .env("XDG_RUNTIME_DIR", "/nonexistent");
+    let output = run.output().expect("run Box");
+    let text = stderr(&output);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "the box runs: {stdout} {text}");
+    let leaf = format!("/user@{}.service/strands-box-", uid());
+    assert!(
+        stdout.contains(&leaf),
+        "the workload runs in the box's cgroup below the user's service: {stdout}"
+    );
+    assert!(
+        text.contains("note[B0216]") && text.contains("processes 32"),
+        "startup discloses the cap: {text}"
+    );
+    assert!(
+        text.contains("so the user's systemd moved the trusted process into `strands-box-"),
+        "startup says the box was moved: {text}"
+    );
+}
+
+/// The workload can't connect to its user's bus, with a limit or without: no grant puts
+/// `/run/user/<uid>` in its sandbox, and the environment Box composes names no bus, even when the
+/// one Box was started with does.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_workload_cannot_reach_the_user_bus() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    // With no bus listening, a failed connect proves nothing.
+    if !user_manager_listens() {
+        println!(
+            "skipping: no user bus listens at /run/user/<uid>/bus here, so there is nothing for \
+             the workload to reach; run this test from an SSH login"
+        );
+        return;
+    }
+    let uid = uid().to_string();
+    // Started plain, so a box outside a delegated subtree talks to the user bus itself, just
+    // before its workload starts.
+    for (name, limited) in [("cap-bus-unlimited", false), ("cap-bus-limited", true)] {
+        let configured = unlimited(name);
+        let mut run = if limited {
+            limited_run(&configured, "processes = 32\n", &["bus", &uid])
+        } else {
+            limited_run(&configured, "shell.timeout = 30\n", &["bus", &uid])
+        };
+        run.env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            format!("unix:path=/run/user/{uid}/bus"),
+        )
+        .env("XDG_RUNTIME_DIR", format!("/run/user/{uid}"));
+        let output = run.stdin(Stdio::null()).output().expect("run Box");
+        let text = stderr(&output);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("bus="),
+            "{name}: the probe runs: {stdout} {text}"
+        );
+        assert!(
+            stdout.contains("bus=refused:") && !stdout.contains("bus=connected"),
+            "{name}: the workload can't connect to the user bus: {stdout}"
+        );
+        assert!(
+            stdout.contains("named=none"),
+            "{name}: the workload's environment names no bus: {stdout}"
+        );
+    }
+}
+
+/// A limit this host cannot enforce refuses the run before the workload starts. With no user bus
+/// to reach, Box can't get a delegated scope, so it refuses rather than running without the cap.
 #[cfg(target_os = "linux")]
 #[test]
 fn an_unenforceable_limit_refuses_to_start_and_names_the_fix() {
@@ -590,9 +777,12 @@ fn an_unenforceable_limit_refuses_to_start_and_names_the_fix() {
         return;
     }
     let configured = unlimited("cap-refuse");
-    let output = limited_run(&configured, "processes = 32\n", &["cgroup"])
-        .output()
-        .expect("run Box");
+    let Some(mut run) = without_user_bus(limited_run(&configured, "processes = 32\n", &["cgroup"]))
+    else {
+        println!("skipping: this host does not allow the namespaces that hide the user bus");
+        return;
+    };
+    let output = run.output().expect("run Box");
     let text = stderr(&output);
     assert!(!output.status.success(), "the box must not start: {text}");
     assert!(
@@ -601,10 +791,10 @@ fn an_unenforceable_limit_refuses_to_start_and_names_the_fix() {
         "the refusal names the key it cannot enforce: {text}"
     );
     assert!(
-        text.contains("systemd-run --user --scope")
-            || text.contains("read-only")
-            || text.contains("not a cgroup v2"),
-        "the refusal names the reason and its fix: {text}"
+        text.contains("did not move it into one")
+            && text.contains("loginctl enable-linger")
+            && text.contains("user bus"),
+        "the refusal says the user's systemd could not place the box, and what it needs: {text}"
     );
     assert!(
         !String::from_utf8_lossy(&output.stdout).contains("cgroup="),
@@ -657,7 +847,7 @@ fn an_unenforceable_limit_refuses_before_a_secret_source_runs() {
         // The source and its reader are added only to the limited run, so the fixture's first run
         // reads nothing.
         let configured = unlimited(name);
-        let output = limited_run_of(
+        let run = limited_run_of(
             &configured,
             probe(),
             "processes = 32\n",
@@ -670,9 +860,12 @@ fn an_unenforceable_limit_refuses_before_a_secret_source_runs() {
                 )
             },
             &["cgroup"],
-        )
-        .output()
-        .expect("run Box");
+        );
+        let Some(mut run) = without_user_bus(run) else {
+            println!("skipping: this host does not allow the namespaces that hide the user bus");
+            return;
+        };
+        let output = run.output().expect("run Box");
         let text = stderr(&output);
         assert!(
             !output.status.success() && text.contains("error[B0123]"),

@@ -862,14 +862,21 @@ Monty, so these caps don't bound them. See [Strands Shell and Monty](#strands-sh
 Box creates the cgroup as `strands-box-<pid>` directly under the `user@<uid>.service` cgroup that
 systemd delegates to the user, and it requires its own process to sit below that cgroup. Writing a
 process into a cgroup needs write access to the common ancestor of where it is and where it goes,
-so a session outside the delegated subtree can't use it. An SSH or service session therefore starts
-the box with `systemd-run --user --scope`. When a cap is set and none of this holds, the box
+so a session outside the delegated subtree can't use it itself. An SSH or service session starts the
+box there, so before anything contained starts, the trusted process asks the user's systemd, once,
+over the user bus at `/run/user/<uid>/bus`, to move it into a delegated transient scope, and it
+writes no cap until it reads that placement back from `/proc/self/cgroup`. It derives the bus path
+from its own user id, never from an inherited variable. The workload never reaches that bus: with a
+cap set, the box refuses a grant on `/run/user/<uid>` (B0102), and the composed environment names no
+bus. When a cap is set and none of this holds, including a host with no user manager to ask, the box
 refuses to start, because a cap the operator wrote and the host silently dropped would protect
 nothing. A container usually mounts the cgroup file system read-only and refuses too; its platform
 caps it instead.
 
 Because the leaf sits directly under `user@<uid>.service`, the workload leaves every cgroup between
-the box's own process and that service. A limit set there, such as a launcher scope's `MemoryMax=` or
+the box's own process and that service, and, for a box the user's systemd moved, the cgroups it
+started in. The scope systemd started for it holds only the trusted process, so its limits, which
+are systemd's defaults for a new unit, don't count. A limit set there, such as a launcher scope's `MemoryMax=` or
 `TasksMax=`, would stop counting the workload. So for each of `memory.max`, `memory.high`,
 `memory.swap.max`, `pids.max`, and `cpu.max` that one of those cgroups sets, the box either keeps
 the limit or refuses to start, and the startup note names it. When the box's own cap is at or below

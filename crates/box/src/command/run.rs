@@ -421,16 +421,22 @@ pub(crate) async fn execute(
     let mut locked = locked;
     #[cfg(target_os = "linux")]
     if let Some(limits) = locked.record.limits.resources() {
-        let cgroup =
-            crate::run::resource_limits::WorkloadCgroup::create(limits).map_err(|reason| {
-                let keys = limits.keys();
-                match reason {
-                    crate::run::resource_limits::Unenforceable::LauncherLimit { .. } => {
-                        crate::error::Internal::LauncherLimit { keys, reason }
-                    }
-                    reason => crate::error::Internal::ResourceLimits { keys, reason },
+        use crate::run::resource_limits::{Unenforceable, WorkloadCgroup, place};
+        let refusal = |reason| {
+            let keys = limits.keys();
+            match reason {
+                Unenforceable::LauncherLimit { .. } => {
+                    crate::error::Internal::LauncherLimit { keys, reason }
                 }
-            })?;
+                reason => crate::error::Internal::ResourceLimits { keys, reason },
+            }
+        };
+        // A launcher outside the user's delegated subtree, as over SSH, can't move the workload
+        // into a cgroup below it, so the trusted process asks the user's systemd to move it first;
+        // the workload never reaches that bus. Only a move read back from `/proc/self/cgroup`
+        // counts, and no cap is written before it is.
+        let placement = place().await.map_err(refusal)?;
+        let cgroup = WorkloadCgroup::create(limits, &placement).map_err(refusal)?;
         ::diagnostics::diag!(B0216, "{}", cgroup.disclosure());
         locked.workload_cgroup = Some(cgroup);
     }

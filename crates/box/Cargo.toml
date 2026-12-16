@@ -201,6 +201,15 @@ name = "credential_method_scope"
 path = "tests/credential_method_scope.rs"
 required-features = ["test-support"]
 
+# The user's systemd places a box with resource limits in a delegated scope when its launcher is
+# outside one, as over SSH: one `StartTransientUnit` call on the user bus. zbus is the pure-Rust
+# D-Bus client systemd's own Rust users take; it runs on the tokio runtime Box already has, so it
+# brings no second executor, and it needs no libdbus.
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+# The `next` that reads systemd's job signals from zbus's stream; zbus already depends on it.
+futures-lite = { version = "2", default-features = false, features = ["std"] }
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 ingress = { package = "strands-box-ingress", path = "../ingress" }
