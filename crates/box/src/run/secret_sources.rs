@@ -230,7 +230,13 @@ impl SecretSources {
             return Ok(());
         }
         for table in &tables.tables {
-            let reach = judge_lists(&table.spec, &table.name, tables, protected_sources)?;
+            let reach = judge_lists(
+                &table.spec,
+                &table.name,
+                table.runtime_reach,
+                tables,
+                protected_sources,
+            )?;
             self.commands.validate_reach(&table.name, &reach)?;
         }
         Ok(())

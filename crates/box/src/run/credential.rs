@@ -783,6 +783,7 @@ mod tests {
             contained_mcp: BTreeMap::new(),
             telemetry: BTreeMap::new(),
             secret_source: entries(&program.table("op", std::path::Path::new("/bin/sh"))),
+            protected: Default::default(),
         };
         let checked =
             SecretSources::check(&record, &[], std::io::sink()).expect("the program is checked");

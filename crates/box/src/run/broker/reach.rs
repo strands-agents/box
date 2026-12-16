@@ -59,13 +59,13 @@ pub(super) struct Reach {
     installation: Option<std::sync::Arc<crate::run::installation::TrustedInstallation>>,
 
     /// The host trust the egress gateway reads, which no interpreter may change.
-    upstream_trust: Vec<PathBuf>,
+    upstream_trust: MutationFloor,
 
-    /// The on-disk identities of the host trust paths that existed when the set was declared.
-    upstream_trust_identities: Vec<(u64, u64)>,
+    /// The host paths `[protected]` names, which no interpreter may change.
+    protected: MutationFloor,
 
-    /// The on-disk identities of each host trust path and its existing ancestors.
-    upstream_trust_enclosing: Vec<(u64, u64)>,
+    /// The directories inside `protected` that `[protected] except` leaves changeable.
+    protected_except: crate::record::config::protected::Protected,
 
     /// The operator home both interpreters may name under policy.
     shared: Option<String>,
@@ -75,6 +75,61 @@ pub(super) struct Reach {
 
     /// Canonical agent receiving roots retained from the run's filesystem approval.
     receiving: Vec<String>,
+}
+
+/// Host paths no interpreter may change, with their on-disk identities taken once.
+///
+/// Taken once because judging each path with `lies_within` stats it and each ancestor per
+/// mutation: with `SSL_CERT_DIR=/etc/ssl/certs` (366 trust paths) that measured about 6.5 ms per
+/// mutation, against 20 µs without them.
+#[derive(Debug, Default)]
+struct MutationFloor {
+    /// The paths, as named.
+    paths: Vec<PathBuf>,
+    /// The on-disk identities of the paths that existed when the floor was declared, sorted.
+    identities: Vec<(u64, u64)>,
+    /// The on-disk identities of each path and its existing ancestors, sorted.
+    enclosing: Vec<(u64, u64)>,
+}
+
+impl MutationFloor {
+    fn over(paths: &[PathBuf]) -> Self {
+        let mut identities: Vec<_> = paths
+            .iter()
+            .filter_map(|path| disk_identity(path))
+            .collect();
+        let mut enclosing: Vec<_> = paths
+            .iter()
+            .flat_map(|path| path.ancestors().filter_map(disk_identity))
+            .collect();
+        for set in [&mut identities, &mut enclosing] {
+            set.sort_unstable();
+            set.dedup();
+        }
+        Self {
+            paths: paths.to_vec(),
+            identities,
+            enclosing,
+        }
+    }
+
+    /// Whether changing `path` changes, replaces, or moves one of the paths: `path` is one or lies
+    /// within one, or encloses one, by spelling or on-disk identity.
+    fn changes(&self, path: &Path) -> bool {
+        if self.paths.is_empty() {
+            return false;
+        }
+        self.paths
+            .iter()
+            .any(|floor| path.starts_with(floor) || floor.starts_with(path))
+            || has_ancestor_among(path, &self.identities)
+            || disk_identity(path).is_some_and(|id| self.enclosing.binary_search(&id).is_ok())
+    }
+
+    /// Whether `path` is a second name for one of the paths itself.
+    fn names(&self, path: &Path) -> bool {
+        disk_identity(path).is_some_and(|id| self.identities.binary_search(&id).is_ok())
+    }
 }
 
 impl Reach {
@@ -237,9 +292,9 @@ impl Reach {
             forbidden_exactly: protected_sources.to_vec(),
             commands: std::sync::Arc::default(),
             installation: None,
-            upstream_trust: Vec::new(),
-            upstream_trust_identities: Vec::new(),
-            upstream_trust_enclosing: Vec::new(),
+            upstream_trust: MutationFloor::default(),
+            protected: MutationFloor::default(),
+            protected_except: crate::record::config::protected::Protected::NONE,
             shared: shared
                 .map(|home| utf8(&home, "the operator home"))
                 .transpose()?,
@@ -265,37 +320,32 @@ impl Reach {
     }
 
     pub(super) fn with_upstream_trust(mut self, upstream_trust: &[PathBuf]) -> Self {
-        // The identities are taken once, as the deny floor's are. Judging each trust path with
-        // `lies_within` stats it and each ancestor per mutation: with `SSL_CERT_DIR=/etc/ssl/certs`
-        // (366 trust paths) that measured about 6.5 ms per mutation, against 20 µs without them.
-        let mut identities = Vec::new();
-        let mut enclosing = Vec::new();
-        for trust in upstream_trust {
-            identities.extend(disk_identity(trust));
-            enclosing.extend(trust.ancestors().filter_map(disk_identity));
-        }
-        for set in [&mut identities, &mut enclosing] {
-            set.sort_unstable();
-            set.dedup();
-        }
-        self.upstream_trust = upstream_trust.to_vec();
-        self.upstream_trust_identities = identities;
-        self.upstream_trust_enclosing = enclosing;
+        self.upstream_trust = MutationFloor::over(upstream_trust);
         self
     }
 
-    /// Whether changing `path` would change, replace, or move the host trust the gateway reads:
-    /// `path` is a trust path or lies within one, or encloses one, by spelling or on-disk identity.
-    fn changes_upstream_trust(&self, path: &Path) -> bool {
-        if self.upstream_trust.is_empty() {
-            return false;
+    /// Keep every interpreter from changing a path `[protected]` names, outside its exceptions.
+    pub(super) fn with_protected(
+        mut self,
+        protected: &crate::record::config::protected::Protected,
+    ) -> Self {
+        self.protected = MutationFloor::over(&protected.paths);
+        self.protected_except = protected.clone();
+        self
+    }
+
+    /// Whether changing `path` would change, replace, or move a protected path. Inside an
+    /// exception, only a second name for a protected path itself counts.
+    fn changes_protected(&self, path: &Path) -> bool {
+        if self.protected_except.excepts(path) {
+            return self.protected.names(path);
         }
-        let enclosing = &self.upstream_trust_enclosing;
-        self.upstream_trust
-            .iter()
-            .any(|trust| path.starts_with(trust) || trust.starts_with(path))
-            || has_ancestor_among(path, &self.upstream_trust_identities)
-            || disk_identity(path).is_some_and(|id| enclosing.binary_search(&id).is_ok())
+        self.protected.changes(path)
+    }
+
+    /// Whether changing `path` would change, replace, or move the host trust the gateway reads.
+    fn changes_upstream_trust(&self, path: &Path) -> bool {
+        self.upstream_trust.changes(path)
     }
 
     /// The directory a relative path means, and what the interpreters report as `PWD`.
@@ -411,6 +461,9 @@ impl Reach {
         if mutates && self.changes_upstream_trust(named) {
             return Err(Refused::new(reported_as, UPSTREAM_TRUST));
         }
+        if mutates && self.changes_protected(named) {
+            return Err(Refused::new(reported_as, PROTECTED_PATH));
+        }
         if !self.is_inside_the_set(named) {
             return Err(Refused::new(reported_as, OUTSIDE_THE_SET));
         }
@@ -451,6 +504,9 @@ impl Reach {
         }
         if mutates && self.changes_upstream_trust(approved) {
             return Err(Refused::new(reported_as, UPSTREAM_TRUST));
+        }
+        if mutates && self.changes_protected(approved) {
+            return Err(Refused::new(reported_as, PROTECTED_PATH));
         }
         // The authority this run loaded is trusted Box state wherever it sits, so no operation
         // reaches it; changing its enclosing directory is refused too. It keeps its own reason, so
@@ -532,6 +588,9 @@ const ENCLOSES_BOX_STATE: &str =
     "contains trusted Box state, so no policy may change this directory";
 
 const TRUSTED_EXECUTABLE: &str = "cannot change a trusted Box executable or its path";
+
+const PROTECTED_PATH: &str =
+    "is or holds a path that `[protected]` names, which no policy may change";
 
 const CONFIGURED_COMMAND: &str =
     "is a configured tool command or its ancestor, which this run does not allow to change";
@@ -1321,6 +1380,7 @@ mod linked_command_mutation_tests {
             contained_mcp: Default::default(),
             telemetry: Default::default(),
             secret_source: Default::default(),
+            protected: Default::default(),
         };
         let commands = ConfiguredCommands::load(&record).expect("linked command is admitted");
         let reach = Reach::over(&home, None, None)
@@ -1371,6 +1431,114 @@ mod linked_command_mutation_tests {
         reach
             .approve_mutation(&home.join("output/other.pem"), "other.pem")
             .expect("an unrelated write remains reachable");
+    }
+
+    /// **A protected path is beneath the floor for a change, whatever policy permits, outside its
+    /// exceptions.** A write to a file in it, to a protected file or a hard link to one, a path not
+    /// there yet, the directory itself, a folder above it, and a folder above an exception are
+    /// refused; reading stays reachable, and so does a change inside an exception or elsewhere.
+    #[test]
+    fn a_protected_path_refuses_mutation_outside_its_exceptions() {
+        let (_temporary, reach, home) = fixture();
+        std::fs::create_dir_all(home.join("state/box/profiles/p")).expect("a protected tree");
+        std::fs::create_dir_all(home.join("state/box/storage/a")).expect("an excepted tree");
+        std::fs::write(home.join("state/box/profiles/p/policy.dw"), "").expect("a protected file");
+        std::fs::write(home.join("output/profile.toml"), "").expect("a protected file entry");
+        std::fs::hard_link(
+            home.join("output/profile.toml"),
+            home.join("output/alias.toml"),
+        )
+        .expect("a hard link to it");
+        let reach = reach.with_protected(&crate::record::config::protected::Protected {
+            paths: vec![
+                home.join("state/box"),
+                home.join("absent/bin"),
+                home.join("output/profile.toml"),
+            ],
+            except: vec![home.join("state/box/storage/a")],
+            grants: vec![home.join("state/box/storage/cache")],
+        });
+        for (relative, reported_as) in [
+            ("state/box/profiles/p/policy.dw", "policy.dw"),
+            // A `grants` entry admits only a process's own write grant, not the interpreters.
+            ("state/box/storage/cache/code.js", "code.js"),
+            ("output/profile.toml", "profile.toml"),
+            ("output/alias.toml", "alias.toml"),
+            ("state/box/new.toml", "new.toml"),
+            ("state/box", "box"),
+            ("state", "state"),
+            ("state/box/storage", "storage"),
+            ("absent/bin", "bin"),
+            ("absent", "absent"),
+        ] {
+            mutation_refused_for(&reach, &home.join(relative), reported_as, PROTECTED_PATH);
+        }
+        assert_eq!(
+            reach
+                .approve(&home.join("state/box/profiles/p/policy.dw"), "policy.dw")
+                .expect("reading remains reachable"),
+            home.join("state/box/profiles/p/policy.dw")
+        );
+        for relative in [
+            "state/box/storage/a",
+            "state/box/storage/a/settings.json",
+            "output/other.txt",
+        ] {
+            reach
+                .approve_mutation(&home.join(relative), relative)
+                .unwrap_or_else(|refusal| panic!("{relative} stays changeable: {refusal}"));
+        }
+
+        // A folder above a protected path, reached under a second name, is refused by identity.
+        std::os::unix::fs::symlink(home.join("state"), home.join("output/state-alias"))
+            .expect("a second name for the folder");
+        mutation_refused_for(
+            &reach,
+            &home.join("output/state-alias"),
+            "state-alias",
+            PROTECTED_PATH,
+        );
+
+        // An exception replaced by a link to a protected folder excepts nothing it points to.
+        std::fs::remove_dir(home.join("state/box/storage/a")).expect("the exception is removed");
+        std::os::unix::fs::symlink(
+            home.join("state/box/profiles"),
+            home.join("state/box/storage/a"),
+        )
+        .expect("a link where the exception was");
+        // A hard link inside an exception to a protected file is still that file.
+        std::fs::create_dir(home.join("state/box/storage/b")).expect("a second exception");
+        std::fs::hard_link(
+            home.join("output/profile.toml"),
+            home.join("state/box/storage/b/profile.toml"),
+        )
+        .expect("a hard link inside the exception");
+        let reach = reach.with_protected(&crate::record::config::protected::Protected {
+            paths: vec![home.join("state/box"), home.join("output/profile.toml")],
+            except: vec![
+                home.join("state/box/storage/a"),
+                home.join("state/box/storage/b"),
+            ],
+            grants: Vec::new(),
+        });
+        mutation_refused_for(
+            &reach,
+            &home.join("state/box/storage/b/profile.toml"),
+            "profile.toml",
+            PROTECTED_PATH,
+        );
+        reach
+            .approve_mutation(&home.join("state/box/storage/b/other"), "other")
+            .expect("the rest of the exception stays changeable");
+
+        let target = home.join("state/box/profiles/p/policy.dw");
+        assert_eq!(
+            reach
+                .refuse_forbidden(&target, "policy.dw", true)
+                .expect_err("the link's target stays protected")
+                .to_string(),
+            format!("policy.dw: {PROTECTED_PATH}")
+        );
     }
 
     /// **Stated limit: policy alone decides a read or a change of a `reads` or `deny` path of a

@@ -398,6 +398,7 @@ its effect at the server stays.
 | Any other | The directory contains a hard-link alias for a configured command. Select a directory without the alias. | `<path>: contains a hard link to a configured tool command, so this mutation is not allowed` |
 | Any other | Box cannot complete its directory scan. [Check the reported cause and scan constraints](config.md#configured-command-integrity). | `<path>: cannot finish checking for configured tool command hard links: <cause>` |
 | Any other | The operation would change an installed Box program or an enclosing path. [Update the installation between runs](config.md#installation-integrity). | `<path>: cannot change a trusted Box executable or its path` |
+| Any other | The operation would change a path that [`[protected]`](config.md#protected) names, or a folder above one, in any policy mode. Write outside it, or inside an `except` entry. | ``<path>: is or holds a path that `[protected]` names, which no policy may change`` |
 
 ## See also
 

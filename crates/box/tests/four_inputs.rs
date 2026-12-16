@@ -206,15 +206,17 @@ fn the_config_record_carries_only_the_four_inputs() {
             "monty",
             "name",
             "policy",
+            "protected",
             "secret_source",
             "telemetry",
             "tool"
         ],
-        "the fourteen config keys include execution limits, explicit experimental enforcement selection, \
+        "the fifteen config keys include execution limits, explicit experimental enforcement selection, \
          `file-attributes`, which widens only the workload's own write grants, `[gateway]`, \
          whose upgraded requests policy still decides, `monty`, which selects what a bare \
-         `python3` runs and grants nothing, and `[secret-source]`, which names where a \
-         credential comes from and permits no request. \
+         `python3` runs and grants nothing, `[secret-source]`, which names where a \
+         credential comes from and permits no request, and `[protected]`, which only refuses \
+         changes and grants nothing. \
          Unknown keys must remain errors; any further input requires a deliberate contract change."
     );
 }

@@ -120,6 +120,7 @@ These raise an error whatever the policy says:
 | A directory mutation that reaches a hard-link alias for a configured command | `PermissionError` containing `contains a hard link to a configured tool command, so this mutation is not allowed` | A directory without the command's hard-link names |
 | A directory mutation whose hard-link scan cannot finish | `PermissionError` containing `cannot finish checking for configured tool command hard links`, followed by the scan failure | [Correct the reported cause or narrow the directory](config.md#configured-command-integrity) |
 | A write, deletion, or rename that changes an installed Box program or an enclosing path | `PermissionError` containing `cannot change a trusted Box executable or its path` | [Update the installation between runs](config.md#installation-integrity) |
+| A write, deletion, or rename that changes a [`[protected]`](config.md#protected) path or a folder above one | `PermissionError` containing ``is or holds a path that `[protected]` names, which no policy may change`` | A path outside it, or inside an `except` entry |
 
 A rename can also fail if another operation creates its destination while Box checks policy.
 Box raises `PermissionError: <destination>: filesystem identity changed during effect admission`
