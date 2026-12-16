@@ -1,4 +1,4 @@
-//! Asks the user's systemd, over the user bus, to move this process into a delegated scope, as
+//! Asks the user's systemd, over the user bus, to move this process into a scope of its own below `user@<uid>.service`, as
 //! `systemd-run --user --scope` does: a session or service cgroup shares only root-owned
 //! ancestors with `user@<uid>.service`, so the box can't move there itself.
 

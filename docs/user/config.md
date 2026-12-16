@@ -301,8 +301,9 @@ throttled.
 Box puts the workload in its own cgroup, a kernel group of processes capped as one. The host needs
 cgroup v2, and systemd must delegate a cgroup subtree to the user that runs the box. A desktop
 session starts the box in one. An SSH session or a service starts it outside, so before anything
-contained starts, the box asks the user's systemd, once, to move its trusted process into a delegated
-scope, `strands-box-<pid>.scope`, as `systemd-run --user --scope` would. It asks over the user bus at
+contained starts, the box asks the user's systemd, once, to move its trusted process into a scope of its
+own below `user@<uid>.service`, `strands-box-<pid>.scope`, as `systemd-run --user --scope` would.
+Rootless Podman moves itself the same way. It asks over the user bus at
 `/run/user/<uid>/bus`, a path it takes from its own user id, never from `DBUS_SESSION_BUS_ADDRESS`
 or another variable it inherits, and it writes no cap until it reads back from `/proc/self/cgroup`
 that it sits in that scope. The workload never reaches that bus: a box with a cap refuses a grant on
@@ -317,7 +318,7 @@ loginctl enable-linger "$USER"
 ```
 
 Starting the box under `systemd-run --user --scope -- strands-box run --config box.toml` still
-works, and puts it in a delegated scope before it starts.
+works, and starts it below `user@<uid>.service`, so it isn't moved.
 
 At startup the box prints the caps it applied, as
 `strands-box: note[B0216]: resource limits for the agent, its tools, and its MCP servers together: processes 4096, memory 8G (cgroup <path>); the trusted process is outside them`.
@@ -350,6 +351,22 @@ Box checks `memory.max`, `memory.high`, `memory.swap.max`, `pids.max`, and `cpu.
 launcher's CPU pinning (`AllowedCPUs=`, `cpuset.cpus`) and I/O
 limits (`IOReadBandwidthMax=` and the like, `io.max`) don't follow the workload into the box's
 cgroup.
+
+These checks cover the workload. Two of their refusals can surprise:
+
+- systemd gives a service a default `TasksMax=`, often in the thousands, so a box started from a
+  service with a larger `limits.processes` refuses with `error[B0124]` until the unit sets
+  `TasksMax=infinity`.
+- A launcher's soft memory limit (`MemoryHigh=`, `memory.high`) counts too: a box whose `memory` is
+  above it refuses, even with no `memory_soft` of its own.
+
+When the user's systemd moved the box, the trusted process leaves the session or service cgroup it
+started in for good, as rootless Podman's process does. That cgroup's limits no longer bound the
+trusted process, and its other controls, such as `IPAddressDeny=`, `DeviceAllow=`, and `io.max`, no
+longer apply to the box. Stopping a service whose main process is the box still stops it, since
+systemd follows that process; a box started by a script or shell inside the service or session can
+outlive it. To keep every control the launcher sets, start the box below `user@<uid>.service`, for
+example as a user service or under `systemd-run --user --scope`, so it isn't moved.
 
 A box with a cap also refuses a `write` grant that reaches `/sys/fs/cgroup`, and any
 grant that reaches the user's runtime directory `/run/user/<uid>`, where the user's service manager

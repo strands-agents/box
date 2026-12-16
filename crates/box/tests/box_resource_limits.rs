@@ -709,6 +709,10 @@ fn a_box_outside_a_delegated_cgroup_asks_its_users_systemd_for_a_scope() {
         text.contains("so the user's systemd moved the trusted process into `strands-box-"),
         "startup says the box was moved: {text}"
     );
+    assert!(
+        text.contains("the limits and other controls of the cgroup it left no longer apply to it"),
+        "startup says the launcher's cgroup no longer bounds the trusted process: {text}"
+    );
 }
 
 /// The workload can't connect to its user's bus, with a limit or without: no grant puts
@@ -762,7 +766,7 @@ fn the_workload_cannot_reach_the_user_bus() {
 }
 
 /// A limit this host cannot enforce refuses the run before the workload starts. With no user bus
-/// to reach, Box can't get a delegated scope, so it refuses rather than running without the cap.
+/// to reach, Box can't get a scope below the user's service, so it refuses rather than running without the cap.
 #[cfg(target_os = "linux")]
 #[test]
 fn an_unenforceable_limit_refuses_to_start_and_names_the_fix() {

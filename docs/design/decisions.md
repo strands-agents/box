@@ -1542,7 +1542,11 @@ or a remote command with no login session has one only while the user lingers. B
 client (zbus), run once in the trusted process. The leaf sits beside the user manager's own children, so a user
 manager that later turns off a controller would drop the cap; Box checks the controllers at startup
 only. The caps don't bound Strands Shell or Monty, which run in the
-trusted process.
+trusted process. A moved box leaves its launcher's cgroup for good, as rootless Podman does when it
+moves itself into `podman-<pid>.scope`: that cgroup's limits no longer bound the trusted process, its
+other controls no longer apply, and a box a script started there can outlive the service or session.
+Box keeps one check Podman doesn't: the workload's caps are compared with the limits it leaves, so
+the workload never runs looser than where it started, and a larger cap refuses with `B0124`.
 
 <a id="one-private-backend-enforces-the-whole-configuration"></a>
 ### One private backend enforces the whole configuration

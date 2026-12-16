@@ -290,7 +290,7 @@ interpreters are part of the code the operator must trust.
    stays in the policy and still decides another table with the same program name.
 3. On Linux, when `[limits]` sets `processes`, `memory`, or `cpu`, Box first, when it started
    outside `user@<uid>.service`, asks the user's systemd over the user bus to move the trusted
-   process into a delegated scope, and reads the move back. It then creates the box's cgroup and
+   process into a scope of its own below that service, and reads the move back. It then creates the box's cgroup and
    prints `note[B0216]` with the caps it applied. A cap the host can't enforce stops startup before
    any secret-source program runs. See [process and memory limits](containment.md#process-and-memory-limits).
    It then runs the programs of the declared secret sources to read the secrets of telemetry targets,

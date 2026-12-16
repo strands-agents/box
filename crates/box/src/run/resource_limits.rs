@@ -138,7 +138,7 @@ pub(crate) struct Placement {
 }
 
 /// Put this process below `user@<uid>.service` when it starts outside it, as over SSH, by asking
-/// the user's systemd for a delegated scope; leave it where it is otherwise. It runs once, in the
+/// the user's systemd for a scope below `user@<uid>.service`; leave it where it is otherwise. It runs once, in the
 /// trusted process, before anything contained starts, and it trusts only what it reads back from
 /// `/proc/self/cgroup` afterwards, so a box whose placement fails or can't be confirmed refuses.
 pub(crate) async fn place() -> Result<Placement, Unenforceable> {
@@ -279,7 +279,8 @@ impl WorkloadCgroup {
                 0,
                 format!(
                     "it started in `{launched}`, outside `user@{uid}.service`, so the user's \
-                     systemd moved the trusted process into `{scope}`"
+                     systemd moved the trusted process into `{scope}`; the limits and other \
+                     controls of the cgroup it left no longer apply to it"
                 ),
             );
         }
