@@ -34,6 +34,10 @@ struct Pass;
 
 #[async_trait]
 impl EffectPermit for Pass {
+    fn record_opened(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
     async fn record_outcome(self: Box<Self>, _outcome: EffectOutcome) -> io::Result<()> {
         Ok(())
     }
@@ -157,7 +161,45 @@ fn a_hash_guard_keeps_the_declared_tool() {
     );
 }
 
-/// The `command -v` guard finds a declared tool and prints nothing, because its `>/dev/null` holds.
+/// Run `command` in a Shell that declares `rg` as `file` and writes fd 1 and fd 2 through channel
+/// writers, as Box's Program does, and return its status with everything each stream received.
+fn run_on_writers(file: &Path, command: &str) -> (i32, String, String) {
+    use strands_shell::os::{STDERR, STDOUT};
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    runtime.block_on(local.run_until(async {
+        let mut shell = support::builder()
+            .effect_interceptor(Arc::new(Recorder(Arc::default())))
+            .host_spawner(spawner())
+            .programs(Arc::new(BTreeMap::from([(
+                "rg".to_string(),
+                file.to_path_buf(),
+            )])))
+            .build()
+            .unwrap();
+        let (stdout_tx, mut stdout_rx) = tokio::sync::mpsc::channel(64);
+        let (stderr_tx, mut stderr_rx) = tokio::sync::mpsc::channel(64);
+        shell.proc.set_channel_writer(STDOUT, stdout_tx);
+        shell.proc.set_channel_writer(STDERR, stderr_tx);
+        let out = shell.run(command).await;
+        drop(shell);
+        let mut stdout = out.stdout;
+        while let Some(chunk) = stdout_rx.recv().await {
+            stdout.push_str(std::str::from_utf8(&chunk).expect("UTF-8 stdout"));
+        }
+        let mut stderr = out.stderr;
+        while let Some(chunk) = stderr_rx.recv().await {
+            stderr.push_str(std::str::from_utf8(&chunk).expect("UTF-8 stderr"));
+        }
+        (out.status, stdout, stderr)
+    }))
+}
+
+/// The `command -v` guard finds a declared tool and prints nothing, because its `>/dev/null` holds
+/// both when the Shell captures output and when it writes through channel writers as Box does.
 #[test]
 fn a_silenced_command_v_guard_finds_a_declared_tool() {
     let dir = tempfile::tempdir().expect("dir");
@@ -166,6 +208,9 @@ fn a_silenced_command_v_guard_finds_a_declared_tool() {
     let (out, _) = run(&file, &[guard]).remove(0);
     assert_eq!(out.status, 0, "{}", out.stderr);
     assert_eq!((out.stdout.as_str(), out.stderr.as_str()), ("HAVE\n", ""));
+    let (status, stdout, stderr) = run_on_writers(&file, guard);
+    assert_eq!(status, 0, "{stderr}");
+    assert_eq!((stdout.as_str(), stderr.as_str()), ("HAVE\n", ""));
 }
 
 /// A declared name runs its file ahead of a file of that name on the Shell's `PATH`, and the Shell

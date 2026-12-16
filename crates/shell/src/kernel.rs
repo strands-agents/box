@@ -650,6 +650,17 @@ impl Kernel for ShellKernel {
             .await?;
         let canonical = async {
             let _generation = self.guard(&resolved).await?;
+            // A host folder canonicalizes to its resolved spelling, which already follows each
+            // host symlink below the mount. A host file still fails here: the Shell reads the
+            // `#!` line of a program it can canonicalize and runs that interpreter in place of
+            // the `shell:spawn` of the file.
+            let mounts = &self.backend.mounts;
+            if mounts.serves(&resolved.path)
+                && let Some((host_path, _)) = mounts.resolve_host(&resolved.path)
+                && host::stat(&host_path, Follow::Yes).is_dir
+            {
+                return Ok(PathBuf::from(&resolved.path));
+            }
             self.backend.memory.canonicalize(proc, &resolved.path).await
         }
         .await;

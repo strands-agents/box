@@ -2826,6 +2826,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "md-5"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69b6441f590336821bb897fb28fc622898ccceb1d6cea3fde5ea86b090c4de98"
+dependencies = [
+ "cfg-if",
+ "digest 0.11.3",
+]
+
+[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4743,6 +4753,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
+name = "similar"
+version = "3.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2bfe70f49889649adf3570fc2c89c7c8a858f05539d5b5befe3707c66483f24e"
+dependencies = [
+ "bstr",
+]
+
+[[package]]
 name = "siphasher"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5111,25 +5130,32 @@ dependencies = [
 [[package]]
 name = "strands-shell"
 version = "0.0.0"
-source = "git+https://github.com/strands-agents/shell?rev=80cc57d5ae3160c0e1c3f26193f9e6719cafc63d#80cc57d5ae3160c0e1c3f26193f9e6719cafc63d"
+source = "git+https://github.com/strands-agents/shell?rev=a6e7a9b269fd1d64645ec85fb98e22d27e8c4cfb#a6e7a9b269fd1d64645ec85fb98e22d27e8c4cfb"
 dependencies = [
+ "aho-corasick",
  "async-trait",
  "base64 0.23.1",
  "bytes",
+ "digest 0.11.3",
  "inventory",
  "jaq-core",
  "jaq-json",
  "jaq-std",
  "lexopt",
  "libc",
+ "md-5",
  "mlua",
+ "percent-encoding",
  "regex",
  "reqwest",
  "serde",
  "serde_json",
+ "sha2 0.11.0",
+ "similar",
  "strands-shell-macros",
  "tokio",
  "toml",
+ "unicode-width 0.2.2",
  "url",
  "wasi 0.14.7+wasi-0.2.4",
 ]
@@ -5137,7 +5163,7 @@ dependencies = [
 [[package]]
 name = "strands-shell-macros"
 version = "0.1.0"
-source = "git+https://github.com/strands-agents/shell?rev=80cc57d5ae3160c0e1c3f26193f9e6719cafc63d#80cc57d5ae3160c0e1c3f26193f9e6719cafc63d"
+source = "git+https://github.com/strands-agents/shell?rev=a6e7a9b269fd1d64645ec85fb98e22d27e8c4cfb#a6e7a9b269fd1d64645ec85fb98e22d27e8c4cfb"
 dependencies = [
  "proc-macro2",
  "quote",

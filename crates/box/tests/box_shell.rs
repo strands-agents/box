@@ -2543,21 +2543,21 @@ fn the_project_is_readable_at_its_real_path_through_an_interpreter() {
 
 /// A policy permitting every program the Shell implements, and exactly one host binary.
 ///
-/// `hostname` rather than `git`: this suite must not depend on a developer tool being installed.
-/// `hostname` ships with macOS and every supported Linux, and the Shell does not implement it —
+/// `getconf` rather than `git`: this suite must not depend on a developer tool being installed.
+/// `getconf` ships with macOS and every supported Linux, and the Shell does not implement it —
 /// so it is a real host binary on every host this runs on.
 const ONE_BINARY_POLICY: &str = r#"
 permit(principal, action == Box::Action::"shell:exec", resource);
 permit(principal, action == Box::Action::"shell:spawn", resource)
-when { context.input.program == "hostname" };
+when { context.input.program == "getconf" };
 permit(principal, action == Box::Action::"fs:read", resource);
 "#;
 
-/// `hostname` as a declared tool with no filesystem of its own: it prints and reaches nothing.
+/// `getconf` as a declared tool with no filesystem of its own: it prints and reaches nothing.
 ///
 /// Declared under every policy below, so the pairs differ in one *rule* and nothing else: a tool
 /// the configuration names still runs only where `shell:spawn` permits it.
-const HOSTNAME_TOOL: &str = "[tool.hostname]\ncommand = [\"hostname\"]\n";
+const GETCONF_TOOL: &str = "[tool.getconf]\ncommand = [\"getconf\"]\n";
 
 /// `dd` as a declared tool holding the project read-write; `write` no longer implies `read`.
 const DD_TOOL: &str = "[tool.dd]\ncommand = [\"dd\"]\n[tool.dd.filesystem]\n\
@@ -2772,9 +2772,9 @@ fn a_permitted_host_binary_runs_and_its_output_returns() {
     if !fixture::namespace_launcher_is_usable() {
         return;
     }
-    let box_ = Request::with_config("spawn-permitted", ONE_BINARY_POLICY, HOSTNAME_TOOL).expect();
+    let box_ = Request::with_config("spawn-permitted", ONE_BINARY_POLICY, GETCONF_TOOL).expect();
 
-    let output = box_.bash(r#"zsh -lc "hostname""#);
+    let output = box_.bash(r#"zsh -lc "getconf ARG_MAX""#);
 
     assert!(
         !stdout(&output).trim().is_empty(),
@@ -2899,9 +2899,9 @@ fn a_host_binary_without_a_spawn_permit_is_denied() {
     if !fixture::namespace_launcher_is_usable() {
         return;
     }
-    let box_ = Request::with_config("spawn-denied", NO_BINARY_POLICY, HOSTNAME_TOOL).expect();
+    let box_ = Request::with_config("spawn-denied", NO_BINARY_POLICY, GETCONF_TOOL).expect();
 
-    let output = box_.bash(r#"zsh -lc "hostname && printf SPAWN_RAN""#);
+    let output = box_.bash(r#"zsh -lc "getconf ARG_MAX && printf SPAWN_RAN""#);
 
     assert!(
         !stdout(&output).contains("SPAWN_RAN"),
@@ -2925,7 +2925,7 @@ fn an_unconditional_run_permit_does_not_grant_a_host_binary() {
     if !fixture::namespace_launcher_is_usable() {
         return;
     }
-    let box_ = Request::with_config("spawn-not-run", NO_BINARY_POLICY, HOSTNAME_TOOL).expect();
+    let box_ = Request::with_config("spawn-not-run", NO_BINARY_POLICY, GETCONF_TOOL).expect();
 
     // The control: a program the Shell *does* implement is permitted by the same rule.
     let permitted = box_.bash(r#"zsh -lc "printf RUN_PERMITTED""#);
@@ -2936,7 +2936,7 @@ fn an_unconditional_run_permit_does_not_grant_a_host_binary() {
     );
 
     // The property: the same permit does not reach a host binary.
-    let refused = box_.bash(r#"zsh -lc "hostname""#);
+    let refused = box_.bash(r#"zsh -lc "getconf ARG_MAX""#);
     assert!(
         !refused.status.success(),
         "an unconditional shell:exec permit must not grant a host binary: {refused:?}"
@@ -2953,7 +2953,7 @@ fn a_program_that_exists_nowhere_is_not_found_rather_than_denied() {
     if !fixture::namespace_launcher_is_usable() {
         return;
     }
-    let box_ = Request::with_config("spawn-absent", ONE_BINARY_POLICY, HOSTNAME_TOOL).expect();
+    let box_ = Request::with_config("spawn-absent", ONE_BINARY_POLICY, GETCONF_TOOL).expect();
 
     let output = box_.bash(r#"zsh -lc "definitely-not-a-real-program-xyz""#);
 

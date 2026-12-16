@@ -14,7 +14,7 @@ diagnostics = { package = "strands-box-diagnostics", path = "../diagnostics" }
 async-trait = "0.1"
 bytes = "1"
 libc = "0.2"
-strands-shell = { git = "https://github.com/strands-agents/shell", rev = "80cc57d5ae3160c0e1c3f26193f9e6719cafc63d", default-features = false }
+strands-shell = { git = "https://github.com/strands-agents/shell", rev = "a6e7a9b269fd1d64645ec85fb98e22d27e8c4cfb", default-features = false }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync"] }
 # The parsed host the SSRF floor reads, as an HTTP client parses it.
 url = "2"

@@ -400,6 +400,30 @@ const DECLARED_SECRET: &str = "sk_live_declared_realsecret_9b3d";
 /// The workload variable that holds the placeholder of a declared secret, which no test sets.
 const DECLARED_VARIABLE: &str = "STRANDS_BOX_E2E_DECLARED_TOKEN";
 
+/// The host's `stat`, linked under a name the Shell does not implement, since the Shell runs its
+/// own `stat` ahead of a `[tool.stat]`.
+struct HostStat {
+    directory: tempfile::TempDir,
+}
+
+impl HostStat {
+    fn new() -> Self {
+        let directory = fixture::short_temporary_home();
+        std::os::unix::fs::symlink("/usr/bin/stat", directory.path().join("host-stat"))
+            .expect("link the host's stat");
+        Self { directory }
+    }
+
+    /// The `[tool]` table that runs it as `host-stat`, followed by `extra` inside that table.
+    fn tool(&self, extra: &str) -> String {
+        let command = self.directory.path().join("host-stat");
+        format!(
+            "[tool.host-stat]\ncommand = [{:?}]\n{extra}",
+            command.display().to_string()
+        )
+    }
+}
+
 /// A stand-in for a vault program, which appends its arguments to `runs` each time it starts.
 struct StandInProgram {
     directory: tempfile::TempDir,
@@ -994,7 +1018,7 @@ fn a_tool_cannot_see_a_path_of_a_secret_source_and_policy_decides_the_shell() {
     const POLICY: &str = r#"
 permit(principal, action == Box::Action::"shell:exec", resource);
 permit(principal, action == Box::Action::"shell:spawn", resource)
-when { context.input.program == "stat" };
+when { context.input.program == "host-stat" };
 permit(principal, action in [Box::Action::"fs:read", Box::Action::"fs:write"], resource);
 forbid(principal, action in [Box::Action::"fs:read", Box::Action::"fs:write"], resource)
 when { context.input.path == "~/.aws" || context.input.path like "~/.aws/*" };
@@ -1010,16 +1034,17 @@ when { context.input.path == "~/.aws" || context.input.path like "~/.aws/*" };
     // file of the vault. On Linux a tool sees no file under the home without a grant, so it has
     // one for the ordinary file, and the tool half shows only that no grant reaches the vault:
     // `a_tool_reads_an_empty_file_in_place_of_a_protected_file` pins what the sandbox covers.
-    let tool = if cfg!(target_os = "linux") {
-        "[tool.stat]\ncommand = [\"stat\"]\n[tool.stat.filesystem]\nread_file = [\"~/notes.txt\"]\n"
+    let stat = HostStat::new();
+    let tool = stat.tool(if cfg!(target_os = "linux") {
+        "[tool.host-stat.filesystem]\nread_file = [\"~/notes.txt\"]\n"
     } else {
-        "[tool.stat]\ncommand = [\"stat\"]\n"
-    };
+        ""
+    });
     let program = StandInProgram::new(&format!("printf '%s\\n' {DECLARED_SECRET}"));
     let request = with_vault(
         "protected-tool",
         POLICY,
-        &protecting_sources(&program.path(), tool),
+        &protecting_sources(&program.path(), &tool),
     );
     let home = request
         .operator_home()
@@ -1038,8 +1063,8 @@ when { context.input.path == "~/.aws" || context.input.path like "~/.aws/*" };
 
     let vault = size.replace("plain", "vault");
     let output = box_.bash(&format!(
-        "zsh -lc 'stat {size} \"{plain}\"'; echo \"plain_rc=$?\"\n\
-         zsh -lc 'stat {vault} \"{settings}\"'; echo \"vault_rc=$?\"\n\
+        "zsh -lc 'host-stat {size} \"{plain}\"'; echo \"plain_rc=$?\"\n\
+         zsh -lc 'host-stat {vault} \"{settings}\"'; echo \"vault_rc=$?\"\n\
          zsh -lc 'printf changed > \"{plain}\"'; echo \"plain_write_rc=$?\"\n\
          zsh -lc 'printf changed > \"{settings}\"'; echo \"vault_write_rc=$?\"\n\
          zsh -lc 'printf changed > \"{forbidden}\"'; echo \"forbidden_write_rc=$?\"\n",
@@ -1092,7 +1117,7 @@ fn a_tool_reads_an_empty_file_in_place_of_a_protected_file() {
     const POLICY: &str = r#"
 permit(principal, action == Box::Action::"shell:exec", resource);
 permit(principal, action == Box::Action::"shell:spawn", resource)
-when { context.input.program == "stat" };
+when { context.input.program == "host-stat" };
 "#;
     let size = |path: &str| {
         std::fs::symlink_metadata(path)
@@ -1106,20 +1131,21 @@ when { context.input.program == "stat" };
     };
     let program = StandInProgram::new(&format!("printf '%s\\n' {DECLARED_SECRET}"));
     let route = declared_route("api.example.test", "op://Personal/GitHub/token");
+    let stat = HostStat::new();
     // The `deny` key comes first, so that it is a key of the `[secret-source.op]` table.
     let box_ = with_vault(
         "protected-cell",
         POLICY,
         &declared_source(
             &program.path(),
-            &format!("deny = [{PROTECTED:?}]\n{route}[tool.stat]\ncommand = [\"stat\"]\n"),
+            &format!("deny = [{PROTECTED:?}]\n{route}{}", stat.tool("")),
         ),
     )
     .expect();
 
     let output = box_.bash(&format!(
-        "zsh -lc 'stat -c control=%s {CONTROL}'; echo \"control_rc=$?\"\n\
-         zsh -lc 'stat -c vault=%s {PROTECTED}'; echo \"vault_rc=$?\"\n"
+        "zsh -lc 'host-stat -c control=%s {CONTROL}'; echo \"control_rc=$?\"\n\
+         zsh -lc 'host-stat -c vault=%s {PROTECTED}'; echo \"vault_rc=$?\"\n"
     ));
     let seen = String::from_utf8_lossy(&output.stdout).into_owned();
     let printed = |line: &str| seen.lines().any(|printed| printed == line);
