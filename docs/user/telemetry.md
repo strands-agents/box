@@ -362,7 +362,8 @@ The first run of a box directory installs the policy in the history before it op
 
 A `secret_fetched` record states one read of a secret through a
 [declared secret source](config.md#secret-sourcescheme), when the box starts. The subject is the
-entry that names the secret, such as `[egress.github] secret.ref`. The detail names the source, its
+entry that names the secret, such as `[egress.github] secret.ref`, or
+`[egress.datadog] credential.app_key.ref` for one credential of a route with several. The detail names the source, its
 program, and the reference with its name removed: ``source `op`, program /opt/homebrew/bin/op,
 reference op://[REDACTED]``. The outcome is `refused` when the program returned no secret. The
 reason then says only that, because the program's own words go to stderr alone. Box reads the

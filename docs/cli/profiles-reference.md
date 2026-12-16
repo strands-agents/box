@@ -339,7 +339,7 @@ command = [
 ```
 
 The first element of a `command` is the program, and it takes no `when`. Use an input such as
-`${{ inputs.team.program }}` to choose the program. A route's `secret` takes no `when` either. A
+`${{ inputs.team.program }}` to choose the program. A route's `secret` and `credential` take no `when` either. A
 placeholder in `when` that gives anything other than `true` or `false` is an error.
 
 `box` applies `when` after the merge, so a table that drops out takes with it what every pack and
@@ -400,6 +400,8 @@ secret.ref = "env://GITHUB_TOKEN"
 | `secret.header` | The request header that carries the credential, such as `x-api-key`. The default is `Authorization`. |
 | `secret.prefix` | The text before the credential in the header, such as `"token "` for `gh`. The default is `Bearer ` on `Authorization`, and nothing on another header. |
 | `secret.phantom_prefix` | The start of the placeholder key, such as `sk-ant-`, for an agent that checks the format of its key. The default is `strands_box_`. |
+| `secret.env` | The variable that holds the placeholder, or a list of variables that all hold it, such as `["GITHUB_TOKEN", "GH_TOKEN"]`. With an `env://` reference, the list names that variable too. |
+| `credential.<id>` | One of several credentials on the route, each a table with the keys of `secret`, such as `credential.app_key.ref` and `credential.app_key.header`. A route holds `secret` or `credential`, not both. Box's [Several credentials on one route](../user/egress.md#several-credentials-on-one-route) has the rules. |
 
 For the other `secret` keys and `[[egress.<name>.backends]]`, see Box's
 [`[egress.<name>]` reference](../user/config.md#egressname).
@@ -426,8 +428,9 @@ destinations = ["oidc.us-east-1.amazonaws.com"]
   storage, where every program in the box can read it.
 
 A route with any other key is a route with a credential, so a typo such as `secrets.ref` stops the
-run instead of opening the hosts. For the same reason, a route's `secret` takes no `when`: to use a
-credential on one system only, write two routes, each with its own `when`. Your profile can replace
+run instead of opening the hosts. For the same reason, a route's `secret` takes no `when`, and
+neither does its `credential` table or one credential in it: to use a credential on one system only,
+write two routes, each with its own `when`. Your profile can replace
 a pack's `destinations`, or add `secret.ref` to give a route a credential.
 
 ## Project access

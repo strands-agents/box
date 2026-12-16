@@ -1994,7 +1994,8 @@ fn check_programs(table: &toml::Table) -> Result<(), String> {
     }
 }
 
-/// Refuse a `when` on the `secret` of an `[egress.<name>]` route.
+/// Refuse a `when` on the `secret`, the credential table, or a `credential.<id>` of an
+/// `[egress.<name>]` route.
 fn check_secrets(table: &toml::Table) -> Result<(), String> {
     let routes = table
         .get("egress")
@@ -2012,6 +2013,23 @@ fn check_secrets(table: &toml::Table) -> Result<(), String> {
                 "`[egress.{name}] secret` takes no `when`, because the route without it opens \
                  its hosts with no credential"
             ));
+        }
+        let table = route.get("credential");
+        if table.is_some_and(|table| table.get("when").is_some()) {
+            return Err(format!(
+                "`[egress.{name}] credential` takes no `when`, because the route without it opens \
+                 its hosts with no credential; a credential's id is not `when` either, which a \
+                 profile reads as a condition"
+            ));
+        }
+        let credentials = table.and_then(toml::Value::as_table).into_iter().flatten();
+        for (id, credential) in credentials {
+            if credential.get("when").is_some() {
+                return Err(format!(
+                    "`[egress.{name}] credential.{id}` takes no `when`, because the route \
+                     without it sends its request with one credential fewer"
+                ));
+            }
         }
     }
     Ok(())
@@ -3336,28 +3354,36 @@ fn refuse_route_merge(
             ));
         }
         owners.routes.insert(name.clone(), pack.to_string());
-        let variable = unwrapped(route)
-            .get("secret")
-            .map(unwrapped)
-            .and_then(|secret| secret.get("ref"))
-            .map(unwrapped)
-            .and_then(toml::Value::as_str)
-            .and_then(|reference| reference.strip_prefix("env://"));
-        let Some(variable) = variable else {
-            continue;
-        };
-        match owners.variables.get(variable) {
-            Some((first, route)) if first != pack => {
-                return Err(format!(
-                    "`[egress.{name}]` in {pack} reads env://{variable}, which `[egress.{route}]` \
+        let route_table = unwrapped(route);
+        let credentials = route_table.get("secret").into_iter().chain(
+            route_table
+                .get("credential")
+                .map(unwrapped)
+                .and_then(toml::Value::as_table)
+                .into_iter()
+                .flat_map(toml::Table::values),
+        );
+        let variables = credentials.filter_map(|credential| {
+            unwrapped(credential)
+                .get("ref")
+                .map(unwrapped)
+                .and_then(toml::Value::as_str)
+                .and_then(|reference| reference.strip_prefix("env://"))
+        });
+        for variable in variables {
+            match owners.variables.get(variable) {
+                Some((first, route)) if first != pack => {
+                    return Err(format!(
+                        "`[egress.{name}]` in {pack} reads env://{variable}, which `[egress.{route}]` \
                      in {first} reads, and two packs cannot read one key"
-                ));
-            }
-            Some(_) => {}
-            None => {
-                owners
-                    .variables
-                    .insert(variable.to_string(), (pack.to_string(), name.clone()));
+                    ));
+                }
+                Some(_) => {}
+                None => {
+                    owners
+                        .variables
+                        .insert(variable.to_string(), (pack.to_string(), name.clone()));
+                }
             }
         }
     }

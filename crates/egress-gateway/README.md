@@ -119,7 +119,10 @@ list of its own. A metadata or link-local address is refused by a policy `forbid
 
 ## Credential Mutators
 
-`CapabilitySet::new` takes one `CredentialCapability` per destination pattern.
+`CapabilitySet::new` takes one `CredentialCapability` per credential. Several capabilities on one
+destination pattern are one route's credentials: each attaches its own, and a signing credential
+signs last, over the request the others edited. `validate` refuses one vault registered twice on
+one pattern, and attachments from overlapping patterns still collide and fail closed.
 A capability returns either its mutations — empty when it does not apply to the
 exchange — or a fault on a credential integrity failure such as a phantom
 mismatch, an ambiguous binding, or a signer error. It cannot authorize.

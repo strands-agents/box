@@ -585,6 +585,12 @@ impl Vault {
         CAPTURED_WARNINGS.with(|warnings| warnings.borrow_mut().push(line.trim_end().to_string()));
     }
 
+    /// Whether this vault signs a request to `destination` rather than swapping a placeholder.
+    #[must_use]
+    pub fn signs(&self, destination: &Destination<'_>) -> bool {
+        Self::first_match(&self.signed_aws, destination).is_some()
+    }
+
     /// Return request edits, refusing rotating credentials that require [`Self::attach_with_redactor`].
     pub fn attach_for(&self, req: Outbound<'_>) -> Result<Option<Attachment>> {
         Ok(self.attach(req, false)?.map(|(attachment, _)| attachment))

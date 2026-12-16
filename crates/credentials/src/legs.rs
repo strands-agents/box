@@ -34,7 +34,8 @@ const STRIP_SIGNING_HEADERS: &[&str] = &[
 ];
 
 impl Vault {
-    /// Check the phantom on `req` per the binding's mode, then produce the strip + attach-real edits.
+    /// Check the phantom on `req` per the binding's mode, then produce the strip + attach-real edits,
+    /// which are empty when an `Optional` binding's request carries no placeholder.
     pub(crate) fn swap_phantom(
         &self,
         binding: &OpaqueBinding,
@@ -43,7 +44,8 @@ impl Vault {
     ) -> Result<(Attachment, Option<crate::ResponseRedactor>)> {
         // Read the phantom the harness placed, wherever it placed it. A `Strict` route fails closed
         // on an absent or mismatched placeholder; an `Advisory` route warns and attaches anyway,
-        // for a workload the box cannot seed the placeholder into.
+        // for a workload the box cannot seed the placeholder into; an `Optional` route attaches
+        // nothing to a request without the placeholder, and fails closed on a mismatch.
         let observed = observe_phantom(req, binding.harness());
         let matches = observed
             .as_deref()
@@ -58,6 +60,9 @@ impl Vault {
                 "an unrecognised placeholder token"
             };
             match binding.phantom_check() {
+                PhantomCheck::Optional if observed.is_none() => {
+                    return Ok((Attachment::new(), None));
+                }
                 PhantomCheck::Strict if observed.is_none() => {
                     return Err(CredentialError::UnsupportedInjectType(
                         "no phantom token found at the harness credential location; refusing to \
@@ -65,7 +70,7 @@ impl Vault {
                             .to_string(),
                     ));
                 }
-                PhantomCheck::Strict => {
+                PhantomCheck::Strict | PhantomCheck::Optional => {
                     return Err(CredentialError::UnsupportedInjectType(
                         "observed phantom token does not match the destination's bound credential; \
                          refusing to attach a secret against an unrecognised placeholder"

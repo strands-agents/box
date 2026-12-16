@@ -691,6 +691,62 @@ fn an_advisory_route_injects_without_a_placeholder_but_stays_bound() {
     clear_var("E2E_ADVISORY_TOKEN");
 }
 
+/// An optional route attaches nothing to a request without its placeholder, refuses a foreign
+/// placeholder, and swaps its own placeholder like a strict route.
+#[test]
+fn an_optional_route_skips_an_absent_placeholder_and_refuses_a_foreign_one() {
+    set_var("E2E_OPTIONAL_TOKEN", "optional_real_secret");
+
+    let opened = Vault::open(
+        VaultConfig::new(Backend::local(), "tenant-a").route(
+            RouteSpec::opaque(
+                DestinationPattern::parse("api.optional.example").unwrap(),
+                Locator::parse_uri("env://E2E_OPTIONAL_TOKEN").unwrap(),
+                header("Bearer {}"),
+            )
+            .phantom_check(PhantomCheck::Optional),
+        ),
+    )
+    .unwrap();
+    let phantom = opened.phantoms()[0].token().to_string();
+    let store = opened.into_vault();
+    let request = |headers| {
+        bearer_request(
+            dest("api.optional.example", 443, "/"),
+            headers,
+            "https://api.optional.example/",
+        )
+    };
+
+    let empty: Vec<(String, String)> = Vec::new();
+    let skipped = store
+        .attach_for(request(&empty))
+        .expect("an absent placeholder is no failure on an optional route")
+        .expect("the optional route governs the destination");
+    assert!(
+        skipped.set_headers().next().is_none()
+            && skipped.strip_headers().next().is_none()
+            && skipped.set_query().next().is_none(),
+        "an optional route attaches nothing to a request without its placeholder"
+    );
+
+    let foreign = bearer_headers(
+        "strands_box_0000000000000000000000000000000000000000000000000000000000000000",
+    );
+    assert!(
+        store.attach_for(request(&foreign)).is_err(),
+        "an optional route refuses a placeholder that is not its own"
+    );
+
+    let own = bearer_headers(&phantom);
+    assert_eq!(
+        attached_authorization(&store, request(&own)),
+        "Bearer optional_real_secret"
+    );
+
+    clear_var("E2E_OPTIONAL_TOKEN");
+}
+
 /// Two bindings matching one destination fail closed rather than the vault guessing which secret
 /// to attach to the host.
 #[test]

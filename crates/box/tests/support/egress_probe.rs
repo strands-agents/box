@@ -21,6 +21,7 @@
 //! handshake, which is also what proves the box's CA reaches the workload.
 //!
 //! Usage: `box-egress-probe <url> <phantom-env-var> [-- <command> <args…>]`, or
+//! `box-egress-probe headers <url> [<header>=<env-var> | <header>:<literal>]…`, or
 //! `box-egress-probe protect-authority <config> <policy> <replacement> <alias>`, or
 //! `box-egress-probe move-authority-parent <source> <destination> <relative-authority>`, or
 //! `box-egress-probe broker-move-authority-parent <alias> <source> <destination> <moved-config>`.
@@ -50,6 +51,10 @@ fn main() {
     let mut arguments: Vec<String> = env::args().skip(1).collect();
     if arguments.first().map(String::as_str) == Some("trace-requests") {
         trace_requests(&arguments[1..]);
+        return;
+    }
+    if arguments.first().map(String::as_str) == Some("headers") {
+        headers(&arguments[1..]);
         return;
     }
     if arguments.first().map(String::as_str) == Some("http-response") {
@@ -418,8 +423,57 @@ fn report_status(name: &str, result: std::io::Result<std::process::ExitStatus>) 
     );
 }
 
+/// One request whose headers each name the variable that holds their value (`name=VARIABLE`) or a
+/// literal value (`name:value`), so a test can send several placeholders, a wrong one, or none.
+fn headers(arguments: &[String]) {
+    let Some((url, specs)) = arguments.split_first() else {
+        fail("usage: box-egress-probe headers <url> [<header>=<env-var> | <header>:<literal>]…");
+    };
+    let headers: Vec<(String, String)> = specs
+        .iter()
+        .map(|spec| match spec.find(['=', ':']) {
+            Some(at) if spec.as_bytes()[at] == b'=' => match env::var(&spec[at + 1..]) {
+                Ok(value) => (spec[..at].to_string(), value),
+                Err(_) => fail(&format!(
+                    "{} is not set in the workload environment",
+                    &spec[at + 1..]
+                )),
+            },
+            Some(at) => (spec[..at].to_string(), spec[at + 1..].to_string()),
+            None => fail(&format!("cannot parse header {spec:?}")),
+        })
+        .collect();
+    let proxy = env::var("HTTPS_PROXY").unwrap_or_else(|_| fail("HTTPS_PROXY is not set"));
+    let proxy = proxy
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_string();
+    let Some((authority, path)) = split_url(url) else {
+        fail(&format!("cannot parse url {url:?}"));
+    };
+    match send(&proxy, &authority, &path, &headers) {
+        Ok(status) => println!("status={status}"),
+        Err(reason) => fail(&reason),
+    }
+}
+
 /// CONNECT through the proxy, complete TLS, send one request, and read its status.
 fn request(proxy: &str, authority: &str, path: &str, token: &str) -> Result<u16, String> {
+    send(
+        proxy,
+        authority,
+        path,
+        &[("Authorization".to_string(), format!("Bearer {token}"))],
+    )
+}
+
+/// One GET through the proxy carrying `headers`, answering with the status it gets back.
+fn send(
+    proxy: &str,
+    authority: &str,
+    path: &str,
+    headers: &[(String, String)],
+) -> Result<u16, String> {
     let mut stream =
         TcpStream::connect(proxy).map_err(|error| format!("connect to proxy {proxy}: {error}"))?;
 
@@ -443,9 +497,13 @@ fn request(proxy: &str, authority: &str, path: &str, token: &str) -> Result<u16,
         .unwrap_or(authority);
     let mut tls = start_tls(stream, host)?;
 
+    let lines: String = headers
+        .iter()
+        .map(|(name, value)| format!("{name}: {value}\r\n"))
+        .collect();
     tls.write_all(
         format!(
-            "GET {path} HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {token}\r\n\
+            "GET {path} HTTP/1.1\r\nHost: {authority}\r\n{lines}\
              Accept: */*\r\nConnection: close\r\n\r\n"
         )
         .as_bytes(),

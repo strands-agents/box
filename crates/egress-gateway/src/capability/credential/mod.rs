@@ -37,6 +37,17 @@ impl CredentialCapability {
         &self.pattern
     }
 
+    /// Whether this capability signs `req` rather than swapping a placeholder, so it runs after
+    /// every other credential of its destination has attached.
+    pub(super) fn signs(&self, req: &InterceptedRequest) -> bool {
+        self.store.signs(&req.target.as_destination())
+    }
+
+    /// Whether `other` registers this capability's vault on this capability's pattern again.
+    pub(super) fn duplicates(&self, other: &Self) -> bool {
+        self.pattern == other.pattern && Arc::ptr_eq(&self.store, &other.store)
+    }
+
     /// The request edits, retaining a redactor for any rotating credential attached.
     pub(super) fn on_request(
         &self,
@@ -190,6 +201,15 @@ impl CredentialCapability {
         }
         Ok(mutations)
     }
+}
+
+/// Whether `mutation` is the `accept-encoding: identity` edit every attachment carries.
+pub(super) fn forces_identity(mutation: &Mutation) -> bool {
+    matches!(
+        mutation,
+        Mutation::SetHeader { name, value }
+            if name.eq_ignore_ascii_case("accept-encoding") && value.as_str() == IDENTITY_ENCODING
+    )
 }
 
 /// The request headers to sign over: every header except `accept-encoding` and `content-length`,
