@@ -2042,7 +2042,13 @@ permit(principal, action == events::Action::"count_events", resource);
         "a datetime fills the datetime member of a nullable datetime"
     );
     assert!(
-        !decide("list_events", "2023-06-01T00:00:00Z").is_allow(),
+        matches!(
+            decide("list_events", "2023-06-01T00:00:00Z"),
+            Decision::Deny {
+                reason: DenyReason::Forbidden,
+                ..
+            }
+        ),
         "a rule on the datetime member is not bypassed by the string member"
     );
     assert!(
@@ -4156,5 +4162,237 @@ when temporal { formerly within 1h ( beta::Action::"verify"::request{ input.path
     assert!(
         !decision.is_allow(),
         "next run: the rule lost its history when alpha listed first ({decision:?})"
+    );
+}
+
+/// The tools of one MCP server whose `since` is a `date-time` and whose `ttl` is a `duration`, each
+/// alone, beside a plain string, and beside `null`.
+fn dated_tools() -> serde_json::Value {
+    let tool = |name: &str, field: &str, ty: serde_json::Value| {
+        json!({
+            "name": name,
+            "inputSchema": {
+                "type": "object",
+                "properties": {field: ty},
+                "required": [field]
+            }
+        })
+    };
+    let datetime = json!({"type": "string", "format": "date-time"});
+    let duration = json!({"type": "string", "format": "duration"});
+    json!({"result": {"tools": [
+        tool("since", "since", datetime.clone()),
+        tool("since_or_text", "since", json!({"anyOf": [datetime.clone(), {"type": "string"}]})),
+        tool("since_or_null", "since", json!({"anyOf": [datetime, {"type": "null"}]})),
+        tool("ttl", "ttl", duration.clone()),
+        tool("ttl_or_text", "ttl", json!({"anyOf": [duration.clone(), {"type": "string"}]})),
+        tool("ttl_or_null", "ttl", json!({"anyOf": [duration, {"type": "null"}]})),
+    ]}})
+}
+
+/// A staged engine with [`dated_tools`] accepted, where each tool forbids a `since` before 2024 or
+/// a `ttl` over one hour, on the argument itself or on its typed union member.
+fn dated_engine(history: &Path) -> PolicyEngine {
+    let authority = staged_engine(
+        r#"
+permit(principal, action == Box::Action::"mcp:call", resource)
+when { context.input.server == "dated" };
+permit(principal, action in [
+    dated::Action::"since", dated::Action::"since_or_text", dated::Action::"since_or_null",
+    dated::Action::"ttl", dated::Action::"ttl_or_text", dated::Action::"ttl_or_null"
+], resource);
+forbid(principal, action == dated::Action::"since", resource)
+when { context.input.since < datetime("2024-01-01") };
+forbid(principal, action == dated::Action::"since_or_text", resource)
+when { context.input.since has typeChoice0 && context.input.since.typeChoice0 < datetime("2024-01-01") };
+forbid(principal, action == dated::Action::"since_or_null", resource)
+when { context.input.since has typeChoice0 && context.input.since.typeChoice0 < datetime("2024-01-01") };
+forbid(principal, action == dated::Action::"ttl", resource)
+when { context.input.ttl > duration("1h") };
+forbid(principal, action == dated::Action::"ttl_or_text", resource)
+when { context.input.ttl has typeChoice0 && context.input.ttl.typeChoice0 > duration("1h") };
+forbid(principal, action == dated::Action::"ttl_or_null", resource)
+when { context.input.ttl has typeChoice0 && context.input.ttl.typeChoice0 > duration("1h") };
+"#,
+        history,
+    );
+    assert_eq!(
+        authority
+            .stage_mcp_schema(
+                "dated",
+                generate_mcp_schema("dated", &dated_tools().to_string())
+                    .expect("the schema generates"),
+            )
+            .expect("the schema stages"),
+        SchemaStage::Accepted {
+            authority_ready: true,
+        }
+    );
+    assert!(
+        authority
+            .finish_mcp_discovery()
+            .expect("discovery completes")
+            .is_empty()
+    );
+    authority
+}
+
+#[test]
+fn a_rule_comparing_a_datetime_or_duration_argument_decides_each_valid_spelling() {
+    let history = tempfile::tempdir().expect("history directory");
+    let authority = dated_engine(&history.path().join("dogwood.redb"));
+    let decide = |tool: &str, field: &str, value: &str| {
+        authority
+            .refine_tool_call(
+                &GovernedBox::assigned("test-box"),
+                &Principal::agent(),
+                "dated",
+                tool,
+                &json!({ field: value }),
+            )
+            .0
+    };
+    let forbidden = |decision: &Decision| {
+        matches!(
+            decision,
+            Decision::Deny {
+                reason: DenyReason::Forbidden,
+                ..
+            }
+        )
+    };
+    let refused = |decision: &Decision| {
+        matches!(
+            decision,
+            Decision::Deny {
+                reason: DenyReason::InternalFault,
+                ..
+            }
+        )
+    };
+
+    let cases = [
+        ("since", "2023-06-01T00:00:00Z", "2025-06-01T00:00:00Z"),
+        (
+            "since",
+            "2023-06-01T00:00:00+00:00",
+            "2025-06-01T00:00:00+00:00",
+        ),
+        (
+            "since",
+            "2023-06-01T00:00:00.123456Z",
+            "2025-06-01T00:00:00.123456Z",
+        ),
+        (
+            "since",
+            "2023-06-01T02:00:00+02:00",
+            "2025-06-01T02:00:00+02:00",
+        ),
+        ("since", "2023-06-01", "2025-06-01"),
+        ("ttl", "PT2H", "PT30M"),
+        ("ttl", "P1D", "PT0.5S"),
+        ("ttl", "P1W", "PT59M59S"),
+        ("ttl", "2h", "30m"),
+    ];
+    for (field, before, after) in cases {
+        for tool in [
+            field,
+            &format!("{field}_or_text"),
+            &format!("{field}_or_null"),
+        ] {
+            assert!(
+                forbidden(&decide(tool, field, before)),
+                "{tool}: the rule on {before} fires"
+            );
+            assert!(
+                decide(tool, field, after).is_allow(),
+                "{tool}: the rule on {after} does not fire"
+            );
+        }
+    }
+
+    for (field, text) in [
+        ("since", "yesterday"),
+        ("since", "2023-06-01T00:00:00"),
+        ("ttl", "an hour"),
+        ("ttl", "P1M"),
+    ] {
+        assert!(
+            refused(&decide(field, field, text)),
+            "{field}: {text} is refused where only the typed value is declared"
+        );
+        assert!(
+            refused(&decide(&format!("{field}_or_null"), field, text)),
+            "{field}_or_null: {text} is refused"
+        );
+        assert!(
+            decide(&format!("{field}_or_text"), field, text).is_allow(),
+            "{field}_or_text: {text} fills only the string member"
+        );
+    }
+
+    // A count past what the duration parser holds is not a duration, and the engine still decides.
+    assert!(
+        decide("ttl_or_text", "ttl", "P99999999999D").is_allow(),
+        "an oversized count fills only the string member"
+    );
+    assert!(
+        forbidden(&decide("ttl_or_text", "ttl", "PT2H")),
+        "the next call is still decided by its rule"
+    );
+}
+
+#[test]
+fn a_typed_argument_is_recorded_in_history_as_its_cedar_value() {
+    let history = tempfile::tempdir().expect("history directory");
+    let path = history.path().join("dogwood.redb");
+    let authority = dated_engine(&path);
+    let _ = authority.refine_tool_call(
+        &GovernedBox::assigned("test-box"),
+        &Principal::agent(),
+        "dated",
+        "since_or_text",
+        &json!({"since": "2025-06-01T00:00:00+00:00"}),
+    );
+    drop(authority);
+
+    let log = DurableLog::open(&path).expect("the durable log opens");
+    let mut recorded = Vec::new();
+    log.scan_from(0, |_, bytes| {
+        if let Record::Event(event) = Record::decode(bytes).expect("the record decodes")
+            && event.field("input", "since").is_some()
+        {
+            recorded.push(event);
+        }
+    })
+    .expect("the log scans");
+    let [event] = recorded.as_slice() else {
+        panic!("one request event is recorded: {recorded:?}");
+    };
+    let text = |text: &str| Value::String(text.to_string());
+    let record = |fields: Vec<(&str, Value)>| {
+        Value::Object(
+            fields
+                .into_iter()
+                .map(|(name, value)| (name.to_string(), value))
+                .collect(),
+        )
+    };
+    assert_eq!(
+        event.field("input", "since"),
+        Some(&record(vec![
+            (
+                "typeChoice0",
+                record(vec![(
+                    "__extn",
+                    record(vec![
+                        ("fn", text("datetime")),
+                        ("arg", text("2025-06-01T00:00:00.000Z")),
+                    ])
+                )])
+            ),
+            ("typeChoice1", text("2025-06-01T00:00:00+00:00")),
+        ])),
+        "the history holds the datetime the rule compared, beside the string member"
     );
 }

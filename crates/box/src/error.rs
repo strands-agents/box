@@ -69,6 +69,7 @@ impl Internal {
                 | TrampolineError::Materialize { .. } => Code::B0107.into(),
                 TrampolineError::UnsupportedPlatform { .. }
                 | TrampolineError::StatusPipe { .. }
+                | TrampolineError::EnvironmentChannel { .. }
                 | TrampolineError::StatusRead { .. }
                 | TrampolineError::SetupIncomplete => Code::B0108.into(),
                 TrampolineError::SetupFailed { stage, .. } => match stage {
@@ -742,6 +743,9 @@ pub(crate) enum TrampolineError {
 
     #[error("create containment setup status pipe: {source}")]
     StatusPipe { source: std::io::Error },
+
+    #[error("create the channel that carries the workload environment: {source}")]
+    EnvironmentChannel { source: std::io::Error },
 
     #[error("read containment setup status: {source}")]
     StatusRead { source: std::io::Error },
