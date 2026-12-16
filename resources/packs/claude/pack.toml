@@ -45,7 +45,7 @@ type = "bool"
 default = true
 
 [inputs.claude.import-settings]
-description = "Copy the display preferences and the permission settings in your ~/.claude/settings.json into the box on the profile's first run."
+description = "Bring the display preferences and the permission settings in your ~/.claude/settings.json into the box, and keep them up to date on each run."
 type = "bool"
 default = true
 
@@ -167,11 +167,14 @@ sync = true
 
 # Your display preferences, Claude Code's behavior variables, your model, and your permission mode
 # and rules. No key that holds a command, a credential, or a folder the box would have to grant.
+# Each run brings in a value you changed, so a deny rule you add later reaches the box; a value
+# that only the box changed stays.
 [[storage.files]]
 source = "${{ home }}/.claude/settings.json"
 target = "config/settings.json"
 kind = "json"
 optional = true
+sync = true
 when = { variable = "inputs.claude.import-settings", equals = "true" }
 keep = [
     ["theme"],
@@ -252,15 +255,17 @@ key = ["args"]
 value = ["-c", ". ${{ script }}"]
 
 # Your finished onboarding, this project's folder trust and turned-off MCP servers, and your
-# interface toggles. Each run adds a value that the box's .claude.json lacks, and never replaces one.
-# The MCP import fills mcpServers. Without the turned-off list, Claude Code in the box shows those
-# servers as on and tries them: a local one fails, and a remote one connects where policy opens its host.
+# interface toggles. Claude Code writes the rest of the box's .claude.json itself. Each run adds a
+# value that the copy lacks and brings in a value you changed; a value that only the box changed
+# stays. The MCP import writes mcpServers. Without the turned-off list, Claude Code in the box shows
+# those servers as on and tries them: a local one fails, and a remote one connects where policy
+# opens its host.
 [[storage.files]]
 source = "${{ home }}/.claude.json"
 target = "config/.claude.json"
 kind = "json"
 optional = true
-fill = true
+sync = true
 when = { variable = "inputs.claude.import-app-state", equals = "true" }
 keep = [
     ["hasCompletedOnboarding"],

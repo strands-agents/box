@@ -102,8 +102,8 @@ The rest of your setup stays outside the box, so Claude Code doesn't see:
 
 Your instructions, skills, and look stay up to date with your Mac on each run, as
 [Limitations](../../../docs/cli/limitations.md#instructions-skills-and-settings-in-the-box)
-explains. Your settings from `settings.json` and `~/.claude.json`, and Claude Code's auto memory,
-come in once: after that, the box keeps its own.
+explains. So do the settings that come from `settings.json` and `~/.claude.json`, one value at a
+time. Claude Code's auto memory comes in once: after that, the box keeps its own.
 
 Claude Code keeps your folder trust and your auto memory under the root of the git repository. So
 both come in when you run `box` at the root of the repository. From a folder inside it, Claude Code
@@ -113,10 +113,12 @@ Every project that runs the profile shares its storage, but Claude Code still ke
 conversations apart by project, so `claude --continue` in one project shows that project's
 sessions.
 
-Your onboarding, trust answer, and toggles work a little differently from the other copies: on
-every run, `box` adds each one that the box's `config/.claude.json` doesn't have yet. It never
-changes one that's there. So a project that already ran in a box gets them on its next run, and
-an answer you give in the box stays.
+For each of those settings, on every run, `box` compares your value with the one it last brought
+in. A value you changed on your Mac, such as a new deny rule, replaces the box's value, and a value
+you removed leaves the box too. A value you changed only in the box, such as a theme or a trust
+answer, stays until you change that value on your Mac. A value the box doesn't have yet comes in,
+so a project that already ran in a box gets them on its next run. The rest of the box's
+`config/settings.json` and `config/.claude.json` is Claude Code's own.
 
 To run Claude Code without your skills, set `claude.import-skills = false` under `[options]` in the
 profile. To run it without your display preferences and permission settings, set
@@ -181,13 +183,11 @@ choice in the project's `disabledMcpServers` list in `~/.claude.json`, and `box`
 each run, so the box starts nothing for a local server in that project, and `box profile show` says it
 is turned off, unless your profile declares the server itself. Your own servers in `config/.claude.json` are shared by every project of the profile,
 so a server you turn off in one project still comes into that file and runs in your other projects.
-With `claude.import-app-state`, `box` also copies the project's list into the box while the box's copy
-has none, so Claude Code in the box shows those servers as off. Once the box's copy has a list, `box` doesn't change it:
-- If you turn off one more server, Claude Code in the box still shows it. A server on your machine
-  then fails to connect. A remote server connects only if your policy lets the agent reach its host,
-  as `@box/open` does.
-- If you turn a server back on, the box declares it again, and Claude Code in the box shows it as off
-  until you turn it on there with `/mcp`.
+With `claude.import-app-state`, `box` also brings the project's list into the box on each run, so
+Claude Code in the box shows those servers as off, as on your Mac. When you turn a server off or
+back on, the next run brings the new list in. A server you turn off or on with `/mcp` in the box
+stays that way there until you change the list on your Mac, but the box still declares only the
+servers your Mac's list leaves on.
 
 `box` doesn't read the project's `.mcp.json`, because the agent can change it in the box. To have
 `box` read one of those servers, add it to your own configuration instead, for example with
@@ -322,10 +322,7 @@ decide which sites WebFetch reaches. Under a policy that permits every host, suc
 takes the check's place.
 
 A Bedrock profile writes that file on its first run even when `~/.claude/settings.json` doesn't
-exist yet. Because the box copies your settings only when it has no copy, settings that you create
-on your machine after that first run don't come into the box. To bring them in, delete
-`agent/config/settings.json` from the storage folder that `box profile show` prints, and the next
-run copies your file again.
+exist yet. Settings that you create on your machine after that run come in on the next one.
 
 With the Anthropic API (`claude.host = "anthropic"`), the box lets Claude Code reach
 `api.anthropic.com`, with an API key or a subscription, so the check stays on. A profile that you
@@ -386,7 +383,7 @@ from decides how to change it in the box:
 | --- | --- |
 | `model` in `~/.claude/settings.json` | Type `/model` in Claude Code in the box and pick another one. The box keeps that choice for later runs. |
 | `ANTHROPIC_MODEL` in your shell | Set `ANTHROPIC_MODEL` in the `[agent.env]` section of `profile.toml`, as below. It replaces the value from your shell on every run, and `/model` doesn't. |
-| `ANTHROPIC_MODEL` in the `env` of `~/.claude/settings.json` | The box copied it once, on the profile's first run. Change it in the box's copy: `agent/config/settings.json` in the storage folder that `box profile show` prints. |
+| `ANTHROPIC_MODEL` in the `env` of `~/.claude/settings.json` | Change it on your machine, and the next run brings it in. A change in the box's copy, `agent/config/settings.json` in the storage folder that `box profile show` prints, stays until you change it on your machine. |
 | Nowhere | Set `ANTHROPIC_MODEL` in the `[agent.env]` section of `profile.toml`, as below. |
 
 Add the section to `profile.toml` if it isn't there:

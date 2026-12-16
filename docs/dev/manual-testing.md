@@ -409,8 +409,8 @@ storage folder, the declared MCP servers, and any omitted automatic declarations
 folder.
 The MCP section contains the selected host entries, including servers with no generated policy.
 For Claude Code, the file also holds the
-onboarding flags, the trust answer for the project, and the interface toggles that the pack's
-`fill` row adds, and no other host setting. Declared local
+onboarding flags, the trust answer and the turned-off server list for the project, and the
+interface toggles that the pack's `.claude.json` row brings in, and no other host setting. Declared local
 entries use the program alias and resolved arguments, without environment fields. Remote
 entries retain their credential variable references. Other entries use the bare filename and
 omit environment fields only when a final stdio declaration matches their command's filename and

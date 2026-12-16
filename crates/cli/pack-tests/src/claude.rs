@@ -198,7 +198,7 @@ fn a_claude_run_copies_the_operators_instructions_and_skills_and_follows_host_ed
         vec![
             ("agent/config/CLAUDE.md", "in sync with the host"),
             ("agent/config/skills", "in sync with the host"),
-            ("agent/config/settings.json", "already in storage"),
+            ("agent/config/settings.json", "in sync with the host"),
         ]
     );
 }
@@ -291,8 +291,61 @@ fn a_claude_run_brings_in_the_display_preferences_the_model_the_permission_setti
     assert_eq!(copied, expected);
 }
 
+/// The live case: a deny rule added to the host's settings after the first run reaches the box,
+/// and a preference that only the box changed stays.
 #[test]
-fn a_claude_run_fills_onboarding_this_projects_trust_and_the_toggles_and_replaces_nothing() {
+fn a_deny_rule_added_on_the_host_after_the_first_run_reaches_the_box_and_a_box_edit_stays() {
+    let host = FakeHost::new();
+    host.profile()
+        .with("claude")
+        .with("bedrock")
+        .create()
+        .expect("a profile")
+        .write(false)
+        .expect("a write");
+    let claude = host.home().join(".claude");
+    std::fs::create_dir_all(&claude).expect("a folder");
+    let settings = |deny: &[&str]| {
+        serde_json::json!({"theme": "light", "permissions": {"deny": deny}}).to_string()
+    };
+    std::fs::write(claude.join("settings.json"), settings(&["Bash(rm:*)"])).expect("settings");
+    host.launcher()
+        .prepare("claude", &host.project(), None)
+        .expect("a launch");
+    let copy = storage_root(&host.home().join(".strands/box"), "claude")
+        .join("agent/config/settings.json");
+    let read = || -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(&copy).expect("read")).expect("JSON")
+    };
+    let mut edited = read();
+    edited["theme"] = "dark".into();
+    std::fs::write(&copy, edited.to_string()).expect("the box's own edit");
+    std::fs::write(
+        claude.join("settings.json"),
+        settings(&["Bash(rm:*)", "Read(./.env)"]),
+    )
+    .expect("a later deny rule");
+    let launch = host
+        .launcher()
+        .prepare("claude", &host.project(), None)
+        .expect("a second launch");
+    assert_eq!(
+        read(),
+        serde_json::json!({
+            "theme": "dark",
+            "permissions": {"deny": ["Bash(rm:*)", "Read(./.env)"]},
+            "skipWebFetchPreflight": true,
+        })
+    );
+    assert_eq!(
+        launch.synced(),
+        ["updated permissions.deny in agent/config/settings.json from ~/.claude/settings.json"]
+    );
+}
+
+#[test]
+fn a_claude_run_brings_in_onboarding_this_projects_trust_and_the_toggles_and_follows_host_changes()
+{
     let host = FakeHost::new();
     host.profile()
         .with("claude")
@@ -352,43 +405,77 @@ fn a_claude_run_fills_onboarding_this_projects_trust_and_the_toggles_and_replace
         "numStartups": 3,
         "copyOnSelect": true,
         "projects": {workspace.clone(): {"hasTrustDialogAccepted": false}},
+        "mcpServers": {"docs": {"url": "https://docs.example.com"}},
     });
     std::fs::write(&copy, saved.to_string()).expect("the box's own state");
     let preview = host
         .launcher()
         .preview("claude", &host.project())
         .expect("a preview");
-    let parts: Vec<_> = preview
-        .parts
+    let status = preview
+        .copies
         .iter()
-        .filter(|(_, target, _)| target == "agent/config/.claude.json")
-        .collect();
-    assert_eq!(parts.len(), 1, "{parts:?}");
-    assert_eq!(parts[0].0, "fills");
-    assert!(parts[0].2.starts_with(&[
-        vec!["hasCompletedOnboarding".to_string()],
-        vec!["lastOnboardingVersion".to_string()]
-    ]));
-    assert!(
-        !parts[0]
-            .2
-            .iter()
-            .any(|path| path.iter().any(|key| key == "oauthAccount"))
-    );
-    host.launcher()
+        .find(|(_, target, _)| target == "agent/config/.claude.json")
+        .map(|(_, _, what)| what.clone())
+        .expect("the app state row");
+    for edited in [
+        "hasCompletedOnboarding",
+        "lastOnboardingVersion",
+        "copyOnSelect",
+        "hasTrustDialogAccepted",
+    ] {
+        assert!(
+            status.contains(edited),
+            "the box's edit of {edited} stays: {status}"
+        );
+    }
+    assert!(!status.contains("oauthAccount"), "{status}");
+    let launch = host
+        .launcher()
         .prepare("claude", &host.project(), None)
         .expect("a second launch");
-    let mut expected = saved.clone();
-    let filled = expected.as_object_mut().expect("an object");
-    filled.insert("lastOnboardingVersion".into(), "2.1.300".into());
-    for (key, value) in toggles.as_object().expect("an object") {
-        filled.entry(key.clone()).or_insert_with(|| value.clone());
-    }
-    filled.insert(
-        "mcpServers".into(),
-        serde_json::json!({"docs": {"url": "https://docs.example.com"}}),
+    assert!(launch.synced().is_empty(), "{:?}", launch.synced());
+    assert_eq!(
+        read(),
+        saved,
+        "with the host unchanged, each box edit stays"
     );
-    assert_eq!(read(), expected);
+
+    app["lastOnboardingVersion"] = "2.1.400".into();
+    app["projects"][workspace.clone()]["disabledMcpServers"] = serde_json::json!(["docs"]);
+    app.as_object_mut()
+        .expect("an object")
+        .remove("copyFullResponse");
+    std::fs::write(host.home().join(".claude.json"), app.to_string()).expect("app state");
+    let launch = host
+        .launcher()
+        .prepare("claude", &host.project(), None)
+        .expect("a third launch");
+    let mut expected = saved.clone();
+    expected["lastOnboardingVersion"] = "2.1.400".into();
+    expected["projects"][workspace.clone()]["disabledMcpServers"] = serde_json::json!(["docs"]);
+    assert_eq!(
+        read(),
+        expected,
+        "each value the host changed comes in, over a box edit too; the rest stays"
+    );
+    let synced = launch.synced().join("\n");
+    assert!(
+        synced.contains(
+            "replaced the box's edit of lastOnboardingVersion in agent/config/.claude.json"
+        ),
+        "{synced}"
+    );
+    assert!(
+        synced.contains(&format!(
+            "updated projects.{workspace:?}.disabledMcpServers in agent/config/.claude.json"
+        )),
+        "{synced}"
+    );
+    assert!(
+        !synced.contains("copyFullResponse"),
+        "a value the box already removed is not removed again: {synced}"
+    );
 }
 
 #[test]
