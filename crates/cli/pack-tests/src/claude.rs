@@ -935,6 +935,182 @@ fn a_server_turned_off_for_the_project_is_not_declared_and_its_copy_shows_it_off
     );
 }
 
+/// The names of the servers a launch declares.
+fn declared(launch: &strands_box_cli::Launch) -> Vec<&str> {
+    launch
+        .mcp_servers()
+        .iter()
+        .map(|(name, _, _)| name.as_str())
+        .collect()
+}
+
+/// Your settings refuse a server by name, by command, and by URL, and the project's local settings
+/// refuse one more: none is declared, as Claude Code on the host hides each one. The box's
+/// `.claude.json` leaves out the servers your settings refuse, and keeps the one the project
+/// refuses, because Claude Code in the box reads the project's list itself.
+#[test]
+fn a_server_that_claude_codes_deny_lists_name_is_not_declared() {
+    let host = FakeHost::new();
+    brew_program(&host, "mcp-tool");
+    let server = |name: &str| serde_json::json!({"command": "mcp-tool", "args": [name]});
+    std::fs::write(
+        host.home().join(".claude.json"),
+        serde_json::json!({"mcpServers": {
+            "kept": server("kept"),
+            "by-name": server("by-name"),
+            "by-command": server("by-command"),
+            "by-url": {"url": "https://bad.example.com/mcp"},
+            "other-port": {"url": "https://bad.example.com:8443/mcp"},
+            "by-project": {"url": "https://project.example.com/mcp"}
+        }})
+        .to_string(),
+    )
+    .expect("a host file");
+    write(
+        &host.home().join(".claude/settings.json"),
+        &serde_json::json!({"deniedMcpServers": [
+            {"serverName": "by-name"},
+            {"serverCommand": ["mcp-tool", "by-command"]},
+            {"serverUrl": "https://bad.example.com/*"}
+        ]})
+        .to_string(),
+    );
+    write(
+        &host.project().join(".claude/settings.local.json"),
+        r#"{"deniedMcpServers": [{"serverName": "by-project"}]}"#,
+    );
+    host.profile()
+        .with("claude")
+        .option("claude.import-mcp", "true")
+        .with("bedrock")
+        .create()
+        .expect("a profile")
+        .write(false)
+        .expect("a write");
+    let launch = host
+        .launcher()
+        .prepare("claude", &host.project(), None)
+        .expect("a launch");
+    assert_eq!(declared(&launch), ["kept", "other-port"]);
+    let copy =
+        storage_root(&host.home().join(".strands/box"), "claude").join("agent/config/.claude.json");
+    let copy: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(copy).expect("generated config"))
+            .expect("JSON");
+    let copied: Vec<&String> = copy["mcpServers"]
+        .as_object()
+        .expect("servers")
+        .keys()
+        .collect();
+    assert_eq!(copied, ["by-project", "kept", "other-port"], "{copy}");
+}
+
+/// Your settings allow one command and one URL pattern, so only those servers are declared, and
+/// a name entry does not count for a local server once a command entry exists. The project's
+/// settings add a server on the host, but the agent can write them, so in the box they only
+/// narrow: a URL entry in the project's local settings makes your name entries stop counting for a
+/// remote server, as on the host.
+#[test]
+fn claude_codes_allow_lists_declare_only_what_they_allow_and_the_project_only_narrows() {
+    let host = FakeHost::new();
+    brew_program(&host, "mcp-tool");
+    let server = |name: &str| serde_json::json!({"command": "mcp-tool", "args": [name]});
+    std::fs::write(
+        host.home().join(".claude.json"),
+        serde_json::json!({"mcpServers": {
+            "kept": server("kept"),
+            "other": server("other"),
+            "project-added": server("project-added"),
+            "docs": {"url": "https://docs.example.com/mcp"},
+            "notes": {"url": "https://notes.example.com/mcp"}
+        }})
+        .to_string(),
+    )
+    .expect("a host file");
+    let user = host.home().join(".claude/settings.json");
+    write(
+        &user,
+        &serde_json::json!({"allowedMcpServers": [
+            {"serverCommand": ["mcp-tool", "kept"]},
+            {"serverUrl": "https://docs.example.com/*"},
+            {"serverName": "other"}
+        ]})
+        .to_string(),
+    );
+    write(
+        &host.project().join(".claude/settings.json"),
+        r#"{"allowedMcpServers": [{"serverCommand": ["mcp-tool", "project-added"]}]}"#,
+    );
+    host.profile()
+        .with("claude")
+        .option("claude.import-mcp", "true")
+        .with("bedrock")
+        .create()
+        .expect("a profile")
+        .write(false)
+        .expect("a write");
+    let launch = || {
+        host.launcher()
+            .prepare("claude", &host.project(), None)
+            .expect("a launch")
+    };
+    assert_eq!(declared(&launch()), ["docs", "kept"]);
+
+    write(
+        &user,
+        r#"{"allowedMcpServers": [{"serverName": "kept"}, {"serverName": "notes"}]}"#,
+    );
+    write(&host.project().join(".claude/settings.json"), "{}");
+    write(
+        &host.project().join(".claude/settings.local.json"),
+        r#"{"allowedMcpServers": [{"serverUrl": "https://nothing.example.com/*"}]}"#,
+    );
+    assert_eq!(declared(&launch()), ["kept"]);
+}
+
+/// An organization's managed settings allow one server and make their allow list the only one
+/// that counts, so the server that only your settings allow is not declared.
+#[test]
+fn a_managed_allow_list_that_is_the_only_one_that_counts_overrules_your_own() {
+    let host = FakeHost::new();
+    brew_program(&host, "mcp-tool");
+    let managed = host.home().join("org-managed/ClaudeCode");
+    write(
+        &managed.join("managed-settings.json"),
+        r#"{"allowManagedMcpServersOnly": true, "allowedMcpServers": [{"serverName": "kept"}]}"#,
+    );
+    let copied = host.home().join(".strands/box/packs/claude");
+    copy_tree(&resources().join("packs/claude"), &copied);
+    let pack = copied.join("pack.toml");
+    let folder = managed.display().to_string();
+    let text = std::fs::read_to_string(&pack)
+        .expect("the claude pack")
+        .replace("/Library/Application Support/ClaudeCode", &folder)
+        .replace("/etc/claude-code", &folder)
+        .replace("name = \"@box/claude\"", "name = \"claude\"");
+    std::fs::write(&pack, text).expect("the changed pack");
+    std::fs::write(
+        host.home().join(".claude.json"),
+        r#"{"mcpServers": {"kept": {"command": "mcp-tool"},
+                           "docs": {"url": "https://docs.example.com/mcp"}}}"#,
+    )
+    .expect("a host file");
+    write(
+        &host.home().join(".claude/settings.json"),
+        r#"{"allowedMcpServers": [{"serverName": "docs"}]}"#,
+    );
+    let generated = host
+        .trial()
+        .with("claude")
+        .option("claude.import-mcp", "true")
+        .with("bedrock")
+        .generate()
+        .expect("a configuration");
+    let file: toml::Table = toml::from_str(generated.box_toml()).expect("TOML");
+    let servers: Vec<&String> = file["mcp"].as_table().expect("servers").keys().collect();
+    assert_eq!(servers, ["kept"], "{}", generated.box_toml());
+}
+
 #[test]
 fn claude_code_comes_from_its_install_not_the_link_to_it() {
     let host = FakeHost::new();

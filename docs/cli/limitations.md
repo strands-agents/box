@@ -292,7 +292,9 @@ Your servers reach the agent in two ways:
 
   A server that isn't declared still comes into the agent's settings as you wrote it, but it gets
   only what your profile already grants, so it may fail. A server you turned off comes in as it does
-  when it is on, and the box starts nothing for it. The line says why, and
+  when it is on, and the box starts nothing for it. A server that your agent's lists keep out
+  doesn't come in when `box` first writes your servers, unless only a file in your project keeps it
+  out. The line says why, and
   [An MCP server has no automatic declaration](troubleshooting.md#an-mcp-server-has-no-automatic-declaration)
   has the fixes. How `box` matches a server and fills in its variables is on the
   [design page](../design/cli/profiles.md#mcp-servers), if you want the details.

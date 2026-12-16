@@ -15,9 +15,9 @@ shows. It always asks the MCP and hooks questions at a terminal, because each on
 first; pass `--option claude.import-mcp=false` or `--option claude.import-hooks=false` to answer
 one ahead of time.
 
-`box` doesn't read Claude Code's managed settings, the files an admin puts in
-`/Library/Application Support/ClaudeCode/`. If your provider is set there, answer the question
-yourself.
+`box` reads Claude Code's managed settings, the files an admin puts in
+`/Library/Application Support/ClaudeCode/`, only for [the MCP server lists](#your-mcp-servers).
+If your provider is set there, answer the question yourself.
 
 ## Sign in with a Claude subscription
 
@@ -189,6 +189,22 @@ has none, so Claude Code in the box shows those servers as off. Once the box's c
 - If you turn a server back on, the box declares it again, and Claude Code in the box shows it as off
   until you turn it on there with `/mcp`.
 
+Claude Code's lists of the MCP servers it refuses (`deniedMcpServers`) and allows
+(`allowedMcpServers`) apply in the box as on your machine. On each run, `box` reads them from your
+organization's `managed-settings.json`, your `~/.claude/settings.json`, and the project's
+`.claude/settings.json` and `.claude/settings.local.json`, and declares no server that Claude Code
+would refuse. `box profile show` names the list that refuses each one. When your organization sets
+`allowManagedMcpServersOnly`, only its allow list counts. When `box` first writes your servers into
+`config/.claude.json`, it leaves out each server that your organization's or your own lists refuse,
+so Claude Code in the box doesn't show it, as on your machine. `box` doesn't change that section
+after that, so a server you refuse later stays in it: Claude Code in the box still shows it, a local
+one fails to connect, and a remote one connects only if your policy lets the agent reach its host.
+To take it out, follow the refresh steps below.
+
+The project's two files can only take servers away in the box, because the agent can change them
+there. On your machine, an allow entry in a project file adds a server to your own allow list; in
+the box it doesn't. Claude Code in the box reads the project's files itself.
+
 `box` doesn't read the project's `.mcp.json`, because the agent can change it in the box. To have
 `box` read one of those servers, add it to your own configuration instead, for example with
 `claude mcp add --scope user`.
@@ -343,6 +359,16 @@ back on, remove
   Bedrock profile WebFetch fails with `Unable to verify if domain ... is safe to fetch`. Add
   `"skipWebFetchPreflight": true` to `agent/config/settings.json` in the storage folder that
   `box profile show` prints.
+- `box` doesn't read the MCP server lists in a file in `managed-settings.d`, in the device's
+  managed preferences, in server-managed settings, or in `--settings`, so it can declare a server
+  that they refuse. Claude Code in the box still applies the first two itself.
+- When the project's settings hold an allow list, Claude Code in the box can hide a server that the
+  box declares: it reads the project's list without yours. An allow entry that names a command
+  (`serverCommand`) never matches in the box, because the box's copy names the server's program
+  without its folder. So your organization's command allow list hides each local server you import.
+- A deny entry that `box` can't read, such as a `serverCommand` or a `serverUrl` with a variable
+  like `${HOME}`, stops `box` from declaring any server, and so does a settings file that isn't
+  valid JSON.
 - A sign-in helper (`headersHelper`) for an MCP server may fail in the box.
 - With the Locked policy (`@box/locked`), Claude Code's Bash tool runs no command, `git` included,
   because it runs setup commands of its own before each one, such as `setopt` and `true`. Its file

@@ -108,6 +108,54 @@ env-var-locations = { command = "references", args = "references", env = "refere
 env-var-syntax = "${NAME}"
 when = { variable = "inputs.claude.import-mcp", equals = "true" }
 
+# The lists of MCP servers Claude Code refuses and allows, from each settings file it reads them
+# from. box declares no server that Claude Code on the host would refuse.
+# - The project's two files only narrow, because the agent can write them. On the host, an allow
+#   entry there adds a server; in the box it does not.
+# - A server that a managed or user list refuses is also left out of the box's .claude.json when box
+#   first writes its servers there, as Claude Code hides it on the host. Claude Code in the box
+#   reads the managed and project files itself, but not the user file.
+# - Not read: a file in managed-settings.d/, the macOS managed preferences, server-managed settings,
+#   and a list in `--settings`. Claude Code in the box still applies the first two itself.
+[[mcp-server-lists]]
+file = "/Library/Application Support/ClaudeCode/managed-settings.json"
+kind = "json"
+deny-key = ["deniedMcpServers"]
+allow-key = ["allowedMcpServers"]
+allow-only-key = ["allowManagedMcpServersOnly"]
+entry-keys = { serverName = "name", serverCommand = "command", serverUrl = "url" }
+when = "macos"
+
+[[mcp-server-lists]]
+file = "/etc/claude-code/managed-settings.json"
+kind = "json"
+deny-key = ["deniedMcpServers"]
+allow-key = ["allowedMcpServers"]
+allow-only-key = ["allowManagedMcpServersOnly"]
+entry-keys = { serverName = "name", serverCommand = "command", serverUrl = "url" }
+when = "linux"
+
+[[mcp-server-lists]]
+file = "${{ home }}/.claude/settings.json"
+kind = "json"
+deny-key = ["deniedMcpServers"]
+allow-key = ["allowedMcpServers"]
+entry-keys = { serverName = "name", serverCommand = "command", serverUrl = "url" }
+
+[[mcp-server-lists]]
+file = "${{ workspace }}/.claude/settings.json"
+kind = "json"
+deny-key = ["deniedMcpServers"]
+allow-key = ["allowedMcpServers"]
+entry-keys = { serverName = "name", serverCommand = "command", serverUrl = "url" }
+
+[[mcp-server-lists]]
+file = "${{ workspace }}/.claude/settings.local.json"
+kind = "json"
+deny-key = ["deniedMcpServers"]
+allow-key = ["allowedMcpServers"]
+entry-keys = { serverName = "name", serverCommand = "command", serverUrl = "url" }
+
 # ~/.strands/box/storage/<profile>/default/agent/, shared by every project the profile runs in. Claude Code
 # keeps its settings here, and its sessions and memory under one projects/ folder for each project.
 [storage]
