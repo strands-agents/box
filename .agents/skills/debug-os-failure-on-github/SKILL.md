@@ -77,4 +77,5 @@ floor does not grant on the runner. Two extra moves apply, and the full method p
   passes locally before you trust its runner failure.
 - Read the kernel's own denial, not the test's timeout: on macOS
   `sudo log show --style syslog --last 3m --predicate 'eventMessage CONTAINS "deny"'`; on Linux
-  `dmesg`, `journalctl`, or an `strace` of the refused syscall.
+  an `strace -f` of the refused syscall, because the kernel log does not record Box's seccomp
+  refusals ([box-runner](../box-runner/SKILL.md#read-the-denials)).
