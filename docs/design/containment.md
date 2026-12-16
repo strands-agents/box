@@ -195,8 +195,8 @@ so it adds no reach (`a_bin_sh_script_runs_through_the_hosts_bin_link`).
 
 The Linux view also links `/dev/fd`, `/dev/stdin`, `/dev/stdout`, and `/dev/stderr` into the
 view's own `/proc/self/fd`, as a host `/dev` does. Bash process substitution and tools that open a
-stream by name need them. A refusal of `/dev`, or of one of those names, takes the place of the
-links it covers, and the workload still starts. Each link names only the opening process's own descriptors, which
+stream by name need them. A refusal of `/dev` takes the place of all four links, and the workload
+still starts. A mount that lands at one of the names drops only that link. Each link names only the opening process's own descriptors, which
 `/proc/self/fd` already reaches, so the links add no reach. Reopening a descriptor through a link
 gets what the file's permissions and mount allow, not the descriptor's mode, so it cannot add write
 access to a read-only grant. A regular file the launcher passed as standard input, output, or error
