@@ -82,7 +82,9 @@ instead.
 `box` doesn't read the project's `.pi/mcp.json`, because the agent can change it in the box. To
 have `box` read one of those servers, add it to your own `~/.pi/agent/mcp.json` instead.
 
-To import your servers again, follow the
+Each run brings in a server you add, change, or remove, and keeps one you changed only in the
+box. On the first run of a `box` that does this, your servers replace the box's saved entries of
+the same name. To take every server again, over the box's edits, follow the
 [manual refresh steps](../../../docs/cli/troubleshooting.md#box-lists-an-mcp-server-but-my-agent-doesnt-show-it).
 In step 4, remove the `mcpServers` property from `agent/mcp.json`.
 

@@ -166,8 +166,10 @@ starts, `box` prints a line for each server, and for a server it skips, the reas
   your `mcp.json` to bring it in.
 - `autoApprove`, `disabledTools`, `timeout`, and Kiro's other keys go into the box's copy as they
   are, and keep no server out.
-- `box` writes the section only while the box's copy has no `mcpServers`. To bring in a server you
-  add later, remove `mcpServers` from that copy, as the
+- Each run brings in a server you add, change, or remove, and keeps one you changed only in the
+  box. On the first run of a `box` that does this, your servers replace the box's saved entries of
+  the same name. To take every server again, over the box's edits, remove `mcpServers` from the
+  box's copy, as the
   [refresh steps](../../../docs/cli/troubleshooting.md#box-lists-an-mcp-server-but-my-agent-doesnt-show-it)
   say.
 

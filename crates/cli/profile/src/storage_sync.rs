@@ -784,8 +784,8 @@ pub fn update_values(
         let gone = followed.record.get(&shown(path)) == Some(&None);
         match step {
             Step::Same => {}
-            Step::Kept => update.kept.push(named(path)),
-            Step::Adopted => update.adopted.push(named(path)),
+            // `Edit::follow` gives every path a record, so nothing is adopted.
+            Step::Kept | Step::Adopted => update.kept.push(named(path)),
             Step::Copied | Step::Replaced if gone => update.removed.push(named(path)),
             Step::Copied => update.copied.push(named(path)),
             Step::Replaced => update.replaced.push(named(path)),

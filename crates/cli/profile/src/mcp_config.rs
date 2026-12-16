@@ -240,6 +240,7 @@ impl Config {
                 .map_or(Copy::Missing, |entry| Copy::Same(value_entry(entry)));
             match step(now.as_ref(), recorded, &held) {
                 Step::Same => {}
+                // Every server has a record above, so nothing is adopted.
                 Step::Kept | Step::Adopted => changes.kept.push(name.clone()),
                 Step::Copied => {
                     let list = match (host, &held) {

@@ -74,7 +74,8 @@ Box also imports `model`, `model_verbosity`, `model_reasoning_effort`, `personal
 `features.memories`, `[memories]`, and the current folder's `projects.<path>.trust_level` from
 your Codex folder's `config.toml`, and keeps each up to date: a value you change on your machine
 replaces the box's, and a value you change only in the box stays until you change it on your
-machine.
+machine. On the first run of a `box` that does this, your values replace the ones that an earlier
+`box` copied once.
 Trust saved for a repository root comes in when you run Box from that root.
 If neither has a model set,
 Codex uses its own default. Other settings, except `mcp_servers`, and your sessions stay outside
@@ -127,7 +128,8 @@ for a local server. A server's `env` is copied as written: `box` fills in no var
 To have `box` read one of those servers, add it to your own Codex folder's `config.toml` instead.
 
 Each run brings in a server you add, change, or remove, and keeps one you changed only in the
-box. To take every server from your machine again, over the box's edits, follow the
+box. On the first run of a `box` that does this, your servers replace the box's saved entries of
+the same name. To take every server from your machine again, over the box's edits, follow the
 [manual refresh steps](../../../docs/cli/troubleshooting.md#box-lists-an-mcp-server-but-my-agent-doesnt-show-it).
 In step 4, remove the whole `mcp_servers` table from `home/config.toml`, including every
 `[mcp_servers.<name>]` subtable.

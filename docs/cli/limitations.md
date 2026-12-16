@@ -283,6 +283,8 @@ Your servers reach the agent in two ways:
   changed, added, or removed in its own settings stays that way until you change that server on
   your machine
   ([troubleshooting](troubleshooting.md#box-lists-an-mcp-server-but-my-agent-doesnt-show-it)).
+  On the first run of a `box` that does this, your servers replace the saved entries of the same
+  name that an earlier `box` imported once.
 - **Permissions.** On every run, `box` reads your servers again and declares each one it can,
   which means it gives the server its own permissions and keys. It prints a line for each server
   when the run starts:
