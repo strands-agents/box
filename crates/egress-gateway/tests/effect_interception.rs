@@ -792,10 +792,11 @@ fn plain_upstream(
     std::thread::spawn(move || {
         let (mut tcp, _) = listener.accept().unwrap();
         let head = harness::read_http_head(&mut tcp);
-        let declared: usize = harness::header_value(&head, "Content-Length")
-            .unwrap()
-            .parse()
-            .unwrap();
+        // A gateway that refuses after dialing closes without a request, and that sends no body.
+        let Some(declared) = harness::header_value(&head, "Content-Length") else {
+            return;
+        };
+        let declared: usize = declared.parse().unwrap();
         let mut body = vec![0u8; answer_after.unwrap_or(declared).min(declared)];
         tcp.read_exact(&mut body).unwrap();
         let _ = tcp.write_all(reply);
@@ -869,7 +870,7 @@ fn a_plain_http_upload_over_the_read_limit_streams_to_the_upstream() {
 #[test]
 fn a_plain_http_upload_over_the_read_limit_to_a_credential_destination_is_refused_as_plaintext() {
     let host = "plain-credential-upload.test";
-    let (port, _received) = plain_upstream(None, b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+    let (port, received) = plain_upstream(None, b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
     let (controls, _) = credential_route(host, port, "PLAIN_UPLOAD_TOKEN");
     let config = MitmConfig {
         dns_overrides: vec![(host.to_string(), "127.0.0.1".parse().unwrap())],
@@ -888,6 +889,10 @@ fn a_plain_http_upload_over_the_read_limit_to_a_credential_destination_is_refuse
     assert!(
         reply.contains("credential not permitted on a plaintext request"),
         "{reply}"
+    );
+    assert!(
+        received.recv_timeout(Duration::from_millis(500)).is_err(),
+        "the refused upload's body never reaches the upstream"
     );
 }
 
