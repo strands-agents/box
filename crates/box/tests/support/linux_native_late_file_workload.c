@@ -1,8 +1,9 @@
-/* A static ARM64 workload that reads names the host creates after the box started. */
+/* A static native 64-bit workload that reads names the host creates after the box started. */
 #include <asm/unistd.h>
 #include <fcntl.h>
 
 static long invoke(long n, long a, long b, long c, long d) {
+#if defined(__aarch64__)
     register long x0 __asm__("x0") = a;
     register long x1 __asm__("x1") = b;
     register long x2 __asm__("x2") = c;
@@ -10,6 +11,14 @@ static long invoke(long n, long a, long b, long c, long d) {
     register long x8 __asm__("x8") = n;
     __asm__ volatile("svc 0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3), "r"(x8) : "memory");
     return x0;
+#elif defined(__x86_64__) && !defined(__ILP32__)
+    register long r10 __asm__("r10") = d;
+    __asm__ volatile("syscall" : "+a"(n) : "D"(a), "S"(b), "d"(c), "r"(r10)
+                     : "rcx", "r11", "memory", "cc");
+    return n;
+#else
+#error "native workloads require ARM64 or native x86-64"
+#endif
 }
 
 static const char *workspace;
@@ -82,4 +91,8 @@ void late_main(long *stack) {
     __builtin_unreachable();
 }
 
+#if defined(__aarch64__)
 __asm__(".global _start\n_start:\nmov x0, sp\nbl late_main\n");
+#elif defined(__x86_64__) && !defined(__ILP32__)
+__asm__(".global _start\n_start:\nmov %rsp, %rdi\nandq $-16, %rsp\ncall late_main\nud2\n");
+#endif

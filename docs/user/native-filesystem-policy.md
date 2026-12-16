@@ -308,11 +308,11 @@ Changing policy does not revoke existing descriptors.
 
 ### Can I deny a file that does not exist when the box starts?
 
-Yes, with a policy rule. On Linux, a `deny` entry in `[agent.filesystem]` must name a file that
-exists when the box starts, and a sandbox does not cover a file that appears later. Native checks
-decide each open when it happens, so a `forbid` rule covers a file that a program on the host
-creates, or renames onto a name, after the box starts. For a workspace at `~/project`, this rule
-denies every file whose name starts with `.env`:
+Yes, with a policy rule, in a directory that the agent cannot write. A Linux `deny` entry in
+`[agent.filesystem]` [must name a file that exists](config.md#agentfilesystem-and-toolnamefilesystem) when the box starts.
+Native checks decide each open when it happens, so a `forbid` rule covers a file that a program on
+the host creates, or renames onto a name, after the box starts. For a workspace at `~/project`, this
+rule denies every file whose name starts with `.env`:
 
 ```
 permit(principal, action, resource);
@@ -321,9 +321,11 @@ when { context.input.path like "~/project/.env*" };
 ```
 
 The rule decides the agent's own reads only when native filesystem policy is on for the agent.
-The limits in [Does this check every file access?](#does-this-check-every-file-access) still apply:
-a handle that the process already holds is not checked again, and a hard link under another name
-is checked by that name.
+It keeps a file's contents from the agent only where the agent cannot create files. An agent with a
+`write` grant on the directory can hard link the file to a name that the rule does not match, and
+read it there, because native policy does not check the link. A rename to another name and a
+symlink to the file stay denied. A read-only grant on the directory refuses the link. The limits in
+[Does this check every file access?](#does-this-check-every-file-access) also apply.
 
 ### Why add policy checks when containment already restricts files?
 

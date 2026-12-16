@@ -2,7 +2,8 @@
 #![cfg(all(
     box_native_kernel_tests,
     target_os = "linux",
-    target_arch = "aarch64",
+    any(target_arch = "aarch64", target_arch = "x86_64"),
+    target_pointer_width = "64",
     feature = "native-filesystem-policy",
     feature = "test-support"
 ))]
@@ -104,36 +105,31 @@ when { context.input.path like "~/workspace/.env*" };"#
     lines
 }
 
+/// The workload's lines in order, with the result of each of the three `.env` reads and `.env.local`.
+fn expected(early: &str, created: &str, renamed: &str, replaced: &str) -> Vec<String> {
+    [
+        &format!("early .env {early}"),
+        "READY",
+        &format!("created .env {created}"),
+        "created allowed.txt OK:fine",
+        "STAGE1_DONE",
+        &format!("renamed .env.local {renamed}"),
+        &format!("replaced .env {replaced}"),
+        "DONE",
+    ]
+    .map(str::to_owned)
+    .to_vec()
+}
+
 #[test]
 fn files_created_after_start_are_readable_without_a_forbid_rule() {
-    let lines = exercise(false);
-    for expected in [
-        "early .env ".to_owned() + ENOENT,
-        "created .env OK:SECRET=1".to_owned(),
-        "created allowed.txt OK:fine".to_owned(),
-        "renamed .env.local OK:SECRET=local".to_owned(),
-        "replaced .env OK:SECRET=2".to_owned(),
-    ] {
-        assert!(
-            lines.contains(&expected),
-            "missing `{expected}` in {lines:#?}"
-        );
-    }
+    assert_eq!(
+        exercise(false),
+        expected(ENOENT, "OK:SECRET=1", "OK:SECRET=local", "OK:SECRET=2")
+    );
 }
 
 #[test]
 fn a_forbid_rule_denies_files_created_after_start() {
-    let lines = exercise(true);
-    for expected in [
-        "early .env ".to_owned() + ENOENT,
-        "created allowed.txt OK:fine".to_owned(),
-        "created .env ".to_owned() + EACCES,
-        "renamed .env.local ".to_owned() + EACCES,
-        "replaced .env ".to_owned() + EACCES,
-    ] {
-        assert!(
-            lines.contains(&expected),
-            "missing `{expected}` in {lines:#?}"
-        );
-    }
+    assert_eq!(exercise(true), expected(ENOENT, EACCES, EACCES, EACCES));
 }
