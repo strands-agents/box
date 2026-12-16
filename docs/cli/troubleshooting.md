@@ -197,14 +197,16 @@ strands-box: error[B0123]: this host cannot enforce `limits.memory`, so the box 
 
 The profile sets a [workload cap](profiles-reference.md#workload-caps), and Box names it by its own
 key: `limits.memory` is your `workload.memory`. Box puts a capped box in a cgroup that systemd
-delegates to you. Started outside one, as in an SSH session or a service, it asks your systemd to
-move it into one over your user bus, so it can't when no user manager or user bus of yours runs, or in most containers, where the
-cgroup file system is read-only or no service of yours manages it.
+delegates to you. Started outside one in an SSH login, it asks your systemd to move it into one
+over your user bus, so it can't when no user manager or user bus of yours runs. Started by a
+service, it refuses rather than leave the service's cgroup. In most containers the cgroup file
+system is read-only or no service of yours manages it.
 
 - In a container, remove the `workload.*` keys and cap the container instead, such as with
   Docker's `--pids-limit` and `--memory`, or the memory limit of a Kubernetes pod.
-- For a service, or a remote command with no login session, keep your user manager running, as the
-  message says: `loginctl enable-linger "$USER"`. An SSH login starts one.
+- For a service, or a remote command with no login session, start the box under
+  `systemd-run --user --scope -- box run`, and keep your user manager running:
+  `loginctl enable-linger "$USER"`. An SSH login starts one.
 
 Run `box explain B0123` for the other reasons the message can give.
 

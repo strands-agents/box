@@ -1514,16 +1514,30 @@ it adds a cgroup to every tool launch. Running without the cap and saying so: th
 would silently not exist.
 
 Box creates the cgroup directly under the `user@<uid>.service` cgroup that systemd delegates to the
-user, and it requires its own process to sit below that cgroup. A box started outside it, as over
-SSH or from a service, asks the user's systemd once, before anything contained starts, to move its
+user, and it requires its own process to sit below that cgroup. A box started outside it in one of
+its user's login sessions (`user-<uid>.slice/session-<id>.scope`), as over SSH, asks the user's
+systemd once, before anything contained starts, to move its
 trusted process into a delegated transient scope (`StartTransientUnit`, `PIDs` the trusted process,
 `Delegate=yes`), then reads `/proc/self/cgroup` back and writes no cap until it confirms the move.
 It finds the bus at `/run/user/<uid>/bus` from its own user id, never from an inherited variable, so
 whoever starts the box can't point it at another bus. With no user bus, a refused call, a failed
 job, or a placement it can't confirm, it refuses with B0123, which says a user manager is needed.
 
+Box moves only out of a login session. Started anywhere else outside `user@<uid>.service`, such as
+a system service or a CI runner, it refuses with B0123 and names `systemd-run --user --scope`. A
+service's cgroup can carry `IPAddressDeny=`, `DeviceAllow=`, `io.max`, and other controls. Moving
+would take the trusted process, egress gateway included, out of them, so a resource key would widen
+what the box can reach. A session carries none unless an administrator adds them, and controls on
+`user-<uid>.slice` still bound the moved box. The rule names the launchers it moves from, so one it
+doesn't name refuses with the fix instead of moving.
+
 **Rejected.** Leaving the move to the operator, with `systemd-run --user --scope` in front of every
-SSH or service start: the plain command refused, and the fix lived in the docs, not in Box. Moving
+SSH start: the plain command refused, and the fix lived in the docs, not in Box. Moving out of any
+cgroup the user doesn't own, as rootless Podman does: Podman runs no egress gateway for an untrusted
+workload, and a box moved out of a service with `IPAddressDeny=any` connected where the service
+couldn't. Moving unless the launcher sets network or device controls: those are BPF programs and
+unit properties that Box can't list reliably without privilege, so a control the list missed would
+pass without a word. Moving
 itself without systemd: the move needs write access to a root-owned common ancestor, which the user
 does not have. Re-running itself under `systemd-run`: a second process start, and a dependency on a
 program on `PATH`, for what one D-Bus call does.
@@ -1537,14 +1551,15 @@ host can't enforce. A system service with `Delegate=yes` does carry the mark, bu
 a `user@<uid>.service` ancestor, so it refuses that service too. A path that reads the mark can
 follow once a released systemd marks a user manager's delegations, so one rule covers both.
 
-**Cost.** A box with a cap needs the user's service manager: an SSH login starts one, and a service
-or a remote command with no login session has one only while the user lingers. Box adds a D-Bus
+**Cost.** A box with a cap needs the user's service manager: an SSH login starts one. A box with a
+cap started from a system service needs `systemd-run --user --scope` in front of it, and a user
+manager, which runs there only while the user lingers. Box adds a D-Bus
 client (zbus), run once in the trusted process. The leaf sits beside the user manager's own children, so a user
 manager that later turns off a controller would drop the cap; Box checks the controllers at startup
 only. The caps don't bound Strands Shell or Monty, which run in the
 trusted process. A moved box leaves its launcher's cgroup for good, as rootless Podman does when it
 moves itself into `podman-<pid>.scope`: that cgroup's limits no longer bound the trusted process, its
-other controls no longer apply, and a box a script started there can outlive the service or session.
+other controls no longer apply, and a moved box can outlive the session.
 Box keeps one check Podman doesn't: the workload's caps are compared with the limits it leaves, so
 the workload never runs looser than where it started, and a larger cap refuses with `B0124`.
 

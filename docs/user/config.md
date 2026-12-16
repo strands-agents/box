@@ -300,7 +300,8 @@ throttled.
 
 Box puts the workload in its own cgroup, a kernel group of processes capped as one. The host needs
 cgroup v2, and systemd must delegate a cgroup subtree to the user that runs the box. A desktop
-session starts the box in one. An SSH session or a service starts it outside, so before anything
+session, a user service, or `systemd-run --user --scope` starts the box in one. An SSH login starts
+it outside, in a login session (`user-<uid>.slice/session-<id>.scope`), so before anything
 contained starts, the box asks the user's systemd, once, to move its trusted process into a scope of its
 own below `user@<uid>.service`, `strands-box-<pid>.scope`, as `systemd-run --user --scope` would.
 Rootless Podman moves itself the same way. It asks over the user bus at
@@ -309,30 +310,40 @@ or another variable it inherits, and it writes no cap until it reads back from `
 that it sits in that scope. The workload never reaches that bus: a box with a cap refuses a grant on
 `/run/user/<uid>`, and the environment it composes names no bus.
 
-That needs the user's service manager and a D-Bus user bus (dbus-broker or dbus-daemon's user
-session, which most distributions install with systemd) to run. An SSH login starts them. A
-service, or a remote command with no login session, has them only while the user lingers:
+A box with a cap that starts anywhere else outside `user@<uid>.service`, such as from a system
+service, a CI runner, or a remote command with no login session, refuses with `error[B0123]`
+instead of moving. A service can set network, device, and I/O controls on its cgroup, such as
+`IPAddressDeny=` or `DeviceAllow=`, and a box that left that cgroup, egress gateway included, would
+no longer be bound by them. Rootless Podman moves out of a service too. Box doesn't, so that adding a
+cap never widens what the box can reach. To run such a box, start it below `user@<uid>.service`,
+which leaves the service's cgroup by choice:
+
+```sh
+systemd-run --user --scope -- strands-box run --config box.toml
+```
+
+The move, and `systemd-run --user`, need the user's service manager and a D-Bus user bus
+(dbus-broker or dbus-daemon's user session, which most distributions install with systemd) to run.
+An SSH login starts them. From a service or a remote command with no login session, they run only
+while the user lingers:
 
 ```sh
 loginctl enable-linger "$USER"
 ```
 
-Starting the box under `systemd-run --user --scope -- strands-box run --config box.toml` still
-works, and starts it below `user@<uid>.service`, so it isn't moved.
-
 At startup the box prints the caps it applied, as
 `strands-box: note[B0216]: resource limits for the agent, its tools, and its MCP servers together: processes 4096, memory 8G (cgroup <path>); the trusted process is outside them`.
 
 When a cap is set and the host can't enforce it, the box doesn't start, and `error[B0123]` names the
-reason and its fix: no cgroup v2, no delegated subtree and no user manager to move the box into
-one, a delegated subtree without the `pids`,
+reason and its fix: no cgroup v2, a launcher outside the delegated subtree that isn't a login
+session, a login session with no user manager to move the box out of it, a delegated subtree without the `pids`,
 `memory`, or `cpu` controller a cap needs, a read-only cgroup file system as in most containers, or active swap without
 swap accounting.
 
 The box's own cgroup sits directly under `user@<uid>.service`, so the workload leaves any cgroup
 between the box and that service, and stops counting against a limit set there, such as a
 `systemd-run` scope's `MemoryMax=`, `TasksMax=`, or `CPUQuota=`. When the user's systemd moved the
-box, it also leaves the session or service cgroup it started in, and limits set there count the same
+box, it also leaves the login session it started in, and limits set there count the same
 way; the scope it moved into is its own, so its limits don't count. The startup note says when the
 box was moved, and names each such limit and what the box does with it:
 
@@ -354,19 +365,19 @@ cgroup.
 
 These checks cover the workload. Two of their refusals can surprise:
 
-- systemd gives a service a default `TasksMax=`, often in the thousands, so a box started from a
-  service with a larger `limits.processes` refuses with `error[B0124]` until the unit sets
-  `TasksMax=infinity`.
+- systemd gives a service or scope a default `TasksMax=`, often in the thousands, so a box started
+  from a user service or under `systemd-run --user --scope` with a larger `limits.processes` refuses
+  with `error[B0124]` until the unit or scope sets `TasksMax=infinity`.
 - A launcher's soft memory limit (`MemoryHigh=`, `memory.high`) counts too: a box whose `memory` is
   above it refuses, even with no `memory_soft` of its own.
 
-When the user's systemd moved the box, the trusted process leaves the session or service cgroup it
-started in for good, as rootless Podman's process does. That cgroup's limits no longer bound the
-trusted process, and its other controls, such as `IPAddressDeny=`, `DeviceAllow=`, and `io.max`, no
-longer apply to the box. Stopping a service whose main process is the box still stops it, since
-systemd follows that process; a box started by a script or shell inside the service or session can
-outlive it. To keep every control the launcher sets, start the box below `user@<uid>.service`, for
-example as a user service or under `systemd-run --user --scope`, so it isn't moved.
+When the user's systemd moved the box, the trusted process leaves the login session it started in
+for good, as rootless Podman's process does. The session's limits no longer bound the trusted
+process, and any other control an administrator set on the session scope no longer applies to the
+box; those set on the user's slice, `user-<uid>.slice`, still do, since the box stays below it. A
+moved box can outlive its session, as a command started with `systemd-run --user` can. To keep
+every control the session sets, start the box below `user@<uid>.service`, for example as a user
+service or under `systemd-run --user --scope`, so it isn't moved.
 
 A box with a cap also refuses a `write` grant that reaches `/sys/fs/cgroup`, and any
 grant that reaches the user's runtime directory `/run/user/<uid>`, where the user's service manager

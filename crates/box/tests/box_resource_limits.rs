@@ -147,6 +147,16 @@ fn uid() -> u32 {
     unsafe { libc::getuid() }
 }
 
+/// Whether this process sits in one of its user's login sessions, as logind starts for an SSH
+/// login: the only cgroup a box moves itself out of.
+#[cfg(target_os = "linux")]
+fn in_a_login_session() -> bool {
+    own_cgroup("self")
+        .strip_prefix(&format!("/user.slice/user-{}.slice/session-", uid()))
+        .and_then(|rest| rest.strip_suffix(".scope"))
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+}
+
 /// Whether the user's service manager listens on its bus, the one Box asks for a scope.
 #[cfg(target_os = "linux")]
 fn user_manager_listens() -> bool {
@@ -669,7 +679,7 @@ fn a_workload_past_its_soft_memory_limit_is_slowed_and_box_says_so() {
     assert!(!text.contains("B1004"), "nothing was killed: {text}");
 }
 
-/// Started outside the user's delegated subtree, as over SSH, a box with a limit asks the user's
+/// Started in a login session outside the user's delegated subtree, as over SSH, a box with a limit asks the user's
 /// systemd for a scope, at the bus its user id names rather than one its environment names, and
 /// its workload runs capped below the user's service.
 #[cfg(target_os = "linux")]
@@ -678,11 +688,11 @@ fn a_box_outside_a_delegated_cgroup_asks_its_users_systemd_for_a_scope() {
     if !fixture::namespace_launcher_is_usable() {
         return;
     }
-    if delegated_here() || !user_manager_listens() {
+    if !in_a_login_session() || !user_manager_listens() {
         println!(
-            "skipping: this test needs to start outside a delegated cgroup with the user's \
-             service manager running, as in an SSH session; here delegated={} listening={}",
-            delegated_here(),
+            "skipping: this test needs to start in a login session with the user's service \
+             manager running, as over SSH; here session={} listening={}",
+            in_a_login_session(),
             user_manager_listens()
         );
         return;
@@ -736,6 +746,12 @@ fn the_workload_cannot_reach_the_user_bus() {
     // Started plain, so a box outside a delegated subtree talks to the user bus itself, just
     // before its workload starts.
     for (name, limited) in [("cap-bus-unlimited", false), ("cap-bus-limited", true)] {
+        // Started by a service, a limited box refuses before its workload starts, so there is no
+        // workload to probe.
+        if limited && !delegated_here() && !in_a_login_session() {
+            println!("skipping {name}: a limited box refuses to start outside a login session");
+            continue;
+        }
         let configured = unlimited(name);
         let mut run = if limited {
             limited_run(&configured, "processes = 32\n", &["bus", &uid])
@@ -773,10 +789,10 @@ fn an_unenforceable_limit_refuses_to_start_and_names_the_fix() {
     if !fixture::namespace_launcher_is_usable() {
         return;
     }
-    if delegated_here() {
+    if !in_a_login_session() {
         println!(
-            "skipping: this process already sits in a delegated cgroup, so every limit is \
-             enforceable here; run this test from an SSH or service session"
+            "skipping: Box asks the user's systemd for a scope only from a login session; run \
+             this test from an SSH login"
         );
         return;
     }
@@ -806,6 +822,46 @@ fn an_unenforceable_limit_refuses_to_start_and_names_the_fix() {
     );
 }
 
+/// Started by a service rather than a login, a box with a limit refuses instead of leaving the
+/// service's cgroup, whose network, device and I/O controls would no longer bind it, even with the
+/// user's service manager there to move it. It names the opt-in fix and starts nothing.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_box_a_service_starts_refuses_rather_than_leave_the_services_cgroup() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    if delegated_here() || in_a_login_session() {
+        println!(
+            "skipping: this test needs to start in a service's cgroup, outside a login session \
+             and the user's delegated subtree; run it from a service, such as a CI runner"
+        );
+        return;
+    }
+    let launched_in = own_cgroup("self");
+    let configured = unlimited("cap-service");
+    let output = limited_run(&configured, "processes = 32\n", &["cgroup"])
+        .output()
+        .expect("run Box");
+    let text = stderr(&output);
+    assert!(!output.status.success(), "the box must not start: {text}");
+    assert!(
+        text.contains("error[B0123]")
+            && text.contains(&format!("`{launched_in}`"))
+            && text.contains("is not a login session of user")
+            && text.contains("`systemd-run --user --scope`"),
+        "the refusal names the launcher's cgroup and the opt-in fix: {text}"
+    );
+    assert!(
+        !text.contains("note[B0216]") && !text.contains("systemd moved"),
+        "the box was not moved: {text}"
+    );
+    assert!(
+        !String::from_utf8_lossy(&output.stdout).contains("cgroup="),
+        "the workload never ran: {output:?}"
+    );
+}
+
 /// A limit this host cannot enforce refuses the run before any secret-source program runs, since
 /// the cgroup needs no secret and a vault program may prompt the operator.
 #[cfg(target_os = "linux")]
@@ -819,7 +875,7 @@ fn an_unenforceable_limit_refuses_before_a_secret_source_runs() {
     if delegated_here() {
         println!(
             "skipping: this process already sits in a delegated cgroup, so every limit is \
-             enforceable here; run this test from an SSH or service session"
+             enforceable here; run this test from an SSH login or a service"
         );
         return;
     }

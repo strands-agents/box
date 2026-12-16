@@ -77,6 +77,15 @@ pub(crate) enum Unenforceable {
         cause: String,
     },
     #[error(
+        "this process's cgroup `{own}` is not inside a cgroup subtree that systemd delegates to \
+         user {uid} (no `user@{uid}.service` ancestor), and it is not a login session of user \
+         {uid} (`/user.slice/user-{uid}.slice/session-<id>.scope`), the only place Box moves \
+         itself out of. A service or other unit can set network, device and I/O controls on its \
+         cgroup, and a box that left it would no longer be bound by them. Start the box under \
+         `systemd-run --user --scope` to choose to leave that cgroup, or remove the key"
+    )]
+    NotALogin { own: String, uid: u32 },
+    #[error(
         "the delegated cgroup `{base}` does not enable the `{controller}` controller for its \
          children (its cgroup.subtree_control holds `{enabled}`). Ask the administrator to \
          delegate `{controller}` to user sessions, or remove the key"
@@ -137,8 +146,9 @@ pub(crate) struct Placement {
     left: Vec<String>,
 }
 
-/// Put this process below `user@<uid>.service` when it starts outside it, as over SSH, by asking
-/// the user's systemd for a scope below `user@<uid>.service`; leave it where it is otherwise. It runs once, in the
+/// Put this process below `user@<uid>.service` when it starts in one of the user's login sessions,
+/// as over SSH, by asking the user's systemd for a scope below `user@<uid>.service`; leave it where
+/// it is when it is already below that service, and refuse anywhere else. It runs once, in the
 /// trusted process, before anything contained starts, and it trusts only what it reads back from
 /// `/proc/self/cgroup` afterwards, so a box whose placement fails or can't be confirmed refuses.
 pub(crate) async fn place() -> Result<Placement, Unenforceable> {
@@ -149,6 +159,13 @@ pub(crate) async fn place() -> Result<Placement, Unenforceable> {
     let launched = read_proc_self_cgroup()?;
     if let Some(placement) = where_launched(&launched, uid)? {
         return Ok(placement);
+    }
+    let own = cgroup_path(&launched)?;
+    if !in_a_login_session(own, uid) {
+        return Err(Unenforceable::NotALogin {
+            own: own.to_string(),
+            uid,
+        });
     }
     let scope = format!("{LEAF_PREFIX}{}.scope", std::process::id());
     if let Err(cause) = crate::run::user_scope::start(uid, &scope).await {
@@ -220,6 +237,17 @@ fn below_user_service(own: &str, uid: u32) -> bool {
     own.split('/').any(|segment| segment == marker)
 }
 
+/// Whether the cgroup `own` is a login session of user `uid`, the scope logind starts for each
+/// login (`/user.slice/user-<uid>.slice/session-<id>.scope`): the only cgroup Box moves itself out
+/// of. A service's cgroup can carry network, device and I/O controls that a move would leave, and
+/// a session's carries none unless an administrator adds them; those on the user's slice still
+/// bound the box after the move. An allowlist, so a launcher it doesn't name refuses.
+fn in_a_login_session(own: &str, uid: u32) -> bool {
+    own.strip_prefix(&format!("/user.slice/user-{uid}.slice/session-"))
+        .and_then(|rest| rest.strip_suffix(".scope"))
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+}
+
 /// Whether `own` is the scope `scope` that the user's systemd started below
 /// `user@<uid>.service`.
 fn placed_in(own: &str, uid: u32, scope: &str) -> bool {
@@ -278,8 +306,8 @@ impl WorkloadCgroup {
             launcher_notes.insert(
                 0,
                 format!(
-                    "it started in `{launched}`, outside `user@{uid}.service`, so the user's \
-                     systemd moved the trusted process into `{scope}`; the limits and other \
+                    "it started in the login session `{launched}`, outside \
+                     `user@{uid}.service`, so the user's systemd moved the trusted process into `{scope}`; the limits and other \
                      controls of the cgroup it left no longer apply to it"
                 ),
             );
@@ -1709,6 +1737,49 @@ mod tests {
                 "{refusal}"
             );
         }
+    }
+
+    #[test]
+    fn a_box_moves_itself_only_out_of_its_users_own_login_session() {
+        for own in [
+            "/user.slice/user-1000.slice/session-3.scope",
+            // logind names a session without a seat with a letter, as cron's can be.
+            "/user.slice/user-1000.slice/session-c12.scope",
+        ] {
+            assert!(in_a_login_session(own, 1000), "{own}");
+        }
+        for own in [
+            // A service, which can set network, device and I/O controls on its cgroup.
+            "/system.slice/amazon-ssm-agent.service",
+            "/system.slice/runner.service",
+            "/",
+            // Another user's session is not this user's.
+            "/user.slice/user-1001.slice/session-3.scope",
+            "/user.slice/user-10000.slice/session-3.scope",
+            // Below a session, or only resembling one, is not the session logind made.
+            "/user.slice/user-1000.slice/session-3.scope/inner",
+            "/user.slice/user-1000.slice/session-.scope",
+            "/user.slice/user-1000.slice/session-3.service",
+            "/user.slice/user-1000.slice/session-3/x.scope",
+            "/machine.slice/user.slice/user-1000.slice/session-3.scope",
+            // A user's slice itself, or a unit an administrator put there.
+            "/user.slice/user-1000.slice",
+            "/user.slice/user-1000.slice/agent.service",
+        ] {
+            assert!(!in_a_login_session(own, 1000), "{own}");
+        }
+        let refusal = Unenforceable::NotALogin {
+            own: "/system.slice/runner.service".to_string(),
+            uid: 1000,
+        }
+        .to_string();
+        assert!(
+            refusal.contains("`/system.slice/runner.service`")
+                && refusal.contains("not a login session of user 1000")
+                && refusal.contains("network, device and I/O controls")
+                && refusal.contains("`systemd-run --user --scope`"),
+            "{refusal}"
+        );
     }
 
     #[test]
