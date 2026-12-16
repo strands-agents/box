@@ -16,6 +16,11 @@ project. Both are yours: change them, and the next run uses them.
 - `dev_null`: programs can read and write `/dev/null`.
 - No network rule. To let the agent reach one more host, add a route to `profile.toml`, as the
   comment at the end of `policy.dw` shows.
+- `credential_store_aws`, `credential_store_ssh`, and one more for each credential store, then
+  `credential_store_folders`: the box's shell and Python can't read, write, delete, or move a
+  credential store such as `~/.aws` or `~/.ssh`, or delete or move a folder that holds one. To open a
+  store, change its rule, as
+  [Credential stores](../../../docs/cli/policies.md#credential-stores) shows.
 
 ## Limitations
 

@@ -42,3 +42,98 @@ when {
     context.input.ip6 like "fea*" || context.input.ip6 like "feb*"
   ))
 };
+
+// Keep the box's shell and Python out of each credential store: a forbid wins over every permit.
+// These are the stores that Box's sandbox keeps the agent out of. A store that is a symbolic link
+// is reached through its target, so add a rule for the target too.
+// To let the shell and Python reach one, change its rule here, and keep a permit that allows the
+// access. Remove actions from its list to open them on the whole store, or open only some paths
+// with a condition before the `;`, such as:
+//
+// unless { action in [Box::Action::"fs:read"] && context.input.path == "~/.aws/config" }
+//
+// Deleting a rule opens every action on that store. Writing to ~/.aws/config lets a program
+// planted in `credential_process` run outside the box, so open its writes only when you trust
+// every writer.
+
+// ~/.aws: AWS CLI and SDK credentials and config.
+@id("credential_store_aws")
+forbid (principal, action in [Box::Action::"fs:read", Box::Action::"fs:write",
+    Box::Action::"fs:delete", Box::Action::"fs:move"], resource)
+when { context.input.path == "~/.aws" || context.input.path like "~/.aws/*" };
+
+// ~/.ssh: SSH keys.
+@id("credential_store_ssh")
+forbid (principal, action in [Box::Action::"fs:read", Box::Action::"fs:write",
+    Box::Action::"fs:delete", Box::Action::"fs:move"], resource)
+when { context.input.path == "~/.ssh" || context.input.path like "~/.ssh/*" };
+
+// ~/.gnupg: GPG keys.
+@id("credential_store_gnupg")
+forbid (principal, action in [Box::Action::"fs:read", Box::Action::"fs:write",
+    Box::Action::"fs:delete", Box::Action::"fs:move"], resource)
+when { context.input.path == "~/.gnupg" || context.input.path like "~/.gnupg/*" };
+
+// ~/.netrc: passwords for hosts that curl, git, and others log in to.
+@id("credential_store_netrc")
+forbid (principal, action in [Box::Action::"fs:read", Box::Action::"fs:write",
+    Box::Action::"fs:delete", Box::Action::"fs:move"], resource)
+when { context.input.path == "~/.netrc" || context.input.path like "~/.netrc/*" };
+
+// ~/.docker: Docker registry credentials.
+@id("credential_store_docker")
+forbid (principal, action in [Box::Action::"fs:read", Box::Action::"fs:write",
+    Box::Action::"fs:delete", Box::Action::"fs:move"], resource)
+when { context.input.path == "~/.docker" || context.input.path like "~/.docker/*" };
+
+// ~/.kube: Kubernetes cluster credentials.
+@id("credential_store_kube")
+forbid (principal, action in [Box::Action::"fs:read", Box::Action::"fs:write",
+    Box::Action::"fs:delete", Box::Action::"fs:move"], resource)
+when { context.input.path == "~/.kube" || context.input.path like "~/.kube/*" };
+
+// ~/.config/gcloud: Google Cloud credentials.
+@id("credential_store_gcloud")
+forbid (principal, action in [Box::Action::"fs:read", Box::Action::"fs:write",
+    Box::Action::"fs:delete", Box::Action::"fs:move"], resource)
+when { context.input.path == "~/.config/gcloud" || context.input.path like "~/.config/gcloud/*" };
+
+// ~/.config/google-chrome: the Chrome profile on Linux, with its cookies and saved passwords.
+@id("credential_store_chrome_linux")
+forbid (principal, action in [Box::Action::"fs:read", Box::Action::"fs:write",
+    Box::Action::"fs:delete", Box::Action::"fs:move"], resource)
+when { context.input.path == "~/.config/google-chrome" || context.input.path like "~/.config/google-chrome/*" };
+
+// ~/.mozilla: the Firefox profile on Linux.
+@id("credential_store_mozilla")
+forbid (principal, action in [Box::Action::"fs:read", Box::Action::"fs:write",
+    Box::Action::"fs:delete", Box::Action::"fs:move"], resource)
+when { context.input.path == "~/.mozilla" || context.input.path like "~/.mozilla/*" };
+
+// ~/Library/Keychains: the macOS keychains.
+@id("credential_store_keychains")
+forbid (principal, action in [Box::Action::"fs:read", Box::Action::"fs:write",
+    Box::Action::"fs:delete", Box::Action::"fs:move"], resource)
+when { context.input.path == "~/Library/Keychains" || context.input.path like "~/Library/Keychains/*" };
+
+// ~/Library/Application Support/Google/Chrome: the Chrome profile on macOS.
+@id("credential_store_chrome")
+forbid (principal, action in [Box::Action::"fs:read", Box::Action::"fs:write",
+    Box::Action::"fs:delete", Box::Action::"fs:move"], resource)
+when { context.input.path == "~/Library/Application Support/Google/Chrome" || context.input.path like "~/Library/Application Support/Google/Chrome/*" };
+
+// ~/Library/Application Support/Firefox: the Firefox profile on macOS.
+@id("credential_store_firefox")
+forbid (principal, action in [Box::Action::"fs:read", Box::Action::"fs:write",
+    Box::Action::"fs:delete", Box::Action::"fs:move"], resource)
+when { context.input.path == "~/Library/Application Support/Firefox" || context.input.path like "~/Library/Application Support/Firefox/*" };
+
+// The folders that hold a credential store can't be deleted or moved, or the store goes with them.
+@id("credential_store_folders")
+forbid (principal, action in [Box::Action::"fs:delete", Box::Action::"fs:move"], resource)
+when {
+  context.input.path == "~/.config" ||
+  context.input.path == "~/Library" ||
+  context.input.path == "~/Library/Application Support" ||
+  context.input.path == "~/Library/Application Support/Google"
+};

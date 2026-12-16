@@ -18,6 +18,11 @@ run uses them. `access = "write"` lets the agent change your project again.
 - To let the shell run some commands, add the `shell_commands` rule that the comment in
   `policy.dw` shows, with a condition that names them. Agents run `uname` at startup, so the
   example names it first.
+- `credential_store_aws`, `credential_store_ssh`, and one more for each credential store, then
+  `credential_store_folders`: the box's shell and Python can't read, write, delete, or move a
+  credential store such as `~/.aws` or `~/.ssh`, or delete or move a folder that holds one. To open a
+  store, change its rule, as
+  [Credential stores](../../../docs/cli/policies.md#credential-stores) shows.
 
 ## Limitations
 

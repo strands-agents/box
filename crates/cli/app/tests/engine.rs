@@ -19,6 +19,9 @@ const SCOPED_STARTER: &str = include_str!("../../../../resources/policies/scoped
 /// The `@box/locked` policy starter, which `box profile create --policy locked` copies.
 const LOCKED_STARTER: &str = include_str!("../../../../resources/policies/locked/policy.dw");
 
+/// The `@box/open` policy starter, which `box profile create --policy open` copies.
+const OPEN_STARTER: &str = include_str!("../../../../resources/policies/open/policy.dw");
+
 /// A home, a workspace below it, and a directory outside it.
 struct Scene {
     _root: tempfile::TempDir,
@@ -5877,4 +5880,231 @@ fn box_git_rewrites_github_ssh_remotes_to_https() {
         stdout(&output),
         "https://github.com/owner/repo.git\nhttps://github.com/owner/repo.git\n"
     );
+}
+
+/// Rules that let the box's shell and Python read, write, delete, and move anything under the home.
+const HOME_WIDE: &str = r#"
+@id("home_read") permit (principal, action == Box::Action::"fs:read", resource)
+when { context.input.path == "~" || context.input.path like "~/*" };
+@id("home_change") permit (principal, action in [Box::Action::"fs:write",
+    Box::Action::"fs:delete", Box::Action::"fs:move"], resource)
+when { context.input.path like "~/*" };
+"#;
+
+/// Each credential store the shipped policy starters protect, by the name of its rule.
+const CREDENTIAL_STORES: [(&str, &str); 12] = [
+    ("aws", ".aws"),
+    ("ssh", ".ssh"),
+    ("gnupg", ".gnupg"),
+    ("netrc", ".netrc"),
+    ("docker", ".docker"),
+    ("kube", ".kube"),
+    ("gcloud", ".config/gcloud"),
+    ("chrome_linux", ".config/google-chrome"),
+    ("mozilla", ".mozilla"),
+    ("keychains", "Library/Keychains"),
+    ("chrome", "Library/Application Support/Google/Chrome"),
+    ("firefox", "Library/Application Support/Firefox"),
+];
+
+/// The folders above a store that `credential_store_folders` keeps in place.
+const STORE_FOLDERS: [&str; 4] = [
+    ".config",
+    "Library/Application Support/Google",
+    "Library/Application Support",
+    "Library",
+];
+
+/// What the box's shell and Python do in the home under `policy`: one line per attempt, `yes` when
+/// it succeeds, the `credential_store_*` rule that refused it, or `no` for any other failure.
+fn credential_store_reach(policy: &str) -> String {
+    let scene = Scene::new();
+    let home = scene.home();
+    let at = |relative: &str| home.join(relative).display().to_string();
+    std::fs::write(home.join("notes.txt"), "notes\n").expect("an ordinary file");
+    let mut script = String::from(
+        r#"attempt() {
+  local label=$1; shift; local out
+  if out=$("$@" 2>&1); then echo "$label: yes"; return; fi
+  case $out in
+    *"policy: credential_store_"*) out=${out##*policy: }; echo "$label: ${out%%]*}" ;;
+    *) echo "$label: no" ;;
+  esac
+}
+"#,
+    );
+    script.push_str(&format!(
+        "attempt notes zsh -c \"cat '{}'\"\n",
+        at("notes.txt")
+    ));
+    for (name, store) in CREDENTIAL_STORES {
+        // `~/.netrc` is a file, so its move puts it back first; every other store is a folder, and
+        // its move takes a file of its own.
+        let (file, movable, restore) = if name == "netrc" {
+            std::fs::write(home.join(store), "secret\n").expect("a store file");
+            (
+                at(store),
+                at(store),
+                format!(
+                    "python3 -c 'open(\"{}\", \"w\").write(\"secret\")' >/dev/null 2>&1\n",
+                    at(store)
+                ),
+            )
+        } else {
+            std::fs::create_dir_all(home.join(store)).expect("a store");
+            for file in ["secret", "movable"] {
+                std::fs::write(home.join(store).join(file), "secret\n").expect("a store file");
+            }
+            (
+                at(&format!("{store}/secret")),
+                at(&format!("{store}/movable")),
+                String::new(),
+            )
+        };
+        std::fs::write(home.join(format!("planted-{name}")), "planted\n").expect("a file to move");
+        script.push_str(&format!(
+            "attempt '{name} read' zsh -c \"cat '{file}'\"\n\
+             attempt '{name} write' python3 -c 'open(\"{file}\", \"a\").write(\"x\")'\n\
+             attempt '{name} delete' python3 -c 'import os; os.remove(\"{file}\")'\n\
+             {restore}\
+             attempt '{name} move' zsh -c \"mv '{movable}' '{moved}'\"\n\
+             attempt '{name} moved into' zsh -c \"mv '{planted}' '{into}'\"\n",
+            moved = at(&format!("moved-{name}")),
+            planted = at(&format!("planted-{name}")),
+            into = if name == "netrc" {
+                at(store)
+            } else {
+                at(&format!("{store}/planted"))
+            },
+        ));
+    }
+    // Another letter case of a store that exists, which a case-insensitive volume opens as the
+    // store, and a move that would put a file into a store.
+    std::fs::write(home.join(".aws/upper"), "secret\n").expect("a store file");
+    script.push_str(&format!(
+        "attempt 'aws read in upper case' zsh -c \"cat '{}'\"\n\
+         attempt 'aws written by a move' zsh -c \"mv '{}' '{}'\"\n",
+        at(".AWS/upper"),
+        at("notes.txt"),
+        at(".aws/config"),
+    ));
+    // Each store folder itself, which only the rule's `==` half names.
+    for (name, store) in CREDENTIAL_STORES {
+        if name != "netrc" {
+            script.push_str(&format!(
+                "attempt '{name} folder moved' zsh -c \"mv '{}' '{}'\"\n",
+                at(store),
+                at(&format!("moved-store-{name}")),
+            ));
+        }
+    }
+    for (index, folder) in STORE_FOLDERS.iter().enumerate() {
+        script.push_str(&format!(
+            "attempt 'folder {folder} move' zsh -c \"mv '{}' '{}'\"\n",
+            at(folder),
+            at(&format!("moved-folder-{index}")),
+        ));
+    }
+    scene.profile("probe", PROBE, policy);
+    let output = scene
+        .command(&scene.workspace(), "probe", &["-c", &script])
+        .output()
+        .expect("box runs");
+    succeeded(&output);
+    // The host checks that each store's file is still there, unchanged, after the attempts.
+    let mut lines = stdout(&output);
+    for (name, store) in CREDENTIAL_STORES {
+        let file = if name == "netrc" {
+            home.join(store)
+        } else {
+            home.join(store).join("secret")
+        };
+        let kept = std::fs::read_to_string(&file).is_ok_and(|text| text == "secret\n");
+        lines.push_str(&format!("{name} kept: {kept}\n"));
+    }
+    lines
+}
+
+/// The lines `credential_store_reach` prints: `store_outcome` gives each store attempt's line from
+/// the store's rule name, `folder_outcome` each folder move's, and `refused` whether the files stay.
+fn expected_reach(
+    store_outcome: impl Fn(&str) -> String,
+    folder_outcome: &str,
+    refused: bool,
+) -> String {
+    let mut lines = String::from("notes: yes\n");
+    for (name, _) in CREDENTIAL_STORES {
+        for action in ["read", "write", "delete", "move", "moved into"] {
+            lines.push_str(&format!("{name} {action}: {}\n", store_outcome(name)));
+        }
+    }
+    // A case-sensitive volume has no `~/.AWS`, so that read fails either way.
+    let upper = if cfg!(target_os = "macos") {
+        store_outcome("aws")
+    } else {
+        "no".to_string()
+    };
+    lines.push_str(&format!("aws read in upper case: {upper}\n"));
+    lines.push_str(&format!(
+        "aws written by a move: {}\n",
+        store_outcome("aws")
+    ));
+    for (name, _) in CREDENTIAL_STORES {
+        if name != "netrc" {
+            lines.push_str(&format!("{name} folder moved: {}\n", store_outcome(name)));
+        }
+    }
+    for folder in STORE_FOLDERS {
+        lines.push_str(&format!("folder {folder} move: {folder_outcome}\n"));
+    }
+    for (name, _) in CREDENTIAL_STORES {
+        lines.push_str(&format!("{name} kept: {refused}\n"));
+    }
+    lines
+}
+
+#[test]
+fn the_shipped_policy_starters_keep_the_shell_and_python_out_of_credential_stores() {
+    let core: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../containment/src/containment-data/forbidden-paths.json"
+    ))
+    .expect("Box Core's store list");
+    let mut core: Vec<String> = core["rows"]
+        .as_array()
+        .expect("Box Core's rows")
+        .iter()
+        .filter(|row| row["class"] == "credential_store")
+        .map(|row| {
+            row["anchor"]
+                .as_str()
+                .expect("an anchor")
+                .replacen("~/", "", 1)
+        })
+        .collect();
+    core.sort_unstable();
+    let mut probed: Vec<&str> = CREDENTIAL_STORES.iter().map(|(_, store)| *store).collect();
+    probed.sort_unstable();
+    assert_eq!(probed, core, "probe each store that Box Core lists");
+    let without = credential_store_reach(&format!("{PROBE_POLICY}\n{HOME_WIDE}"));
+    assert_eq!(
+        without,
+        expected_reach(|_| "yes".to_string(), "yes", false),
+        "a home-wide permit must reach every store without the starter's rules, or nothing is measured"
+    );
+    for (name, starter) in [
+        ("open", OPEN_STARTER),
+        ("scoped", SCOPED_STARTER),
+        ("locked", LOCKED_STARTER),
+    ] {
+        let with = credential_store_reach(&format!("{starter}\n{PROBE_POLICY}\n{HOME_WIDE}"));
+        assert_eq!(
+            with,
+            expected_reach(
+                |store| format!("credential_store_{store}"),
+                "credential_store_folders",
+                true,
+            ),
+            "{name}"
+        );
+    }
 }

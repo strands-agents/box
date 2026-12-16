@@ -19,6 +19,11 @@ project. Both are yours: change them, and the next run uses them.
 - `open_loopback`: except to a loopback address, such as `127.0.0.1`.
 - `open_link_local`: or to a link-local address (`169.254.0.0/16`, `fe80::/10`). Most clouds serve
   the machine's credentials from `169.254.169.254`, so this blocks that metadata service.
+- `credential_store_aws`, `credential_store_ssh`, and one more for each credential store, then
+  `credential_store_folders`: the box's shell and Python can't read, write, delete, or move a
+  credential store such as `~/.aws` or `~/.ssh`, or delete or move a folder that holds one. To open a
+  store, change its rule, as
+  [Credential stores](../../../docs/cli/policies.md#credential-stores) shows.
 
 ## Limitations
 
