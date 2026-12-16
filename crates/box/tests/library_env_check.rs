@@ -32,9 +32,11 @@ fn load_refusal(table: &str, name: &str, value: &str) -> Option<String> {
         .map(|failed| failed.to_string())
 }
 
-const SET_BY_BOX: [&str; 11] = [
+const SET_BY_BOX: [&str; 13] = [
     "HTTPS_PROXY",
     "http_proxy",
+    "YARN_HTTPS_PROXY",
+    "YARN_HTTP_PROXY",
     "NO_PROXY",
     "SSL_CERT_FILE",
     "NODE_EXTRA_CA_CERTS",
@@ -174,11 +176,13 @@ fn the_check_and_a_box_load_refuse_the_same_entries_with_the_same_reason() {
     }
 }
 
-const GATEWAY_PROXY: [&str; 7] = [
+const GATEWAY_PROXY: [&str; 9] = [
     "HTTP_PROXY",
     "HTTPS_PROXY",
     "http_proxy",
     "https_proxy",
+    "YARN_HTTP_PROXY",
+    "YARN_HTTPS_PROXY",
     "NO_PROXY",
     "no_proxy",
     "NODE_USE_ENV_PROXY",

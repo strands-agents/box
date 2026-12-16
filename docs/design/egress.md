@@ -20,12 +20,13 @@ server:
 
 | Variable | Value |
 |---|---|
-| `HTTP_PROXY`, `HTTPS_PROXY`, `http_proxy`, `https_proxy` | `http://127.0.0.1:<gateway port>` |
+| `HTTP_PROXY`, `HTTPS_PROXY`, `http_proxy`, `https_proxy`, `YARN_HTTP_PROXY`, `YARN_HTTPS_PROXY` | `http://127.0.0.1:<gateway port>` |
 | `NO_PROXY`, `no_proxy` | `127.0.0.1,localhost` |
 | `NODE_USE_ENV_PROXY` | `1` |
 
-`NODE_USE_ENV_PROXY` makes Node read the proxy variables. An operator can't set or override any of
-these names. `box.toml` rejects them in an `env` table.
+`NODE_USE_ENV_PROXY` makes Node read the proxy variables, and Yarn 2 and later read only the
+`YARN_` names. An operator can't set or override any of these names. `box.toml` rejects them in
+an `env` table.
 
 Each `box run` creates a new certificate authority in memory and writes only its certificate to
 `<box_dir>/trust/cert.pem`. Six variables point each common runtime at that file: `SSL_CERT_FILE`,
