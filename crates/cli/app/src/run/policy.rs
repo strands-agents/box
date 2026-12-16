@@ -35,6 +35,32 @@ pub(super) struct ProfilePolicy {
     generated: String,
 }
 
+/// Whether two compiled `box.toml` texts configure the same box, apart from `[protected]`.
+///
+/// A policy edit can name another policy file, which changes the `[protected]` paths, and the
+/// running box keeps the paths it started with. While the box enforces its policy, the reloaded
+/// policy's `profile_*` forbids cover the new file, so that change alone needs no restart. In
+/// log-only mode those forbids let a change through, so a path the running box does not already
+/// protect needs a restart.
+fn same_configuration(compiled: &str, running: &str, log_only: bool) -> bool {
+    let split = |text: &str| {
+        text.parse::<toml::Table>().ok().map(|mut table| {
+            let paths: Vec<toml::Value> = table
+                .remove("protected")
+                .and_then(|protected| protected.get("paths").cloned())
+                .and_then(|paths| paths.as_array().cloned())
+                .unwrap_or_default();
+            (table, paths)
+        })
+    };
+    match (split(compiled), split(running)) {
+        (Some((compiled, wanted)), Some((running, protected))) => {
+            compiled == running && (!log_only || wanted.iter().all(|path| protected.contains(path)))
+        }
+        _ => compiled == running,
+    }
+}
+
 /// A compiled policy that waits for a reload, and the forbids in it that `box` writes for every
 /// box.
 #[derive(Debug, Clone, PartialEq)]
@@ -72,6 +98,11 @@ impl ProfilePolicy {
             text: run.compiled.policy.clone(),
             generated: run.compiled.box_forbids.clone(),
         }
+    }
+
+    /// Whether the run records each policy denial and lets the action go ahead.
+    pub(super) fn log_only(&self) -> bool {
+        self.launcher.log_only
     }
 
     /// The policy that policy off installs: `OFF`, then the forbids that `box` writes for every box.
@@ -114,10 +145,11 @@ impl ProfilePolicy {
                 observations: None,
                 resources: self.launcher.resources.as_deref(),
                 install: self.launcher.install.as_deref(),
+                log_only: self.launcher.log_only,
             },
         )
         .map_err(|error| error.to_string())?;
-        if compiled.box_toml != self.config {
+        if !same_configuration(&compiled.box_toml, &self.config, self.launcher.log_only) {
             return Err(RESTART.into());
         }
         if compiled.policy == self.text {
@@ -145,6 +177,8 @@ enum Request {
 pub(super) struct PolicyControl {
     requests: Arc<Sender<Request>>,
     pub(super) changes: Receiver<(PolicyStatus, Option<String>)>,
+    /// Whether the run records each policy denial and lets the action go ahead.
+    pub(super) log_only: bool,
 }
 
 impl PolicyControl {
@@ -177,6 +211,7 @@ impl PolicyControl {
         profile: ProfilePolicy,
         reload: impl FnMut(&strands_box::Policy) -> Result<(), String> + Send + 'static,
     ) -> io::Result<Self> {
+        let log_only = profile.log_only();
         let (requests, receive) = mpsc::channel();
         let requests = Arc::new(requests);
         let (results, changes) = mpsc::channel();
@@ -234,7 +269,10 @@ impl PolicyControl {
             .name("box-policy".into())
             .spawn(move || {
                 Worker {
-                    status: PolicyStatus::default(),
+                    status: PolicyStatus {
+                        log_only: profile.launcher.log_only,
+                        ..PolicyStatus::default()
+                    },
                     pending: None,
                     profile,
                     results,
@@ -243,7 +281,11 @@ impl PolicyControl {
                 }
                 .run(receive);
             })?;
-        Ok(Self { requests, changes })
+        Ok(Self {
+            requests,
+            changes,
+            log_only,
+        })
     }
 }
 
@@ -265,6 +307,7 @@ where
         self.status.pending = self.pending.is_some();
         self.status.changed_at = Some(Instant::now());
         let _ = self.results.send((self.status, error));
+        self.status.toggle_refused = false;
     }
 
     fn refresh(&mut self) {
@@ -343,6 +386,14 @@ where
                     }
                 }
                 Ok(Request::Restore) if self.status.enabled => {}
+                // Policy off would replace the policy on trial, so a log-only run keeps it on.
+                Ok(Request::Toggle) if self.status.log_only => {
+                    // The status keeps a failed update's mark: only the toggle notice changes.
+                    self.status.toggle_refused = true;
+                    self.status.changed_at = Some(Instant::now());
+                    let _ = self.results.send((self.status, None));
+                    self.status.toggle_refused = false;
+                }
                 Ok(Request::Toggle | Request::Restore) => {
                     self.status.reloaded = false;
                     (policy.origin, policy.text) = if self.status.enabled {
@@ -398,6 +449,23 @@ pub(super) mod tests {
 
     impl Scene {
         pub(in crate::run) fn new() -> Self {
+            Self::in_mode(false)
+        }
+
+        /// A named profile's run, in log-only mode when `log_only` says so.
+        pub(in crate::run) fn in_mode(log_only: bool) -> Self {
+            let (root, folder, launch) = Self::launch_in_mode(log_only);
+            Self {
+                _root: root,
+                folder,
+                profile: launch.policy,
+            }
+        }
+
+        /// The root, the profile folder, and the launch of a named profile's run.
+        pub(in crate::run) fn launch_in_mode(
+            log_only: bool,
+        ) -> (tempfile::TempDir, PathBuf, super::super::Launch) {
             let root = tempfile::Builder::new()
                 .prefix("bx")
                 .tempdir_in("/tmp")
@@ -405,7 +473,8 @@ pub(super) mod tests {
             let home = root.path().canonicalize().unwrap().join("home");
             let workspace = home.join("project");
             let folder = home.join(".strands/box/profiles/test");
-            std::fs::create_dir_all(&workspace).unwrap();
+            std::fs::create_dir_all(workspace.join(".box")).unwrap();
+            std::fs::create_dir_all(home.join(".local/bin")).unwrap();
             std::fs::create_dir_all(&folder).unwrap();
             std::fs::write(
                 folder.join("profile.toml"),
@@ -416,22 +485,25 @@ pub(super) mod tests {
             let launcher = Launcher::from_host()
                 .home(home)
                 .environment(&[])
-                .search_path("/usr/bin:/bin");
+                .search_path("/usr/bin:/bin")
+                .log_only(log_only);
             let launch = launcher.prepare("test", &workspace, None).unwrap();
-            Self {
-                _root: root,
-                folder,
-                profile: launch.policy,
-            }
+            (root, folder, launch)
         }
 
         /// A run of a profile file outside the profile folders, with its policy beside it.
         pub(in crate::run) fn file() -> Self {
+            Self::file_in_mode(false)
+        }
+
+        /// A profile file's run, in log-only mode when `log_only` says so.
+        pub(in crate::run) fn file_in_mode(log_only: bool) -> Self {
             let root = tempfile::tempdir().unwrap();
             let home = root.path().canonicalize().unwrap().join("home");
             let workspace = home.join("my-agent/app");
             let folder = home.join("my-agent/box");
-            std::fs::create_dir_all(&workspace).unwrap();
+            std::fs::create_dir_all(workspace.join(".box")).unwrap();
+            std::fs::create_dir_all(home.join(".local/bin")).unwrap();
             std::fs::create_dir_all(&folder).unwrap();
             std::fs::write(
                 folder.join("profile.toml"),
@@ -443,7 +515,8 @@ pub(super) mod tests {
             let launcher = Launcher::from_host()
                 .home(home)
                 .environment(&[])
-                .search_path("/usr/bin:/bin");
+                .search_path("/usr/bin:/bin")
+                .log_only(log_only);
             let file = folder.join("profile.toml").display().to_string();
             let launch = launcher.prepare(&file, &workspace, None).unwrap();
             Self {
@@ -676,6 +749,26 @@ pub(super) mod tests {
         }
     }
 
+    /// **Ctrl+\ leaves policy on in a log-only run**, because policy off would replace the policy on
+    /// trial; the status says the toggle was refused, and nothing is installed.
+    #[test]
+    fn a_log_only_run_keeps_policy_on_when_asked_to_turn_it_off() {
+        let scene = Scene::in_mode(true);
+        let (sent, reloads) = mpsc::channel();
+        let policy = scene.start(move |policy| {
+            sent.send(policy.origin.clone()).unwrap();
+            Ok(())
+        });
+        policy.toggle().unwrap();
+        let (status, error) = received(&policy.changes);
+        assert!(error.is_none());
+        assert!(status.enabled && status.log_only && status.toggle_refused);
+        assert!(
+            reloads.recv_timeout(Duration::from_millis(300)).is_err(),
+            "no policy is installed"
+        );
+    }
+
     #[test]
     fn policy_off_is_installed_under_its_own_name_and_a_refusal_keeps_the_profile_name() {
         let scene = Scene::new();
@@ -799,6 +892,93 @@ pub(super) mod tests {
             .compile()
             .expect("a policy update, not a restart");
         assert!(updated.is_some_and(|policy| policy.text.contains("edited")));
+    }
+
+    /// **A change to `[protected]` alone needs no restart**, and any other change still does. In
+    /// log-only mode a newly protected path needs one too, because the forbids let a change through.
+    #[test]
+    fn only_a_protected_change_is_not_a_configuration_change() {
+        let running =
+            "name = \"b\"\n[agent]\ncommand = [\"/usr/bin/true\"]\n[protected]\npaths = [\"/a\"]\n";
+        let moved = "name = \"b\"\n[agent]\ncommand = [\"/usr/bin/true\"]\n[protected]\npaths = [\"/a\", \"/b\"]\n";
+        let changed =
+            "name = \"c\"\n[agent]\ncommand = [\"/usr/bin/true\"]\n[protected]\npaths = [\"/a\"]\n";
+        assert!(same_configuration(moved, running, false));
+        assert!(!same_configuration(changed, running, false));
+        // In log-only mode only a path the running box already protects can change.
+        assert!(!same_configuration(moved, running, true));
+        assert!(same_configuration(running, moved, true));
+        assert!(!same_configuration(changed, running, true));
+    }
+
+    /// **In a log-only run, an edit that names a rule file the run does not protect needs a
+    /// restart**, because the `profile_*` forbids that would cover it let a change through; the
+    /// same edit reloads in an enforcing run (`policy_off_after_a_reload_keeps_the_reloaded_forbids`).
+    #[test]
+    fn a_log_only_run_restarts_for_a_rule_file_it_does_not_protect() {
+        let scene = Scene::file_in_mode(true);
+        let policy = scene.start(|_| panic!("the new rule file must not reload"));
+        std::thread::sleep(Duration::from_millis(500));
+        while policy.changes.try_recv().is_ok() {}
+        scene.save("moved.dw", "");
+        scene.save(
+            "profile.toml",
+            "policies = [\"moved.dw\"]\n[agent]\ncommand = [\"/usr/bin/true\"]\n\
+             [profile]\nname = \"filed\"\n",
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let (status, error) = received(&policy.changes);
+            if error.as_deref() == Some(RESTART) {
+                assert!(status.log_only && !status.pending);
+                break;
+            }
+            assert!(Instant::now() < deadline, "no restart: {error:?}");
+        }
+    }
+
+    /// **The Ctrl+\ notice lasts one report**: the next status, such as an edit's, no longer says
+    /// the toggle was refused.
+    #[test]
+    fn a_refused_toggle_notice_clears_on_the_next_report() {
+        let scene = Scene::in_mode(true);
+        let policy = scene.start(|_| Ok(()));
+        policy.toggle().unwrap();
+        assert!(received(&policy.changes).0.toggle_refused);
+        scene.save("policy.dw", "forbid (principal, action, resource);");
+        let (status, _) = received(&policy.changes);
+        assert!(status.pending && !status.toggle_refused);
+    }
+
+    /// **A log-only run's commands keep its mode**: the reuse command adds `--log-only`, which
+    /// `--box-id` needs, and the banner's denials command lists the would-denies.
+    #[test]
+    fn a_log_only_run_prints_commands_that_keep_its_mode() {
+        for (log_only, reuse, denials) in [
+            (false, "--box-id {id}", "box runs history {id} --deny"),
+            (
+                true,
+                "--box-id {id} --log-only",
+                "box runs history {id} --would-deny",
+            ),
+        ] {
+            let (_root, _folder, launch) = Scene::launch_in_mode(log_only);
+            let id = launch.name().to_string();
+            assert!(
+                launch
+                    .reuse_command()
+                    .ends_with(&reuse.replace("{id}", &id)),
+                "{}",
+                launch.reuse_command()
+            );
+            assert!(
+                launch
+                    .history_command(true)
+                    .ends_with(&denials.replace("{id}", &id)),
+                "{}",
+                launch.history_command(true)
+            );
+        }
     }
 
     #[test]

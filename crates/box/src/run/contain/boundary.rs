@@ -92,7 +92,13 @@ impl ApprovedReach {
             .tables
             .iter()
             .map(|table| {
-                let mut reach = judge_lists(&table.spec, &table.name, &judged, protected_sources)?;
+                let mut reach = judge_lists(
+                    &table.spec,
+                    &table.name,
+                    table.runtime_reach,
+                    &judged,
+                    protected_sources,
+                )?;
                 commands.validate_reach(&table.name, &reach)?;
                 installation.validate_reach(&table.name, &reach)?;
                 let receiving = super::mounts::prepare(
@@ -148,16 +154,24 @@ impl ApprovedReach {
 fn judge_filesystem(
     spec: &ProcessSpec,
     table: &str,
+    runtime_reach: RuntimeReach,
     stored: &Record,
     protected_sources: &[AuthoritySource],
 ) -> Result<DirectReach, BoxError> {
-    judge_lists(spec, table, &stored.process_tables(), protected_sources)
+    judge_lists(
+        spec,
+        table,
+        runtime_reach,
+        &stored.process_tables(),
+        protected_sources,
+    )
 }
 
 /// The direct reach of one process table of the configuration whose tables are `tables`.
 pub(crate) fn judge_lists(
     spec: &ProcessSpec,
     table: &str,
+    runtime_reach: RuntimeReach,
     tables: &ProcessTables,
     protected_sources: &[AuthoritySource],
 ) -> Result<DirectReach, BoxError> {
@@ -187,6 +201,10 @@ pub(crate) fn judge_lists(
         policy: policy.as_deref(),
         authority_directories,
         upstream_trust: upstream_trust().to_vec(),
+        protected: &tables.protected,
+        // The workload drives the agent itself, so only a tool's or a server's own write grant
+        // may reach a `[protected] grants` folder.
+        admits_grants: runtime_reach == RuntimeReach::Leaf,
         // Only when the box declares a server at all: the search path matters because
         // `broker/mcp` execs the declared name against the operator's own `PATH`, outside
         // containment, and every declared name is bare.
@@ -539,7 +557,13 @@ impl Boundary {
                 approved
             }
             None => {
-                judged = judge_filesystem(spec, table, stored, site.protected_sources)?;
+                judged = judge_filesystem(
+                    spec,
+                    table,
+                    launch.runtime_reach,
+                    stored,
+                    site.protected_sources,
+                )?;
                 &judged
             }
         };
@@ -1917,6 +1941,41 @@ pub(crate) mod environment {
 mod tests {
     use super::*;
 
+    /// **A `[protected] grants` folder admits a tool's or a server's own write grant, never the
+    /// agent's**: `judge_lists` takes the table's `RuntimeReach`, so the agent's grant there gets
+    /// the `[protected]` refusal and a server's is judged as usual.
+    #[test]
+    fn a_grants_folder_admits_a_servers_write_grant_and_refuses_the_agents() {
+        let operator = tempfile::tempdir().expect("an operator home");
+        let home = operator.path().canonicalize().expect("a canonical home");
+        let trusted = home.join("trusted");
+        let cache = trusted.join("mcp-cache");
+        std::fs::create_dir_all(&cache).expect("a cache in a protected folder");
+        let quoted = toml::Value::String(cache.display().to_string()).to_string();
+        let spec: ProcessSpec = toml::from_str(&format!(
+            "command = [\"/bin/bash\"]\n[filesystem]\nread = [{quoted}]\nwrite = [{quoted}]\n"
+        ))
+        .expect("a table that writes the cache");
+        let tables = ProcessTables {
+            tables: Vec::new(),
+            policy: None,
+            declares_stdio_mcp: false,
+            source_paths: Vec::new(),
+            protected: crate::record::config::protected::Protected {
+                paths: vec![trusted.clone()],
+                except: Vec::new(),
+                grants: vec![cache.clone()],
+            },
+        };
+        crate::test_support::with_operator_home(&home, || {
+            judge_lists(&spec, "[mcp.server]", RuntimeReach::Leaf, &tables, &[])
+                .expect("a server's own grant reaches its cache");
+            let refusal = judge_lists(&spec, "[agent]", RuntimeReach::Agent, &tables, &[])
+                .expect_err("the agent's grant is refused");
+            assert!(refusal.to_string().contains("[protected]"), "{refusal}");
+        });
+    }
+
     use crate::record::config::RECORD_VERSION;
     use crate::record::config::mcp::McpServer;
     use crate::record::config::process::{ContainedMcp, Filesystem};
@@ -2251,6 +2310,7 @@ mod tests {
                 contained_mcp: Default::default(),
                 telemetry: Default::default(),
                 secret_source: Default::default(),
+                protected: Default::default(),
             };
             let attachment = Attachment {
                 proxy_port: 41080,
@@ -5195,7 +5255,13 @@ write = ["/Users/example/box-demo/aws-tmp"]
         let mut hook_spec = example.spec(CONTRACT_RECORD_EDIT);
         if cfg!(target_os = "linux") {
             let error = crate::test_support::with_operator_home(fixture.operator.path(), || {
-                judge_filesystem(&hook_spec, "[tool.record-edit]", &fixture.record, &[])
+                judge_filesystem(
+                    &hook_spec,
+                    "[tool.record-edit]",
+                    RuntimeReach::Leaf,
+                    &fixture.record,
+                    &[],
+                )
             })
             .expect_err("the example requests unsupported write-only access");
             assert!(

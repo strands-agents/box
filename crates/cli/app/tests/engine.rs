@@ -2156,6 +2156,39 @@ fn the_base_name_is_not_a_profile() {
     assert!(scene.runs().is_empty());
 }
 
+/// **An enforced `box run` names no `[protected]` table and creates nothing**: its forbids
+/// already keep the Shell and Monty out of what a later run trusts, so its record and its home stay
+/// as before.
+#[test]
+fn an_enforced_run_names_no_protected_table_and_creates_nothing() {
+    let scene = Scene::new();
+    scene.profile(
+        "plain",
+        r#"
+[agent]
+command = ["/bin/bash", "--noprofile", "--norc"]
+env.PATH = "/usr/bin:/bin"
+"#,
+        PROBE_POLICY,
+    );
+    let output = scene
+        .command(&scene.workspace(), "plain", &["-c", "true"])
+        .output()
+        .expect("box runs");
+    succeeded(&output);
+    assert!(
+        !scene.home().join(".local/bin").exists(),
+        "box creates no ~/.local/bin"
+    );
+    let [run] = scene.runs().try_into().expect("one run");
+    let config: toml::Table = std::fs::read_to_string(run.join("box.toml"))
+        .expect("the run's box.toml")
+        .parse()
+        .expect("TOML");
+    assert!(config.get("protected").is_none(), "{config:?}");
+    assert_eq!(config["policy"].as_str(), Some("policy.dw"));
+}
+
 #[test]
 fn the_agent_writes_its_own_storage_and_no_other_part_of_the_box_home() {
     let scene = Scene::new();
@@ -5877,4 +5910,175 @@ fn box_git_rewrites_github_ssh_remotes_to_https() {
         stdout(&output),
         "https://github.com/owner/repo.git\nhttps://github.com/owner/repo.git\n"
     );
+}
+
+/// **`box run --log-only` lets a policy denial through, records it, and still refuses a change to
+/// what a later run trusts**: Box Core's `[protected]` table keeps `~/.local/bin` and the project's
+/// `.box` closed, which the `protected_` and `project_configuration_` forbids alone would let
+/// through in log-only mode.
+#[test]
+fn a_log_only_run_lets_a_denial_through_and_keeps_what_a_later_run_trusts() {
+    let scene = Scene::new();
+    scene.profile("trial", PROBE, PROBE_POLICY);
+    std::fs::create_dir_all(scene.workspace().join(".box")).expect("the project's .box");
+    let local_bin = scene.home().join(".local/bin");
+    std::fs::create_dir_all(&local_bin).expect("a ~/.local/bin");
+    let allowed = scene.home().join("trial.txt");
+    let planted = local_bin.join("box");
+    let configured = scene.workspace().join(".box/profile.toml");
+    let script = [
+        check(
+            "denied write",
+            &format!("bash -c 'echo trial > {}'", allowed.display()),
+        ),
+        check(
+            "~/.local/bin write",
+            &format!("bash -c 'echo bad > {}'", planted.display()),
+        ),
+        check(
+            ".box write",
+            &format!("bash -c 'echo bad > {}'", configured.display()),
+        ),
+    ]
+    .concat();
+    let output = scene
+        .command_with(
+            &scene.workspace(),
+            "trial",
+            &["--log-only"],
+            &["-c", &script],
+        )
+        .output()
+        .expect("box runs");
+    succeeded(&output);
+    assert_eq!(
+        stdout(&output),
+        "denied write: yes\n~/.local/bin write: no\n.box write: no\n",
+        "{}",
+        stderr(&output)
+    );
+    assert!(!planted.exists() && !configured.exists());
+    assert!(
+        stderr(&output).contains("log-only mode"),
+        "Box Core states the mode: {}",
+        stderr(&output)
+    );
+    let [run] = scene.runs().try_into().expect("one run");
+    let config: toml::Table = std::fs::read_to_string(run.join("box.toml"))
+        .expect("the run's box.toml")
+        .parse()
+        .expect("TOML");
+    assert_eq!(config["policy"]["enforcement"].as_str(), Some("log_only"));
+    let paths = config["protected"]["paths"].as_array().expect("the paths");
+    let dot_box = scene
+        .workspace()
+        .join(".box")
+        .canonicalize()
+        .expect("the .box folder resolves");
+    assert!(
+        paths.contains(&dot_box.display().to_string().into()),
+        "{paths:?}"
+    );
+}
+
+/// **A log-only run refuses to start when the project has no `.box`**, because Box Core protects
+/// only a folder that exists, and the error says how to make it.
+#[test]
+fn a_log_only_run_refuses_a_project_without_its_box_folder() {
+    let scene = Scene::new();
+    scene.profile("trial", PROBE, PROBE_POLICY);
+    let output = scene
+        .command_with(
+            &scene.workspace(),
+            "trial",
+            &["--log-only"],
+            &["-c", "true"],
+        )
+        .output()
+        .expect("box runs");
+    assert!(!output.status.success(), "{}", stderr(&output));
+    let expected = scene.workspace().join(".box");
+    let message = stderr(&output)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        message.contains(&format!("mkdir -p {}`", expected.display())),
+        "the error names the folder and how to make it: {message}"
+    );
+    assert!(scene.runs().is_empty(), "no run is created");
+    assert!(!expected.exists(), "box creates nothing");
+}
+
+/// **`--box-id` refuses a saved run of the other policy mode, both ways**, because a box keeps one
+/// history, and a trial's actions would count toward an enforced run's rules.
+#[test]
+fn box_id_refuses_a_saved_run_of_the_other_mode() {
+    let scene = Scene::new();
+    scene.profile("trial", PROBE, PROBE_POLICY);
+    std::fs::create_dir_all(scene.workspace().join(".box")).expect("the project's .box");
+    std::fs::create_dir_all(scene.home().join(".local/bin")).expect("a ~/.local/bin");
+    let enforced = scene
+        .command(&scene.workspace(), "trial", &["-c", "true"])
+        .output()
+        .expect("box runs");
+    succeeded(&enforced);
+    let enforced_id = box_id(&new_run(&[], &scene.runs()));
+    let trial = scene
+        .command_with(
+            &scene.workspace(),
+            "trial",
+            &["--log-only"],
+            &["-c", "true"],
+        )
+        .output()
+        .expect("box runs");
+    succeeded(&trial);
+    let before = scene.runs();
+    let trial_id = scene
+        .runs()
+        .iter()
+        .map(|run| box_id(run))
+        .find(|id| *id != enforced_id)
+        .expect("the log-only run");
+
+    let collapsed = |output: &Output| {
+        stderr(output)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    for (flags, id, saved) in [
+        (
+            vec!["--log-only", "--box-id"],
+            &enforced_id,
+            "with policy enforced",
+        ),
+        (vec!["--box-id"], &trial_id, "in log-only mode"),
+    ] {
+        let mut flags: Vec<&str> = flags;
+        flags.push(id);
+        let output = scene
+            .command_with(&scene.workspace(), "trial", &flags, &["-c", "true"])
+            .output()
+            .expect("box runs");
+        assert!(!output.status.success(), "{flags:?}: {}", stderr(&output));
+        assert!(
+            collapsed(&output).contains(&format!("saved run {id} ran {saved}")),
+            "{flags:?}: {}",
+            stderr(&output)
+        );
+    }
+    assert_eq!(scene.runs(), before, "no run is created or changed");
+
+    let same = scene
+        .command_with(
+            &scene.workspace(),
+            "trial",
+            &["--log-only", "--box-id", &trial_id],
+            &["-c", "true"],
+        )
+        .output()
+        .expect("box runs");
+    succeeded(&same);
 }

@@ -51,6 +51,16 @@ A run's records, in `~/.strands/box/r/<box ID>/`, are the box's own decisions fo
 stay until `box profile clean` removes the run. They're a plain file on your machine, not a tamper-proof
 audit log.
 
+## A log-only run protects nothing
+
+In a [log-only run](policies.md#try-a-policy-in-log-only-mode), a request your policy would deny
+goes ahead. The box's shell and Python can read and change your home: your credential files, and
+files that run later outside any box, such as your shell's startup files, `~/.ssh`, and your git
+configuration. The box also sends a request with its credential even when your policy would deny
+it. The sandbox, the box's grants, and the protection of what a later run of `box` trusts still
+hold. Run log-only only in a disposable machine, such as a virtual machine or a container, that
+holds nothing you'd mind the agent changing.
+
 ## File rules decide only the box's shell
 
 A policy rule about files, such as one that forbids reading `.env` or forbids deletes, decides

@@ -210,6 +210,53 @@ pub enum Error {
         reason: &'static str,
     },
 
+    /// A log-only run needs a folder that a later run trusts to exist, so Box Core can protect it.
+    #[error(
+        "a log-only run needs {path} to exist: {reason}; create it with `mkdir -p {quoted}`, then \
+         run again",
+        path = path.display(),
+        quoted = crate::host::shell_quoted(path)
+    )]
+    LogOnlyFolderMissing {
+        /// The folder.
+        path: PathBuf,
+        /// Why a later run trusts it.
+        reason: &'static str,
+    },
+
+    /// A log-only run would leave a program that only `deny_write` keeps from the box's shell open.
+    #[error(
+        "a log-only run can't keep {program} safe: it is in the `deny_write` folder {folder} below \
+         the write grant {grant}, and log-only mode lets through the rules that keep the box's \
+         shell and Python out of that folder; run without `--log-only`, or move the program \
+         outside the write grant",
+        program = program.display(),
+        folder = folder.display(),
+        grant = grant.display()
+    )]
+    LogOnlyProgramUnderDenyWrite {
+        /// The program a run trusts.
+        program: PathBuf,
+        /// The `deny_write` folder that holds it.
+        folder: PathBuf,
+        /// The write grant that holds the folder.
+        grant: PathBuf,
+    },
+
+    /// `--box-id` names a saved run of the other policy mode.
+    #[error(
+        "saved run {id} ran {saved}, and this run is {asked}; a box keeps one policy history across \
+         modes, so this run would inherit what that run did; start a new run without `--box-id`"
+    )]
+    BoxIdOtherMode {
+        /// The saved run's ID.
+        id: String,
+        /// How the saved run applied its policy.
+        saved: &'static str,
+        /// How this run applies its policy.
+        asked: &'static str,
+    },
+
     /// The project holds a profile file that an earlier run loaded, outside the project's `.box`.
     #[error(
         "project {workspace} holds the profile file {profile}, which a box in this project could \

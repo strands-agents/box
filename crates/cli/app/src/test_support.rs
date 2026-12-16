@@ -407,6 +407,7 @@ mod trial {
                     observations: None,
                     resources: None,
                     install: None,
+                    log_only: false,
                 },
             )?;
             let _ = discovery;

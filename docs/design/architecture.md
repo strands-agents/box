@@ -309,7 +309,7 @@ interpreters are part of the code the operator must trust.
    It refuses a write grant that covers a configured tool program or the program of a secret source.
    It checks each process specification's filesystem grants, then binds the broker socket.
    A grant it cannot check stops startup, and so does a writable grant over the host trust that
-   `SSL_CERT_FILE` or `SSL_CERT_DIR` names.
+   `SSL_CERT_FILE` or `SSL_CERT_DIR` names, or over a `[protected]` path.
 6. It builds and discloses the sandbox grants for each tool, then for the agent.
    Box [prints every direct filesystem grant to stderr](decisions.md#direct-filesystem-reach-is-declared-and-disclosed)
    because those accesses do not produce `fs:*` decisions. If Box cannot build a tool's sandbox

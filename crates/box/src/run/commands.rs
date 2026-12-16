@@ -681,6 +681,7 @@ mod tests {
             contained_mcp: Default::default(),
             telemetry: Default::default(),
             secret_source: Default::default(),
+            protected: Default::default(),
         }
     }
 
@@ -697,6 +698,8 @@ mod tests {
                 policy: None,
                 authority_directories: Vec::new(),
                 upstream_trust: Vec::new(),
+                protected: &crate::record::config::protected::UNPROTECTED,
+                admits_grants: false,
                 program_search_directories: Vec::new(),
                 source_paths: &[],
             },
@@ -2008,6 +2011,7 @@ mod left_out_tests {
             contained_mcp: Default::default(),
             telemetry: Default::default(),
             secret_source: Default::default(),
+            protected: Default::default(),
         }
     }
 

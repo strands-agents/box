@@ -832,8 +832,9 @@ one policy engine decides for the whole box. See [the interpreters run in the bo
 process](decisions.md#the-interpreters-run-in-the-trusted-process).
 
 Each one asks policy before it touches a file, then applies the reachable paths check. This check also refuses changes to
-configured tool programs, the programs of declared secret sources, and the installed trusted
-binaries, including changes to their enclosing paths. Before changing a directory, it also scans
+configured tool programs, the programs of declared secret sources, the installed trusted
+binaries, and each [`[protected]`](../user/config.md#protected) path outside its exceptions,
+including changes to their enclosing paths. Before changing a directory, it also scans
 for hard-link names of commands admitted through the startup scan. Reads remain subject to policy.
 These checks are separate from the agent's own grants.
 

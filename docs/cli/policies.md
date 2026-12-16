@@ -49,7 +49,12 @@ Each run's policy comes from three places:
    [toolchain](profiles.md#toolchains), an MCP server, and the project access each come with the
    rules they need, written again on every run ([Rules from packs and profiles](#rules-from-packs-and-profiles)).
 3. **Box Core's own checks.** Box Core runs the box. Whatever your rules permit, no request reaches
-   the box's own folder or the configuration and policy the run loaded.
+   the box's own folder or the configuration and policy the run loaded. In a
+   [log-only run](#try-a-policy-in-log-only-mode), whose policy lets denials through, `box` also
+   asks Box Core to keep the box's shell and Python from changing what a later run trusts: the box
+   home, the `box` command's folders, your profile and rule files, and the project's `.box`. The
+   folders the run itself writes stay writable: its storage and its tools' storage. Only the tool
+   or MCP server that uses a scratch folder or a launcher cache can write to it.
 
 So even when `policy.dw` names no host, the agent reaches its model and its toolchains' package
 hosts: the agent's packs and its tool packs ask for them.
@@ -245,12 +250,48 @@ check `access` too.
 `~/.strands/box/packages/current/resources/policies/scoped/policy.dw`, into the profile's folder under a
 new name, and list it in `policies` in place of `policy.dw`.
 
+## Try a policy in log-only mode
+
+Run `box run claude --log-only` to see what a task needs before you enforce a policy. Box decides
+every request as usual, but a request your policy would deny goes ahead, and the run history
+records it as one your policy would deny. Then list those requests and write the rules they need:
+
+```sh
+box runs history b-5b8e3d70c92f14ab --would-deny
+```
+
+Your policy protects nothing during the run, so read
+[A log-only run protects nothing](limitations.md#a-log-only-run-protects-nothing) first. These
+still apply:
+
+- the sandbox around the agent and its tools, and their filesystem grants
+- Box refuses changes, not reads, to what a later run trusts: the box home, the `box` command's
+  folders, your profile and rule files, and the project's `.box`
+- the box's own folder and the configuration it loaded
+
+A log-only run refuses to start when the project has no `.box` folder, when `~/.local/bin` is
+missing, or when you set `BOX_HOME` and `~/.strands/box` doesn't exist. Box protects only a folder
+that exists, and a later run reads each of them. The message names the folder and the `mkdir -p` command that makes it. It also refuses a
+program under a write grant that only a `deny_write` folder keeps from the box's shell, because
+log-only lets the `deny_write` rules through.
+
+While the run is log-only, the [activity banner](cli.md#the-activity-banner) says `LOG-ONLY`,
+counts the requests your policy would deny apart from what Box still refused, and leaves policy on
+when you press **Ctrl+\\**. A
+policy edit reloads as usual, unless it names a rule file the run doesn't protect yet; then restart
+the run.
+
+Each `box run` starts with fresh history. `--box-id` doesn't mix modes: a log-only run can't reuse
+an enforced run's box, and an enforced run can't reuse a log-only run's box, because a box keeps
+one history and the trial's actions would count toward your rules.
+
 ## Commands for policies
 
 | To | Run |
 | --- | --- |
 | Check your rules, and see the whole policy a run gets | [`box profile show claude --full`](cli.md#box-profile-show) |
 | See which rule decided each request | [`box runs history b-5b8e3d70c92f14ab`](cli.md#box-runs-history) |
+| See what a policy would deny before you enforce it | [`box run claude --log-only`](#try-a-policy-in-log-only-mode) |
 | Have a coding agent write rules for you | [`box help agent`](cli.md#box-help-agent) |
 | Start a profile from a different policy | [`box profile edit claude`](cli.md#box-profile-edit) |
 

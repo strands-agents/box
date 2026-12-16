@@ -40,6 +40,8 @@ pub(super) struct Operation {
     pub(super) resource: String,
     pub(super) reason: String,
     pub(super) kind: [u8; 32],
+    /// Whether log-only mode let a denied operation go ahead.
+    pub(super) let_through: bool,
 }
 
 pub(super) struct ActivityEntry<'a> {
@@ -85,6 +87,7 @@ impl Operation {
                 "the request was refused"
             })),
             kind: kind.finalize().into(),
+            let_through: false,
         }
     }
 }
