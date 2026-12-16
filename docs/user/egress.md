@@ -162,7 +162,8 @@ required = false
 
 A request without the placeholder goes on without this credential, and policy still decides it. A
 request that carries another value where the placeholder goes is refused, as it is with `required =
-true`.
+true`. For a query parameter, a key with no value counts as a value there, and so does each spelling
+of the key that the gateway strips, such as `api%5Fkey` for `api_key`.
 
 ## Destinations
 
@@ -516,7 +517,8 @@ not upgrade `rust-lang.org`.
 | `secret.env` is a list on an `env://NAME` route and does not include `NAME` | Add `NAME` to the list. Box reads the key from `NAME`. |
 | `env` is an empty list, or names one variable twice | Name each variable once. |
 | An entry sets both `secret` and a `credential` table | Keep one. `secret` is the short form of one credential. |
-| A `credential` id is empty, or holds a character other than a letter, a digit, `.`, `_`, or `-` | Rename the credential. |
+| A `credential` id is empty, or holds a character other than a letter, a digit, `_`, or `-` | Rename the credential. |
+| Two credentials of one route name one `ref` | Give each credential a secret of its own, or keep one credential. |
 | Two credentials of one route attach at one header or query parameter | Give each credential a place of its own. |
 | Two credentials of one route hold a placeholder in one variable | Give each credential a variable of its own. |
 | Two credentials of one route sign the request, or one attaches at `Authorization` or an `x-amz-` header beside a signing credential | Keep one signing credential, and attach the others at headers the signature doesn't write. |

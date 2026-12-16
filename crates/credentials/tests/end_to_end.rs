@@ -760,6 +760,69 @@ fn an_optional_route_skips_an_absent_placeholder_and_refuses_a_foreign_one() {
     clear_var("E2E_OPTIONAL_TOKEN");
 }
 
+/// An optional query route skips only a request that names its key under no spelling, because the
+/// gateway strips every spelling and the upstream may decode any of them.
+#[test]
+fn an_optional_query_route_refuses_its_key_under_any_spelling() {
+    set_var("E2E_OPTIONAL_QUERY_KEY", "optional_real_query_key");
+
+    let opened = Vault::open(
+        VaultConfig::new(Backend::local(), "tenant-a").route(
+            RouteSpec::opaque(
+                DestinationPattern::parse("api.optional-query.example").unwrap(),
+                Locator::parse_uri("env://E2E_OPTIONAL_QUERY_KEY").unwrap(),
+                InjectMode::query_param("api_key").unwrap(),
+            )
+            .phantom_check(PhantomCheck::Optional),
+        ),
+    )
+    .unwrap();
+    let phantom = opened.phantoms()[0].token().to_string();
+    let store = opened.into_vault();
+    let attach = |query: &str| {
+        store.attach_for(Outbound {
+            destination: dest("api.optional-query.example", 443, "/v1/data"),
+            method: "GET",
+            url: "https://api.optional-query.example/v1/data",
+            query,
+            headers: &[],
+            body: b"",
+        })
+    };
+
+    let skipped = attach("a=1")
+        .expect("a request without the key is no failure on an optional route")
+        .expect("the optional route governs the destination");
+    assert!(
+        skipped.set_query().next().is_none(),
+        "an optional route attaches nothing to a request without its key"
+    );
+
+    for query in [
+        "api_key=OWN",
+        "api%5Fkey=OWN",
+        "api%5fkey=OWN",
+        "%61pi_key=OWN",
+        "a=1&api%5Fkey",
+    ] {
+        assert!(
+            attach(query).is_err(),
+            "an optional route refuses {query:?}, a value at its key"
+        );
+    }
+
+    let attached = attach(&format!("api_key={phantom}"))
+        .expect("the route's own placeholder attaches")
+        .expect("the optional route governs the destination");
+    let set: Vec<(&str, &str)> = attached
+        .set_query()
+        .map(|(name, value)| (name, value.as_str()))
+        .collect();
+    assert_eq!(set, [("api_key", "optional_real_query_key")]);
+
+    clear_var("E2E_OPTIONAL_QUERY_KEY");
+}
+
 /// Two bindings matching one destination fail closed rather than the vault guessing which secret
 /// to attach to the host.
 #[test]

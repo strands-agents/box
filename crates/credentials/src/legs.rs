@@ -6,7 +6,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use zeroize::Zeroizing;
 
-use crate::attach::{Attachment, Outbound, extract_slot, header_value, query_value};
+use crate::attach::{Attachment, Outbound, extract_slot, header_value, query_names, query_value};
 use crate::sources::{
     AwsAcquisition, AwsResolution, AwsSource, CREDSD_SCHEME, CredsdClient,
     credsd_session_credentials,
@@ -345,8 +345,8 @@ pub(crate) fn wire_forms(inject: &InjectMode, secret: &str) -> Vec<Zeroizing<Str
     forms
 }
 
-/// Read the phantom the harness placed at `location`.
-/// Whether the request holds any value where `location` reads the phantom, placeholder or not.
+/// Whether the request holds any value where `location` reads the phantom, counting a query key
+/// under every spelling the gateway strips.
 fn location_holds_a_value(req: &Outbound<'_>, location: &InjectMode) -> bool {
     match location {
         InjectMode::Header { header_name, .. } => header_value(
@@ -357,10 +357,11 @@ fn location_holds_a_value(req: &Outbound<'_>, location: &InjectMode) -> bool {
         InjectMode::BasicAuth => header_value(req.headers, DEFAULT_CRED_HEADER).is_some(),
         // A path is always there, so a path route never reads an absent placeholder.
         InjectMode::UrlPath { .. } => true,
-        InjectMode::QueryParam { name, .. } => query_value(req.query, name).is_some(),
+        InjectMode::QueryParam { name, .. } => query_names(req.query, name),
     }
 }
 
+/// Read the phantom the harness placed at `location`.
 fn observe_phantom(req: &Outbound<'_>, location: &InjectMode) -> Option<Zeroizing<String>> {
     let observed = match location {
         InjectMode::Header {

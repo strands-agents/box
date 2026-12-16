@@ -295,8 +295,8 @@ always](./decisions.md#a-route-may-set-the-phantom-check-to-advisory).
 `required = false` sits between them. A request with nothing where the placeholder goes, such as no
 header of that name, goes on without this credential. A request with any other value there is still
 refused, including one that does not fit the credential's format, such as `token <placeholder>` for
-`Bearer {}`. It suits a
-credential that only some calls need, beside one that every call needs. The credentials crate calls
+`Bearer {}`. A query key counts even with no value, and under every spelling the gateway strips,
+such as `api%5Fkey`, since an upstream may read either as the credential's. It suits a credential that only some calls need, beside one that every call needs. The credentials crate calls
 it `PhantomCheck::Optional`; `phantom` is `Strict` and `always` is `Advisory`.
 
 Some clients wait for an authentication challenge. They send their first request with no credential,

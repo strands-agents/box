@@ -286,6 +286,48 @@ pub(crate) fn query_value<'a>(query: &'a str, name: &str) -> Option<&'a str> {
     })
 }
 
+/// Whether any parameter of `query` names `name` once its key is decoded, with or without a value.
+pub(crate) fn query_names(query: &str, name: &str) -> bool {
+    query
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .any(|pair| decode_query_key(pair.split_once('=').map_or(pair, |(key, _)| key)) == name)
+}
+
+/// Decode one query key, `+` as a space and `%XX` as its byte, so every key the gateway strips
+/// counts as the credential's key.
+fn decode_query_key(key: &str) -> String {
+    let bytes = key.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let escaped = (bytes[i] == b'%')
+            .then(|| bytes.get(i + 1..i + 3))
+            .flatten()
+            .and_then(|hex| Some((hex_digit(hex[0])? << 4) | hex_digit(hex[1])?));
+        match (bytes[i], escaped) {
+            (_, Some(byte)) => {
+                out.push(byte);
+                i += 3;
+            }
+            (b'+', None) => {
+                out.push(b' ');
+                i += 1;
+            }
+            (byte, None) => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// The value of one hex digit, either case.
+fn hex_digit(byte: u8) -> Option<u8> {
+    (byte as char).to_digit(16).map(|digit| digit as u8)
+}
+
 /// Look up a header value case-insensitively, matching HTTP semantics.
 pub(crate) fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
     headers
@@ -454,6 +496,31 @@ mod tests {
     fn query_value_reads_the_named_parameter() {
         assert_eq!(query_value("a=1&api_key=k&b=2", "api_key"), Some("k"));
         assert_eq!(query_value("a=1", "missing"), None);
+    }
+
+    /// Every spelling the gateway's strip treats as `name` counts as naming it.
+    #[test]
+    fn query_names_matches_every_spelling_of_the_key() {
+        for query in [
+            "api_key=x",
+            "a=1&api%5Fkey=x",
+            "api%5fkey=x",
+            "%61pi_key",
+            "api_key",
+        ] {
+            assert!(query_names(query, "api_key"), "{query}");
+        }
+        assert!(query_names("api+key=x", "api key"));
+        for query in [
+            "",
+            "a=1",
+            "api_keys=x",
+            "xapi_key=x",
+            "api%5Gkey=x",
+            "v=api_key",
+        ] {
+            assert!(!query_names(query, "api_key"), "{query}");
+        }
     }
 
     #[test]
