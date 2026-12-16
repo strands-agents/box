@@ -244,7 +244,7 @@ when = { variable = "inputs.claude.import-mcp", equals = "true" }   # only when 
 The first three roles are for a server at a URL, and the last two for a server on your machine.
 
 - `box` writes every server into `target` while `target-key` is missing there, or is empty below
-  the top level. After that, each run brings the section up to date one server at a time, as a
+  the top level and `box` has not written it before. After that, each run brings the section up to date one server at a time, as a
   [`sync`](#copy-files-into-storage) copy brings each file: a server you add, change, or remove on
   your machine reaches the agent, over an agent edit to that server too, and a server that only
   the agent changed, added, or removed stays as the agent left it. A file the row did not read

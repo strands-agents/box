@@ -1316,8 +1316,8 @@ stays; a value the host removed is removed from the copy. A path with no record,
 made before the row had `sync`, keeps a value that differs and is printed once, and takes a value
 the copy lacks. The rest of the file, which the agent writes, is never read for the record. A first
 copy starts the file's record again. Each `set` row still applies on every run. When the host file
-is absent, unreadable, or refused, the kept values stay as they are and the run goes on; a copy
-that does not parse stops the run. When the host file holds none of the kept values and the row
+is absent, unreadable, refused, or does not parse, the kept values stay as they are, the run
+prints why, and it goes on; a copy that does not parse stops the run. When the host file holds none of the kept values and the row
 has no `set`, a first copy makes no file, so the agent can make its own.
 
 A run writes a copy that the box can change, so the rewrite trusts nothing in it
@@ -1519,7 +1519,8 @@ together after the existing tables, including nested tables and arrays of tables
 inline table, where the section and each missing parent are inline tables in place. A parent on
 the path that is not a table, or a section that is not a table, leaves the file unchanged. An
 empty section below the top level, such as `projects.<workspace>.mcpServers`, which the agent
-writes by default, counts as absent.
+writes by default, counts as absent while the record has none of it; with a record, the box
+emptied it, and the removals stay.
 
 When the section is there, each run follows the host one server at a time, by the table in
 [`sync`](#sync). The record in `copies.json` holds, by storage file, the section's key path, and
@@ -1528,8 +1529,9 @@ value. A server that the host added, changed, or removed reaches the section, an
 edit to that server; a server that the box changed, added, or removed, which the host did not
 change, stays. A section with no record, such as one an earlier `box` saved, keeps each saved
 server that differs from the host, names it once, and takes each host server it lacks. A server
-that this run writes into another section, because a later row of the same name wins, is not gone
-from the host, so it stays where it is. Writing the section rewrites only the servers that change:
+that the section's own row still lists, which a later row of the same name takes into another
+section, is not gone from the host, so it stays where it is; a server that the row no longer
+lists is gone, though another row lists one of that name. Writing the section rewrites only the servers that change:
 other servers, other settings, and TOML comments stay. Inactive rows create no import target, but
 their resolved target definitions remain available for
 [context observation](telemetry.md#stored-mcp-configuration). Removing the section makes the next

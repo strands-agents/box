@@ -32,6 +32,9 @@ pub struct Config {
     /// Whether each row that writes here read its file, so a server that `servers` lacks is gone
     /// from the host.
     pub(crate) complete: bool,
+    /// Each server that a row writing here lists on the host, including one that a later row of
+    /// the same name takes into another section.
+    pub(crate) listed: BTreeSet<String>,
 }
 
 /// Each server of one MCP section as `box` last wrote it, by name: the SHA-256 of its entry as
@@ -181,20 +184,10 @@ impl Config {
         }
     }
 
-    /// The names of the servers this run writes here.
-    pub(crate) fn names(&self) -> impl Iterator<Item = String> + '_ {
-        self.servers.keys().cloned()
-    }
-
     /// Follow the host in the saved `text`: each server, by [`step`], from the host's entry, the
-    /// entry `box` last wrote (`last`), and the saved one. A server that `others` names, which
-    /// another section of this run takes, stays as it is.
-    fn merge(
-        &self,
-        text: &str,
-        last: Option<&Written>,
-        others: &BTreeSet<String>,
-    ) -> Result<Merged, Error> {
+    /// entry `box` last wrote (`last`), and the saved one. A server that this section's rows still
+    /// list, which a later row of the same name takes into another section, stays as it is.
+    fn merge(&self, text: &str, last: Option<&Written>) -> Result<Merged, Error> {
         let document = self
             .target
             .kind
@@ -218,7 +211,9 @@ impl Config {
         let Some(saved) = section.as_object() else {
             return Ok(Merged::Invalid);
         };
-        if saved.is_empty() && self.target.key.len() > 1 {
+        // The agent writes an empty section below the top level by default; with a record, an
+        // empty one is what the box left.
+        if saved.is_empty() && self.target.key.len() > 1 && last.is_none() {
             return Ok(Merged::Absent);
         }
         let names: BTreeSet<&String> = self
@@ -233,7 +228,7 @@ impl Config {
         for name in names {
             let host = self.servers.get(name);
             let recorded = last.map(|last| last.get(name));
-            if host.is_none() && others.contains(name) {
+            if host.is_none() && self.listed.contains(name) {
                 if let Some(Some(entry)) = recorded {
                     written.insert(name.clone(), entry.clone());
                 }
@@ -366,14 +361,13 @@ impl Config {
 
     /// Bring the section up to date with the host, as `last` says what `box` last wrote there,
     /// and write only when `write` holds: an absent section gets every server, and a saved one is
-    /// followed server by server. `others` names the servers this run writes into another section.
-    /// The written record is `None` when the run learned nothing about the host or the section.
+    /// followed server by server. The written record is `None` when the run learned nothing about
+    /// the host or the section.
     pub fn follow(
         &self,
         base: &Path,
         run: &Path,
         last: Option<&Written>,
-        others: &BTreeSet<String>,
         write: bool,
     ) -> Result<(Import, Option<Written>), Error> {
         if !self.complete || (self.servers.is_empty() && last.is_none_or(BTreeMap::is_empty)) {
@@ -450,7 +444,7 @@ impl Config {
             Err(error) => return Err(io_error("open", path, error)),
         };
         let (import, text, written) = match &previous {
-            Some((_, text)) => match self.merge(text, last, others)? {
+            Some((_, text)) => match self.merge(text, last)? {
                 Merged::Invalid => return Ok((Import::InvalidSection, None)),
                 Merged::Absent if self.servers.is_empty() => {
                     return Ok((Import::Empty, Some(Written::new())));
@@ -593,7 +587,7 @@ mod tests {
     /// One run's follow of `config` with no record, as a first run after an upgrade has.
     fn import(config: &Config, root: &Path) -> Result<Import, Error> {
         config
-            .follow(root, root, None, &BTreeSet::new(), true)
+            .follow(root, root, None, true)
             .map(|(import, _)| import)
     }
 
@@ -609,6 +603,7 @@ mod tests {
             }))
             .unwrap(),
             complete: true,
+            listed: BTreeSet::new(),
         }
     }
 
@@ -861,18 +856,16 @@ command = "server"
                 "local": {"command": "first"},
             }));
             std::fs::create_dir(root.path().join("storage")).unwrap();
-            let path = &config.target.path;
-            let none = BTreeSet::new();
-            let run = |config: &Config, last: Option<&Written>, others: &BTreeSet<String>| {
-                config
-                    .follow(root.path(), root.path(), last, others, true)
-                    .unwrap()
+            let path = config.target.path.clone();
+            let path = &path;
+            let run = |config: &Config, last: Option<&Written>| {
+                config.follow(root.path(), root.path(), last, true).unwrap()
             };
             let saved = || -> Value {
                 let text = std::fs::read_to_string(path).unwrap();
                 kind.parse(&text).unwrap()["servers"].clone()
             };
-            let (import, first) = run(&config, None, &none);
+            let (import, first) = run(&config, None);
             assert_eq!(import, Import::Imported);
 
             let edited = match kind {
@@ -887,7 +880,7 @@ command = "server"
                     .to_string(),
             };
             std::fs::write(path, &edited).unwrap();
-            let (import, second) = run(&config, first.as_ref(), &none);
+            let (import, second) = run(&config, first.as_ref());
             assert_eq!(
                 import,
                 Import::Followed(Changes {
@@ -902,7 +895,7 @@ command = "server"
                 "docs": {"url": "https://changed.example.com"},
                 "new": {"command": "new"},
             }));
-            let (import, third) = run(&config, second.as_ref(), &none);
+            let (import, third) = run(&config, second.as_ref());
             assert_eq!(
                 import,
                 Import::Followed(Changes {
@@ -928,24 +921,53 @@ command = "server"
             }
 
             config.servers = servers(serde_json::json!({"new": {"command": "new"}}));
-            let elsewhere = BTreeSet::from(["docs".to_string()]);
-            let (import, fourth) = run(&config, third.as_ref(), &elsewhere);
+            config.listed = BTreeSet::from(["docs".to_string(), "new".to_string()]);
+            let (import, fourth) = run(&config, third.as_ref());
             assert_eq!(
                 import,
                 Import::Followed(Changes {
                     kept: vec!["mine".into()],
                     ..Changes::default()
                 }),
-                "another section takes docs, so it is not gone from the host"
+                "this section's row still lists docs, which another section takes"
             );
             assert!(fourth.unwrap().contains_key("docs"));
 
             config.servers.clear();
             config.complete = false;
             let before = std::fs::read_to_string(path).unwrap();
-            assert_eq!(run(&config, third.as_ref(), &none), (Import::Empty, None));
+            assert_eq!(run(&config, third.as_ref()), (Import::Empty, None));
             assert_eq!(std::fs::read_to_string(path).unwrap(), before);
         }
+    }
+
+    /// With a record, an empty project section is the box's own: the box removed each server, and
+    /// the removal stays while the host keeps them. With none, the section is filled.
+    #[test]
+    fn a_project_section_the_box_emptied_stays_empty_while_the_host_keeps_its_servers() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = config(root.path(), Format::Json);
+        config.target.key = vec!["projects".into(), "/w".into(), "mcpServers".into()];
+        std::fs::create_dir_all(root.path().join("storage")).unwrap();
+        let emptied = r#"{"projects": {"/w": {"mcpServers": {}}}}"#;
+        std::fs::write(&config.target.path, emptied).unwrap();
+        let last = Written::from([("docs".to_string(), value_entry(&config.servers["docs"]))]);
+        let (outcome, written) = config
+            .follow(root.path(), root.path(), Some(&last), true)
+            .unwrap();
+        assert_eq!(
+            outcome,
+            Import::Followed(Changes {
+                kept: vec!["docs".into()],
+                ..Changes::default()
+            })
+        );
+        assert_eq!(written, Some(last));
+        assert_eq!(
+            std::fs::read_to_string(&config.target.path).unwrap(),
+            emptied
+        );
+        assert_eq!(import(&config, root.path()).unwrap(), Import::Imported);
     }
 
     #[test]

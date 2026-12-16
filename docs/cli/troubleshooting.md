@@ -337,8 +337,9 @@ the agent's saved settings in storage, one server at a time, and
 its settings. A server that the box changed, added, or removed in its own copy stays as the box
 left it until you change that server on your machine; then your entry replaces the box's, and the
 line says `replaced the box's edit of`. `box profile show` prints a `settings` line for each
-section, such as `keeps the box's edit of "docs"`. With no notice, the saved section matches, but
-that does not mean the agent loaded each server.
+section, such as `keeps the box's edit of "docs"`. With no notice, the run changed nothing in the
+saved section, which can still hold a box edit; and a saved server does not mean the agent loaded
+it.
 
 To take your machine's entry for every server of a section now:
 

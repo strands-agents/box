@@ -1140,6 +1140,54 @@ fn the_boxs_mcp_settings_follow_the_host_over_three_runs_and_box_toml_never_read
     );
 }
 
+/// A server the host lists for the project and for the user goes into the project section, which
+/// Claude Code reads first. When the host takes it out of the project, the project section loses
+/// it, though the user level still lists one of that name.
+#[test]
+fn a_server_the_host_takes_out_of_the_project_leaves_the_project_section() {
+    let host = FakeHost::new();
+    let workspace = host.project().display().to_string();
+    let write = |project: serde_json::Value| {
+        std::fs::write(
+            host.home().join(".claude.json"),
+            serde_json::json!({
+                "mcpServers": {"x": {"url": "https://user.example.com/mcp"}},
+                "projects": {workspace.clone(): {"mcpServers": project}},
+            })
+            .to_string(),
+        )
+        .expect("a host file");
+    };
+    host.profile()
+        .with("claude")
+        .option("claude.import-mcp", "true")
+        .with("bedrock")
+        .create()
+        .expect("a profile")
+        .write(false)
+        .expect("a write");
+    let copy =
+        storage_root(&host.home().join(".strands/box"), "claude").join("agent/config/.claude.json");
+    let project_servers = || -> serde_json::Value {
+        let copy: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&copy).expect("the copy")).expect("JSON");
+        copy["projects"][&workspace]["mcpServers"].clone()
+    };
+    write(serde_json::json!({"x": {"url": "https://project.example.com/mcp"}}));
+    host.launcher()
+        .prepare("claude", &host.project(), None)
+        .expect("a first launch");
+    assert_eq!(
+        project_servers(),
+        serde_json::json!({"x": {"url": "https://project.example.com/mcp"}})
+    );
+    write(serde_json::json!({}));
+    host.launcher()
+        .prepare("claude", &host.project(), None)
+        .expect("a second launch");
+    assert_eq!(project_servers(), serde_json::json!({}));
+}
+
 #[test]
 fn claude_code_comes_from_its_install_not_the_link_to_it() {
     let host = FakeHost::new();

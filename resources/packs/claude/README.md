@@ -157,9 +157,9 @@ profile, as `mcpServers`. Each project's servers go in that project's own sectio
 `projects["<project path>"].mcpServers`, the first time you run the profile there, so a project's
 servers show up only in that project. After that, each run brings in a server you add, change, or
 remove, and keeps one that you changed only in the box, such as with `claude mcp add` there. Claude Code writes an empty project section itself on its
-first run in a project, so `box` still fills an empty project section. If your first project has
-a `docs` server that replaces your own `docs` server, your own entry is left out and may be
-missing when you use the profile in other projects.
+first run in a project, so `box` still fills an empty project section that it never wrote. If your
+first project has a `docs` server that replaces your own `docs` server, your own entry is left out
+there, and comes in on the first run in a project without one.
 
 `box` fills in each variable in a local server's `command` and `env`, such as `${GITHUB_TOKEN}` or
 `${LOG_LEVEL:-info}`, from the shell you run `box` in. In `env`, `~/` at the start of a value means

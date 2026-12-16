@@ -1154,8 +1154,8 @@ operator's value of a variable that a secret source's `pass-secret-env` entry co
 such as `OP_SESSION_*` included, or when its `env` sets such a variable. An entry whose argument, as written, holds such a value loses its `args`, even when a final stdio declaration matches it, and its server is left out. A matching server name
 or partial wildcard overlap is insufficient. Other entries retain their environment fields
 without host variable expansion, so literal keys in those fields remain visible to the agent, and
-the skip line says so when a profile table with `type` replaces the entry. A saved import keeps the
-fields it was written with until the operator refreshes it.
+the skip line says so when a profile table with `type` replaces the entry. A saved entry takes the
+import's fields on the next run, unless the agent changed that entry.
 Remote entries retain plain headers and variable references. Import copies no other host settings
 and grants no permissions.
 
@@ -1170,8 +1170,8 @@ The host configuration is read on every run to decide permissions. Editing the s
 configuration does not change those permissions. A host edit can therefore leave a saved
 server entry unusable until the saved configuration is refreshed.
 
-An import writes every server when its destination key is absent or is an empty nested section.
-No host entries and no record of earlier entries means no write.
+An import writes every server when its destination key is absent, or is an empty nested section
+that `box` has no record of. No host entries and no record of earlier entries means no write.
 Invalid JSON or TOML fails without changing the file. Symlinks, hard links, or non-file targets
 are left unchanged; symlink parents are refused. Rows sharing a target must use the same format.
 They can name the same section or separate sections, but one section cannot be inside the other.

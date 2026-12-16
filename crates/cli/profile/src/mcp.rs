@@ -930,16 +930,21 @@ pub(crate) fn detect(
                 target: target.clone(),
                 servers: Map::new(),
                 complete: true,
+                listed: BTreeSet::new(),
             });
         }
-        let entry = (row.file.clone(), read(row, &mut documents, &mut found));
-        if entry.1 != Reading::Read
-            && let Some(config) = servers
-                .configs
-                .iter_mut()
-                .find(|config| Some(&config.target) == row.target.as_ref())
+        let mut listed = BTreeSet::new();
+        let entry = (
+            row.file.clone(),
+            read(row, &mut documents, &mut found, &mut listed),
+        );
+        if let Some(config) = servers
+            .configs
+            .iter_mut()
+            .find(|config| Some(&config.target) == row.target.as_ref())
         {
-            config.complete = false;
+            config.complete &= entry.1 == Reading::Read;
+            config.listed.extend(listed);
         }
         if !servers.sources.contains(&entry) {
             servers.sources.push(entry);
@@ -1561,12 +1566,13 @@ struct Found {
     turned_off: Option<String>,
 }
 
-/// Read one source into `found`, where a later server replaces an earlier one of its name. Each
-/// file is read and parsed once, in `documents`.
+/// Read one source into `found`, where a later server replaces an earlier one of its name, and
+/// each name the row lists into `listed`. Each file is read and parsed once, in `documents`.
 fn read(
     row: &Source,
     documents: &mut BTreeMap<(PathBuf, Format), Result<Value, Reading>>,
     found: &mut BTreeMap<String, Found>,
+    listed: &mut BTreeSet<String>,
 ) -> Reading {
     if let Some(reason) = &row.refused {
         return Reading::NotRead(reason.clone());
@@ -1586,8 +1592,9 @@ fn read(
         None => BTreeSet::new(),
     };
     match Reader::for_source(row).servers(document, &row.key) {
-        Ok(listed) => {
-            for (name, server) in listed {
+        Ok(servers) => {
+            for (name, server) in servers {
+                listed.insert(name.clone());
                 let turned_off = turned_off
                     .contains(&name)
                     .then(|| format!("is turned off (listed in {})", spelled_last(row)));

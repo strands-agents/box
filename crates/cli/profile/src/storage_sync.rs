@@ -732,7 +732,17 @@ pub fn update_values(
         return Ok((update, None));
     };
     let host = match storage_files::host_text(file, refusals) {
-        Ok(host) => host,
+        Ok(Some(host)) => match edit.kept(&host) {
+            Ok(_) => Some(host),
+            Err(failure) => {
+                let refused = storage_files::edit_failure(file, edit, "the host file", failure);
+                update
+                    .blocked
+                    .push((file.relative.clone(), refused.to_string()));
+                None
+            }
+        },
+        Ok(None) => None,
         Err(reason) => {
             update.blocked.push((file.relative.clone(), reason));
             None
@@ -966,7 +976,7 @@ pub fn follow_imports(
     let mut record = load(&storage.root)?;
     let before = record.clone();
     let mut imports = Vec::new();
-    for (index, config) in configs.iter().enumerate() {
+    for config in configs {
         let relative = config
             .target
             .path
@@ -975,15 +985,7 @@ pub fn follow_imports(
             .display()
             .to_string();
         let key = shown(&config.target.key);
-        // A server that another section of this run takes is not gone from the host.
-        let others = configs
-            .iter()
-            .enumerate()
-            .filter(|(other, _)| *other != index)
-            .flat_map(|(_, other)| other.names())
-            .collect();
-        let (import, written) =
-            config.follow(base, run, record.section(&relative, &key), &others, write)?;
+        let (import, written) = config.follow(base, run, record.section(&relative, &key), write)?;
         if let Some(written) = written {
             record.set_section(&relative, &key, written);
         }
@@ -1270,6 +1272,33 @@ mod tests {
             ]
         );
         assert_eq!(value(), serde_json::json!({"a": 11, "z": 0}));
+    }
+
+    /// A host file that no longer parses is the host's problem: the run names it, leaves the copy
+    /// as it is, and goes on.
+    #[test]
+    fn a_host_file_that_does_not_parse_leaves_the_kept_values_and_blames_the_host() {
+        let fixture = Fixture::new();
+        fixture.write("s.json", r#"{"a": 1}"#);
+        let mut file = fixture.row("s.json", "config/s.json", true);
+        file.edit = Some(crate::storage_edit::Edit {
+            kind: crate::mcp::Format::Json,
+            keep: Some(vec![vec!["a".into()]]),
+            set: Vec::new(),
+            fill: false,
+        });
+        fixture.run(&file);
+        let copied = fixture.read("config/s.json");
+        fixture.write("s.json", r#"{"a": "#);
+        let synced = fixture.run(&file).synced;
+        assert_eq!(synced.len(), 1, "{synced:?}");
+        assert!(
+            synced[0].starts_with(
+                "did not update config/s.json: `storage.files[0]`: the host file is not JSON"
+            ),
+            "{synced:?}"
+        );
+        assert_eq!(fixture.read("config/s.json"), copied);
     }
 
     /// A first copy starts the record of its kept values again, so a path that an earlier copy
