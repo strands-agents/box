@@ -1022,6 +1022,124 @@ fn a_server_turned_off_for_the_project_is_not_declared_and_its_copy_shows_it_off
     );
 }
 
+/// Three runs: a server added, removed, turned off, and turned back on on the host reaches the
+/// box's `.claude.json`, a server only the box added stays, and `box.toml` declares only what the
+/// host turns on.
+#[test]
+fn the_boxs_mcp_settings_follow_the_host_over_three_runs_and_box_toml_never_reads_them() {
+    let host = FakeHost::new();
+    let workspace = host.project().display().to_string();
+    let write = |servers: serde_json::Value, off: serde_json::Value| {
+        std::fs::write(
+            host.home().join(".claude.json"),
+            serde_json::json!({
+                "mcpServers": servers,
+                "projects": {workspace.clone(): {
+                    "mcpServers": {"project-on": {"url": "https://project.example.com/mcp"}},
+                    "disabledMcpServers": off,
+                }},
+            })
+            .to_string(),
+        )
+        .expect("a host file");
+    };
+    host.profile()
+        .with("claude")
+        .option("claude.import-mcp", "true")
+        .with("bedrock")
+        .create()
+        .expect("a profile")
+        .write(false)
+        .expect("a write");
+    let copy =
+        storage_root(&host.home().join(".strands/box"), "claude").join("agent/config/.claude.json");
+    let read = || -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(&copy).expect("the copy")).expect("JSON")
+    };
+    let declared = |launch: &strands_box_cli::Launch| -> Vec<String> {
+        launch
+            .mcp_servers()
+            .iter()
+            .map(|(name, _, _)| name.clone())
+            .collect()
+    };
+    let on = serde_json::json!({"url": "https://on.example.com/mcp"});
+    write(serde_json::json!({"on": on}), serde_json::json!([]));
+    host.launcher()
+        .prepare("claude", &host.project(), None)
+        .expect("a first launch");
+
+    let mut edited = read();
+    edited["mcpServers"]["mine"] = serde_json::json!({"url": "https://mine.example.com/mcp"});
+    std::fs::write(&copy, edited.to_string()).expect("the box's own server");
+    let added = serde_json::json!({"url": "https://added.example.com/mcp"});
+    write(
+        serde_json::json!({"on": on, "added": added}),
+        serde_json::json!(["on"]),
+    );
+    let second = host
+        .launcher()
+        .prepare("claude", &host.project(), None)
+        .expect("a second launch");
+    assert_eq!(declared(&second), ["added", "project-on"]);
+    let shown = "~/.strands/box/storage/claude/default/agent/config/.claude.json";
+    assert_eq!(
+        second.mcp_imports(),
+        [format!(
+            "Updated MCP settings in {shown} from the host: added \"added\"."
+        )]
+    );
+    let saved = read();
+    assert_eq!(
+        saved["mcpServers"],
+        serde_json::json!({"on": on, "mine": {"url": "https://mine.example.com/mcp"}, "added": added})
+    );
+    assert_eq!(
+        saved["projects"][&workspace]["disabledMcpServers"],
+        serde_json::json!(["on"])
+    );
+
+    write(serde_json::json!({"on": on}), serde_json::json!([]));
+    let third = host
+        .launcher()
+        .prepare("claude", &host.project(), None)
+        .expect("a third launch");
+    assert_eq!(declared(&third), ["on", "project-on"]);
+    let saved = read();
+    assert_eq!(
+        saved["mcpServers"],
+        serde_json::json!({"on": on, "mine": {"url": "https://mine.example.com/mcp"}})
+    );
+    assert_eq!(
+        saved["projects"][&workspace]["disabledMcpServers"],
+        serde_json::json!([])
+    );
+    let config = std::fs::read_to_string(third.config()).expect("box.toml");
+    assert!(
+        !config.contains("mine.example.com"),
+        "the box's own server gets no declaration: {config}"
+    );
+    let preview = host
+        .launcher()
+        .preview("claude", &host.project())
+        .expect("a preview");
+    assert_eq!(
+        preview.mcp_settings,
+        [
+            (
+                "agent/config/.claude.json".to_string(),
+                "mcpServers".to_string(),
+                "keeps the box's edit of \"mine\"".to_string()
+            ),
+            (
+                "agent/config/.claude.json".to_string(),
+                format!("projects.{workspace:?}.mcpServers"),
+                "in sync with the host".to_string()
+            ),
+        ]
+    );
+}
+
 #[test]
 fn claude_code_comes_from_its_install_not_the_link_to_it() {
     let host = FakeHost::new();

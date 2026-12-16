@@ -133,9 +133,9 @@ When you move to a newer `@playwright/mcp`:
 1. Run `install-browser` again with the new version, as in step 1.
 2. Replace the server entry: run `claude mcp remove --scope user playwright`, then run step 3
    with the new version.
-3. The box keeps the server entry it saved on the first run, so follow the
+3. The next run brings the new entry into the box. If you changed the entry in the box, follow the
    [refresh steps](../../../docs/cli/troubleshooting.md#box-lists-an-mcp-server-but-my-agent-doesnt-show-it)
-   to bring in the new one.
+   instead.
 4. On macOS, update the number in `PLAYWRIGHT_MCP_EXECUTABLE_PATH`. Run
    `ls ~/Library/Caches/ms-playwright` and use the highest `chromium_headless_shell-<number>`.
 

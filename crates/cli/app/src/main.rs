@@ -822,9 +822,18 @@ fn show(name: &str, full: bool, format: OutputFormat, output: &mut dyn Write) ->
             || !preview.mcp_dropped.is_empty()
             || !preview.mcp_unchecked.is_empty()
             || !preview.mcp_path_dropped.is_empty()
-            || !preview.mcp_skipped.is_empty())
+            || !preview.mcp_skipped.is_empty()
+            || !preview.mcp_settings.is_empty())
     {
         section(output, "MCP servers", color);
+    }
+    for (target, key, status) in &preview.mcp_settings {
+        let _ = writeln!(
+            output,
+            "  {} {key} in {target} {}",
+            styled(color, "2", "settings"),
+            styled(color, "2", &format!("({status})"))
+        );
     }
     for (server, why) in &preview.mcp_unstarted {
         note(

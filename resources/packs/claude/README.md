@@ -152,10 +152,11 @@ ones for the current project. A yes also covers the servers of each project you 
 in. [MCP servers in the box](../../../docs/cli/limitations.md#mcp-servers-in-the-box)
 says what that lets the agent do.
 
-The servers go in `config/.claude.json` in the profile's storage. Your own servers go in once for
-the profile, as `mcpServers`. Each project's servers go in that project's own section,
+The servers go in `config/.claude.json` in the profile's storage. Your own servers go in for the
+profile, as `mcpServers`. Each project's servers go in that project's own section,
 `projects["<project path>"].mcpServers`, the first time you run the profile there, so a project's
-servers show up only in that project. Claude Code writes an empty project section itself on its
+servers show up only in that project. After that, each run brings in a server you add, change, or
+remove, and keeps one that you changed only in the box, such as with `claude mcp add` there. Claude Code writes an empty project section itself on its
 first run in a project, so `box` still fills an empty project section. If your first project has
 a `docs` server that replaces your own `docs` server, your own entry is left out and may be
 missing when you use the profile in other projects.
@@ -193,7 +194,7 @@ servers your Mac's list leaves on.
 `box` read one of those servers, add it to your own configuration instead, for example with
 `claude mcp add --scope user`.
 
-To import your servers again, follow the
+To take every server from your machine again, over the box's edits, follow the
 [manual refresh steps](../../../docs/cli/troubleshooting.md#box-lists-an-mcp-server-but-my-agent-doesnt-show-it).
 In step 4, remove the complete top-level `mcpServers` property from `config/.claude.json` for
 your own servers, or `projects["<project path>"].mcpServers` for one project's servers.

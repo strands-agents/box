@@ -7970,7 +7970,8 @@ mod on_the_host {
             let next = launcher
                 .prepare(agent, &host.project(), None)
                 .expect("next launch");
-            assert_eq!(std::fs::read_to_string(&target).unwrap(), saved);
+            let followed = std::fs::read_to_string(&target).unwrap();
+            assert!(followed.contains("/opt/mcp/updated.js"), "{followed}");
             assert_eq!(next.mcp_imports().len(), 1);
             assert!(next.mcp_imports()[0].contains("changed \"node\""));
             assert!(!next.mcp_imports()[0].contains("literal-node-key"));
@@ -8047,7 +8048,7 @@ mod on_the_host {
     }
 
     #[test]
-    fn mcp_import_copies_once_and_preserves_the_complete_stored_file() {
+    fn mcp_import_follows_the_host_server_by_server_and_keeps_the_boxs_own_servers() {
         let host = FakeHost::new();
         let source = host.home().join(".codex/config.toml");
         std::fs::create_dir_all(source.parent().expect("parent")).expect("directory");
@@ -8110,21 +8111,33 @@ mod on_the_host {
         assert_eq!(
             kept.mcp_imports(),
             [format!(
-                "Saved MCP settings in {shown} differ from the current import: missing \"new\"; saved only \"agent_only\". Kept unchanged; see docs/cli/troubleshooting.md for refresh steps."
+                "Updated MCP settings in {shown} from the host: added \"new\"."
             ),]
         );
+        // The lock never reads the copy: the box's own server gets no declaration.
         let compiled: toml::Table =
             toml::from_str(&std::fs::read_to_string(kept.config()).unwrap()).unwrap();
         assert!(compiled["mcp"].get("new").is_some());
         assert!(compiled["mcp"].get("agent_only").is_none());
+        let followed: toml::Table =
+            toml::from_str(&std::fs::read_to_string(&target).expect("config")).unwrap();
         assert_eq!(
-            std::fs::read_to_string(&target).expect("config"),
-            "[mcp_servers.agent_only]\nurl = \"https://agent.example.com\"\n",
-            "the host no longer has `model`, so the copy loses it, with its comment"
+            followed["mcp_servers"]
+                .as_table()
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>(),
+            ["agent_only", "new"],
+            "the box's own server stays beside the host's new one"
+        );
+        assert!(
+            followed.get("model").is_none(),
+            "the host no longer has `model`, so the copy loses it"
         );
         std::fs::write(
-            &target,
-            "[mcp_servers.\"saved\\nname\"]\nurl = \"https://private.example.com\"\n",
+            &source,
+            "[mcp_servers.new]\nurl = \"https://new.example.com\"\n\
+             [mcp_servers.\"odd\\nname\"]\nurl = \"https://private.example.com\"\n",
         )
         .unwrap();
         let escaped = host
@@ -8132,7 +8145,7 @@ mod on_the_host {
             .prepare("codex", &host.project(), None)
             .unwrap();
         assert_eq!(escaped.mcp_imports().len(), 1);
-        assert!(escaped.mcp_imports()[0].contains("saved only \"saved\\nname\""));
+        assert!(escaped.mcp_imports()[0].contains("added \"odd\\nname\""));
         assert!(!escaped.mcp_imports()[0].contains('\n'));
         assert!(!escaped.mcp_imports()[0].contains("private.example.com"));
         std::fs::write(&target, edited).unwrap();
@@ -8220,30 +8233,36 @@ mod on_the_host {
         )
         .expect("valid source");
         let shown = crate::host::tilde(&host.home(), &target);
+        std::fs::write(&target, r#"{"model":"saved","mcpServers":{}}"#).expect("existing file");
+        let launch = host
+            .launcher()
+            .prepare("claude", &host.project(), None)
+            .expect("an empty section");
+        assert_eq!(
+            launch.mcp_imports(),
+            [format!(
+                "Updated MCP settings in {shown} from the host: added \"docs\"."
+            )]
+        );
+        let filled: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&target).expect("config")).unwrap();
+        assert_eq!(filled["model"], "saved");
+        assert_eq!(
+            filled["mcpServers"]["docs"]["url"],
+            "https://docs.example.com"
+        );
+        // The host keeps docs from here on, so each box edit stays, and the last is not a table.
         for (contents, expected) in [
-            (
-                r#"{"model":"saved","mcpServers":{}}"#,
-                format!(
-                    "Saved MCP settings in {shown} differ from the current import: missing \"docs\". Kept unchanged; see docs/cli/troubleshooting.md for refresh steps."
-                ),
-            ),
-            (
-                saved,
-                format!(
-                    "Saved MCP settings in {shown} differ from the current import: missing \"docs\"; saved only \"mine\". Kept unchanged; see docs/cli/troubleshooting.md for refresh steps."
-                ),
-            ),
+            (saved, Vec::new()),
             (
                 r#"{"mcpServers":{"docs":{"url":"https://private.example.com"}}}"#,
-                format!(
-                    "Saved MCP settings in {shown} differ from the current import: changed \"docs\". Kept unchanged; see docs/cli/troubleshooting.md for refresh steps."
-                ),
+                Vec::new(),
             ),
             (
                 r#"{"mcpServers":false}"#,
-                format!(
-                    "Saved MCP settings in {shown} have a non-table \"mcpServers\" section. Kept unchanged; see docs/cli/troubleshooting.md for refresh steps."
-                ),
+                vec![format!(
+                    "Saved MCP settings in {shown} have a non-table \"mcpServers\" section. Kept unchanged; delete the section and the next run imports it again."
+                )],
             ),
         ] {
             std::fs::write(&target, contents).expect("existing file");
@@ -8251,7 +8270,7 @@ mod on_the_host {
                 .launcher()
                 .prepare("claude", &host.project(), None)
                 .expect("preserved target");
-            assert_eq!(launch.mcp_imports(), [expected]);
+            assert_eq!(launch.mcp_imports(), expected);
             assert_eq!(std::fs::read_to_string(&target).expect("config"), contents);
         }
         let outside = host.home().join("must-not-change.json");

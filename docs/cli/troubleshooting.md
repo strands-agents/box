@@ -103,8 +103,10 @@ The run goes on. If the server is in your agent's settings on your machine, it s
 the box as you wrote it, but it gets only what your profile already grants, so it may fail when the
 agent uses it. A server that the reason says is turned off comes in as it does when it is on, and
 the box starts nothing for it. After you fix the cause, the next run declares the server. If you changed the
-server's entry itself, the agent keeps the copy it saved until you follow the
-[refresh steps](#box-lists-an-mcp-server-but-my-agent-doesnt-show-it).
+server's entry on your machine, the next run brings the new entry in, unless the box changed its
+own copy of that server, as
+[`box` lists an MCP server, but my agent doesn't show it](#box-lists-an-mcp-server-but-my-agent-doesnt-show-it)
+explains.
 
 The reason after the colon usually says what to change. These reasons need more:
 
@@ -116,7 +118,7 @@ The reason after the colon usually says what to change. These reasons need more:
 | `sets its headers header Authorization to a value that does not end in one variable`, or `passes a variable in its url, which box does not fill in` | The box adds the key in one place only. End the header with one variable, such as `"Bearer ${DOCS_TOKEN}"`, or make the key a whole query value, such as `?api_key=${DOCS_TOKEN}`. |
 | `has the same detected command as the server <name>`, or `its argument wildcards overlap with the server <name>` | `box` declares `<name>` and still imports both entries, so both get that server's permissions and keys. If they need different access, give them different filenames or arguments. |
 | ``mixes a literal `*` argument with a variable argument`` | Replace the variable argument with the value the server needs, or remove the `*`. |
-| ``the profile's `[mcp.<name>]` does not match its command and arguments`` | Your profile declares the server, but the agent's entry for it runs another program name or other arguments, so the agent can read the keys in that entry's `env`. Make your table's `command` use the entry's program name and arguments, or take the keys out of the entry, then follow the [refresh steps](#box-lists-an-mcp-server-but-my-agent-doesnt-show-it). |
+| ``the profile's `[mcp.<name>]` does not match its command and arguments`` | Your profile declares the server, but the agent's entry for it runs another program name or other arguments, so the agent can read the keys in that entry's `env`. Make your table's `command` use the entry's program name and arguments, or take the keys out of the entry. The next run brings the changed entry into the box. |
 | `` `[mcp.<name>]` has no `type`, so it adds to a server this run finds `` | Your profile, or the pack the line names, adds to a server that your agent doesn't have. From a pack, that's expected. From your profile, fix that server or remove the table. |
 | `needs DOCS_TOKEN, which is not set in your environment` | Export the variable in the shell you start `box run` from, or give a local server a default, such as `${LOG_LEVEL:-info}`. |
 | `which is not on your PATH outside the project`, `which is not an executable file`, `is a link out of a folder the box can write`, or `its HOME "mcp-home" is not a full path` | Use a real program at a full path, and a full path for `HOME`. The box doesn't look on `PATH` for a replacement. A server writes a `HOME` outside your project only when you grant that folder in its `[mcp.<name>.filesystem]`. |
@@ -329,12 +331,16 @@ It shows each denial with its action, resource, rule, and reason.
 ### `box` lists an MCP server, but my agent doesn't show it
 
 A `box: MCP server ... declared from ...` line lists servers from your agent's
-configuration on your machine. With import enabled, `Saved MCP settings ... differ from the current import`
-names servers that are missing, have different settings, or exist only in the saved section.
-`box` leaves the saved file alone. If the settings match, it prints no import notice, but that
-does not mean the agent loaded each server.
+configuration on your machine. With import enabled, each run also brings each server's entry into
+the agent's saved settings in storage, one server at a time, and
+`Updated MCP settings ... from the host` names each server it added, changed, or removed, never
+its settings. A server that the box changed, added, or removed in its own copy stays as the box
+left it until you change that server on your machine; then your entry replaces the box's, and the
+line says `replaced the box's edit of`. `box profile show` prints a `settings` line for each
+section, such as `keeps the box's edit of "docs"`. With no notice, the saved section matches, but
+that does not mean the agent loaded each server.
 
-There is no reimport command. To refresh the section manually:
+To take your machine's entry for every server of a section now:
 
 1. Stop all runs of this profile, in every project.
 2. From the project directory, run `box profile show claude`, replacing `claude` with your
@@ -353,10 +359,11 @@ This preserves login and other settings outside the MCP section, but replaces an
 made inside the box. Keep the backup if you need those edits later. If the run reports
 `Did not import MCP settings`, it names the file and the reason it left it alone.
 
-The saved section keeps the keys it was saved with, even ones that `box` now leaves out, such as
-after you make a profile table match a server's entry. So to take a key out of the agent's reach,
-follow these steps, and then replace the key with a new one from its provider, because the agent
-could read the old one. Delete the backup once you no longer need it, since it holds the old key.
+A key that `box` now leaves out of a server's entry, such as after you make a profile table match
+it, leaves the saved section on the next run, unless the box changed that server itself. In both
+cases, the agent could read the old key, so replace it with a new one from its provider. To be
+sure the saved section holds no old key, follow these steps. Delete the backup once you no longer
+need it, since it holds the old key.
 
 ### A long command stops with an execution timeout
 

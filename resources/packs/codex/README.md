@@ -126,7 +126,8 @@ for a local server. A server's `env` is copied as written: `box` fills in no var
 `box` doesn't read the project's `.codex/config.toml`, because the agent can change it in the box.
 To have `box` read one of those servers, add it to your own Codex folder's `config.toml` instead.
 
-To import your servers again, follow the
+Each run brings in a server you add, change, or remove, and keeps one you changed only in the
+box. To take every server from your machine again, over the box's edits, follow the
 [manual refresh steps](../../../docs/cli/troubleshooting.md#box-lists-an-mcp-server-but-my-agent-doesnt-show-it).
 In step 4, remove the whole `mcp_servers` table from `home/config.toml`, including every
 `[mcp_servers.<name>]` subtable.

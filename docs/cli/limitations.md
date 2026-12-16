@@ -277,11 +277,12 @@ already saved in the agent's settings stay, but they get no access from `box` by
 
 Your servers reach the agent in two ways:
 
-- **The agent's settings.** `box` adds your servers to the agent's settings in storage where the
-  agent has none saved yet: on the first run, and for a project's servers, on the first run in
-  that project. After that, it leaves the saved servers alone. A server you add or change later
-  reaches the agent only after you follow the
-  [refresh steps](troubleshooting.md#box-lists-an-mcp-server-but-my-agent-doesnt-show-it).
+- **The agent's settings.** `box` adds your servers to the agent's settings in storage on the
+  first run, and for a project's servers, on the first run in that project. After that, each run
+  brings in each server you add, change, or remove, one server at a time. A server that the agent
+  changed, added, or removed in its own settings stays that way until you change that server on
+  your machine
+  ([troubleshooting](troubleshooting.md#box-lists-an-mcp-server-but-my-agent-doesnt-show-it)).
 - **Permissions.** On every run, `box` reads your servers again and declares each one it can,
   which means it gives the server its own permissions and keys. It prints a line for each server
   when the run starts:
@@ -316,8 +317,8 @@ opens:
   whose `env` or arguments hold your value of it, and the agent's copy of that server's settings
   loses its `env` or its arguments. `box` doesn't look for that value in a remote server's
   header or URL, so don't paste one there. And a server that the box saved with its `env` or
-  arguments before you listed the plugin keeps them, and `box` reports the saved settings as
-  different. To drop them, follow the [refresh steps](troubleshooting.md#box-lists-an-mcp-server-but-my-agent-doesnt-show-it).
+  arguments before you listed the plugin loses them on the next run, unless the box changed that
+  server itself. Then follow the [refresh steps](troubleshooting.md#box-lists-an-mcp-server-but-my-agent-doesnt-show-it).
 - **A declared server holds your real key, and the agent doesn't.** A remote server's key goes
   only over HTTPS: the agent holds a placeholder key, and the box adds your key on the way to the
   server. Use `https://` for every remote server, because a key written into an `http://` server's

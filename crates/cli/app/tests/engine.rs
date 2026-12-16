@@ -1830,6 +1830,7 @@ fn show_format_json_prints_one_document_with_what_the_text_and_full_print() {
             "servers",
             "dropped",
             "unchecked",
+            "settings",
             "path_dropped",
             "skipped",
             "unread"
@@ -4931,10 +4932,9 @@ done
     succeeded(&changed);
     let report = stderr(&changed);
     assert!(
-        report.contains("differ from the current import: missing \"new\"."),
+        report.contains("box: Updated MCP settings in ") && report.contains("added \"new\""),
         "{report}"
     );
-    assert!(report.contains("docs/cli/troubleshooting.md"), "{report}");
     assert!(!report.contains("private-token"), "{report}");
 
     assert!(

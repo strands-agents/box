@@ -1170,15 +1170,20 @@ The host configuration is read on every run to decide permissions. Editing the s
 configuration does not change those permissions. A host edit can therefore leave a saved
 server entry unusable until the saved configuration is refreshed.
 
-An import writes only when its destination key is absent. An existing empty top-level section
-still blocks import; an empty nested section is filled. No host entries means no write.
+An import writes every server when its destination key is absent or is an empty nested section.
+No host entries and no record of earlier entries means no write.
 Invalid JSON or TOML fails without changing the file. Symlinks, hard links, or non-file targets
 are left unchanged; symlink parents are refused. Rows sharing a target must use the same format.
 They can name the same section or separate sections, but one section cannot be inside the other.
 A normal storage copy cannot overlap that target; only a non-overlapping `fill` row or `sync` row
 with `keep` may share it.
 
-To refresh after changing host servers:
+After the first write, each run follows the host one server at a time: a server added, changed,
+or removed on the host comes in, over an agent edit too, and a server only the agent changed,
+added, or removed stays. A source that was not read leaves the section alone. The record of what
+`box` last wrote is in `copies.json` in the storage root, which no grant reaches.
+
+To take every host server again, replacing agent edits in the section:
 
 1. Stop runs of the profile. Use `box profile show <name>` to check the server declarations and
    find the storage folder.

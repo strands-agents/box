@@ -22,7 +22,7 @@ use crate::files::{create_real_directory, io_error, remove_if_present};
 use crate::host::{Host, box_home_base, canonical, default_box_home, resolved, tilde};
 use crate::lang::{self, Inputs, Lookup, PROJECT, Storage};
 use crate::locate::closest;
-use crate::mcp_config::Import;
+use crate::mcp_config::{self, Import};
 use crate::plugin;
 use crate::profile::{
     PACKS, POLICY_FILE, PROJECT_CONFIGURATION, Profile, Profiles, Project, ProjectAccess, Resolved,
@@ -1234,53 +1234,20 @@ impl Launcher {
             let Copied { not_copied, synced } =
                 copy_files(&compiled.storage, &instance.directory, home, base)?;
             let hooks = apply_hooks(&compiled.storage, &hooks, home)?;
-            let mut mcp_imports = Vec::new();
-            for config in &resolved.servers.configs {
-                let path = tilde(home, &config.target.path);
-                match config.copy_if_absent(base, &instance.directory)? {
-                    Import::Empty | Import::Kept => {}
-                    Import::Imported => {
-                        mcp_imports.push(format!("Imported MCP settings into {path}."));
-                    }
-                    Import::Different {
-                        missing,
-                        changed,
-                        extra,
-                    } => {
-                        let detail = [
-                            ("missing", missing),
-                            ("changed", changed),
-                            ("saved only", extra),
-                        ]
-                        .into_iter()
-                        .filter(|(_, names)| !names.is_empty())
-                        .map(|(label, names)| {
-                            let names = names
-                                .iter()
-                                .map(|name| format!("{name:?}"))
-                                .collect::<Vec<_>>()
-                                .join(", ");
-                            format!("{label} {names}")
-                        })
-                        .collect::<Vec<_>>()
-                        .join("; ");
-                        mcp_imports.push(format!(
-                            "Saved MCP settings in {path} differ from the current import: {detail}. Kept unchanged; see docs/cli/troubleshooting.md for refresh steps."
-                        ));
-                    }
-                    Import::InvalidSection => {
-                        mcp_imports.push(format!(
-                            "Saved MCP settings in {path} have a non-table {:?} section. Kept unchanged; see docs/cli/troubleshooting.md for refresh steps.",
-                            config.target.key.join(".")
-                        ));
-                    }
-                    Import::Skipped => {
-                        mcp_imports.push(format!(
-                            "Did not import MCP settings into {path}: the target is a link or not a regular file."
-                        ));
-                    }
-                }
-            }
+            let imports = storage_sync::follow_imports(
+                &compiled.storage,
+                &resolved.servers.configs,
+                base,
+                &instance.directory,
+                true,
+            )?;
+            let mcp_imports = resolved
+                .servers
+                .configs
+                .iter()
+                .zip(&imports)
+                .filter_map(|(config, import)| import_notice(config, import, home))
+                .collect::<Vec<_>>();
             if let Some(observations) = observations {
                 observations.mcp(&self.host.box_home, &resolved.servers.targets);
             }
@@ -1488,6 +1455,95 @@ pub(crate) fn apply_hooks(
     Ok(lines)
 }
 
+/// The run's line for one MCP section, or `None` when it has nothing to say. It names servers,
+/// never their settings.
+fn import_notice(config: &mcp_config::Config, import: &Import, home: &Path) -> Option<String> {
+    let path = tilde(home, &config.target.path);
+    let names = |names: &[String]| {
+        names
+            .iter()
+            .map(|name| format!("{name:?}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match import {
+        Import::Empty => None,
+        Import::Imported => Some(format!("Imported MCP settings into {path}.")),
+        Import::Followed(changes) => {
+            let parts: Vec<String> = [
+                ("added", &changes.added),
+                ("changed", &changes.changed),
+                ("removed", &changes.removed),
+                ("replaced the box's edit of", &changes.replaced),
+            ]
+            .into_iter()
+            .filter(|(_, list)| !list.is_empty())
+            .map(|(label, list)| format!("{label} {}", names(list)))
+            .chain((!changes.adopted.is_empty()).then(|| {
+                format!(
+                    "kept the box's saved {}, which differ from the host until the host changes \
+                     them",
+                    names(&changes.adopted)
+                )
+            }))
+            .collect();
+            (!parts.is_empty()).then(|| {
+                format!(
+                    "Updated MCP settings in {path} from the host: {}.",
+                    parts.join("; ")
+                )
+            })
+        }
+        Import::InvalidSection => Some(format!(
+            "Saved MCP settings in {path} have a non-table {:?} section. Kept unchanged; delete the \
+             section and the next run imports it again.",
+            config.target.key.join(".")
+        )),
+        Import::Skipped => Some(format!(
+            "Did not import MCP settings into {path}: the target is a link or not a regular file."
+        )),
+    }
+}
+
+/// What `box profile show` says one MCP section's next run does, or `None` when it does nothing.
+fn import_status(import: &Import) -> Option<String> {
+    let names = |names: &[String]| {
+        names
+            .iter()
+            .map(|name| format!("{name:?}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match import {
+        Import::Empty => None,
+        Import::Imported => Some("will import every server".to_string()),
+        Import::Followed(changes) => {
+            let parts: Vec<String> = [
+                ("will add", &changes.added),
+                ("will change", &changes.changed),
+                ("will remove", &changes.removed),
+                (
+                    "the host's settings will replace the box's edit of",
+                    &changes.replaced,
+                ),
+                ("keeps the box's edit of", &changes.kept),
+                ("keeps the box's saved", &changes.adopted),
+            ]
+            .into_iter()
+            .filter(|(_, list)| !list.is_empty())
+            .map(|(label, list)| format!("{label} {}", names(list)))
+            .collect();
+            Some(if parts.is_empty() {
+                "in sync with the host".to_string()
+            } else {
+                parts.join("; ")
+            })
+        }
+        Import::InvalidSection => Some("the saved section is not a table".to_string()),
+        Import::Skipped => Some("the target is a link or not a regular file".to_string()),
+    }
+}
+
 /// What `box profile show` prints for the copies.
 struct CopyLines {
     /// Each copy as `(source, target, what the run does)`.
@@ -1665,6 +1721,8 @@ pub struct Preview {
     pub mcp_skipped: Vec<(String, String, String)>,
     /// Each MCP source file the run does not read, as `(file, reason)`.
     pub mcp_unread: Vec<(String, String)>,
+    /// What the next run does to each MCP section in storage, as `(target, section, status)`.
+    pub mcp_settings: Vec<(String, String, String)>,
     /// Each warning that Box Core reports about the policy, in its own words.
     pub warnings: Vec<String>,
     /// Each route with no secret, which only opens its hosts, as `(route, destinations)`.
@@ -1756,6 +1814,9 @@ impl Preview {
                 }),
                 "unchecked": rows(&self.mcp_unchecked, |(variable, server, file)| {
                     json!({"variable": variable, "server": server, "file": file})
+                }),
+                "settings": rows(&self.mcp_settings, |(target, section, status)| {
+                    json!({"target": target, "section": section, "status": status})
                 }),
                 "path_dropped": self.mcp_path_dropped,
                 "skipped": rows(&self.mcp_skipped, |(server, file, reason)| {
@@ -1899,8 +1960,37 @@ impl Launcher {
             parts,
         } = describe_copies(&compiled.storage, &self.host.home)?;
         let home = &self.host.home;
+        let base = box_home_base(home, &self.host.box_home);
+        let imports = storage_sync::follow_imports(
+            &compiled.storage,
+            &resolved.servers.configs,
+            base,
+            &instance.directory,
+            false,
+        )?;
+        let mcp_settings = resolved
+            .servers
+            .configs
+            .iter()
+            .zip(&imports)
+            .filter_map(|(config, import)| {
+                let target = config
+                    .target
+                    .path
+                    .strip_prefix(&compiled.storage.root)
+                    .unwrap_or(&config.target.path)
+                    .display()
+                    .to_string();
+                Some((
+                    target,
+                    storage_edit::shown(&config.target.key),
+                    import_status(import)?,
+                ))
+            })
+            .collect();
         let warnings = self.check_in_scratch(&compiled, &resolved)?;
         Ok(Preview {
+            mcp_settings,
             warnings,
             open_routes: crate::compile::open_routes(&resolved.egress),
             mcp_unstarted: compiled.unstarted.clone(),
@@ -3018,6 +3108,11 @@ mod tests {
                 text("needs a key"),
             )],
             mcp_unread: vec![(text("~/.gemini/settings.json"), text("not JSON"))],
+            mcp_settings: vec![(
+                text("agent/home/config.toml"),
+                text("mcp_servers"),
+                text("will add \"issues\""),
+            )],
             warnings: vec![text("rule 1 never applies")],
             open_routes: vec![(
                 text("login"),
@@ -3090,6 +3185,11 @@ mod tests {
                     "variable": "JDK_JAVA_OPTIONS",
                     "server": "issues",
                     "file": "~/.codex/config.toml",
+                }],
+                "settings": [{
+                    "target": "agent/home/config.toml",
+                    "section": "mcp_servers",
+                    "status": "will add \"issues\"",
                 }],
                 "path_dropped": ["\"bin\" from the PATH of each MCP server"],
                 "skipped": [{

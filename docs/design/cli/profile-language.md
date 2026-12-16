@@ -1504,28 +1504,36 @@ imported command; Core supplies that declaration's environment. This also applie
 without its own generated declaration. A matching name or partial wildcard overlap is
 insufficient. They are also removed from a stdio entry whose `env`, as written, holds the
 operator's value of a variable that a `pass-secret-env` entry covers ([What stays on the host](plugins.md#what-stays-on-the-host)).
-Other entries retain those fields. Each removal reaches only a section that the import writes, so
-a section that the box saved earlier keeps the `env` it holds, and the import reports it as
-different.
+Other entries retain those fields. A removal changes the import's entry, so it reaches a saved
+section on the next run, unless the box changed that server itself.
 A declared HTTP entry retains its URL, headers, and variable references, so the agent reads Box's runtime
 stand-ins. No second host environment expansion occurs.
 
-After policy validation and storage preparation, `mcp_config::Config` returns `Empty` without
-filesystem access when it has no entries. Otherwise, it inserts the selected entries
-only when the `target-key` path is absent, creating each missing table on the way. A missing file
-starts with only that section. An existing file retains its other values and TOML comments.
-Imported TOML tables stay together after the existing tables, including nested tables and arrays
-of tables, except below an inline table, where the section and each missing parent are inline
-tables in place. An existing key of any type, including an empty table, leaves the complete file
-unchanged, and so does a parent on the path that is not a table. The one exception is an empty
-section below the top level, such as `projects.<workspace>.mcpServers`, which the agent writes by
-default and which counts as absent. Invalid documents stop the run without a
-write. Target links and nonregular files remain unchanged, and parent directories must be real
-directories. Missing, refused, and unreadable sources contribute no entries. Inactive rows create
-no import target, but their resolved target definitions remain available for
-[context observation](telemetry.md#stored-mcp-configuration). Removing the section allows
-the next run with entries to import again
-([decisions.md](decisions.md#a-copy-belongs-to-the-box)).
+After policy validation and storage preparation, `mcp_config::Config::follow` returns `Empty`
+without filesystem access when it has no entries and no record of entries, or when a row that
+writes the target did not read its file: missing, refused, and unreadable sources leave the saved
+section and its record alone. Otherwise, when the `target-key` path is absent, it inserts every
+selected entry, creating each missing table on the way. A missing file starts with only that
+section. An existing file retains its other values and TOML comments. Imported TOML tables stay
+together after the existing tables, including nested tables and arrays of tables, except below an
+inline table, where the section and each missing parent are inline tables in place. A parent on
+the path that is not a table, or a section that is not a table, leaves the file unchanged. An
+empty section below the top level, such as `projects.<workspace>.mcpServers`, which the agent
+writes by default, counts as absent.
+
+When the section is there, each run follows the host one server at a time, by the table in
+[`sync`](#sync). The record in `copies.json` holds, by storage file, the section's key path, and
+server name, the SHA-256 of each entry that `box` last wrote, as JSON with sorted keys; it holds no
+value. A server that the host added, changed, or removed reaches the section, and replaces a box
+edit to that server; a server that the box changed, added, or removed, which the host did not
+change, stays. A section with no record, such as one an earlier `box` saved, keeps each saved
+server that differs from the host, names it once, and takes each host server it lacks. A server
+that this run writes into another section, because a later row of the same name wins, is not gone
+from the host, so it stays where it is. Writing the section rewrites only the servers that change:
+other servers, other settings, and TOML comments stay. Inactive rows create no import target, but
+their resolved target definitions remain available for
+[context observation](telemetry.md#stored-mcp-configuration). Removing the section makes the next
+run with entries write every server again.
 
 The import opens each parent and the target without following links. A lock on the parent
 directory serializes `box` imports. New bytes are staged in the protected run directory and
@@ -1534,20 +1542,22 @@ replacement. For an existing target, the import checks its identity and contents
 replacement. A detected change stops the run. Agents do not take this lock, so a write after
 the final check can still race the replacement. Stop other runs before reimporting.
 
-The importer returns an outcome for each target: empty, imported, matching, different,
-invalid section, or skipped.
+The importer returns an outcome for each target: empty, imported, followed (with the servers it
+added, changed, removed, replaced, kept, and kept with no record), invalid section, or skipped.
 `Launcher::prepare` carries the outcome into the run report. Declared server lines say `declared from`;
 declaration refusals say `no automatic MCP declaration for`;
-import notices report a section write, a difference, an invalid section, or a skipped target.
-Matching sections, disabled imports, and empty imports produce no notice. The comparison parses the same stored
-text used for the presence check and compares only the section with the selected import entries.
-Object order, whitespace, comments, and unrelated settings do not affect equality. A difference
-reports sorted missing, changed, and saved-only names, escaped for terminal output, never values.
+import notices report a section write, each server a run changed and each kept with no record, an
+invalid section, or a skipped target. A section in sync, a box edit kept, disabled imports, and
+empty imports produce no notice; `box profile show` prints a `settings` line for each section,
+from the same follow with no write. The comparison parses the same stored text used for the
+presence check and compares only the section's entries. Object order, whitespace, comments, and
+unrelated settings do not affect equality. A notice names servers, escaped for terminal output,
+never values.
 
-Stored content is read to preserve settings, check section presence, report differences, and
-observe the telemetry context. It supplies no
-declaration or permit. Host discovery still supplies both on every run, so a stored entry can
-outlive its host declaration and stop working. Importing only MCP entries keeps host model
+Stored content is read to preserve settings, check section presence, follow the host, and
+observe the telemetry context. It supplies no declaration or permit: `box.toml` and `policy.dw`
+are written before any copy is read, and no value read from the copy reaches them. Host discovery
+still supplies both on every run, so a box edit that outlives its host declaration stops working. Importing only MCP entries keeps host model
 selection, login state, and hooks out of the box. Preview builds the output in memory and
 writes no target.
 

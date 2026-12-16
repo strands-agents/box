@@ -243,9 +243,12 @@ when = { variable = "inputs.claude.import-mcp", equals = "true" }   # only when 
 
 The first three roles are for a server at a URL, and the last two for a server on your machine.
 
-- `box` writes into `target` only while `target-key` is missing there, or is empty below the top
-  level. After that it leaves the section alone, so a later change reaches the agent only after the
-  [refresh steps](troubleshooting.md#box-lists-an-mcp-server-but-my-agent-doesnt-show-it).
+- `box` writes every server into `target` while `target-key` is missing there, or is empty below
+  the top level. After that, each run brings the section up to date one server at a time, as a
+  [`sync`](#copy-files-into-storage) copy brings each file: a server you add, change, or remove on
+  your machine reaches the agent, over an agent edit to that server too, and a server that only
+  the agent changed, added, or removed stays as the agent left it. A file the row did not read
+  leaves the section alone.
 - A `target` cannot overlap a `[[storage.files]]` target, except a `fill` row or a `sync` row
   with `keep`. Rows that share a
   target use the same `kind`, and one row's section is not inside another's.

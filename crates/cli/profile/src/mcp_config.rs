@@ -1,5 +1,7 @@
-//! The MCP section imported into the agent's configuration when absent.
+//! The MCP section imported into the agent's configuration, which follows the host server by
+//! server.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read as _, Write as _};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
@@ -13,6 +15,7 @@ use crate::files::{
     create_real_directory, io_error, metadata_at, open_at, open_directory, publish_at,
 };
 use crate::mcp::Format;
+use crate::storage_sync::{Copy, Entry, Step, step, value_entry};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Target {
@@ -26,20 +29,51 @@ pub struct Target {
 pub struct Config {
     pub target: Target,
     pub(crate) servers: Map<String, Value>,
+    /// Whether each row that writes here read its file, so a server that `servers` lacks is gone
+    /// from the host.
+    pub(crate) complete: bool,
 }
+
+/// Each server of one MCP section as `box` last wrote it, by name: the SHA-256 of its entry as
+/// sorted JSON.
+pub type Written = BTreeMap<String, Entry>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Import {
     Empty,
+    /// The section was absent, so the run wrote every server into it.
     Imported,
-    Kept,
-    Different {
-        missing: Vec<String>,
-        changed: Vec<String>,
-        extra: Vec<String>,
-    },
+    /// The section was there, and the run brought it up to date server by server.
+    Followed(Changes),
     InvalidSection,
     Skipped,
+}
+
+/// What a run did to the servers of a section that the copy held, by name, never by value.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Changes {
+    /// Host changes that came in where the copy held what `box` last wrote.
+    pub added: Vec<String>,
+    pub changed: Vec<String>,
+    pub removed: Vec<String>,
+    /// Host changes that replaced an edit the box made, a removal included.
+    pub replaced: Vec<String>,
+    /// Servers the box changed, added, or removed, and the host did not, kept as the box left them.
+    pub kept: Vec<String>,
+    /// Servers of a section with no record that differ from the host, kept until the host changes.
+    pub adopted: Vec<String>,
+}
+
+/// What the saved section is, and what following the host makes of it.
+enum Merged {
+    /// No section, or an empty one below the top level, so the run writes every server.
+    Absent,
+    Invalid,
+    Followed {
+        text: Option<String>,
+        changes: Changes,
+        written: Written,
+    },
 }
 
 /// An import's lock on its target directory, released when it drops.
@@ -147,51 +181,170 @@ impl Config {
         }
     }
 
-    fn compare(&self, text: &str) -> Result<Import, Error> {
+    /// The names of the servers this run writes here.
+    pub(crate) fn names(&self) -> impl Iterator<Item = String> + '_ {
+        self.servers.keys().cloned()
+    }
+
+    /// Follow the host in the saved `text`: each server, by [`step`], from the host's entry, the
+    /// entry `box` last wrote (`last`), and the saved one. A server that `others` names, which
+    /// another section of this run takes, stays as it is.
+    fn merge(
+        &self,
+        text: &str,
+        last: Option<&Written>,
+        others: &BTreeSet<String>,
+    ) -> Result<Merged, Error> {
         let document = self
             .target
             .kind
             .parse(text)
             .map_err(|_| self.invalid("the saved MCP section cannot be compared"))?;
+        if !document.is_object() {
+            return Err(
+                self.invalid("the target is not a JSON object; repair it or disable MCP import")
+            );
+        }
         let mut section = &document;
         for key in &self.target.key {
             let Some(table) = section.as_object() else {
-                return Ok(Import::InvalidSection);
+                return Ok(Merged::Invalid);
             };
             let Some(inner) = table.get(key) else {
-                return Ok(Import::Empty);
+                return Ok(Merged::Absent);
             };
             section = inner;
         }
         let Some(saved) = section.as_object() else {
-            return Ok(Import::InvalidSection);
+            return Ok(Merged::Invalid);
         };
-        let mut missing = Vec::new();
-        let mut changed = Vec::new();
-        let mut extra = Vec::new();
-        for (name, expected) in &self.servers {
-            match saved.get(name) {
-                None => missing.push(name.clone()),
-                Some(actual) if actual != expected => changed.push(name.clone()),
-                _ => {}
+        if saved.is_empty() && self.target.key.len() > 1 {
+            return Ok(Merged::Absent);
+        }
+        let names: BTreeSet<&String> = self
+            .servers
+            .keys()
+            .chain(saved.keys())
+            .chain(last.into_iter().flat_map(BTreeMap::keys))
+            .collect();
+        let mut changes = Changes::default();
+        let mut written = Written::new();
+        let mut puts = Vec::new();
+        for name in names {
+            let host = self.servers.get(name);
+            let recorded = last.map(|last| last.get(name));
+            if host.is_none() && others.contains(name) {
+                if let Some(Some(entry)) = recorded {
+                    written.insert(name.clone(), entry.clone());
+                }
+                continue;
+            }
+            let now = host.map(value_entry);
+            let held = saved
+                .get(name)
+                .map_or(Copy::Missing, |entry| Copy::Same(value_entry(entry)));
+            match step(now.as_ref(), recorded, &held) {
+                Step::Same => {}
+                Step::Kept => changes.kept.push(name.clone()),
+                Step::Adopted => changes.adopted.push(name.clone()),
+                Step::Copied => {
+                    let list = match (host, &held) {
+                        (None, _) => &mut changes.removed,
+                        (Some(_), Copy::Missing) => &mut changes.added,
+                        (Some(_), _) => &mut changes.changed,
+                    };
+                    list.push(name.clone());
+                    puts.push((name.clone(), host.cloned()));
+                }
+                Step::Replaced => {
+                    changes.replaced.push(name.clone());
+                    puts.push((name.clone(), host.cloned()));
+                }
+            }
+            if let Some(now) = now {
+                written.insert(name.clone(), now);
             }
         }
-        for name in saved.keys() {
-            if !self.servers.contains_key(name) {
-                extra.push(name.clone());
-            }
-        }
-        if missing.is_empty() && changed.is_empty() && extra.is_empty() {
-            return Ok(Import::Kept);
-        }
-        missing.sort();
-        changed.sort();
-        extra.sort();
-        Ok(Import::Different {
-            missing,
-            changed,
-            extra,
+        let text = if puts.is_empty() {
+            None
+        } else {
+            Some(self.apply(text, &puts)?)
+        };
+        Ok(Merged::Followed {
+            text,
+            changes,
+            written,
         })
+    }
+
+    /// `text` with each server of `puts` written into the section, or removed when it is `None`.
+    /// The rest of the file keeps its values, and a TOML file its comments.
+    fn apply(&self, text: &str, puts: &[(String, Option<Value>)]) -> Result<String, Error> {
+        let unwritable = || self.invalid("the MCP section cannot be written");
+        match self.target.kind {
+            Format::Json => {
+                let mut document: Value = serde_json::from_str(text).map_err(|_| unwritable())?;
+                let mut section = &mut document;
+                for key in &self.target.key {
+                    section = section.get_mut(key).ok_or_else(unwritable)?;
+                }
+                let section = section.as_object_mut().ok_or_else(unwritable)?;
+                for (name, server) in puts {
+                    match server {
+                        Some(server) => {
+                            section.insert(name.clone(), server.clone());
+                        }
+                        None => {
+                            section.shift_remove(name);
+                        }
+                    }
+                }
+                serde_json::to_string_pretty(&document).map_err(|_| unwritable())
+            }
+            Format::Toml => {
+                let mut document: toml_edit::DocumentMut =
+                    text.parse().map_err(|_| unwritable())?;
+                let mut section = document.as_item_mut();
+                for key in &self.target.key {
+                    section = section.get_mut(key).ok_or_else(unwritable)?;
+                }
+                let inline = section.is_inline_table();
+                let section = section.as_table_like_mut().ok_or_else(unwritable)?;
+                for (name, server) in puts {
+                    let Some(server) = server else {
+                        section.remove(name);
+                        continue;
+                    };
+                    let mut wrapper = Map::new();
+                    wrapper.insert(name.clone(), server.clone());
+                    let value =
+                        toml::Value::try_from(Value::Object(wrapper)).map_err(|_| unwritable())?;
+                    let mut entry: toml_edit::DocumentMut = toml::to_string_pretty(&value)
+                        .map_err(|_| unwritable())?
+                        .parse()
+                        .map_err(|_| unwritable())?;
+                    let mut item = entry.as_table_mut().remove(name).ok_or_else(unwritable)?;
+                    if inline || section.get(name).is_some_and(toml_edit::Item::is_value) {
+                        item = toml_edit::Item::Value(item.into_value().map_err(|_| unwritable())?);
+                    }
+                    match section.get_mut(name) {
+                        Some(held) => {
+                            if let (Some(old), Some(new)) = (held.as_table(), item.as_table_mut()) {
+                                new.set_position(old.position());
+                            }
+                            *held = item;
+                        }
+                        None => {
+                            if let Some(table) = item.as_table_mut() {
+                                append_table(table);
+                            }
+                            section.insert(name, item);
+                        }
+                    }
+                }
+                Ok(document.to_string())
+            }
+        }
     }
 
     fn open_parent(&self, base: &Path, relative: &Path) -> Result<OwnedFd, Error> {
@@ -211,11 +364,26 @@ impl Config {
         Ok(directory)
     }
 
-    /// Import only when the target's MCP key is absent.
-    pub fn copy_if_absent(&self, base: &Path, run: &Path) -> Result<Import, Error> {
-        if self.servers.is_empty() {
-            return Ok(Import::Empty);
+    /// Bring the section up to date with the host, as `last` says what `box` last wrote there,
+    /// and write only when `write` holds: an absent section gets every server, and a saved one is
+    /// followed server by server. `others` names the servers this run writes into another section.
+    /// The written record is `None` when the run learned nothing about the host or the section.
+    pub fn follow(
+        &self,
+        base: &Path,
+        run: &Path,
+        last: Option<&Written>,
+        others: &BTreeSet<String>,
+        write: bool,
+    ) -> Result<(Import, Option<Written>), Error> {
+        if !self.complete || (self.servers.is_empty() && last.is_none_or(BTreeMap::is_empty)) {
+            return Ok((Import::Empty, None));
         }
+        let all: Written = self
+            .servers
+            .iter()
+            .map(|(name, server)| (name.clone(), value_entry(server)))
+            .collect();
         let path = &self.target.path;
         let parent = path
             .parent()
@@ -227,29 +395,37 @@ impl Config {
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or_else(|| self.invalid("the target needs a file name"))?;
-        create_real_directory(parent, base)?;
+        if write {
+            create_real_directory(parent, base)?;
+        } else if !parent.is_dir() {
+            return Ok((Import::Imported, Some(all)));
+        }
         let directory = self.open_parent(base, relative)?;
-        let lock = std::fs::File::from(
-            directory
-                .try_clone()
-                .map_err(|e| io_error("open", parent, e))?,
-        );
-        let _held = match lock.try_lock() {
-            Ok(()) => ImportLock(lock),
-            Err(std::fs::TryLockError::WouldBlock) => {
-                return Err(
-                    self.invalid("another import is using this directory; retry after it finishes")
-                );
+        let _held = if write {
+            let lock = std::fs::File::from(
+                directory
+                    .try_clone()
+                    .map_err(|e| io_error("open", parent, e))?,
+            );
+            match lock.try_lock() {
+                Ok(()) => Some(ImportLock(lock)),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    return Err(self.invalid(
+                        "another import is using this directory; retry after it finishes",
+                    ));
+                }
+                Err(std::fs::TryLockError::Error(error)) => {
+                    return Err(io_error("lock", parent, error));
+                }
             }
-            Err(std::fs::TryLockError::Error(error)) => {
-                return Err(io_error("lock", parent, error));
-            }
+        } else {
+            None
         };
         match metadata_at(&directory, name) {
             Ok(metadata)
                 if metadata.st_mode & libc::S_IFMT != libc::S_IFREG || metadata.st_nlink != 1 =>
             {
-                return Ok(Import::Skipped);
+                return Ok((Import::Skipped, None));
             }
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -260,7 +436,7 @@ impl Config {
                 let mut file = std::fs::File::from(file);
                 let metadata = file.metadata().map_err(|e| io_error("read", path, e))?;
                 if !metadata.is_file() || metadata.nlink() != 1 {
-                    return Ok(Import::Skipped);
+                    return Ok((Import::Skipped, None));
                 }
                 let mut text = String::new();
                 file.read_to_string(&mut text)
@@ -268,29 +444,47 @@ impl Config {
                 Some((metadata, text))
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) if error.raw_os_error() == Some(libc::ELOOP) => return Ok(Import::Skipped),
+            Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+                return Ok((Import::Skipped, None));
+            }
             Err(error) => return Err(io_error("open", path, error)),
         };
-        let text = match &previous {
-            Some((_, text)) => match self.insert(text)? {
-                Some(text) => text,
-                None => return self.compare(text),
+        let (import, text, written) = match &previous {
+            Some((_, text)) => match self.merge(text, last, others)? {
+                Merged::Invalid => return Ok((Import::InvalidSection, None)),
+                Merged::Absent if self.servers.is_empty() => {
+                    return Ok((Import::Empty, Some(Written::new())));
+                }
+                Merged::Absent => {
+                    let text = self.insert(text)?.ok_or_else(|| {
+                        self.invalid("the MCP section cannot be written into the saved file")
+                    })?;
+                    (Import::Imported, Some(text), all)
+                }
+                Merged::Followed {
+                    text,
+                    changes,
+                    written,
+                } => (Import::Followed(changes), text, written),
             },
-            None => self.text()?,
+            None if self.servers.is_empty() => return Ok((Import::Empty, Some(Written::new()))),
+            None => (Import::Imported, Some(self.text()?), all),
         };
-        let mut staged =
-            tempfile::NamedTempFile::new_in(run).map_err(|e| io_error("create", path, e))?;
-        staged
-            .write_all(text.as_bytes())
-            .map_err(|e| io_error("write", path, e))?;
-        if let Some((metadata, _)) = &previous {
+        if let Some(text) = text.filter(|_| write) {
+            let mut staged =
+                tempfile::NamedTempFile::new_in(run).map_err(|e| io_error("create", path, e))?;
             staged
-                .as_file()
-                .set_permissions(std::fs::Permissions::from_mode(metadata.mode() & 0o777))
+                .write_all(text.as_bytes())
                 .map_err(|e| io_error("write", path, e))?;
+            if let Some((metadata, _)) = &previous {
+                staged
+                    .as_file()
+                    .set_permissions(std::fs::Permissions::from_mode(metadata.mode() & 0o777))
+                    .map_err(|e| io_error("write", path, e))?;
+            }
+            self.publish(&directory, name, &staged, previous.as_ref())?;
         }
-        self.publish(&directory, name, &staged, previous.as_ref())?;
-        Ok(Import::Imported)
+        Ok((import, Some(written)))
     }
 
     fn publish(
@@ -396,6 +590,13 @@ fn append_table(table: &mut toml_edit::Table) {
 mod tests {
     use super::*;
 
+    /// One run's follow of `config` with no record, as a first run after an upgrade has.
+    fn import(config: &Config, root: &Path) -> Result<Import, Error> {
+        config
+            .follow(root, root, None, &BTreeSet::new(), true)
+            .map(|(import, _)| import)
+    }
+
     fn config(root: &Path, kind: Format) -> Config {
         Config {
             target: Target {
@@ -407,6 +608,7 @@ mod tests {
                 "docs": {"url": "https://docs.example.com"}
             }))
             .unwrap(),
+            complete: true,
         }
     }
 
@@ -416,10 +618,7 @@ mod tests {
         let config = config(root.path(), Format::Json);
         std::fs::create_dir(root.path().join("storage")).unwrap();
         let _socket = std::os::unix::net::UnixListener::bind(&config.target.path).unwrap();
-        assert_eq!(
-            config.copy_if_absent(root.path(), root.path()).unwrap(),
-            Import::Skipped
-        );
+        assert_eq!(import(&config, root.path()).unwrap(), Import::Skipped);
         use std::os::unix::fs::FileTypeExt as _;
         assert!(
             std::fs::symlink_metadata(&config.target.path)
@@ -466,7 +665,7 @@ mod tests {
             std::fs::write(&config.target.path, before).unwrap();
             std::fs::set_permissions(&config.target.path, std::fs::Permissions::from_mode(0o640))
                 .unwrap();
-            config.copy_if_absent(root.path(), root.path()).unwrap();
+            import(&config, root.path()).unwrap();
             assert_eq!(
                 std::fs::metadata(&config.target.path).unwrap().mode() & 0o777,
                 0o640
@@ -539,28 +738,52 @@ command = "server"
     }
 
     #[test]
-    fn import_preserves_an_existing_section_even_when_empty_or_not_a_table() {
+    fn import_preserves_a_section_that_is_not_a_table_and_fills_an_empty_one() {
         for (kind, before) in [
-            (Format::Json, "{ \"servers\": {}, \"model\": \"saved\" }\n"),
             (Format::Json, "{ \"servers\": null }\n"),
-            (Format::Toml, "# opted out\n[servers]\n"),
-            (Format::Toml, "servers = {}\n"),
             (Format::Toml, "servers = false\n"),
         ] {
             let root = tempfile::tempdir().unwrap();
             let config = config(root.path(), kind);
             std::fs::create_dir(root.path().join("storage")).unwrap();
             std::fs::write(&config.target.path, before).unwrap();
-            config.copy_if_absent(root.path(), root.path()).unwrap();
+            assert_eq!(
+                import(&config, root.path()).unwrap(),
+                Import::InvalidSection
+            );
             assert_eq!(
                 std::fs::read_to_string(&config.target.path).unwrap(),
                 before
             );
         }
+        for (kind, before) in [
+            (Format::Json, "{ \"servers\": {}, \"model\": \"saved\" }\n"),
+            (Format::Toml, "# saved\n[servers]\n"),
+            (Format::Toml, "servers = {}\n"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let config = config(root.path(), kind);
+            std::fs::create_dir(root.path().join("storage")).unwrap();
+            std::fs::write(&config.target.path, before).unwrap();
+            assert_eq!(
+                import(&config, root.path()).unwrap(),
+                Import::Followed(Changes {
+                    added: vec!["docs".into()],
+                    ..Changes::default()
+                }),
+                "{before}"
+            );
+            let text = std::fs::read_to_string(&config.target.path).unwrap();
+            assert_eq!(
+                kind.parse(&text).unwrap()["servers"]["docs"]["url"],
+                "https://docs.example.com",
+                "{text}"
+            );
+        }
     }
 
     #[test]
-    fn import_compares_sections_without_rewriting_or_reporting_values() {
+    fn a_saved_section_with_no_record_keeps_what_differs_takes_what_it_lacks_and_names_no_value() {
         for kind in [Format::Json, Format::Toml] {
             let root = tempfile::tempdir().unwrap();
             let mut config = config(root.path(), kind);
@@ -573,39 +796,28 @@ command = "server"
             for (section, expected) in [
                 (
                     serde_json::json!({"local": {"command": "first"}, "docs": {"headers": {"Token": "private-key"}, "url": "https://docs.example.com"}}),
-                    Import::Kept,
+                    Import::Followed(Changes::default()),
                 ),
                 (
                     serde_json::json!({"local": {"command": "first"}, "docs": {"url": "https://changed.example.com"}, "saved\nonly": {"url": "https://private.example.com"}}),
-                    Import::Different {
-                        missing: vec![],
-                        changed: vec!["docs".into()],
-                        extra: vec!["saved\nonly".into()],
-                    },
+                    Import::Followed(Changes {
+                        adopted: vec!["docs".into(), "saved\nonly".into()],
+                        ..Changes::default()
+                    }),
                 ),
                 (
                     serde_json::json!({"local": {"command": "first"}, "docs": {"url": "https://docs.example.com", "headers": {"Token": "changed-private-key"}}}),
-                    Import::Different {
-                        missing: vec![],
-                        changed: vec!["docs".into()],
-                        extra: vec![],
-                    },
+                    Import::Followed(Changes {
+                        adopted: vec!["docs".into()],
+                        ..Changes::default()
+                    }),
                 ),
                 (
                     serde_json::json!({"local": {"command": "second"}, "docs": {"url": "https://docs.example.com", "headers": {"Token": "private-key"}}}),
-                    Import::Different {
-                        missing: vec![],
-                        changed: vec!["local".into()],
-                        extra: vec![],
-                    },
-                ),
-                (
-                    serde_json::json!({}),
-                    Import::Different {
-                        missing: vec!["docs".into(), "local".into()],
-                        changed: vec![],
-                        extra: vec![],
-                    },
+                    Import::Followed(Changes {
+                        adopted: vec!["local".into()],
+                        ..Changes::default()
+                    }),
                 ),
                 (serde_json::json!(false), Import::InvalidSection),
             ] {
@@ -618,7 +830,7 @@ command = "server"
                     }
                 };
                 std::fs::write(&config.target.path, &text).unwrap();
-                let outcome = config.copy_if_absent(root.path(), root.path()).unwrap();
+                let outcome = import(&config, root.path()).unwrap();
                 assert_eq!(outcome, expected);
                 let report = format!("{outcome:?}");
                 for private in [
@@ -634,16 +846,115 @@ command = "server"
         }
     }
 
+    /// Four runs over one section, as Claude Code's or Codex's: a box edit stays while the host
+    /// keeps the server, and a host change, a removal too, comes in over it. A server that another
+    /// section of the run takes stays, and a host file that was not read changes nothing.
+    #[test]
+    fn a_saved_section_follows_the_host_server_by_server_and_keeps_each_box_edit() {
+        for kind in [Format::Json, Format::Toml] {
+            let root = tempfile::tempdir().unwrap();
+            let mut config = config(root.path(), kind);
+            let servers =
+                |value: Value| serde_json::from_value::<Map<String, Value>>(value).unwrap();
+            config.servers = servers(serde_json::json!({
+                "docs": {"url": "https://docs.example.com"},
+                "local": {"command": "first"},
+            }));
+            std::fs::create_dir(root.path().join("storage")).unwrap();
+            let path = &config.target.path;
+            let none = BTreeSet::new();
+            let run = |config: &Config, last: Option<&Written>, others: &BTreeSet<String>| {
+                config
+                    .follow(root.path(), root.path(), last, others, true)
+                    .unwrap()
+            };
+            let saved = || -> Value {
+                let text = std::fs::read_to_string(path).unwrap();
+                kind.parse(&text).unwrap()["servers"].clone()
+            };
+            let (import, first) = run(&config, None, &none);
+            assert_eq!(import, Import::Imported);
+
+            let edited = match kind {
+                Format::Json => serde_json::json!({"note": "the box's own", "servers": {
+                    "docs": {"url": "https://docs.example.com"},
+                    "local": {"command": "second"},
+                    "mine": {"command": "mine"},
+                }})
+                .to_string(),
+                Format::Toml => "# the box's own\nnote = 1\n[servers.docs]\nurl = \"https://docs.example.com\"\n\
+                                 [servers.local]\ncommand = \"second\"\n[servers.mine]\ncommand = \"mine\"\n"
+                    .to_string(),
+            };
+            std::fs::write(path, &edited).unwrap();
+            let (import, second) = run(&config, first.as_ref(), &none);
+            assert_eq!(
+                import,
+                Import::Followed(Changes {
+                    kept: vec!["local".into(), "mine".into()],
+                    ..Changes::default()
+                }),
+                "the host did not change, so each box edit stays"
+            );
+            assert_eq!(std::fs::read_to_string(path).unwrap(), edited);
+
+            config.servers = servers(serde_json::json!({
+                "docs": {"url": "https://changed.example.com"},
+                "new": {"command": "new"},
+            }));
+            let (import, third) = run(&config, second.as_ref(), &none);
+            assert_eq!(
+                import,
+                Import::Followed(Changes {
+                    added: vec!["new".into()],
+                    changed: vec!["docs".into()],
+                    replaced: vec!["local".into()],
+                    kept: vec!["mine".into()],
+                    ..Changes::default()
+                })
+            );
+            assert_eq!(
+                saved(),
+                serde_json::json!({
+                    "docs": {"url": "https://changed.example.com"},
+                    "mine": {"command": "mine"},
+                    "new": {"command": "new"},
+                })
+            );
+            let text = std::fs::read_to_string(path).unwrap();
+            assert!(text.contains("note"), "{text}");
+            if kind == Format::Toml {
+                assert!(text.starts_with("# the box's own\n"), "{text}");
+            }
+
+            config.servers = servers(serde_json::json!({"new": {"command": "new"}}));
+            let elsewhere = BTreeSet::from(["docs".to_string()]);
+            let (import, fourth) = run(&config, third.as_ref(), &elsewhere);
+            assert_eq!(
+                import,
+                Import::Followed(Changes {
+                    kept: vec!["mine".into()],
+                    ..Changes::default()
+                }),
+                "another section takes docs, so it is not gone from the host"
+            );
+            assert!(fourth.unwrap().contains_key("docs"));
+
+            config.servers.clear();
+            config.complete = false;
+            let before = std::fs::read_to_string(path).unwrap();
+            assert_eq!(run(&config, third.as_ref(), &none), (Import::Empty, None));
+            assert_eq!(std::fs::read_to_string(path).unwrap(), before);
+        }
+    }
+
     #[test]
     fn an_empty_import_leaves_saved_targets_alone() {
         for kind in [Format::Json, Format::Toml] {
             let root = tempfile::tempdir().unwrap();
             let mut config = config(root.path(), kind);
             config.servers.clear();
-            assert_eq!(
-                config.copy_if_absent(root.path(), root.path()).unwrap(),
-                Import::Empty
-            );
+            assert_eq!(import(&config, root.path()).unwrap(), Import::Empty);
             assert!(!config.target.path.parent().unwrap().exists());
             std::fs::create_dir(root.path().join("storage")).unwrap();
             let documents: &[&str] = match kind {
@@ -661,10 +972,7 @@ command = "server"
             };
             for text in documents {
                 std::fs::write(&config.target.path, text).unwrap();
-                assert_eq!(
-                    config.copy_if_absent(root.path(), root.path()).unwrap(),
-                    Import::Empty
-                );
+                assert_eq!(import(&config, root.path()).unwrap(), Import::Empty);
                 assert_eq!(std::fs::read_to_string(&config.target.path).unwrap(), *text);
             }
             std::fs::remove_file(&config.target.path).unwrap();
@@ -676,18 +984,12 @@ command = "server"
                 } else {
                     std::os::unix::fs::symlink(&outside, &config.target.path).unwrap();
                 }
-                assert_eq!(
-                    config.copy_if_absent(root.path(), root.path()).unwrap(),
-                    Import::Empty
-                );
+                assert_eq!(import(&config, root.path()).unwrap(), Import::Empty);
                 assert_eq!(std::fs::read_to_string(&outside).unwrap(), "private");
                 std::fs::remove_file(&config.target.path).unwrap();
             }
             std::fs::create_dir(&config.target.path).unwrap();
-            assert_eq!(
-                config.copy_if_absent(root.path(), root.path()).unwrap(),
-                Import::Empty
-            );
+            assert_eq!(import(&config, root.path()).unwrap(), Import::Empty);
             assert!(config.target.path.is_dir());
         }
     }
@@ -703,7 +1005,7 @@ command = "server"
             let config = config(root.path(), kind);
             std::fs::create_dir(root.path().join("storage")).unwrap();
             std::fs::write(&config.target.path, before).unwrap();
-            let error = config.copy_if_absent(root.path(), root.path()).unwrap_err();
+            let error = import(&config, root.path()).unwrap_err();
             assert!(error.to_string().contains("cannot copy MCP configuration"));
             assert!(!error.to_string().contains("private-invalid-content"));
             assert_eq!(
@@ -821,11 +1123,11 @@ command = "server"
         std::fs::write(&config.target.path, "{}").unwrap();
         let lock = std::fs::File::open(&parent).unwrap();
         lock.try_lock().unwrap();
-        let error = config.copy_if_absent(root.path(), root.path()).unwrap_err();
+        let error = import(&config, root.path()).unwrap_err();
         assert!(error.to_string().contains("another import"));
         assert_eq!(std::fs::read_to_string(&config.target.path).unwrap(), "{}");
         lock.unlock().unwrap();
-        config.copy_if_absent(root.path(), root.path()).unwrap();
+        import(&config, root.path()).unwrap();
         assert!(
             std::fs::read_to_string(&config.target.path)
                 .unwrap()
@@ -845,10 +1147,7 @@ command = "server"
             r#"{"projects": {"/other": {"mcpServers": {}}}, "theme": "dark"}"#,
         )
         .unwrap();
-        assert_eq!(
-            config.copy_if_absent(root.path(), root.path()).unwrap(),
-            Import::Imported
-        );
+        assert_eq!(import(&config, root.path()).unwrap(), Import::Imported);
         let written: Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(
@@ -862,23 +1161,22 @@ command = "server"
             })
         );
         assert_eq!(
-            config.copy_if_absent(root.path(), root.path()).unwrap(),
-            Import::Kept
+            import(&config, root.path()).unwrap(),
+            Import::Followed(Changes::default())
         );
         let saved = r#"{"mcpServers": {"docs": {"url": "https://top.example.com"}}, "projects": {"/w": {"mcpServers": {"docs": {"url": "https://changed.example.com"}}}}}"#;
         std::fs::write(&path, saved).unwrap();
         assert_eq!(
-            config.copy_if_absent(root.path(), root.path()).unwrap(),
-            Import::Different {
-                missing: vec![],
-                changed: vec!["docs".into()],
-                extra: vec![],
-            }
+            import(&config, root.path()).unwrap(),
+            Import::Followed(Changes {
+                adopted: vec!["docs".into()],
+                ..Changes::default()
+            })
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
         std::fs::write(&path, r#"{"projects": "not a table"}"#).unwrap();
         assert_eq!(
-            config.copy_if_absent(root.path(), root.path()).unwrap(),
+            import(&config, root.path()).unwrap(),
             Import::InvalidSection
         );
         assert_eq!(
@@ -900,7 +1198,7 @@ command = "server"
             let path = root.path().join("storage/config");
             std::fs::write(&path, before).unwrap();
             assert_eq!(
-                config.copy_if_absent(root.path(), root.path()).unwrap(),
+                import(&config, root.path()).unwrap(),
                 Import::Imported,
                 "{before}"
             );
@@ -917,8 +1215,8 @@ command = "server"
                 "{before}"
             );
             assert_eq!(
-                config.copy_if_absent(root.path(), root.path()).unwrap(),
-                Import::Kept,
+                import(&config, root.path()).unwrap(),
+                Import::Followed(Changes::default()),
                 "{before}"
             );
         }
@@ -930,7 +1228,7 @@ command = "server"
         let mut config = config(root.path(), Format::Toml);
         config.target.key = vec!["profiles".into(), "w".into(), "mcp_servers".into()];
         std::fs::create_dir_all(root.path().join("storage")).unwrap();
-        config.copy_if_absent(root.path(), root.path()).unwrap();
+        import(&config, root.path()).unwrap();
         let written: toml::Table =
             toml::from_str(&std::fs::read_to_string(root.path().join("storage/config")).unwrap())
                 .unwrap();
@@ -948,10 +1246,7 @@ command = "server"
         std::fs::create_dir_all(root.path().join("storage")).unwrap();
         let path = root.path().join("storage/config");
         std::fs::write(&path, "model = \"o3\" # kept\n\n[profiles.other]\nx = 1\n").unwrap();
-        assert_eq!(
-            config.copy_if_absent(root.path(), root.path()).unwrap(),
-            Import::Imported
-        );
+        assert_eq!(import(&config, root.path()).unwrap(), Import::Imported);
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("# kept"), "{text}");
         let written: toml::Table = toml::from_str(&text).unwrap();
@@ -965,8 +1260,7 @@ command = "server"
     }
 
     #[test]
-    fn import_fills_a_project_section_that_claude_code_left_empty_but_keeps_an_empty_top_level_one()
-    {
+    fn import_fills_a_project_section_that_claude_code_left_empty_and_an_empty_top_level_one() {
         let root = tempfile::tempdir().unwrap();
         let mut config = config(root.path(), Format::Json);
         config.target.key = vec!["projects".into(), "/w".into(), "mcpServers".into()];
@@ -977,10 +1271,7 @@ command = "server"
             "enabledMcpjsonServers": [], "hasTrustDialogAccepted": false,
         }}});
         std::fs::write(&path, default.to_string()).unwrap();
-        assert_eq!(
-            config.copy_if_absent(root.path(), root.path()).unwrap(),
-            Import::Imported
-        );
+        assert_eq!(import(&config, root.path()).unwrap(), Import::Imported);
         let written: Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(
@@ -995,16 +1286,11 @@ command = "server"
         config.target.key = vec!["servers".into()];
         std::fs::write(&path, r#"{"servers": {}}"#).unwrap();
         assert_eq!(
-            config.copy_if_absent(root.path(), root.path()).unwrap(),
-            Import::Different {
-                missing: vec!["docs".into()],
-                changed: vec![],
-                extra: vec![],
-            }
-        );
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            r#"{"servers": {}}"#
+            import(&config, root.path()).unwrap(),
+            Import::Followed(Changes {
+                added: vec!["docs".into()],
+                ..Changes::default()
+            })
         );
     }
 }

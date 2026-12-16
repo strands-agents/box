@@ -929,9 +929,18 @@ pub(crate) fn detect(
             servers.configs.push(Config {
                 target: target.clone(),
                 servers: Map::new(),
+                complete: true,
             });
         }
         let entry = (row.file.clone(), read(row, &mut documents, &mut found));
+        if entry.1 != Reading::Read
+            && let Some(config) = servers
+                .configs
+                .iter_mut()
+                .find(|config| Some(&config.target) == row.target.as_ref())
+        {
+            config.complete = false;
+        }
         if !servers.sources.contains(&entry) {
             servers.sources.push(entry);
         }

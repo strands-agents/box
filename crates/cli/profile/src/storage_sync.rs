@@ -15,6 +15,7 @@ use crate::files::{
 };
 use crate::host::tilde;
 use crate::lang::Storage;
+use crate::mcp_config::{Config, Import, Written};
 use crate::storage_edit::shown;
 use crate::storage_files::{self, HostFile, Refusals, State, StorageFile, host_tree};
 
@@ -41,6 +42,10 @@ pub struct Record {
     /// no entry has no record.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     values: BTreeMap<String, Values>,
+    /// Each MCP section that `box` wrote, by file in storage and then by key path: each server as
+    /// `box` last wrote it, by name. A section with no entry has no record.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    sections: BTreeMap<String, BTreeMap<String, Written>>,
 }
 
 /// What the host held at each kept key path, as [`crate::storage_edit::shown`] writes the path.
@@ -68,6 +73,18 @@ impl Record {
             .entry(relative.to_string())
             .or_default()
             .extend(values);
+    }
+
+    pub fn section(&self, relative: &str, key: &str) -> Option<&Written> {
+        self.sections.get(relative)?.get(key)
+    }
+
+    pub(crate) fn set_section(&mut self, relative: &str, key: &str, written: Written) {
+        self.version = VERSION;
+        self.sections
+            .entry(relative.to_string())
+            .or_default()
+            .insert(key.to_string(), written);
     }
 
     /// Record `values` as all that a first copy of the file `relative` holds.
@@ -927,6 +944,55 @@ pub(crate) fn copy_files_waiting(
         save(&storage.root, &record)?;
     }
     Ok(copied)
+}
+
+/// Bring each MCP section of `configs` up to date with the host, server by server, under the lock
+/// on the storage root, and write only when `write` holds. Returns each config's outcome.
+pub fn follow_imports(
+    storage: &Storage,
+    configs: &[Config],
+    base: &Path,
+    run: &Path,
+    write: bool,
+) -> Result<Vec<Import>, Error> {
+    if configs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let _lock = if write {
+        Some(lock(&storage.root, SYNC_LOCK_WAIT)?)
+    } else {
+        None
+    };
+    let mut record = load(&storage.root)?;
+    let before = record.clone();
+    let mut imports = Vec::new();
+    for (index, config) in configs.iter().enumerate() {
+        let relative = config
+            .target
+            .path
+            .strip_prefix(&storage.root)
+            .unwrap_or(&config.target.path)
+            .display()
+            .to_string();
+        let key = shown(&config.target.key);
+        // A server that another section of this run takes is not gone from the host.
+        let others = configs
+            .iter()
+            .enumerate()
+            .filter(|(other, _)| *other != index)
+            .flat_map(|(_, other)| other.names())
+            .collect();
+        let (import, written) =
+            config.follow(base, run, record.section(&relative, &key), &others, write)?;
+        if let Some(written) = written {
+            record.set_section(&relative, &key, written);
+        }
+        imports.push(import);
+    }
+    if write && record != before {
+        save(&storage.root, &record)?;
+    }
+    Ok(imports)
 }
 
 /// How many times a run tries the first copy of a row whose host files change while `box` copies
