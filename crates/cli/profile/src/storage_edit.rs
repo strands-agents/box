@@ -131,7 +131,8 @@ impl Edit {
             let held = json_at(&copy_view, path)
                 .map_or(Copy::Missing, |value| Copy::Same(value_entry(value)));
             let recorded = last.and_then(|last| last.get(&name));
-            let step = step(now.as_ref(), recorded.map(Option::as_ref), &held);
+            // With no record, the copy holds what an earlier `box` copied once, so the host wins.
+            let step = step(now.as_ref(), Some(recorded.and_then(Option::as_ref)), &held);
             if matches!(step, Step::Copied | Step::Replaced) {
                 let written = match now {
                     Some(_) => copied.put_from(&host, path),

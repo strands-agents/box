@@ -307,6 +307,8 @@ optional = true
   that changed since the last copy: your change replaces an agent edit to the same file, and other
   agent edits stay. On a row with `keep`, each kept value works as one such file: a value you
   change, add, or remove reaches the copy, and an agent edit stays until you change that value.
+  Where `box` has no record of a value yet, such as on the first run after the row gains `sync`,
+  your value replaces the copy's.
   Do not use `sync` on a copy the agent adds to, such as Claude Code's memory.
 - **One row per target.** Rows from every pack and your profile add up. Two rows that both apply,
   with the same `target` or one target inside the other, stop the run. A pack that lets you turn a

@@ -1479,13 +1479,6 @@ fn import_notice(config: &mcp_config::Config, import: &Import, home: &Path) -> O
             .into_iter()
             .filter(|(_, list)| !list.is_empty())
             .map(|(label, list)| format!("{label} {}", names(list)))
-            .chain((!changes.adopted.is_empty()).then(|| {
-                format!(
-                    "kept the box's saved {}, which differ from the host until the host changes \
-                     them",
-                    names(&changes.adopted)
-                )
-            }))
             .collect();
             (!parts.is_empty()).then(|| {
                 format!(
@@ -1527,7 +1520,6 @@ fn import_status(import: &Import) -> Option<String> {
                     &changes.replaced,
                 ),
                 ("keeps the box's edit of", &changes.kept),
-                ("keeps the box's saved", &changes.adopted),
             ]
             .into_iter()
             .filter(|(_, list)| !list.is_empty())

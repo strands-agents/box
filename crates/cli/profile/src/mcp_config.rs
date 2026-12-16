@@ -63,8 +63,6 @@ pub struct Changes {
     pub replaced: Vec<String>,
     /// Servers the box changed, added, or removed, and the host did not, kept as the box left them.
     pub kept: Vec<String>,
-    /// Servers of a section with no record that differ from the host, kept until the host changes.
-    pub adopted: Vec<String>,
 }
 
 /// What the saved section is, and what following the host makes of it.
@@ -227,7 +225,9 @@ impl Config {
         let mut puts = Vec::new();
         for name in names {
             let host = self.servers.get(name);
-            let recorded = last.map(|last| last.get(name));
+            // With no record, the section holds what an earlier `box` imported once, so the host
+            // wins.
+            let recorded = Some(last.and_then(|last| last.get(name)));
             if host.is_none() && self.listed.contains(name) {
                 if let Some(Some(entry)) = recorded {
                     written.insert(name.clone(), entry.clone());
@@ -240,8 +240,7 @@ impl Config {
                 .map_or(Copy::Missing, |entry| Copy::Same(value_entry(entry)));
             match step(now.as_ref(), recorded, &held) {
                 Step::Same => {}
-                Step::Kept => changes.kept.push(name.clone()),
-                Step::Adopted => changes.adopted.push(name.clone()),
+                Step::Kept | Step::Adopted => changes.kept.push(name.clone()),
                 Step::Copied => {
                     let list = match (host, &held) {
                         (None, _) => &mut changes.removed,
@@ -778,7 +777,7 @@ command = "server"
     }
 
     #[test]
-    fn a_saved_section_with_no_record_keeps_what_differs_takes_what_it_lacks_and_names_no_value() {
+    fn a_saved_section_with_no_record_takes_each_host_server_keeps_its_own_and_names_no_value() {
         for kind in [Format::Json, Format::Toml] {
             let root = tempfile::tempdir().unwrap();
             let mut config = config(root.path(), kind);
@@ -796,21 +795,22 @@ command = "server"
                 (
                     serde_json::json!({"local": {"command": "first"}, "docs": {"url": "https://changed.example.com"}, "saved\nonly": {"url": "https://private.example.com"}}),
                     Import::Followed(Changes {
-                        adopted: vec!["docs".into(), "saved\nonly".into()],
+                        replaced: vec!["docs".into()],
+                        kept: vec!["saved\nonly".into()],
                         ..Changes::default()
                     }),
                 ),
                 (
                     serde_json::json!({"local": {"command": "first"}, "docs": {"url": "https://docs.example.com", "headers": {"Token": "changed-private-key"}}}),
                     Import::Followed(Changes {
-                        adopted: vec!["docs".into()],
+                        replaced: vec!["docs".into()],
                         ..Changes::default()
                     }),
                 ),
                 (
                     serde_json::json!({"local": {"command": "second"}, "docs": {"url": "https://docs.example.com", "headers": {"Token": "private-key"}}}),
                     Import::Followed(Changes {
-                        adopted: vec!["local".into()],
+                        replaced: vec!["local".into()],
                         ..Changes::default()
                     }),
                 ),
@@ -836,7 +836,17 @@ command = "server"
                 ] {
                     assert!(!report.contains(private), "{report}");
                 }
-                assert_eq!(std::fs::read_to_string(&config.target.path).unwrap(), text);
+                let saved = std::fs::read_to_string(&config.target.path).unwrap();
+                match expected {
+                    Import::Followed(changes) if changes != Changes::default() => {
+                        let servers = kind.parse(&saved).unwrap()["servers"].clone();
+                        for (name, server) in &config.servers {
+                            assert_eq!(&servers[name], server, "the host's {name} came in");
+                        }
+                        assert!(saved.contains("private-setting"), "{saved}");
+                    }
+                    _ => assert_eq!(saved, text),
+                }
             }
         }
     }
@@ -1191,11 +1201,20 @@ command = "server"
         assert_eq!(
             import(&config, root.path()).unwrap(),
             Import::Followed(Changes {
-                adopted: vec!["docs".into()],
+                replaced: vec!["docs".into()],
                 ..Changes::default()
             })
         );
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+        let followed: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            followed["mcpServers"]["docs"]["url"], "https://top.example.com",
+            "another section stays"
+        );
+        assert_eq!(
+            followed["projects"]["/w"]["mcpServers"]["docs"]["url"],
+            "https://docs.example.com"
+        );
         std::fs::write(&path, r#"{"projects": "not a table"}"#).unwrap();
         assert_eq!(
             import(&config, root.path()).unwrap(),

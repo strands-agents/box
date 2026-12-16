@@ -1313,8 +1313,8 @@ and each kept key path, the SHA-256 of the value as JSON with sorted keys, or `n
 lacked the value, so key order and layout are not a change. The table above applies to each value:
 a value the host changed comes in, over a box edit too; a value only the box changed, or removed,
 stays; a value the host removed is removed from the copy. A path with no record, such as in a copy
-made before the row had `sync`, keeps a value that differs and is printed once, and takes a value
-the copy lacks. The rest of the file, which the agent writes, is never read for the record. A first
+made before the row had `sync`, takes the host's value, over one that differs too, because the
+copy then holds what an earlier `box` copied once; a value the host lacks stays. The rest of the file, which the agent writes, is never read for the record. A first
 copy starts the file's record again. Each `set` row still applies on every run. When the host file
 is absent, unreadable, refused, or does not parse, the kept values stay as they are, the run
 prints why, and it goes on; a copy that does not parse stops the run. When the host file holds none of the kept values and the row
@@ -1527,8 +1527,8 @@ When the section is there, each run follows the host one server at a time, by th
 server name, the SHA-256 of each entry that `box` last wrote, as JSON with sorted keys; it holds no
 value. A server that the host added, changed, or removed reaches the section, and replaces a box
 edit to that server; a server that the box changed, added, or removed, which the host did not
-change, stays. A section with no record, such as one an earlier `box` saved, keeps each saved
-server that differs from the host, names it once, and takes each host server it lacks. A server
+change, stays. A section with no record, such as one an earlier `box` saved, takes each host
+server, over a saved one that differs too, and keeps each saved server that the host lacks. A server
 that the section's own row still lists, which a later row of the same name takes into another
 section, is not gone from the host, so it stays where it is; a server that the row no longer
 lists is gone, though another row lists one of that name. Writing the section rewrites only the servers that change:
@@ -1545,11 +1545,11 @@ replacement. A detected change stops the run. Agents do not take this lock, so a
 the final check can still race the replacement. Stop other runs before reimporting.
 
 The importer returns an outcome for each target: empty, imported, followed (with the servers it
-added, changed, removed, replaced, kept, and kept with no record), invalid section, or skipped.
+added, changed, removed, replaced, and kept), invalid section, or skipped.
 `Launcher::prepare` carries the outcome into the run report. Declared server lines say `declared from`;
 declaration refusals say `no automatic MCP declaration for`;
-import notices report a section write, each server a run changed and each kept with no record, an
-invalid section, or a skipped target. A section in sync, a box edit kept, disabled imports, and
+import notices report a section write, each server a run changed, an invalid section, or a
+skipped target. A section in sync, a box edit kept, disabled imports, and
 empty imports produce no notice; `box profile show` prints a `settings` line for each section,
 from the same follow with no write. The comparison parses the same stored text used for the
 presence check and compares only the section's entries. Object order, whitespace, comments, and

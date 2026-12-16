@@ -117,8 +117,9 @@ For each of those settings, on every run, `box` compares your value with the one
 in. A value you changed on your Mac, such as a new deny rule, replaces the box's value, and a value
 you removed leaves the box too. A value you changed only in the box, such as a theme or a trust
 answer, stays until you change that value on your Mac. A value the box doesn't have yet comes in,
-so a project that already ran in a box gets them on its next run. The rest of the box's
-`config/settings.json` and `config/.claude.json` is Claude Code's own.
+so a project that already ran in a box gets them on its next run. On the first run of a `box`
+that does this, your values replace the ones that an earlier `box` copied once. The rest of the
+box's `config/settings.json` and `config/.claude.json` is Claude Code's own.
 
 To run Claude Code without your skills, set `claude.import-skills = false` under `[options]` in the
 profile. To run it without your display preferences and permission settings, set
@@ -156,7 +157,9 @@ The servers go in `config/.claude.json` in the profile's storage. Your own serve
 profile, as `mcpServers`. Each project's servers go in that project's own section,
 `projects["<project path>"].mcpServers`, the first time you run the profile there, so a project's
 servers show up only in that project. After that, each run brings in a server you add, change, or
-remove, and keeps one that you changed only in the box, such as with `claude mcp add` there. Claude Code writes an empty project section itself on its
+remove, and keeps one that you changed only in the box, such as with `claude mcp add` there. On
+the first run of a `box` that does this, your servers replace the box's saved entries of the same
+name. Claude Code writes an empty project section itself on its
 first run in a project, so `box` still fills an empty project section that it never wrote. If your
 first project has a `docs` server that replaces your own `docs` server, your own entry is left out
 there, and comes in on the first run in a project without one.

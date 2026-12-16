@@ -1233,11 +1233,11 @@ mod tests {
         assert!(fixture.run(&file).synced.is_empty());
     }
 
-    /// A copy that an earlier `box` made, with no record of its kept values: a value that differs
-    /// stays and is named once, a missing one comes in, and later host changes, a removal too,
-    /// replace what the copy holds.
+    /// A copy that an earlier `box` made, with no record of its kept values: the host's value comes
+    /// in over one that differs, a missing one comes in, a key outside `keep` stays, and later host
+    /// changes, a removal too, replace what the copy holds.
     #[test]
-    fn kept_values_follow_the_host_and_a_copy_without_a_record_keeps_what_it_holds() {
+    fn kept_values_follow_the_host_and_a_copy_without_a_record_takes_the_host() {
         let fixture = Fixture::new();
         fixture.write("s.json", r#"{"a": 1, "b": 2, "c": 3}"#);
         let mut file = fixture.row("s.json", "config/s.json", true);
@@ -1255,19 +1255,18 @@ mod tests {
             fixture.run(&file).synced,
             [
                 "updated b in config/s.json from ~/s.json",
-                "kept the box's copy of a in config/s.json, which differs from ~/s.json; a later \
-                 edit on the host replaces it",
+                "replaced the box's edit of a in config/s.json with the host's version from \
+                 ~/s.json",
             ]
         );
-        assert_eq!(value(), serde_json::json!({"a": 10, "z": 0, "b": 2}));
+        assert_eq!(value(), serde_json::json!({"a": 1, "z": 0, "b": 2}));
         assert!(fixture.run(&file).synced.is_empty(), "named once");
 
         fixture.write("s.json", r#"{"a": 11, "c": 3}"#);
         assert_eq!(
             fixture.run(&file).synced,
             [
-                "replaced the box's edit of a in config/s.json with the host's version from \
-                 ~/s.json",
+                "updated a in config/s.json from ~/s.json",
                 "removed b in config/s.json, which ~/s.json no longer has",
             ]
         );
