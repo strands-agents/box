@@ -575,6 +575,19 @@ fn invalid_data(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
+/// The line that `frame` puts on a stdio server's input, or a refusal when `frame` holds a
+/// carriage return or a line feed before its end.
+pub(super) fn single_line(frame: &str) -> io::Result<&str> {
+    let line = frame.trim_end();
+    if line.contains(['\r', '\n']) {
+        return Err(invalid_data(
+            "an MCP frame with a carriage return or a line feed before its line end is refused: \
+             a stdio frame is one line",
+        ));
+    }
+    Ok(line)
+}
+
 pub(super) async fn read_server_frame(
     stdout: &mut tokio::io::BufReader<tokio::process::ChildStdout>,
 ) -> io::Result<Vec<u8>> {
@@ -808,13 +821,15 @@ impl RunningMcpServer {
 
     async fn forward_before(&mut self, frame: &str, deadline: Instant) -> io::Result<()> {
         use tokio::io::AsyncWriteExt as _;
+        // Every write to the server passes here, so a frame reaches it as exactly one line.
+        let line = single_line(frame)?;
         let stdin = self
             .stdin
             .as_mut()
             .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "MCP stdin is closed"))?;
         let deadline = deadline.min(Instant::now() + MCP_BROKER_IO_TIMEOUT);
         tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), async {
-            stdin.write_all(frame.trim_end().as_bytes()).await?;
+            stdin.write_all(line.as_bytes()).await?;
             stdin.write_all(b"\n").await?;
             stdin.flush().await
         })
@@ -837,6 +852,59 @@ impl RunningMcpServer {
     #[cfg(test)]
     pub(crate) fn adopt_output(&mut self, output: tokio::task::JoinHandle<()>) {
         self.output = Some(output);
+    }
+
+    /// How the server exited, if it has, leaving it unreaped so it still holds its process group.
+    #[cfg(unix)]
+    pub(crate) fn exit_status(&self) -> Option<std::process::ExitStatus> {
+        use std::os::unix::process::ExitStatusExt as _;
+        let pid = self.child.id()?;
+        // SAFETY: `siginfo_t` is plain data that `waitid` fills, and `WNOWAIT` leaves the child
+        // waitable, so `stop_and_wait` still reaps it after its last signal to the group.
+        let (filled, info) = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            let filled = libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            );
+            (filled, info)
+        };
+        // SAFETY: `waitid` succeeded, so it wrote the child fields of `info`.
+        if filled != 0 || unsafe { info.si_pid() } == 0 {
+            return None;
+        }
+        // SAFETY: as above.
+        let status = unsafe { info.si_status() };
+        match info.si_code {
+            libc::CLD_EXITED => Some(std::process::ExitStatus::from_raw((status & 0xff) << 8)),
+            libc::CLD_KILLED => Some(std::process::ExitStatus::from_raw(status & 0x7f)),
+            libc::CLD_DUMPED => Some(std::process::ExitStatus::from_raw((status & 0x7f) | 0x80)),
+            _ => None,
+        }
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn exit_status(&self) -> Option<std::process::ExitStatus> {
+        None
+    }
+
+    /// How the server exited, waiting at most `grace` for it to, without reaping it.
+    pub(crate) async fn exit_status_within(
+        &self,
+        grace: Duration,
+    ) -> Option<std::process::ExitStatus> {
+        let deadline = tokio::time::Instant::now() + grace;
+        loop {
+            if let Some(status) = self.exit_status() {
+                return Some(status);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     /// Stop the server and reap its child.
@@ -1211,6 +1279,51 @@ done
         reaped
             .await
             .expect("stop_and_wait reports only after child reap");
+    }
+
+    #[tokio::test]
+    async fn a_frame_that_holds_a_line_end_before_its_end_is_never_written_to_the_server() {
+        let admitted = McpServer {
+            argument_wildcards: false,
+            name: "echo-server".to_string(),
+            command: vec!["cat".to_string()],
+        };
+        let (mut running, stdout) =
+            RunningMcpServer::start(&admitted, Path::new("/tmp"), Path::new("/tmp"))
+                .await
+                .expect("cat starts");
+
+        for frame in [
+            "{\"a\":\r1}",
+            "{\"a\":\n1}",
+            "\r{\"a\":1}",
+            "{\"a\":\r1}\r\n",
+        ] {
+            let refusal = running
+                .forward(frame)
+                .await
+                .expect_err("a frame with a line end before its end is refused");
+            assert_eq!(refusal.kind(), io::ErrorKind::InvalidData, "{frame:?}");
+        }
+        running
+            .forward("{\"a\":1}\r\n")
+            .await
+            .expect("a frame that ends in a carriage return and a line feed is written");
+        running.close_stdin().await.expect("close the input");
+
+        let mut echoed = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::io::AsyncReadExt::read_to_string(
+                &mut tokio::io::BufReader::new(stdout),
+                &mut echoed,
+            ),
+        )
+        .await
+        .expect("cat ends within the test deadline")
+        .expect("read what cat echoed");
+        assert_eq!(echoed, "{\"a\":1}\n");
+        running.stop_and_wait().await.expect("reap child");
     }
 
     /// One frame on ONE line.

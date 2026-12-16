@@ -365,16 +365,14 @@ fn an_undeliverable_credential_scheme_is_refused_at_configure() {
     }
 }
 
+/// The `[experimental-features]` table that a secret source needed in an earlier build.
+const FORMER_SWITCH: &str = "[experimental-features]\nsecret-sources = true\n";
+
 /// The body of a configuration that declares `program` as the source for `op://`, with `rest`
-/// after the declaration.
-fn declared_source(switch: bool, program: &str, rest: &str) -> String {
-    let switch = if switch {
-        "[experimental-features]\nsecret-sources = true\n"
-    } else {
-        ""
-    };
+/// after the declaration and no `[experimental-features]` table.
+fn declared_source(program: &str, rest: &str) -> String {
     format!(
-        "{switch}[secret-source.op]\nprotocol = \"box.secret-source.v1\"\n\
+        "[secret-source.op]\nprotocol = \"box.secret-source.v1\"\n\
          command = [{program:?}, \"read\", \"op://{{ref}}\"]\n\
          pass-secret-env = [\"OP_SERVICE_ACCOUNT_TOKEN\", \"OP_SESSION_*\"]\n\
          reads = [\"~/.config/op\"]\n{rest}"
@@ -524,7 +522,6 @@ fn a_declared_secret_is_read_at_startup_and_the_workload_holds_a_placeholder() {
         "declared-read",
         &permit_egress_to("localhost", upstream.port),
         &declared_source(
-            true,
             &program.path(),
             &declared_route(&endpoint, "op://Personal/GitHub/token"),
         ),
@@ -564,7 +561,8 @@ fn a_declared_secret_is_read_at_startup_and_the_workload_holds_a_placeholder() {
     assert_eq!(record["version"].as_integer(), Some(39));
     assert_eq!(
         record["experimental-features"]["secret-sources"].as_bool(),
-        Some(true)
+        Some(true),
+        "the record holds the former switch, so an earlier build reopens the box"
     );
     let expected: toml::Value = toml::from_str(&format!(
         "protocol = \"box.secret-source.v1\"\n\
@@ -619,6 +617,135 @@ fn a_declared_secret_is_read_at_startup_and_the_workload_holds_a_placeholder() {
     );
 }
 
+/// The stored record of `box_`, as text.
+fn stored_record(box_: &Configured) -> String {
+    std::fs::read_to_string(box_.root().join("private/box.toml"))
+        .expect("the box started, so the record is stored")
+}
+
+/// **`secret-sources = true` in `[experimental-features]` changes nothing, and `false` beside a
+/// table is refused**, through the shipped binary: with no key and with `true` the box starts,
+/// the program reads the secret, and the box stores one record. With `false` no program starts
+/// and the box stores nothing.
+#[test]
+fn the_former_switch_changes_nothing_at_true_and_is_refused_at_false_beside_a_table() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let attempt = |name: &str, switch: &str| {
+        let program = StandInProgram::new(&format!("printf '%s\\n' {DECLARED_SECRET}"));
+        let (box_, output) = with_vault(
+            name,
+            &permit_egress_to("api.example.test", 443),
+            &format!(
+                "{switch}{}",
+                declared_source(
+                    &program.path(),
+                    &declared_route("api.example.test", "op://Personal/GitHub/token"),
+                )
+            ),
+        )
+        .attempt();
+        (program, box_, output)
+    };
+    let features = |name: &str, switch: &str| {
+        let (program, box_, output) = attempt(name, switch);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "{name}: the box must start: {stderr}"
+        );
+        assert_eq!(
+            program.runs(),
+            ["read op://Personal/GitHub/token"],
+            "{name}"
+        );
+        let record: toml::Value =
+            toml::from_str(&stored_record(&box_)).expect("the record is TOML");
+        assert_eq!(record["version"].as_integer(), Some(39), "{name}");
+        assert!(record["secret-source"].get("op").is_some(), "{name}");
+        record["experimental-features"].clone()
+    };
+    let none = features("switch-none", "");
+    assert_eq!(
+        none,
+        toml::from_str::<toml::Value>("native-filesystem-policy = false\nsecret-sources = true")
+            .expect("TOML"),
+        "the record of a box with a source holds the former switch"
+    );
+    assert_eq!(features("switch-true", FORMER_SWITCH), none);
+
+    let (program, box_, output) = attempt(
+        "switch-false",
+        "[experimental-features]\nsecret-sources = false\n",
+    );
+    assert_refused(
+        &box_,
+        &output,
+        &[
+            "invalid `[secret-source.op]` table: `secret-sources = false` in \
+           `[experimental-features]` does not stop a secret source: remove this table to stop \
+           the source, or remove the key",
+        ],
+    );
+    assert_eq!(program.runs(), Vec::<String>::new(), "no program starts");
+    assert!(
+        !box_.root().join("private/box.toml").exists(),
+        "a refused configuration stores no record"
+    );
+}
+
+/// **A box that was stored with the `secret-sources` switch still starts**, and the operator
+/// who removes the switch from `box.toml` keeps the stored record as it is.
+#[test]
+fn a_box_that_was_stored_with_the_switch_starts_after_the_switch_is_removed() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let program = StandInProgram::new(&format!("printf '%s\\n' {DECLARED_SECRET}"));
+    let body = declared_source(
+        &program.path(),
+        &declared_route("api.example.test", "op://Personal/GitHub/token"),
+    );
+    let (box_, output) = with_vault(
+        "stored-switch",
+        &permit_egress_to("api.example.test", 443),
+        &format!("{FORMER_SWITCH}{body}"),
+    )
+    .attempt();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "the box must start: {stderr}");
+    let stored = stored_record(&box_);
+    assert!(
+        stored.contains(
+            "[experimental-features]\nnative-filesystem-policy = false\nsecret-sources = true\n"
+        ),
+        "{stored}"
+    );
+
+    // The operator removes the switch from `box.toml`: the record opens, and it is not stored
+    // again, because it equals the configuration.
+    let config = std::fs::read_to_string(box_.config()).expect("read box.toml");
+    assert!(config.contains(FORMER_SWITCH), "{config}");
+    std::fs::write(box_.config(), config.replace(FORMER_SWITCH, "")).expect("write box.toml");
+    let output = Command::new(fixture::box_binary())
+        .arg("run")
+        .arg("--config")
+        .arg(box_.config())
+        .arg("--")
+        .env("HOME", box_.operator_home())
+        .output()
+        .expect("spawn strands-box run");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "the box must start: {stderr}");
+    assert!(
+        !stderr.contains(" updated "),
+        "the run stores no record: {stderr}"
+    );
+    assert_eq!(stored_record(&box_), stored);
+    assert_eq!(program.runs().len(), 2, "each run reads the secret once");
+}
+
 /// **A write grant over the program of a secret source stops the box before the program
 /// starts**, for a route and for a telemetry target, so no workload can replace a program that
 /// Box runs.
@@ -649,7 +776,7 @@ fn a_write_grant_over_a_secret_source_program_is_refused() {
         let (box_, output) = with_vault(
             name,
             &permit_egress_to("api.example.test", 443),
-            &declared_source(true, &program.path(), &secret),
+            &declared_source(&program.path(), &secret),
         )
         .agent_read(&[&folder])
         .agent_write(&[&folder])
@@ -683,7 +810,7 @@ fn protecting_sources(program: &str, rest: &str) -> String {
          command = [{program:?}, \"get\", \"{{ref}}\"]\n\
          pass-secret-env = [\"AWS_SECRET_ACCESS_KEY\"]\nreads = [\"~/.aws\"]\n\
          deny = [\"~/Library/Group Containers/vault\"]\n{rest}",
-        declared_source(true, program, &route)
+        declared_source(program, &route)
     )
 }
 
@@ -775,8 +902,7 @@ fn a_grant_over_an_absent_path_of_a_plugin_list_is_refused() {
             name,
             &permit_egress_to("api.example.test", 443),
             &format!(
-                "[experimental-features]\nsecret-sources = true\n\
-                 [secret-source.op]\nprotocol = \"box.secret-source.v1\"\n\
+                "[secret-source.op]\nprotocol = \"box.secret-source.v1\"\n\
                  command = [{:?}, \"read\", \"op://{{ref}}\"]\n\
                  reads = [\"~/.config/op\", \"~/.op\"]\n{}{tool}",
                 program.path(),
@@ -985,7 +1111,6 @@ when { context.input.program == "stat" };
         "protected-cell",
         POLICY,
         &declared_source(
-            true,
             &program.path(),
             &format!("deny = [{PROTECTED:?}]\n{route}[tool.stat]\ncommand = [\"stat\"]\n"),
         ),
@@ -1035,7 +1160,6 @@ fn a_left_out_tool_with_a_write_grant_over_a_secret_source_program_stops_no_box(
             name,
             &permit_egress_to("api.example.test", 443),
             &declared_source(
-                true,
                 &program.path(),
                 &format!(
                     "{}{tool}",
@@ -1127,7 +1251,7 @@ fn a_new_box_directory_starts_after_the_cause_of_a_secret_source_refusal_is_gone
     std::fs::rename(&installed, &later).expect("the program is not installed yet");
     let (stderr, stored, next) = first_run_then_fixed(
         "first-run-absent",
-        &declared_source(true, &program.path(), &route),
+        &declared_source(&program.path(), &route),
         |request| request,
         || std::fs::rename(&later, &installed).expect("the operator installs the program"),
     );
@@ -1153,7 +1277,7 @@ fn a_new_box_directory_starts_after_the_cause_of_a_secret_source_refusal_is_gone
         .expect("the program folder resolves");
     let (stderr, stored, next) = first_run_then_fixed(
         "first-run-writable",
-        &declared_source(true, &link.display().to_string(), &route),
+        &declared_source(&link.display().to_string(), &route),
         |request| request.agent_read(&[&folder]).agent_write(&[&folder]),
         || {
             std::fs::remove_file(&link).expect("the link is removed");
@@ -1180,7 +1304,7 @@ fn a_new_box_directory_starts_after_the_cause_of_a_secret_source_refusal_is_gone
     let marker = program.directory.path().join("signed-in");
     let (stderr, stored, next) = first_run_then_fixed(
         "first-run-route",
-        &declared_source(true, &program.path(), &route),
+        &declared_source(&program.path(), &route),
         |request| request,
         || std::fs::write(&marker, "").expect("the operator signs in"),
     );
@@ -1207,7 +1331,6 @@ fn a_new_box_directory_starts_after_a_telemetry_secret_is_not_returned_on_its_fi
     let (stderr, stored, next) = first_run_then_fixed(
         "first-run-otlp",
         &declared_source(
-            true,
             &program.path(),
             "[telemetry.vendor]\nkind = \"otlp\"\ndestination = \"http://127.0.0.1:9\"\n\
              secret.ref = \"op://box/keys#TELEMETRY\"\n",
@@ -1271,7 +1394,6 @@ fn a_telemetry_target_and_a_route_with_one_secret_run_the_program_once() {
         "declared-shared",
         &permit_egress_to("api.example.test", 443),
         &declared_source(
-            true,
             &program.path(),
             &format!(
                 "{}[telemetry.vendor]\nkind = \"otlp\"\n\
@@ -1346,7 +1468,6 @@ fn a_secret_source_that_fails_stops_the_box_before_the_workload() {
         "declared-fails",
         &permit_egress_to("api.example.test", 443),
         &declared_source(
-            true,
             &program.path(),
             &declared_route("api.example.test", "op://Personal/GitHub/token"),
         ),
@@ -1388,7 +1509,6 @@ fn a_secret_source_that_fails_stops_the_box_before_the_workload() {
         "declared-telemetry-fails",
         &permit_egress_to("api.example.test", 443),
         &declared_source(
-            true,
             &program.path(),
             "[telemetry.vendor]\nkind = \"otlp\"\ndestination = \"http://127.0.0.1:9\"\n\
              secret.ref = \"op://box/keys#TELEMETRY\"\n",
@@ -1430,21 +1550,14 @@ fn an_unsafe_secret_source_configuration_is_refused_at_configure() {
     };
     for (name, body, expected) in [
         (
-            "src-no-switch",
-            declared_source(false, "/usr/bin/true", DECLARED_ROUTE),
-            "invalid `[secret-source.op]` table: a secret source is experimental: set \
-             `secret-sources = true` in `[experimental-features]` to load it",
-        ),
-        (
             "src-bare-program",
-            declared_source(true, "op", DECLARED_ROUTE),
+            declared_source("op", DECLARED_ROUTE),
             "invalid `[secret-source.op]` table: credential error: the secret source \"op\" \
              names the program \"op\", which is not an absolute path",
         ),
         (
             "src-no-variable",
             declared_source(
-                true,
                 "/usr/bin/true",
                 "[egress.c]\ndestinations = [\"api.example.test\"]\n\
                  secret.ref = \"op://Personal/GitHub/token\"\n",
@@ -1453,16 +1566,12 @@ fn an_unsafe_secret_source_configuration_is_refused_at_configure() {
         ),
         (
             "src-own-credential",
-            declared_source(
-                true,
-                "/usr/bin/true",
-                &env_route("OP_SERVICE_ACCOUNT_TOKEN"),
-            ),
+            declared_source("/usr/bin/true", &env_route("OP_SERVICE_ACCOUNT_TOKEN")),
             "the variable OP_SERVICE_ACCOUNT_TOKEN is a credential of the secret source `op`",
         ),
         (
             "src-own-prefix",
-            declared_source(true, "/usr/bin/true", &env_route("OP_SESSION_abc")),
+            declared_source("/usr/bin/true", &env_route("OP_SESSION_abc")),
             "the variable OP_SESSION_abc is a credential of the secret source `op`",
         ),
         (
@@ -1484,15 +1593,15 @@ fn an_unsafe_secret_source_configuration_is_refused_at_configure() {
     }
 }
 
-/// **`secret.env` loads while `secret-sources` is off**, through the shipped binary, on each
-/// operating system, and the box stores its record.
+/// **`secret.env` loads with no `[experimental-features]` table**, through the shipped binary,
+/// on each operating system, and the box stores its record.
 #[test]
-fn a_placeholder_variable_key_loads_while_the_switch_is_off() {
+fn a_placeholder_variable_key_loads_with_no_experimental_table() {
     if !fixture::namespace_launcher_is_usable() {
         return;
     }
     let (box_, output) = attempt_configure(
-        "env-key-no-switch",
+        "env-key-no-table",
         &permit_egress_to("api.example.test", 443),
         &format!(
             "[egress.c]\ndestinations = [\"api.example.test\"]\n\
@@ -1501,9 +1610,12 @@ fn a_placeholder_variable_key_loads_while_the_switch_is_off() {
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "the box must start: {stderr}");
-    assert!(
-        box_.root().join("private/box.toml").exists(),
-        "the box stores its record"
+    let record: toml::Value = toml::from_str(&stored_record(&box_)).expect("the record is TOML");
+    assert_eq!(record["version"].as_integer(), Some(39));
+    assert_eq!(
+        record["experimental-features"]["secret-sources"].as_bool(),
+        Some(true),
+        "the record holds the former switch, which an earlier build needed for `secret.env`"
     );
 }
 
@@ -1539,8 +1651,7 @@ permit(principal, action == Box::Action::"shell:spawn", resource);
         "skipped-entries",
         POLICY,
         &format!(
-            "[experimental-features]\nsecret-sources = true\n\
-             [secret-source.op]\nprotocol = \"box.secret-source.v1\"\n\
+            "[secret-source.op]\nprotocol = \"box.secret-source.v1\"\n\
              command = [{:?}, \"read\", \"op://{{ref}}\"]\n\
              reads = [\"~/.config/op\", \"~/.op\"]\ndeny = [{APP:?}]\n{}\
              [tool.scripted]\ncommand = [{script:?}]\n\
@@ -1612,7 +1723,6 @@ fn an_entry_that_names_a_socket_stops_the_box_before_a_program_starts() {
         "socket-entry",
         &permit_egress_to("api.example.test", 443),
         &declared_source(
-            true,
             &program.path(),
             &format!("deny = [\"~/.op/agent.sock\"]\n{route}"),
         ),
@@ -1919,8 +2029,7 @@ fn a_token_route_reaches_the_upstream(socket: &str, credential: &str, token: &st
         "credsd-token",
         &permit_egress_to(host, upstream.port),
         &format!(
-            "[experimental-features]\nsecret-sources = true\n\n\
-             [egress.github]\ndestinations = [\"{host}:{port}\"]\n\
+            "[egress.github]\ndestinations = [\"{host}:{port}\"]\n\
              secret.ref = \"credsd://{credential}\"\nsecret.type = \"token\"\n\
              secret.env = \"{CREDSD_VARIABLE}\"\n",
             port = upstream.port

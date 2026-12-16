@@ -93,7 +93,7 @@ struct LockedRun {
     /// This box's one policy engine, or what `hosted` opens it from.
     policy: PolicyOpening,
     /// What the control-plane records of `policy` name.
-    policy_subject: String,
+    policy_identity: telemetry::PolicyIdentity,
     /// Each `[locations]` name and its roots as policy matches them.
     locations: crate::record::config::locations::LocationRoots,
     /// The program each tool grammar of the record decides, including a left-out tool's.
@@ -503,7 +503,7 @@ async fn hosted(
         std::sync::Arc<crate::run::native_enforcement::EntryGuard>,
     >,
 ) -> Result<ExitCode, BoxError> {
-    let subject = locked.policy_subject;
+    let identity = locked.policy_identity;
     let enforcement = locked.record.enforcement;
     let opened = match locked.policy {
         PolicyOpening::Opened(outcome) => *outcome,
@@ -514,21 +514,11 @@ async fn hosted(
             for warning in engine.warnings() {
                 ::diagnostics::diag!({ warning.code() }, "{warning}");
             }
-            collector.control(
-                telemetry::ControlRecord::completed(
-                    telemetry::ControlOperation::PolicyInstalled,
-                    &subject,
-                )
-                .enforcing(enforcement.as_str()),
-            );
+            collector.control(identity.installed(enforcement.as_str()));
             engine
         }
         Err(refusal) => {
-            collector.control(telemetry::ControlRecord::refused(
-                telemetry::ControlOperation::PolicyRefused,
-                &subject,
-                &refusal.to_string(),
-            ));
+            collector.control(identity.refused(&refusal.to_string()));
             return Err(refusal);
         }
     };
@@ -804,7 +794,7 @@ fn prepare_contract(
     // first run.
     let (operator, locations) = crate::record::config::policy_operator(&record.locations)?;
     let sources: Vec<Policy> = request.policy.iter().cloned().collect();
-    let policy_subject = telemetry::policy_subject(&sources);
+    let policy_identity = telemetry::PolicyIdentity::of(&sources);
     let inputs = PolicyInputs {
         operator,
         sources,
@@ -843,7 +833,7 @@ fn prepare_contract(
         workspace,
         trailing: trailing_arguments(argv)?,
         policy,
-        policy_subject,
+        policy_identity,
         locations,
         grammar_programs,
         sources: request.sources,
@@ -1204,7 +1194,7 @@ mod tests {
                 crate::record::config::secret_source::tests::entries(&program.table("op", &link));
             record
         };
-        let check = |record: &Record| SecretSources::check_for_tests(record, std::io::sink());
+        let check = |record: &Record| SecretSources::check(record, &[], std::io::sink());
 
         let (SettledTools { record, left_out }, _) =
             settle_tools(&stored(&absent, &[folder_of_the_source]), check)

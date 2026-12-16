@@ -142,8 +142,6 @@ A plugin names a program that runs on your machine, outside the box, with your o
 - A plugin reads no `${{ root }}` or `${{ tool.<name>.root }}`, the folder of a program that a pack finds.
 - Only your profile names a reference in a plugin's scheme. A pack that writes one stops the run, so a pack can't choose which item of your vault the box reads. To read a pack's key from your vault, set it on the pack's route in your profile ([Use a plugin](plugins.md#use-a-plugin)).
 
-Secret sources are experimental in Box Core. `box` turns them on for each run whose profile uses one, or names a `secret.env` on a route or an MCP server.
-
 ### A profile file that runs by its path
 
 A profile file that you run by its path ([Run a profile file](cli.md#run-a-profile-file)) can list a plugin, but it can't declare a `[secret-source.<scheme>]`, and it can't set a plugin's `program` input in `[options]`, such as `onepassword.path`. Either one stops the run. Put such a source in a plugin of your own in `~/.strands/box/plugins/<name>/`, put the plugin's program where the plugin finds it, such as in a folder that comes first on your `PATH`, or keep the profile in `~/.strands/box/profiles/<name>/`.

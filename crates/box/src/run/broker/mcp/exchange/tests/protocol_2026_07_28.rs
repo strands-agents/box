@@ -992,6 +992,62 @@ fn modern_eof_forwards_an_unterminated_final_frame_before_closing_stdin() {
 }
 
 #[test]
+fn a_carriage_return_is_refused_in_a_modern_frame_and_in_an_unterminated_final_frame() {
+    let (runtime, local) = local_runtime();
+    runtime.block_on(local.run_until(async {
+        let fixture = fixture(PERMIT_ALL_MCP);
+        let log = tempfile::NamedTempFile::new().expect("frame log");
+        let (mut program, mut output, recorder) =
+            recorded_exchange(modern_server(log.path()), &fixture).await;
+        send(&program, modern_request(1, "tools/list", json!({}))).await;
+        assert!(next_output(&mut output).await["result"]["tools"].is_array());
+
+        let with_carriage_return = |id: u64| {
+            modern_request(id, "tools/list", json!({}))
+                .to_string()
+                .replacen("\"params\":", "\"params\":\r", 1)
+        };
+        let refused = |answer: Value| {
+            assert_eq!(answer["error"]["code"], -32600, "{answer}");
+            assert_eq!(answer["id"], Value::Null, "{answer}");
+            assert!(
+                answer["error"]["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("carriage return")),
+                "{answer}"
+            );
+        };
+
+        let modern = with_carriage_return(2);
+        assert!(modern.contains('\r'), "{modern:?}");
+        program
+            .input(format!("{modern}\n").into_bytes())
+            .await
+            .expect("send the modern frame");
+        refused(next_output(&mut output).await);
+        send(&program, modern_request(3, "tools/list", json!({}))).await;
+        assert_eq!(next_output(&mut output).await["id"], 3);
+
+        program
+            .input(with_carriage_return(4).into_bytes())
+            .await
+            .expect("send the unterminated final frame");
+        program.eof().await.expect("close client input");
+        refused(next_output(&mut output).await);
+        let error = tokio::time::timeout(TEST_WAIT_TIMEOUT, program.join())
+            .await
+            .expect("the exchange closes within the test deadline")
+            .expect_err("the server closes stdout after EOF");
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+
+        let frames = std::fs::read_to_string(log.path()).unwrap_or_default();
+        assert!(!frames.contains('\r'), "{frames:?}");
+        assert_eq!(frames.lines().count(), 2, "{frames:?}");
+        assert_eq!(frame_denials(&recorder), 2);
+    }));
+}
+
+#[test]
 fn modern_input_after_eof_does_not_record_a_response() {
     let (runtime, local) = local_runtime();
     runtime.block_on(local.run_until(async {
@@ -1539,5 +1595,50 @@ fn continuation_lifecycle_releases_a_policy_denied_retry() {
         send(&program, retry).await;
         assert_eq!(next_output(&mut output).await["error"]["code"], -32602);
         program.stop_and_wait().await.unwrap();
+    }));
+}
+
+/// A request the client cancelled gets no stopped-server answer when its server stops.
+#[test]
+fn modern_cancelled_request_is_not_answered_when_its_server_stops() {
+    let (runtime, local) = local_runtime();
+    runtime.block_on(local.run_until(async {
+        let fixture = fixture(PERMIT_ALL_MCP);
+        let log = tempfile::NamedTempFile::new().expect("frame log");
+        let mut command = modern_server(log.path());
+        command[2] = command[2].replace(
+            "case \"$frame\" in",
+            "case \"$frame\" in\n  *'\"method\":\"tools/call\"'*'\"value\":\"wait\"'*) continue ;;\n  *'\"method\":\"tools/call\"'*'\"value\":\"stop\"'*) exit 9 ;;",
+        );
+        let (mut program, mut output) = exchange(command, &fixture).await;
+        send(&program, modern_request(1, "tools/list", json!({}))).await;
+        assert!(next_output(&mut output).await["result"]["tools"].is_array());
+        let wait = modern_request(
+            2,
+            "tools/call",
+            json!({"name": "Search", "arguments": {"value": "wait"}}),
+        );
+        let cancel = json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 2}});
+        let stop = modern_request(
+            3,
+            "tools/call",
+            json!({"name": "Search", "arguments": {"value": "stop"}}),
+        );
+        program
+            .input(format!("{wait}\n{cancel}\n{stop}\n").into_bytes())
+            .await
+            .unwrap();
+
+        let result = tokio::time::timeout(TEST_WAIT_TIMEOUT, program.join())
+            .await
+            .expect("the exchange ends after its server stops");
+        assert!(is_server_stop(&result.expect_err("the exchange fails")));
+        let frames = remaining_outputs(&mut output);
+        let stopped: Vec<_> = frames
+            .iter()
+            .filter(|frame| frame["error"]["code"] == SERVER_STOPPED_CODE)
+            .map(|frame| frame["id"].clone())
+            .collect();
+        assert_eq!(stopped, [json!(3)], "a cancelled request stays unanswered: {frames:?}");
     }));
 }

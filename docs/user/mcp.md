@@ -35,6 +35,8 @@ The table's name, `fetch` or `github`, is the server name. Policy reads it as
 The stdio broker accepts MCP `2026-07-28` and the legacy versions `2024-11-05`,
 `2025-03-26`, `2025-06-18`, and `2025-11-25`. No configuration change is needed.
 Server frames with duplicate JSON object keys are refused for both protocol paths.
+Box also refuses a frame from a client to a stdio server when the frame holds a carriage return
+before its line end. A frame can end in a line feed, or in a carriage return and a line feed.
 
 A modern client sends its protocol version and capabilities with each request. It can list
 tools without an initialization handshake or a discovery request. A legacy client must complete
@@ -464,6 +466,7 @@ stops the whole run, and the error names the server.
 | `modern MCP requests require ...` | The client omitted required protocol metadata. Update the client to one that sends the fields on every request. |
 | `Unsupported MCP protocol version` | The request names a modern version Box does not support. The error lists the supported version. |
 | `modern MCP requests cannot use a legacy handshake connection` | The client mixed the modern request protocol with a legacy handshake. Start a new connection using one protocol era. |
+| `an MCP frame with a carriage return or a line feed before its line end is refused` | A client sent a stdio server a frame that holds a carriage return before its line end. The client gets the JSON-RPC error `-32600`, and the frame does not reach the server. Send each message as one line that ends in a line feed, or in a carriage return and a line feed. |
 | `MCP input answers do not match a pending server request` | A retry changed its original parameters or request state, used a consumed or evicted continuation, or arrived on another connection. Restart the operation. |
 | `too many retained cancelled MCP requests; reconnect` | Box already retains 1,024 cancelled request IDs without replies. Cancelling another active request closes the connection and stops the server. Start a new connection. |
 | `too much retained cancelled MCP request data; reconnect` | A cancellation exceeds the 16 MiB limit for retained request IDs and method names. Box closes the connection and stops the server. Start a new connection. |
@@ -477,6 +480,7 @@ The harness gets these errors when it starts a server, and the box keeps running
 | `no MCP server declares "<command>"; servers on <program>: <name>, ...` | A command on that alias cannot expand, so Box cannot safely select ordinary fallback. Check the declaration named in the error. |
 | `` <name> (its `command` does not expand) `` in that list | The server's `command` holds a `${...}` name the box does not fill in. Use one of the three `OTEL_EXPORTER_OTLP_` names. |
 | ``no MCP server declares "<command>"; no `[mcp.<name>]` table in box.toml declares the program "<program>"`` | The harness ran a program that no `[mcp.<name>]` table names. |
+| `` MCP server "<name>" exited with status <n> during startup, before it answered initialize `` | The server started in its sandbox and stopped before it answered. On Linux, a server killed by a signal reports status 128 plus the signal number, such as 137 for `SIGKILL`; on macOS the message says which signal stopped it. The message can also say the server closed its output, stopped reading its input, or stopped while the agent was connected. See [when a server stops](#when-a-server-stops). |
 
 An ordinary fallback reports the program's own exit status. If no ordinary executable exists on
 the agent's visible `PATH`, the alias reports status 127. A missing grant can make a program
@@ -489,6 +493,30 @@ try an implicit shell for an unrecognized executable.
 Failures before the broker selects a route report status 125. After readiness, an incompatible
 protocol version or program identifier also reports 125. After readiness, a closed stream or read
 error ends the alias with status 0. Unrelated recognized frames are ignored.
+
+### When a server stops
+
+When a stdio server stops while the agent is connected, Box answers each request the agent was
+waiting on with a JSON-RPC error, code `-32000`, and then closes the connection. A server that
+stops during startup, before the agent asks anything, gets the agent's first request answered the
+same way. The error names the server, how it ended, and whether it stopped during startup. Box also prints one line on its own stderr, the first time that
+server stops in a run:
+
+```text
+strands-box: warning[B0404]: MCP server "<name>" exited with status 1 during startup, before it answered initialize. Box answers any request the agent was waiting on with this error. ...
+```
+
+Box discards a stdio server's stderr, so the server's own reason is not in Box's output. To read
+it:
+
+1. Run the server's command outside the box, in a terminal, with the same arguments.
+2. If the server works there, it most likely needs something its sandbox does not give it. Add a
+   file it reads to `[mcp.<name>.filesystem]`, or permit a connection it makes in policy. See
+   [filesystem](#filesystem) and [network](#network).
+3. Start a new run. Box starts the server again the next time the agent connects to it.
+
+Box treats a server that exits after the agent closes its input as the end of the session, so that
+exit is not a `B0404`.
 
 ### HTTP request and catalog errors
 

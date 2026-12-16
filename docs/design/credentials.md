@@ -48,7 +48,7 @@ credential the box can't deliver is refused at
 load](./decisions.md#an-undeliverable-credential-is-refused-at-load).
 
 A `[secret-source.<scheme>]` table names a host program that reads a secret, such as the 1Password
-CLI. The table is experimental. Box checks the table and stores it in
+CLI. Box checks the table and stores it in
 the record when the configuration loads. A route in that scheme then works as an `env://NAME` route
 does, with two differences: the program supplies the secret, and `secret.env` names the variable
 that holds the placeholder.
@@ -163,10 +163,10 @@ scrubbed with the token its request carried, even after another request has refr
 routes can read one token under two placeholder variables, with one read for each variable. A
 `token_type` other than `Bearer` is refused, because Box cannot make a DPoP proof.
 
-`secret.env` is stable, not experimental. It only names the variable that holds a placeholder, and
-it runs no program. The `[experimental-features] secret-sources` switch guards a
-`[secret-source.<scheme>]` table, which runs a host program outside every sandbox. A record that
-holds `secret.env` still stores its own record version, so an older build refuses it.
+Neither `secret.env` nor a `[secret-source.<scheme>]` table needs a switch in
+`[experimental-features]`: [the `secret-sources` key selects
+nothing](./decisions.md#a-secret-source-loads-without-an-experimental-switch). A record that holds
+either one stores its own record version, so an older build refuses it.
 
 Before either read, the credential preflight lists the caller's credentials once and checks that
 each named one exists with the kind its routes name. A telemetry target always signs, so it needs a
@@ -393,7 +393,7 @@ instead. With `always`, a plain `git ls-remote` works.
 | No process in a box can read a real `env://` or `aws://` secret | A secret an operator writes into an `env` table |
 | A secret goes only to its route's destinations | A credential file a filesystem grant exposes, such as `~/.aws/credentials`. See [containment](./containment.md) |
 | A secret goes only over TLS, except to `host.box.internal` | Keeping one route from one process in the box. Every process gets every route. |
-| A copy of an `env://` secret in a response is redacted | A server that returns the secret in a form the scrub can't match, for example re-encoded, or inside a [WebSocket](./egress.md#websocket) message after its `101`. When two forms of a `basic_auth` credential overlap in a response, part of one can pass. |
+| A copy of an `env://` secret in a response is redacted | A server that returns the secret in a form the scrub can't match, for example re-encoded, or inside a [WebSocket](./egress.md#websocket) message after its `101`. When two forms of a `basic_auth` credential overlap in a response, part of one can pass. A password, or a user name when the password is empty, is also replaced where it matches text that overlaps a `[REDACTED]` marker the scrub already wrote, which reveals part or all of it. |
 | A request goes out only if policy permits it | What a permitted request does with the credential at the server |
 
 ## Failures

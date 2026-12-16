@@ -105,6 +105,24 @@ and test without changing what the sandbox permits.
 environment and workloads; removing the gate does not authorize publication or establish security
 acceptance. The release workflow keeps its separate `publish_linux_x86` archive selector.
 
+<a id="a-secret-source-loads-without-an-experimental-switch"></a>
+### A secret source loads without an experimental switch, and the former switch selects nothing
+
+A `[secret-source.<scheme>]` table loads with no entry in `[experimental-features]`, and the
+`secret-sources` key there selects nothing. Released builds required `secret-sources = true` for a
+table, so each `box.toml` and each stored record that holds the key still loads. A stored record
+with a source or a `secret.env` key still holds the key, so those builds can read a record that a
+later build stored. `secret-sources = false` beside a table stays a refusal.
+
+**Rejected.** Removing the key, as `linux-storage-mounts` was removed: no released build accepted
+that key, but an error for `secret-sources` stops each box that set it. Keeping the gate: `box`
+wrote the switch, so the gate stopped only a hand-written `box.toml`. Loading a table beside
+`secret-sources = false`: a file that every build refused would start a host program with no
+message.
+
+**Cost.** `[experimental-features]` keeps a key that selects nothing, and each such stored record
+keeps it too.
+
 <a id="native-filesystem-policy-requires-explicit-selection"></a>
 ### Native filesystem policy requires explicit selection
 
@@ -1026,7 +1044,18 @@ Box owns request correlation because its callers know which admitted effect prod
 A gateway exchange identifier cannot substitute for it because one exchange can require several policy decisions.
 The token uses the durable log offset and belongs to one opened engine; reload preserves it, but reopening requires new tokens.
 Callers must retain each token until its effect ends, and existing unlabeled events remain unchanged.
+A Shell write is the one effect that records two results under its token. A write that writes a
+file records `descriptor_issued` when it opens and `completed` or `indeterminate` when it closes,
+so a rule about a write sees it while it is open and a budget counts it once it ends. An append
+that writes nothing, a write to a device such as `/dev/null`, and a `<>` open in the Shell's own
+filesystem record only `descriptor_issued`. Every other effect records one result.
 `durable_http_history_preserves_one_identifier_for_each_operation` pins request/result pairing.
+
+**Rejected.** Recording a Shell write only when it closes, because a rule about a write would not
+fire while its descriptor is still open.
+
+**Cost.** A rule that counts `fs:write::response` without `output.result`, or pairs a request with
+its response by `requestId`, sees a Shell write twice.
 
 <a id="history-is-durable-per-box-and-has-no-rewind"></a>
 <a id="box-batches-history-by-default-and-accepts-loss-before-a-completed-flush"></a>
