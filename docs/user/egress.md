@@ -470,12 +470,14 @@ body says why, such as `intercept error: malformed Connection header`. Nothing r
 A request body over 16 MiB (16777216 bytes) reaches the server only when it declares its
 `Content-Length`, and only to a destination that has no credential route, is not an MCP server,
 and is not re-routed to a backend. The gateway forwards such a body as the workload sends it, and
-`http:request` judges the declared length as `body_bytes`. Any other body over the limit gets the
-400 and reaches no server. Inside a `CONNECT`, a chunked body reads
-`intercept error: request body length exceeds limit 16777216`, and a body to one of those
-destinations reads, for example,
+`http:request` judges the declared length as `body_bytes`. Any other body over the limit reaches no
+server, and gets a 400 unless an earlier refusal applies: a plain `http://` request to a
+credential route gets the 403 `credential not permitted on a plaintext request` first. A body with a
+`Content-Length` to one of those destinations reads, for example,
 `request body length 20000000 exceeds limit 16777216 for a destination with a credential, which may
-sign the body`. A plain `http://` chunked body over the limit gets a 400 with no body.
+sign the body`. A chunked body over the limit reads
+`intercept error: request body length exceeds limit 16777216` inside a `CONNECT`, and gets a 400 with
+no body on a plain `http://` request.
 
 A request the gateway doesn't refuse but can't complete gets an HTTP 502 with the header
 `x-strands-box-egress: failed`. The body says why, for example:

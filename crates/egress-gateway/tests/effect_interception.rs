@@ -688,6 +688,57 @@ fn a_chunked_body_over_the_read_limit_gets_a_400() {
     assert_eq!(upstream.request_count(), 0, "nothing reaches the upstream");
 }
 
+/// Policy judges a streamed upload by its declared length before any of it is read: a denial
+/// answers at once, though most of the body never arrives, and nothing reaches the upstream.
+#[test]
+fn a_policy_denial_stops_a_streamed_upload_before_any_byte_leaves() {
+    let host = "denied-upload.test";
+    let upstream = TlsUpstream::start(host);
+    let shared = Arc::new(Mutex::new(Vec::new()));
+    let config = MitmConfig {
+        response_limits: egress_gateway::ResponseLimits { max_body_bytes: 16 },
+        ..config_for(host, &upstream)
+    };
+    let handle = MitmInterceptor::start(
+        config,
+        no_injection(),
+        Arc::new(RecordingInterceptor::denying(
+            shared.clone(),
+            EffectKind::HttpRequest,
+        )),
+    )
+    .unwrap();
+
+    // Declares 20 MB but sends 64 bytes, so a gateway that waited for the body would never answer.
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, upstream.port());
+    client.set_read_timeout(Duration::from_secs(5));
+    client.send_raw(
+        format!(
+            "POST /upload HTTP/1.1\r\nHost: {host}:{}\r\nContent-Length: 20000000\r\n\r\n{}",
+            upstream.port(),
+            "x".repeat(64)
+        )
+        .as_bytes(),
+    );
+    let response = client.read_response();
+
+    assert!(response.starts_with("HTTP/1.1 403 "), "{response}");
+    assert_eq!(upstream.request_count(), 0, "nothing reaches the upstream");
+    let events = shared.lock().unwrap().clone();
+    let judged: Vec<usize> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Attempt(AttemptSnapshot::HttpRequest { body_bytes, .. }) => Some(*body_bytes),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        judged,
+        vec![20_000_000],
+        "policy judged the declared length once"
+    );
+}
+
 /// A `Content-Length` upload over the read limit streams to a destination with no credential: the
 /// upstream receives every byte, and policy judges the declared length.
 #[test]
@@ -873,6 +924,10 @@ fn an_upstream_that_answers_mid_upload_ends_the_exchange_promptly() {
         received.recv_timeout(Duration::from_secs(5)).unwrap().len(),
         1024
     );
+    // The upstream's own 413 doesn't reach the workload: the gateway reads a reply only after the
+    // whole request is written, so the failed write ends the exchange as a gateway failure.
+    assert!(reply.starts_with("HTTP/1.1 502 "), "{reply}");
+    assert!(reply.contains("upstream exchange"), "{reply}");
     let events = wait_for_event_count(&shared, 5);
     assert!(
         matches!(
