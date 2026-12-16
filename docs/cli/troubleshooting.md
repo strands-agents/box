@@ -205,8 +205,9 @@ system is read-only or no service of yours manages it.
 - In a container, remove the `workload.*` keys and cap the container instead, such as with
   Docker's `--pids-limit` and `--memory`, or the memory limit of a Kubernetes pod.
 - For a service, or a remote command with no login session, start the box under
-  `systemd-run --user --scope -- box run`, and keep your user manager running:
-  `loginctl enable-linger "$USER"`. An SSH login starts one.
+  `XDG_RUNTIME_DIR=/run/user/$(id -u) systemd-run --user --scope -- box run`, and keep your user
+  manager running: `loginctl enable-linger "$USER"`. An SSH login starts one. Or cap the service
+  itself and remove the `workload.*` keys.
 
 Run `box explain B0123` for the other reasons the message can give.
 

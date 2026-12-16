@@ -67,8 +67,9 @@ pub(crate) enum Unenforceable {
         "this process's cgroup `{own}` is not inside a cgroup subtree that systemd delegates to \
          user {uid} (no `user@{uid}.service` ancestor), and the user's systemd did not move it \
          into one: {cause}. Box asks over the user bus at `/run/user/{uid}/bus`, which needs \
-         the user's service manager and a D-Bus user bus running: log in, or keep them running \
-         with `loginctl enable-linger`. Or start the box under `systemd-run --user --scope`, or \
+         the user's service manager and a D-Bus user bus (dbus-broker, or dbus-daemon's user \
+         session) running: install the user bus if none runs, or keep the manager running with \
+         `loginctl enable-linger`. Or start the box under `systemd-run --user --scope`, or \
          remove the key"
     )]
     Unplaced {
@@ -81,8 +82,11 @@ pub(crate) enum Unenforceable {
          user {uid} (no `user@{uid}.service` ancestor), and it is not a login session of user \
          {uid} (`/user.slice/user-{uid}.slice/session-<id>.scope`), the only place Box moves \
          itself out of. A service or other unit can set network, device and I/O controls on its \
-         cgroup, and a box that left it would no longer be bound by them. Start the box under \
-         `systemd-run --user --scope` to choose to leave that cgroup, or remove the key"
+         cgroup, and a box that left it would no longer be bound by them. To leave that cgroup \
+         by choice, start the box under \
+         `XDG_RUNTIME_DIR=/run/user/{uid} systemd-run --user --scope --`, which needs the \
+         user's service manager running (`loginctl enable-linger`). Or cap the unit itself \
+         (`TasksMax=`, `MemoryMax=`, `CPUQuota=`) and remove the key"
     )]
     NotALogin { own: String, uid: u32 },
     #[error(
@@ -160,13 +164,6 @@ pub(crate) async fn place() -> Result<Placement, Unenforceable> {
     if let Some(placement) = where_launched(&launched, uid)? {
         return Ok(placement);
     }
-    let own = cgroup_path(&launched)?;
-    if !in_a_login_session(own, uid) {
-        return Err(Unenforceable::NotALogin {
-            own: own.to_string(),
-            uid,
-        });
-    }
     let scope = format!("{LEAF_PREFIX}{}.scope", std::process::id());
     if let Err(cause) = crate::run::user_scope::start(uid, &scope).await {
         return Err(Unenforceable::Unplaced {
@@ -179,15 +176,25 @@ pub(crate) async fn place() -> Result<Placement, Unenforceable> {
 }
 
 /// The placement of a process its launcher started at `launched`, a `/proc/self/cgroup` text,
-/// when that is already below `user@<uid>.service`; `None` when the box must ask to be moved.
+/// when that is already below `user@<uid>.service`; `None` when it started in one of the user's
+/// login sessions and must ask to be moved; refused anywhere else, before anything talks to the
+/// user's systemd.
 fn where_launched(launched: &str, uid: u32) -> Result<Option<Placement>, Unenforceable> {
-    Ok(
-        below_user_service(cgroup_path(launched)?, uid).then(|| Placement {
+    let own = cgroup_path(launched)?;
+    if below_user_service(own, uid) {
+        return Ok(Some(Placement {
             proc_self_cgroup: launched.to_string(),
             moved: None,
             left: Vec::new(),
-        }),
-    )
+        }));
+    }
+    if in_a_login_session(own, uid) {
+        return Ok(None);
+    }
+    Err(Unenforceable::NotALogin {
+        own: own.to_string(),
+        uid,
+    })
 }
 
 /// The placement of a process that started at `launched` and asked systemd for `scope`, given
@@ -1702,6 +1709,25 @@ mod tests {
             Ok(Some(launched_in(IN_A_SCOPE)))
         );
         assert_eq!(where_launched(session, 1000), Ok(None));
+        // Anywhere else, the box refuses before it talks to the user's systemd.
+        for (launched, own) in [
+            (
+                "0::/system.slice/runner.service\n",
+                "/system.slice/runner.service",
+            ),
+            (
+                "0::/user.slice/user-1001.slice/session-3.scope\n",
+                "/user.slice/user-1001.slice/session-3.scope",
+            ),
+        ] {
+            assert_eq!(
+                where_launched(launched, 1000),
+                Err(Unenforceable::NotALogin {
+                    own: own.to_string(),
+                    uid: 1000
+                })
+            );
+        }
         assert_eq!(
             where_launched("12:pids:/user.slice\n", 1000),
             Err(Unenforceable::NotCgroupV2)
@@ -1776,8 +1802,9 @@ mod tests {
         assert!(
             refusal.contains("`/system.slice/runner.service`")
                 && refusal.contains("not a login session of user 1000")
-                && refusal.contains("network, device and I/O controls")
-                && refusal.contains("`systemd-run --user --scope`"),
+                && refusal
+                    .contains("`XDG_RUNTIME_DIR=/run/user/1000 systemd-run --user --scope --`")
+                && refusal.contains("loginctl enable-linger"),
             "{refusal}"
         );
     }

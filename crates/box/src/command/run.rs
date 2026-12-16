@@ -431,10 +431,11 @@ pub(crate) async fn execute(
                 reason => crate::error::Internal::ResourceLimits { keys, reason },
             }
         };
-        // A launcher outside the user's delegated subtree, as over SSH, can't move the workload
-        // into a cgroup below it, so the trusted process asks the user's systemd to move it first;
-        // the workload never reaches that bus. Only a move read back from `/proc/self/cgroup`
-        // counts, and no cap is written before it is.
+        // A login session outside the user's delegated subtree, as over SSH, can't move the
+        // workload into a cgroup below it, so the trusted process asks the user's systemd to move
+        // it first; any other launcher outside that subtree, such as a service, is refused. The
+        // workload never reaches that bus. Only a move read back from `/proc/self/cgroup` counts,
+        // and no cap is written before it is.
         let placement = place().await.map_err(refusal)?;
         let cgroup = WorkloadCgroup::create(limits, &placement).map_err(refusal)?;
         ::diagnostics::diag!(B0216, "{}", cgroup.disclosure());

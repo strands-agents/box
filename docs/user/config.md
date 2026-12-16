@@ -316,11 +316,15 @@ instead of moving. A service can set network, device, and I/O controls on its cg
 `IPAddressDeny=` or `DeviceAllow=`, and a box that left that cgroup, egress gateway included, would
 no longer be bound by them. Rootless Podman moves out of a service too. Box doesn't, so that adding a
 cap never widens what the box can reach. To run such a box, start it below `user@<uid>.service`,
-which leaves the service's cgroup by choice:
+which leaves the service's cgroup by choice. A service sets no `XDG_RUNTIME_DIR`, so name it:
 
 ```sh
-systemd-run --user --scope -- strands-box run --config box.toml
+XDG_RUNTIME_DIR=/run/user/$(id -u) systemd-run --user --scope -- strands-box run --config box.toml
 ```
+
+The scope is the user's own, so the service's network and device controls don't follow the box
+there. To keep them, cap the service instead (`TasksMax=`, `MemoryMax=`, `CPUQuota=`) and leave the
+`[limits]` resource keys out.
 
 The move, and `systemd-run --user`, need the user's service manager and a D-Bus user bus
 (dbus-broker or dbus-daemon's user session, which most distributions install with systemd) to run.

@@ -148,13 +148,39 @@ fn uid() -> u32 {
 }
 
 /// Whether this process sits in one of its user's login sessions, as logind starts for an SSH
-/// login: the only cgroup a box moves itself out of.
+/// login: the only cgroup a box moves itself out of. Told from the kernel's audit session id, which
+/// a login sets and a service lacks, rather than from the rule Box itself applies to the path.
 #[cfg(target_os = "linux")]
 fn in_a_login_session() -> bool {
-    own_cgroup("self")
-        .strip_prefix(&format!("/user.slice/user-{}.slice/session-", uid()))
-        .and_then(|rest| rest.strip_suffix(".scope"))
-        .is_some_and(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+    let Some(id) = std::fs::read_to_string("/proc/self/sessionid")
+        .ok()
+        .and_then(|id| id.trim().parse::<u32>().ok())
+        .filter(|id| *id != u32::MAX)
+    else {
+        return false;
+    };
+    own_cgroup("self") == format!("/user.slice/user-{}.slice/session-{id}.scope", uid())
+}
+
+/// Whether this process sits anywhere below its user's `user@<uid>.service`, where Box stays.
+#[cfg(target_os = "linux")]
+fn below_users_service() -> bool {
+    own_cgroup("self").contains(&format!("/user@{}.service", uid()))
+}
+
+/// Whether the cgroup v2 file system is mounted read-write, which Box checks before where it runs.
+#[cfg(target_os = "linux")]
+fn writable_cgroup2() -> bool {
+    std::path::Path::new("/sys/fs/cgroup/cgroup.controllers").exists()
+        && std::fs::read_to_string("/proc/self/mountinfo").is_ok_and(|mounts| {
+            mounts.lines().any(|line| {
+                let fields: Vec<&str> = line.split_whitespace().collect();
+                fields.get(4) == Some(&"/sys/fs/cgroup")
+                    && fields
+                        .get(5)
+                        .is_some_and(|options| options.split(',').any(|o| o == "rw"))
+            })
+        })
 }
 
 /// Whether the user's service manager listens on its bus, the one Box asks for a scope.
@@ -688,12 +714,14 @@ fn a_box_outside_a_delegated_cgroup_asks_its_users_systemd_for_a_scope() {
     if !fixture::namespace_launcher_is_usable() {
         return;
     }
-    if !in_a_login_session() || !user_manager_listens() {
+    if !in_a_login_session() {
+        println!("skipping: this test needs to start in a login session, as over SSH");
+        return;
+    }
+    if !user_manager_listens() {
         println!(
-            "skipping: this test needs to start in a login session with the user's service \
-             manager running, as over SSH; here session={} listening={}",
-            in_a_login_session(),
-            user_manager_listens()
+            "skipping: no user service manager listens on its bus in this login session, so Box \
+             has nothing to ask"
         );
         return;
     }
@@ -748,8 +776,11 @@ fn the_workload_cannot_reach_the_user_bus() {
     for (name, limited) in [("cap-bus-unlimited", false), ("cap-bus-limited", true)] {
         // Started by a service, a limited box refuses before its workload starts, so there is no
         // workload to probe.
-        if limited && !delegated_here() && !in_a_login_session() {
-            println!("skipping {name}: a limited box refuses to start outside a login session");
+        if limited && !below_users_service() && !in_a_login_session() {
+            println!(
+                "skipping: a limited box refuses to start outside a login session, so the capped \
+                 bus probe did not run"
+            );
             continue;
         }
         let configured = unlimited(name);
@@ -823,18 +854,19 @@ fn an_unenforceable_limit_refuses_to_start_and_names_the_fix() {
 }
 
 /// Started by a service rather than a login, a box with a limit refuses instead of leaving the
-/// service's cgroup, whose network, device and I/O controls would no longer bind it, even with the
-/// user's service manager there to move it. It names the opt-in fix and starts nothing.
+/// service's cgroup, whose network, device and I/O controls would no longer bind it. It refuses
+/// before it asks the user's systemd anything, names the opt-in fix, and starts nothing.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_box_a_service_starts_refuses_rather_than_leave_the_services_cgroup() {
     if !fixture::namespace_launcher_is_usable() {
         return;
     }
-    if delegated_here() || in_a_login_session() {
+    if below_users_service() || in_a_login_session() || !writable_cgroup2() {
         println!(
-            "skipping: this test needs to start in a service's cgroup, outside a login session \
-             and the user's delegated subtree; run it from a service, such as a CI runner"
+            "skipping: this test needs to start in a service's cgroup on a writable cgroup v2 \
+             file system, outside a login session and the user's delegated subtree; run it from \
+             a service, such as a CI runner"
         );
         return;
     }
@@ -848,8 +880,9 @@ fn a_box_a_service_starts_refuses_rather_than_leave_the_services_cgroup() {
     assert!(
         text.contains("error[B0123]")
             && text.contains(&format!("`{launched_in}`"))
-            && text.contains("is not a login session of user")
-            && text.contains("`systemd-run --user --scope`"),
+            // `Unplaced` names the same fix, so this phrase alone tells the two refusals apart.
+            && text.contains(&format!("is not a login session of user {}", uid()))
+            && text.contains("systemd-run --user --scope --`"),
         "the refusal names the launcher's cgroup and the opt-in fix: {text}"
     );
     assert!(
