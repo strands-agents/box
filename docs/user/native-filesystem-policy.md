@@ -299,6 +299,25 @@ A file descriptor is a process's handle to an open file.
 Later reads or writes through that handle can occur without another open request or policy check.
 Changing policy does not revoke existing descriptors.
 
+### Can I deny a file that does not exist when the box starts?
+
+Yes, with a policy rule. On Linux, a `deny` entry in `[agent.filesystem]` must name a file that
+exists when the box starts, and a sandbox does not cover a file that appears later. Native checks
+decide each open when it happens, so a `forbid` rule covers a file that a program on the host
+creates, or renames onto a name, after the box starts. For a workspace at `~/project`, this rule
+denies every file whose name starts with `.env`:
+
+```
+permit(principal, action, resource);
+forbid(principal, action == Box::Action::"fs:read", resource)
+when { context.input.path like "~/project/.env*" };
+```
+
+The rule decides the agent's own reads only when native filesystem policy is on for the agent.
+The limits in [Does this check every file access?](#does-this-check-every-file-access) still apply:
+a handle that the process already holds is not checked again, and a hard link under another name
+is checked by that name.
+
 ### Why add policy checks when containment already restricts files?
 
 Containment restricts which paths a process can reach.

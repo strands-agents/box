@@ -152,6 +152,11 @@ fn compile_linux_test_workloads() {
             "native-failure-workload",
             "NATIVE_FAILURE_WORKLOAD",
         ),
+        (
+            "tests/support/linux_native_late_file_workload.c",
+            "native-late-file-workload",
+            "NATIVE_LATE_FILE_WORKLOAD",
+        ),
     ] {
         println!("cargo:rerun-if-changed={source}");
         let binary = output.join(name);
