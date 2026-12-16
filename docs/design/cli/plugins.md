@@ -195,11 +195,7 @@ table holds no `reads`: Box Core gives the two lists one effect (no grant can re
 either, and each sandbox denies it), and `deny` states that effect and no more, where `reads` also
 states that the program reads the path. A source of the profile can hold both lists.
 A route's `secret.env` reaches `box.toml`
-as written. `compile` writes `[experimental-features] secret-sources = true` when `box.toml` holds
-a `[secret-source.<scheme>]` table, from a plugin or the profile, or a `secret.env` key on an
-egress route or an MCP server (`compile::names_secret_env`). Box Core reads both only with that
-switch, and a profile cannot set it: its `[experimental-features]` takes only
-`native-filesystem-policy`. `reference::Credentials` holds the host
+as written. `reference::Credentials` holds the host
 variables that no input and no `env` entry copies into the box
 ([decisions.md](decisions.md#an-env-reference-cannot-read-a-credential)): each variable that an
 `env://` reference reads, or the `secret://` alias of a telemetry reference, or a `secret.env`
