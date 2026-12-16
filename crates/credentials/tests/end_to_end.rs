@@ -738,6 +738,19 @@ fn an_optional_route_skips_an_absent_placeholder_and_refuses_a_foreign_one() {
         "an optional route refuses a placeholder that is not its own"
     );
 
+    // A value at the credential's place that holds no placeholder slot is refused, not forwarded.
+    let unslotted: Vec<Vec<(String, String)>> =
+        [format!("token {phantom}"), "Basic dXNlcjpwYXNz".into()]
+            .into_iter()
+            .map(|value| vec![("Authorization".to_string(), value)])
+            .collect();
+    for headers in &unslotted {
+        assert!(
+            store.attach_for(request(headers)).is_err(),
+            "an optional route refuses {headers:?} at its place"
+        );
+    }
+
     let own = bearer_headers(&phantom);
     assert_eq!(
         attached_authorization(&store, request(&own)),

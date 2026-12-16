@@ -19,10 +19,17 @@ ALIAS_READ = (
     "the namespace launcher cannot subtract read from an exec grant, so the alias-read "
     "assertion did not run. The write assertions did."
 )
+# Keep this text aligned with crates/box/tests/box_credentials.rs, whose two cross-version tests
+# need a build of main in STRANDS_BOX_BASE_BINARY.
+MISSING_MAIN_BUILD = "STRANDS_BOX_BASE_BINARY names no build of main, so {} did not run"
+OLD_FORMAT_ROUND_TRIP = MISSING_MAIN_BUILD.format("the old-format round trip")
+NEW_FORMAT_REFUSAL = MISSING_MAIN_BUILD.format("the new-format refusal")
 EXPECTED_SKIPS = {
     MISSING_DAEMON: "The real credential-daemon fixture remains untested in this job.",
     MISSING_TOKEN_FIXTURE: "The real credential-daemon token fixture remains untested in this job.",
     ALIAS_READ: "The alias test retains its write assertions; its read assertion remains omitted.",
+    OLD_FORMAT_ROUND_TRIP: "An old-format box running under the main build remains untested in this job.",
+    NEW_FORMAT_REFUSAL: "The main build refusing a new-format box remains untested in this job.",
 }
 ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*m")
 SKIP_DIAGNOSTIC = re.compile(r"^\s*(?:test \S+ \.\.\.\s+)?skipping:\s*(.*)$")

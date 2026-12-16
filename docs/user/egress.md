@@ -107,12 +107,15 @@ ref    = "env://DD_API_KEY"
 header = "DD-API-KEY"
 
 [egress.datadog.credential.app_key]
-ref    = "env://DD_APP_KEY"
-header = "DD-APPLICATION-KEY"
+ref      = "env://DD_APP_KEY"
+header   = "DD-APPLICATION-KEY"
+required = false
 ```
 
 The agent gets a placeholder in `DD_API_KEY` and another in `DD_APP_KEY`. The gateway replaces each
-placeholder with its own key on each request to `api.datadoghq.com`.
+placeholder with its own key on each request to `api.datadoghq.com`. A call that needs only the API
+key, such as submitting metrics, sends no `DD-APPLICATION-KEY` and goes out with `DD-API-KEY` alone,
+because `app_key` sets `required = false`. Without it, the gateway refuses that call.
 
 `secret` is the short form of one credential, and an entry uses `secret` or `credential.<id>`,
 never both. Every Box release reads `secret`, and the `box` CLI keeps writing it for a route with

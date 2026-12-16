@@ -2509,11 +2509,14 @@ fn a_single_credential_route_refuses_a_request_without_its_placeholder() {
     );
 }
 
-/// The `main` build that `STRANDS_BOX_BASE_BINARY` names, or `None` after a `skipping:` line.
-fn base_build() -> Option<std::path::PathBuf> {
+/// The `main` build that `STRANDS_BOX_BASE_BINARY` names, or `None` after a `skipping:` line that
+/// names the `check` that did not run, as `scripts/check-linux-test-output.py` expects it.
+fn base_build(check: &str) -> Option<std::path::PathBuf> {
     let path = std::env::var_os("STRANDS_BOX_BASE_BINARY");
     if path.is_none() {
-        eprintln!("skipping: STRANDS_BOX_BASE_BINARY names no build of main");
+        eprintln!(
+            "skipping: STRANDS_BOX_BASE_BINARY names no build of main, so {check} did not run"
+        );
     }
     path.map(Into::into)
 }
@@ -2537,7 +2540,7 @@ fn run_under(binary: &std::path::Path, box_: &Configured, script: &str) -> Outpu
 /// record `main` stores.** `main` refuses a record whose version or content it would not store.
 #[test]
 fn an_old_format_box_configured_by_this_build_runs_under_the_main_build() {
-    let Some(base) = base_build() else {
+    let Some(base) = base_build("the old-format round trip") else {
         return;
     };
     if !fixture::namespace_launcher_is_usable() {
@@ -2567,7 +2570,7 @@ fn an_old_format_box_configured_by_this_build_runs_under_the_main_build() {
 /// workload starts, rather than run with a credential dropped.
 #[test]
 fn a_new_format_box_is_refused_by_the_main_build() {
-    let Some(base) = base_build() else {
+    let Some(base) = base_build("the new-format refusal") else {
         return;
     };
     if !fixture::namespace_launcher_is_usable() {

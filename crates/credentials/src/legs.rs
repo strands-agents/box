@@ -60,7 +60,11 @@ impl Vault {
                 "an unrecognised placeholder token"
             };
             match binding.phantom_check() {
-                PhantomCheck::Optional if observed.is_none() => {
+                // Only an empty location means "no placeholder"; a value there that holds no
+                // placeholder slot, such as `token <phantom>` for `Bearer {}`, is refused below.
+                PhantomCheck::Optional
+                    if observed.is_none() && !location_holds_a_value(req, binding.harness()) =>
+                {
                     return Ok((Attachment::new(), None));
                 }
                 PhantomCheck::Strict if observed.is_none() => {
@@ -342,6 +346,21 @@ pub(crate) fn wire_forms(inject: &InjectMode, secret: &str) -> Vec<Zeroizing<Str
 }
 
 /// Read the phantom the harness placed at `location`.
+/// Whether the request holds any value where `location` reads the phantom, placeholder or not.
+fn location_holds_a_value(req: &Outbound<'_>, location: &InjectMode) -> bool {
+    match location {
+        InjectMode::Header { header_name, .. } => header_value(
+            req.headers,
+            header_name.as_deref().unwrap_or(DEFAULT_CRED_HEADER),
+        )
+        .is_some(),
+        InjectMode::BasicAuth => header_value(req.headers, DEFAULT_CRED_HEADER).is_some(),
+        // A path is always there, so a path route never reads an absent placeholder.
+        InjectMode::UrlPath { .. } => true,
+        InjectMode::QueryParam { name, .. } => query_value(req.query, name).is_some(),
+    }
+}
+
 fn observe_phantom(req: &Outbound<'_>, location: &InjectMode) -> Option<Zeroizing<String>> {
     let observed = match location {
         InjectMode::Header {

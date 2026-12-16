@@ -292,8 +292,10 @@ always](./decisions.md#a-route-may-set-the-phantom-check-to-advisory).
 | `phantom`, the default | 403, before policy decides the request | The request carries the value Box gave the box |
 | `always` | The gateway adds the secret anyway, and warns on stderr for each request | Nothing about the sender |
 
-`required = false` sits between them. A request with no placeholder goes on without this credential,
-and a request that carries another value where the placeholder goes is still refused. It suits a
+`required = false` sits between them. A request with nothing where the placeholder goes, such as no
+header of that name, goes on without this credential. A request with any other value there is still
+refused, including one that does not fit the credential's format, such as `token <placeholder>` for
+`Bearer {}`. It suits a
 credential that only some calls need, beside one that every call needs. The credentials crate calls
 it `PhantomCheck::Optional`; `phantom` is `Strict` and `always` is `Advisory`.
 
