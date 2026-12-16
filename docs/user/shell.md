@@ -337,8 +337,10 @@ name. A `[tool]` answers to the last part of its `command` element 0, whatever i
 `[tool.git]` with `command = ["/Applications/Xcode.app/Contents/Developer/usr/bin/git"]` makes `git`
 run that file, even when `/usr/bin/git` comes first on `PATH`. A `[tool]` with a grammar answers only
 when the grammar's `program` is that same name. The Shell's own builtins, commands, and functions
-come first, so a `[tool.cat]` doesn't replace the Shell's `cat`, and Box prints no line for it.
-The same holds for `sh`, which the Shell runs as a script.
+come first, so a `[tool.cat]` doesn't replace the Shell's `cat`. At startup Box prints
+``strands-box: note[B0208]: [tool.cat]: not used for a bare `cat`, because the Shell implements it; name the program by its path to run the tool``.
+Naming the file by its path, such as `/usr/bin/cat`, runs the tool. The same holds for `sh`, which
+the Shell runs as a script.
 
 `hash`, `command -v`, `command -V`, `type`, and `which` find a name that one `[tool]` file answers
 to, as a shell finds a program on `PATH`, so a script that checks for `rg` before it runs `rg` finds

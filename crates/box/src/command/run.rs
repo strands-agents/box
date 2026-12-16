@@ -285,6 +285,32 @@ fn write_monty_disclosures(
     Ok(())
 }
 
+/// One line for each `[tool]` whose bare name the Shell implements, which the tool then never answers.
+fn write_shell_command_disclosures(
+    record: &Record,
+    mut output: impl std::io::Write,
+) -> std::io::Result<()> {
+    use crate::record::config::grammar::bound_name;
+    let escaped = |text: &str| -> String { text.chars().flat_map(char::escape_default).collect() };
+    for (label, spec) in &record.tool {
+        // Monty's own lines cover `python3` and `python`, which `monty = false` gives back to tools.
+        let Some(name) = bound_name(spec).filter(|name| !matches!(*name, "python" | "python3"))
+        else {
+            continue;
+        };
+        if box_shell::implements_program(name) {
+            ::diagnostics::diag!(
+                into output,
+                B0208,
+                "[tool.{label}]: not used for a bare `{}`, because the Shell implements it; name \
+                 the program by its path to run the tool",
+                escaped(name)
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// One line for each `[tool]` this run leaves out because its program is not installed.
 fn write_left_out_tools(
     left_out: &[crate::run::commands::LeftOut],
@@ -533,6 +559,8 @@ async fn hosted(
     let search_path = crate::run::contain::executable::host_search_path();
     let names = commands.bare_names(&locked.record, &search_path);
     write_bare_name_disclosures(&names, ::diagnostics::stderr().lock())
+        .map_err(|source| ConfigError::Disclosure { source })?;
+    write_shell_command_disclosures(&locked.record, ::diagnostics::stderr().lock())
         .map_err(|source| ConfigError::Disclosure { source })?;
     write_monty_disclosures(
         &locked.record,
@@ -1081,6 +1109,34 @@ mod tests {
                 python.display()
             )
         );
+    }
+
+    /// A tool whose file name the Shell implements is reported unused for that bare name, whatever
+    /// its label; a tool under another name, and `python3` or `python`, which Monty's lines cover or
+    /// `monty = false` gives back to tools, get no such line.
+    #[test]
+    fn startup_says_a_tool_under_a_shell_command_name_is_unused() {
+        let tools = BTreeMap::from([
+            ("stat".to_string(), spec("/usr/bin/stat", &[], &[])),
+            ("reader".to_string(), spec("/usr/bin/cat", &[], &[])),
+            ("git".to_string(), spec("/usr/bin/git", &[], &[])),
+            ("python".to_string(), spec("/venv/bin/python", &[], &[])),
+            ("python3".to_string(), spec("/venv/bin/python3", &[], &[])),
+        ]);
+        let mut record = record_with(None, tools);
+        let lines = |record: &Record| {
+            let mut output = Vec::new();
+            write_shell_command_disclosures(record, &mut output).expect("the notes write");
+            String::from_utf8(output).expect("UTF-8")
+        };
+        let expected = "strands-box: note[B0208]: [tool.reader]: not used for a bare `cat`, because \
+                        the Shell implements it; name the program by its path to run the tool\n\
+                        strands-box: note[B0208]: [tool.stat]: not used for a bare `stat`, because \
+                        the Shell implements it; name the program by its path to run the tool\n";
+
+        assert_eq!(lines(&record), expected);
+        record.monty = false;
+        assert_eq!(lines(&record), expected);
     }
 
     #[test]

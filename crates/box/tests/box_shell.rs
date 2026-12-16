@@ -2784,6 +2784,30 @@ fn a_permitted_host_binary_runs_and_its_output_returns() {
     assert!(output.status.success(), "{output:?}");
 }
 
+/// A `[tool]` under a name the Shell implements is named at startup as unused for the bare name.
+#[test]
+fn startup_names_a_tool_the_shells_own_command_replaces() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let (_box, started) = Request::with_config(
+        "shell-command-tool",
+        ONE_BINARY_POLICY,
+        "[tool.stat]\ncommand = [\"stat\"]\n",
+    )
+    .attempt();
+
+    assert!(started.status.success(), "{}", stderr(&started));
+    assert!(
+        stderr(&started).contains(
+            "strands-box: note[B0208]: [tool.stat]: not used for a bare `stat`, because the \
+             Shell implements it; name the program by its path to run the tool\n"
+        ),
+        "startup says the Shell's `stat` answers the bare name: {}",
+        stderr(&started)
+    );
+}
+
 #[test]
 #[cfg(target_os = "macos")]
 fn a_matching_leaf_reads_and_writes_announced_credentials_and_the_main_workload_does_not() {
