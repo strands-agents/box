@@ -22,7 +22,7 @@ unset CARGO_ENCODED_RUSTFLAGS
 export RUSTFLAGS="--cfg box_native_kernel_tests"
 cargo build --locked --target "$target" -p strands-box -p strands-box-containment --all-features
 cargo test --locked --target "$target" -p strands-box --all-features --lib run::native_enforcement:: -- --nocapture --test-threads=1
-cargo test --locked --target "$target" -p strands-box --all-features --test linux_native_research --test linux_native_paths --test linux_native_directories --test linux_native_policy_semantics --test linux_native_failures -- --nocapture --test-threads=1
+cargo test --locked --target "$target" -p strands-box --all-features --test linux_native_research --test linux_native_paths --test linux_native_late_file --test linux_native_directories --test linux_native_policy_semantics --test linux_native_failures -- --nocapture --test-threads=1
 env "$runner=sudo -n env NATIVE_TEST_ROOT=$NATIVE_TEST_ROOT" \
   cargo test --locked --target "$target" -p strands-box --all-features --test linux_native_root
 export RUSTFLAGS="--cfg box_native_kernel_tests --cfg box_native_test_faults"
