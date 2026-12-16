@@ -33,11 +33,16 @@ cedar-policy = "=4.11.0"
 cedar-policy-mcp-schema-generator = "=0.6.1"
 # Parses raw MCP tools/list responses into the generator's server description.
 mcp-tools-sdk = "=0.4.1"
-# The policy engine. The ONLY decision engine.
+# Read an MCP `date-time` or `duration` argument that Cedar's constructor rejects, so it can be
+# rewritten in a spelling Cedar accepts.
+chrono = { version = "0.4.42", default-features = false, features = ["std"] }
+iso8601 = "0.6.3"
+# The policy engine. The ONLY decision engine. 1.1.3 builds a Cedar extension value from its
+# `__extn` escape, which is how a typed MCP `datetime` or `duration` argument reaches a rule.
 # NOTE: `cedar-policy` above stays a DIRECT exact pin even though the Cedar authorizer is
 # gone — the schema and the request gate are Cedar types, and Dogwood's own constraint on
 # cedar is a caret range, so removing our pin would silently widen it.
-dogwood-language = "=1.1.2"
+dogwood-language = "=1.1.3"
 # The single-machine temporal engine. Its durable assembly appends each event before
 # evaluation and recovers monitor state from the box's private history file.
 dogwood-local-engine = "=1.1.2"

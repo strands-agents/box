@@ -232,7 +232,8 @@ pub(crate) struct Launch<'a> {
     pub(crate) config_path: &'a Path,
     pub(crate) config_file: &'a File,
     pub(crate) config_sha256: &'a str,
-    /// The workload's environment, inert until containment succeeds.
+    /// The workload's environment, which reaches the trampoline on a descriptor and stays inert
+    /// until containment succeeds.
     pub(crate) target_environment: &'a str,
     /// The one executable the boundary permits, and its arguments.
     pub(crate) executable: &'a Path,
@@ -265,6 +266,11 @@ pub(crate) fn command(
     crate::run::descriptor_limit::restore_in_child(&mut command);
     let setup_status = SetupStatusPipe::attach(&mut command)?;
     attach_descriptor(&mut command, launch.config_file, "--config-fd")?;
+    attach_owned_socket(
+        &mut command,
+        environment_channel(launch.target_environment)?,
+        "--target-env-fd",
+    )?;
     #[cfg(target_os = "linux")]
     if let Some(control) = launch.relay_control {
         attach_relay_control(&mut command, control)?;
@@ -304,14 +310,13 @@ pub(crate) fn command(
 /// The trampoline's own arguments, in order, after the descriptors are attached.
 ///
 /// Separate from [`command`] so the argument list is assertable without a validated helper on disk.
+/// The environment is not here: [`environment_channel`] carries it.
 fn workload_argv(launch: &Launch<'_>) -> Vec<OsString> {
     let mut argv: Vec<OsString> = vec![
         "--config".into(),
         launch.config_path.into(),
         "--config-sha256".into(),
         launch.config_sha256.into(),
-        "--target-env-json".into(),
-        launch.target_environment.into(),
     ];
     if let Some(spelled) = launch.argument_zero {
         argv.push("--argv0".into());
@@ -350,6 +355,82 @@ fn attach_descriptor(
             if libc::fcntl(descriptor, libc::F_SETFD, flags & !libc::FD_CLOEXEC) == -1 {
                 return Err(std::io::Error::last_os_error());
             }
+            Ok(())
+        });
+    }
+    Ok(())
+}
+
+/// Open the channel that gives the trampoline the workload's environment, and return its end.
+fn environment_channel(
+    environment: &str,
+) -> Result<std::os::unix::net::UnixStream, TrampolineError> {
+    // The process list shows the arguments of a process, and a file would keep the text after
+    // the run. So the text crosses on a socket.
+    let (trampoline_end, box_end) =
+        environment_pair().map_err(|source| TrampolineError::EnvironmentChannel { source })?;
+    let text = environment.to_owned();
+    // A thread writes, so no socket buffer limits the size and the launch never waits for a read.
+    std::thread::Builder::new()
+        .name("launch-environment".into())
+        .spawn(move || send_environment(&box_end, &text))
+        .map_err(|source| TrampolineError::EnvironmentChannel { source })?;
+    Ok(trampoline_end)
+}
+
+/// Make the socket pair for the environment: the trampoline's end, then the box's end.
+fn environment_pair() -> std::io::Result<(
+    std::os::unix::net::UnixStream,
+    std::os::unix::net::UnixStream,
+)> {
+    let (trampoline_end, box_end) = std::os::unix::net::UnixStream::pair()?;
+    // A write to a trampoline that is gone must return an error and raise no `SIGPIPE`. A program
+    // that calls the library can have the default disposition, which ends the program. On Linux,
+    // std sends on a socket with `MSG_NOSIGNAL`. An Apple platform needs this socket option, and
+    // `UnixStream::pair` does not set it.
+    #[cfg(target_vendor = "apple")]
+    {
+        let enabled: libc::c_int = 1;
+        // SAFETY: `enabled` is a live integer of the stated size, and the descriptor is open.
+        let result = unsafe {
+            libc::setsockopt(
+                box_end.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_NOSIGPIPE,
+                (&raw const enabled).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if result == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok((trampoline_end, box_end))
+}
+
+/// Write `text` to the box's end of the environment channel, then end the stream.
+fn send_environment(mut box_end: &std::os::unix::net::UnixStream, text: &str) {
+    use std::io::Write as _;
+    // A failed write means that the trampoline is gone, or it leaves a cut text. The setup status
+    // reports the first, and the trampoline refuses the second.
+    let _ = box_end.write_all(text.as_bytes());
+    // The shutdown ends the stream also while another descriptor for this end is open.
+    let _ = box_end.shutdown(std::net::Shutdown::Write);
+}
+
+/// Pass `socket` to the trampoline by descriptor number, and close the box's copy with `command`.
+fn attach_owned_socket(
+    command: &mut Command,
+    socket: std::os::unix::net::UnixStream,
+    flag: &str,
+) -> Result<(), BoxError> {
+    attach_descriptor(command, &socket, flag)?;
+    // The closure owns the socket. A trampoline that leaves before it reads then leaves no open
+    // end, which ends the writer.
+    // SAFETY: the closure only retains an already-open descriptor until exec.
+    unsafe {
+        command.pre_exec(move || {
+            let _keep_open = &socket;
             Ok(())
         });
     }
@@ -1049,6 +1130,178 @@ mod tests {
         );
         // The two differ by exactly the flag and its value.
         assert_eq!(with.len(), without.len() + 2);
+    }
+
+    /// **The launcher's arguments carry no environment**, because the process list shows the
+    /// arguments of a process.
+    #[test]
+    fn the_launcher_arguments_carry_no_environment() {
+        let file = File::open("/dev/null").expect("a descriptor");
+        let name: ImageName<'_> = &|_| unreachable!("the argument list needs no image");
+        let mut launch = launch(
+            Path::new("/tmp/containment.json"),
+            &file,
+            Path::new("/bin/true"),
+            &[],
+            None,
+            name,
+        );
+        launch.target_environment = r#"{"CARRIED":"launch-environment-marker"}"#;
+
+        let arguments: Vec<String> = workload_argv(&launch)
+            .iter()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect();
+
+        // The whole list, so that no other flag or form can carry the environment unseen.
+        assert_eq!(
+            arguments,
+            [
+                "--config",
+                "/tmp/containment.json",
+                "--config-sha256",
+                "0".repeat(64).as_str(),
+                "--",
+                "/bin/true",
+            ],
+            "`command` attaches the environment's descriptor, and the list holds no value of it"
+        );
+    }
+
+    /// **The environment reaches the trampoline whole**, also when it is larger than a socket
+    /// buffer.
+    #[test]
+    fn the_environment_reaches_the_trampoline_whole_on_its_channel() {
+        for environment in [
+            "{}".to_string(),
+            serde_json::json!({"CARRIED": "value", "LARGE": "x".repeat(4 * 1024 * 1024)})
+                .to_string(),
+        ] {
+            // The call runs on its own thread. A writer on the calling thread never returns
+            // for a text above the socket buffer, because nothing reads yet.
+            let text = environment.clone();
+            let (opened, channel) = std::sync::mpsc::channel();
+            std::thread::spawn(move || opened.send(environment_channel(&text)));
+            let mut trampoline_end = channel
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the launch does not wait for the trampoline to read")
+                .expect("a channel");
+
+            // A thread bounds the read. A read timeout cannot: the writer can be done already,
+            // and macOS refuses a socket option on a socket whose other end is closed.
+            let (finished, read) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut carried = String::new();
+                let result = trampoline_end.read_to_string(&mut carried);
+                finished.send(result.map(|_| carried))
+            });
+            let carried = read
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the stream ends after the text")
+                .expect("the stream reads");
+
+            assert_eq!(carried.len(), environment.len());
+            assert!(carried == environment, "the text arrived changed");
+        }
+    }
+
+    /// **The stream ends when the text is sent, not when the box's end closes.**
+    #[test]
+    fn the_environment_stream_ends_while_the_box_end_is_still_open() {
+        let (mut trampoline_end, box_end) = std::os::unix::net::UnixStream::pair().expect("a pair");
+        trampoline_end
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .expect("a bounded read");
+
+        // `box_end` stays open past the read, as a copy of it in another process would.
+        send_environment(&box_end, r#"{"CARRIED":"value"}"#);
+
+        let mut carried = String::new();
+        trampoline_end
+            .read_to_string(&mut carried)
+            .expect("the stream ends while the box's end is open");
+        assert_eq!(carried, r#"{"CARRIED":"value"}"#);
+        drop(box_end);
+    }
+
+    /// **A trampoline that is gone ends the writer with an error, never with a signal.**
+    #[test]
+    fn a_write_to_a_trampoline_that_is_gone_raises_no_signal() {
+        // More than a socket buffer. Made before the fork, so the child makes system calls only.
+        let text = "x".repeat(1024 * 1024);
+        // SAFETY: the child below makes system calls only and never returns.
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0, "fork");
+        if child == 0 {
+            // The child has one thread, so the writer gets the signal of its own write. On
+            // macOS that signal goes to the process. In a child with more threads, another
+            // thread can get it while the writer exits with success. The child also gets the
+            // default disposition, as a program that calls the library can have.
+            // SAFETY: `signal` only sets a disposition, and `_exit` runs no cleanup.
+            unsafe {
+                libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+                let Ok((trampoline_end, box_end)) = environment_pair() else {
+                    libc::_exit(2);
+                };
+                drop(trampoline_end);
+                send_environment(&box_end, &text);
+                libc::_exit(0);
+            }
+        }
+        let mut status = 0;
+        loop {
+            // SAFETY: waits for the child that this test made.
+            let waited = unsafe { libc::waitpid(child, &mut status, 0) };
+            if waited == child {
+                break;
+            }
+            let error = std::io::Error::last_os_error();
+            assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::Interrupted,
+                "waitpid: {error}"
+            );
+        }
+        assert!(
+            !libc::WIFSIGNALED(status),
+            "signal {} ended the writer",
+            libc::WTERMSIG(status)
+        );
+        assert_eq!(
+            libc::WEXITSTATUS(status),
+            0,
+            "the writer could not make its socket pair"
+        );
+    }
+
+    /// **The box holds the trampoline's end of a channel only while the command lives.**
+    #[test]
+    fn the_box_closes_its_copy_of_an_attached_socket_with_the_command() {
+        let (trampoline_end, mut peer) = std::os::unix::net::UnixStream::pair().expect("a pair");
+        // Set while both ends are open: macOS refuses a socket option once the other end closed.
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .expect("a bounded read");
+        let number = trampoline_end.as_raw_fd().to_string();
+        let mut command = Command::new("/the-trampoline-is-never-started");
+
+        attach_owned_socket(&mut command, trampoline_end, "--target-env-fd").expect("attached");
+
+        let arguments: Vec<_> = command.as_std().get_args().collect();
+        assert_eq!(arguments, ["--target-env-fd", number.as_str()]);
+        peer.set_nonblocking(true).expect("a read that returns");
+        let mut byte = [0];
+        assert_eq!(
+            peer.read(&mut byte).expect_err("the end is open").kind(),
+            std::io::ErrorKind::WouldBlock,
+            "the command keeps the trampoline's end open until the spawn"
+        );
+        drop(command);
+        peer.set_nonblocking(false).expect("a read that waits");
+        assert_eq!(
+            peer.read(&mut byte).expect("the end of the stream"),
+            0,
+            "the box still holds the trampoline's end after the command is gone"
+        );
     }
 
     /// A file at `path` with `contents` and mode `0700`.

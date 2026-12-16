@@ -178,7 +178,8 @@ the decision and the check. Strands Shell detects any namespace change; Python d
 link substituted into the path. A cap on attempts uses `::request` because it includes denied
 attempts.
 
-Each recorded request carries a nonempty `requestId`, and its existing response or error carries the same value.
+Each recorded request carries a nonempty `requestId`, and each response or error recorded for it carries the same value.
+A request can record more than one response: a Shell write to a file records `descriptor_issued` when it opens and how it ended when it closes.
 Box allocates the identifier from the next durable log offset while holding the engine lock.
 Offsets distinguish identical concurrent attempts and continue across reopening and pruning.
 The public interface returns an opaque request token with the verdict and requires that token when recording an outcome.
@@ -186,7 +187,7 @@ A token belongs to the opened engine. Reload preserves it; a separately opened e
 
 One gateway exchange can contain separate HTTP and MCP requests, each with its own identifier.
 A filesystem rename also has separate checks for its source, source contents, destination removal, and destination mutation.
-Each recorded outcome uses its own check's token. A check that records no outcome remains request-only.
+Each recorded outcome uses its own check's token, and every outcome of one check uses that check's token. A check that records no outcome remains request-only.
 Existing events without identifiers remain unchanged; their other facts and recovered monitor state remain available.
 Those events cannot satisfy a predicate that requires `requestId`, because the missing association cannot be reconstructed.
 
