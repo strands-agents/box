@@ -41,7 +41,7 @@ The repository's [`AGENTS.md`](../../../AGENTS.md) is authoritative for the free
 | Check | Command |
 | --- | --- |
 | Preflight | `scripts/check-issue.sh 939 dev/fd stdin` |
-| Who touched the code | `git log --oneline -10 origin/main -- <path>` |
+| Who touched the code | `git log --oneline -10 <upstream>/main -- <path>` |
 | Assign (after OK) | `gh issue edit 939 --repo strands-agents/box --add-assignee @me` |
 
 ## Common Mistakes

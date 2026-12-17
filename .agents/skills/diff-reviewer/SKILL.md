@@ -41,7 +41,7 @@ Each comment is JSON:
 
    ```sh
    .agents/skills/diff-reviewer/scripts/fetch-diff.sh --pr <n>            # through gh
-   .agents/skills/diff-reviewer/scripts/fetch-diff.sh --range origin/main...HEAD
+   .agents/skills/diff-reviewer/scripts/fetch-diff.sh --range "$(.agents/skills/issue-picker/scripts/upstream.sh)/main...HEAD"
    .agents/skills/diff-reviewer/scripts/fetch-diff.sh --commit <ref>
    .agents/skills/diff-reviewer/scripts/fetch-diff.sh --local
    ```

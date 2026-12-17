@@ -25,7 +25,7 @@ Use this skill when:
   `crates/egress-gateway`, `crates/credentials`, and `.github/workflows` deserve a line each.
 
 ## Workflow
-1. `git fetch origin` in the checkout, then run
+1. Run
    `scripts/changes.sh --since '<date>'` or `scripts/changes.sh <from-ref> [<to-ref>]`.
    It prints commits by conventional type and scope, `!` and `BREAKING CHANGE` markers, files per
    area, decision headings added, message codes added, user-doc diffstat, and touched
@@ -54,4 +54,4 @@ Use this skill when:
 ## Common Mistakes
 - Listing commits instead of explaining them. Group, then say why each group matters.
 - Describing a fix from its subject alone when the PR body names a narrower scope.
-- Running on a stale checkout. Fetch first; the script defaults to `origin/main`.
+- Comparing against a fork's stale `main`. The script fetches `main` from the remote whose URL is `strands-agents/box`.

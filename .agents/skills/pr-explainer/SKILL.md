@@ -1,6 +1,6 @@
 ---
 name: pr-explainer
-description: Explain a strands-agents/box change to reviewers and to the user. Writes the PR description to the repo template and house style (User impact with exact error text, risk from pr-risk.md, likelihood, rationale, testing evidence, Not covered), a diff summary, and optionally a before/after change view. Use when asked to write, draft, or fix a strands-agents/box PR body, summarize a diff, explain what a PR does, or prepare review replies.
+description: Gather the facts for a strands-agents/box PR description, so the author can write it in their own words - the template's fields (user impact with exact error text, risk from pr-risk.md, likelihood, rationale, testing evidence, not covered), a diff summary, and optionally a before/after change view. Use when preparing a strands-agents/box PR, summarizing a diff, explaining what a PR does, or collecting evidence for review replies.
 ---
 
 # PR explainer
@@ -30,7 +30,7 @@ test names, or measurements.
   private hostnames, account IDs, and private ticket links.
 
 ## Workflow
-1. Gather: `git log --oneline origin/main..HEAD`, `git diff --stat`, the issue
+1. Gather: `git log --oneline <upstream>/main..HEAD` (`<upstream>`: the remote whose URL is `strands-agents/box`), `git diff --stat`, the issue
    (`gh issue view <N>`), `pr-tester` evidence, and the critics' findings with their fixes.
 2. Write the facts into `.agents/drafts/pr-<N>.md` (ignored by git) under the template's section
    headings: counts, test names, the risk row, the exact error text, and related PRs. The author

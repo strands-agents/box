@@ -3,23 +3,24 @@
 # explanation. Read-only: it runs git log and git diff only.
 #
 # Usage:
-#   changes.sh <from-ref> [<to-ref>]          e.g. changes.sh v0.4.0 origin/main
+#   changes.sh <from-ref> [<to-ref>]          e.g. changes.sh v0.4.0
 #   changes.sh --since '<date>' [<to-ref>]    e.g. changes.sh --since '14 days ago'
-# <to-ref> defaults to origin/main. Run from the checkout root; fetch first for a current main.
+# <to-ref> defaults to main on the remote whose URL is strands-agents/box, fetched first.
 #
 # Requires: git, awk.
 set -eu
 
-to=origin/main
+to=
+default_to() { echo "$("$(dirname "$0")/../../issue-picker/scripts/upstream.sh")/main"; }
 if [[ ${1:-} == --since ]]; then
   [[ $# -ge 2 ]] || { echo "changes.sh: --since needs a date" >&2; exit 2; }
-  since=$2; to=${3:-$to}
+  since=$2; to=${3:-$(default_to)}
   from=$(git rev-list -1 --before="$since" "$to")
   [[ -n $from ]] || { echo "changes.sh: no commit on $to before $since" >&2; exit 2; }
   label="since $since"
 else
   [[ $# -ge 1 ]] || { sed -n '5,9p' "$0" >&2; exit 2; }
-  from=$1; to=${2:-$to}
+  from=$1; to=${2:-$(default_to)}
   label="$from..$to"
 fi
 git rev-parse -q --verify "$from^{commit}" >/dev/null || { echo "changes.sh: unknown ref $from" >&2; exit 2; }

@@ -9,8 +9,8 @@ REPO="strands-agents/box"
 issue="${1:?usage: check-issue.sh <issue-number> [keyword ...]}"
 shift || true
 
-git fetch -q origin main
-echo "== main: $(git rev-parse --short origin/main)  $(git log -1 --format=%s origin/main)"
+upstream=$("$(dirname "$0")/upstream.sh")
+echo "== main ($upstream): $(git rev-parse --short "$upstream/main")  $(git log -1 --format=%s "$upstream/main")"
 
 echo "== issue #$issue"
 gh issue view "$issue" --repo "$REPO" --json title,state,assignees,labels \
