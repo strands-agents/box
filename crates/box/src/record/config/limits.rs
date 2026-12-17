@@ -5,6 +5,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 
+use crate::error::ConfigError;
+
 pub(crate) const DEFAULT_SHELL_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const DEFAULT_SHELL_MAX_INPUT: usize = 256 * 1024;
 pub(crate) const DEFAULT_SHELL_MAX_OUTPUT: usize = 1024 * 1024;
@@ -41,7 +43,7 @@ impl Limits {
         self.shell.is_default() && !self.has_resource_limits()
     }
 
-    /// The workload's caps, when the operator set either.
+    /// The workload's caps, when the operator set any.
     pub(crate) fn resources(&self) -> Option<ResourceLimits> {
         self.has_resource_limits().then(|| ResourceLimits {
             processes: self.processes,
@@ -62,7 +64,7 @@ impl Limits {
 
     /// Refuse a soft memory limit without a memory cap, and a resource cap on a platform that
     /// cannot enforce one.
-    pub(super) fn validate_platform(&self) -> Result<(), crate::error::ConfigError> {
+    pub(super) fn validate_platform(&self) -> Result<(), ConfigError> {
         refuse_soft_without_memory(self)?;
         refuse_off_linux(self, cfg!(target_os = "linux"))
     }
@@ -122,18 +124,18 @@ impl ResourceLimits {
 
 const SOFT_WITHOUT_MEMORY: &str = "limits.memory_soft is a share of limits.memory; set limits.memory, or remove limits.memory_soft";
 
-fn refuse_soft_without_memory(limits: &Limits) -> Result<(), crate::error::ConfigError> {
+fn refuse_soft_without_memory(limits: &Limits) -> Result<(), ConfigError> {
     if limits.memory_soft.is_some() && limits.memory.is_none() {
-        return Err(crate::error::ConfigError::Contract {
+        return Err(ConfigError::Contract {
             reason: SOFT_WITHOUT_MEMORY.to_string(),
         });
     }
     Ok(())
 }
 
-fn refuse_off_linux(limits: &Limits, linux: bool) -> Result<(), crate::error::ConfigError> {
+fn refuse_off_linux(limits: &Limits, linux: bool) -> Result<(), ConfigError> {
     match limits.resources() {
-        Some(resources) if !linux => Err(crate::error::ConfigError::ResourceLimitsUnsupported {
+        Some(resources) if !linux => Err(ConfigError::ResourceLimitsUnsupported {
             keys: resources.keys(),
         }),
         _ => Ok(()),
