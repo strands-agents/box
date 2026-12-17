@@ -1641,11 +1641,13 @@ fn view_spelling(path: &Path, links: &[(PathBuf, PathBuf)]) -> PathBuf {
 }
 
 /// The links the view writes: each one that no planned mount but the root sits at, under, or
-/// above, since writing a link there would hit the mount and refuse the view. [`view_spelling`]
-/// places every grant under its `/usr` name, so a host `/usr` link is kept unless a scaffold
-/// mount were ever planned there; a `/dev` link gives way to a grant or refusal of its name or
-/// of `/dev`.
+/// above, since writing a link there would hit the mount and refuse the view.
 fn root_links(entries: &[MountEntry], links: &[(PathBuf, PathBuf)]) -> Vec<(PathBuf, PathBuf)> {
+    // [`view_spelling`] places every grant under its `/usr` name, so a host `/usr` link is kept
+    // unless a scaffold mount were ever planned there. A `/dev` link gives way to a mount at or
+    // above it, such as a refusal of `/dev`. A grant or refusal that names a `/dev` link resolves
+    // through it, so no planned mount lands at a link's name; the check keeps the view building
+    // if one ever did.
     let root = Path::new("/");
     links
         .iter()
