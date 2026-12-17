@@ -8,12 +8,12 @@ Each command tests the Box artifact in the selected image or shipment package. T
 runner. To test a different Box build, build and select a new artifact first.
 
 Use Python 3.12 with the example's pinned AWS SDK. Set `ACCOUNT` to your test account ID and `PROFILE` to
-its AWS profile. Set `EVIDENCE` to a new local directory for the results. The AWS identity must be able to
+its AWS profile. Set `EVIDENCE` to an absolute path outside the checkout for the results and Python environment. The AWS identity must be able to
 call `sts:GetCallerIdentity`. Each target also needs the permissions listed below.
 
 ```sh
-python3.12 -m venv .venv-box-deploy
-. .venv-box-deploy/bin/activate
+python3.12 -m venv "$EVIDENCE/.venv"
+. "$EVIDENCE/.venv/bin/activate"
 python -m pip install -r examples/cloud-deployments/agentcore-runtime/requirements-deploy.txt
 RUN=examples/cloud-deployments/integration/run.py
 ```
