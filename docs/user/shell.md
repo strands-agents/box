@@ -98,16 +98,16 @@ Once the alias hands a command to the Shell, each command in it runs as follows:
 The Shell implements these, each in place of a program of the same name on the `PATH`:
 
 - Builtins: `cd`, `export`, `set`, `alias`, `trap`, `test`, `printf`, `echo`, `read`, `find`,
-  `xargs`, and others.
+  whose `-delete` removes each file as an `fs:delete`, `xargs`, `help`, and others.
 - Text: `cat`, `grep`, `egrep`, `sed`, `head`, `tail`, `sort`, `uniq`, `cut`, `tr`, `wc`, `tee`,
   `diff`, `comm`, `paste`, `fold`, `nl`, `rev`, `tac`, `seq`, `yes`.
 - Files: `ls`, `cp`, `mv`, `rm`, `mkdir`, `rmdir`, `ln`, `chmod`, `touch`, `mktemp`, `readlink`,
   `realpath`, `tree`, `du`, and `stat`, which prints the Shell's own owner, as `id` does.
 - Data and network: `jq`, `base64`, `md5sum`, `sha256sum`, `curl`.
 - System: `uname`, which prints the host's values, except that `-p` and `-i` print `unknown`;
-  `hostname`, which prints the host's name, as `uname -n` does; `whoami`, which prints `$USER`; and
-  `id`, which prints `$USER` with the Shell's own IDs. A program path such as `/usr/bin/uname -p`
-  runs the host program instead, as a `shell:spawn`.
+  `hostname`, which prints `$HOSTNAME` when it is set and the host's name otherwise, as `uname -n`
+  does; `whoami`, which prints `$USER`; and `id`, which prints `$USER` with the Shell's own IDs. A
+  program path such as `/usr/bin/uname -p` runs the host program instead, as a `shell:spawn`.
 - Interpreters: `sh` and `lash`, which run a script in the Shell; `lua`; and `python` and
   `python3`, which run in Monty, Box's Python interpreter. With
   [`monty = false`](./config.md#monty), `python` and `python3` are external programs instead.

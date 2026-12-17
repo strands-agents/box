@@ -248,6 +248,8 @@ strands-shell: effect denied: policy denied this operation on 'rm' [policy: no_r
 ```
 
 A path spelling such as `/bin/rm` names a binary of the surrounding OS, which is a `shell:spawn`.
+`find -delete` removes files without running `rm`. To keep files in place, write the rule on
+`fs:delete`.
 A rule on a spawned binary compares `program_path`, the resolved path of the binary:
 
 ```text
