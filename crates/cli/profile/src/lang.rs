@@ -4514,12 +4514,38 @@ pub fn dashed(path: &str) -> String {
         .collect()
 }
 
-/// Whether `file` fills the file that the MCP import `target` writes, and keeps no value in
-/// the import's section.
+/// Why a `sync = true` row with `kind` does not load: each run brings its `keep` values up to date
+/// with the host, so it needs `keep`, takes no `fill`, and sets no value that `keep` brings.
+fn sync_keeps(edit: &Edit, at: &str) -> Result<(), String> {
+    let Some(keep) = &edit.keep else {
+        return Err(format!(
+            "`{at} sync = true` on a row with `kind` needs `keep`, the values that follow the host"
+        ));
+    };
+    if edit.fill {
+        return Err(format!(
+            "`{at}` holds `sync` and `fill`; with `sync`, each run already adds what the copy lacks"
+        ));
+    }
+    if let Some(setting) = edit.set.iter().find(|setting| {
+        keep.iter()
+            .any(|path| setting.key.starts_with(path) || path.starts_with(&setting.key))
+    }) {
+        return Err(format!(
+            "`{at}` sets {}, which `keep` brings from the host; a `sync` row sets only values \
+             outside `keep`",
+            shown(&setting.key)
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `file` adds values to the file that the MCP import `target` writes, as a `fill` row
+/// or a `sync` row with `keep` does, and keeps no value in the import's section.
 fn fills_beside(file: &StorageFile, target: &crate::mcp_config::Target) -> bool {
     file.target == target.path
         && file.edit.as_ref().is_some_and(|edit| {
-            edit.fill
+            (edit.fill || file.sync)
                 && edit.kind == target.kind
                 && edit.keep.as_ref().is_some_and(|keep| {
                     keep.iter()
@@ -5331,11 +5357,8 @@ impl<S: Sources> Resolver<'_, S> {
                     .map_err(|reason| format!("`{at} source`: {reason}"))?;
             }
             let edit = self.edit(row, &at)?;
-            if sync && edit.is_some() {
-                return Err(format!(
-                    "`{at} sync = true` works only on a row without `kind`, `keep`, `set`, or \
-                     `fill` for now"
-                ));
+            if sync && let Some(edit) = &edit {
+                sync_keeps(edit, &at)?;
             }
             let exclude = exclude_names(row, &at)?;
             if !exclude.is_empty() && edit.is_some() {

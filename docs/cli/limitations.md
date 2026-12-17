@@ -242,11 +242,13 @@ project of the profile
 ([One profile is shared by all projects](#one-profile-is-shared-by-all-projects)). For files such
 as your instructions and skills, each run copies in a file you changed since the last copy, and if
 the agent changed its copy too, yours replaces it and `box` prints which copy it replaced. A file
-you delete on your machine stays in the box. A file that the agent adds to, such as Claude Code's
-settings, comes in only once, and `box profile show` marks it `already in storage`. To take a fresh
-copy of one of those, delete the copy from the storage folder that `box profile show` prints, and
-the next run copies your file again. That throws away what the agent changed in it
-([Copy status](packs-reference.md#copy-status)). The full copy rules are on the
+you delete on your machine stays in the box. From a file that the agent writes too, such as
+Claude Code's settings, a pack can bring in a few values, and each run treats each value the same
+way: one you change or remove reaches the box, and one only the agent changed stays. Other files
+that the agent adds to come in only once, and `box profile show` marks them `already in storage`.
+To take a fresh copy of one of those, delete the copy from the storage folder that
+`box profile show` prints, and the next run copies your file again. That throws away what the
+agent changed in it ([Copy status](packs-reference.md#copy-status)). The full copy rules are on the
 [design page](../design/cli/profile-language.md#sync), if you want the details.
 
 A skill that is a link to a folder elsewhere comes in too, unless that folder is in your project,

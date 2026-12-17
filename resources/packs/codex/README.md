@@ -72,9 +72,11 @@ in once: after that, the box keeps its own, with the commands you approve in the
 Box also imports `model`, `model_verbosity`, `model_reasoning_effort`, `personality`, `agents`,
 `tui.animations`, `tui.show_tooltips`, `tui.theme`, `tui.keymap`, `tui.presets` (saved prompts),
 `features.memories`, `[memories]`, and the current folder's `projects.<path>.trust_level` from
-your Codex folder's `config.toml` when the box has no saved value for that setting.
+your Codex folder's `config.toml`, and keeps each up to date: a value you change on your machine
+replaces the box's, and a value you change only in the box stays until you change it on your
+machine.
 Trust saved for a repository root comes in when you run Box from that root.
-A choice saved in the box stays, even if you change the host setting. If neither has a model set,
+If neither has a model set,
 Codex uses its own default. Other settings, except `mcp_servers`, and your sessions stay outside
 the box.
 
