@@ -50,7 +50,7 @@ pull request that changes what an entry says fixes that entry.
 - **MCP servers**
   - [A pack names where its agent's MCP servers are, one generic reader reads them, and the profile turns import on](#a-pack-names-where-its-agents-mcp-servers-are)
   - [MCP configuration import does not require generated policy](#mcp-import-does-not-require-generated-policy)
-  - [A server that the agent's settings turn off is not declared, so the box never starts it and policy permits none of its calls](#a-server-the-agent-turns-off-is-not-declared)
+  - [A server that the agent's settings turn off is not declared, and policy permits none of its calls](#a-server-the-agent-turns-off-is-not-declared)
   - [`box` declares a detected server as its configuration states it, and turns only a key in a variable into a placeholder](#a-detected-server-carries-no-credential)
   - [A local server declared from host settings keeps its key in `box.toml`](#a-local-servers-key-is-in-box-toml)
   - [A detected stdio server reads its install directory and gets the workspace as `[project] access` allows, and nothing its arguments name](#a-detected-server-reads-its-install-directory)
@@ -895,7 +895,7 @@ replaces such an entry, the skip line says so. A saved import keeps the fields t
 with until the operator refreshes it.
 
 <a id="a-server-the-agent-turns-off-is-not-declared"></a>
-### A server that the agent's settings turn off is not declared, so the box never starts it and policy permits none of its calls
+### A server that the agent's settings turn off is not declared, and policy permits none of its calls
 
 When a pack's `[[mcp-servers]]` row names the list of servers that the agent turns off
 (`disabled-key`), `box` declares no listed server and generates no permit for it. Its entry still

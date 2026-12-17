@@ -178,14 +178,14 @@ the configuration inside the box. If the variable is empty or contains only whit
 generates no policy for the server; it does not select the fallback. Nested variables and text
 after the reference are not supported.
 
-A server you turn off for a project with `/mcp` stays off in the box. Claude Code keeps that
-choice in the project's `disabledMcpServers` list in `~/.claude.json`. On each run, `box` reads the
-list and doesn't declare a listed server in that project, so the box starts no local one and the
-policy permits none of its calls. `box profile show` says the server is turned off, unless your
-profile declares it itself. `box` also copies the list into the box's `config/.claude.json`, so
-Claude Code in the box shows the server as disabled. Your servers in `config/.claude.json` are
-shared by every project of the profile, so the server still comes into that file and runs in your
-other projects.
+A server you turn off for a project with `/mcp` stays off in the box. Claude Code keeps that choice
+in the project's `disabledMcpServers` list in `~/.claude.json`. On each run, `box` reads the list
+and doesn't declare a listed server in that project, so the policy permits none of its calls, and
+the box starts a local one only as another server with the same command (see Limitations). `box
+profile show` says the server is turned off, unless your profile declares it itself. `box` also
+copies the list into the box's `config/.claude.json`, so Claude Code in the box shows the server as
+disabled. Your servers in `config/.claude.json` are shared by every project of the profile, so the
+server still comes into that file and runs in your other projects.
 
 `box` doesn't read the project's `.mcp.json`, because the agent can change it in the box. To have
 `box` read one of those servers, add it to your own configuration instead, for example with
@@ -346,10 +346,12 @@ back on, remove
   `box profile show` names that server.
 - A remote server you turn off has no MCP rules in the box. If the agent turns it back on in the
   box's `config/.claude.json`, Claude Code reaches it where your network policy opens its host.
-- The box copies the project's list of turned-off servers only while the box's copy has none. A
-  server you turn off or back on later on your Mac keeps its old state in the box until you change
-  it there with `/mcp`. With `claude.import-app-state = false`, the list doesn't come in, and Claude
-  Code in the box shows the server as on.
+- `box` reads the project's list of turned-off servers on each run, but copies it into the box only
+  while the box's copy has none. A server you turn off later on your Mac is no longer declared, but
+  Claude Code in the box still shows it as on, and a local one fails to start. A server you turn
+  back on later on your Mac is declared again, but Claude Code in the box shows it as off until you
+  turn it on there with `/mcp`. With `claude.import-app-state = false`, the list doesn't come in,
+  so Claude Code in the box shows each turned-off server as on, and a local one fails to start.
 - A sign-in helper (`headersHelper`) for an MCP server may fail in the box.
 - With the Locked policy (`@box/locked`), Claude Code's Bash tool runs no command, `git` included,
   because it runs setup commands of its own before each one, such as `setopt` and `true`. Its file
