@@ -1114,16 +1114,8 @@ pub(crate) fn detect(
             && let Some(other) =
                 commands.get(&(command.clone(), wildcard_command_of(&entry).is_some()))
         {
-            // shared copy: another project can declare this server, so it keeps the resolved program
-            if let Some(import) = imports.get_mut(&name)
-                && let Some(fields) = import.value.as_object_mut()
-                && fields
-                    .get("command")
-                    .and_then(Value::as_str)
-                    .is_some_and(|written| has_variable(written, import.command_syntax.as_ref()))
-                && let Some(program) = command.first()
-            {
-                fields.insert("command".into(), Value::String(program.clone()));
+            if let Some(program) = command.first() {
+                write_resolved_program(&mut imports, &name, program);
             }
             servers.skipped.push(skip(format!(
                 "has the same detected command as the server {other}; calls routed to {other} \
@@ -1140,6 +1132,9 @@ pub(crate) fn detect(
                         .all(|(left, right)| left == right || left == "*" || right == "*")
             })
         {
+            if let Some(program) = command.first() {
+                write_resolved_program(&mut imports, &name, program);
+            }
             servers.skipped.push(skip(format!(
                 "its argument wildcards overlap with the server {other}; calls routed to \
                  {other} use its policy and environment"
@@ -1433,6 +1428,20 @@ pub(crate) fn detect(
         .skipped
         .sort_by(|left, right| left.name.cmp(&right.name));
     servers
+}
+
+/// Write `program`, the bare filename `box` resolved, over the `command` of the shared copy's entry
+/// for `name` when that command holds a variable, since another project can declare the server.
+fn write_resolved_program(imports: &mut BTreeMap<String, Import>, name: &str, program: &str) {
+    if let Some(import) = imports.get_mut(name)
+        && let Some(fields) = import.value.as_object_mut()
+        && fields
+            .get("command")
+            .and_then(Value::as_str)
+            .is_some_and(|written| has_variable(written, import.command_syntax.as_ref()))
+    {
+        fields.insert("command".into(), Value::String(program.to_string()));
+    }
 }
 
 /// The filename that an imported stdio entry runs on `PATH` when a final stdio declaration covers
@@ -3523,6 +3532,50 @@ mod tests {
         assert_eq!(
             servers.configs[0].servers["zulu"],
             serde_json::json!({"command": "review-tool", "args": ["--review"]})
+        );
+    }
+
+    /// A server skipped because its argument wildcards overlap a server that runs also keeps its
+    /// program in the shared copy as Box resolved it.
+    #[test]
+    fn a_server_whose_wildcards_overlap_saves_its_program_resolved() {
+        let mut host = Host::new();
+        host.program("bin/review-tool", "/bin/sh");
+        host.set = vec![("MCP_RUNNER", "review-tool")];
+        let file = host.file(
+            ".claude.json",
+            r#"{"mcpServers": {
+                    "alpha": {"command": "review-tool", "args": ["${MODE}", "${TARGET}"]},
+                    "zulu": {"command": "${MCP_RUNNER}", "args": ["--review", "${TARGET}"], "env": {"K": "zulu-key"}}}}"#,
+        );
+        let mut user = with_roles(
+            row(&file, &["mcpServers"]),
+            &[
+                ("command", "references"),
+                ("args", "references"),
+                ("env", "references"),
+            ],
+        );
+        user.target = Some(Target {
+            path: host.home().join(".strands/box/storage/agent.json"),
+            kind: Format::Json,
+            key: vec!["mcpServers".into()],
+        });
+        let mut mcp = toml::Table::new();
+        let servers = host.detect(&[user], &mut mcp);
+        assert_eq!(mcp.keys().collect::<Vec<_>>(), ["alpha"]);
+        assert_eq!(
+            servers
+                .skipped
+                .iter()
+                .map(|skip| skip.name.as_str())
+                .collect::<Vec<_>>(),
+            ["zulu"]
+        );
+        assert!(servers.skipped[0].reason.contains("overlap"));
+        assert_eq!(
+            servers.configs[0].servers["zulu"],
+            serde_json::json!({"command": "review-tool", "args": ["--review", "${TARGET}"]})
         );
     }
 

@@ -458,8 +458,9 @@ work in this order:
    once. A skipped declaration supplies no generated MCP table or policy. Its imported entry
    retains the original fields, except when a final stdio declaration matches its command's
    filename and arguments, as Box Core selects a server. An entry skipped because a server that
-   runs has its command is matched by the program as `box` resolved it, so a `command` such as
-   `${MCP_RUNNER}` matches too (`mcp::detect`). Then the entry gets the bare filename,
+   runs has its command, or overlaps it by argument wildcards, first gets the bare filename of
+   the program `box` resolved in place of a `command` such as `${MCP_RUNNER}`
+   (`mcp::write_resolved_program`), so it can match. Then the entry gets the bare filename,
    so the agent starts that declaration's server from `PATH`, and loses `env` and each field with
    the `variable-names` role, so the agent cannot read their keys. The entry also loses `env` and those fields when its
    `env` holds the operator's value of a variable that a `pass-secret-env` entry covers, or sets
