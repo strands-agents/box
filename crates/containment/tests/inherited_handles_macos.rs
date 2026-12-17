@@ -18,9 +18,22 @@ use sha2::{Digest as _, Sha256};
 /// `/` and `/etc` are grants rather than profile text, so a direct caller states them: without the
 /// root's own entry no absolute path resolves and the target dies producing nothing.
 fn launch(work_directory: &Path) -> Command {
-    let probe = PathBuf::from(env!("CARGO_BIN_EXE_containment-test-probe"))
+    let mut command = launch_without_environment(work_directory);
+    command.arg("--target-env-json").arg("{}");
+    command.arg("--").arg(probe());
+    command
+}
+
+/// The probe's executable identity.
+fn probe() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_containment-test-probe"))
         .canonicalize()
-        .expect("the probe's executable identity");
+        .expect("the probe's executable identity")
+}
+
+/// [`launch`], before the target environment and the command: the caller adds both.
+fn launch_without_environment(work_directory: &Path) -> Command {
+    let probe = probe();
     let config = ContainmentConfig::new()
         .allow(&probe, Operation::Exec, Scope::File)
         .expect("execute the probe")
@@ -52,10 +65,6 @@ fn launch(work_directory: &Path) -> Command {
         .arg(&config_path)
         .arg("--config-sha256")
         .arg(digest)
-        .arg("--target-env-json")
-        .arg("{}")
-        .arg("--")
-        .arg(&probe)
         .current_dir(work_directory);
     command
 }
@@ -169,6 +178,56 @@ fn seatbelt_and_reexec_remove_inherited_handles() {
             "initial",
             &ordinary_argument,
             &high_argument,
+        ])
+        .output()
+        .expect("launch the containment trampoline");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "descriptor proof failed:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("no inherited handles survived containment or re-exec"),
+        "the probe did not complete its post-reexec check:\n{stderr}"
+    );
+}
+
+/// **The workload does not inherit the descriptor that carried its environment**, which the
+/// launcher gets on an inherited socket, as Box passes it.
+#[test]
+fn the_workload_does_not_inherit_the_target_environment_descriptor() {
+    use std::io::Write as _;
+
+    // The two planted numbers name no open descriptor here, so the census is the whole assertion.
+    // The test above is the control: it shows that the census sees a descriptor that survives.
+    let (ordinary, high) = planted_numbers();
+    let work = tempfile::tempdir().expect("work directory");
+    let work = work
+        .path()
+        .canonicalize()
+        .expect("canonical work directory");
+    let (mut box_side, launcher_side) =
+        std::os::unix::net::UnixStream::pair().expect("environment carrier");
+    let launcher_side = OwnedFd::from(launcher_side);
+    make_inheritable(&launcher_side);
+    box_side.write_all(b"{}").expect("write the environment");
+    box_side
+        .shutdown(std::net::Shutdown::Write)
+        .expect("end the environment");
+
+    let mut command = launch_without_environment(&work);
+    let output = command
+        .arg("--target-env-fd")
+        .arg(launcher_side.as_raw_fd().to_string())
+        .arg("--")
+        .arg(probe())
+        .args([
+            "--verify-no-inherited-handles",
+            "initial",
+            &ordinary.to_string(),
+            &high.to_string(),
         ])
         .output()
         .expect("launch the containment trampoline");

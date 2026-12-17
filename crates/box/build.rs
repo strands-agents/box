@@ -15,7 +15,10 @@ fn main() {
         && std::env::var_os("CARGO_FEATURE_NATIVE_FILESYSTEM_POLICY").is_some()
     {
         compile_linux_guard();
-        if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64")
+        if matches!(
+            std::env::var("CARGO_CFG_TARGET_ARCH").as_deref(),
+            Ok("aarch64" | "x86_64")
+        ) && std::env::var("CARGO_CFG_TARGET_POINTER_WIDTH").as_deref() == Ok("64")
             && std::env::var_os("CARGO_FEATURE_TEST_SUPPORT").is_some()
         {
             compile_linux_test_workloads();
@@ -151,6 +154,11 @@ fn compile_linux_test_workloads() {
             "tests/support/linux_native_failure_workload.c",
             "native-failure-workload",
             "NATIVE_FAILURE_WORKLOAD",
+        ),
+        (
+            "tests/support/linux_native_late_file_workload.c",
+            "native-late-file-workload",
+            "NATIVE_LATE_FILE_WORKLOAD",
         ),
     ] {
         println!("cargo:rerun-if-changed={source}");
