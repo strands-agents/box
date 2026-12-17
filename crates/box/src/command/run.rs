@@ -100,6 +100,9 @@ struct LockedRun {
     grammar_programs: std::collections::BTreeSet<String>,
     sources: Vec<AuthoritySource>,
     owned: Lock,
+    /// The cgroup `[limits]` caps the workload in, created before any secret-source program runs.
+    #[cfg(target_os = "linux")]
+    workload_cgroup: Option<crate::run::resource_limits::WorkloadCgroup>,
 }
 
 impl LockedRun {
@@ -405,7 +408,7 @@ fn write_location_disclosures(
             .collect();
         ::diagnostics::diag!(
             into output,
-            B0216,
+            B0217,
             "[locations] {name}: {}  (a name for policy rules; grants no access)",
             roots.join(", ")
         )?;
@@ -437,6 +440,34 @@ pub(crate) async fn execute(
     #[cfg(not(all(target_os = "linux", feature = "native-filesystem-policy")))]
     let (locked, secrets) = prepare(config, argv, box_id)?;
     locked.announce_credential_stores()?;
+    // Created before anything contained starts, so the agent, each tool, and each MCP server join
+    // it, and before any secret-source program runs, since it needs no secret: no vault program
+    // runs for a box whose cap the host cannot enforce. Secret-source programs do not join it;
+    // only contained launches do.
+    #[cfg(target_os = "linux")]
+    let mut locked = locked;
+    #[cfg(target_os = "linux")]
+    if let Some(limits) = locked.record.limits.resources() {
+        use crate::run::resource_limits::{Unenforceable, WorkloadCgroup, place};
+        let refusal = |reason| {
+            let keys = limits.keys();
+            match reason {
+                Unenforceable::LauncherLimit { .. } => {
+                    crate::error::Internal::LauncherLimit { keys, reason }
+                }
+                reason => crate::error::Internal::ResourceLimits { keys, reason },
+            }
+        };
+        // A login session outside the user's delegated subtree, as over SSH, can't move the
+        // workload into a cgroup below it, so the trusted process asks the user's systemd to move
+        // it first; any other launcher outside that subtree, such as a service, is refused. The
+        // workload never reaches that bus. Only a move read back from `/proc/self/cgroup` counts,
+        // and no cap is written before it is.
+        let placement = place().await.map_err(refusal)?;
+        let cgroup = WorkloadCgroup::create(limits, &placement).map_err(refusal)?;
+        ::diagnostics::diag!(B0216, "{}", cgroup.disclosure());
+        locked.workload_cgroup = Some(cgroup);
+    }
     // No collector exists yet, so a read that fails here is stated on stderr alone.
     let (fetched, secrets) =
         off_the_worker(move || secrets.fetch_telemetry(::diagnostics::stderr())).await;
@@ -503,6 +534,8 @@ async fn hosted(
         std::sync::Arc<crate::run::native_enforcement::EntryGuard>,
     >,
 ) -> Result<ExitCode, BoxError> {
+    #[cfg(target_os = "linux")]
+    let workload_cgroup = locked.workload_cgroup;
     let identity = locked.policy_identity;
     let enforcement = locked.record.enforcement;
     let opened = match locked.policy {
@@ -605,6 +638,12 @@ async fn hosted(
         stored: &locked.record,
         protected_sources: &locked.sources,
     };
+    // The cap's escape check needs the judged grants, so it follows `HostedBox::open`; it starts
+    // nothing.
+    #[cfg(target_os = "linux")]
+    if workload_cgroup.is_some() {
+        crate::run::resource_limits::refuse_escaping_grants(hosted.approved().grants())?;
+    }
     for (label, spec) in &locked.record.tool {
         let table = format!("[tool.{label}]");
         let boundary = Boundary::translate(
@@ -705,7 +744,14 @@ async fn hosted(
         },
     )
     .await?;
-    contained.wait().await
+    let outcome = contained.wait().await;
+    #[cfg(target_os = "linux")]
+    if let Some(cgroup) = workload_cgroup {
+        cgroup.report();
+        // Removing the cgroup waits for its last members to leave, which blocks.
+        let _ = tokio::task::spawn_blocking(move || drop(cgroup)).await;
+    }
+    outcome
 }
 
 /// The agent's `HOME`: its `env.HOME`, else the operator's own home.
@@ -838,6 +884,8 @@ fn prepare_contract(
         grammar_programs,
         sources: request.sources,
         owned,
+        #[cfg(target_os = "linux")]
+        workload_cgroup: None,
     };
     Ok((locked, secrets))
 }
@@ -1276,9 +1324,9 @@ mod tests {
 
         assert_eq!(
             String::from_utf8(output).expect("the disclosure is UTF-8"),
-            "strands-box: note[B0216]: [locations] home: ~  (a name for policy rules; grants no access)\n\
-             strands-box: note[B0216]: [locations] odd: /srv/\\u{1b}[2J  (a name for policy rules; grants no access)\n\
-             strands-box: note[B0216]: [locations] project: ~/src/app, /srv/shared  (a name for policy rules; grants no access)\n"
+            "strands-box: note[B0217]: [locations] home: ~  (a name for policy rules; grants no access)\n\
+             strands-box: note[B0217]: [locations] odd: /srv/\\u{1b}[2J  (a name for policy rules; grants no access)\n\
+             strands-box: note[B0217]: [locations] project: ~/src/app, /srv/shared  (a name for policy rules; grants no access)\n"
         );
     }
 

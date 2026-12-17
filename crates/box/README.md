@@ -98,6 +98,11 @@ Set either size to `0` to disable that Shell limit, or omit it to keep its defau
 `shell.max_stdin` is a positive byte count, 1048576 by default, of the standard input one command
 receives through a Shell alias; it cannot be disabled.
 Invalid or unrepresentable durations and sizes are load errors. Python retains its existing limits.
+On Linux, `[limits]` also accepts `processes`, a positive count of processes and threads;
+`memory`, a positive byte count or a string such as `"8G"`; `memory_soft`, a percent of `memory`;
+and `cpu`, a number of CPUs. Any of them puts the agent, its tools, and its MCP servers in one
+cgroup v2 with that cap, outside the trusted process; the box refuses to start when the host cannot
+enforce the cap. macOS refuses every one of these keys.
 See [execution limits](../../docs/user/config.md#limits).
 
 `[gateway]` accepts `upgrade_http`, a list of host names whose plain `http://` request to port 80
@@ -735,6 +740,21 @@ Use `ReloadRefused::is_not_running()` to distinguish that case from a rejected p
 A rule for an MCP tool can reload only after Box loads that server's tool definitions.
 Without them, even reloading the unchanged policy is refused. If policy blocks discovery,
 waiting will not help. The current policy stays in place.
+
+To check the workload caps a tool will write into `[limits]`, before it writes them:
+
+```rust,no_run
+use strands_box::{ResourceLimit, ResourceLimitRefusal};
+
+match strands_box::check_resource_limits(&[(ResourceLimit::Memory, "\"8GB\"")]) {
+    Ok(()) => {}
+    Err(ResourceLimitRefusal::Invalid(limit)) => eprintln!("must be {}", limit.requirement()),
+    Err(ResourceLimitRefusal::SoftWithoutMemory) => eprintln!("set memory too"),
+}
+```
+
+Each value is TOML text, read as `[limits]` reads its key. The check passes or refuses the same
+values on every platform; whether this host can enforce a cap is decided when the box starts.
 
 To generate policy schemas:
 

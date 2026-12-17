@@ -142,6 +142,8 @@ Each of these stops the box, almost always before the workload starts. `strands-
 | `B0120` | error | The sandbox was applied, but executing the workload's program failed, so the workload did not start. | Check that the program and its interpreter or loader are installed and readable inside the box. The text names the error. |
 | `B0121` | error | Native filesystem policy needs macOS 27 or later and a build with the macOS 27 SDK, so the box did not start. | Run on macOS 27 or later with a Box build made with its SDK, or turn native filesystem policy off. See [macOS requirements](macos-requirements.md#requirements). |
 | `B0122` | error | The box directory cannot be created, read, or used safely, or `HOME` is not set, so the box did not start. | Read the path and reason the text names. Set `HOME`, or give `box_dir` a directory you own that no other user can write. |
+| `B0123` | error | `[limits]` sets `processes`, `memory`, or `cpu`, and this host cannot give the box a cgroup with that cap, so the box did not start. | Read the reason in the text. In a login session outside a delegated subtree, as over SSH, the box asks the user's systemd to move it into one, which needs the user's service manager: log in, or run `loginctl enable-linger`. Started by a service or anything else outside one, it doesn't move: start it under `systemd-run --user --scope`. Otherwise remove the key. See [process and memory limits](config.md#process-and-memory-limits). |
+| `B0124` | error | `[limits]` sets a cap, and a cgroup between the box and `user@<uid>.service`, or one the box left when the user's systemd moved it, sets a limit that the box can't keep for its workload: the box's own cap there is larger, or the box sets none and `user@<uid>.service` doesn't delegate that controller. The box did not start. | Set the box's cap for that resource at or below the launcher's limit, have the controller delegated, or start the box in a scope that lifts that limit, such as `systemd-run --user --scope -p TasksMax=infinity`. See [process and memory limits](config.md#process-and-memory-limits). |
 
 <a id="b02"></a>
 
@@ -167,7 +169,8 @@ is what you intended.
 | `B0213` | note | The policy runs in log-only mode, so each denial is recorded and the action goes ahead. | Use log-only mode only to trial a policy where it is acceptable that the policy protects nothing. See [log-only mode](policy.md#log-only-mode). |
 | `B0214` | warning | A credsd route names no secret.type, so it signs with AWS credentials. | Set `secret.type = "aws"`, or `"token"` for a token. A later release requires the key. See [credential sources](egress.md#credential-sources). |
 | `B0215` | note | A process may register or look up these macOS Mach services, with no policy decision over their messages, and a name it registers is unavailable to host programs. | Check each name. Remove an entry from the `mach` table if the process does not register or look up that service, and keep `register` entries narrow. See [Mach services](config.md#mach-services). |
-| `B0216` | note | Policy rules name these directories as a location, which grants no access. | Check each directory. A rule on the location matches only paths reported under these roots. See [locations](config.md#locations). |
+| `B0216` | note | The box's workload runs under the process, memory, and CPU caps that `[limits]` sets. | No action. The trusted process is outside the caps. See [process and memory limits](config.md#process-and-memory-limits). |
+| `B0217` | note | Policy rules name these directories as a location, which grants no access. | Check each directory. A rule on the location matches only paths reported under these roots. See [locations](config.md#locations). |
 
 <a id="b03"></a>
 
@@ -227,8 +230,8 @@ These apply only when native filesystem policy is on. See
 
 | Code | Severity | Meaning | What to do |
 |---|---|---|---|
-| `B0801` | note | This host's kernel limits what native filesystem policy can intercept. | See [Linux ARM64](native-filesystem-policy.md#linux-arm64). |
-| `B0802` | warning | Native filesystem policy refused a request it cannot decide. | The workload received a permission error. See [Linux ARM64](native-filesystem-policy.md#linux-arm64) for the requests it refuses. |
+| `B0801` | note | This host's kernel limits what native filesystem policy can intercept. | See [Linux](native-filesystem-policy.md#linux-arm64). |
+| `B0802` | warning | Native filesystem policy refused a request it cannot decide. | The workload received a permission error. See [Linux](native-filesystem-policy.md#linux-arm64) for the requests it refuses. |
 | `B0803` | warning | A native filesystem request was denied because deciding it failed. | Read the reason in the text. See [macOS](native-filesystem-policy.md#macos). |
 | `B0804` | note | Native filesystem enforcement is ready. | No action. |
 
@@ -241,6 +244,10 @@ These apply only when native filesystem policy is on. See
 | `B1001` | warning | Part of the box's shutdown failed. | Read the part that the text names. A failed final history flush can lose pending history, as [history persistence and process crashes](policy.md#history-persistence-and-process-crashes) describes. |
 | `B1002` | warning | Box held its messages while the workload drew on the terminal, and discarded those past its limit. | Run the box with stderr sent to a file or a pipe to read every message as it is written. |
 | `B1003` | error | Native filesystem policy failed after the workload started, or did not stop cleanly, so the box stopped. | The workload ran. Read the reason in the text. See [experimental native filesystem policy](native-filesystem-policy.md). If it repeats, report it with the full stderr of the run. |
+| `B1004` | error | Linux's out-of-memory killer ended workload processes. The text says whether the workload reached its memory limit, `limits.memory` or one it carried over from its launcher, or the host or a cgroup above the box ran short of memory. | When the workload reached `limits.memory`, raise it if the work needs more memory, or find what in the workload ran away. Otherwise free memory on the host, or raise the limit of the cgroup above the box. |
+| `B1005` | warning | The workload reached its process limit, so some of its process or thread starts failed, or Box refused a tool or MCP server start. | Raise `limits.processes` if the work needs more processes, or find what in the workload kept starting them. |
+| `B1006` | warning | The workload reached `limits.cpu`, so Linux paused it for part of each period. | Raise `limits.cpu` if the work needs more CPU time, or find what in the workload is busy. |
+| `B1007` | warning | The workload passed its soft memory limit, `limits.memory_soft` of `limits.memory`, so Linux slowed it to reclaim memory before the limit. | Raise `limits.memory` or `limits.memory_soft` if the run was slow, or find what in the workload holds memory. |
 
 <a id="b11"></a>
 
