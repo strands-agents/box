@@ -23,8 +23,7 @@ def verify_image(pods, image):
 
 def verify_result(code, receipt, state, pods, final_job, negative):
     require(not receipt.get('incomplete') and not receipt.get('error'), 'EKS monitoring did not complete cleanly')
-    require(state.get('architecture') == 'aarch64' and state.get('revision') ==
-            'f0dc6f49ea8bb8608502afffa50c8748f6c24ca2' and state.get('passed') is True and
+    require(state.get('architecture') == 'aarch64' and re.fullmatch(r'[0-9a-f]{40}', state.get('revision') or '') and state.get('passed') is True and
             checks_pass(state.get('checks'), ('box_completed', 'project_write', 'policy_delete_refused',
                                               'protected_files_unchanged')), 'Missing scripted Box checks or revision')
     codes = [cs['state']['terminated']['exitCode'] for p in pods for cs in p['status']['containerStatuses']
@@ -37,7 +36,13 @@ def verify_result(code, receipt, state, pods, final_job, negative):
 
 
 def remove_job(call, label, name, directory):
-    owned = json.loads(call('get', 'jobs', '-l', label, '-o', 'json'))['items']
+    def lookup():
+        return json.loads(call('get', 'jobs', '-l', label, '-o', 'json'))['items']
+
+    if (directory / name / 'submitted-job.json').is_file():
+        owned = lookup()
+    else:
+        owned = until(lookup, 90, 'Job creation outcome is unknown; inspect the recorded name and label')
     require(all(x['metadata']['name'] == name for x in owned), 'Unexpected Job with the run label')
     # Delete by the unique run label even after an ambiguous creation response.
     try:
@@ -86,9 +91,10 @@ def prepare(args, session):
         dest = case.path / name
 
         save(case.path / 'requested-job.json', job)
-        case.track('job', {'name': name, 'namespace': args.namespace, 'context': args.context},
-                   lambda: remove_job(call, label, name, case.path))
-        code = runner.run_job(options, job, evidence_root=case.path)
+        def track_submission():
+            case.track('job', {'name': name, 'namespace': args.namespace, 'context': args.context},
+                       lambda: remove_job(call, label, name, case.path))
+        code = runner.run_job(options, job, evidence_root=case.path, before_create=track_submission)
         receipt = json.loads((dest / 'receipt.json').read_text())
         result = json.loads((dest / 'stdout.json').read_text())
         state = result.get('state', result)

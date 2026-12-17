@@ -5,7 +5,7 @@ import urllib.error
 import urllib.request
 
 from botocore.exceptions import ClientError
-from run import checks_pass, require, save, until
+from run import checks_pass, request_rejected, require, save, until
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -87,7 +87,7 @@ def prepare(args, session):
         try:
             create()
         except ClientError as error:
-            if error.response['ResponseMetadata']['HTTPStatusCode'] < 500:
+            if request_rejected(error):
                 instance['request_pending'] = False
             raise
         instance['request_pending'] = False

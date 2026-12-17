@@ -7,9 +7,9 @@ from types import SimpleNamespace
 import zipfile
 
 from botocore.exceptions import ClientError
-from run import ROOT, checks_pass, load, require, save, until
+from run import ROOT, checks_pass, load, request_rejected, require, save, until
 
-PIN = 'e4ca8b80359b2213d684de31cd6ef32e0d61478a'
+BOX_REVISION = load('shipment_prepare', ROOT / 'agentcore-runtime/prepare.py').BOX_REVISION
 FAIL_POLICY = b'''\n@id("integration_refuse_dispatch")
 forbid(principal, action == Box::Action::"http:request", resource)
 when { context.input.method == "POST" && context.input.path == "/orders/42/replacement" };
@@ -30,7 +30,7 @@ def negative_package(archive):
 
 def verify(body, negative, manifest):
     result = body['result']
-    require(body['runtime']['architecture'] == 'aarch64' and result['box']['box_revision'] == PIN and
+    require(body['runtime']['architecture'] == 'aarch64' and result['box']['box_revision'] == BOX_REVISION and
             result['box']['files']['box-core/box'] == manifest['files']['box-core/box'], 'Runtime Box identity mismatch')
     scenarios = {s['scenario']: s for s in result['scenarios']}
     require(set(scenarios) == {'shipment', 'failed', 'unrelated', 'refund-first'}, 'Missing shipment scenarios')
@@ -79,14 +79,29 @@ def package_versions(s3, bucket, key):
     return [v for page in pages for kind in ('Versions', 'DeleteMarkers') for v in page.get(kind, []) if v['Key'] == key]
 
 
-def remove_package(s3, bucket, key, case):
-    for version in package_versions(s3, bucket, key):
+def remove_package(s3, bucket, key, case, upload):
+    versions = (until(lambda: package_versions(s3, bucket, key), 90, 'Package upload outcome is unknown')
+                if upload.get('pending') else package_versions(s3, bucket, key))
+    for version in versions:
         item = dict(**bucket, Key=key, VersionId=version['VersionId'])
         require(s3.head_object(**item)['Metadata'].get('integration-run') == case.id,
                 'Refusing to delete an object version with a different owner')
         s3.delete_object(**item)
     require(not package_versions(s3, bucket, key), 'Package versions remain after deletion')
     save(case.path / 's3-cleanup.json', {'key': key, 'remaining_versions': []})
+
+
+def create_stack(cfn, stack, token, template, params):
+    try:
+        response = cfn.create_stack(
+            StackName=stack['name'], TemplateBody=json.dumps(template), Capabilities=['CAPABILITY_IAM'],
+            Parameters=[{'ParameterKey': k, 'ParameterValue': v} for k, v in params.items()],
+            Tags=[{'Key': 'BoxIntegrationRun', 'Value': token}], ClientRequestToken=token)
+    except ClientError as error:
+        if request_rejected(error):
+            stack['create_rejected'] = True
+        raise
+    stack['id'] = response['StackId']
 
 
 def remove_stack(cfn, control, iam, logs, stack, case):
@@ -98,6 +113,13 @@ def remove_stack(cfn, control, iam, logs, stack, case):
             if detail['Code'] == 'ValidationError' and 'does not exist' in detail['Message']:
                 return None
             raise
+
+    if stack.get('create_rejected'):
+        existing = lookup()
+        if existing is None:
+            save(case.path / 'stack-cleanup.json', {'stack': 'absent', 'create_rejected': True})
+            return
+        raise ValueError('CreateStack was rejected and a stack exists at that name; leaving it untouched')
 
     result = until(lookup, 90, 'Could not establish ownership or absence after the stack creation request')
     require({'Key': 'BoxIntegrationRun', 'Value': case.id} in result['Tags'], 'Stack ownership mismatch')
@@ -149,11 +171,12 @@ def remove_stack(cfn, control, iam, logs, stack, case):
 def prepare(args, session):
     example = load('runtime_example', ROOT / 'agentcore-runtime/deploy-runtime.py')
     package = example.package(args.evidence / 'package')
-    require(package['manifest']['box_revision'] == PIN, 'Prepare the pinned shipment binary bundle')
+    require(package['manifest']['box_revision'] == BOX_REVISION, 'Prepare the pinned shipment binary bundle')
     s3, cfn = session.client('s3'), session.client('cloudformation')
     control, iam, logs = session.client('bedrock-agentcore-control'), session.client('iam'), session.client('logs')
     bucket = dict(Bucket=args.bucket, ExpectedBucketOwner=args.account)
-    region = s3.get_bucket_location(**bucket)['LocationConstraint'] or 'us-east-1'
+    location = s3.get_bucket_location(**bucket)['LocationConstraint']
+    region = 'eu-west-1' if location == 'EU' else (location or 'us-east-1')
     require(region == args.region, 'The package bucket must be in the Runtime region')
     archive = args.evidence / 'package/runtime.zip'
 
@@ -165,21 +188,24 @@ def prepare(args, session):
         template = example.template()
         template['Parameters']['PackageKey']['AllowedPattern'] = 'box-shipment-example/[a-f0-9]{32}/[a-f0-9]{64}/runtime.zip'
         save(case.path / 'template.json', template)
-        save(case.path / 'artifact.json', {'sha256': digest, 'box_revision': PIN, 'negative_policy': case.negative})
+        save(case.path / 'artifact.json', {'sha256': digest, 'box_revision': BOX_REVISION, 'negative_policy': case.negative})
 
         require(not package_versions(s3, bucket, key), 'The test package key exists')
-        case.track('package', {'bucket': args.bucket, 'key': key},
-                   lambda: remove_package(s3, bucket, key, case))
-        s3.put_object(**bucket, Key=key, Body=data, IfNoneMatch='*', Metadata={'integration-run': case.id},
-                      ChecksumSHA256=base64.b64encode(hashlib.sha256(data).digest()).decode())
+        upload = {'bucket': args.bucket, 'key': key, 'pending': True}
+        case.track('package', upload, lambda: remove_package(s3, bucket, key, case, upload))
+        try:
+            s3.put_object(**bucket, Key=key, Body=data, IfNoneMatch='*', Metadata={'integration-run': case.id},
+                          ChecksumSHA256=base64.b64encode(hashlib.sha256(data).digest()).decode())
+        except ClientError as error:
+            if request_rejected(error):
+                upload['pending'] = False
+            raise
+        upload['pending'] = False
         stack = {'name': name, 'request_token': case.id}
 
         case.track('stack', stack, lambda: remove_stack(cfn, control, iam, logs, stack, case))
         params = {'RuntimeName': name, 'PackageBucket': args.bucket, 'PackageKey': key}
-        response = cfn.create_stack(StackName=name, TemplateBody=json.dumps(template), Capabilities=['CAPABILITY_IAM'],
-                    Parameters=[{'ParameterKey': k, 'ParameterValue': v} for k, v in params.items()],
-                    Tags=[{'Key': 'BoxIntegrationRun', 'Value': case.id}], ClientRequestToken=case.id)
-        stack['id'] = response['StackId']
+        create_stack(cfn, stack, case.id, template, params)
         case.flush()
         cfn.get_waiter('stack_create_complete').wait(StackName=stack['id'], WaiterConfig={'Delay': 5, 'MaxAttempts': 180})
         result = cfn.describe_stacks(StackName=stack['id'])['Stacks'][0]

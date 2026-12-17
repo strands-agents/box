@@ -48,6 +48,14 @@ def until(probe, seconds, description, interval=3):
         time.sleep(interval)
 
 
+def request_rejected(error):
+    response = error.response
+    metadata = response.get('ResponseMetadata', {})
+    return (metadata.get('RetryAttempts', 0) == 0 and metadata.get('HTTPStatusCode') in (400, 403) and
+            response['Error']['Code'] in ('AccessDenied', 'AccessDeniedException', 'ValidationError',
+                'ValidationException', 'AlreadyExistsException', 'InsufficientCapabilitiesException'))
+
+
 def checks_pass(checks, required):
     return (isinstance(checks, dict) and set(required) <= checks.keys()
             and all(value is True for value in checks.values()))

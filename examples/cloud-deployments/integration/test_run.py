@@ -148,6 +148,52 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(client.get_microvm.call_count, 2)
         self.assertEqual(json.loads((self.root / 'termination.json').read_text())['state'], 'TERMINATED')
 
+    def microvm(self):
+        account = '123456789012'
+        region = 'us-east-1'
+        arn = f'arn:aws:lambda:{region}:{account}:microvm-image:test'
+        args = SimpleNamespace(account=account, region=region, image=arn, version='1', evidence=self.root,
+                               role=f'arn:aws:iam::{account}:role/test', revision='a' * 40, binary_sha256='b' * 64)
+        client = Mock()
+        client.get_microvm_image_version.return_value = dict(imageArn=arn, imageVersion='1', baseImageArn='base',
+            baseImageVersion='2', cpuConfigurations=[{'architecture': 'ARM_64'}], resources=[],
+            additionalOsCapabilities=[], codeArtifact={}, state='SUCCESSFUL')
+        return args, client, lambda_microvm.prepare(args, Mock(client=Mock(return_value=client)))
+
+    def test_microvm_replays_a_retried_create_before_reporting_cleanup(self):
+        args, client, deploy = self.microvm()
+        rejected = ClientError({'ResponseMetadata': {'HTTPStatusCode': 403, 'RetryAttempts': 1},
+            'Error': {'Code': 'AccessDenied', 'Message': 'create failed'}}, 'RunMicrovm')
+        client.run_microvm.side_effect = [rejected, {'microvmId': 'vm'}]
+        client.get_microvm.return_value = {'state': 'TERMINATED'}
+        case = Case(self.root / 'retry', False)
+        self.assertFalse(case.execute(deploy))
+        self.assertEqual([c.kwargs['clientToken'] for c in client.run_microvm.call_args_list], [case.id, case.id])
+        client.terminate_microvm.assert_called_once_with(microvmIdentifier='vm')
+        self.assertEqual(json.loads((case.path / 'termination.json').read_text())['state'], 'TERMINATED')
+        self.assertEqual(case.record['cleanup'], 'passed')
+
+    def test_microvm_terminates_before_workload_on_binary_mismatch(self):
+        args, client, deploy = self.microvm()
+        client.run_microvm.return_value = {'microvmId': 'vm'}
+        client.get_microvm.side_effect = [{'imageArn': args.image, 'imageVersion': '1', 'endpoint': 'test.invalid'},
+                                          {'state': 'TERMINATED'}]
+        client.create_microvm_auth_token.return_value = {'authToken': {}}
+        info = {'architecture': 'aarch64', 'uid': 0, 'package': {'revision': args.revision,
+                'binary_sha256': args.binary_sha256}, 'box_sha256': 'c' * 64}
+        opener = Mock()
+        opener.open.return_value = io.BytesIO(json.dumps(info).encode())
+        case = Case(self.root / 'identity', False)
+        with patch.object(lambda_microvm.urllib.request, 'build_opener', return_value=opener):
+            self.assertFalse(case.execute(deploy))
+        self.assertIn('Deployed Box identity mismatch', case.record['error'])
+        self.assertEqual([c.args[0].get_method() for c in opener.open.call_args_list], ['GET'])
+        client.terminate_microvm.assert_called_once_with(microvmIdentifier='vm')
+
+    def test_runtime_verifier_uses_the_shipment_build_revision(self):
+        build = runner.load('test_shipment_prepare', runner.ROOT / 'agentcore-runtime/prepare.py')
+        self.assertEqual(runtime.BOX_REVISION, build.BOX_REVISION)
+
     def test_eks_context_authenticates_with_https(self):
         cluster = {'endpoint': 'https://eks.example', 'certificateAuthority': {'data': 'cert'}}
         config = {'server': 'https://localhost:8443', 'tls-server-name': 'eks.example',
@@ -165,7 +211,7 @@ class LifecycleTests(unittest.TestCase):
             eks.verify_image([pod], 'other')
 
     def test_eks_rejects_monitoring_errors_even_when_the_job_exited_42(self):
-        state = {'architecture': 'aarch64', 'passed': True, 'revision': 'f0dc6f49ea8bb8608502afffa50c8748f6c24ca2',
+        state = {'architecture': 'aarch64', 'passed': True, 'revision': 'a' * 40,
                  'checks': dict.fromkeys(('box_completed', 'project_write', 'policy_delete_refused',
                                           'protected_files_unchanged'), True)}
         pod = {'status': {'containerStatuses': [{'name': 'workload', 'state': {'terminated': {'exitCode': 42}}}]}}
@@ -175,6 +221,9 @@ class LifecycleTests(unittest.TestCase):
         for change in ({'incomplete': True}, {'error': 'lost Pod status'}):
             with self.assertRaises(ValueError):
                 verify({'passed': False, **change})
+        state['revision'] = 'unversioned'
+        with self.assertRaisesRegex(ValueError, 'revision'):
+            verify({'passed': False})
 
     def test_eks_deletes_owned_job_after_diagnostic_write_fails(self):
         call = Mock(side_effect=['{"items":[{"metadata":{"name":"job"}}]}', '', '', '{"items":[]}'])
@@ -193,9 +242,13 @@ class LifecycleTests(unittest.TestCase):
         def verify(row):
             scenarios = [row] + [{'scenario': n} for n in ('failed', 'unrelated', 'refund-first')]
             body = {'runtime': {'architecture': 'aarch64'}, 'status': 'FAIL', 'result': {'status': 'FAIL',
-                    'scenarios': scenarios, 'box': {'box_revision': runtime.PIN, **manifest}}}
+                    'scenarios': scenarios, 'box': {'box_revision': runtime.BOX_REVISION, **manifest}}}
             runtime.verify(body, True, manifest)
         verify(shipment)
+        wrong = deepcopy(shipment)
+        wrong['policy_decisions'][0]['strands.box.policy.rule'] = 'unrelated_rule'
+        with self.assertRaises(ValueError):
+            verify(wrong)
         wrong = deepcopy(shipment)
         wrong['service']['effects'].append({'kind': 'dispatch'})
         with self.assertRaises(ValueError):
@@ -210,8 +263,59 @@ class LifecycleTests(unittest.TestCase):
         s3.head_object.return_value = {'Metadata': {'integration-run': 'id'}}
         case = SimpleNamespace(id='id', path=self.root)
         with patch.object(runtime, 'package_versions', return_value=[{'VersionId': 'version'}]), self.assertRaises(ValueError):
-            runtime.remove_package(s3, {'Bucket': 'bucket'}, 'key', case)
+            runtime.remove_package(s3, {'Bucket': 'bucket'}, 'key', case, {'pending': False})
         s3.delete_object.assert_called_once_with(Bucket='bucket', Key='key', VersionId='version')
+
+    def test_ambiguous_job_and_package_creation_cannot_pass_on_empty_lists(self):
+        case = SimpleNamespace(id='id', path=self.root)
+        with patch('run.time.monotonic', side_effect=[0, 100]), self.assertRaisesRegex(TimeoutError, 'Job creation'):
+            eks.remove_job(Mock(return_value='{"items":[]}'), 'label=id', 'job', self.root)
+        with patch('run.time.monotonic', side_effect=[0, 100]), patch.object(runtime, 'package_versions', return_value=[]), self.assertRaisesRegex(TimeoutError, 'Package upload'):
+            runtime.remove_package(Mock(), {}, 'key', case, {'pending': True})
+
+    def test_runtime_identity_is_required_even_when_role_deletion_is_confirmed(self):
+        case = SimpleNamespace(id='id', path=self.root)
+        cfn, iam = Mock(), Mock()
+        iam.exceptions.NoSuchEntityException = LookupError
+        iam.get_role.side_effect = LookupError()
+        cfn.describe_stacks.side_effect = [{'Stacks': [{'Tags': [{'Key': 'BoxIntegrationRun', 'Value': 'id'}],
+                        'StackId': 'stack'}]}, {'Stacks': [{'StackStatus': 'DELETE_COMPLETE'}]}]
+        cfn.list_stack_resources.return_value = {'StackResourceSummaries': []}
+        with self.assertRaisesRegex(ValueError, 'Missing the Runtime identity'):
+            runtime.remove_stack(cfn, Mock(), iam, Mock(), {'name': 'test', 'execution_role': 'role'}, case)
+        self.assertEqual(json.loads((self.root / 'stack-cleanup.json').read_text())['role'], 'absent')
+
+    def test_stack_create_disposition_controls_the_absence_check(self):
+        missing = ClientError({'Error': {'Code': 'ValidationError', 'Message': 'Stack does not exist'}}, 'DescribeStacks')
+        for error_code, status, retries, definite in (('AccessDenied', 403, 0, True), ('ValidationError', 400, 0, True),
+                ('RequestTimeout', 400, 0, False), ('InternalFailure', 500, 0, False), ('AccessDenied', 403, 1, False)):
+            with self.subTest(error=error_code, retries=retries):
+                case = Case(self.root / (error_code + str(retries)), False)
+                stack = {'name': 'test-stack'}
+                cfn = Mock()
+                cfn.create_stack.side_effect = ClientError({'ResponseMetadata': {'HTTPStatusCode': status,
+                    'RetryAttempts': retries}, 'Error': {'Code': error_code, 'Message': 'error'}}, 'CreateStack')
+                cfn.describe_stacks.side_effect = missing
+                def deploy(c):
+                    c.track('stack', stack, lambda: runtime.remove_stack(cfn, None, None, None, stack, c))
+                    runtime.create_stack(cfn, stack, c.id, {}, {})
+                with patch('run.time.monotonic', side_effect=[0, 100]):
+                    self.assertFalse(case.execute(deploy))
+                self.assertEqual(case.record['deployment'], 'failed')
+                self.assertEqual(case.record['cleanup'], 'passed' if definite else 'failed')
+                cfn.describe_stacks.assert_called_once_with(StackName='test-stack')
+                cfn.delete_stack.assert_not_called()
+                if definite:
+                    self.assertEqual(json.loads((case.path / 'stack-cleanup.json').read_text())['stack'], 'absent')
+
+    def test_existing_stack_without_matching_ownership_is_preserved(self):
+        case = SimpleNamespace(id='id', path=self.root)
+        for rejected in (True, False):
+            cfn = Mock()
+            cfn.describe_stacks.return_value = {'Stacks': [{'Tags': [], 'StackId': 'other'}]}
+            with self.assertRaises(ValueError):
+                runtime.remove_stack(cfn, None, None, None, {'name': 'test', 'create_rejected': rejected}, case)
+            cfn.delete_stack.assert_not_called()
 
     def test_stack_cleanup_requires_both_identities_and_survives_missing_diagnostics(self):
         case = SimpleNamespace(id='id', path=self.root)
