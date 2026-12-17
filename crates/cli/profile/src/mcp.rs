@@ -1111,8 +1111,20 @@ pub(crate) fn detect(
         }
         let entry = toml::Value::Table(candidate.table.clone());
         if let Some(command) = matching_command_of(&entry)
-            && let Some(other) = commands.get(&(command, wildcard_command_of(&entry).is_some()))
+            && let Some(other) =
+                commands.get(&(command.clone(), wildcard_command_of(&entry).is_some()))
         {
+            // shared copy: another project can declare this server, so it keeps the resolved program
+            if let Some(import) = imports.get_mut(&name)
+                && let Some(fields) = import.value.as_object_mut()
+                && fields
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .is_some_and(|written| has_variable(written, import.command_syntax.as_ref()))
+                && let Some(program) = command.first()
+            {
+                fields.insert("command".into(), Value::String(program.clone()));
+            }
             servers.skipped.push(skip(format!(
                 "has the same detected command as the server {other}; calls routed to {other} \
                  use its policy and environment"
@@ -3468,6 +3480,50 @@ mod tests {
         assert!(servers.skipped[0].reason.contains("same detected command"));
         assert!(servers.skipped[1].reason.contains("overlap"));
         assert_eq!(mcp["c-separate"]["command"][0].as_str(), second.to_str());
+    }
+
+    /// A server skipped for the command of a server that runs keeps its program in the shared copy
+    /// as Box resolved it, so another project that declares it can start it from the copy.
+    #[test]
+    fn a_server_that_shares_a_command_saves_its_program_resolved() {
+        let mut host = Host::new();
+        host.program("bin/review-tool", "/bin/sh");
+        host.set = vec![("MCP_RUNNER", "review-tool")];
+        let file = host.file(
+            ".claude.json",
+            r#"{"mcpServers": {
+                    "alpha": {"command": "review-tool", "args": ["--review"]},
+                    "zulu": {"command": "${MCP_RUNNER}", "args": ["--review"], "env": {"K": "zulu-key"}}}}"#,
+        );
+        let mut user = with_roles(
+            row(&file, &["mcpServers"]),
+            &[
+                ("command", "references"),
+                ("args", "references"),
+                ("env", "references"),
+            ],
+        );
+        user.target = Some(Target {
+            path: host.home().join(".strands/box/storage/agent.json"),
+            kind: Format::Json,
+            key: vec!["mcpServers".into()],
+        });
+        let mut mcp = toml::Table::new();
+        let servers = host.detect(&[user], &mut mcp);
+        assert_eq!(mcp.keys().collect::<Vec<_>>(), ["alpha"]);
+        assert_eq!(
+            servers
+                .skipped
+                .iter()
+                .map(|skip| skip.name.as_str())
+                .collect::<Vec<_>>(),
+            ["zulu"]
+        );
+        assert!(servers.skipped[0].reason.contains("same detected command"));
+        assert_eq!(
+            servers.configs[0].servers["zulu"],
+            serde_json::json!({"command": "review-tool", "args": ["--review"]})
+        );
     }
 
     #[test]
