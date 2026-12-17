@@ -60,6 +60,39 @@ pub struct Compiled {
     /// Each entry of the operator's `PATH` that is not a full path, which `box` drops from each
     /// stdio server that inherits that `PATH`, as the end of its `dropped` line.
     pub path_dropped: Vec<String>,
+    /// The `[limits.workload]` caps that `box` leaves out of a run off Linux, where Box can't
+    /// enforce them, as the end of an `ignored` line.
+    pub limits_dropped: Option<String>,
+}
+
+/// The profile's limits as Box Core reads them, with each `[limits.workload]` cap under its Box Core
+/// key on Linux. Box Core refuses the caps on any other OS, so there they drop, and the second
+/// value names them for an `ignored` line.
+fn engine_limits(mut limits: toml::Table, linux: bool) -> (toml::Table, Option<String>) {
+    let Some(toml::Value::Table(workload)) = limits.remove("workload") else {
+        return (with_default_shell_timeout(limits), None);
+    };
+    let caps = || {
+        crate::lang::WORKLOAD_LIMITS
+            .iter()
+            .filter_map(|(key, limit)| workload.get(*key).map(|value| (*key, *limit, value)))
+    };
+    if linux {
+        for (_, limit, value) in caps() {
+            limits.insert(limit.key().into(), value.clone());
+        }
+        return (with_default_shell_timeout(limits), None);
+    }
+    let keys: Vec<String> = caps()
+        .map(|(key, _, _)| format!("workload.{key}"))
+        .collect();
+    let dropped = (!keys.is_empty()).then(|| {
+        format!(
+            "[limits] {}: only Linux caps a box's processes, memory, and CPU",
+            keys.join(", ")
+        )
+    });
+    (with_default_shell_timeout(limits), dropped)
 }
 
 /// The profile's limits with `shell.timeout = false` (no Shell timeout) when the profile leaves it out.
@@ -399,12 +432,13 @@ pub fn compile(run: &Run<'_>) -> Result<Compiled, Error> {
     if !upgrade_http.is_empty() {
         gateway.insert("upgrade_http".into(), toml::Value::Array(upgrade_http));
     }
+    let (limits, limits_dropped) = engine_limits(profile.limits, cfg!(target_os = "linux"));
     let config = EngineConfig {
         name: &run.instance.name,
         box_dir: utf8(&run.instance.box_directory)?,
         policy: "policy.dw",
         file_attributes: profile.file_attributes.unwrap_or(!run.root),
-        limits: with_default_shell_timeout(profile.limits),
+        limits,
         agent: profile.agent,
         tool: profile.tool,
         egress,
@@ -454,6 +488,7 @@ pub fn compile(run: &Run<'_>) -> Result<Compiled, Error> {
         storage: profile.storage.clone(),
         unstarted,
         path_dropped,
+        limits_dropped,
     })
 }
 
@@ -1852,6 +1887,36 @@ fn installation_sources(profile: &Resolved) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workload_caps_become_box_core_keys_on_linux_and_an_ignored_line_elsewhere() {
+        let limits: toml::Table = "workload.processes = 64\nworkload.memory-soft = \"50%\"\n\
+                                   workload.memory = \"1G\"\n"
+            .parse()
+            .expect("TOML");
+        let (linux, dropped) = engine_limits(limits.clone(), true);
+        assert_eq!(
+            linux,
+            "processes = 64\nmemory = \"1G\"\nmemory_soft = \"50%\"\nshell.timeout = false\n"
+                .parse::<toml::Table>()
+                .expect("TOML")
+        );
+        assert_eq!(dropped, None);
+        let (macos, dropped) = engine_limits(limits, false);
+        assert_eq!(
+            macos,
+            "shell.timeout = false\n"
+                .parse::<toml::Table>()
+                .expect("TOML")
+        );
+        assert_eq!(
+            dropped.as_deref(),
+            Some(
+                "[limits] workload.processes, workload.memory, workload.memory-soft: only Linux \
+                 caps a box's processes, memory, and CPU"
+            )
+        );
+    }
 
     #[test]
     fn a_source_interpreter_through_env_is_found_on_box_cores_search_path() {

@@ -204,8 +204,9 @@ reaches them all. The caller supplies the absolute `box_dir`, and the `run` proc
 exclusive lock on `private/.lock` inside it for its whole life. The caller ends the process to stop
 a box and removes the directory to delete one, so Box needs no lifecycle verbs.
 
-Two residual risks remain. On both platforms, killing the trusted process leaves the contained
-workload without a parent because Box does not set `PR_SET_PDEATHSIG`. The deny floor also covers
+Two residual risks remain. On macOS, killing the trusted process leaves the contained workload
+without a parent, because macOS has no `PR_SET_PDEATHSIG`; on Linux, Box sets it on each contained
+launch, so the kernel ends that launch's tree with the trusted process. The deny floor also covers
 only this box's directory. A `permit fs:read` can therefore reach a sibling box's stored policy when
 both directories sit under one parent.
 
@@ -1491,7 +1492,76 @@ Every descendant of a process with a successfully applied sandbox inherits at le
 restrictions. Replacing the program preserves them. No call elevates a child. A process that needs
 different reach needs a different configuration and a fresh contained process, and applying twice
 widens nothing. Process creation is granted with no limit, so the sandbox does not bound fork bombs,
-disk fill, or CPU consumption.
+disk fill, or CPU consumption. On Linux, `[limits]` can cap processes and memory; see [one cgroup caps
+the box's whole workload](#one-cgroup-caps-the-whole-workload).
+
+<a id="one-cgroup-caps-the-whole-workload"></a>
+### One cgroup caps the box's whole workload, and a cap the host cannot enforce refuses the run
+
+On Linux, `[limits]` `processes`, `memory`, and `cpu` put the agent, every tool, and every local MCP server
+in one cgroup v2, outside the trusted process. A cap the host cannot enforce refuses the run, as a
+failed apply does, because an operator who wrote a cap relies on it. With none of `processes`,
+`memory`, and `cpu`, Box creates no cgroup. macOS has no per-tree cap, so it refuses all three.
+
+`memory` sets only `memory.max`; the soft limit, `memory.high`, stays `max` unless `memory_soft`
+asks for one. systemd's `MemoryMax=` and Docker's `--memory` don't set a soft limit either, and
+Kubernetes [dropped its 0.9 default](https://github.com/kubernetes/enhancements/blob/master/keps/sig-node/2570-memory-qos/README.md)
+for the same reason: a 90% default would throttle a box with `memory = "8G"` at 7.2G, which the
+operator never asked for.
+
+**Rejected.** A cgroup for each sandbox: no measured case shows one sandbox starving another, and
+it adds a cgroup to every tool launch. Running without the cap and saying so: the operator's ceiling
+would silently not exist.
+
+Box creates the cgroup directly under the `user@<uid>.service` cgroup that systemd delegates to the
+user, and it requires its own process to sit below that cgroup. A box started outside it in one of
+its user's login sessions (`user-<uid>.slice/session-<id>.scope`), as over SSH, asks the user's
+systemd once, before anything contained starts, to move its
+trusted process into a delegated transient scope (`StartTransientUnit`, `PIDs` the trusted process,
+`Delegate=yes`), then reads `/proc/self/cgroup` back and writes no cap until it confirms the move.
+It finds the bus at `/run/user/<uid>/bus` from its own user id, never from an inherited variable, so
+whoever starts the box can't point it at another bus. With no user bus, a refused call, a failed
+job, or a placement it can't confirm, it refuses with B0123, which says a user manager is needed.
+
+Box moves only out of a login session. Started anywhere else outside `user@<uid>.service`, such as
+a system service or a CI runner, it refuses with B0123 and names `systemd-run --user --scope`. A
+service's cgroup can carry `IPAddressDeny=`, `DeviceAllow=`, `io.max`, and other controls. Moving
+would take the trusted process, egress gateway included, out of them, so a resource key would widen
+what the box can reach. A session carries none unless an administrator adds them, and controls on
+`user-<uid>.slice` still bound the moved box. The rule names the launchers it moves from, so one it
+doesn't name refuses with the fix instead of moving.
+
+**Rejected.** Leaving the move to the operator, with `systemd-run --user --scope` in front of every
+SSH start: the plain command refused, and the fix lived in the docs, not in Box. Moving out of any
+cgroup the user doesn't own, as rootless Podman does: Podman runs no egress gateway for an untrusted
+workload, and a box moved out of a service with `IPAddressDeny=any` connected where the service
+couldn't. Moving unless the launcher sets network or device controls: those are BPF programs and
+unit properties that Box can't list reliably without privilege, so a control the list missed would
+pass without a word. Moving
+itself without systemd: the move needs write access to a root-owned common ancestor, which the user
+does not have. Re-running itself under `systemd-run`: a second process start, and a dependency on a
+program on `PATH`, for what one D-Bus call does.
+
+**Rejected.** A leaf inside a cgroup that systemd marks as delegated to Box itself, as
+[systemd's delegation rules](https://systemd.io/CGROUP_DELEGATION/) prefer. Released systemd, v252
+through v262, writes the `user.delegate` and `trusted.delegate` marks only from the system manager,
+so a user scope started with `-p Delegate=yes` carries no mark that Box can check. Trusting an
+unmarked scope would let systemd later drop the caps without a word, which breaks refusing a cap the
+host can't enforce. A system service with `Delegate=yes` does carry the mark, but Box looks only for
+a `user@<uid>.service` ancestor, so it refuses that service too. A path that reads the mark can
+follow once a released systemd marks a user manager's delegations, so one rule covers both.
+
+**Cost.** A box with a cap needs the user's service manager: an SSH login starts one. A box with a
+cap started from a system service needs `systemd-run --user --scope` in front of it, and a user
+manager, which runs there only while the user lingers. Box adds a D-Bus
+client (zbus), run once in the trusted process. The leaf sits beside the user manager's own children, so a user
+manager that later turns off a controller would drop the cap; Box checks the controllers at startup
+only. The caps don't bound Strands Shell or Monty, which run in the
+trusted process. A moved box leaves its launcher's cgroup for good, as rootless Podman does when it
+moves itself into `podman-<pid>.scope`: that cgroup's limits no longer bound the trusted process, its
+other controls no longer apply, and a moved box can outlive the session.
+Box keeps one check Podman doesn't: the workload's caps are compared with the limits it leaves, so
+the workload never runs looser than where it started, and a larger cap refuses with `B0124`.
 
 <a id="one-private-backend-enforces-the-whole-configuration"></a>
 ### One private backend enforces the whole configuration

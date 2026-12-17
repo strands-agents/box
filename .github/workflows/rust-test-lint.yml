@@ -197,6 +197,32 @@ jobs:
           python3 scripts/check-linux-test-output.py linux-workspace-tests.log | tee -a "$GITHUB_STEP_SUMMARY"
           exit "$test_status"
 
+      - name: Run the cgroup placement tests from a login session and from a service
+        # A capped box moves itself out of a login session and refuses from a service, and the
+        # runner's own cgroup is only one of them. systemd-run starts the test binary in each: with
+        # PAMName=login, logind opens a real session; without it, a system service. Neither may skip.
+        shell: bash
+        if: runner.os == 'Linux' && matrix.part == 'box' && inputs.filter == ''
+        run: |
+          set -euo pipefail
+          bin=$(find target/debug/deps -maxdepth 1 -type f -executable -name 'box_resource_limits-*' -printf '%T@ %p\n' | sort -n | tail -1 | cut -d' ' -f2)
+          as_runner() {
+            sudo systemd-run --uid="$(id -u)" --gid="$(id -g)" --wait --pipe --collect --quiet \
+              --working-directory="$PWD" -E PATH="$PATH" -E HOME="$HOME" "$@"
+          }
+          as_runner -p PAMName=login "$bin" --exact --nocapture --test-threads=1 \
+            a_box_outside_a_delegated_cgroup_asks_its_users_systemd_for_a_scope \
+            an_unenforceable_limit_refuses_to_start_and_names_the_fix \
+            the_workload_cannot_reach_the_user_bus 2>&1 | tee placement-session.log
+          as_runner "$bin" --exact --nocapture --test-threads=1 \
+            a_box_a_service_starts_refuses_rather_than_leave_the_services_cgroup 2>&1 | tee placement-service.log
+          if grep -n 'skipping' placement-session.log placement-service.log; then
+            echo "A cgroup placement test skipped where it must run." >&2
+            exit 1
+          fi
+          grep -q 'test result: ok. 3 passed' placement-session.log
+          grep -q 'test result: ok. 1 passed' placement-service.log
+
       - name: Test Linux native filesystem forwarding
         if: ${{ !cancelled() && runner.os == 'Linux' && matrix.part == 'others' && inputs.filter == '' }}
         shell: bash

@@ -836,6 +836,74 @@ a harness does need part of that wider reach to start, moving it to the agent ne
 entry: what the harness needs, what else the grant allows, and which tests pin the rest of the
 boundary.
 
+<a id="process-and-memory-limits"></a>
+## Process and memory limits on Linux
+
+`[limits]` `processes`, `memory`, and `cpu` cap how much the box's workload uses, where every other part of
+containment limits what it reaches. Box creates one cgroup v2 for the box before anything contained
+starts, and every contained launch joins it: the agent, each tool, and each local MCP server. The
+trampoline's launch joins in the child, before `exec`, so the program's first instruction already
+runs inside the cap. Linux checks `pids.max` when a process is created, not when one moves in, so
+the child then reads `pids.current`, which counts it, and fails the spawn with `EAGAIN` when that is
+above `pids.max`. Of launches that race for the last free slot, at most one sees a count within
+the cap, and all of them can be refused. A refused child stays a member until it exits, so the cgroup can hold one process over its cap
+for each launch being refused; the workload's own starts meet the kernel's check. Creating the child
+directly in the cgroup, with `clone3` and `CLONE_INTO_CGROUP`, would close that window, at the cost
+of a launcher Box writes itself instead of the standard library's. Descendants land in the same cgroup, and the workload can't move itself out
+through the kernel or a service manager: in a box with a cap, Box refuses a `write` grant on
+`/sys/fs/cgroup`, and any grant on the user's runtime directory `/run/user/<uid>`, where the user's
+service manager and the sockets it starts programs behind live, which would start a process outside
+the box's cgroup. For a box run as root it also refuses the system manager's sockets. A read-only
+grant is enough to connect to a socket, so these refusals cover every grant except a deny and the
+directory's own entry. A sandbox can't mount a cgroup file system. A grant on another daemon's socket,
+such as Docker's, is outside this check: that daemon starts what it is asked to outside the cap.
+
+| Kernel setting | Set from | What it does |
+|---|---|---|
+| `pids.max` | `processes` | At the cap, the next process or thread start fails, and Box refuses a launch. Nothing is killed. |
+| `memory.max` | `memory` | At the cap, the kernel ends the workload. |
+| `memory.swap.max = 0` | Box | The workload can't pass the cap through swap. |
+| `memory.oom.group = 1` | Box | The kernel ends the whole workload together, not one process it picks. |
+| `memory.high` | `memory_soft` of `memory`; `max` when unset or `"100%"` | Above it, the kernel slows the workload to reclaim memory before the cap. |
+| `cpu.max` | `cpu` | The workload's processes together get that much CPU time per 100 ms period; at the cap they pause. |
+
+The trusted process stays outside the cgroup, so a workload at its cap can't stop the process that
+decides policy and reports what happened. After the workload ends, Box reads the cgroup's events and
+says which cap it reached, then removes the cgroup. The trusted process holds Strands Shell and
+Monty, so these caps don't bound them. See [Strands Shell and Monty](#strands-shell-and-monty).
+
+Box creates the cgroup as `strands-box-<pid>` directly under the `user@<uid>.service` cgroup that
+systemd delegates to the user, and it requires its own process to sit below that cgroup. Writing a
+process into a cgroup needs write access to the common ancestor of where it is and where it goes,
+so a session outside the delegated subtree can't use it itself. An SSH login starts the box in a
+login session there, so before anything contained starts, the trusted process asks the user's systemd, once,
+over the user bus at `/run/user/<uid>/bus`, to move it into a delegated transient scope, and it
+writes no cap until it reads that placement back from `/proc/self/cgroup`. It derives the bus path
+from its own user id, never from an inherited variable. The workload never reaches that bus: with a
+cap set, the box refuses a grant on `/run/user/<uid>` (B0102), and the composed environment names no
+bus. Box moves only out of a login session: started anywhere else outside the delegated subtree,
+such as from a system service, whose network, device, and I/O controls a moved box would leave, it
+refuses and names `systemd-run --user --scope`. When a cap is set and none of this holds, including a host with no user manager to ask, the box
+refuses to start, because a cap the operator wrote and the host silently dropped would protect
+nothing. A container usually mounts the cgroup file system read-only and refuses too; its platform
+caps it instead.
+
+Because the leaf sits directly under `user@<uid>.service`, the workload leaves every cgroup between
+the box's own process and that service, and, for a box the user's systemd moved, the cgroups it
+started in. The scope systemd started for it holds only the trusted process, so its limits, which
+are systemd's defaults for a new unit, don't count. A limit set there, such as a launcher scope's `MemoryMax=` or
+`TasksMax=`, would stop counting the workload. So for each of `memory.max`, `memory.high`,
+`memory.swap.max`, `pids.max`, and `cpu.max` that one of those cgroups sets, the box either keeps
+the limit or refuses to start, and the startup note names it. When the box's own cap is at or below
+the launcher's, the workload is bounded by its own cap, and no longer shares one budget with the
+launcher's other processes. When the box sets no cap for that resource, the leaf carries the
+tightest launcher value over as is. When the box's cap is larger, or the leaf can't carry the value
+over because `user@<uid>.service` doesn't delegate the controller, the box refuses with B0124.
+systemd gives every scope a default `TasksMax`, so carrying the process limit over is the common
+case for a box that caps only memory or CPU. Limits on `user@<uid>.service` and above still bound the leaf.
+
+macOS can't cap a whole process tree, so it refuses all three keys.
+
 ## What's outside operating system enforcement
 
 ### Strands Shell and Monty
@@ -871,7 +939,7 @@ is outside Box's reach, so decide whether to trust it with what that call expose
 ## Residual risk
 
 A box limits process access but cannot remove every risk. Allowed writes change real files. Box sets
-no resource limits. Tools and local MCP servers have additional access that produces no policy
+no resource limits unless `[limits]` sets `processes`, `memory`, or `cpu`, and then only on Linux. Tools and local MCP servers have additional access that produces no policy
 decisions. [Limits of Box's protection](limitations.md) lists each risk and the decision that
 accepts it.
 
