@@ -22,7 +22,7 @@ of a pack is in a table, and the file starts with `[pack]`.
 | `[storage]`, `[[storage.files]]` | Every pack. In a tool pack, the tool's own storage. | The agent's [storage](#storage), or a [tool's](#give-a-tool-its-own-storage). |
 | `[[storage.hooks]]` | Agent and support packs. | Your hooks, [imported](#import-hooks-storagehooks) into a copy in storage. |
 | `[[mcp-servers]]` | Agent and support packs. | The files on your machine that hold the agent's [MCP servers](#mcp-servers-in-a-pack). |
-| `[mcp.<name>]` | Agent and support packs. | Only `filesystem` and `network` grants for one of your servers. See [MCP servers](profiles-reference.md#mcp-servers). |
+| `[mcp.<name>]` | Agent and support packs. | Only `filesystem`, `network`, and `mach` grants for one of your servers. See [MCP servers](profiles-reference.md#mcp-servers). |
 | `[agent]` | Support packs. | Agent settings, as in [The `[agent]` table](profiles-reference.md#the-agent-table). |
 | `[tool.<name>]` | Agent and support packs. | A [tool table](profiles-reference.md#a-tool-table-in-the-full-form), or additions to a tool. |
 | `[egress.<name>]`, `[telemetry]` | Agent and support packs. | [Routes](profiles-reference.md#routes-and-other-hosts) and telemetry, with [placeholders](profiles-reference.md#placeholders) where a value depends on your machine. |

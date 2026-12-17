@@ -50,17 +50,15 @@ when temporal {{
 }
 
 /// Each probe: its label, the event kind it watches, the attribute it reads, the spelling it
-/// names, and the port that carries it. Both outcome legs are probed on both attributes, because
+/// names, and the port that carries it. The outcome leg is probed on both attributes, because
 /// a rule on one family must not see only the request leg. `mapped-response` names the one value a
 /// synthesised IPv6 form would take, so it stays permitted only while nothing synthesises one.
-fn probes() -> [(&'static str, &'static str, &'static str, &'static str, u16); 7] {
+fn probes() -> [(&'static str, &'static str, &'static str, &'static str, u16); 5] {
     [
         ("request-ip4", "request", "ip4", ADDRESS, 9001),
         ("request-ip6", "request", "ip6", WIRE, 9002),
         ("response-ip4", "response", "ip4", ADDRESS, 9003),
         ("response-ip6", "response", "ip6", WIRE, 9004),
-        ("error-ip4", "error", "ip4", ADDRESS, 9005),
-        ("error-ip6", "error", "ip6", WIRE, 9006),
         ("mapped-response", "response", "ip6", MAPPED, 9007),
     ]
 }
@@ -164,22 +162,23 @@ fn a_connect_that_opened_records_both_address_attributes() {
     );
 }
 
-/// The error leg carries both attributes too, so a failed connect is not a blind spot.
+/// A connect that did not open carries both attributes too, so a failed connect is not a blind
+/// spot.
 #[test]
-fn a_connect_that_did_not_open_records_both_address_attributes_on_its_error_leg() {
+fn a_connect_that_did_not_open_records_both_address_attributes() {
     let policy = probed_policy();
 
-    assert!(probe(&policy, port_of("error-ip4")));
-    assert!(probe(&policy, port_of("error-ip6")));
+    assert!(probe(&policy, port_of("response-ip4")));
+    assert!(probe(&policy, port_of("response-ip6")));
     let request_id = admit(&policy, wire());
     record(&policy, &request_id, wire(), false);
     assert!(
-        !probe(&policy, port_of("error-ip4")),
-        "a rule keyed on `input.ip4` must see the carried address the error leg records"
+        !probe(&policy, port_of("response-ip4")),
+        "a rule keyed on `input.ip4` must see the carried address a failed connect records"
     );
     assert!(
-        !probe(&policy, port_of("error-ip6")),
-        "a rule keyed on `input.ip6` must see the wire form the error leg records"
+        !probe(&policy, port_of("response-ip6")),
+        "a rule keyed on `input.ip6` must see the wire form a failed connect records"
     );
 }
 

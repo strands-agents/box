@@ -16,7 +16,7 @@ use crate::record::layout::BoxRoot;
 use crate::run::commands::ConfiguredCommands;
 use crate::run::contain::boundary::{
     Boundary, EgressMode, Launch, RuntimeReach, ShebangInterpreters, Site,
-    file_watching_disclosure, incoming_mounts_disclosure,
+    file_watching_disclosure, incoming_mounts_disclosure, mach_disclosure,
 };
 use crate::run::contain::supervise::Contained;
 use crate::run::hosted::HostedBox;
@@ -93,11 +93,14 @@ struct LockedRun {
     /// This box's one policy engine, or what `hosted` opens it from.
     policy: PolicyOpening,
     /// What the control-plane records of `policy` name.
-    policy_subject: String,
+    policy_identity: telemetry::PolicyIdentity,
     /// The program each tool grammar of the record decides, including a left-out tool's.
     grammar_programs: std::collections::BTreeSet<String>,
     sources: Vec<AuthoritySource>,
     owned: Lock,
+    /// The cgroup `[limits]` caps the workload in, created before any secret-source program runs.
+    #[cfg(target_os = "linux")]
+    workload_cgroup: Option<crate::run::resource_limits::WorkloadCgroup>,
 }
 
 impl LockedRun {
@@ -410,6 +413,34 @@ pub(crate) async fn execute(
     #[cfg(not(all(target_os = "linux", feature = "native-filesystem-policy")))]
     let (locked, secrets) = prepare(config, argv, box_id)?;
     locked.announce_credential_stores()?;
+    // Created before anything contained starts, so the agent, each tool, and each MCP server join
+    // it, and before any secret-source program runs, since it needs no secret: no vault program
+    // runs for a box whose cap the host cannot enforce. Secret-source programs do not join it;
+    // only contained launches do.
+    #[cfg(target_os = "linux")]
+    let mut locked = locked;
+    #[cfg(target_os = "linux")]
+    if let Some(limits) = locked.record.limits.resources() {
+        use crate::run::resource_limits::{Unenforceable, WorkloadCgroup, place};
+        let refusal = |reason| {
+            let keys = limits.keys();
+            match reason {
+                Unenforceable::LauncherLimit { .. } => {
+                    crate::error::Internal::LauncherLimit { keys, reason }
+                }
+                reason => crate::error::Internal::ResourceLimits { keys, reason },
+            }
+        };
+        // A login session outside the user's delegated subtree, as over SSH, can't move the
+        // workload into a cgroup below it, so the trusted process asks the user's systemd to move
+        // it first; any other launcher outside that subtree, such as a service, is refused. The
+        // workload never reaches that bus. Only a move read back from `/proc/self/cgroup` counts,
+        // and no cap is written before it is.
+        let placement = place().await.map_err(refusal)?;
+        let cgroup = WorkloadCgroup::create(limits, &placement).map_err(refusal)?;
+        ::diagnostics::diag!(B0216, "{}", cgroup.disclosure());
+        locked.workload_cgroup = Some(cgroup);
+    }
     // No collector exists yet, so a read that fails here is stated on stderr alone.
     let (fetched, secrets) =
         off_the_worker(move || secrets.fetch_telemetry(::diagnostics::stderr())).await;
@@ -476,7 +507,9 @@ async fn hosted(
         std::sync::Arc<crate::run::native_enforcement::EntryGuard>,
     >,
 ) -> Result<ExitCode, BoxError> {
-    let subject = locked.policy_subject;
+    #[cfg(target_os = "linux")]
+    let workload_cgroup = locked.workload_cgroup;
+    let identity = locked.policy_identity;
     let enforcement = locked.record.enforcement;
     let opened = match locked.policy {
         PolicyOpening::Opened(outcome) => *outcome,
@@ -487,21 +520,11 @@ async fn hosted(
             for warning in engine.warnings() {
                 ::diagnostics::diag!({ warning.code() }, "{warning}");
             }
-            collector.control(
-                telemetry::ControlRecord::completed(
-                    telemetry::ControlOperation::PolicyInstalled,
-                    &subject,
-                )
-                .enforcing(enforcement.as_str()),
-            );
+            collector.control(identity.installed(enforcement.as_str()));
             engine
         }
         Err(refusal) => {
-            collector.control(telemetry::ControlRecord::refused(
-                telemetry::ControlOperation::PolicyRefused,
-                &subject,
-                &refusal.to_string(),
-            ));
+            collector.control(identity.refused(&refusal.to_string()));
             return Err(refusal);
         }
     };
@@ -588,6 +611,12 @@ async fn hosted(
         stored: &locked.record,
         protected_sources: &locked.sources,
     };
+    // The cap's escape check needs the judged grants, so it follows `HostedBox::open`; it starts
+    // nothing.
+    #[cfg(target_os = "linux")]
+    if workload_cgroup.is_some() {
+        crate::run::resource_limits::refuse_escaping_grants(hosted.approved().grants())?;
+    }
     for (label, spec) in &locked.record.tool {
         let table = format!("[tool.{label}]");
         let boundary = Boundary::translate(
@@ -632,6 +661,11 @@ async fn hosted(
         }
         if cfg!(target_os = "macos") && contained.spec.file_watching {
             ::diagnostics::diag!(B0206, "{}", file_watching_disclosure(&table));
+        }
+        if cfg!(target_os = "macos")
+            && let Some(text) = mach_disclosure(&table, &contained.spec.mach)
+        {
+            ::diagnostics::diag!(B0215, "{text}");
         }
     }
     let boundary = Boundary::translate(
@@ -681,7 +715,14 @@ async fn hosted(
         },
     )
     .await?;
-    contained.wait().await
+    let outcome = contained.wait().await;
+    #[cfg(target_os = "linux")]
+    if let Some(cgroup) = workload_cgroup {
+        cgroup.report();
+        // Removing the cgroup waits for its last members to leave, which blocks.
+        let _ = tokio::task::spawn_blocking(move || drop(cgroup)).await;
+    }
+    outcome
 }
 
 /// The agent's `HOME`: its `env.HOME`, else the operator's own home.
@@ -770,7 +811,7 @@ fn prepare_contract(
     // first run.
     let operator = crate::record::config::policy_operator()?;
     let sources: Vec<Policy> = request.policy.iter().cloned().collect();
-    let policy_subject = telemetry::policy_subject(&sources);
+    let policy_identity = telemetry::PolicyIdentity::of(&sources);
     let inputs = PolicyInputs {
         operator,
         sources,
@@ -809,10 +850,12 @@ fn prepare_contract(
         workspace,
         trailing: trailing_arguments(argv)?,
         policy,
-        policy_subject,
+        policy_identity,
         grammar_programs,
         sources: request.sources,
         owned,
+        #[cfg(target_os = "linux")]
+        workload_cgroup: None,
     };
     Ok((locked, secrets))
 }
@@ -874,6 +917,7 @@ mod tests {
     fn spec(command: &str, read: &[&str], write: &[&str]) -> ProcessSpec {
         ProcessSpec {
             file_watching: false,
+            mach: Default::default(),
             native_filesystem_policy: None,
             command: vec![command.to_string()],
             workspace: None,
@@ -1167,7 +1211,7 @@ mod tests {
                 crate::record::config::secret_source::tests::entries(&program.table("op", &link));
             record
         };
-        let check = |record: &Record| SecretSources::check_for_tests(record, std::io::sink());
+        let check = |record: &Record| SecretSources::check(record, &[], std::io::sink());
 
         let (SettledTools { record, left_out }, _) =
             settle_tools(&stored(&absent, &[folder_of_the_source]), check)

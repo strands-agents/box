@@ -96,8 +96,8 @@ these rules still hold only for the shell and Python:
 
 Box's experimental native filesystem policy lets your policy decide the file operations that the
 agent, its tools, and its local MCP servers make directly. Your file rules then hold for all of
-them, and each of their reads goes into the run history. Released ARM64 packages include this
-support. Your profile still has to enable it. See
+them, and each of their reads goes into the run history. The default macOS and Linux packages
+include this support. Your profile still has to enable it. See
 [Experimental native filesystem policy](profiles-reference.md#experimental-native-filesystem-policy)
 for the platform requirements and limitations.
 

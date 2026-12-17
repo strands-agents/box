@@ -1,4 +1,4 @@
-//! Plugins compiled into `box.toml`: the secret source, its program, and the feature switch.
+//! Plugins compiled into `box.toml`: the secret source and its program.
 
 use super::*;
 use crate::fixtures::binary;
@@ -198,16 +198,12 @@ fn a_plugin_writes_its_secret_source_into_box_toml_with_its_program() {
         pass-env = ["AWS_PROFILE", "AWS_REGION"]
         pass-secret-env = ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"]
         deny = ["~/.aws"]
-
-        [experimental-features]
-        secret-sources = true
         "#,
         bin = host.bin.display(),
     ))
     .expect("TOML");
     for at in [
         &["secret-source"][..],
-        &["experimental-features", "secret-sources"],
         &["egress", "github", "secret"],
         &["telemetry", "otlp", "secret"],
     ] {
@@ -238,14 +234,7 @@ fn a_plugin_writes_its_secret_source_into_box_toml_with_its_program() {
         file.as_table().expect("a table").keys().cloned().collect()
     };
     for key in keys(&written).iter().chain(&keys(&plain)) {
-        if [
-            "secret-source",
-            "experimental-features",
-            "egress",
-            "telemetry",
-        ]
-        .contains(&key.as_str())
-        {
+        if ["secret-source", "egress", "telemetry"].contains(&key.as_str()) {
             continue;
         }
         assert_eq!(
@@ -254,18 +243,14 @@ fn a_plugin_writes_its_secret_source_into_box_toml_with_its_program() {
             "`{key}`: a plugin adds nothing to it"
         );
     }
-    let mut features = written["experimental-features"]
-        .as_table()
-        .cloned()
-        .expect("the features");
-    features.remove("secret-sources");
     assert_eq!(
-        Some(features).filter(|features| !features.is_empty()),
-        plain
-            .get("experimental-features")
-            .and_then(toml::Value::as_table)
-            .cloned(),
-        "a plugin adds only `secret-sources` to the features"
+        written.get("experimental-features"),
+        plain.get("experimental-features"),
+        "a plugin adds no experimental feature"
+    );
+    assert!(
+        !written.to_string().contains("secret-sources"),
+        "the compiled box.toml names no `secret-sources` switch"
     );
     let routed = BOTH
         .replace(
@@ -500,7 +485,7 @@ fn an_input_in_a_later_argument_of_a_source_needs_a_bound() {
 }
 
 #[test]
-fn a_profiles_own_secret_source_turns_the_feature_on() {
+fn a_profiles_own_secret_source_reaches_box_toml_with_no_feature_switch() {
     let scene = Scene::new();
     let compiled = scene
         .compile(
@@ -513,19 +498,19 @@ fn a_profiles_own_secret_source_turns_the_feature_on() {
         .expect("a compile");
     let file = table(&compiled);
     assert_eq!(
-        (&file["secret-source"], &file["experimental-features"]),
+        (&file["secret-source"], file.get("experimental-features")),
         (
             &toml::from_str::<toml::Value>(
                 "[vault]\ncommand = [\"/usr/local/bin/vault\", \"kv\", \"get\", \"{ref}\"]"
             )
             .expect("TOML"),
-            &toml::from_str::<toml::Value>("secret-sources = true").expect("TOML"),
+            None,
         )
     );
 }
 
 #[test]
-fn a_secret_env_turns_the_feature_on_without_a_secret_source() {
+fn a_secret_env_writes_no_feature_switch_and_no_secret_source() {
     let scene = Scene::new();
     let switch = |extra: &str| {
         let compiled = scene
@@ -537,7 +522,6 @@ fn a_secret_env_turns_the_feature_on_without_a_secret_source() {
             file.get("secret-source").is_some(),
         )
     };
-    let on = Some(toml::from_str::<toml::Value>("secret-sources = true").expect("TOML"));
     assert_eq!(
         [
             switch(
@@ -553,8 +537,71 @@ fn a_secret_env_turns_the_feature_on_without_a_secret_source() {
                  secret.ref = \"env://MODEL_KEY\""
             ),
         ],
-        [(on.clone(), false), (on, false), (None, false)]
+        [(None, false), (None, false), (None, false)]
     );
+}
+
+/// **Box Core loads the compiled `box.toml` of each profile with a secret source or a
+/// `secret.env` key**, which holds no feature switch.
+#[test]
+fn the_pinned_box_core_accepts_a_secret_source_and_a_secret_env_with_no_feature_switch() {
+    let (scene, mut host) = plugins_scene();
+    let (_, plugins) = scene
+        .compile_using(&profile(BOTH), &mut host, "/usr/bin:/bin")
+        .expect("a compile with both plugins");
+    let own_source = scene
+        .compile(
+            &profile(&format!(
+                "{MINIMAL}\n[secret-source.vault]\nprotocol = \"box.secret-source.v1\"\n\
+                 command = [\"/usr/local/bin/vault\", \"kv\", \"get\", \"{{ref}}\"]\n\
+                 [egress.model]\ndestinations = [\"model.example.com\"]\n\
+                 secret.ref = \"vault://team/model\"\nsecret.env = \"MODEL_KEY\"\n"
+            )),
+            None,
+        )
+        .expect("a compile with a source of the profile");
+    let route = scene
+        .compile(
+            &profile(&format!(
+                "{MINIMAL}\n[egress.model]\ndestinations = [\"model.example.com\"]\n\
+                 secret.ref = \"env://MODEL_KEY\"\nsecret.env = \"MODEL_KEY\"\n"
+            )),
+            None,
+        )
+        .expect("a compile with a route `secret.env`");
+    let server = scene
+        .compile(
+            &profile(&format!(
+                "{MINIMAL}\n[mcp.docs]\ntype = \"http\"\ndestinations = [\"docs.example.com\"]\n\
+                 secret.ref = \"env://DOCS_KEY\"\nsecret.env = \"DOCS_KEY\"\n"
+            )),
+            None,
+        )
+        .expect("a compile with an MCP `secret.env`");
+    for (case, compiled) in [
+        ("both plugins", plugins),
+        ("a source of the profile", own_source),
+        ("a route `secret.env`", route),
+        ("an MCP `secret.env`", server),
+    ] {
+        assert!(
+            !compiled.box_toml.contains("experimental-features"),
+            "{case}: box.toml holds no feature switch:\n{}",
+            compiled.box_toml
+        );
+        let instance = scene.instance();
+        std::fs::create_dir_all(&instance.directory).expect("the run directory");
+        let config = instance.directory.join("box.toml");
+        std::fs::write(&config, &compiled.box_toml).expect("box.toml");
+        std::fs::write(instance.directory.join("policy.dw"), &compiled.policy).expect("policy.dw");
+        let checked = strands_box::check_policy(config)
+            .unwrap_or_else(|error| panic!("{case}: Box Core refuses the file: {error}"));
+        assert!(
+            checked.errors().is_empty(),
+            "{case}: {:?}",
+            checked.errors()
+        );
+    }
 }
 
 #[test]
@@ -1241,6 +1288,362 @@ fn a_profiles_own_source_program_and_files_are_refused_under_a_write_grant() {
     );
 }
 
+/// `box` checks each argument of a source once more as Box Core completes it, with the name of
+/// each reference in the source's scheme in place of `{ref}`, so a path that a reference completes
+/// passes the checks of a path that the `command` names in full.
+#[test]
+fn a_path_that_a_reference_completes_in_a_sources_command_is_checked() {
+    let (scene, mut host) = plugins_scene();
+    let names_dir = scene.root.join("secrets");
+    let team = names_dir.join("team");
+    let inner = team.join("inner");
+    std::fs::create_dir_all(&inner).expect("a folder in a folder");
+    let home_grant = scene.home().join("vaultconf/team");
+    std::fs::create_dir_all(&home_grant).expect("a folder under the home");
+    // Box Core reads the reference of a route as written, so its name ends with the space.
+    let spaced = names_dir.join("team ");
+    std::fs::create_dir_all(&spaced).expect("a folder whose name ends with a space");
+    let op = host.bin.join("op").display().to_string();
+    let route = |reference: &str| {
+        format!(
+            "[egress.api]\ndestinations = [\"api.example.com\"]\nsecret.ref = {reference:?}\n\
+             secret.env = \"API_KEY\"\n"
+        )
+    };
+    let server = "[mcp.docs]\ntype = \"http\"\ndestinations = [\"docs.example.com\"]\n\
+                  secret.ref = \"vault://team\"\nsecret.env = \"DOCS_KEY\"\n";
+    let target = "[telemetry.otlp]\nkind = \"otlp\"\ndestination = \"http://localhost:4318\"\n\
+                  secret.ref = \"vault://team\"\nsecret.header = \"x-api-key\"\n";
+    let source = |grant: &Path, argument: &str, names: &str| {
+        format!(
+            "[agent]\ncommand = [\"/usr/bin/true\"]\nfilesystem.write = [{:?}]\n\
+             [secret-source.vault]\ncommand = [{op:?}, {argument:?}]\n\
+             [secret-source.other]\ncommand = [{op:?}, \"{{ref}}\"]\n{names}",
+            grant.display()
+        )
+    };
+    let in_names_dir = format!("{}/{{ref}}", names_dir.display());
+    // Box Core starts the program in `/`, so a path with no `/` at its start is read from there.
+    let from_root = |path: &Path| {
+        path.strip_prefix("/")
+            .expect("a full path")
+            .display()
+            .to_string()
+    };
+    let relative_key = format!("vault://{}/key", from_root(&team));
+    let relative_steps = format!("vault://absent/../{}", from_root(&team));
+    let message = |path: &Path, reference: &str, grant: &Path, holds: bool| {
+        format!(
+            "{}, which the reference {reference} completes, {} the write grant {} of `[agent]`, \
+             so the workload can {}; keep the program of each secret source, its `#!` \
+             interpreter, and each path in its `command`, outside every write grant",
+            path.display(),
+            if holds { "holds" } else { "lies under" },
+            grant.display(),
+            if holds {
+                "change what is in it"
+            } else {
+                "replace it"
+            }
+        )
+    };
+    for (argument, grant, names, path, reference, holds) in [
+        (
+            in_names_dir.clone(),
+            &team,
+            route("vault://team"),
+            team.clone(),
+            "vault://team",
+            false,
+        ),
+        (
+            format!("-file={in_names_dir}"),
+            &team,
+            route("vault://team"),
+            team.clone(),
+            "vault://team",
+            false,
+        ),
+        (
+            in_names_dir.clone(),
+            &team,
+            route("vault://team#password"),
+            team.clone(),
+            "vault://team#password",
+            false,
+        ),
+        (
+            in_names_dir.clone(),
+            &team,
+            route("vault://team/key"),
+            team.join("key"),
+            "vault://team/key",
+            false,
+        ),
+        (
+            in_names_dir.clone(),
+            &inner,
+            route("vault://team"),
+            team.clone(),
+            "vault://team",
+            true,
+        ),
+        (
+            in_names_dir.clone(),
+            &team,
+            server.to_string(),
+            team.clone(),
+            "vault://team",
+            false,
+        ),
+        (
+            in_names_dir.clone(),
+            &team,
+            target.to_string(),
+            team.clone(),
+            "vault://team",
+            false,
+        ),
+        (
+            in_names_dir.clone(),
+            &team,
+            format!(
+                "{}{}",
+                route("vault://shared"),
+                route("vault://team").replace("[egress.api]", "[egress.second]")
+            ),
+            team.clone(),
+            "vault://team",
+            false,
+        ),
+        (
+            in_names_dir.clone(),
+            &spaced,
+            route("vault://team "),
+            spaced.clone(),
+            "vault://team ",
+            false,
+        ),
+        (
+            in_names_dir.clone(),
+            &team,
+            target.replace("vault://team", " vault://team "),
+            team.clone(),
+            "vault://team",
+            false,
+        ),
+        (
+            "{ref}".to_string(),
+            &team,
+            route(&relative_key),
+            team.join("key"),
+            relative_key.as_str(),
+            false,
+        ),
+        (
+            "-file={ref}".to_string(),
+            &team,
+            route(&relative_key),
+            team.join("key"),
+            relative_key.as_str(),
+            false,
+        ),
+        (
+            format!("{}/{{ref}}", from_root(&names_dir)),
+            &inner,
+            route("vault://team"),
+            team.clone(),
+            "vault://team",
+            true,
+        ),
+        (
+            "{ref}".to_string(),
+            &team,
+            route(&relative_steps),
+            team.clone(),
+            relative_steps.as_str(),
+            false,
+        ),
+        (
+            "~/../absent/{ref}".to_string(),
+            &team,
+            route("vault://../secrets/team"),
+            team.clone(),
+            "vault://../secrets/team",
+            false,
+        ),
+        (
+            format!("{}/absent/{{ref}}", scene.root.display()),
+            &team,
+            route("vault://../secrets/team"),
+            team.clone(),
+            "vault://../secrets/team",
+            false,
+        ),
+        (
+            "~/vaultconf/{ref}".to_string(),
+            &home_grant,
+            route("vault://team"),
+            home_grant.clone(),
+            "vault://team",
+            false,
+        ),
+        (
+            "{ref}".to_string(),
+            &team,
+            route(&format!("vault://{}", team.join("key").display())),
+            team.join("key"),
+            &format!("vault://{}", team.join("key").display()),
+            false,
+        ),
+    ] {
+        let text = source(grant, &argument, &names);
+        let error = scene
+            .compile_using(&profile(&text), &mut host, "/usr/bin:/bin")
+            .expect_err("a path that a reference completes, which the box can replace");
+        assert_eq!(
+            error.to_string(),
+            message(&path, reference, grant, holds),
+            "{text}"
+        );
+    }
+    for (argument, names) in [
+        (in_names_dir.clone(), route("vault://shared")),
+        (in_names_dir.clone(), route("vault://team ")),
+        (in_names_dir.clone(), route("other://team")),
+        (in_names_dir.clone(), route("env://TEAM")),
+        (format!("vault://{in_names_dir}"), route("vault://team")),
+        ("{ref}".to_string(), route("vault://team")),
+    ] {
+        let text = source(&team, &argument, &names);
+        scene
+            .compile_using(&profile(&text), &mut host, "/usr/bin:/bin")
+            .unwrap_or_else(|error| {
+                panic!(
+                    "a reference that completes a path outside every write grant, one with a \
+                     space at its end included, a reference of another scheme, and an argument \
+                     that completes to a path from `/` that no write grant reaches: \
+                     {text}: {error}"
+                )
+            });
+    }
+    // A plugin's source passes the same check as a source of the profile.
+    plugin(
+        &scene,
+        "1password",
+        &ONEPASSWORD.replace(
+            "\"read\", \"op://{ref}\"",
+            &format!("\"--settings\", {in_names_dir:?}, \"read\", \"op://{{ref}}\""),
+        ),
+    );
+    let text = format!(
+        "plugins = [\"@box/1password\"]\n[agent]\ncommand = [\"/usr/bin/true\"]\n\
+         filesystem.write = [{:?}]\n{}",
+        team.display(),
+        route("op://team")
+    );
+    let error = scene
+        .compile_using(&profile(&text), &mut host, "/usr/bin:/bin")
+        .expect_err("a path that a reference completes in a plugin's command");
+    assert_eq!(
+        error.to_string(),
+        message(&team, "op://team", &team, false),
+        "{text}"
+    );
+    plugin(&scene, "1password", ONEPASSWORD);
+    let planted = scene.workspace().join("vault.toml");
+    crate::fixtures::write(&planted, "");
+    let folder = scene
+        .workspace()
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("the name of the workspace")
+        .to_string();
+    let reference = format!("vault://{folder}/vault.toml");
+    let text = format!(
+        "[project]\naccess = \"none\"\n[agent]\ncommand = [\"/usr/bin/true\"]\n\
+         [secret-source.vault]\ncommand = [{op:?}, \"--config\", {:?}]\n{}",
+        format!(
+            "{}/{{ref}}",
+            scene.workspace().parent().expect("a parent").display()
+        ),
+        route(&reference)
+    );
+    match scene.compile_using(&profile(&text), &mut host, "/usr/bin:/bin") {
+        Err(Error::Profile {
+            path: at, reason, ..
+        }) => assert_eq!(
+            (at.display().to_string(), reason),
+            (
+                "[secret-source.vault] command".to_string(),
+                format!(
+                    "its file {}, which the reference {reference} completes, lies in the \
+                     workspace, which a box can write; a secret source runs outside every sandbox",
+                    planted.display()
+                )
+            )
+        ),
+        other => panic!("a completed path in the workspace, not {other:?}\n{text}"),
+    }
+    // A completed path under `~` is read under the home, as an element that is written in full.
+    let text = format!(
+        "[agent]\ncommand = [\"/usr/bin/true\"]\n\
+         [secret-source.vault]\ncommand = [{op:?}, \"~/.strands/{{ref}}\"]\n{}",
+        route("vault://box/x")
+    );
+    match scene.compile_using(&profile(&text), &mut host, "/usr/bin:/bin") {
+        Err(Error::Profile {
+            path: at, reason, ..
+        }) => assert_eq!(
+            (at.display().to_string(), reason),
+            (
+                "[secret-source.vault] command".to_string(),
+                format!(
+                    "its file {}, which the reference vault://box/x completes, lies in the box \
+                     home, which a box can write; a secret source runs outside every sandbox",
+                    scene.home().join(".strands/box/x").display()
+                )
+            )
+        ),
+        other => panic!("a completed path in the box home, not {other:?}\n{text}"),
+    }
+    // A completed path that reaches its file through a link in a write grant is refused, as a
+    // path that is written in full, and the message names the reference.
+    let linked = scene.root.join("a/g");
+    std::fs::create_dir_all(&linked).expect("a granted folder");
+    let outside = scene.root.join("etc/vault.toml");
+    crate::fixtures::write(&outside, "");
+    let link = linked.join("vault.toml");
+    std::os::unix::fs::symlink(&outside, &link).expect("a link");
+    let through = |reference: &str| {
+        format!(
+            "[agent]\ncommand = [\"/usr/bin/true\"]\nfilesystem.write = [{:?}]\n\
+             [secret-source.vault]\ncommand = [{op:?}, {:?}]\n{}",
+            linked.display(),
+            format!("{}/a/{{ref}}", scene.root.display()),
+            route(reference)
+        )
+    };
+    let text = through("vault://g/vault.toml");
+    let error = scene
+        .compile_using(&profile(&text), &mut host, "/usr/bin:/bin")
+        .expect_err("a completed path that is a link in a write grant");
+    assert!(
+        is_link_refusal(&error, "[secret-source.vault] command", "its file", &link)
+            && error
+                .to_string()
+                .ends_with("; the reference vault://g/vault.toml completes that path"),
+        "{text}: {error}"
+    );
+    scene
+        .compile_using(
+            &profile(&through("vault://other")),
+            &mut host,
+            "/usr/bin:/bin",
+        )
+        .unwrap_or_else(|error| panic!("a reference that completes no link: {error}"));
+}
+
 /// The text of the plugin `@box/<name>` that `box` ships.
 fn shipped(name: &str) -> String {
     let path = crate::resources::source_tree()
@@ -1282,17 +1685,19 @@ fn the_shipped_plugins_write_their_sources_into_box_toml() {
         [op]
         protocol = "box.secret-source.v1"
         command = ["{bin}/op", "read", "op://{{ref}}"]
-        pass-env = ["OP_ACCOUNT", "OP_CONNECT_HOST", "TMPDIR"]
+        pass-env = ["OP_ACCOUNT", "OP_BIOMETRIC_UNLOCK_ENABLED", "OP_CONNECT_HOST", "TMPDIR"]
         pass-secret-env = ["OP_SERVICE_ACCOUNT_TOKEN", "OP_CONNECT_TOKEN"]
-        deny = ["~/.config/op", "~/.op", "~/Library/Group Containers/2BUA8C4S2C.com.1password"]
+        deny = ["~/.config/op", "~/.op", "~/Library/Group Containers/2BUA8C4S2C.com.1password",
+                "~/.1password"]
 
         [aws-secretsmanager]
         protocol = "box.secret-source.v1"
         command = ["{bin}/aws", "secretsmanager", "get-secret-value", "--secret-id", "{{ref}}",
                    "--query", "SecretString", "--output", "json"]
         output = "json"
-        pass-env = ["AWS_PROFILE", "AWS_REGION", "AWS_DEFAULT_REGION", "AWS_ROLE_ARN",
-                    "AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+        pass-env = ["AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_REGION", "AWS_DEFAULT_REGION",
+                    "AWS_ROLE_ARN", "AWS_WEB_IDENTITY_TOKEN_FILE",
+                    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
                     "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
                     "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE", "AWS_EC2_METADATA_DISABLED"]
         pass-secret-env = ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
@@ -1400,7 +1805,12 @@ fn a_copy_of_the_1password_plugin_names_a_session_variable_as_a_credential() {
     );
     assert_eq!(
         source["pass-env"],
-        toml::Value::from(vec!["OP_ACCOUNT", "OP_CONNECT_HOST", "TMPDIR"]),
+        toml::Value::from(vec![
+            "OP_ACCOUNT",
+            "OP_BIOMETRIC_UNLOCK_ENABLED",
+            "OP_CONNECT_HOST",
+            "TMPDIR"
+        ]),
         "the copy passes TMPDIR, where op keeps the file of the session"
     );
     assert_eq!(

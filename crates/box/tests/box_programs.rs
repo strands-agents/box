@@ -1211,7 +1211,7 @@ when temporal {{
     exists (done: Long). (
         (count for (t: Timepoint). where (
             formerly within 3600s (
-                Box::Action::"fs:write"::response{{ input.path: _, input.operation: Box::FsWriteOperation::"write_content" }} && tp(t)
+                Box::Action::"fs:write"::response{{ input.path: _, input.operation: Box::FsWriteOperation::"write_content", output.result: Box::FsResponseResult::"completed" }} && tp(t)
             )
         )) == done
         && done == {BUDGET}
@@ -1324,8 +1324,8 @@ zsh -c "printf RESPONSES_RECORDED" >/dev/null 2>&1; echo "|responses_probe=$?"
         assert_eq!(
             fields(&text, "responses_probe"),
             vec!["0"],
-            "iteration {iteration}: the history must hold exactly {BUDGET} fs:write response \
-             events, one for every permitted write: {output:?}"
+            "iteration {iteration}: the history must hold exactly {BUDGET} completed fs:write \
+             responses, one for every permitted write: {output:?}"
         );
 
         let journaled = journal(&box_);

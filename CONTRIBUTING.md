@@ -33,14 +33,15 @@ We accept code written by AI. So, we created an AI usage policy that explains ho
 Please read before contributing: [Strands AI usage policy](https://github.com/strands-agents/harness-sdk/blob/main/team/AI_USAGE_POLICY.md): 
 
 - **You own every line.** Review and understand the whole change before you open the pull
-  request, and be ready to explain why it works. The pull request template asks you to
-  confirm this.
+  request, and be ready to explain why it works.
 - **Speak for yourself.** Write the description in your own words. 
 - **Start small.** If you are a new contributor, start small. Open an issue that explains
   the problem in your own words, then send one focused pull request. Please don't blast us
   with dozens of PRs at once. 
 
 ## Before you open a pull request
+
+Use the [pull request template](.github/pull_request_template.md).
 
 Prepare the dependency cache with `cargo fetch --locked` before running tests through
 `just` or Cargo. Repeat this step after `Cargo.lock` changes or cached dependencies
@@ -93,25 +94,17 @@ Notes on the test suites:
 
 ### History persistence
 
-Continuous integration tests both history persistence modes on Linux x86-64, Linux ARM64,
-and macOS. Default builds test batched crash recovery and verify that the idle timer saves
-history before shutdown. The separate `--no-default-features` build also checks that recovery
-retains every returned permit after the process is killed. Both modes refuse new requests
-after the kill. These jobs run independently of the all-feature build.
+Box batches history in every build. The default and `--no-default-features` commands
+currently select the same features. Continuous integration checks crash recovery,
+idle writes, and clean shutdown on Linux x86-64, Linux ARM64, and macOS.
 
-Run the default checks locally with:
+To run the history checks locally:
 
 ```sh
 cargo build --locked -p strands-box -p strands-box-containment --bins
 cargo test --locked -p strands-box --test box_killed_run -- --show-output
-cargo test --locked -p strands-box --lib run::hosted::tests::hosted_idle_timer_flushes_pending_history_without_shutdown -- --exact --show-output
-```
-
-Run the per-event crash-recovery check with batching disabled in both commands:
-
-```sh
-cargo build --locked -p strands-box -p strands-box-containment --bins --no-default-features
-cargo test --locked -p strands-box --no-default-features --test box_killed_run -- --show-output
+cargo test --locked -p strands-box --lib run::hosted::tests::hosted_ -- --show-output
+cargo test --locked -p strands-box-policy --test idle_history_flush
 ```
 
 On Linux, follow the namespace and launcher-image setup in the
@@ -151,6 +144,32 @@ needs one of them to move, say so in the pull request and name what breaks.
 The box CLI under `crates/cli/` is not frozen.
 [crates/cli/AGENTS.md](crates/cli/AGENTS.md#the-cli-is-not-interface-frozen) states what it
 must not break.
+
+## Preview the review queue
+
+Strandly explains the risk of a pull request in its review summary using the [repository risk criteria](.github/strands/pr-risk.md). The workflow applies `risk:low`, `risk:medium`, or `risk:high` from the assessment for the current commit. The publisher checks the review workflow’s log for the posted summary and the commit it reviewed. A missing or unverified rating leaves the commit unlabeled.
+
+The `Review queue` workflow lists pull requests that need human review. A pull request is ready when Strandly approves its current commit, required checks pass, GitHub finds no merge conflicts, and no human reviewer has an active change request or an unresolved blocking discussion. The ready and waiting lists omit pull requests that already have the required human approval. The snapshot also records who approved each pull request during the report day, which starts at 5 a.m. Pacific. The report can credit those reviewers if the pull request appeared before they approved it.
+
+To block one discussion without submitting a formal **Request changes** review, start an inline comment with `Blocking:`, `Blocker:`, or `[blocking]`. You can also use the repository review format, such as `**Important** (blocking):`, with any of its three severity levels. Resolve the discussion when the author addresses it. Ordinary comments can remain open.
+
+To run the same preview locally, sign in to the GitHub CLI with read access to this repository and run `python3 scripts/collect_review_queue.py /tmp/box-review-queue.json`.
+
+The preview also tests the job that applies maintainer requests to label issues or comment on pull requests. Each public comment starts with the requesting maintainer's verified GitHub username, followed by their message from Slack. Run `python3 -m unittest test_apply_maintainer_request` from `scripts/` to test it locally. These tests use simulated GitHub responses.
+
+## Ask Strandly-Box to work on a pull request
+
+After an administrator enables Strandly-Box writes for a repository, members of the Box maintainers team can request changes there. The Factory service verifies team membership when the request arrives and again before GitHub Actions publishes the change.
+
+In Slack, use a linked maintainer account and select the **Strandly-Box** mention in the team's configured channel. For example, send `@Strandly-Box box pr fix the broken link in the contributor guide`. The agent replies to that thread with the pull request link when the scheduled review queue processes the request.
+
+To publish an answer on a pull request, ask a question in Slack. For example, `@Strandly-Box box ask #123 which tests cover this change?` posts Strandly-Box’s answer on pull request #123. To post your own words on a Box pull request, use `@Strandly-Box box comment #123 TEXT`.
+
+On GitHub, start the body of a new issue or a new conversation comment with `@Strandly-Box`. On an issue, describe the change to open a pull request. On a pull request, ask a question to get a public answer. Every publication credits the verified requester and Strandly-Box.
+
+A Box maintainer can use `edit` to replace the public title and description of any open pull request in this repository, including one opened by another contributor. For example, `@Strandly-Box edit explain which test covers the fix` asks the agent to revise the description. Use `update` to change code on a branch that Strandly-Box created.
+
+Strandly-Box opens draft pull requests and returns its pull requests to draft when it pushes further changes. Inspect the changes, select **Approve workflows to run** when GitHub offers it, and mark the pull request ready for review. This starts the repository's usual review workflows. Maintainers review and merge through the normal process. See [how GitHub starts checks for Actions-created pull requests](https://docs.github.com/en/actions/concepts/security/github_token).
 
 ## Reporting a problem
 
@@ -199,3 +218,5 @@ English for a person in `docs/cli/`, and precise engineering prose everywhere el
   automated signing, notarization, package verification, and release gates.
 - The [fuzzing guide](docs/dev/fuzzing.md) covers the long libFuzzer run of the tool grammar shell
   parser.
+- The [upstream sync guide](docs/dev/upstream-sync.md) covers keeping a fork's `main` and tags in
+  step with this repository.
