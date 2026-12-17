@@ -16,11 +16,11 @@ so a change to one is never exempt from the table below.
 And the valve covers prose alone: a committed artifact that must still work, such as a policy under
 `examples/`, is not prose and no change may leave it broken.
 
-**Eight places hold committed prose that a code change can make wrong, and there is no ninth.**
-Each has one reader and one test for what belongs there. The `docs-writer`, `docs-reviewer`,
+**Use the table to find which documentation a change affects.**
+Each entry identifies the reader and when to update the document. The `docs-writer`, `docs-reviewer`,
 `docs-audit`, and `docs-planner` skills apply
 [the voice guide](voice-guide.md) to the two guides, and
-`docs-sync` finds which of the eight a change makes wrong.
+`docs-sync` uses the same table to find pages that need updates.
 
 | Place | Reader | Answers | Belongs here when |
 |---|---|---|---|
@@ -28,6 +28,7 @@ Each has one reader and one test for what belongs there. The `docs-writer`, `doc
 | `docs/design/<topic>.md` | A security evaluator or a contributor | How does it work, and why trust it? | A reader must trust the mechanism, or a new contributor loses an hour to rediscover it. |
 | `docs/design/decisions.md` | A contributor or a reviewer | Why is it like this? | The user decides, through `/kd`, a choice that refuses or redirects a later change to a different part of Box. The log can lag the code. A code change owes no entry, and a pull request that changes what an entry says fixes that entry. |
 | `docs/dev/` | A contributor | How do I work on this repository? | A build, test, or debug step needs more than the command. |
+| [`VERSIONING.md`](../../VERSIONING.md) | A Box user planning an upgrade or a maintainer choosing a version | Which changes require a major, minor, or patch release? | The compatibility promise or the rules for choosing a version change. |
 | `docs/site-manifest.json` | An external documentation publisher | Which user pages in `docs/user/` and `docs/cli/` publish, and at which routes and navigation positions? | A publishable page is added, removed, or moved, or its H1, purpose, route, or navigation changes. |
 | `docs/conventions.md` | A contributor who adds a crate or public surface | What does house style require? | The rule is mechanical, so a reviewer or a gate can check it. |
 | `README.md`, here and in each crate | Someone who builds Box, and a consumer of that crate | What is this, and what is its surface? | The purpose, the `pub use` facade, or a gate changes. `crates/box/README.md` also holds the CLI verbs, the four box inputs, and the config keys, and two tests pin it. |
@@ -37,7 +38,7 @@ Each has one reader and one test for what belongs there. The `docs-writer`, `doc
 never committed. Add no doc a reader did not ask for.
 
 `team/designs/` holds the design documents that a human writes before a feature is built. A
-design document is a snapshot that is not kept in step with the code, so it is not one of the eight.
+design document is a snapshot that stays as written while the code changes.
 An agent does not write, audit, or update one.
 
 ## What a change updates
