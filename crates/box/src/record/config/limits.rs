@@ -95,7 +95,9 @@ impl ResourceLimits {
             (true, false, false) => "`limits.processes`",
             (false, true, true) => "`limits.memory` and `limits.cpu`",
             (false, true, false) => "`limits.memory`",
-            (false, false, _) => "`limits.cpu`",
+            (false, false, true) => "`limits.cpu`",
+            // `resources` gives caps only when a key is set, so this set has `memory_soft` alone.
+            (false, false, false) => "`limits.memory_soft`",
         }
     }
 
@@ -869,6 +871,19 @@ mod tests {
         }
         let shell_only: Limits = toml::from_str("[shell]\ntimeout = 60\n").unwrap();
         assert!(refuse_off_linux(&shell_only, false).is_ok());
+    }
+
+    #[test]
+    fn the_keys_name_a_soft_memory_limit_set_alone_and_a_cpu_cap_set_alone() {
+        let keys = |text: &str| {
+            toml::from_str::<Limits>(text)
+                .unwrap()
+                .resources()
+                .unwrap()
+                .keys()
+        };
+        assert_eq!(keys("memory_soft = \"80%\"\n"), "`limits.memory_soft`");
+        assert_eq!(keys("cpu = 0.5\n"), "`limits.cpu`");
     }
 
     #[test]
