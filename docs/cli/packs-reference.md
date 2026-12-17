@@ -225,6 +225,7 @@ when = { variable = "inputs.claude.import-mcp", equals = "true" }   # only when 
 | `file` | Required. The file that holds the servers. It is a [path](profiles-reference.md#paths), and its name does not matter. |
 | `kind` | Required. `"json"` or `"toml"`. |
 | `key` | Required. The keys that lead to the table of servers, one for each level, such as `["mcp_servers"]`. A key can hold a placeholder. |
+| `disabled-key` | The keys, in the same file, that lead to a list of server names the agent turns off, such as `["projects", "${{ workspace }}", "disabledMcpServers"]`. A key can hold a placeholder. `box` declares no listed server, and still writes it into `target`, as for a server that is on, because another project can share that section. When the value there is not a list of names, `box` reads nothing from the row. |
 | `env-var-locations` | Which server settings hold a variable, and how: each setting gets one of the roles below. `references` goes only on `command`, `args`, or `env`. |
 | `env-var-syntax` | How the agent writes a variable, with `NAME` where the name goes, such as `"${NAME}"`, or a list of forms, such as `["${NAME}", "$NAME"]`. A form like `$NAME`, with nothing after the name, takes no `:-default`. Required by `header-references` and `references`. With it, `box` also reads a key in the URL's query, such as `?api_key=${NAME}`. |
 | `command-prefix` | The text that starts a setting the agent runs as a command, such as `"!"`. `box` declares no server with such a setting. Needs `env-var-syntax`. |

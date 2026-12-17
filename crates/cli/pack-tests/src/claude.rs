@@ -870,10 +870,10 @@ fn a_claude_run_declares_the_operators_and_the_projects_mcp_servers() {
     assert!(!preview.box_toml.contains("[mcp."), "{}", preview.box_toml);
 }
 
-/// A server in the project's `disabledMcpServers` is still declared, and the box's `.claude.json`
-/// gets the list, so Claude Code in the box shows the server as off.
+/// A server in the project's `disabledMcpServers` is not declared and gets no permit, and the box's
+/// `.claude.json` gets the list, so Claude Code in the box shows the server as off.
 #[test]
-fn a_server_turned_off_for_the_project_is_declared_and_its_copy_lists_it_off() {
+fn a_server_turned_off_for_the_project_is_not_declared_or_permitted_and_its_copy_lists_it_off() {
     let host = FakeHost::new();
     let project = host.project().display().to_string();
     std::fs::write(
@@ -911,7 +911,7 @@ fn a_server_turned_off_for_the_project_is_declared_and_its_copy_lists_it_off() {
         .map(|(name, _, _)| name.as_str())
         .collect();
     declared.sort_unstable();
-    assert_eq!(declared, ["off", "on", "project-off"]);
+    assert_eq!(declared, ["on"]);
     let copy =
         storage_root(&host.home().join(".strands/box"), "claude").join("agent/config/.claude.json");
     let copy: serde_json::Value =
@@ -924,6 +924,27 @@ fn a_server_turned_off_for_the_project_is_declared_and_its_copy_lists_it_off() {
         ),
         (Some("http"), &serde_json::json!(["off", "project-off"])),
         "{copy}"
+    );
+    let generated = host
+        .trial()
+        .with("claude")
+        .option("claude.import-mcp", "true")
+        .with("bedrock")
+        .generate()
+        .expect("a configuration");
+    assert!(
+        generated.box_toml().contains("[mcp.on]")
+            && !generated.box_toml().contains("[mcp.off]")
+            && !generated.box_toml().contains("[mcp.project-off]"),
+        "{}",
+        generated.box_toml()
+    );
+    assert!(
+        generated.policy().contains("mcp_on_call")
+            && !generated.policy().contains("mcp_off_")
+            && !generated.policy().contains("mcp_project-off_"),
+        "{}",
+        generated.policy()
     );
 }
 

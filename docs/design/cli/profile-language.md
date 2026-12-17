@@ -1419,8 +1419,8 @@ The row's keys, the five roles, and their defaults are in
 [`[[mcp-servers]]` in a pack](../../cli/packs-reference.md#mcp-servers-in-a-pack). `box` checks
 them when it merges the file:
 
-- `file` is a path field. `key` and a list `target-key` are lists of template fields, so a key
-  that holds a `.` or a path needs no quoting. A top-level `target-key` is a nonempty literal. A
+- `file` is a path field. `key`, `disabled-key`, and a list `target-key` are lists of template
+  fields, so a key that holds a `.` or a path needs no quoting. A top-level `target-key` is a nonempty literal. A
   missing or other `kind` stops the load, and the error names the pack and the key.
 - A field with a role is a known field. `references` goes only on `command`, `args`, or `env`.
   Any other role on a field that `box` already reads (`type`, `command`, `args`, `env`, `url`,
@@ -1435,6 +1435,14 @@ them when it merges the file:
   `NAME:-default` reference uses its literal fallback only when `NAME` is unset. A
   `variable-names` entry with a `source` other than `null` or `"local"`, or an unknown field, is
   refused, and an unset name is omitted before the value checks.
+- A server that the row's `disabled-key` list names gets no declaration and no permit. It goes
+  through the same checks as one that is on, after those, so it takes no program, command, host or
+  key from a server that runs, and it goes into `target` as it would when on: the profile's other
+  projects share that section, and the list is per project. A pack that wants the agent to show the
+  server as off copies the list itself. A value there that is not a list of names leaves the row
+  unread. When a server that runs has the same command, or argument wildcards that match it, the
+  turned-off server's skip line names that server, because the agent can still start the command
+  as it.
 - Rows that share a `target` need the same `kind`, and keys where neither is inside the other. A
   section below the top level that is empty counts as absent, because an agent can write an empty
   one itself, such as Claude Code's default project entry.
@@ -1716,8 +1724,7 @@ link rows by path, so the same holds for the folder that receives a link.
 - The agent's settings file, hooks, and sessions in storage
   ([decisions.md](decisions.md#a-pack-makes-an-agent-run-and-never-extends-it)). A copy cannot change
   a value in a file it copies.
-- MCP servers from a managed scope, from Claude Code's `disabledMcpServers`, and from Kiro CLI's
-  active-agent rule.
+- MCP servers from a managed scope, and from Kiro CLI's active-agent rule.
 - A list of the host MCP servers that a profile imports, in place of all or none.
 - Each pack that declares an input, in `box profile show`.
 - Asking a tool where its files are, such as `git --exec-path` or `rustup show active-toolchain`,

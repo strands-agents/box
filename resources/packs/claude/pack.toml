@@ -90,6 +90,10 @@ kind = "json"
 target = "config/.claude.json"
 target-key = "mcpServers"
 key = ["mcpServers"]
+# The servers you turn off for this project in `/mcp`, from either scope. box declares no listed
+# server, so Box Core never starts it and the policy permits none of its calls. The box's
+# .claude.json still holds its entry, for the profile's other projects.
+disabled-key = ["projects", "${{ workspace }}", "disabledMcpServers"]
 env-var-locations = { command = "references", args = "references", env = "references", headers = "header-references" }
 env-var-syntax = "${NAME}"
 when = { variable = "inputs.claude.import-mcp", equals = "true" }
@@ -100,6 +104,7 @@ kind = "json"
 target = "config/.claude.json"
 target-key = ["projects", "${{ workspace }}", "mcpServers"]
 key = ["projects", "${{ workspace }}", "mcpServers"]
+disabled-key = ["projects", "${{ workspace }}", "disabledMcpServers"]
 env-var-locations = { command = "references", args = "references", env = "references", headers = "header-references" }
 env-var-syntax = "${NAME}"
 when = { variable = "inputs.claude.import-mcp", equals = "true" }
@@ -250,8 +255,8 @@ value = ["-c", ". ${{ script }}"]
 # Your finished onboarding, this project's folder trust and turned-off MCP servers, and your
 # interface toggles. Each run adds a value that the box's .claude.json lacks, and never replaces one.
 # The MCP import fills mcpServers. Without the turned-off list, Claude Code in the box shows those
-# servers as on and starts them. box.toml still declares them: the list is what Claude Code shows,
-# and the agent can change it.
+# servers as on and tries them: box declares none of them, so a local one fails to start, and a
+# remote one connects where network policy opens its host, without its MCP rules.
 [[storage.files]]
 source = "${{ home }}/.claude.json"
 target = "config/.claude.json"

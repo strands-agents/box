@@ -50,6 +50,7 @@ pull request that changes what an entry says fixes that entry.
 - **MCP servers**
   - [A pack names where its agent's MCP servers are, one generic reader reads them, and the profile turns import on](#a-pack-names-where-its-agents-mcp-servers-are)
   - [MCP configuration import does not require generated policy](#mcp-import-does-not-require-generated-policy)
+  - [A server that the agent's settings turn off is not declared, so the box never starts it and policy permits none of its calls](#a-server-the-agent-turns-off-is-not-declared)
   - [`box` declares a detected server as its configuration states it, and turns only a key in a variable into a placeholder](#a-detected-server-carries-no-credential)
   - [A local server declared from host settings keeps its key in `box.toml`](#a-local-servers-key-is-in-box-toml)
   - [A detected stdio server reads its install directory and gets the workspace as `[project] access` allows, and nothing its arguments name](#a-detected-server-reads-its-install-directory)
@@ -892,6 +893,29 @@ as written, holds that value. Otherwise the entry keeps its
 environment fields and its arguments, and keys in them are readable by the agent. When a profile table with a `type`
 replaces such an entry, the skip line says so. A saved import keeps the fields that it was written
 with until the operator refreshes it.
+
+<a id="a-server-the-agent-turns-off-is-not-declared"></a>
+### A server that the agent's settings turn off is not declared, so the box never starts it and policy permits none of its calls
+
+When a pack's `[[mcp-servers]]` row names the list of servers that the agent turns off
+(`disabled-key`), `box` declares no listed server and generates no permit for it. Its entry still
+goes into the agent's settings as for a server that is on, because the profile's other projects
+share that section and the list belongs to one project. A turned-off server goes through the same
+checks after the servers that run, so it takes no program, command, host, or key from one of them.
+When a server that runs has the same command, or argument wildcards that match it, the skip line
+names that server, because the agent can start the command as it. A value that is not a list of
+names stops the row, so `box` declares nothing from it.
+
+**Rejected.** Declaring the server, with the list copied into the agent's settings so that the
+agent shows it as off: the agent can edit its own settings, and the generated permits then start
+the server. Declaring the server with a `forbid` on its start and on its calls: it keeps a
+declaration for a server that must not run, and each forbid must match every form of the request
+that the agent could send.
+
+**Cost.** A turned-off remote server has no MCP rules in the box, so if the agent turns it back on
+in its own settings, the agent reaches its host where network policy allows it. A list that the
+agent keeps under another key, such as the repository root's when `box` runs in a subfolder, is
+not found, and its servers are declared.
 
 <a id="a-detected-server-carries-no-credential"></a>
 ### `box` declares a detected server as its configuration states it, and turns only a key in a variable into a placeholder
