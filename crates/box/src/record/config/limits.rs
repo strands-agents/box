@@ -716,11 +716,15 @@ mod tests {
             );
         }
         // A refusal prints the configuration's own message: the key, then the same requirement.
-        for (limit, message) in [
-            (L::Memory, super::MEMORY_EXPECTED),
-            (L::Cpu, super::CPU_EXPECTED),
+        for (limit, text) in [
+            (L::Processes, "processes = 0"),
+            (L::Memory, "memory = \"8GB\""),
+            (L::MemorySoft, "memory_soft = \"0%\""),
+            (L::Cpu, "cpu = 0.001"),
         ] {
-            assert_eq!(R::Invalid(limit).to_string(), message);
+            let parsed = toml::from_str::<Limits>(text).expect_err(text).to_string();
+            let refusal = R::Invalid(limit).to_string();
+            assert!(parsed.contains(&refusal), "{text}: {parsed} vs {refusal}");
         }
         assert_eq!(R::SoftWithoutMemory.to_string(), super::SOFT_WITHOUT_MEMORY);
         assert!(
