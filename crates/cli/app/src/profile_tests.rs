@@ -537,6 +537,63 @@ fn a_misspelled_key_in_an_agent_pack_names_its_line() {
 }
 
 #[test]
+fn a_pack_names_the_variable_of_its_code_folder_and_never_a_folder_the_agent_writes() {
+    let scene = Scene::new();
+    let pack = |code: &str| format!("[code]\n{code}\n[agent]\ncommand = [\"/bin/x\"]");
+    scene.share("bun", &pack("variable = \"BUN_TMPDIR\""));
+    let resolved = scene
+        .resolve(&profile("packs = [\"@box/bun\"]"))
+        .expect("a resolved profile");
+    assert_eq!(resolved.code.as_deref(), Some("BUN_TMPDIR"));
+    for name in ["HOME", "PATH", "TMPDIR"] {
+        scene.share("bun", &pack(&format!("variable = \"{name}\"")));
+        let reason = scene.resolve_refusal("packs = [\"@box/bun\"]");
+        let expected = format!("`code.variable` cannot be {name}, which names a folder the agent");
+        assert!(reason.contains(&expected), "{reason}");
+    }
+    for name in ["DYLD_LIBRARY_PATH", "HTTPS_PROXY"] {
+        scene.share("bun", &pack(&format!("variable = \"{name}\"")));
+        let reason = scene.resolve_refusal("packs = [\"@box/bun\"]");
+        let expected = format!("`code.variable` cannot be {name}, which the box sets or refuses");
+        assert!(reason.contains(&expected), "{reason}");
+    }
+    for (text, expected) in [
+        (pack(""), "`[code]` needs `variable`"),
+        (
+            pack("variable = \"9LIB\""),
+            "`code.variable` is the name of an environment variable",
+        ),
+        (
+            pack("variable = 1"),
+            "`code.variable` is the name of an environment variable",
+        ),
+        (
+            pack("variable = \"BUN_TMPDIR\"\nfolder = \"/tmp\""),
+            "folder",
+        ),
+    ] {
+        scene.share("bun", &text);
+        let reason = scene.resolve_refusal("packs = [\"@box/bun\"]");
+        assert!(reason.contains(expected), "{reason}");
+    }
+    scene.share_top(
+        "bun",
+        "code = \"BUN_TMPDIR\"",
+        "[agent]\ncommand = [\"/bin/x\"]",
+    );
+    let reason = scene.resolve_refusal("packs = [\"@box/bun\"]");
+    assert!(
+        reason.contains("a pack holds no top-level `code`"),
+        "{reason}"
+    );
+    let reason = scene.resolve_refusal(&pack("variable = \"BUN_TMPDIR\""));
+    assert!(
+        reason.contains("a profile holds the unknown key `code`"),
+        "{reason}"
+    );
+}
+
+#[test]
 fn a_refusal_of_extends_and_of_a_key_of_run_names_its_line() {
     let scene = Scene::new();
     scene.share("claude", "[run]\ncommand = [\"/bin/claude\"]");

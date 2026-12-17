@@ -2082,6 +2082,82 @@ fn resources_with_default_tools(defaults: &[&str]) -> tempfile::TempDir {
 }
 
 #[test]
+fn a_pack_with_a_code_folder_refuses_an_agent_program_without_its_full_path() {
+    let host = FakeHost::new();
+    operator_pack(
+        &host,
+        "work",
+        "kind = \"agent\"\nextend = [\"@box/claude\"]\n[run]\ncommand = [\"claude\"]\n\
+         [code]\nvariable = \"BUN_TMPDIR\"\n",
+    );
+    let refused = host
+        .trial()
+        .with("work")
+        .with("bedrock")
+        .generate()
+        .expect_err("a program without its full path");
+    assert!(
+        refused.to_string().contains("has no full path"),
+        "{refused}"
+    );
+}
+
+#[test]
+fn a_pack_with_a_code_folder_points_its_variable_at_a_folder_the_agent_reads_but_never_writes() {
+    use sha2::{Digest as _, Sha256};
+
+    let host = FakeHost::new();
+    operator_pack(
+        &host,
+        "work",
+        "kind = \"agent\"\nextend = [\"@box/claude\"]\n[code]\nvariable = \"BUN_TMPDIR\"\n",
+    );
+    let generated = host
+        .trial()
+        .with("work")
+        .with("bedrock")
+        .generate()
+        .expect("a configuration");
+    let program = std::fs::read(generated.agent()).expect("the agent's program");
+    let digest: String = Sha256::digest(&program)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let folder = host
+        .home()
+        .join(".strands/box/code")
+        .join(digest)
+        .display()
+        .to_string();
+    let file: toml::Value = toml::from_str(generated.box_toml()).expect("TOML");
+    let agent = &file["agent"];
+    assert_eq!(agent["env"]["BUN_TMPDIR"].as_str(), Some(folder.as_str()));
+    let list = |key: &str| -> Vec<&str> {
+        agent["filesystem"]
+            .get(key)
+            .and_then(toml::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(toml::Value::as_str)
+            .collect()
+    };
+    assert!(
+        list("read").contains(&folder.as_str()),
+        "{:?}",
+        list("read")
+    );
+    for key in ["write", "exec"] {
+        assert!(
+            !list(key)
+                .iter()
+                .any(|path| Path::new(&folder).starts_with(path)),
+            "{key}: {:?}",
+            list(key)
+        );
+    }
+}
+
+#[test]
 fn a_new_profile_copies_a_file_of_a_shipped_pack_that_box_installed_in_its_home() {
     let host = FakeHost::new();
     let resources = host.home().join(".strands/box/packages/1/resources");

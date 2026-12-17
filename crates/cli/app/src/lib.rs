@@ -2,6 +2,7 @@
 #![warn(missing_docs, unreachable_pub)]
 
 mod check;
+mod code_folder;
 mod collection;
 use strands_box_cli_profile::compile;
 mod create;
@@ -44,6 +45,7 @@ use strands_box_cli_profile::tool;
 /// The version of `box`, which a file's `[requires] box` names.
 pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+pub use code_folder::setup_run;
 pub use create::{CreatedProfile, NewProfile, Resolution};
 pub use error::{Error, PolicyFinding};
 pub use explain::explain;

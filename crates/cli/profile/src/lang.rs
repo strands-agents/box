@@ -35,7 +35,18 @@ const LANGUAGE_KEYS: &[&str] = &[
     BANNER,
     PLUGINS,
     MCP_SERVERS,
+    CODE,
 ];
+
+/// The pack table that gives the agent a code folder: a folder that box fills from the agent's
+/// program file before the run, and that the agent may read and map as code but never write.
+pub const CODE: &str = "code";
+
+/// The keys of `[code]`.
+const CODE_KEYS: &[&str] = &["variable"];
+
+/// The variables that name folders the agent writes, which a code folder cannot take.
+const CODE_REFUSED_VARIABLES: &[&str] = &["HOME", "PATH", "TMPDIR"];
 
 /// The profile table that names a profile `box run` loads from a path.
 pub(crate) const PROFILE_HEADER: &str = "profile";
@@ -67,7 +78,7 @@ pub(crate) const TOOL_KEYS: &[&str] = &[
 ];
 
 /// The tables a tool pack cannot write, because it writes one tool.
-const NOT_IN_A_TOOL_PACK: &[&str] = &["agent", "egress", "mcp", "tool", "telemetry"];
+const NOT_IN_A_TOOL_PACK: &[&str] = &["agent", "egress", "mcp", "tool", "telemetry", CODE];
 /// The profile key that fills the slot of `[agent] command`, and the name of that slot.
 const AGENT_ARGS: &str = "agent-args";
 
@@ -1073,6 +1084,60 @@ fn check_experimental_features(table: &toml::Table) -> Result<(), Refusal> {
     Ok(())
 }
 
+/// Refuse a `[code]` that is not a table whose `variable` names an environment variable, or whose
+/// variable names a folder the agent writes.
+fn check_code(table: &toml::Table) -> Result<(), Refusal> {
+    let Some(code) = table.get(CODE) else {
+        return Ok(());
+    };
+    let toml::Value::Table(code) = code else {
+        return Err(Refusal::at(
+            format!("`[{CODE}]` is a table with `variable`"),
+            &[CODE],
+        ));
+    };
+    refuse_unknown_keys(table, &[CODE], CODE_KEYS)?;
+    let named = |name: &str| {
+        name.chars()
+            .next()
+            .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+            && name
+                .chars()
+                .all(|part| part.is_ascii_alphanumeric() || part == '_')
+    };
+    match code.get("variable") {
+        Some(toml::Value::String(variable))
+            if CODE_REFUSED_VARIABLES.contains(&variable.as_str()) =>
+        {
+            Err(Refusal::at(
+                format!(
+                    "`{CODE}.variable` cannot be {variable}, which names a folder the agent writes; \
+                     name the variable that the program reads for its unpacked code, such as BUN_TMPDIR"
+                ),
+                &[CODE, "variable"],
+            ))
+        }
+        Some(toml::Value::String(variable)) if strands_box::reserved_env(variable).is_some() => {
+            Err(Refusal::at(
+                format!(
+                    "`{CODE}.variable` cannot be {variable}, which the box sets or refuses itself; \
+                     name the variable that the program reads for its unpacked code, such as BUN_TMPDIR"
+                ),
+                &[CODE, "variable"],
+            ))
+        }
+        Some(toml::Value::String(variable)) if named(variable) => Ok(()),
+        Some(_) => Err(Refusal::at(
+            format!("`{CODE}.variable` is the name of an environment variable, such as BUN_TMPDIR"),
+            &[CODE, "variable"],
+        )),
+        None => Err(Refusal::at(
+            format!("`[{CODE}]` needs `variable`, the environment variable that names the folder"),
+            &[CODE],
+        )),
+    }
+}
+
 /// Refuse a `[project]` table that holds a key other than `access`, or an `access` other than
 /// `"none"`, `"read"`, or `"write"`.
 fn check_project(table: &toml::Table) -> Result<(), Refusal> {
@@ -1332,7 +1397,15 @@ fn check_kind(layer: &mut Layer) -> Result<(), Refusal> {
     let (kind, own): (&str, &[&str]) = if layer.shared {
         (
             "pack",
-            &["pack", EXTEND, INCLUDE, "inputs", "storage", MCP_SERVERS],
+            &[
+                "pack",
+                EXTEND,
+                INCLUDE,
+                "inputs",
+                "storage",
+                MCP_SERVERS,
+                CODE,
+            ],
         )
     } else {
         (
@@ -1366,6 +1439,9 @@ fn check_kind(layer: &mut Layer) -> Result<(), Refusal> {
     check_limits(&layer.table)?;
     check_experimental_features(&layer.table)?;
     check_project(&layer.table)?;
+    if layer.shared {
+        check_code(&layer.table)?;
+    }
     if !layer.shared {
         check_profile_filesystem(&layer.table)?;
     }
@@ -4072,6 +4148,8 @@ pub(crate) struct Expanded {
     pub(crate) mcp_sources: Vec<mcp::Source>,
     /// Each tool table path that does not exist on this host, as `(tool, path)`.
     pub(crate) dropped: Vec<(String, String)>,
+    /// The variable that `[code]` names, which points the agent at its code folder.
+    pub(crate) code: Option<String>,
 }
 
 /// Why `expand` stopped, and whether the reason is a file or a program the host lacks.
@@ -4210,6 +4288,11 @@ pub(crate) fn expand(
             tool_storage.insert(name.clone(), directories);
         }
     }
+    let code = table
+        .get(CODE)
+        .and_then(|code| code.get("variable"))
+        .and_then(toml::Value::as_str)
+        .map(str::to_string);
     for key in LANGUAGE_KEYS {
         table.remove(*key);
     }
@@ -4335,6 +4418,7 @@ pub(crate) fn expand(
         inputs: resolver.read,
         mcp_sources,
         dropped: resolver.dropped,
+        code,
     })
 }
 
@@ -9204,7 +9288,7 @@ mod tests {
     #[test]
     fn a_tool_pack_writes_one_tool() {
         let shelf = Shelf::new();
-        for key in ["agent", "egress", "tool", "telemetry"] {
+        for key in ["agent", "egress", "tool", "telemetry", CODE] {
             let reason = tool_pack_refusal(
                 &shelf,
                 key,

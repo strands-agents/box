@@ -320,6 +320,8 @@ pub(crate) struct CompiledRun {
     /// Each declared secret source, as `(scheme, program, the plugin that declares it)`, with no
     /// plugin for a source of the profile.
     pub(crate) sources: Vec<(String, String, Option<String>)>,
+    /// The agent's code folder, when a pack's `[code]` asks for one.
+    pub(crate) code: Option<crate::code_folder::CodeFolder>,
 }
 
 pub(crate) struct RunSettings<'a> {
@@ -405,6 +407,45 @@ pub(crate) fn compile_run(
         ]);
     }
     let hooks = import_hooks(&mut resolved, &host.home);
+    let code = match resolved.code.clone() {
+        Some(variable) => {
+            let spelling = resolved
+                .agent
+                .command
+                .first()
+                .map(PathBuf::from)
+                .unwrap_or_default();
+            let writes: Vec<PathBuf> = resolved
+                .agent
+                .filesystem
+                .write
+                .iter()
+                .map(|write| crate::host::expand_home(&host.home, Path::new(write)))
+                .collect();
+            let program = strands_box_cli_profile::code_program(
+                &spelling,
+                workspace,
+                &storage,
+                &host.home,
+                &host.box_home,
+                &writes,
+            )
+            .map_err(|reason| Error::Profile {
+                path: source.profile.path.clone(),
+                line: None,
+                reason,
+            })?;
+            let code = crate::code_folder::CodeFolder::for_program(
+                variable,
+                &program,
+                &host.home,
+                &host.box_home,
+            )?;
+            code.grant(&mut resolved);
+            Some(code)
+        }
+        None => None,
+    };
     let declared = plugin::sources(&layers)
         .into_iter()
         .map(|(scheme, plugin)| {
@@ -449,6 +490,7 @@ pub(crate) fn compile_run(
         packs,
         plugins,
         sources: declared,
+        code,
     })
 }
 
@@ -1202,6 +1244,7 @@ impl Launcher {
                 compiled,
                 resolved,
                 hooks,
+                code,
                 ..
             } = run;
             let moved = if reused {
@@ -1283,6 +1326,42 @@ impl Launcher {
             }
             if let Some(observations) = observations {
                 observations.mcp(&self.host.box_home, &resolved.servers.targets);
+            }
+            if let Some(code) = &code {
+                phase("Unpacking the agent's code");
+                let executable = crate::installation::executable()
+                    .map_err(|source| io_error("find", Path::new("box"), source))?;
+                if let Some(filled) = code.fill(
+                    &compiled.box_toml,
+                    &executable,
+                    crate::code_folder::SETUP_LIMIT,
+                )? {
+                    if filled.stopped {
+                        eprintln!(
+                            "box: a setup run of {} did not finish in time, so box kept none of its \
+                             files; the next run tries again",
+                            tilde(home, &code.program)
+                        );
+                    } else if filled.kept.is_empty() {
+                        eprintln!(
+                            "box: a setup run unpacked no code from {}, so the next run tries again",
+                            tilde(home, &code.program)
+                        );
+                    } else {
+                        eprintln!(
+                            "box: a setup run unpacked {} from {} into {}, once for this program file",
+                            filled.kept.join(", "),
+                            tilde(home, &code.program),
+                            tilde(home, &code.folder)
+                        );
+                    }
+                    if !filled.refused.is_empty() {
+                        eprintln!(
+                            "box: left out {}, which are not part of the program file",
+                            filled.refused.join(", ")
+                        );
+                    }
+                }
             }
             let project = project_notice(name, resolved.project, &tilde(home, &profile.path));
             Ok(Launch {
@@ -2275,7 +2354,7 @@ fn replace(path: &Path, text: &str) -> Result<(), Error> {
 }
 
 /// A suffix of `ID_DIGITS` lowercase hexadecimal digits from `/dev/urandom`.
-fn random_digits() -> Result<String, Error> {
+pub(crate) fn random_digits() -> Result<String, Error> {
     let source = Path::new("/dev/urandom");
     let mut bytes = [0_u8; ID_DIGITS / 2];
     std::fs::File::open(source)

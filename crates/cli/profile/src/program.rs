@@ -89,6 +89,59 @@ pub(crate) fn check(spelling: &Path, writable: &Writable<'_>) -> Result<Checked,
     })
 }
 
+/// The real file of the agent program whose bytes a code folder may hold, or why `box` refuses
+/// it: the program needs its full path, and neither the places `check` refuses nor any of the
+/// agent's `writes` may hold it as written or as its real file.
+pub fn code_program(
+    spelling: &Path,
+    workspace: &Path,
+    storage: &Path,
+    home: &Path,
+    box_home: &Path,
+    writes: &[PathBuf],
+) -> Result<PathBuf, String> {
+    if !spelling.is_absolute() {
+        return Err(format!(
+            "the agent program `{}` has no full path, so `box` cannot tell which file's code \
+             `[code]` may hold; give the program's full path",
+            spelling.display()
+        ));
+    }
+    let writable = Writable {
+        workspace,
+        storage,
+        home,
+        box_home,
+    };
+    let checked = check(spelling, &writable).map_err(|refused| match refused {
+        Refused::Planted { path, what } => format!(
+            "the agent program {} lies in {what}, which a box can write, so `[code]` takes no \
+             code from it",
+            path.display()
+        ),
+        Refused::Dangling => format!(
+            "the agent program {} is a link that leads to no file",
+            spelling.display()
+        ),
+        Refused::NotExecutable => format!(
+            "the agent program {} is not an executable file",
+            spelling.display()
+        ),
+    })?;
+    if let Some(write) = writes
+        .iter()
+        .find(|write| lies_under(spelling, write) || lies_under(&checked.real, write))
+    {
+        return Err(format!(
+            "the agent program {} lies in the agent's write grant {}, so `[code]` takes no code \
+             from it",
+            spelling.display(),
+            write.display()
+        ));
+    }
+    Ok(checked.real)
+}
+
 /// The interpreter that a `#!` line names.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Interpreter {
@@ -273,6 +326,39 @@ mod tests {
                 box_home: &home.join(".strands/box"),
             },
         )
+    }
+
+    fn code(scene: &Scene, path: &Path, writes: &[PathBuf]) -> Result<PathBuf, String> {
+        let (workspace, storage, home) = scene.writable();
+        code_program(
+            path,
+            &workspace,
+            &storage,
+            &home,
+            &home.join(".strands/box"),
+            writes,
+        )
+    }
+
+    #[test]
+    fn a_code_folder_trusts_only_a_full_path_that_no_box_and_no_write_grant_reaches() {
+        let scene = Scene::new();
+        let real = scene.at("opt/tool/1.0/bin/tool");
+        script(&real, "true");
+        link(&real.display().to_string(), &scene.at("bin/tool"));
+        assert_eq!(code(&scene, &scene.at("bin/tool"), &[]), Ok(real.clone()));
+        let refused = code(&scene, Path::new("tool"), &[]).expect_err("a bare name");
+        assert!(refused.contains("has no full path"), "{refused}");
+        let planted = scene.at("home/work/tool");
+        script(&planted, "true");
+        let refused = code(&scene, &planted, &[]).expect_err("a program in the workspace");
+        assert!(refused.contains("lies in the workspace"), "{refused}");
+        let refused = code(&scene, &scene.at("bin/tool"), &[scene.at("opt/tool")])
+            .expect_err("a program in a write grant");
+        assert!(
+            refused.contains("lies in the agent's write grant"),
+            "{refused}"
+        );
     }
 
     #[test]

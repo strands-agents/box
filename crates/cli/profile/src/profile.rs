@@ -93,6 +93,9 @@ pub struct Resolved {
     pub servers: crate::mcp::Servers,
     #[serde(skip)]
     pub tools: crate::tool::Tools,
+    /// The variable that `[code]` names, which the run points at the agent's code folder.
+    #[serde(skip)]
+    pub code: Option<String>,
 }
 
 /// The experimental features a profile can select.

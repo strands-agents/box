@@ -551,6 +551,34 @@ installed, and one resolver finds the one program the agent uses. How an install
 is host discovery, so it is code
 ([decision](decisions.md#an-installation-pack-names-a-layout)).
 
+## The agent's code folder
+
+A program built with `bun build --compile` carries its native libraries inside the program file.
+At start, Bun writes each one to `BUN_TMPDIR`, else `TMPDIR`, because `dlopen` takes the path of a
+file that is the library, and then the loader maps it as code. Box Core refuses a map as code from
+any folder the agent can write, so a library unpacked into storage never loads. A pack's
+`[code] variable` names the variable that the program reads for that folder, and `box` points it
+at a folder the agent can read but never write.
+
+| Step | Who | What |
+| --- | --- | --- |
+| Name | `code_program`, `CodeFolder::for_program` | The agent's command must start with a full path that no box and none of the agent's write grants can write, as the path or as its real file. The folder is `code/<sha256 of that real file>/` in the box home, one for each program file, shared by every profile. |
+| Grant | `CodeFolder::grant` | The variable names the folder, and the agent gets only a read grant on it. `compile::refuse_reach` still refuses any write grant in the box home outside storage and tool scratch, so no pack or profile can add one. |
+| Fill | `CodeFolder::fill` | When the folder is missing or empty, `box` runs the hidden verb `__code-setup` in a child process, because one process runs at most one box. The setup box is the run's own `box.toml`, with its arguments and write grants, the variable on a scratch `unpacked/` folder that it can write but not map, no routes, MCP servers, telemetry, or ingress, and a policy that permits nothing. The program unpacks a library there, its map is refused, and it exits. A setup box that `box` stops at its time limit keeps no file, because a library cut short is still a slice of the program. |
+| Check | `vet` | `box` rereads the program and refuses it if its sha256 changed. It keeps each regular file of `unpacked/`, opened without following a link and no larger than the program, whose bytes all appear, in one piece, in the program file, within a bounded number of compared bytes. Each kept file is a fresh copy that only its owner can read, and `box` renames the staged folder into place in one step. |
+
+The check is what makes the folder safe. The setup box runs the agent, so the agent decides what
+lands in `unpacked/`. Each file that `box` keeps holds only bytes that the agent could already read
+in the program that its pack runs, so the folder gives it no code that it did not have. A wrong
+name for the right bytes makes the program fail, and gives it no reach.
+
+`box` does not read Bun's own table of the files inside the program, because that format is
+Bun's and has no documentation. The setup box depends only on `BUN_TMPDIR` and on Bun's reuse of
+a file that is already there.
+
+The setup box keeps only the files unpacked before the first refused map, because the program
+exits there. A library that the program loads later is not in the folder.
+
 ## Experimental native filesystem policy
 
 Only `profile.toml` accepts `[experimental-features].native-filesystem-policy` as a boolean,

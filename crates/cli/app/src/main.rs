@@ -110,6 +110,14 @@ Examples:
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
     },
+    /// Run Box Core once for the setup run that fills an agent's code folder.
+    #[command(name = "__code-setup", hide = true)]
+    CodeSetup {
+        /// The setup run's `box.toml`.
+        config: std::path::PathBuf,
+        /// The setup run's box ID.
+        box_id: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -479,11 +487,15 @@ fn main() -> ExitCode {
             context,
         );
     }
+    if let Command::CodeSetup { config, box_id } = &cli.command {
+        return strands_box_cli::setup_run(config.clone(), box_id.clone());
+    }
     if let Err(error) = strands_box_cli::check_box_home() {
         return finish(Err(error), context);
     }
     let result = match cli.command {
         Command::Explain { .. } => unreachable!("explained above"),
+        Command::CodeSetup { .. } => unreachable!("run above"),
         Command::Run {
             profile,
             box_id,

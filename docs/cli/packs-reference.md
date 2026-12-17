@@ -23,6 +23,7 @@ of a pack is in a table, and the file starts with `[pack]`.
 | `[[storage.hooks]]` | Agent and support packs. | Your hooks, [imported](#import-hooks-storagehooks) into a copy in storage. |
 | `[[mcp-servers]]` | Agent and support packs. | The files on your machine that hold the agent's [MCP servers](#mcp-servers-in-a-pack). |
 | `[mcp.<name>]` | Agent and support packs. | Only `filesystem`, `network`, and `mach` grants for one of your servers. See [MCP servers](profiles-reference.md#mcp-servers). |
+| `[code]` | Agent and support packs. | The variable that points the agent at its [code folder](#code-the-agents-code-folder). |
 | `[agent]` | Support packs. | Agent settings, as in [The `[agent]` table](profiles-reference.md#the-agent-table). |
 | `[tool.<name>]` | Agent and support packs. | A [tool table](profiles-reference.md#a-tool-table-in-the-full-form), or additions to a tool. |
 | `[egress.<name>]`, `[telemetry]` | Agent and support packs. | [Routes](profiles-reference.md#routes-and-other-hosts) and telemetry, with [placeholders](profiles-reference.md#placeholders) where a value depends on your machine. |
@@ -194,6 +195,30 @@ together, and `box profile create` never picks a provider. A profile still fails
 pack reads an input that no pack declares, when two packs declare one route, or when two packs'
 routes read one key. Any other mismatch fails when the agent runs, for example when the agent sends
 its model requests to a host that the profile does not route.
+
+## `[code]`: the agent's code folder
+
+Some agent programs carry native code inside the program file, unpack it to a folder at start,
+and then load it. Inside a box, the agent cannot load code from a folder that it can write. A
+`[code]` table gives the agent a folder that it can read and load from, but never write:
+
+```toml
+[code]
+variable = "BUN_TMPDIR"
+```
+
+`variable` is the environment variable that the program reads for the folder. It cannot be
+`HOME`, `PATH`, or `TMPDIR`. A tool pack cannot hold `[code]`.
+
+The agent's command must start with the program's full path, outside the workspace, storage,
+the box home, and each of the agent's write grants, or `box` refuses the run.
+
+The folder is `~/.strands/box/code/<sha256 of the program file>/`. When it is empty or missing,
+`box` first runs the agent once in a setup run, with the run's arguments and write grants, the
+variable on a scratch folder that the setup run can write, no network, and no MCP servers. `box`
+then keeps each file that the setup run unpacked whose bytes all appear, in one piece, in the
+program file, and says which files it kept. A setup run that does not finish in 60 seconds keeps
+no file. A new version of the program gets a new folder.
 
 ## `[[mcp-servers]]` in a pack
 
