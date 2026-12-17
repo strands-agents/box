@@ -1900,7 +1900,7 @@ mod tests {
     }
 
     /// A command whose script path holds a space is refused with a reason of its own, quoted or
-    /// not, with or without a shell before it.
+    /// not, with or without a shell before it, and with any number of `/` after `$HOME`.
     #[test]
     fn a_script_path_with_a_space_is_refused_with_its_own_reason() {
         let fixture = Fixture::new();
@@ -1911,6 +1911,8 @@ mod tests {
             "~/.agent/my hooks/x.sh",
             "\"$HOME/.agent/my hooks/x.sh\"",
             "bash \"~/.agent/my hooks/x.sh\"",
+            "$HOME//.agent/my hooks/x.sh",
+            "bash \"${HOME}//.agent/my hooks/x.sh\"",
         ] {
             fixture.host(one_hook("Stop", "", command(written)));
             let imported = fixture.import(true);
