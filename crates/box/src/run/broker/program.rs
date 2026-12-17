@@ -222,7 +222,8 @@ impl Program {
 
     /// Move into `directory` through the decision a `cd` gets, unless the Program is already there.
     ///
-    /// Like `cd`, a move sets `OLDPWD` and `PWD`. A refusal leaves the working directory unchanged.
+    /// Like `cd`, a move sets and exports `OLDPWD` and `PWD`. A refusal leaves the working directory
+    /// unchanged.
     /// A folder that only the Shell's in-memory tree holds, such as its own `/tmp`, is refused both
     /// as spelled and as resolved, because a command run there reads and writes nothing on the host.
     pub(super) async fn enter(&mut self, directory: &str, reach: &Reach) -> io::Result<()> {
@@ -248,8 +249,10 @@ impl Program {
         }
         let previous = before.to_string_lossy().into_owned();
         let current = self.shell.proc.cwd.to_string_lossy().into_owned();
-        self.shell.proc.set_env("OLDPWD", previous);
-        self.shell.proc.set_env("PWD", current);
+        for (name, value) in [("OLDPWD", previous), ("PWD", current)] {
+            self.shell.proc.set_env(name, value);
+            self.shell.proc.set_exported(name, true);
+        }
         Ok(())
     }
 }

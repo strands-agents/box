@@ -2620,7 +2620,7 @@ done"#;
                 .collect();
             assert_eq!(
                 names,
-                ["HOME", "PATH", "PWD", "USER"],
+                ["HOME", "PATH", "PWD", "SHELL", "USER"],
                 "a box with no route adds no variable to the Shell"
             );
 
@@ -6976,6 +6976,63 @@ done"#;
                 !sub.join("ran.txt").exists() && !workspace.join("ran.txt").exists(),
                 "a refused directory must run nothing, here or anywhere else"
             );
+        }));
+    }
+
+    /// Entering a folder exports `OLDPWD` and `PWD`, as `cd` does, so a program the Shell runs
+    /// sees both, even after the Program unset `PWD`.
+    #[test]
+    fn entering_a_folder_exports_oldpwd_and_pwd_as_cd_does() {
+        let (runtime, local) = runtime();
+        runtime.block_on(local.run_until(async {
+            let marker = tempfile::tempdir().expect("marker");
+            let workspace = working_directory_of(&marker);
+            let sub = workspace.join("sub");
+            std::fs::create_dir(&sub).expect("a sub folder");
+            let (_dir, socket) = serving_socket(connection_spec(marker.path()));
+            let (mut reader, mut writer) = transport(&socket).await;
+            put(
+                &mut writer,
+                1,
+                Body::Open {
+                    mode: Interpreter::Shell,
+                },
+            )
+            .await;
+            put(
+                &mut writer,
+                1,
+                Body::Call {
+                    correlation: Default::default(),
+                    source: "unset PWD".to_string(),
+                },
+            )
+            .await;
+            let (_, unset) = collect(&mut reader, 1).await;
+            assert_eq!(unset, 0, "the unset must succeed");
+
+            put(
+                &mut writer,
+                1,
+                Body::Run {
+                    command: Command::Text("env".to_string()),
+                    directory: sub.display().to_string(),
+                    correlation: Default::default(),
+                },
+            )
+            .await;
+            put(&mut writer, 1, Body::InputEof).await;
+            let (output, status) = collect(&mut reader, 1).await;
+            assert_eq!(status, 0, "{output}");
+            for exported in [
+                format!("OLDPWD={}", workspace.display()),
+                format!("PWD={}", sub.display()),
+            ] {
+                assert!(
+                    output.lines().any(|line| line == exported),
+                    "`env` must list {exported}: {output}"
+                );
+            }
         }));
     }
 
