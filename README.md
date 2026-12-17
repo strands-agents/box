@@ -105,8 +105,9 @@ To see how it all fits together, read [How Box works](docs/cli/how-box-works.md)
 ## Box Core
 
 Box Core is the engine under `box`. You can run it yourself, on your own machine or a cloud host, or
-embed it in a Rust application. Instead of a profile, you describe each box in `box.toml` and its
-policy in `policy.dw`. To download Box Core into `./box-core`:
+embed it in a Rust application. The CLI reads your profile and generates `box.toml` for Core.
+If you run Core directly, you can supply this internal configuration file and its `policy.dw` file.
+The `box.toml` format can change between releases. To download Box Core into `./box-core`:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/strands-agents/box/main/download.sh | sh

@@ -14,7 +14,9 @@ The [CLI macOS release guide](macos-release-cli.md) describes the CLI's package,
 ## Choose a version
 
 Use the [Box versioning policy](../../VERSIONING.md) to choose the next `major.minor.patch` version for both products.
-Compare the changes since the latest stable tag. For a breaking change, put `!` before the colon in the pull request title, as in `feat(cli)!: remove a flag`.
+Compare the changes since the latest stable tag. Mark a breaking change with `!` before the colon in the pull request title.
+For example, `feat(cli)!: remove --policy from box profile create` would break scripts that use the flag.
+Choose `0.5.0` after `0.4.2` during preview, or `2.0.0` after `1.2.3` once Box guarantees compatibility within a major version.
 The squash merge preserves the title on `main`.
 
 Before publication, fetch the tags and review the changes on `main` since the latest stable tag.

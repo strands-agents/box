@@ -6,22 +6,33 @@ Compare all changes in both products with the latest stable release. Choose the 
 Increase that number by one and reset each number to its right to zero.
 The preview rules apply to all `0.x.y` versions, including releases without a prerelease suffix.
 
-| Increment | During preview (`0.x.y`) | From `1.0.0` onward |
+During preview, Box keeps the major number at zero until maintainers adopt the 1.0 compatibility promise.
+A new minor number warns users that an upgrade can require changes to their scripts or profiles.
+From `1.0.0` onward, users can take minor and patch releases within a major version and keep using the documented interfaces.
+A breaking change therefore requires a new major number.
+
+| Change | During preview (`0.x.y`) | From `1.0.0` onward |
 |---|---|---|
-| **Major** | **`0.4.2` → `1.0.0`** when maintainers decide to end preview and adopt the 1.0 compatibility rules. | **`1.2.3` → `2.0.0`** for a breaking change, such as removing a documented CLI flag that scripts use. |
-| **Minor** | **`0.4.2` → `0.5.0`** for a breaking change, such as removing a documented CLI flag that scripts use. | **`1.2.3` → `1.3.0`** for a compatible feature, such as an optional flag, or for deprecating an interface that still works. |
-| **Patch** | **`0.4.2` → `0.4.3`** for compatible changes, including fixes, internal changes, new features such as an optional flag, and deprecations. | **`1.2.3` → `1.2.4`** for a fix or an internal change that preserves supported use, such as correcting the help text for a flag. |
+| End preview and adopt the 1.0 compatibility promise | Major: `0.4.2` → `1.0.0` | Applies once, at the end of preview. |
+| Break a supported use | Minor: `0.4.2` → `0.5.0` | Major: `1.2.3` → `2.0.0` |
+| Add a compatible feature, or deprecate an interface that still works | Patch: `0.4.2` → `0.4.3` | Minor: `1.2.3` → `1.3.0` |
+| Fix a bug or change an internal interface while preserving supported uses | Patch: `0.4.2` → `0.4.3` | Patch: `1.2.3` → `1.2.4` |
 
-A deprecation tells users to migrate while the existing interface still works.
-
-A preview release that fixes a typo in Box Core and removes a documented CLI flag needs a minor increment for both products.
+For example, suppose a release fixes a typo in Core and removes `--policy` from `box profile create`.
+Scripts that select a policy with that flag would stop working. The flag removal sets the shared version
+for both products. Choose `0.5.0` if the previous release was `0.4.2`, or `2.0.0` if it was `1.2.3`.
 
 ## What counts as a breaking change?
 
-Box supports the documented behavior of its commands, configuration, policies, and client requests.
+Box covers its documented CLI commands and flags, profile settings, policy behavior, and client requests.
 A change breaks compatibility when an upgrade stops a supported use from working or changes a documented result.
-For example, removing a key from the Box Core configuration file, `box.toml`, can force operators to edit their configuration before Box starts.
+For example, removing a documented profile setting can require users to edit their profiles before `box run` can start an agent.
 Changing what a documented policy rule allows or requiring an existing client to take a new step before Box accepts a documented request also counts.
+
+The CLI reads a profile and generates `box.toml`, the run configuration it passes to Core.
+Core can also read this file directly. Its format is internal and can change between releases.
+For example, the CLI and Core can rename a generated key together in a patch if the same profile still starts the same workload with the same access.
+The long-term plan is for both the Box CLI and the Box software development kit (SDK) to consume profiles directly.
 
 A security fix can ship in a patch when it closes unintended access and preserves supported uses.
 This includes an operation that used to succeed when Box never promised to allow it.
@@ -31,8 +42,7 @@ During preview, the CLI can change its commands, profiles, packs, and files in `
 If users must edit a documented profile key or change a command to keep using Box, choose a minor release and explain the upgrade.
 An internal file layout change qualifies for a patch when documented uses still work. See the [CLI development guidance](crates/cli/AGENTS.md#the-cli-is-not-interface-frozen).
 
-For Rust applications, Box covers the public interface of the
-[`strands-box` library](crates/box/README.md#use-box-as-a-rust-library), including types it re-exports.
-Adding a required argument to `strands_box::run`, for example, would force callers to edit their code.
-For interfaces available only through a component crate, such as the egress gateway, contributors must follow the [Box Core approval rules](AGENTS.md#strands-box-is-interface-frozen) before changing the interface.
-Once approved, choose the release increment by its effect on documented Box behavior and the public `strands-box` library. A component-only signature change that preserves both qualifies for a patch.
+Today, Rust applications can [embed Core from source](crates/box/README.md#use-box-as-a-rust-library).
+When Box publishes `strands-box` on crates.io, this policy will also cover its documented Rust functions and types, including types it re-exports.
+For example, adding a required argument to `strands_box::run` would then count as a breaking change for library callers.
+The [Core approval rules](AGENTS.md#strands-box-is-interface-frozen) already govern changes to Core interfaces, including `box.toml` and the component crates.

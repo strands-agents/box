@@ -43,8 +43,8 @@ Please read before contributing: [Strands AI usage policy](https://github.com/st
 ## Before you open a pull request
 
 Use the [pull request template](.github/pull_request_template.md).
-If your change breaks a documented use, put `!` before the colon in the title, for example `feat(cli)!: remove a flag`.
-See the [Box versioning policy](VERSIONING.md#what-counts-as-a-breaking-change) for the compatibility rules.
+If your change breaks a use covered by the [Box versioning policy](VERSIONING.md#what-counts-as-a-breaking-change),
+put `!` before the colon in the title, as in `feat(cli)!: remove --policy from box profile create`.
 
 Prepare the dependency cache with `cargo fetch --locked` before running tests through
 `just` or Cargo. Repeat this step after `Cargo.lock` changes or cached dependencies
