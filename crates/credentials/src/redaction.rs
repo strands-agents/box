@@ -4,7 +4,7 @@ use std::fmt;
 
 use zeroize::Zeroizing;
 
-use crate::attach::{REDACTION, redact_in_str};
+use crate::attach::{REDACTION, mask_in_str};
 use crate::{InjectMode, Secret};
 
 /// An owned response scrubber that retains a credential-sized tail between body chunks.
@@ -53,9 +53,19 @@ impl ResponseRedactor {
 
     /// Replace secret occurrences in one header value, returning `None` when it needs no edit.
     pub fn redact_header(&self, value: &str) -> Option<String> {
-        let forms = std::iter::successors(Some(self), |redactor| redactor.next.as_deref())
-            .map(|redactor| redactor.secret.as_str());
-        redact_in_str(value, forms)
+        Self::redact_header_all(std::slice::from_ref(self), value)
+    }
+
+    /// Mask every wire form of every scrubber in `redactors` in one header value at once, returning
+    /// `None` when it needs no edit.
+    pub fn redact_header_all(redactors: &[Self], value: &str) -> Option<String> {
+        mask_in_str(value, redactors.iter().flat_map(Self::forms))
+    }
+
+    /// The wire forms this scrubber and the ones it feeds search for.
+    fn forms(&self) -> impl Iterator<Item = &str> {
+        std::iter::successors(Some(self), |redactor| redactor.next.as_deref())
+            .map(|redactor| redactor.secret.as_str())
     }
 
     /// Consume a body chunk and return safe bytes, with allocation bounded by the chunk and credential sizes.
@@ -334,6 +344,30 @@ mod tests {
         let released = redactor.push(b"X");
         assert_eq!(released, b"p");
         assert!(released.capacity() <= 12 + 1);
+    }
+
+    /// Several scrubbers mask one header value against its original text, so two overlapping
+    /// secrets leave no fragment of either, whatever their order.
+    #[test]
+    fn redact_header_all_masks_overlapping_secrets_of_several_scrubbers() {
+        let first = ResponseRedactor::new(&secret("abc123"), &bearer());
+        let second = ResponseRedactor::new(&secret("123xyz"), &bearer());
+        let value = "echo abc123xyz end";
+        assert_eq!(
+            first.redact_header(value).as_deref(),
+            Some("echo [REDACTED]xyz end")
+        );
+        let both = [first, second];
+        assert_eq!(
+            ResponseRedactor::redact_header_all(&both, value).as_deref(),
+            Some("echo [REDACTED] end")
+        );
+        let [first, second] = both;
+        assert_eq!(
+            ResponseRedactor::redact_header_all(&[second, first], value).as_deref(),
+            Some("echo [REDACTED] end")
+        );
+        assert_eq!(ResponseRedactor::redact_header_all(&[], value), None);
     }
 
     #[test]

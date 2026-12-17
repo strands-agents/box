@@ -208,7 +208,7 @@ impl Redactions {
             .headers
             .iter()
             .filter_map(|(name, value)| {
-                let redacted = redact_in_str(value, forms.iter().map(|form| form.as_str()))?;
+                let redacted = mask_in_str(value, forms.iter().map(|form| form.as_str()))?;
                 Some((name.clone(), redacted))
             })
             .collect();
@@ -229,23 +229,42 @@ impl Redactions {
     }
 }
 
-/// Replace each of `forms` in `value`, in order, returning `None` when none appears.
-pub(crate) fn redact_in_str<'a>(
+/// Mask every stretch of `value` that any of `forms` covers with one marker, matching each form
+/// against the original text, returning `None` when none appears.
+pub(crate) fn mask_in_str<'a>(
     value: &str,
     forms: impl IntoIterator<Item = &'a str>,
 ) -> Option<String> {
-    // A later form can still sit in an earlier pass's output, so each replaced copy is wiped when
-    // dropped. Best effort: `str::replace` can grow its buffer and free an unwiped allocation.
-    let mut redacted: Option<Zeroizing<String>> = None;
-    for form in forms {
-        let scanned = redacted
-            .as_ref()
-            .map_or(value, |redacted| redacted.as_str());
-        if scanned.contains(form) {
-            redacted = Some(Zeroizing::new(scanned.replace(form, REDACTION)));
+    // Byte ranges only, so no secret is copied. Each search restarts one character past the last
+    // match, so overlapping copies of one form all count.
+    let mut covered: Vec<(usize, usize)> = Vec::new();
+    for form in forms.into_iter().filter(|form| !form.is_empty()) {
+        let mut from = 0;
+        while let Some(found) = value[from..].find(form) {
+            let start = from + found;
+            covered.push((start, start + form.len()));
+            from = start + value[start..].chars().next().map_or(1, char::len_utf8);
         }
     }
-    redacted.map(|mut redacted| std::mem::take(&mut *redacted))
+    if covered.is_empty() {
+        return None;
+    }
+    covered.sort_unstable();
+    let mut masked = String::with_capacity(value.len());
+    let mut written = 0;
+    let mut covered = covered.into_iter().peekable();
+    while let Some((start, mut end)) = covered.next() {
+        // Overlapping ranges merge under one marker. Touching ones keep a marker each, as the body
+        // scrub writes them.
+        while let Some((_, next_end)) = covered.next_if(|&(next_start, _)| next_start < end) {
+            end = end.max(next_end);
+        }
+        masked.push_str(&value[written..start]);
+        masked.push_str(REDACTION);
+        written = end;
+    }
+    masked.push_str(&value[written..]);
+    Some(masked)
 }
 
 /// Replace every occurrence of `needle` in `haystack` with the redaction marker, returning
@@ -294,9 +313,8 @@ pub(crate) fn query_names(query: &str, name: &str) -> bool {
         .any(|pair| decode_query_key(pair.split_once('=').map_or(pair, |(key, _)| key)) == name)
 }
 
-/// Decode one query key, `+` as a space and `%XX` as its byte, so every key the gateway strips
-/// counts as the credential's key.
-fn decode_query_key(key: &str) -> String {
+/// Decode one query-string key: `+` becomes a space and `%XX` its byte, in either case.
+pub fn decode_query_key(key: &str) -> String {
     let bytes = key.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -520,6 +538,45 @@ mod tests {
             "v=api_key",
         ] {
             assert!(!query_names(query, "api_key"), "{query}");
+        }
+    }
+
+    /// Every form is found in the original value, so overlapping secrets leave no fragment, while
+    /// matches that only touch keep a marker each.
+    #[test]
+    fn mask_in_str_masks_each_covered_stretch_once() {
+        for (value, forms, expected) in [
+            // Staggered overlap: chaining would leave `abc` or `xyz` behind.
+            (
+                "x abc123xyz y",
+                &["abc123", "123xyz"][..],
+                Some("x [REDACTED] y"),
+            ),
+            (
+                "x abc123xyz y",
+                &["123xyz", "abc123"][..],
+                Some("x [REDACTED] y"),
+            ),
+            // Nested, in both orders.
+            ("red-blue", &["red", "red-blue"][..], Some("[REDACTED]")),
+            ("red-blue", &["red-blue", "red"][..], Some("[REDACTED]")),
+            // Overlapping copies of one form.
+            ("aaa", &["aa"][..], Some("[REDACTED]")),
+            // Touching matches, and a form that appears twice.
+            ("abcdef", &["abc", "def"][..], Some("[REDACTED][REDACTED]")),
+            ("k=s;k=s", &["s"][..], Some("k=[REDACTED];k=[REDACTED]")),
+            // A marker-like form is matched against the original, never against a marker.
+            ("u:RED", &["u:RED", "RED"][..], Some("[REDACTED]")),
+            // Multibyte text around a match keeps its characters.
+            ("é-tok-é", &["tok"][..], Some("é-[REDACTED]-é")),
+            ("ééé", &["éé"][..], Some("[REDACTED]")),
+            ("clean", &["secret", ""][..], None),
+        ] {
+            assert_eq!(
+                mask_in_str(value, forms.iter().copied()).as_deref(),
+                expected,
+                "{value} {forms:?}"
+            );
         }
     }
 

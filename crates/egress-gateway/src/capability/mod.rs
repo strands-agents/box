@@ -11,10 +11,12 @@ use credentials::{DestinationPattern, ResponseRedactor};
 pub use credential::CredentialCapability;
 pub use host::{is_bindable_host, normalize_host};
 
-use crate::boundary::{InterceptedRequest, InterceptedResponse, Mutation, MutationTarget, Target};
+use zeroize::Zeroizing;
+
+use crate::boundary::{
+    HeaderMap, InterceptedRequest, InterceptedResponse, Mutation, MutationTarget, Target,
+};
 use crate::error::{ProxyError, Result};
-#[cfg(feature = "tls-intercept")]
-use {crate::boundary::HeaderMap, zeroize::Zeroizing};
 // `BackendDial` lives in the `tls-intercept`-gated `intercept::mitm` module, and the backend
 // signature pass that uses it runs only there, so keep this socket-free module buildable with
 // `--no-default-features`.
@@ -58,24 +60,9 @@ impl ExchangeResponse {
             return Ok(ResponseControls::default());
         };
         let requires_empty_body = credential::content_encoding(headers).is_some();
-        let outcomes = redactors
-            .iter()
-            .map(|redactor| {
-                Ok(headers
-                    .iter()
-                    .filter_map(|(name, value)| {
-                        redactor
-                            .redact_header(value)
-                            .map(|value| Mutation::SetHeader {
-                                name: name.to_string(),
-                                value: Zeroizing::new(value),
-                            })
-                    })
-                    .collect())
-            })
-            .collect();
+        let edits = header_edits(&redactors, headers);
         let mut scratch = Target::new("", 0);
-        for mutation in fold(outcomes)? {
+        for mutation in fold(vec![Ok(edits)])? {
             mutation.apply(headers, &mut scratch);
         }
         Ok(ResponseControls {
@@ -83,6 +70,20 @@ impl ExchangeResponse {
             requires_empty_body,
         })
     }
+}
+
+/// One edit per header value that any of `redactors` finds a secret in, each masked against the
+/// original value so overlapping secrets of several credentials leave no fragment.
+fn header_edits(redactors: &[ResponseRedactor], headers: &HeaderMap) -> Vec<Mutation> {
+    headers
+        .iter()
+        .filter_map(|(name, value)| {
+            ResponseRedactor::redact_header_all(redactors, value).map(|value| Mutation::SetHeader {
+                name: name.to_string(),
+                value: Zeroizing::new(value),
+            })
+        })
+        .collect()
 }
 
 /// The host half of `pattern` as written, without its port or path, so a wildcard keeps its `*`.
@@ -291,10 +292,16 @@ impl CapabilitySet {
         res: &mut InterceptedResponse,
         target: &Target,
     ) -> std::result::Result<(), String> {
-        let outcomes = self
-            .matching(&target.as_destination())
+        let matching = self.matching(&target.as_destination());
+        let redactors: Vec<ResponseRedactor> = matching
+            .iter()
+            .filter_map(|credential| credential.response_redactor(target))
+            .collect();
+        let edits = header_edits(&redactors, &res.headers);
+        let outcomes = matching
             .into_iter()
-            .map(|credential| credential.on_response(res, target))
+            .map(|credential| credential.on_response(res, target).map(|()| Vec::new()))
+            .chain(std::iter::once(Ok(edits)))
             .collect::<Vec<_>>();
         // Response edits only touch headers, so a throwaway target absorbs path and query edits.
         let mut scratch = Target::new("", 0);
@@ -829,15 +836,45 @@ mod tests {
             }
         }
 
+        /// Two credentials whose secrets overlap in one echoed header mask it against its
+        /// original value, in either order, on both the streaming and the whole-response path.
         #[test]
-        fn header_collisions_use_original_values_and_apply_no_edits() {
+        fn overlapping_secrets_in_one_header_are_masked_as_one_stretch() {
+            for reverse in [false, true] {
+                let mut credentials = vec![
+                    advisory_header_capability("*.example.com", "abc123").0,
+                    advisory_header_capability("api.example.com", "123xyz").0,
+                ];
+                if reverse {
+                    credentials.reverse();
+                }
+                let set = CapabilitySet::new(credentials);
+                let target = Target::new("api.example.com", 443);
+                let mut headers = HeaderMap::new();
+                headers.append("X-Echo", "echo abc123xyz end");
+                headers.append("X-Other", "red-blue");
+                let mut baseline = InterceptedResponse::http(200, headers.clone(), Vec::new());
+                set.apply_to_response(&mut baseline, &target).unwrap();
+                overlapping_response(&set, &target)
+                    .controls(&mut headers)
+                    .unwrap();
+                assert_eq!(headers.get("x-echo"), Some("echo [REDACTED] end"));
+                assert_eq!(headers.get("x-other"), Some("red-blue"));
+                assert_eq!(headers, baseline.headers);
+            }
+        }
+
+        /// Two values of one header that each hold a secret would need two edits of one name, so
+        /// both paths refuse the response and leave the headers as they were.
+        #[test]
+        fn a_repeated_header_holding_a_secret_twice_is_refused_on_both_paths() {
             let set = CapabilitySet::new(vec![
-                advisory_header_capability("*.example.com", "red").0,
-                advisory_header_capability("api.example.com", "red-blue").0,
+                advisory_header_capability("api.example.com", "abc123").0,
             ]);
             let target = Target::new("api.example.com", 443);
             let mut headers = HeaderMap::new();
-            headers.append("X-Echo", "red-blue");
+            headers.append("X-Echo", "first abc123");
+            headers.append("X-Echo", "second abc123");
             let original = headers.clone();
             let mut baseline = InterceptedResponse::http(200, original.clone(), Vec::new());
             let expected = set.apply_to_response(&mut baseline, &target).unwrap_err();
@@ -845,8 +882,9 @@ mod tests {
                 .controls(&mut headers)
                 .unwrap_err();
             assert_eq!(actual, expected);
-            assert!(actual.starts_with("mutation collision:"));
+            assert!(actual.starts_with("mutation collision:"), "{actual}");
             assert_eq!(headers, original);
+            assert_eq!(baseline.headers, original);
         }
 
         #[test]

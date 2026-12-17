@@ -5,7 +5,9 @@ use std::sync::Arc;
 use credentials::{DestinationPattern, Inbound, Outbound, ResponseRedactor, Vault};
 use zeroize::{Zeroize, Zeroizing};
 
-use super::{Outcome, RequestMode};
+#[cfg(feature = "tls-intercept")]
+use super::Outcome;
+use super::RequestMode;
 use crate::boundary::{InterceptedRequest, InterceptedResponse, Mutation, Target};
 
 /// The `accept-encoding` every credentialed request carries.
@@ -151,21 +153,27 @@ impl CredentialCapability {
         }
     }
 
-    /// The scrub of `res`, the response to a request for `target`. Rewrites the body in place and
-    /// returns the header edits.
-    pub(super) fn on_response(&self, res: &mut InterceptedResponse, target: &Target) -> Outcome {
-        // Off-route → no edits, so another destination's credential cannot emit a scrub that
-        // collides with the governing one's under a shared store.
-        if !self.pattern.matches(&target.as_destination()) {
-            return Ok(Vec::new());
+    /// The scrubber for the fixed secret this credential attaches for `target`, when it matches.
+    pub(super) fn response_redactor(&self, target: &Target) -> Option<ResponseRedactor> {
+        let destination = target.as_destination();
+        if !self.pattern.matches(&destination) {
+            return None;
         }
-        // The request's destination resolves the same binding whose secret to scan for — an
-        // upstream must not be able to echo the injected secret back to the workload.
-        let headers: Vec<(String, String)> = res
-            .headers
-            .iter()
-            .map(|(name, value)| (name.to_string(), value.to_string()))
-            .collect();
+        self.store.response_redactor(destination)
+    }
+
+    /// The body scrub of `res`, the response to a request for `target`, rewritten in place, or why
+    /// it must not reach the workload. The set masks headers across all its credentials at once.
+    pub(super) fn on_response(
+        &self,
+        res: &mut InterceptedResponse,
+        target: &Target,
+    ) -> std::result::Result<(), String> {
+        // Off-route → no scrub, so another destination's credential under a shared store cannot
+        // rewrite the governing one's response.
+        if !self.pattern.matches(&target.as_destination()) {
+            return Ok(());
+        }
         if !res.body.is_empty()
             && let Some(encoding) = content_encoding(&res.headers)
         {
@@ -174,32 +182,22 @@ impl CredentialCapability {
                  which the leak-back scrub cannot read; it is refused rather than delivered unscanned"
             ));
         }
+        // The request's destination resolves the same binding whose secret to scan for. Headers are
+        // the set's to mask, so none are copied here.
         let inbound = Inbound {
             destination: target.as_destination(),
-            headers: &headers,
+            headers: &[],
             body: &res.body,
         };
 
-        let Some(redactions) = self.store.redact_leaks(inbound) else {
-            return Ok(Vec::new());
-        };
-
-        // The body is rewritten in place (the interceptor owns the response bytes); header redactions
-        // ride on mutations, as they always have.
-        let scrubbed = redactions.body().map(<[u8]>::to_vec);
-        // These values are non-secret by construction — a redaction is what remains *after* the
-        // secret was removed. The wrap is to satisfy `SetHeader`'s type, not to protect these bytes.
-        let mutations: Vec<Mutation> = redactions
-            .set_headers()
-            .map(|(name, value)| Mutation::SetHeader {
-                name: name.to_string(),
-                value: Zeroizing::new(value.to_string()),
-            })
-            .collect();
-        if let Some(scrubbed) = scrubbed {
+        if let Some(scrubbed) = self
+            .store
+            .redact_leaks(inbound)
+            .and_then(|redactions| redactions.body().map(<[u8]>::to_vec))
+        {
             res.body = scrubbed;
         }
-        Ok(mutations)
+        Ok(())
     }
 }
 
@@ -636,21 +634,29 @@ pub(super) mod tests {
         );
     }
 
-    /// A leaked secret in a header value is redacted through a mutation.
+    /// A matching credential hands the set a scrubber for its secret; an off-route one hands none.
     #[test]
-    fn a_leaked_secret_is_redacted_from_a_response_header() {
+    fn a_matching_credential_gives_a_header_scrubber() {
         let (capability, _) = header_capability("api.github.com", "real-secret");
-        let mut headers = HeaderMap::new();
-        headers.append("X-Echo", "real-secret");
-        let mut res = InterceptedResponse::http(200, headers, Vec::new());
 
-        let outcome = capability.on_response(&mut res, &Target::new("api.github.com", 443));
+        let redactor = capability
+            .response_redactor(&Target::new("api.github.com", 443))
+            .expect("the route has a fixed secret");
 
-        assert!(outcome.unwrap().iter().any(|m| matches!(
-            m,
-            Mutation::SetHeader { name, value }
-                if name == "X-Echo" && value.contains("[REDACTED]")
-        )));
+        assert_eq!(
+            redactor.redact_header("echo real-secret").as_deref(),
+            Some("echo [REDACTED]")
+        );
+        // The vault holds a secret for the target, but the capability's own pattern does not match.
+        let narrower = CredentialCapability::new(
+            DestinationPattern::parse("api.stripe.com").unwrap(),
+            Arc::clone(&capability.store),
+        );
+        assert!(
+            narrower
+                .response_redactor(&Target::new("api.github.com", 443))
+                .is_none()
+        );
     }
 
     /// A clean response is left alone.
@@ -660,7 +666,7 @@ pub(super) mod tests {
         let mut res = InterceptedResponse::http(200, HeaderMap::new(), b"{\"ok\":true}".to_vec());
 
         let outcome = capability.on_response(&mut res, &Target::new("api.github.com", 443));
-        assert_eq!(outcome, Ok(Vec::new()));
+        assert_eq!(outcome, Ok(()));
         assert_eq!(res.body, b"{\"ok\":true}");
     }
 }

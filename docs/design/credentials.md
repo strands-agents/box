@@ -360,7 +360,8 @@ refuses what the gateway could not apply in one order:
 The gateway's own check refuses one vault registered twice on one pattern, and edits from two
 overlapping patterns still collide and refuse the request. The forced
 `Accept-Encoding: identity` is written once per pattern, so two credentials of one route do not
-collide on it.
+collide on it. Their response scrubs write one edit per header value, masked against its original
+text, so they do not collide there either.
 
 A record that holds a `credential` table, a `secret.env` list, or `required` stores its own record
 version, so an older build refuses it. A record without them keeps the version and content it had,
@@ -439,7 +440,7 @@ instead. With `always`, a plain `git ls-remote` works.
 | No process in a box can read a real `env://` or `aws://` secret | A secret an operator writes into an `env` table |
 | A secret goes only to its route's destinations | A credential file a filesystem grant exposes, such as `~/.aws/credentials`. See [containment](./containment.md) |
 | A secret goes only over TLS, except to `host.box.internal` | Keeping one route from one process in the box. Every process gets every route. |
-| A copy of an `env://` secret in a response is redacted | A server that returns the secret in a form the scrub can't match, for example re-encoded, or inside a [WebSocket](./egress.md#websocket) message after its `101`. When two forms of a `basic_auth` credential overlap in a response, part of one can pass. A password, or a user name when the password is empty, is also replaced where it matches text that overlaps a `[REDACTED]` marker the scrub already wrote, which reveals part or all of it. |
+| A copy of an `env://` secret in a response is redacted | A server that returns the secret in a form the scrub can't match, for example re-encoded, or inside a [WebSocket](./egress.md#websocket) message after its `101`. In a response body, when two forms of a `basic_auth` credential or the secrets of two credentials of one route overlap, part of one can pass. In a body, a password, or a user name when the password is empty, is also replaced where it matches text that overlaps a `[REDACTED]` marker the scrub already wrote, which reveals part or all of it. A header value has neither gap: the gateway finds every secret of the route in the original value and writes one marker over each stretch they cover. |
 | A request goes out only if policy permits it | What a permitted request does with the credential at the server |
 
 ## Failures

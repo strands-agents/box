@@ -1300,41 +1300,49 @@ fn a_basic_auth_env_route_scans_the_user_name_after_the_base64_value() {
     assert_eq!(scrubbed, ["echo [REDACTED] end"; 4]);
 }
 
-/// Known limit, not a goal: each form is scanned over the previous pass's output, so a password
-/// that overlaps an echoed pair keeps the bytes before the pair.
+/// Known limit of the body scrub, not a goal: each form is scanned over the previous pass's output,
+/// so a password that overlaps an echoed pair keeps the bytes before the pair. A header value is
+/// masked against its original text, so it loses the whole stretch.
 #[test]
 fn a_basic_auth_env_route_keeps_part_of_a_password_that_overlaps_an_echoed_pair() {
     // The pair pass takes `u:abcu`, which breaks the match of the password `abcu` before it.
-    let scrubbed = scrubbed_echo(
+    let [streamed, streamed_header, whole, whole_header] = scrubbed_echo(
         "E2E_BASIC_ECHO_OVERLAP",
         "u:abcu",
         InjectMode::basic_auth(),
         "abcu:abcu",
     );
-    assert_eq!(scrubbed, ["echo abc[REDACTED] end"; 4]);
+    assert_eq!([streamed, whole], ["echo abc[REDACTED] end"; 2]);
+    assert_eq!([streamed_header, whole_header], ["echo [REDACTED] end"; 2]);
 }
 
-/// Known limit, not a goal: each form is scanned over the previous pass's output, so a password
-/// that matches text overlapping a marker an earlier pass wrote is replaced there.
+/// Known limit of the body scrub, not a goal: each form is scanned over the previous pass's output,
+/// so a password that matches text overlapping a marker an earlier pass wrote is replaced there. A
+/// header value is masked against its original text, so its marker stays whole.
 #[test]
 fn a_basic_auth_env_route_rewrites_a_marker_that_holds_the_password() {
     // The pair pass writes `[REDACTED]`, and the password pass then replaces the `RED` inside it.
-    let scrubbed = scrubbed_echo(
+    let [streamed, streamed_header, whole, whole_header] = scrubbed_echo(
         "E2E_BASIC_ECHO_MARKER",
         "fake-user:RED",
         InjectMode::basic_auth(),
         "fake-user:RED",
     );
-    assert_eq!(scrubbed, ["echo [[REDACTED]ACTED] end"; 4]);
+    assert_eq!([streamed, whole], ["echo [[REDACTED]ACTED] end"; 2]);
+    assert_eq!([streamed_header, whole_header], ["echo [REDACTED] end"; 2]);
 
     // The password pass also matches the marker's `]` together with the `x1` after it.
-    let scrubbed = scrubbed_echo(
+    let [streamed, streamed_header, whole, whole_header] = scrubbed_echo(
         "E2E_BASIC_ECHO_MARKER_EDGE",
         "fake-user:]x1",
         InjectMode::basic_auth(),
         "fake-user:]x1x1",
     );
-    assert_eq!(scrubbed, ["echo [REDACTED[REDACTED] end"; 4]);
+    assert_eq!([streamed, whole], ["echo [REDACTED[REDACTED] end"; 2]);
+    assert_eq!(
+        [streamed_header, whole_header],
+        ["echo [REDACTED]x1 end"; 2]
+    );
 }
 
 /// A box-owned `basic_auth` route redacts the password an upstream echoes without its user name.

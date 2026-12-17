@@ -135,7 +135,9 @@ Any fault denies the exchange, whatever the order of the capabilities.
 `apply_to_request` and `apply_to_response` apply the mutations only when no
 capability faults. Two set-like mutations on one header, path, or query
 parameter fail closed as a mutation collision; one capability's own
-strip-then-set swap is not a collision.
+strip-then-set swap is not a collision. A response header is scrubbed by every matching
+capability at once, with `ResponseRedactor::redact_header_all` over its original value, so one
+route's credentials write one edit per header value and do not collide.
 
 `CapabilitySet::validate` enforces one capability per destination pattern, and
 nothing else. A duplicate is a `ProxyError::Config` before the adapter starts.

@@ -1477,6 +1477,59 @@ fn a_plain_echo_of_the_real_secret_is_redacted() {
     );
 }
 
+/// An upstream reply that echoes two overlapping secrets in one header value: the first ends with
+/// the text the second starts with.
+const OVERLAPPING_HEADER_ECHO_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nX-Echo: echo fake-key-abc123-fake-app end\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+
+/// Two credentials of one route that both appear in one echoed header mask it once, against its
+/// original value, so the response is delivered with no fragment of either secret.
+#[test]
+fn two_credentials_echoed_in_one_header_are_masked_together() {
+    let host = "api.echo.test";
+    let upstream = TlsUpstream::start_with_response(host, OVERLAPPING_HEADER_ECHO_RESPONSE);
+    let port = upstream.port();
+    let (bearer, bearer_phantom) = opaque_store(host, port, "fake-key-abc123");
+    let opened = Vault::open(
+        VaultConfig::new(Backend::local(), "app").route(RouteSpec::opaque(
+            pat(host, port),
+            env_locator("abc123-fake-app"),
+            InjectMode::header("{}", Some("x-app-key".to_string())).unwrap(),
+        )),
+    )
+    .unwrap();
+    let app_phantom = opened.phantoms()[0].token().to_string();
+    let controls = CapabilitySet::new(vec![
+        CredentialCapability::new(pat(host, port), bearer),
+        CredentialCapability::new(pat(host, port), Arc::new(opened.into_vault())),
+    ]);
+    let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+    client.send_request(
+        "GET",
+        "/v1/echo",
+        &[
+            ("Authorization", &format!("Bearer {bearer_phantom}")),
+            ("x-app-key", &app_phantom),
+        ],
+        b"",
+    );
+    let response = client.read_response();
+
+    let seen = upstream.last_request();
+    assert_eq!(
+        seen.header("authorization").as_deref(),
+        Some("Bearer fake-key-abc123")
+    );
+    assert_eq!(seen.header("x-app-key").as_deref(), Some("abc123-fake-app"));
+    assert!(response.starts_with("HTTP/1.1 200"), "{response:?}");
+    assert_eq!(
+        harness::header_value(&response, "x-echo"),
+        Some("echo [REDACTED] end"),
+        "{response:?}"
+    );
+}
+
 #[cfg(unix)]
 mod rotating_credsd {
     use std::io::Write as _;
