@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{BoxError, ConfigError};
 use crate::record::config::egress::{EgressBackend, EgressSecret};
-use crate::record::config::process::{ContainedMcp, Filesystem, NetworkConfig, ProcessSpec};
+use crate::record::config::process::{
+    ContainedMcp, Filesystem, MachTable, NetworkConfig, ProcessSpec,
+};
 
 /// One `[mcp.<name>]` entry, as the operator writes it. The `type` field selects the transport:
 /// a `stdio` server is a child process started behind the broker; an `http` server is a remote
@@ -52,6 +54,9 @@ pub(crate) enum McpEntry {
         /// How the server reaches the network, from `[mcp.<name>.network]`.
         #[serde(default, skip_serializing_if = "NetworkConfig::is_default")]
         network: NetworkConfig,
+        /// The macOS Mach services the server may register and look up, from `[mcp.<name>.mach]`.
+        #[serde(default, skip_serializing_if = "MachTable::is_empty")]
+        mach: MachTable,
     },
     /// A remote MCP server reached over HTTP. `destinations` are its egress hosts; `secret` is the
     /// optional credential the gateway attaches; `backends` re-routes its requests to an
@@ -149,6 +154,7 @@ pub(crate) fn contained_specs(
                 env,
                 filesystem,
                 network,
+                mach,
                 ..
             } => Some((
                 name.clone(),
@@ -161,6 +167,7 @@ pub(crate) fn contained_specs(
                         env: env.clone(),
                         filesystem: filesystem.clone(),
                         network: (!network.is_default()).then(|| network.clone()),
+                        mach: mach.clone(),
                         grammar: None,
                         ingress: Vec::new(),
                     },
@@ -202,6 +209,7 @@ pub(crate) fn partition(
         }
     }
     validate_authored(&stdio)?;
+    refuse_a_shared_namespace(entries.keys().map(String::as_str))?;
     Ok((stdio, http))
 }
 
@@ -363,6 +371,50 @@ pub(crate) fn validate_authored(servers: &[McpServer]) -> Result<(), ConfigError
         }
     }
     refuse_a_shared_command(servers, |server| Some(server.arguments().to_vec()))
+}
+
+/// Refuse two declared names, stdio or http, that the policy engine gives one Cedar namespace, and
+/// any name it reserves or cannot generate a schema for.
+///
+/// The policy engine owns the rule. Each name gets the zero-tool schema the engine would generate
+/// for it, and the engine's own composition check judges the set, so a collision (`a_b` and `a-b`),
+/// a keyword or leading-digit fold (`if` and `if_`), and the reserved `Box` namespace are refused
+/// here as they would be when the schema is installed, and the error names the servers.
+fn refuse_a_shared_namespace<'a>(names: impl Iterator<Item = &'a str>) -> Result<(), ConfigError> {
+    /// A `tools/list` reply with no tools: enough for the engine to name the server's namespace.
+    const NO_TOOLS: &str = r#"{"result":{"tools":[]}}"#;
+    let names: Vec<&str> = names.collect();
+    if names.is_empty() {
+        return Ok(());
+    }
+    let mut schemas = Vec::with_capacity(names.len());
+    for name in &names {
+        let schema =
+            policy::generate_mcp_schema(name, NO_TOOLS).map_err(|error| ConfigError::Mcp {
+                name: (*name).to_string(),
+                reason: format!("the policy engine refuses this server name: {error}"),
+            })?;
+        schemas.push((*name, schema));
+    }
+    let generated: Vec<(&str, &str)> = schemas
+        .iter()
+        .map(|(name, schema)| (*name, schema.as_str()))
+        .collect();
+    policy::validate_mcp_schema_composition(&generated).map_err(|error| {
+        let (name, advice) = match &error {
+            policy::McpSchemaError::NamespaceCollision { second, .. } => (
+                second.clone(),
+                "; a rule or history for one would govern the other, so rename one so the names \
+                 differ in a letter or digit",
+            ),
+            policy::McpSchemaError::GeneratedShape { server, .. } => (server.clone(), ""),
+            _ => (names[0].to_string(), ""),
+        };
+        ConfigError::Mcp {
+            name,
+            reason: format!("{error}{advice}"),
+        }
+    })
 }
 
 /// Why two entries may not share one `name`.
@@ -975,6 +1027,7 @@ mod tests {
             McpEntry::Stdio {
                 argument_wildcards: false,
                 file_watching: false,
+                mach: Default::default(),
                 native_filesystem_policy: None,
                 command: vec!["issues-mcp".to_string()],
                 workspace: None,
@@ -1232,6 +1285,121 @@ mod tests {
                     "{list} refuses `{key}`: {error}"
                 );
             }
+        }
+    }
+
+    /// Parse `[mcp.<name>]` tables the way `box.toml` reaches `partition`.
+    fn partitioned(text: &str) -> Result<(Vec<McpServer>, Vec<HttpMcp>), BoxError> {
+        #[derive(serde::Deserialize)]
+        struct Fixture {
+            mcp: BTreeMap<String, McpEntry>,
+        }
+        let fixture: Fixture = toml::from_str(text).expect("the fixture parses");
+        partition(&fixture.mcp)
+    }
+
+    /// `a_b` and `a-b` are two names, but one Cedar namespace, so a rule or a history event for one
+    /// would govern the other.
+    #[test]
+    fn two_names_that_fold_to_one_namespace_are_refused() {
+        for (first, second) in [
+            ("a_b", "a-b"),
+            ("a.b", "a_b"),
+            ("a-b", "a.b"),
+            ("1a", "_1a"),
+            ("if", "if_"),
+        ] {
+            let stdio =
+                |name: &str| format!("[mcp.{name:?}]\ntype = \"stdio\"\ncommand = [\"x{name}\"]\n");
+            let error = partitioned(&format!("{}{}", stdio(first), stdio(second)))
+                .err()
+                .expect("two names that fold together may not both load");
+            let text = error.to_string();
+            assert!(
+                text.contains(first) && text.contains(second) && text.contains("namespace"),
+                "{first:?} and {second:?} must be named in the refusal: {text}"
+            );
+        }
+    }
+
+    /// A remote server and a local one fold together too: one namespace holds both.
+    #[test]
+    fn a_remote_and_a_local_name_that_fold_together_are_refused() {
+        let error = partitioned(
+            r#"
+            [mcp.a_b]
+            type = "stdio"
+            command = ["local-server"]
+
+            [mcp."a-b"]
+            type = "http"
+            destinations = ["example.com"]
+            "#,
+        )
+        .err()
+        .expect("a remote and a local name may not fold together");
+        let text = error.to_string();
+        assert!(
+            text.contains("a_b") && text.contains("a-b") && text.contains("namespace"),
+            "{text}"
+        );
+    }
+
+    /// Names that stay distinct after folding still load, and keep their transports.
+    #[test]
+    fn names_that_stay_distinct_after_folding_still_load() {
+        let (stdio, http) = partitioned(
+            r#"
+            [mcp.a_b]
+            type = "stdio"
+            command = ["local-server"]
+
+            [mcp.ab2]
+            type = "stdio"
+            command = ["other-server"]
+
+            [mcp."a-c"]
+            type = "http"
+            destinations = ["example.com"]
+            "#,
+        )
+        .expect("distinct folded names load");
+        assert_eq!(stdio.len(), 2);
+        assert_eq!(http.len(), 1);
+    }
+
+    /// The reserved `Box` namespace is the engine's, so a server named `Box` is refused at load.
+    #[test]
+    fn a_server_named_box_is_refused() {
+        for kind in ["stdio", "http"] {
+            let body = if kind == "stdio" {
+                "command = [\"x\"]"
+            } else {
+                "destinations = [\"example.com\"]"
+            };
+            let error = partitioned(&format!("[mcp.Box]\ntype = \"{kind}\"\n{body}\n"))
+                .err()
+                .expect("the reserved namespace may not load");
+            let text = error.to_string();
+            assert!(text.contains("Box") && text.contains("reserved"), "{text}");
+        }
+    }
+
+    /// An http server and a stdio server fold together in either order.
+    #[test]
+    fn an_http_and_a_stdio_pair_is_refused_in_either_order() {
+        for (stdio, http) in [("a_b", "a-b"), ("a-b", "a_b"), ("if", "if_")] {
+            let error = partitioned(&format!(
+                "[mcp.{stdio:?}]\ntype = \"stdio\"\ncommand = [\"x\"]\n\
+                 [mcp.{http:?}]\ntype = \"http\"\ndestinations = [\"example.com\"]\n"
+            ))
+            .err()
+            .expect("the pair may not load");
+            let text = error.to_string();
+            assert!(
+                text.contains(stdio) && text.contains(http) && text.contains("namespace"),
+                "{text}"
+            );
         }
     }
 }

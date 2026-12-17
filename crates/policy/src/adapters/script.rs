@@ -48,6 +48,7 @@ pub struct ScriptPermit<'p> {
     governed: GovernedBox,
     admitted: Admitted,
     request_id: Option<RequestId>,
+    source_move_id: Option<RequestId>,
     source_read_id: Option<RequestId>,
     removal_id: Option<RequestId>,
     /// Whether an outcome has been submitted, so `Drop` does not submit a second one.
@@ -62,7 +63,7 @@ enum Admitted {
         path: ApprovedPath,
         operation: FsOperation,
     },
-    /// A rename whose source must also be visible as a read response in history.
+    /// A rename whose source also owes its read outcome, and its move outcome when the rename fails.
     Rename {
         source_read_path: ApprovedPath,
         target_path: ApprovedPath,
@@ -131,6 +132,7 @@ impl<'p> ScriptPolicyInterceptor<'p> {
             governed: self.governed.clone(),
             admitted,
             request_id,
+            source_move_id: None,
             source_read_id: None,
             removal_id: None,
             reported: false,
@@ -288,18 +290,20 @@ impl<'p> ScriptPolicyInterceptor<'p> {
                 .map_err(ScriptRefusal::Denied)
         };
 
+        // The source is being removed from its name, which is a write to it. It is decided
+        // first, as Shell, native Linux and macOS do, so a refusal by any other rule still
+        // leaves the source's `fs:move::request` in history for a watch to see.
+        let source_move_id = authorize(&Request::Fs {
+            path: &source,
+            operation: FsOperation::Rename,
+        })?;
+
         // A move of the source name still makes the source's bytes reachable through the
         // destination. Without this leg, a `forbid fs:read` on the source is laundered by a
         // permitted rename and a later read from the new name.
         let source_read_id = authorize(&Request::Fs {
             path: &source,
             operation: FsOperation::ReadContent,
-        })?;
-
-        // The source is being removed from its name, which is a write to it.
-        authorize(&Request::Fs {
-            path: &source,
-            operation: FsOperation::Rename,
         })?;
 
         // A name bound at the destination is removed by the rename, so that removal is
@@ -330,6 +334,7 @@ impl<'p> ScriptPolicyInterceptor<'p> {
                 destination_removal,
             },
             request_id: Some(destination_id),
+            source_move_id: Some(source_move_id),
             source_read_id: Some(source_read_id),
             removal_id,
             reported: false,
@@ -452,13 +457,24 @@ impl ScriptPermit<'_> {
                 target_path,
                 destination_removal,
             } => {
-                if result.response_result().is_some()
-                    && let Some(source_read_id) = &self.source_read_id
-                {
+                if let Some(source_read_id) = &self.source_read_id {
                     self.record_fs_outcome(
                         source_read_id,
                         source_read_path,
                         FsOperation::ReadContent,
+                        result,
+                    )?;
+                }
+                // **A failed rename records `::error` against the source's move as well.** A
+                // completed rename reports one move, on the destination, as the Shell and the
+                // native broker do, so the source move stays request-only on success.
+                if result.response_result().is_none()
+                    && let Some(source_move_id) = &self.source_move_id
+                {
+                    self.record_fs_outcome(
+                        source_move_id,
+                        source_read_path,
+                        FsOperation::Rename,
                         result,
                     )?;
                 }
@@ -588,7 +604,7 @@ mod tests {
         drop(policy);
         let events = events(&path);
         assert_eq!(events.len(), 7, "four requests and three existing outcomes");
-        assert_pair(&events[0], &events[4]);
+        assert_pair(&events[1], &events[4]);
         assert_pair(&events[2], &events[5]);
         assert_pair(&events[3], &events[6]);
         assert_eq!(
@@ -600,9 +616,136 @@ mod tests {
             4
         );
         assert!(
-            events[4..].iter().all(|event| id(event) != id(&events[1])),
+            events[4..].iter().all(|event| id(event) != id(&events[0])),
             "the source mutation remains request-only"
         );
+    }
+
+    /// A rename that another rule refuses at the source's read still leaves the source's
+    /// `fs:move::request` in history, as a Shell `mv` does, so a rule that watches the source by its
+    /// original path fires on the denied attempt.
+    #[test]
+    fn a_rename_refused_at_the_source_read_still_records_the_source_move_request() {
+        use crate::adapters::correlation_tests::events;
+        let history = tempfile::tempdir().expect("history directory");
+        let path = history.path().join("dogwood.redb");
+        let policy = PolicyEngine::open(
+            vec![Policy {
+                origin: PathBuf::from("rename-watch.dw"),
+                text: r#"
+                permit(principal, action, resource);
+                @id("no_secret_read")
+                forbid(principal, action == Box::Action::"fs:read", resource)
+                when { context.input.path == "/work/secret" };
+                @id("after_a_secret_move_attempt")
+                forbid(principal, action == Box::Action::"fs:write", resource)
+                when temporal {
+                    formerly within 1h Box::Action::"fs:move"::request{ input.path: "/work/secret" }
+                };
+            "#
+                .to_string(),
+            }],
+            &path,
+        )
+        .expect("policy opens");
+        let interceptor = interceptor(&policy);
+        let call = OsFunctionCall::Rename(monty_types::RenameCallArgs {
+            src: MontyPath::new("/work/secret".to_string()),
+            dst: MontyPath::new("/work/x".to_string()),
+        });
+        let write = write_text(Path::new("/work/other"), "data");
+
+        assert!(
+            interceptor.admit(&write).is_ok(),
+            "no move attempt is in history yet"
+        );
+        assert!(
+            matches!(
+                interceptor.admit_rename(&call, |_| RenameDestination::Unbound),
+                Err(ScriptRefusal::Denied(_))
+            ),
+            "the source read is forbidden"
+        );
+        let Err(denied) = interceptor.admit(&write) else {
+            panic!("the watch fires on the refused attempt");
+        };
+        let denied = denied.into_exception();
+        let message = format!("{denied:?}");
+        assert!(message.contains("after_a_secret_move_attempt"), "{message}");
+        drop(interceptor);
+        drop(policy);
+        let requests: Vec<(String, String)> = events(&path)
+            .into_iter()
+            .filter(|event| event.kind() == "request" && event.action() == "fs:move")
+            .map(
+                |event| match event.field_path(&["input".to_string(), "path".to_string()]) {
+                    Some(dogwood_language::Value::String(path)) => {
+                        (event.action().to_string(), path.to_string())
+                    }
+                    other => panic!("a request names its path: {other:?}"),
+                },
+            )
+            .collect();
+        assert_eq!(
+            requests,
+            vec![("fs:move".to_string(), "/work/secret".to_string())],
+            "the refused rename leaves the source move request"
+        );
+    }
+
+    /// A failed rename records `::error` against the source's read and move legs as well as the
+    /// destination's, and a completed rename leaves the source move request-only, so a tripwire
+    /// counting failed probes of a source sees a `Path.rename` and a count of moves sees one.
+    #[test]
+    fn a_failed_rename_records_its_errors_against_the_source_and_a_completed_one_does_not() {
+        use crate::adapters::correlation_tests::events;
+        for (result, kind) in [
+            (FsResult::Completed, "response"),
+            (FsResult::Failed, "error"),
+        ] {
+            let history = tempfile::tempdir().expect("history directory");
+            let path = history.path().join("dogwood.redb");
+            let policy = PolicyEngine::open(
+                vec![Policy {
+                    origin: PathBuf::from("rename-outcomes.dw"),
+                    text: r#"
+                    permit(principal, action == Box::Action::"fs:read", resource);
+                    permit(principal, action == Box::Action::"fs:move", resource);
+                "#
+                    .to_string(),
+                }],
+                &path,
+            )
+            .expect("policy opens");
+            let call = OsFunctionCall::Rename(monty_types::RenameCallArgs {
+                src: MontyPath::new("/work/source".to_string()),
+                dst: MontyPath::new("/work/target".to_string()),
+            });
+            let (_, _, permit) = interceptor(&policy)
+                .admit_rename(&call, |_| RenameDestination::Unbound)
+                .expect("all three rename legs admitted");
+            permit.record(result).expect("rename records");
+            drop(policy);
+            let outcomes: Vec<(String, String, String)> = events(&path)
+                .into_iter()
+                .filter(|event| event.kind() != "request")
+                .map(|event| {
+                    let path = match event.field_path(&["input".to_string(), "path".to_string()]) {
+                        Some(dogwood_language::Value::String(path)) => path.to_string(),
+                        other => panic!("an outcome names its path: {other:?}"),
+                    };
+                    (event.kind().to_string(), event.action().to_string(), path)
+                })
+                .collect();
+            let expected =
+                |action: &str, path: &str| (kind.to_string(), action.to_string(), path.to_string());
+            let mut want = vec![expected("fs:read", "/work/source")];
+            if kind == "error" {
+                want.push(expected("fs:move", "/work/source"));
+            }
+            want.push(expected("fs:move", "/work/target"));
+            assert_eq!(outcomes, want, "{result:?}");
+        }
     }
 
     #[test]

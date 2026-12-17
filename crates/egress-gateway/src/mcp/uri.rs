@@ -23,7 +23,8 @@ pub(crate) fn canonicalize_frame_uri(frame: &[u8]) -> Option<Vec<u8>> {
     Some(value.to_string().into_bytes())
 }
 
-pub(crate) fn canonicalize_resource_uri(uri: &str) -> Result<String, String> {
+/// The spelling of an MCP resource URI that a decision reads and the server receives, or why a read of it is refused.
+pub fn canonicalize_resource_uri(uri: &str) -> Result<String, String> {
     // RFC 3986 allows no C0 control, no space, and no bare `\` anywhere in a URI, and a URL parser
     // gives each one a meaning of its own under these schemes: it trims or removes the first two,
     // and it reads a `\` as a path separator. So one of them lets a single URI name two things. The

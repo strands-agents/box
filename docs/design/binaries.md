@@ -51,6 +51,18 @@ digest](decisions.md#the-configuration-crosses-exec-as-digest-bound-json). The t
 the sandbox and becomes the target program. It keeps only the environment that `strands-box` built.
 The target starts contained and cannot remove the restrictions.
 
+`strands-box` sends that environment to the trampoline over a connected socket pair that the
+trampoline inherits. The environment is not in the trampoline's arguments, because the process list
+shows the arguments of a process. On Linux, the trampoline stays as two processes, the launcher and
+the namespace reaper, for as long as the target runs. Every local user can read their arguments. On
+macOS, `ps` shows the arguments until the trampoline becomes the target. The environment is also in
+no file.
+
+The trampoline reads the environment and closes the socket before it applies the sandbox. So the
+target does not inherit the socket, and the Linux launcher and reaper do not hold it. The
+trampoline starts with an empty environment of its own, so no value in the target's environment
+changes how the trampoline runs.
+
 A setup-status channel distinguishes setup failures from workload exit codes. The trampoline reports
 completed preparation only after the sandbox, target environment, and working directory are ready.
 It keeps the failure channel open through the executable launch attempt. Box waits for the channel

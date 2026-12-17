@@ -69,6 +69,7 @@ impl Internal {
                 | TrampolineError::Materialize { .. } => Code::B0107.into(),
                 TrampolineError::UnsupportedPlatform { .. }
                 | TrampolineError::StatusPipe { .. }
+                | TrampolineError::EnvironmentChannel { .. }
                 | TrampolineError::StatusRead { .. }
                 | TrampolineError::SetupIncomplete => Code::B0108.into(),
                 TrampolineError::SetupFailed { stage, .. } => match stage {
@@ -91,7 +92,9 @@ impl Internal {
             Self::Supervise(error) => match error {
                 SuperviseError::Spawn { .. } | SuperviseError::Native { .. } => Code::B0108.into(),
                 SuperviseError::NativeDuringRun { .. } => Code::B1003.into(),
-                SuperviseError::Callback { .. } => Code::B0112.into(),
+                SuperviseError::Callback { .. } | SuperviseError::NativeSelectionChanged => {
+                    Code::B0112.into()
+                }
                 SuperviseError::Ingress { .. } => Code::B0704.into(),
                 SuperviseError::AlsoShutdown { outcome, .. } => outcome.code(),
                 SuperviseError::NoProcessId
@@ -130,6 +133,10 @@ impl Internal {
                 | containment::ContainmentError::ExpectedFile(_),
             ) => Code::B0115.into(),
             Self::Containment(_) => Code::B0108.into(),
+            #[cfg(target_os = "linux")]
+            Self::LauncherLimit { .. } => Code::B0124.into(),
+            #[cfg(target_os = "linux")]
+            Self::ResourceLimits { .. } => Code::B0123.into(),
             Self::Telemetry(_) => Code::T0103.into(),
             #[cfg(target_os = "linux")]
             Self::Relay(error) => match error {
@@ -172,6 +179,7 @@ impl ConfigError {
         use ::diagnostics::Code;
         match self {
             Self::ExperimentalFeatureUnavailable { .. }
+            | Self::ResourceLimitsUnsupported { .. }
             | Self::Contract { .. }
             | Self::Process { .. }
             | Self::ToolGrammar { .. }
@@ -299,6 +307,24 @@ pub(crate) enum Internal {
     #[error(transparent)]
     Relay(#[from] RelayError),
 
+    /// `[limits]` sets a resource cap this host cannot enforce.
+    #[cfg(target_os = "linux")]
+    #[error("this host cannot enforce {keys}, so the box did not start: {reason}")]
+    ResourceLimits {
+        keys: &'static str,
+        reason: crate::run::resource_limits::Unenforceable,
+    },
+
+    /// `[limits]` sets a cap that would take the workload out of a limit its launcher sets.
+    #[cfg(target_os = "linux")]
+    #[error(
+        "{keys} would take the workload out of a launcher's limit, so the box did not start: {reason}"
+    )]
+    LauncherLimit {
+        keys: &'static str,
+        reason: crate::run::resource_limits::Unenforceable,
+    },
+
     #[error(transparent)]
     McpDiscovery(#[from] McpDiscoveryError),
 
@@ -424,6 +450,12 @@ pub(crate) enum ConfigError {
         "experimental feature `{feature}` requires a supported macOS or Linux ARM64 build with `native-filesystem-policy`"
     )]
     ExperimentalFeatureUnavailable { feature: &'static str },
+
+    #[error(
+        "{keys} is Linux only: macOS has no way to cap a whole process tree's processes, \
+         memory, or CPU time, so the box did not start. Remove the key, or run the box on Linux"
+    )]
+    ResourceLimitsUnsupported { keys: &'static str },
 
     #[error("invalid Box configuration: {reason}")]
     Contract { reason: String },
@@ -741,6 +773,9 @@ pub(crate) enum TrampolineError {
     #[error("create containment setup status pipe: {source}")]
     StatusPipe { source: std::io::Error },
 
+    #[error("create the channel that carries the workload environment: {source}")]
+    EnvironmentChannel { source: std::io::Error },
+
     #[error("read containment setup status: {source}")]
     StatusRead { source: std::io::Error },
 
@@ -813,6 +848,16 @@ pub(crate) enum SuperviseError {
     /// A library caller's `on_ready` callback refused the run.
     #[error("workload process control failed: on_ready callback failed: {source}")]
     Callback { source: std::io::Error },
+
+    /// Native policy was enabled after preparation for the caller's callback.
+    #[cfg_attr(
+        not(all(target_os = "linux", feature = "native-filesystem-policy")),
+        allow(dead_code)
+    )]
+    #[error(
+        "workload process control failed: native filesystem selection changed after capability preparation; restart with native filesystem policy already enabled"
+    )]
+    NativeSelectionChanged,
 
     /// An `[[agent.ingress]]` listener could not be bound or relayed.
     #[error("workload process control failed: {reason}")]
@@ -961,7 +1006,7 @@ mod tests {
     #[test]
     fn refusals_name_their_code() {
         use ::diagnostics::{Code, Kind, Severity};
-        let cases: [(BoxError, Kind); 34] = [
+        let cases: [(BoxError, Kind); 36] = [
             (
                 SuperviseError::NativeDuringRun {
                     reason: "native request deadline exceeded".into(),
@@ -983,6 +1028,17 @@ mod tests {
                 }
                 .into(),
                 Code::B0112.into(),
+            ),
+            (
+                SuperviseError::NativeSelectionChanged.into(),
+                Code::B0112.into(),
+            ),
+            (
+                SuperviseError::Native {
+                    reason: "native filesystem selection changed after capability preparation; restart with native filesystem policy already enabled".into(),
+                }
+                .into(),
+                Code::B0108.into(),
             ),
             (
                 SuperviseError::Ingress {

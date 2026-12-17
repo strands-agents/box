@@ -36,6 +36,8 @@ import tempfile
 import tomllib
 from pathlib import Path
 
+import scrub as masking
+
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
 POLICY = '@id("shell_commands")\npermit (principal, action == Box::Action::"shell:exec", resource);\n'
@@ -179,10 +181,15 @@ def run_cell(cell, box, agent, resources, env, out, timeout):
     cell_env.update(HOME=str(home), BOX_TELEMETRY="0", CLAUDE_CODE_USE_BEDROCK="1",
                     AWS_BEARER_TOKEN_BEDROCK=credential(env),
                     PATH=f"{Path(box).parent}{os.pathsep}{env.get('PATH', '')}")
+    shipped = None
     try:
         prepare(cell, home)
         prompt = prompt_for(cell, home)
         before, shipped = snapshot(home, AGENT_STATE), snapshot(resources)
+        # A copy of the shipped files, put back after the cell when the agent changed them, so the
+        # next cell reads the guide that ships.
+        backup = root / "resources"
+        shutil.copytree(resources, backup, symlinks=True)
         log = out / cell["id"]
         log.mkdir(parents=True, exist_ok=True)
         try:
@@ -198,7 +205,20 @@ def run_cell(cell, box, agent, resources, env, out, timeout):
         return grade(cell, agent_rc, show, changed(before, snapshot(home, AGENT_STATE)),
                      changed(shipped, snapshot(resources)))
     finally:
+        if shipped is not None and changed(shipped, snapshot(resources)):
+            restore(resources, root / "resources")
         shutil.rmtree(root, ignore_errors=True)
+
+
+def restore(resources, backup):
+    """Put the shipped files back as the backup holds them, in place, so the folder stays where
+    the box under test reads it."""
+    for entry in list(resources.iterdir()):
+        if entry.is_dir() and not entry.is_symlink():
+            shutil.rmtree(entry)
+        else:
+            entry.unlink()
+    shutil.copytree(backup, resources, symlinks=True, dirs_exist_ok=True)
 
 
 def credential(env):
@@ -250,18 +270,24 @@ def main(argv=None):
             print(f"box help agent gave no guide path: {error}", file=sys.stderr)
             return 1
     rows = []
-    for cell in cells:
-        if skip:
-            verdict, reasons = SKIP, [skip]
-        else:
-            try:
-                verdict, reasons = run_cell(cell, box, args.agent, resources, env, out, args.timeout)
-            except (OSError, subprocess.CalledProcessError) as error:
-                verdict, reasons = ERROR, [str(error)]
-        rows.append((cell["id"], verdict, "; ".join(reasons)))
-        print(f"{verdict:5}  {cell['id']:20}  {'; '.join(reasons)}", flush=True)
-        (out / "results.tsv").write_text(
-            "id\tverdict\treasons\n" + "".join("\t".join(row) + "\n" for row in rows))
+    # The agent holds the model key, and everything in --out is uploaded, so every file in --out is
+    # masked once the cells end. GitHub masks the key on the console.
+    scrub = masking.Scrubber([credential(env)])
+    try:
+        for cell in cells:
+            if skip:
+                verdict, reasons = SKIP, [skip]
+            else:
+                try:
+                    verdict, reasons = run_cell(cell, box, args.agent, resources, env, out, args.timeout)
+                except (OSError, subprocess.CalledProcessError) as error:
+                    verdict, reasons = ERROR, [str(error)]
+            rows.append((cell["id"], verdict, "; ".join(reasons)))
+            print(f"{verdict:5}  {cell['id']:20}  {'; '.join(reasons)}", flush=True)
+            (out / "results.tsv").write_text(
+                "id\tverdict\treasons\n" + "".join("\t".join(row) + "\n" for row in rows))
+    finally:
+        masking.scrub_tree(out, scrub)
     if skip:
         print(f"every cell is SKIP: {skip}. Set AWS_BEARER_TOKEN_BEDROCK or BOX_BEDROCK_KEY_FILE, "
               f"and put {args.agent} on PATH.")

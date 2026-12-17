@@ -78,6 +78,7 @@ codes! {
     P0101 => policy warning, "home patterns after a wildcard", "A `like` pattern names the operator's home after a wildcard, so the load cannot judge what it reaches.";
     P0102 => policy warning, "programs spelled as a path", "A `program` literal holds a path separator, so it matches only that spelling of the program.";
     P0103 => policy warning, "temporal permits that may be inert", "A permit's temporal clause sits beside another permit for the same principal and action, so its budget may never apply.";
+    P0104 => policy warning, "patterns rooted above the home", "A `like` pattern starts with `/` and can match the operator's home only in its absolute spelling, so the rule may leave the home out.";
     // Policy: decisions.
     P0201 => policy warning, "policy evaluation failures", "A rule errored while it decided a request, so the request was denied.";
     P0202 => policy warning, "requests policy could not check", "Policy could not check a request, so it was denied as an internal fault.";
@@ -103,7 +104,7 @@ codes! {
     B0109 => strands_box error, "MCP servers that could not be prepared", "A declared MCP server could not be prepared, so the box did not start.";
     B0110 => strands_box error, "egress gateway failures", "The egress gateway or its relay failed, so the box did not start or stopped.";
     B0111 => strands_box error, "broker socket failures", "The socket the box's interpreters reach could not be served.";
-    B0112 => strands_box error, "refused library callbacks", "The library caller's `on_ready` callback returned an error, so the box did not start its workload.";
+    B0112 => strands_box error, "refused library callbacks", "The library caller's `on_ready` callback returned an error or changed native filesystem policy from off to on after startup preparation, so the box did not start its workload.";
     B0113 => strands_box error, "secret source failures", "A secret source program failed to read a secret, so the box did not start.";
     B0114 => strands_box error, "agents that are not installed", "The program that `[agent] command` names is not installed, so the box did not start.";
     B0115 => strands_box error, "granted paths that do not exist", "A path the box grants does not exist, or is a file where a directory was expected or the reverse, so the box did not start.";
@@ -114,6 +115,8 @@ codes! {
     B0120 => strands_box error, "workloads that could not be executed", "The sandbox was applied, but executing the workload's program failed, so the workload did not start.";
     B0121 => strands_box error, "hosts without native filesystem policy", "Native filesystem policy needs macOS 27 or later and a build with the macOS 27 SDK, so the box did not start.";
     B0122 => strands_box error, "unusable box directories", "The box directory cannot be created, read, or used safely, or `HOME` is not set, so the box did not start.";
+    B0123 => strands_box error, "resource limits this host cannot enforce", "`[limits]` sets `processes`, `memory`, or `cpu`, and this host cannot give the box a cgroup with that cap, so the box did not start.";
+    B0124 => strands_box error, "a limit the box would take its workload out of", "`[limits]` sets a cap, and a cgroup between the box and `user@<uid>.service`, or one the box left when the user's systemd moved it, sets a limit that the box can't keep for its workload: the box's own cap there is larger, or the box sets none and `user@<uid>.service` doesn't delegate that controller. The box did not start.";
     // Box: startup disclosures.
     B0201 => strands_box note, "filesystem grant disclosures", "A process reaches these paths directly, with no policy decision.";
     B0202 => strands_box note, "exposed credential stores", "A process's filesystem grant reaches a credential store.";
@@ -129,6 +132,8 @@ codes! {
     B0212 => strands_box warning, "replaceable programs", "A process's write grant reaches the program it runs, so the process can replace that program.";
     B0213 => strands_box note, "log-only mode disclosures", "The policy runs in log-only mode, so each denial is recorded and the action goes ahead.";
     B0214 => strands_box warning, "untyped credsd routes", "A credsd route names no secret.type, so it signs with AWS credentials.";
+    B0215 => strands_box note, "Mach service disclosures", "A process may register or look up these macOS Mach services, with no policy decision over their messages, and a name it registers is unavailable to host programs.";
+    B0216 => strands_box note, "resource limit disclosures", "The box's workload runs under the process, memory, and CPU caps that `[limits]` sets.";
     // Box: lifecycle.
     B0301 => strands_box note, "box state changes", "The box was created, opened, or refreshed.";
     B0302 => strands_box note, "workload starts", "The box starts its workload.";
@@ -136,6 +141,7 @@ codes! {
     B0401 => strands_box warning, "unread MCP catalogs", "A server's tool catalog could not be read, so its calls are decided without per-tool actions.";
     B0402 => strands_box warning, "unloaded MCP tool rules", "A server's per-tool policy rules did not load, so they decide none of its calls.";
     B0403 => strands_box warning, "left-out MCP tools", "A tool's schema could not be read, so Box left the tool out of its server's catalog and refuses its calls.";
+    B0404 => strands_box warning, "stopped MCP servers", "An MCP server stopped while the agent was connected, so Box answered the agent's pending requests with an error.";
     // Box: egress and fetch.
     B0501 => strands_box warning, "failed upstream requests", "A request through the egress gateway to an upstream failed.";
     B0502 => strands_box warning, "fetches with no egress route", "A Monty fetch was refused because no egress route reaches it.";
@@ -156,6 +162,10 @@ codes! {
     B1001 => strands_box warning, "shutdown failures", "Part of the box's shutdown failed.";
     B1002 => strands_box warning, "discarded messages", "Box held its messages while the workload drew on the terminal, and discarded those past its limit.";
     B1003 => strands_box error, "native enforcement failures during a run", "Native filesystem policy failed after the workload started, or did not stop cleanly, so the box stopped.";
+    B1004 => strands_box error, "workloads ended for memory", "Linux's out-of-memory killer ended workload processes. The text says whether the workload reached its memory limit, `limits.memory` or one it carried over from its launcher, or the host or a cgroup above the box ran short of memory.";
+    B1005 => strands_box warning, "process starts refused at the process limit", "The workload reached its process limit, so some of its process or thread starts failed, or Box refused a tool or MCP server start.";
+    B1006 => strands_box warning, "workloads paused at their CPU limit", "The workload reached `limits.cpu`, so Linux paused it for part of each period.";
+    B1007 => strands_box warning, "workloads slowed near their memory limit", "The workload passed its soft memory limit, `limits.memory_soft` of `limits.memory`, so Linux slowed it to reclaim memory before the limit.";
     // Box: broker connections.
     B1101 => strands_box warning, "rejected broker clients", "The broker rejected a client of its socket.";
     B1102 => strands_box warning, "failed broker clients", "Serving a client of the broker's socket failed.";

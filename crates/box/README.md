@@ -98,6 +98,11 @@ Set either size to `0` to disable that Shell limit, or omit it to keep its defau
 `shell.max_stdin` is a positive byte count, 1048576 by default, of the standard input one command
 receives through a Shell alias; it cannot be disabled.
 Invalid or unrepresentable durations and sizes are load errors. Python retains its existing limits.
+On Linux, `[limits]` also accepts `processes`, a positive count of processes and threads;
+`memory`, a positive byte count or a string such as `"8G"`; `memory_soft`, a percent of `memory`;
+and `cpu`, a number of CPUs. Any of them puts the agent, its tools, and its MCP servers in one
+cgroup v2 with that cap, outside the trusted process; the box refuses to start when the host cannot
+enforce the cap. macOS refuses every one of these keys.
 See [execution limits](../../docs/user/config.md#limits).
 
 `[gateway]` accepts `upgrade_http`, a list of host names whose plain `http://` request to port 80
@@ -129,6 +134,12 @@ that decides a spawn of a bound program.
 event metadata, the host-wide event count, and each volume's history identifier. A root process can
 also delete any volume's event history. Box prints these limitations at startup. See
 [file watching](../../docs/user/config.md#file-watching).
+
+Each `[tool.<label>]` and each stdio `[mcp.<name>]` also takes a `mach` table, empty by default,
+whose `register` and `lookup` lists name the macOS Mach services that process may register and look
+up. A trailing `*` makes an entry a prefix. Box refuses a bare `*`, a prefix of fewer than two
+segments, and any `com.apple.` name, and prints the granted names at startup. `[agent]` refuses
+it, and Linux ignores it. See [Mach services](../../docs/user/config.md#mach-services).
 
 `filesystem` holds nine permission lists: `read`, `write`, `read_file`, `write_file`, `list`,
 `metadata`, `exec`, `deny`, and `deny_write`. The `deny_write` list keeps an existing directory
@@ -318,35 +329,17 @@ destination allowlist exists beside it.
 <a id="experimental-history-timer"></a>
 ### History persistence
 
-Box batches policy-history writes by default. The `experimental-idle-flush` Cargo
-feature in `crates/box/Cargo.toml` is enabled by default and selects this behavior.
-Both persistence modes use the public Dogwood 1.1.2 packages.
+Box batches policy-history writes in every build, including `--no-default-features` builds.
 
-Box selects thresholds of 1,000 events or one second, checked when an event arrives,
-and owns a separate one-second timer that also flushes while Box is idle. One second
-is a polling target, not a maximum persistence delay. A process crash before a
-completed flush can lose recent requests and outcomes. After restart, a count-based
-limit can admit requests that the missing events would have denied. These values
-are fixed by the build, not runtime configuration keys.
-
-To persist each event before returning from its submission, build Box and its helpers
-from the repository root with batching disabled:
-
-```sh
-cargo build --release --locked -p strands-box -p strands-box-containment --no-default-features
-```
-
-To retain the native filesystem policy build feature, also pass
-`--features native-filesystem-policy`. Its runtime selection remains separate.
-Passing `--all-features` or `--features experimental-idle-flush` enables batching again.
-There is no `box.toml` key for this build selection.
+The [operator guide](../../docs/user/policy.md#history-persistence-and-process-crashes)
+gives the flush thresholds, explains which events a crash can lose, and describes the
+impact on builds that previously persisted each event.
 
 After successful startup, explicit shutdown first stops the workload, closes policy reload and discovery admission,
 and joins the broker, discovery, native monitoring, and gateway connection workers.
 Box then stops and joins the timer and performs the final history flush. Gateway shutdown
 interrupts client sockets while allowing the existing upstream outcome handling to finish.
 Cleanup after a startup error is best effort; it does not certify that every producer stopped.
-Gateway workers are joined in both persistence modes.
 Shutdown can wait for an upstream request or callback to finish; it has no fixed completion deadline.
 
 A recorded timer failure stops the supervised workload and makes the run fail, even if
@@ -412,7 +405,7 @@ holds. The type is fixed when the configuration loads, before the box contacts t
 token route mints a phantom at open and a signed route does not.
 
 **A `[secret-source.<scheme>]` table declares the host program that reads a secret for a scheme.**
-It is experimental: it needs `[experimental-features] secret-sources = true`. The table takes `protocol`, `command`, `output`, `pass-env`, `pass-secret-env`, `reads`, and
+It needs no switch: `[experimental-features] secret-sources = true` has no effect, and `false` beside a table is refused. The table takes `protocol`, `command`, `output`, `pass-env`, `pass-secret-env`, `reads`, and
 `deny`, and `credentials::SecretSourceCommand` checks the first five. A reference in that scheme is
 then valid on an egress route and a remote MCP server (with `secret.env`), and on a backend
 `auth.ref` and a telemetry `secret.ref` (with no placeholder variable). An `env://NAME` or
@@ -719,6 +712,11 @@ per host process. Later `run` calls fail, even if the first call failed, unless 
 malformed `box_id`.
 Ship the matching Box helper binaries beside the host application.
 
+A run raises the open-file limit of the calling process, as
+[every box does](../../docs/user/config.md#agent-and-toolname), and does not put it back when the
+run ends. The host application keeps the raised limit, and each process that the application starts
+itself inherits it.
+
 To replace the running box's policy from a host thread:
 
 ```rust,no_run
@@ -735,6 +733,21 @@ Use `ReloadRefused::is_not_running()` to distinguish that case from a rejected p
 A rule for an MCP tool can reload only after Box loads that server's tool definitions.
 Without them, even reloading the unchanged policy is refused. If policy blocks discovery,
 waiting will not help. The current policy stays in place.
+
+To check the workload caps a tool will write into `[limits]`, before it writes them:
+
+```rust,no_run
+use strands_box::{ResourceLimit, ResourceLimitRefusal};
+
+match strands_box::check_resource_limits(&[(ResourceLimit::Memory, "\"8GB\"")]) {
+    Ok(()) => {}
+    Err(ResourceLimitRefusal::Invalid(limit)) => eprintln!("must be {}", limit.requirement()),
+    Err(ResourceLimitRefusal::SoftWithoutMemory) => eprintln!("set memory too"),
+}
+```
+
+Each value is TOML text, read as `[limits]` reads its key. The check passes or refuses the same
+values on every platform; whether this host can enforce a cap is decided when the box starts.
 
 To generate policy schemas:
 

@@ -49,6 +49,20 @@ in it. Two references to the same secret with different keys read it only once.
 `~/.aws`. On your own machine, set `AWS_PROFILE` to a profile in `~/.aws/config` before `box run`,
 or run the box under a tool that exports keys, such as `aws-vault exec work -- box run claude`.
 
+`aws` also takes the profile name from `AWS_DEFAULT_PROFILE`, and its two major versions read
+the two variables in opposite order. AWS CLI version 2 reads `AWS_DEFAULT_PROFILE` only when
+`AWS_PROFILE` isn't set. AWS CLI version 1 reads `AWS_DEFAULT_PROFILE` first. A route whose key
+is a bare `aws://` ([AWS credentials](../../../docs/cli/credentials.md#aws-credentials)) takes
+the profile name only from `AWS_PROFILE`. So `aws` and such a route can use two identities:
+
+- With only `AWS_DEFAULT_PROFILE` set, `aws` reads your secret as that profile. The route signs
+  as the `default` profile, or as the next identity that it finds.
+- With both variables set to different profiles and AWS CLI version 1, `aws` reads your secret
+  as the `AWS_DEFAULT_PROFILE` profile. The route signs as the `AWS_PROFILE` profile.
+
+To use one identity for both, set `AWS_PROFILE` and unset `AWS_DEFAULT_PROFILE`, or set both to
+the same profile. `aws --version` prints the version of your `aws`.
+
 ## What aws gets from your shell
 
 `aws` runs with your home folder, a `PATH` of `/usr/bin:/bin`, and only these variables, when your
@@ -56,7 +70,7 @@ shell sets them.
 
 Settings:
 
-- `AWS_PROFILE`, `AWS_REGION`, `AWS_DEFAULT_REGION`
+- `AWS_PROFILE`, `AWS_DEFAULT_PROFILE`, `AWS_REGION`, `AWS_DEFAULT_REGION`
 - `AWS_ROLE_ARN`, `AWS_WEB_IDENTITY_TOKEN_FILE`
 - `AWS_CONTAINER_CREDENTIALS_FULL_URI`, `AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`,
   `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE`
@@ -84,8 +98,11 @@ each key.
 
 ## Limitations
 
-- The secret must be in the region that `aws` uses: set `AWS_REGION`, or `region` in your AWS
-  profile. `aws` doesn't take the region from an ARN.
+- `aws` reads a reference that starts with `file://` or `fileb://` from that file, not as the
+  name of a secret (AWS CLI 1.18.147, 1.46.3, and 2.34.48). `box` doesn't check that file. Don't
+  write such a reference.
+- The secret must be in the region that `aws` uses: set `AWS_DEFAULT_REGION`, or `region` in your
+  AWS profile. AWS CLI version 2 also reads `AWS_REGION`, and version 1 doesn't. `aws` doesn't take the region from an ARN.
 - Keep the AWS profile that the plugin uses in `~/.aws/config` or `~/.aws/credentials`. The plugin
   doesn't pass `AWS_CONFIG_FILE` or `AWS_SHARED_CREDENTIALS_FILE`, because the box protects only
   the folders that the plugin lists. So `aws` doesn't see a file that one of them points to.
@@ -121,6 +138,15 @@ each key.
   The box doesn't close that folder in that run, unless `aws` makes it while the box reads your secrets. Expect the line for the two EKS token folders, which exist only in an EKS pod, and for `~/.aws` when you have none. See the [plugin reference](../../../docs/cli/plugins-reference.md#protect).
 
 ## Troubleshooting
+
+### The box stops on a secret whose name is also a path
+
+The name of a secret reaches `aws` as an argument, and `box` reads it as a path: a name that
+starts with `/`, such as `/prod/db/password`, as that full path, and any other name as a path
+from `/`, where Box starts `aws`. `box` stops the run when that path is in your project, in
+`~/.strands/box`, or in a folder the agent can write, or holds such a folder. So a secret named
+`tmp` stops the run when the agent can write a folder under `/tmp`. Use the ARN of the secret as
+the reference in place of its name.
 
 ### The box stops when it starts, with an error from aws
 

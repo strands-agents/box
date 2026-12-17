@@ -194,8 +194,9 @@ pub(crate) fn open_governed_upstream(
         host: &connect.host,
         port: connect.port,
     };
-    match state.effect_interceptor.intercept(&resolve) {
-        Ok(_decided) => {}
+    // The host permit is kept so a failed lookup is recorded as a connect that did not open.
+    let host_permit = match state.effect_interceptor.intercept(&resolve) {
+        Ok(permit) => permit,
         Err(error) => {
             emit_connect_decision(
                 state,
@@ -211,7 +212,7 @@ pub(crate) fn open_governed_upstream(
             };
             return Err(refusal);
         }
-    }
+    };
 
     // A backend re-routes the dial to a different host and port. Box resolves and dials only the
     // backend; it never resolves or dials the original destination. The host decision above already
@@ -248,6 +249,8 @@ pub(crate) fn open_governed_upstream(
 
     // Resolve-once + pin, honoring any supervisor DNS override. A resolution failure
     // is a hard 502, never a retry — and never a fallback to the original destination.
+    // Policy permitted the host, so the failure is that permit's outcome, a connect that did not
+    // open, as for an address that refuses the dial below; it is not a deny.
     let override_ip = state.dns_override(resolve_host);
     let pinned =
         match PinnedDestination::resolve_with_override(resolve_host, resolve_port, override_ip) {
@@ -256,10 +259,27 @@ pub(crate) fn open_governed_upstream(
                 emit_connect_decision(
                     state,
                     connect,
-                    AuditDecision::Deny,
+                    AuditDecision::Allow,
                     &error.to_string(),
                     correlation.clone(),
                 );
+                // A permit carries no reason, so the resolver's error goes to stderr, as for a
+                // request that fails after it is admitted.
+                let via = backend
+                    .as_ref()
+                    .map(|dial| format!(" (backend {}:{})", dial.host, dial.port))
+                    .unwrap_or_default();
+                diagnostics::diag!(
+                    B0501,
+                    "egress request to {}:{}{via} failed: {error}",
+                    connect.host,
+                    connect.port
+                );
+                // `NotFound` names a host that did not resolve; `PinnedDestination` keeps only the
+                // resolver's message, not its kind.
+                host_permit
+                    .record_outcome(EffectOutcome::ConnectFailed(io::ErrorKind::NotFound))
+                    .map_err(|_| OpenUpstreamError::Failed)?;
                 return Err(OpenUpstreamError::Failed);
             }
         };
@@ -604,6 +624,20 @@ mod tests {
             self.accepted.load(Ordering::SeqCst)
         }
 
+        /// The accept count once it reaches `want`, or after five seconds. `connect` can return
+        /// before the kernel queues the connection for `accept`, as macOS loopback does, so one
+        /// sweep can miss a connection that has already been made.
+        fn accepted_reaching(&self, want: usize) -> usize {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let counted = self.accepted();
+                if counted >= want || std::time::Instant::now() >= deadline {
+                    return counted;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+
         fn assert_healthy(&self) {
             let error = self.accept_error.lock().unwrap().clone();
             if let Some(error) = error {
@@ -611,18 +645,23 @@ mod tests {
             }
         }
 
-        /// Independent endpoint control: the host itself reaches this recorder and is counted.
+        /// Independent endpoint control: the host itself reaches this recorder and is counted. A
+        /// connection made just before, such as `confirm_closed`'s, can be queued after `before`
+        /// is read, so the count must rise rather than equal `before + 1`. The settling sweep
+        /// leaves no connection made before this call to inflate a caller's next snapshot.
         fn assert_live(&self) {
             let before = self.accepted();
             drop(
                 TcpStream::connect_timeout(&self.addr, std::time::Duration::from_secs(2))
                     .expect("the host reaches the recorder"),
             );
-            assert_eq!(
-                self.accepted(),
-                before + 1,
-                "the recorder counts a direct connection"
+            let counted = self.accepted_reaching(before + 1);
+            assert!(
+                counted > before,
+                "the recorder counts a direct connection: {counted} after {before}"
             );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            self.accepted();
         }
     }
 
@@ -736,7 +775,10 @@ mod tests {
             .expect("the permitted address connects");
         assert_eq!(upstream.peer_addr().unwrap(), SocketAddr::new(a, port));
         assert_eq!(policy.seen(), vec![(SocketAddr::new(a, port), true)]);
-        assert_eq!(permitted.accepted(), permitted_before + 1);
+        assert_eq!(
+            permitted.accepted_reaching(permitted_before + 1),
+            permitted_before + 1
+        );
         assert_eq!(refused.accepted(), refused_before);
         drop(upstream);
     }
@@ -867,7 +909,7 @@ mod tests {
             vec![(dead, true), (SocketAddr::new(b, port), true)]
         );
         assert_eq!(
-            refused.accepted(),
+            refused.accepted_reaching(refused_before + 1),
             refused_before + 1,
             "the recorder at the second answer is live"
         );
@@ -1009,7 +1051,7 @@ mod tests {
             SocketAddr::new(backend_ip, backend_port)
         );
         assert_eq!(
-            backend.accepted(),
+            backend.accepted_reaching(before + 1),
             before + 1,
             "the backend was dialled once"
         );
@@ -1090,6 +1132,71 @@ mod tests {
         assert!(
             matches!(result, Err(OpenUpstreamError::Failed)),
             "a backend that resolves to nothing fails closed"
+        );
+    }
+
+    /// An authority that permits everything and keeps each outcome recorded on a host decision.
+    #[derive(Default)]
+    struct HostOutcomes {
+        recorded: Arc<Mutex<Vec<EffectOutcome>>>,
+    }
+
+    struct HostPermit(Arc<Mutex<Vec<EffectOutcome>>>);
+    impl EffectPermit for HostPermit {
+        fn record_outcome(self: Box<Self>, outcome: EffectOutcome) -> io::Result<()> {
+            self.0.lock().unwrap().push(outcome);
+            Ok(())
+        }
+        fn mark_indeterminate(self: Box<Self>) {}
+    }
+
+    impl EffectInterceptor for HostOutcomes {
+        fn intercept(&self, attempt: &EffectAttempt<'_>) -> io::Result<Box<dyn EffectPermit>> {
+            Ok(match attempt {
+                EffectAttempt::Resolve { .. } => Box::new(HostPermit(Arc::clone(&self.recorded))),
+                _ => Box::new(NoopPermit),
+            })
+        }
+    }
+
+    /// A permitted host that fails to resolve is a connect that did not open: its host decision
+    /// records the failure, and its decision is the permit policy gave, not a deny.
+    #[test]
+    fn a_permitted_host_that_fails_to_resolve_records_a_failed_connect_not_a_deny() {
+        let policy = Arc::new(HostOutcomes::default());
+        let recorded = Arc::clone(&policy.recorded);
+        let mut shared = state(policy);
+        let emitter = StubEmitter::new();
+        shared.emitter = Box::new(emitter.clone());
+
+        // `.invalid` is reserved to never resolve (RFC 2606), so this is deterministic and offline.
+        let result = open_governed_upstream(
+            &shared,
+            &connect_to("no-such-host.invalid", 443),
+            &RequestId::new("t"),
+        );
+
+        assert!(
+            matches!(result, Err(OpenUpstreamError::Failed)),
+            "the workload still gets the failure's 502"
+        );
+        assert!(
+            matches!(
+                recorded.lock().unwrap().as_slice(),
+                [EffectOutcome::ConnectFailed(_)]
+            ),
+            "the host decision records the failed lookup: {:?}",
+            recorded.lock().unwrap()
+        );
+        let decisions: Vec<_> = emitter
+            .records()
+            .into_iter()
+            .map(|record| record.decision)
+            .collect();
+        assert_eq!(
+            decisions,
+            vec![AuditDecision::Allow],
+            "the connection decision is the permit policy gave"
         );
     }
 

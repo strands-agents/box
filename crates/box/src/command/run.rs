@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use policy::{Policy, ToolGrammars};
+use policy::{Policy, PolicyEngine, ToolGrammars};
 
 use crate::error::{BoxError, ConfigError, DaemonError};
 use crate::record::config::process::ProcessSpec;
@@ -16,7 +16,7 @@ use crate::record::layout::BoxRoot;
 use crate::run::commands::ConfiguredCommands;
 use crate::run::contain::boundary::{
     Boundary, EgressMode, Launch, RuntimeReach, ShebangInterpreters, Site,
-    file_watching_disclosure, incoming_mounts_disclosure,
+    file_watching_disclosure, incoming_mounts_disclosure, mach_disclosure,
 };
 use crate::run::contain::supervise::Contained;
 use crate::run::hosted::HostedBox;
@@ -24,7 +24,65 @@ use crate::run::lock::Lock;
 use crate::run::secret_sources::{SecretSources, TelemetrySecrets};
 use crate::run::telemetry;
 
-/// One locked box, before this run holds any authority over it.
+/// What one run opens its policy engine from.
+struct PolicyInputs {
+    /// Who the policy engine opens the history as.
+    operator: policy::Operator,
+    sources: Vec<Policy>,
+    grammars: ToolGrammars,
+    enforcement: crate::record::config::Enforcement,
+}
+
+impl PolicyInputs {
+    /// Open the one policy engine of the run over the history of `root`.
+    fn open(self, root: &BoxRoot) -> Result<PolicyEngine, BoxError> {
+        HostedBox::prepare_policy(
+            root,
+            &self.operator,
+            self.sources,
+            self.grammars,
+            self.enforcement,
+        )
+    }
+}
+
+/// When one run opens its policy engine.
+enum PolicyOpening {
+    /// The first run of a box directory opened the history in the step that stored the record,
+    /// and this is the engine or the refusal of that opening.
+    Opened(Box<Result<PolicyEngine, BoxError>>),
+    /// A box that has a history opens it in `hosted`, after the collector.
+    AfterCollector(PolicyInputs),
+}
+
+/// Store the record of a new box directory or prepare one that has a record, take the run lock,
+/// judge the directory, and on a first run open the policy history, with no other step between.
+fn commit_record_and_open_history(
+    root: &mut BoxRoot,
+    written: &Record,
+    existed: bool,
+    inputs: PolicyInputs,
+) -> Result<(Lock, PolicyOpening), BoxError> {
+    if existed {
+        root.initialize()?;
+    } else {
+        root.initialize_first_use(written)?;
+    }
+    let owned = acquire_run_lock(root)?;
+    // The guard judges the directory before this run makes a history.
+    root.verify_history_matches_record()?;
+    // A first run opens the history here. So no later refusal leaves a record with no history,
+    // which no later run accepts. A box that has a history opens it after the collector, so a
+    // run that stops before then writes no policy into it.
+    let opening = if existed {
+        PolicyOpening::AfterCollector(inputs)
+    } else {
+        PolicyOpening::Opened(Box::new(inputs.open(root)))
+    };
+    Ok((owned, opening))
+}
+
+/// One locked box, before `HostedBox::open`.
 struct LockedRun {
     root: BoxRoot,
     record: Record,
@@ -32,12 +90,17 @@ struct LockedRun {
     workspace: PathBuf,
     /// The arguments `run` appends to `[agent] command`.
     trailing: Vec<String>,
-    policy: Option<Policy>,
-    grammars: ToolGrammars,
-    /// The program each grammar in `grammars` decides, including a left-out tool's.
+    /// This box's one policy engine, or what `hosted` opens it from.
+    policy: PolicyOpening,
+    /// What the control-plane records of `policy` name.
+    policy_identity: telemetry::PolicyIdentity,
+    /// The program each tool grammar of the record decides, including a left-out tool's.
     grammar_programs: std::collections::BTreeSet<String>,
     sources: Vec<AuthoritySource>,
     owned: Lock,
+    /// The cgroup `[limits]` caps the workload in, created before any secret-source program runs.
+    #[cfg(target_os = "linux")]
+    workload_cgroup: Option<crate::run::resource_limits::WorkloadCgroup>,
 }
 
 impl LockedRun {
@@ -83,7 +146,33 @@ fn write_credential_stores(
 #[cfg(all(target_os = "linux", feature = "native-filesystem-policy"))]
 pub(crate) struct NativeSetup {
     contract: Option<RunContract>,
+    prepared_native: bool,
     guard: std::io::Result<Option<Arc<crate::run::native_enforcement::EntryGuard>>>,
+}
+
+#[cfg(all(target_os = "linux", feature = "native-filesystem-policy"))]
+impl NativeSetup {
+    fn guard_for(
+        self,
+        selected: bool,
+    ) -> Result<Option<Arc<crate::run::native_enforcement::EntryGuard>>, BoxError> {
+        if !selected {
+            return Ok(None);
+        }
+        if !self.prepared_native {
+            return Err(crate::error::SuperviseError::NativeSelectionChanged.into());
+        }
+        Ok(Some(
+            self.guard
+                .map_err(|source| crate::error::SuperviseError::Native {
+                    reason: format!("native filesystem setup failed: {source}"),
+                })?
+                .ok_or_else(|| crate::error::SuperviseError::Native {
+                    reason: "native filesystem interception requires CAP_BPF and CAP_PERFMON"
+                        .to_string(),
+                })?,
+        ))
+    }
 }
 
 #[cfg(all(target_os = "linux", feature = "native-filesystem-policy"))]
@@ -93,9 +182,12 @@ pub(super) fn prepare_native(config: &Path, has_callback: bool) -> Result<Native
     } else {
         Some(read_contract(config)?)
     };
-    let enabled = contract
-        .as_ref()
-        .is_none_or(RunContract::uses_native_filesystem);
+    // A callback may create or repair the configuration. Keep errors deferred until it runs,
+    // and read the authoritative contract afterward. A known opt-out needs no BPF programs.
+    let enabled = match &contract {
+        Some(contract) => contract.uses_native_filesystem(),
+        None => RunContract::native_selection(config).unwrap_or(true),
+    };
     let guard = crate::run::native_enforcement::EntryGuard::prepare(enabled);
     if guard.is_err() {
         crate::run::native_enforcement::EntryGuard::prepare(false).map_err(|source| {
@@ -104,7 +196,11 @@ pub(super) fn prepare_native(config: &Path, has_callback: bool) -> Result<Native
             }
         })?;
     }
-    Ok(NativeSetup { contract, guard })
+    Ok(NativeSetup {
+        contract,
+        prepared_native: enabled,
+        guard,
+    })
 }
 
 /// The program that each `[tool]` grammar in `record` decides.
@@ -306,31 +402,45 @@ pub(crate) async fn execute(
 ) -> Result<ExitCode, BoxError> {
     #[cfg(all(target_os = "linux", feature = "native-filesystem-policy"))]
     let ((locked, secrets), entry_guard) = {
-        let NativeSetup { contract, guard } = native_setup;
-        let contract = match contract {
+        let mut native_setup = native_setup;
+        let contract = match native_setup.contract.take() {
             Some(contract) => contract,
             None => read_contract(config)?,
         };
-        let guard = if contract.uses_native_filesystem() {
-            Some(
-                guard
-                    .map_err(|source| crate::error::SuperviseError::Native {
-                        reason: format!("native filesystem setup failed: {source}"),
-                    })?
-                    .ok_or_else(|| crate::error::SuperviseError::Native {
-                        reason: "native filesystem interception requires CAP_BPF and CAP_PERFMON"
-                            .to_string(),
-                    })?,
-            )
-        } else {
-            drop(guard);
-            None
-        };
+        let guard = native_setup.guard_for(contract.uses_native_filesystem())?;
         (prepare_contract(contract, config, argv, box_id)?, guard)
     };
     #[cfg(not(all(target_os = "linux", feature = "native-filesystem-policy")))]
     let (locked, secrets) = prepare(config, argv, box_id)?;
     locked.announce_credential_stores()?;
+    // Created before anything contained starts, so the agent, each tool, and each MCP server join
+    // it, and before any secret-source program runs, since it needs no secret: no vault program
+    // runs for a box whose cap the host cannot enforce. Secret-source programs do not join it;
+    // only contained launches do.
+    #[cfg(target_os = "linux")]
+    let mut locked = locked;
+    #[cfg(target_os = "linux")]
+    if let Some(limits) = locked.record.limits.resources() {
+        use crate::run::resource_limits::{Unenforceable, WorkloadCgroup, place};
+        let refusal = |reason| {
+            let keys = limits.keys();
+            match reason {
+                Unenforceable::LauncherLimit { .. } => {
+                    crate::error::Internal::LauncherLimit { keys, reason }
+                }
+                reason => crate::error::Internal::ResourceLimits { keys, reason },
+            }
+        };
+        // A login session outside the user's delegated subtree, as over SSH, can't move the
+        // workload into a cgroup below it, so the trusted process asks the user's systemd to move
+        // it first; any other launcher outside that subtree, such as a service, is refused. The
+        // workload never reaches that bus. Only a move read back from `/proc/self/cgroup` counts,
+        // and no cap is written before it is.
+        let placement = place().await.map_err(refusal)?;
+        let cgroup = WorkloadCgroup::create(limits, &placement).map_err(refusal)?;
+        ::diagnostics::diag!(B0216, "{}", cgroup.disclosure());
+        locked.workload_cgroup = Some(cgroup);
+    }
     // No collector exists yet, so a read that fails here is stated on stderr alone.
     let (fetched, secrets) =
         off_the_worker(move || secrets.fetch_telemetry(::diagnostics::stderr())).await;
@@ -397,36 +507,24 @@ async fn hosted(
         std::sync::Arc<crate::run::native_enforcement::EntryGuard>,
     >,
 ) -> Result<ExitCode, BoxError> {
-    let sources: Vec<Policy> = locked.policy.into_iter().collect();
-    let subject = telemetry::policy_subject(&sources);
-    let operator = crate::record::config::policy_operator()?;
+    #[cfg(target_os = "linux")]
+    let workload_cgroup = locked.workload_cgroup;
+    let identity = locked.policy_identity;
     let enforcement = locked.record.enforcement;
-    let policy = match HostedBox::prepare_policy(
-        &locked.root,
-        &operator,
-        sources,
-        locked.grammars,
-        enforcement,
-    ) {
+    let opened = match locked.policy {
+        PolicyOpening::Opened(outcome) => *outcome,
+        PolicyOpening::AfterCollector(inputs) => inputs.open(&locked.root),
+    };
+    let policy = match opened {
         Ok(engine) => {
             for warning in engine.warnings() {
                 ::diagnostics::diag!({ warning.code() }, "{warning}");
             }
-            collector.control(
-                telemetry::ControlRecord::completed(
-                    telemetry::ControlOperation::PolicyInstalled,
-                    &subject,
-                )
-                .enforcing(enforcement.as_str()),
-            );
+            collector.control(identity.installed(enforcement.as_str()));
             engine
         }
         Err(refusal) => {
-            collector.control(telemetry::ControlRecord::refused(
-                telemetry::ControlOperation::PolicyRefused,
-                &subject,
-                &refusal.to_string(),
-            ));
+            collector.control(identity.refused(&refusal.to_string()));
             return Err(refusal);
         }
     };
@@ -513,6 +611,12 @@ async fn hosted(
         stored: &locked.record,
         protected_sources: &locked.sources,
     };
+    // The cap's escape check needs the judged grants, so it follows `HostedBox::open`; it starts
+    // nothing.
+    #[cfg(target_os = "linux")]
+    if workload_cgroup.is_some() {
+        crate::run::resource_limits::refuse_escaping_grants(hosted.approved().grants())?;
+    }
     for (label, spec) in &locked.record.tool {
         let table = format!("[tool.{label}]");
         let boundary = Boundary::translate(
@@ -557,6 +661,11 @@ async fn hosted(
         }
         if cfg!(target_os = "macos") && contained.spec.file_watching {
             ::diagnostics::diag!(B0206, "{}", file_watching_disclosure(&table));
+        }
+        if cfg!(target_os = "macos")
+            && let Some(text) = mach_disclosure(&table, &contained.spec.mach)
+        {
+            ::diagnostics::diag!(B0215, "{text}");
         }
     }
     let boundary = Boundary::translate(
@@ -606,7 +715,14 @@ async fn hosted(
         },
     )
     .await?;
-    contained.wait().await
+    let outcome = contained.wait().await;
+    #[cfg(target_os = "linux")]
+    if let Some(cgroup) = workload_cgroup {
+        cgroup.report();
+        // Removing the cgroup waits for its last members to leave, which blocks.
+        let _ = tokio::task::spawn_blocking(move || drop(cgroup)).await;
+    }
+    outcome
 }
 
 /// The agent's `HOME`: its `env.HOME`, else the operator's own home.
@@ -656,7 +772,8 @@ fn settle_tools(
     Ok((SettledTools { record, left_out }, secrets))
 }
 
-/// Lock the box directory of `contract`, check its secret sources, and commit its record.
+/// Lock the box directory of `contract`, check its secret sources, commit its record, and on its
+/// first run open its policy history.
 fn prepare_contract(
     contract: RunContract,
     config: &Path,
@@ -690,13 +807,20 @@ fn prepare_contract(
     let (SettledTools { record, left_out }, secrets) = settle_tools(&request.record, |record| {
         SecretSources::check(record, &request.sources, ::diagnostics::stderr())
     })?;
-    if existed {
-        root.initialize()?;
-    } else {
-        root.initialize_first_use(&request.record)?;
-    }
-    let owned = acquire_run_lock(&root)?;
-    root.verify_history_matches_record()?;
+    // Before the record is stored, so no refusal sits between the record and the history of a
+    // first run.
+    let operator = crate::record::config::policy_operator()?;
+    let sources: Vec<Policy> = request.policy.iter().cloned().collect();
+    let policy_identity = telemetry::PolicyIdentity::of(&sources);
+    let inputs = PolicyInputs {
+        operator,
+        sources,
+        grammars: request.grammars.clone(),
+        enforcement: record.enforcement,
+    };
+    // `hosted` records the outcome of the opening once the collector is open.
+    let (owned, policy) =
+        commit_record_and_open_history(&mut root, &request.record, existed, inputs)?;
 
     let aliased = request.record.mcp.clone();
     if !existed || !project_matches_record(&request, &root)? {
@@ -725,11 +849,13 @@ fn prepare_contract(
         record,
         workspace,
         trailing: trailing_arguments(argv)?,
-        policy: request.policy,
-        grammars: request.grammars,
+        policy,
+        policy_identity,
         grammar_programs,
         sources: request.sources,
         owned,
+        #[cfg(target_os = "linux")]
+        workload_cgroup: None,
     };
     Ok((locked, secrets))
 }
@@ -791,6 +917,7 @@ mod tests {
     fn spec(command: &str, read: &[&str], write: &[&str]) -> ProcessSpec {
         ProcessSpec {
             file_watching: false,
+            mach: Default::default(),
             native_filesystem_policy: None,
             command: vec![command.to_string()],
             workspace: None,
@@ -1084,7 +1211,7 @@ mod tests {
                 crate::record::config::secret_source::tests::entries(&program.table("op", &link));
             record
         };
-        let check = |record: &Record| SecretSources::check_for_tests(record, std::io::sink());
+        let check = |record: &Record| SecretSources::check(record, &[], std::io::sink());
 
         let (SettledTools { record, left_out }, _) =
             settle_tools(&stored(&absent, &[folder_of_the_source]), check)
@@ -1148,5 +1275,139 @@ mod tests {
             String::from_utf8(output).expect("the announcement is UTF-8"),
             "strands-box: note[B0202]: [tool.aws-suite]: exposes ~/.aws/\\u{1b}[2J\\u{202e} (read)\n"
         );
+    }
+
+    #[cfg(all(target_os = "linux", feature = "native-filesystem-policy"))]
+    mod native_setup {
+        use super::*;
+
+        #[test]
+        fn existing_callback_opt_out_skips_native_preparation() {
+            for selection in [
+                "",
+                "[experimental-features]\nnative-filesystem-policy = false\n",
+            ] {
+                let root = tempfile::tempdir().expect("configuration directory");
+                let state = root.path().join("state");
+                let config = root.path().join("box.toml");
+                let quote = |path: &Path| toml::Value::String(path.display().to_string());
+                std::fs::write(
+                    &config,
+                    format!(
+                        "name = \"native-opt-out\"\nbox_dir = {}\n{selection}",
+                        quote(&state)
+                    ),
+                )
+                .expect("write the opted-out configuration");
+
+                let setup = prepare_native(&config, true).expect("prepare the callback run");
+
+                assert!(
+                    !setup.prepared_native,
+                    "an existing opt-out must not request native guard preparation"
+                );
+                assert!(
+                    setup.contract.is_none(),
+                    "the callback still precedes the contract read"
+                );
+                assert!(
+                    matches!(setup.guard, Ok(None)),
+                    "no guard is loaded for an opt-out"
+                );
+                assert!(!state.exists(), "selection inspection creates no Box state");
+            }
+        }
+
+        #[cfg(target_arch = "aarch64")]
+        #[tokio::test]
+        async fn execute_refuses_callback_enabling_native_after_preparation() {
+            let root = tempfile::tempdir_in("/var/tmp").expect("configuration directory");
+            let config = root.path().join("box.toml");
+            let quote = |path: &Path| toml::Value::String(path.display().to_string());
+            let configuration = |enabled: bool| {
+                format!(
+                    "name = \"late-native\"\nbox_dir = {}\n\
+                     [experimental-features]\nnative-filesystem-policy = {enabled}\n\
+                     [agent]\ncommand = [\"/usr/bin/true\"]\nworkspace = {}\n",
+                    quote(&root.path().join("state")),
+                    quote(root.path()),
+                )
+            };
+            std::fs::write(&config, configuration(false)).expect("write the initial configuration");
+            let setup = prepare_native(&config, true).expect("prepare before the callback");
+            std::fs::write(&config, configuration(true))
+                .expect("the callback enables native policy");
+
+            let error = execute(&config, &[], None, None, None, None, setup)
+                .await
+                .expect_err("late native selection refuses before preparing the workload");
+            assert_eq!(error.code(), ::diagnostics::Code::B0112.into());
+            assert_eq!(
+                error.to_string(),
+                "workload process control failed: native filesystem selection changed after capability preparation; restart with native filesystem policy already enabled",
+                "execution must check the callback's final native selection"
+            );
+        }
+
+        #[test]
+        fn native_guard_setup_failure_keeps_host_diagnostic() {
+            let setup = NativeSetup {
+                contract: None,
+                prepared_native: true,
+                guard: Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "loader denied",
+                )),
+            };
+            let error = setup
+                .guard_for(true)
+                .err()
+                .expect("a native loader failure refuses startup");
+            assert_eq!(error.code(), ::diagnostics::Code::B0108.into());
+            assert_eq!(
+                error.to_string(),
+                "workload process control failed: native filesystem setup failed: loader denied"
+            );
+        }
+
+        #[test]
+        fn native_selection_requires_prior_preparation() {
+            for prepared_native in [false, true] {
+                for selected in [false, true] {
+                    let setup = NativeSetup {
+                        contract: None,
+                        prepared_native,
+                        guard: Ok(None),
+                    };
+                    let result = setup.guard_for(selected);
+                    if !selected {
+                        assert!(
+                            matches!(result, Ok(None)),
+                            "an opt-out needs no native guard"
+                        );
+                    } else {
+                        let error = result
+                            .err()
+                            .expect("native selection without a guard refuses");
+                        let expected_code = if prepared_native {
+                            ::diagnostics::Code::B0108
+                        } else {
+                            ::diagnostics::Code::B0112
+                        };
+                        assert_eq!(error.code(), expected_code.into());
+                        let expected = if prepared_native {
+                            "native filesystem interception requires CAP_BPF and CAP_PERFMON"
+                        } else {
+                            "native filesystem selection changed after capability preparation; restart with native filesystem policy already enabled"
+                        };
+                        assert_eq!(
+                            error.to_string(),
+                            format!("workload process control failed: {expected}"),
+                            "distinguish late activation from missing loader capabilities"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

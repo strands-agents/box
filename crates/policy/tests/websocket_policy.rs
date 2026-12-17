@@ -121,6 +121,7 @@ fn handshake<'a>(host: &'a str, path: &'a str, websocket: bool) -> EffectAttempt
         body_bytes: 0,
         intercepted: true,
         mcp: None,
+        mcp_source: None,
         websocket,
     }
 }

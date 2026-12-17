@@ -1287,6 +1287,77 @@ fn a_toolchain_the_host_lacks_leaves_the_run_and_its_dependencies() {
     );
 }
 
+/// **A path or a `command` element written `~//` is refused**, in a filesystem list, a `command`,
+/// and a secret source: it names no path under the home, and Box Core reads the rest as a full
+/// path. An `env` value is not a path and stays as written.
+#[test]
+fn a_value_with_a_second_slash_after_the_tilde_is_refused() {
+    let scene = Scene::new();
+    let agent = "[agent]\ncommand = [\"/bin/x\"]";
+    for text in [
+        format!("{agent}\nfilesystem.read = [\"~//etc\"]"),
+        "[agent]\ncommand = [\"~//bin/x\"]".to_string(),
+        format!("{agent}\n[tool.t]\ncommand = [\"~//bin/x\"]"),
+        format!("{agent}\n[secret-source.vault]\ncommand = [\"~//bin/vault\", \"{{ref}}\"]"),
+        format!("{agent}\n[telemetry.t]\nkind = \"file\"\ndestination = \"~//tmp/records.jsonl\""),
+        format!("{agent}\n[tool.t]\ncommand = [\"/bin/x\", \"~/${{{{ home }}}}/y\"]"),
+    ] {
+        let error = scene.compile(&profile(&text), None).expect_err("a refusal");
+        assert!(
+            error.to_string().contains("has a second `/` after `~`"),
+            "{text}: {error}"
+        );
+    }
+    let mounts = format!("{agent}\nfilesystem.receive_mounts = [\"~//mnt\"]");
+    let error = scene
+        .compile_using_in(
+            &profile(&mounts),
+            &Context {
+                workspace: scene.workspace(),
+                os: "linux",
+            },
+            &mut Fixed,
+            "/usr/bin:/bin",
+        )
+        .expect_err("a refusal");
+    assert!(
+        error.to_string().contains("has a second `/` after `~`"),
+        "{error}"
+    );
+
+    std::fs::create_dir_all(scene.home().join("etc")).expect("a folder");
+    let home = std::fs::canonicalize(scene.home()).expect("a real home");
+    for entry in ["~/etc", "${{ home }}//etc"] {
+        let compiled = scene
+            .compile(
+                &profile(&format!("{agent}\nfilesystem.read = [\"{entry}\"]")),
+                None,
+            )
+            .expect("a compile");
+        let read = &table(&compiled)["agent"]["filesystem"]["read"];
+        assert!(
+            read.as_array()
+                .expect("a list")
+                .contains(&home.join("etc").display().to_string().into()),
+            "{entry}: {}",
+            compiled.box_toml
+        );
+    }
+
+    let compiled = scene
+        .compile(
+            &profile(&format!("{agent}\n[agent.env]\nNOTE = \"~//x\"")),
+            None,
+        )
+        .expect("an env value is not a path");
+    assert_eq!(
+        table(&compiled)["agent"]["env"]["NOTE"].as_str(),
+        Some("~//x"),
+        "{}",
+        compiled.box_toml
+    );
+}
+
 #[test]
 fn the_agent_enters_reads_and_writes_the_workspace() {
     let scene = Scene::new();
@@ -1791,13 +1862,18 @@ fn the_shell_limits_are_checked_and_no_key_of_a_pack() {
         (
             "[limits]\nshell = 60\n",
             "`[limits]` holds only `shell.timeout`, `shell.max_input`, `shell.max_stdin`, \
-             and `shell.max_output`",
+             `shell.max_output`, `workload.processes`, `workload.memory`, \
+             `workload.memory-soft`, and `workload.cpu`",
         ),
         (
             "limits = 600\n",
             "`[limits]` holds only `shell.timeout`, `shell.max_input`, `shell.max_stdin`, \
-             and `shell.max_output`",
+             `shell.max_output`, `workload.processes`, `workload.memory`, \
+             `workload.memory-soft`, and `workload.cpu`",
         ),
+        // The profile spells the caps its own way, not as Box Core's `[limits]` does.
+        ("[limits]\nprocesses = 64\n", "processes"),
+        ("[limits]\nworkload.memory_soft = \"50%\"\n", "memory_soft"),
     ] {
         let text = if extra.starts_with('[') {
             format!("{agent}{extra}")
@@ -1816,6 +1892,91 @@ fn the_shell_limits_are_checked_and_no_key_of_a_pack() {
         refusal.contains("a pack holds no `limits`; `limits` belongs in a profile"),
         "{refusal}"
     );
+}
+
+#[test]
+fn the_workload_limits_reach_box_toml_under_box_cores_keys_on_linux_and_drop_elsewhere() {
+    let agent = "[agent]\ncommand = [\"/usr/bin/true\"]\nfilesystem.read = [\"/usr/bin/true\"]\n";
+    let limits = "[limits]\nshell.timeout = 600\nworkload.processes = 64\n\
+                  workload.memory = \"256M\"\nworkload.memory-soft = \"50%\"\nworkload.cpu = 0.5\n";
+    let compiled = Scene::new()
+        .compile(&profile(&format!("{agent}{limits}")), None)
+        .expect("a compile");
+    let engine = if cfg!(target_os = "linux") {
+        "processes = 64\nmemory = \"256M\"\nmemory_soft = \"50%\"\ncpu = 0.5\n\
+         [shell]\ntimeout = 600\n"
+    } else {
+        "[shell]\ntimeout = 600\n"
+    };
+    assert_eq!(
+        table(&compiled).get("limits"),
+        Some(&toml::Value::Table(engine.parse().expect("TOML")))
+    );
+    assert_eq!(
+        compiled.limits_dropped.as_deref(),
+        (!cfg!(target_os = "linux")).then_some(
+            "[limits] workload.processes, workload.memory, workload.memory-soft, workload.cpu: \
+             only Linux caps a box's processes, memory, and CPU"
+        )
+    );
+    // Without a workload cap, the run gets no Box Core cap and no `ignored` line.
+    let compiled = Scene::new()
+        .compile(
+            &profile(&format!("{agent}[limits]\nworkload = {{}}\n")),
+            None,
+        )
+        .expect("a compile");
+    assert_eq!(
+        table(&compiled).get("limits"),
+        Some(&toml::Value::Table(
+            "[shell]\ntimeout = false\n".parse().expect("TOML")
+        ))
+    );
+    assert_eq!(compiled.limits_dropped, None);
+}
+
+#[test]
+fn box_core_checks_the_workload_limits_and_the_refusal_names_the_profiles_key() {
+    let scene = Scene::new();
+    let agent = "[agent]\ncommand = [\"/usr/bin/true\"]\n";
+    for (line, expected) in [
+        (
+            "workload.processes = 0",
+            "`limits.workload.processes` must be a positive integer number of processes, at \
+             most 4194304",
+        ),
+        (
+            "workload.processes = 4194305",
+            "`limits.workload.processes` must be a positive integer",
+        ),
+        (
+            "workload.memory = \"8GB\"",
+            "`limits.workload.memory` must be a positive number of bytes, or a string such as \
+             \"512M\" or \"8G\"",
+        ),
+        (
+            "workload.memory = \"1G\"\nworkload.memory-soft = \"150%\"",
+            "`limits.workload.memory-soft` must be a percent of the memory cap from 1% to 100%",
+        ),
+        (
+            "workload.cpu = 0",
+            "`limits.workload.cpu` must be a number of CPUs from 0.01 to 4096",
+        ),
+        (
+            "workload.cpu = \"2\"",
+            "`limits.workload.cpu` must be a number of CPUs",
+        ),
+        (
+            "workload.memory-soft = \"50%\"",
+            "`limits.workload.memory-soft` is a share of `limits.workload.memory`; set \
+             `workload.memory`, or remove `workload.memory-soft`",
+        ),
+        ("workload.io = 1", "io"),
+        ("workload = 5", "`[limits]` holds only `shell.timeout`"),
+    ] {
+        let refusal = scene.resolve_refusal(&format!("{agent}[limits]\n{line}\n"));
+        assert!(refusal.contains(expected), "{line}: {refusal}");
+    }
 }
 
 #[test]
@@ -2429,6 +2590,101 @@ fn a_deny_write_folder_outside_every_write_grant_is_dropped() {
         !compiled.policy.contains("deny_write"),
         "{}",
         compiled.policy
+    );
+}
+
+#[test]
+fn a_file_entry_inside_a_folder_entry_is_dropped_unless_it_links_out() {
+    let scene = Scene::new();
+    let managed = scene.root.join("managed");
+    std::fs::create_dir_all(&managed).expect("a managed folder");
+    std::fs::write(managed.join("managed-settings.json"), "{}").expect("a regular file");
+    std::fs::write(managed.join("deployed.json"), "{}").expect("a file in the folder");
+    std::os::unix::fs::symlink(managed.join("deployed.json"), managed.join("CLAUDE.md"))
+        .expect("a link inside the folder");
+    let outside = scene.root.join("outside.json");
+    std::fs::write(&outside, "{}").expect("a file outside the folder");
+    std::os::unix::fs::symlink(&outside, managed.join("managed-mcp.json"))
+        .expect("a link out of the folder");
+    let link_in = scene.root.join("settings-link.json");
+    std::os::unix::fs::symlink(managed.join("deployed.json"), &link_in)
+        .expect("a link from outside into the folder");
+    let writable = scene.root.join("writable");
+    std::fs::create_dir_all(&writable).expect("a writable folder");
+    std::fs::write(writable.join("state"), "s").expect("a file in the writable folder");
+    let folder = managed.display().to_string();
+    let link_in = link_in.display().to_string();
+    let writable = writable.display().to_string();
+    let text = format!(
+        "[agent]\ncommand = [\"/usr/bin/true\"]\nfilesystem.read = [\"{folder}\", \"{writable}\"]\n\
+         filesystem.write = [\"{writable}\"]\nfilesystem.write_file = [\"{writable}/state\"]\n\
+         filesystem.read_file = [\n\
+         {{ path = \"{folder}/managed-settings.json\", optional = true }},\n\
+         {{ path = \"{folder}/CLAUDE.md\", optional = true }},\n\
+         {{ path = \"{folder}/managed-mcp.json\", optional = true }},\n\
+         \"{link_in}\",\n\
+         \"{folder}/absent.json\",\n]"
+    );
+    let compiled = scene.compile(&profile(&text), None).expect("a compile");
+    let config: toml::Table = toml::from_str(&compiled.box_toml).expect("box.toml");
+    let filesystem = &config["agent"]["filesystem"];
+    let files: Vec<&str> = filesystem["read_file"]
+        .as_array()
+        .expect("a read_file list")
+        .iter()
+        .filter_map(toml::Value::as_str)
+        .collect();
+    assert_eq!(files.len(), 3, "{}", compiled.box_toml);
+    assert!(
+        files.iter().any(|file| file.ends_with("managed-mcp.json")),
+        "{}",
+        compiled.box_toml
+    );
+    assert!(
+        files
+            .iter()
+            .any(|file| file.ends_with("settings-link.json")),
+        "{}",
+        compiled.box_toml
+    );
+    assert!(
+        files.iter().any(|file| file.ends_with("absent.json")),
+        "{}",
+        compiled.box_toml
+    );
+    assert!(
+        filesystem.get("write_file").is_none(),
+        "{}",
+        compiled.box_toml
+    );
+}
+
+#[test]
+fn a_file_entry_inside_a_folder_entry_of_an_mcp_server_is_dropped() {
+    let scene = Scene::new();
+    let folder = scene.root.join("notes");
+    std::fs::create_dir_all(&folder).expect("a folder");
+    std::fs::write(folder.join("a.md"), "a").expect("a file");
+    let folder = folder.display().to_string();
+    let text = format!(
+        "[agent]\ncommand = [\"/usr/bin/true\"]\n[mcp.local]\ntype = \"stdio\"\n\
+         command = [\"/usr/bin/true\"]\nfilesystem.read = [\"{folder}\"]\n\
+         filesystem.read_file = [\"{folder}/a.md\"]"
+    );
+    let compiled = scene.compile(&profile(&text), None).expect("a compile");
+    let config: toml::Table = toml::from_str(&compiled.box_toml).expect("box.toml");
+    let filesystem = &config["mcp"]["local"]["filesystem"];
+    assert!(
+        filesystem.get("read_file").is_none(),
+        "{}",
+        compiled.box_toml
+    );
+    assert!(
+        filesystem["read"]
+            .as_array()
+            .is_some_and(|read| !read.is_empty()),
+        "{}",
+        compiled.box_toml
     );
 }
 
@@ -9202,7 +9458,7 @@ fn a_pack_declares_no_mcp_server_and_a_profile_still_can() {
                     "a pack declares no MCP server; it names its agent's MCP configuration in \
                      `[[mcp-servers]]`, and `[mcp.<name>]` with a `type` belongs in a profile; \
                      a pack's `[mcp.fetch]` adds to a server this run finds, and holds only \
-                     `filesystem` and `network`, not `type`"
+                     `filesystem`, `network`, and `mach`, not `type`"
                 ),
                 "{reason}"
             );
@@ -11690,6 +11946,129 @@ fn a_packs_addition_that_no_server_takes_is_dropped_and_names_the_pack() {
     );
 }
 
+/// A pack that adds every local grant to the server playwright.
+const LOCAL_GRANTS_PACK: &str = "[mcp.playwright.filesystem]\nread = [\"/usr\"]\n\
+     [mcp.playwright.mach]\nregister = [\"org.chromium.Chromium.MachPortRendezvousServer.*\"]\n\
+     [mcp.playwright.network]\ncontain_egress = false";
+
+#[test]
+fn a_packs_local_grants_on_a_remote_server_the_profile_declares_are_dropped_and_reported() {
+    let (scene, bin) = servers_scene();
+    scene.share("extra", LOCAL_GRANTS_PACK);
+    let (resolved, compiled) = scene
+        .compile_using(
+            &profile(
+                "packs = [\"@box/agent\", \"@box/extra\"]\n[agent]\ncommand = [\"/bin/x\"]\n\
+                 [mcp.playwright]\ntype = \"http\"\ndestinations = [\"localhost:8931\"]",
+            ),
+            &mut OnPath(bin),
+            "/usr/bin:/bin",
+        )
+        .expect("a compile");
+    let file = table(&compiled);
+    let server = &file["mcp"]["playwright"];
+    assert_eq!(
+        server["type"].as_str(),
+        Some("http"),
+        "{}",
+        compiled.box_toml
+    );
+    for key in ["filesystem", "mach", "network"] {
+        assert!(
+            server.get(key).is_none(),
+            "Box Core refuses `{key}` on a remote server: {}",
+            compiled.box_toml
+        );
+    }
+    let pack = scene
+        .root
+        .join("packs/extra/pack.toml")
+        .display()
+        .to_string();
+    let reason =
+        format!("set in {pack}, and a remote server has no process in the box to grant it to");
+    assert_eq!(
+        resolved.servers.dropped_lines(&scene.home()),
+        ["`filesystem`", "`mach`", "`network`"].map(|key| (
+            key.to_string(),
+            "playwright".to_string(),
+            "test.toml".to_string(),
+            reason.clone(),
+        )),
+        "each drop names the server, the profile that declares it, and the pack that sets the grant"
+    );
+}
+
+#[test]
+fn a_packs_local_grants_on_a_remote_server_are_dropped_and_name_the_pack() {
+    let (scene, bin) = servers_scene();
+    std::fs::write(
+        scene.home().join(".agent.json"),
+        r#"{"mcpServers": {"playwright": {"type": "http", "url": "http://localhost:8931/mcp"}}}"#,
+    )
+    .expect("a host file");
+    scene.share("extra", LOCAL_GRANTS_PACK);
+    let (resolved, compiled) = scene
+        .compile_using(
+            &profile(
+                "packs = [\"@box/agent\", \"@box/extra\"]\n[agent]\ncommand = [\"/bin/x\"]\n\
+                 [mcp.playwright.filesystem]\nread = [\"/opt\"]",
+            ),
+            &mut OnPath(bin),
+            "/usr/bin:/bin",
+        )
+        .expect("a compile");
+    let file = table(&compiled);
+    let server = &file["mcp"]["playwright"];
+    assert_eq!(
+        server["type"].as_str(),
+        Some("http"),
+        "{}",
+        compiled.box_toml
+    );
+    for key in ["filesystem", "mach", "network"] {
+        assert!(
+            server.get(key).is_none(),
+            "Box Core refuses `{key}` on a remote server: {}",
+            compiled.box_toml
+        );
+    }
+    let [server] = resolved.servers.detected.as_slice() else {
+        panic!("one server: {:?}", resolved.servers);
+    };
+    let pack = scene
+        .root
+        .join("packs/extra/pack.toml")
+        .display()
+        .to_string();
+    let reason = |files: &str| {
+        format!("set in {files}, and a remote server has no process in the box to grant it to")
+    };
+    let [
+        (filesystem, from_both),
+        (mach, from_pack),
+        (network, network_from),
+    ] = server.dropped.as_slice()
+    else {
+        panic!("three drops: {:?}", server.dropped);
+    };
+    assert_eq!(
+        (filesystem.as_str(), mach.as_str(), network.as_str()),
+        ("`filesystem`", "`mach`", "`network`")
+    );
+    assert_eq!(
+        from_pack,
+        &reason(&pack),
+        "only the pack holds `mach`, though the profile adds to the server too"
+    );
+    assert_eq!(network_from, &reason(&pack));
+    assert!(
+        from_both.starts_with(&format!("set in {pack} and "))
+            && from_both.ends_with(&reason("test.toml")["set in ".len()..]),
+        "the pack and the profile both hold `filesystem`: {from_both}"
+    );
+}
+
 #[test]
 fn a_packs_addition_holds_only_grants() {
     let (scene, _) = servers_scene();
@@ -11708,7 +12087,7 @@ fn a_packs_addition_holds_only_grants() {
                 assert!(path.ends_with("packs/extra/pack.toml"), "{key}: {path:?}");
                 assert!(
                     reason.ends_with(&format!(
-                        "holds only `filesystem` and `network`, not `{key}`"
+                        "holds only `filesystem`, `network`, and `mach`, not `{key}`"
                     )),
                     "{key}: {reason}"
                 );
@@ -11716,19 +12095,69 @@ fn a_packs_addition_holds_only_grants() {
             other => panic!("{key}: a refusal, not {other:?}"),
         }
     }
+    for (section, list) in [
+        ("filesystem", "read = [\"/usr\"]"),
+        ("mach", "lookup = [\"org.example\"]"),
+    ] {
+        scene.share(
+            "extra",
+            &format!("[mcp.fetch.{section}]\nwhen = \"linux\"\n{list}"),
+        );
+        match scene.resolve(&profile(
+            "packs = [\"@box/agent\", \"@box/extra\"]\n[agent]\ncommand = [\"/bin/x\"]",
+        )) {
+            Err(Error::Profile { reason, .. }) => assert!(
+                reason.starts_with(&format!("a pack's `[mcp.fetch.{section}]` takes no `when`")),
+                "{reason}"
+            ),
+            other => panic!("{section}: a refusal, not {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_packs_mach_grant_joins_the_profiles_and_reaches_the_detected_server() {
+    let (scene, bin) = servers_scene();
+    std::fs::write(
+        scene.home().join(".agent.json"),
+        r#"{"mcpServers": {"fetch": {"command": "fetcher"}}}"#,
+    )
+    .expect("a host file");
+    let rendezvous = "org.chromium.Chromium.MachPortRendezvousServer.*";
     scene.share(
         "extra",
-        "[mcp.fetch.filesystem]\nwhen = \"linux\"\nread = [\"/usr\"]",
-    );
-    match scene.resolve(&profile(
-        "packs = [\"@box/agent\", \"@box/extra\"]\n[agent]\ncommand = [\"/bin/x\"]",
-    )) {
-        Err(Error::Profile { reason, .. }) => assert!(
-            reason.starts_with("a pack's `[mcp.fetch.filesystem]` takes no `when`"),
-            "{reason}"
+        &format!(
+            "[mcp.fetch.mach]\nregister = [{rendezvous:?}]\n\
+             lookup = [{rendezvous:?}, {{ value = \"org.example.mac\", when = \"macos\" }}, \
+             {{ value = \"org.example.linux\", when = \"linux\" }}]"
         ),
-        other => panic!("a refusal, not {other:?}"),
-    }
+    );
+    let text = format!(
+        "packs = [\"@box/agent\", \"@box/extra\"]\n[agent]\ncommand = [\"/bin/x\"]\n\
+         [mcp.fetch.mach]\nlookup = [{rendezvous:?}, \"org.example.helper\"]"
+    );
+    let (resolved, compiled) = scene
+        .compile_using(&profile(&text), &mut OnPath(bin), "/usr/bin:/bin")
+        .expect("a compile");
+    assert!(
+        resolved.servers.skipped.is_empty(),
+        "{:?}",
+        resolved.servers
+    );
+    let file = table(&compiled);
+    assert_eq!(
+        strings(&file["mcp"]["fetch"]["mach"]["register"]),
+        [rendezvous],
+        "{}",
+        compiled.box_toml
+    );
+    assert_eq!(
+        strings(&file["mcp"]["fetch"]["mach"]["lookup"]),
+        [rendezvous, "org.example.mac", "org.example.helper"],
+        "the pack's list and the profile's list join, each name once, and on macOS the pack's \
+         Linux entry is left out: {}",
+        compiled.box_toml
+    );
 }
 
 #[test]
