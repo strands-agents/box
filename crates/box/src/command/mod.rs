@@ -55,7 +55,7 @@ pub(crate) fn execute(cli: Cli, options: crate::RunOptions<'_>) -> ExitCode {
     };
 
     // A plain multi-threaded runtime. The Shell is `!Send` and needs a `LocalSet`, but it builds its
-    // own runtime on its own thread, so a non-yielding Lua loop cannot pin the thread serving
+    // own runtime on its own thread, so a non-yielding Lua loop cannot pin a runtime thread.
     match runtime.block_on(async {
         let signals = if options.on_ready.is_some() {
             Some(crate::run::contain::supervise::Signals::listen()?)
