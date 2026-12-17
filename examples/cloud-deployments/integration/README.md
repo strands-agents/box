@@ -90,8 +90,8 @@ object.
 
 ## Read the results
 
-Open `result.json` in each target's evidence directory. It records the command, checkout revision, test
-script digests, and both case results. Each case has a `case.json` with resource identifiers, workload and
+Open `result.json` in each target's evidence directory. It records the command, checkout revision, local Git changes at startup (`checkout_status`),
+digests of the runner and its loaded Python helpers, and both case results. An empty status list means Git found no tracked changes or untracked, non-ignored files. The Lambda image version and the Runtime package digest identify the deployed artifacts separately. Each case has a `case.json` with resource identifiers, workload and
 cleanup outcomes, and errors. A verified failure is a pass for the negative case. A missing prerequisite, an
 unexpected failure, or unverified cleanup gives the command a nonzero exit status. An interruption can leave
 a receipt marked `incomplete`. Inspect the recorded resource identifiers before retrying with a new evidence

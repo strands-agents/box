@@ -125,6 +125,21 @@ class Case:
         return self.record['status'] == 'passed'
 
 
+def checkout_evidence(root, target):
+    git = ['git', '-C', str(root)]
+    revision = subprocess.check_output([*git, 'rev-parse', 'HEAD'], text=True).strip()
+    status = subprocess.check_output([*git, 'status', '--porcelain=v1', '--untracked-files=normal'], text=True).splitlines()
+    sources = {'run.py': root / 'integration/run.py'}
+    adapter = target.replace('-', '_') + '.py'
+    sources[adapter] = root / 'integration' / adapter
+    helpers = {'eks': ('eks/run.py',), 'runtime': ('agentcore-runtime/prepare.py', 'agentcore-runtime/deploy-runtime.py'),
+               'lambda-microvm': ()}
+    for name in helpers[target]:
+        sources[name] = root / name
+    return {'checkout': revision, 'checkout_status': status,
+            'runner_sha256': {name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in sources.items()}}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--account', required=True)
@@ -151,17 +166,15 @@ def main():
     args.evidence.mkdir(parents=True, exist_ok=False)
     report = {'status': 'incomplete', 'target': args.target, 'cases': {},
               'started': datetime.now(timezone.utc).isoformat(), 'command': shlex.join(sys.argv)}
-    report['runner_sha256'] = {file.name: hashlib.sha256(file.read_bytes()).hexdigest() for file in
-                               (Path(__file__), Path(__file__).with_name(args.target.replace('-', '_') + '.py'))}
     dest = args.evidence / 'result.json'
-    save(dest, report)
     try:
+        report.update(checkout_evidence(ROOT, args.target))
+        save(dest, report)
         import boto3
         require(re.fullmatch(r'\d{12}', args.account), 'Supply the target account ID')
         session = boto3.Session(profile_name=args.profile, region_name=args.region)
         require(session.client('sts').get_caller_identity()['Account'] == args.account,
                 'Credentials belong to another AWS account')
-        report['checkout'] = subprocess.check_output(['git', '-C', str(ROOT), 'rev-parse', 'HEAD'], text=True).strip()
         module = load('target', Path(__file__).with_name(args.target.replace('-', '_') + '.py'))
         run_case = module.prepare(args, session)
     except (Exception, KeyboardInterrupt):

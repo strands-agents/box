@@ -5,6 +5,7 @@ import io
 import json
 from pathlib import Path
 import tempfile
+import subprocess
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -24,6 +25,30 @@ class LifecycleTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
+
+    def test_checkout_evidence_distinguishes_an_edited_helper_at_the_same_revision(self):
+        root = self.root
+        git = ['git', '-C', str(root)]
+        subprocess.run([*git, 'init', '-q'], check=True)
+        for name in ('integration/run.py', 'integration/runtime.py', 'agentcore-runtime/prepare.py',
+                     'agentcore-runtime/deploy-runtime.py'):
+            source = root / name
+            source.parent.mkdir(exist_ok=True)
+            source.write_text(name)
+        subprocess.run([*git, 'add', '.'], check=True)
+        subprocess.run([*git, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+                        '-c', 'commit.gpgSign=false', 'commit', '-qm', 'fixture'], check=True)
+        clean = runner.checkout_evidence(root, 'runtime')
+        self.assertEqual(clean['checkout_status'], [])
+        helper = 'agentcore-runtime/deploy-runtime.py'
+        (root / helper).write_text('local edit')
+        dirty = runner.checkout_evidence(root, 'runtime')
+        self.assertEqual(dirty['checkout'], clean['checkout'])
+        self.assertEqual(dirty['checkout_status'], [' M ' + helper])
+        self.assertNotEqual(dirty['runner_sha256'][helper], clean['runner_sha256'][helper])
+        subprocess.run([*git, 'config', 'status.showUntrackedFiles', 'no'], check=True)
+        (root / 'local.py').touch()
+        self.assertIn('?? local.py', runner.checkout_evidence(root, 'runtime')['checkout_status'])
 
     def test_negative_requires_verification_and_runs_every_cleanup(self):
         order = []
