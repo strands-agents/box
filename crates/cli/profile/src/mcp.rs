@@ -1233,6 +1233,8 @@ pub(crate) fn detect(
             )));
             continue;
         }
+        // A turned-off server holds no key, host or command, so it blocks or names no later one.
+        let runs = candidate.turned_off.is_none();
         if let (Transport::Http, Some(variable)) =
             (&candidate.transport, candidate.variables.first())
         {
@@ -1243,19 +1245,23 @@ pub(crate) fn detect(
                 )));
                 continue;
             }
-            keyed.insert(variable.clone(), name.clone());
+            if runs {
+                keyed.insert(variable.clone(), name.clone());
+            }
         }
-        if let Some(host) = host {
-            hosts.push((format!("the server {name}"), host.to_string()));
-        }
-        if let Some(command) = matching_command_of(&entry) {
-            commands.insert(
-                (command, wildcard_command_of(&entry).is_some()),
-                name.clone(),
-            );
-        }
-        if let Some(command) = wildcard_command_of(&entry) {
-            wildcard_commands.insert(command, name.clone());
+        if runs {
+            if let Some(host) = host {
+                hosts.push((format!("the server {name}"), host.to_string()));
+            }
+            if let Some(command) = matching_command_of(&entry) {
+                commands.insert(
+                    (command, wildcard_command_of(&entry).is_some()),
+                    name.clone(),
+                );
+            }
+            if let Some(command) = wildcard_command_of(&entry) {
+                wildcard_commands.insert(command, name.clone());
+            }
         }
         let mut table = candidate.table;
         let addition = mcp.remove(&name);
@@ -4545,6 +4551,40 @@ mod tests {
                     "is turned off (listed in `off`); the argument wildcards of the server wild \
                      match its command, so the agent can still start it as wild"
                 )
+            ]
+        );
+    }
+
+    /// A turned-off server gives that as its reason whatever check it fails, and holds no command,
+    /// so it names or blocks no later turned-off server, not even one with its command.
+    #[test]
+    fn a_turned_off_server_gives_its_own_reason_and_holds_no_command() {
+        let host = Host::new();
+        host.program("bin/tool", "/bin/sh");
+        let file = host.file(
+            ".claude.json",
+            r#"{"mcpServers": {
+                    "a-off": {"command": "tool", "args": ["x"]},
+                    "b-off": {"command": "tool", "args": ["x"]},
+                    "bad name": {"command": "tool", "args": ["z"]},
+                    "c-off": {"command": "tool", "args": ["${FLAG}"]},
+                    "d-off": {"command": "tool", "args": ["y"]}},
+                "off": ["a-off", "b-off", "bad name", "c-off", "d-off"]}"#,
+        );
+        let mut user = row(&file, &["mcpServers"]);
+        user.disabled_key = Some(vec!["off".into()]);
+        let mut mcp = toml::Table::new();
+        let servers = host.detect(&[user], &mut mcp);
+        assert!(mcp.is_empty(), "{mcp:?}");
+        let off = "is turned off (listed in `off`)";
+        assert_eq!(
+            reasons(&servers),
+            vec![
+                ("a-off", off),
+                ("b-off", off),
+                ("bad name", off),
+                ("c-off", off),
+                ("d-off", off)
             ]
         );
     }

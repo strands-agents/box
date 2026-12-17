@@ -457,8 +457,8 @@ work in this order:
    Each selected entry is held until declaration checks finish, then inserted into its target
    once. A server that the row's `disabled-key` list names is turned off: it goes through every
    check after the servers that run, and its entry is changed as for a server that is on, but it
-   gets no declaration. Its reason names a server that runs the same command, or whose argument
-   wildcards match it, because the agent can still start that command as that server. A skipped declaration supplies no generated MCP table or policy. Its imported entry
+   gets no declaration. Its reason names a declared server that runs the same command, or whose
+   argument wildcards match it, because the agent can still start that command as that server. A skipped declaration supplies no generated MCP table or policy. Its imported entry
    retains the original fields, except when a final stdio declaration matches its command's
    filename and arguments, as Box Core selects a server. Then the entry gets the bare filename,
    so the agent starts that declaration's server from `PATH`, and loses `env` and each field with
@@ -597,7 +597,8 @@ work in this order:
    earlier one or a profile table with `type = "http"` takes, by `env://` or `secret.env`, because
    Box Core gives each binding its own placeholder under the one variable.
 5. **Name.** Turned-off servers come after the servers that run, so a turned-off server takes no
-   program, command, host or key from one that runs. A server whose name holds a character outside `[A-Za-z0-9._-]` is skipped
+   program, command, host or key from one that runs, and it holds none itself, so it names or
+   blocks no later turned-off server. A server whose name holds a character outside `[A-Za-z0-9._-]` is skipped
    ([decisions.md](decisions.md#a-server-name-is-renamed-and-a-collision-is-skipped)). A server
    whose name a profile table with a `type` holds keeps that table and is skipped. A table with no
    `type` adds to the detected server of its name (`lang::merge_table`, so its filesystem lists
