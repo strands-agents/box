@@ -205,9 +205,9 @@ permission at runtime.
 
 ## Homebrew disk image
 
-Signed CLI builds also produce `box-cli-<tag>-aarch64-apple-darwin.dmg` from the same staged files as the macOS archive. After Apple reviews the payload, the job starts a fresh session with the same signing role. It signs the disk image with the release team's Developer ID Application certificate, submits the image to Apple, and attaches the ticket. This lets macOS verify the downloaded image offline. Linux and `install.sh` continue to use the archives.
+Standard signed CLI builds produce the [Homebrew disk image](releases.md#publish) from the same staged files as the macOS archive. After Apple reviews the payload, the job starts a fresh session with the same signing role. It signs the disk image with the release team's Developer ID Application certificate, submits the image to Apple, and attaches the ticket. This lets macOS verify the downloaded image offline. Linux and `install.sh` continue to use the archives.
 
-On a separate Mac, the verification job checks the image's signature and ticket, mounts it read-only, and compares its files, executable permissions, and links with the signed archive. The release includes the final image in `SHA256SUMS.txt` and in the build attestations. An unsigned dry run produces only the archives.
+On a separate Mac, the verification job checks the image's signature and ticket, mounts it read-only, and compares its files, executable permissions, and links with the signed archive. The release includes the final image in `SHA256SUMS.txt` and in the build attestations. Unsigned and experimental native-policy dry runs produce archives only. A signed native-policy run tests the app inside its archive.
 
 ## Identifiers
 
@@ -251,8 +251,8 @@ shares Box Core's identity.
    shipped packs. Then it runs a box with the signed `box` and the probe profile in
    `test-corpus/profiles/probe`. `crates/cli/app/tests/engine.rs` uses the same profile, so a
    change to that profile also changes this check.
-5. `bundle` checks the signed archive and stapled disk image against the hashes from `sign-macos`.
-   For the standard CLI, it also checks the stapled installer. A real release stops if signing or verification fails.
+5. `bundle` checks the signed archive against the hash from `sign-macos`.
+   For the standard CLI, it also checks the installer and disk image against their hashes. A real release stops if signing or verification fails.
 6. `Release Box` writes one `SHA256SUMS.txt` for the archives, disk image, and installer and checks the
    asset set. It takes the CLI bundle only when the bundle holds the signed package, or for a dry
    run without `sign_macos=true`.

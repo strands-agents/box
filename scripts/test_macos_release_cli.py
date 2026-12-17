@@ -237,6 +237,8 @@ class MacOSReleaseTests(unittest.TestCase):
     def test_disk_image_files_match_the_archive(self):
         root = self.root / "image"
         root.mkdir()
+        (root / ".fseventsd").mkdir()
+        (root / ".fseventsd" / "journal").touch()
         program = root / "box"
         program.write_bytes(b"cli")
         program.chmod(0o755)
@@ -246,7 +248,7 @@ class MacOSReleaseTests(unittest.TestCase):
         expected = {"box": {"sha256": release.digest(program), "mode": 0o755}, "helper": {"link": "box"},
                     "resources": {"directory": True, "mode": 0o755}}
         release.verify_image_contents(root, expected)
-        for change in ("mode", "directory mode", "metadata link", "contents", "missing", "extra", "link"):
+        for change in ("mode", "directory mode", "metadata link", "nested metadata", "contents", "missing", "extra", "link"):
             with self.subTest(change=change):
                 changed = self.root / change
                 shutil.copytree(root, changed, symlinks=True)
@@ -254,6 +256,8 @@ class MacOSReleaseTests(unittest.TestCase):
                     (changed / "box").chmod(0o644)
                 elif change == "directory mode":
                     (changed / "resources").chmod(0o700)
+                elif change == "nested metadata":
+                    (changed / "resources/.fseventsd").mkdir()
                 elif change == "metadata link":
                     (changed / ".Trashes").symlink_to("resources")
                 elif change == "contents":
@@ -679,6 +683,15 @@ class MacOSReleaseTests(unittest.TestCase):
                     self.assertEqual([c.args[0] for c in runner.call_args_list],
                                      commands if failure is None else commands[:failure + 1])
 
+    def test_installer_stops_when_apple_never_returns_a_ticket(self):
+        installer = self.root / "signed.pkg"
+        command = ["xcrun", "stapler", "staple", str(installer)]
+        pending = subprocess.CompletedProcess(command, 1, "", "ticket pending")
+        with patch.object(release.time, "sleep"), patch.object(release.subprocess, "run", return_value=pending) as run:
+            with self.assertRaisesRegex(ValueError, "ticket pending"):
+                release.staple_installer(installer)
+        self.assertEqual([attempt.args[0] for attempt in run.call_args_list], [command] * 5)
+
     def test_installer_requires_the_release_teams_installer_certificate(self):
         for cert, team, expected in (("Installer", TEAM, True), ("Application", TEAM, False),
                                      ("Installer", "OTHER12345", False)):
@@ -741,6 +754,8 @@ class MacOSReleaseTests(unittest.TestCase):
             def sign(self, artifact, configuration, work, phase):
                 signed.append((artifact, configuration, phase))
                 if phase == "disk-image-signing":
+                    if sorted(p.name for p in artifact.iterdir()) != [image.name]:
+                        raise AssertionError("Signing input must contain only the disk image")
                     output = work / "signed-image"
                     shutil.copytree(artifact, output)
                     (output / image.name).write_bytes(b"signed image")
@@ -834,8 +849,8 @@ class MacOSReleaseTests(unittest.TestCase):
     def test_release_records_the_signed_stapled_image(self):
         image = self.root / "dist/box.dmg"
         self.run_release(image=image, installer=True)
-        artifact, configuration, phase = self.signed[-1]
-        self.assertEqual((phase, sorted(p.name for p in artifact.iterdir())), ("disk-image-signing", [image.name]))
+        _, configuration, phase = self.signed[-1]
+        self.assertEqual(phase, "disk-image-signing")
         self.assertEqual(configuration["outputs"], [{"label": "macos", "path": image.name}])
         self.assertEqual(configuration["app"], release.manifest(TEAM)["app"])
         self.assertIn(("notarize disk image", self.args.work / "signed-image" / image.name), self.checks)
@@ -844,6 +859,68 @@ class MacOSReleaseTests(unittest.TestCase):
         self.assertEqual(receipt["disk_image_sha256"], release.digest(image))
         self.assertEqual(receipt["disk_image_notarization_id"], IMAGE_SUBMISSION)
         self.assertEqual(receipt["installer_notarization_id"], INSTALLER_SUBMISSION)
+
+    def test_image_creation_retries_only_when_the_volume_is_busy(self):
+        busy = subprocess.CompletedProcess([], 1, "", "hdiutil: create failed - Resource busy")
+        full = subprocess.CompletedProcess([], 1, "", "No space left on device")
+        success = subprocess.CompletedProcess([], 0, "", "")
+        for responses in ([busy, success], [busy] * 3, [full]):
+            image = self.root / "box.dmg"
+            with self.subTest(responses=responses), patch.object(release.time, "sleep") as sleep, \
+                    patch.object(release.subprocess, "run", side_effect=responses) as run:
+                if responses[-1].returncode:
+                    with self.assertRaisesRegex(ValueError, responses[-1].stderr):
+                        release.create_disk_image(self.root / "package", image)
+                else:
+                    release.create_disk_image(self.root / "package", image)
+                self.assertEqual(run.call_count, len(responses))
+                for attempt in run.call_args_list:
+                    self.assertEqual(attempt.kwargs["env"]["LC_ALL"], "C")
+                    self.assertIn("-ov", attempt.args[0])
+                    self.assertEqual(attempt.args[0][-1], image)
+                self.assertEqual(sleep.call_count, len(responses) - 1)
+
+    def test_image_creation_can_restart_in_the_same_signing_work_directory(self):
+        image = self.root / "release/box.dmg"
+        signed = self.root / "signed"
+        signed.mkdir()
+        (signed / image.name).write_bytes(b"signed and stapled")
+        signer = Mock(team=TEAM)
+        signer.sign.return_value = signed
+
+        def fail_with_partial_image(package, path):
+            path.write_bytes(b"partial")
+            raise ValueError("Resource busy")
+
+        with patch.object(release, "create_disk_image", side_effect=fail_with_partial_image), \
+                self.assertRaisesRegex(ValueError, "Resource busy"):
+            release.sign_disk_image(signer, self.root / "package", image, self.root, None)
+        signer.sign.assert_not_called()
+        self.assertFalse(image.exists())
+
+        def create(package, path):
+            self.assertFalse(path.exists())
+            path.write_bytes(b"complete")
+
+        with patch.object(release, "create_disk_image", side_effect=create), \
+                patch.object(release, "verify_image_signature"), \
+                patch.object(release, "notarize_file", return_value=IMAGE_SUBMISSION), \
+                patch.object(release, "staple_ticket"):
+            self.assertEqual(release.sign_disk_image(signer, self.root / "package", image, self.root, None),
+                             IMAGE_SUBMISSION)
+        self.assertEqual(image.read_bytes(), (signed / image.name).read_bytes())
+
+    def test_image_commands_reject_missing_receipt_and_invalid_signing_team(self):
+        image = str(self.root / "box.dmg")
+        for command, error in [
+            (["sign-image", "--work", str(self.root), "--notary-keychain-profile", "test"], "receipt.json"),
+            (["verify-image", "--archive", str(self.root / "box.tar.gz")], "Invalid Apple team ID"),
+        ]:
+            with self.subTest(command=command[0]):
+                result = subprocess.run([sys.executable, release.__file__, *command, "--disk-image", image],
+                                        capture_output=True, text=True, env={**os.environ, "CD_SIGNER_TEAM_ID": "bad"})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(error, result.stderr)
 
     def test_staple_retries_while_the_ticket_is_unavailable(self):
         image = self.root / "box.dmg"
@@ -1579,7 +1656,7 @@ class WorkflowGateTests(unittest.TestCase):
         # download-artifact puts one matched artifact straight into assets/, and several into folders.
         for layout in (name, f"cli-{tag}-aarch64-apple-darwin/{name}"):
             for case in ("signed", "wrong hash", "no hash", "wrong image", "missing image",
-                         "wrong installer", "missing installer", "unsigned dry run"):
+                         "wrong installer", "missing installer", "signed native dry run", "unsigned dry run"):
                 with self.subTest(
                     layout=layout, case=case
                 ), tempfile.TemporaryDirectory() as directory:
@@ -1619,12 +1696,12 @@ class WorkflowGateTests(unittest.TestCase):
                         recorded = ""
                     environment = {**os.environ, "NEW_TAG": tag, "SIGNED_SHA256": recorded,
                                    "IMAGE_SHA256": image_hash, "INSTALLER_SHA256": pkg_hash,
-                                   "INCLUDE_INSTALLER": str(case != "unsigned dry run").lower(),
+                                   "INCLUDE_MACOS_PACKAGES": str(case not in ("unsigned dry run", "signed native dry run")).lower(),
                                    "LINUX_PREVIEW": "false", "PUBLISH_LINUX_X86": "false",
                                    "SIGNED": "false" if case == "unsigned dry run" else "true"}
                     result = subprocess.run(["bash", "-c", collect], cwd=root, env=environment,
                                             capture_output=True, text=True)
-                    if case not in ("signed", "unsigned dry run"):
+                    if case not in ("signed", "unsigned dry run", "signed native dry run"):
                         self.assertNotEqual(result.returncode, 0, result.stdout)
                         self.assertFalse((root / "release" / name).exists())
                         continue
@@ -1727,6 +1804,30 @@ class WorkflowGateTests(unittest.TestCase):
         verification = workflow_step("verify-macos", "Verify the disk image ticket, signature, and contents")
         self.assertIn('verify-image --disk-image "$package.dmg" --archive "$package.tar.gz"', verification)
 
+    def test_disk_image_steps_and_hash_outputs_for_standard_and_native_builds(self):
+        for job, name in [("sign-macos", "Refresh signing credentials for the disk image"),
+                          ("sign-macos", "Sign and notarize the disk image"),
+                          ("verify-macos", "Verify the disk image ticket, signature, and contents")]:
+            self.assertIn("        if: inputs.native_filesystem_policy != true\n", workflow_step(job, name))
+        record = "Record the signed package's hash"
+        self.assertIn("BUILD_MACOS_PACKAGES: ${{ inputs.native_filesystem_policy != true }}", workflow_step("sign-macos", record))
+        self.assertIn("image_sha256: ${{ steps.package.outputs.image_sha256 }}", workflow_job("sign-macos"))
+        for standard in (False, True):
+            with self.subTest(standard=standard), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / "signed").mkdir()
+                hashes = {}
+                for suffix, field in [("tar.gz", "sha256"), ("pkg", "installer_sha256"), ("dmg", "image_sha256")]:
+                    if standard or suffix == "tar.gz":
+                        asset = root / "signed" / f"box-cli-v1.0.0-aarch64-apple-darwin.{suffix}"
+                        asset.write_bytes(suffix.encode())
+                        hashes[field] = release.digest(asset)
+                output = root / "outputs"
+                subprocess.run(["bash", "-c", workflow_command(record)], cwd=root, check=True,
+                               env={**os.environ, "BUILD_MACOS_PACKAGES": str(standard).lower(),
+                                    "NEW_TAG": "v1.0.0", "GITHUB_OUTPUT": str(output)})
+                self.assertEqual(dict(line.split("=", 1) for line in output.read_text().splitlines()), hashes)
+
     def test_the_package_check_reads_the_packs_and_runs_a_box_with_the_signed_box(self):
         command = workflow_command("Verify the package and run a box with it")
         self.assertIn('scripts/macos-release-cli.py verify --package "$package"', command)
@@ -1750,10 +1851,10 @@ class WorkflowGateTests(unittest.TestCase):
 
     def test_installer_gates_use_the_signed_standard_build(self):
         for name in ("Collect the CLI tarballs", "Assert the expected tarballs, each carrying box"):
-            self.assertIn("INCLUDE_INSTALLER: ${{ inputs.sign && !inputs.native_filesystem_policy }}",
+            self.assertIn("INCLUDE_MACOS_PACKAGES: ${{ inputs.sign && !inputs.native_filesystem_policy }}",
                           workflow_step("bundle", name))
         for name in ("Collect tarballs and compute SHA256SUMS.txt", "Assert the expected tarballs, each carrying box"):
-            self.assertIn("INCLUDE_INSTALLER: ${{ needs.cli.outputs.signed == 'true' && !inputs.native_filesystem_policy }}",
+            self.assertIn("INCLUDE_MACOS_PACKAGES: ${{ needs.cli.outputs.signed == 'true' && !inputs.native_filesystem_policy }}",
                           workflow_step("inspect", name))
         install = workflow_step("verify-macos", "Install the stapled package on a clean runner")
         self.assertIn("INSTALLER_SHA256: ${{ needs.sign-macos.outputs.installer_sha256 }}", install)
@@ -1811,9 +1912,9 @@ esac
             found = re.search(r"(?m)^    timeout-minutes: (\d+)$", workflow_job(name))
             self.assertIsNotNone(found, f"{name} has no time limit")
             return int(found.group(1))
-        # The native build signs helpers, the app, and the disk image. Apple reviews the payload and image separately.
+        # The native dry run signs the helpers and app, then submits the app to Apple.
         tickets = len(release.BINARIES) * 4 * 30 / 60
-        self.assertGreaterEqual(limit("sign-macos"), 3 * 15 + 2 * int(release.NOTARY_TIMEOUT.rstrip("m")) + tickets + 20)
+        self.assertGreaterEqual(limit("sign-macos"), 2 * 15 + int(release.NOTARY_TIMEOUT.rstrip("m")) + tickets + 20)
         # The standard build signs and notarizes the binaries, installer, and disk image separately.
         self.assertGreaterEqual(limit("sign-macos"), 3 * 15 + 3 * int(release.NOTARY_TIMEOUT.rstrip("m")) + tickets + 20)
         self.assertGreaterEqual(limit("verify-macos"), tickets + 5)

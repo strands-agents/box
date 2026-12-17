@@ -775,9 +775,8 @@ jobs:
       - name: Collect tarballs and compute SHA256SUMS.txt
         # Every target lands in built/. Only qualified architectures enter release/.
         env:
-          SIGNED_CLI: ${{ needs.cli.outputs.signed }}
           NEW_TAG: ${{ needs.scan.outputs.new_tag }}
-          INCLUDE_INSTALLER: ${{ needs.cli.outputs.signed == 'true' && !inputs.native_filesystem_policy }}
+          INCLUDE_MACOS_PACKAGES: ${{ needs.cli.outputs.signed == 'true' && !inputs.native_filesystem_policy }}
           LINUX_PREVIEW: ${{ needs.scan.outputs.linux_preview }}
           PUBLISH_LINUX_X86: ${{ needs.scan.outputs.publish_linux_x86 }}
         run: |
@@ -806,12 +805,8 @@ jobs:
           fi
           # The CLI's bundle holds only the archives it qualified for this release.
           cp cli-release/box-cli-"${NEW_TAG}"-*.tar.gz release/
-          if [ "$SIGNED_CLI" = "true" ]; then
-            image="box-cli-${NEW_TAG}-aarch64-apple-darwin.dmg"
-            cp "cli-release/$image" release/
-          fi
-          if [ "$INCLUDE_INSTALLER" = true ]; then
-            cp "cli-release/box-cli-${NEW_TAG}-aarch64-apple-darwin.pkg" release/
+          if [ "$INCLUDE_MACOS_PACKAGES" = true ]; then
+            cp "cli-release/box-cli-${NEW_TAG}-aarch64-apple-darwin."{pkg,dmg} release/
           fi
           (
             cd release
@@ -828,9 +823,8 @@ jobs:
 
       - name: Assert the expected tarballs, each carrying box
         env:
-          SIGNED_CLI: ${{ needs.cli.outputs.signed }}
           NEW_TAG: ${{ needs.scan.outputs.new_tag }}
-          INCLUDE_INSTALLER: ${{ needs.cli.outputs.signed == 'true' && !inputs.native_filesystem_policy }}
+          INCLUDE_MACOS_PACKAGES: ${{ needs.cli.outputs.signed == 'true' && !inputs.native_filesystem_policy }}
           LINUX_PREVIEW: ${{ needs.scan.outputs.linux_preview }}
           PUBLISH_LINUX_X86: ${{ needs.scan.outputs.publish_linux_x86 }}
         run: |
@@ -871,11 +865,8 @@ jobs:
               "box-cli-${NEW_TAG}-x86_64-unknown-linux-gnu.tar.gz"
             )
           fi
-          if [ "$SIGNED_CLI" = "true" ]; then
-            release_assets+=("box-cli-${NEW_TAG}-aarch64-apple-darwin.dmg")
-          fi
-          if [ "$INCLUDE_INSTALLER" = true ]; then
-            release_assets+=("box-cli-${NEW_TAG}-aarch64-apple-darwin.pkg")
+          if [ "$INCLUDE_MACOS_PACKAGES" = true ]; then
+            release_assets+=("box-cli-${NEW_TAG}-aarch64-apple-darwin.pkg" "box-cli-${NEW_TAG}-aarch64-apple-darwin.dmg")
           fi
           expected_release=$(printf '%s\n' "${release_assets[@]}" | sort)
           if [ "$released" != "$expected_release" ]; then
@@ -1138,7 +1129,7 @@ jobs:
           cat >> body.md <<EOF
           ## Assets
 
-          The macOS archive contains \`Box.app\`, a \`box\` launcher, and helper links into its signed and notarized bundle. Keep that directory intact. Linux archives contain \`box\` beside its helpers. Each \`box-cli-\` archive contains the \`box\` command, both Box Core helpers, bundled packs, and \`release.json\`, and its macOS programs are signed and notarized. \`SHA256SUMS.txt\` contains each archive's checksum.
+          The macOS archive contains \`Box.app\`, a \`box\` launcher, and helper links into its signed and notarized bundle. Keep that directory intact. Linux archives contain \`box\` beside its helpers. Each \`box-cli-\` archive contains the \`box\` command, both Box Core helpers, bundled packs, and \`release.json\`, and its macOS programs are signed and notarized. The Apple silicon CLI installer (\`.pkg\`) and Homebrew disk image (\`.dmg\`) each carry Apple's notarization ticket for offline verification. \`SHA256SUMS.txt\` lists the checksum for each archive, installer, and disk image.
 
           Each asset has a build provenance attestation from this workflow. To check one, run:
 

@@ -414,6 +414,7 @@ jobs:
 
       # Apple can take longer to notarize the binaries and installer than the first signing session lasts.
       - name: Refresh signing credentials for the disk image
+        if: inputs.native_filesystem_policy != true
         uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5.1.1
         with:
           role-to-assume: ${{ vars.CD_SIGNER_CALLER_ROLE }}
@@ -422,6 +423,7 @@ jobs:
           role-duration-seconds: 3600
 
       - name: Sign and notarize the disk image
+        if: inputs.native_filesystem_policy != true
         env:
           NEW_TAG: ${{ inputs.tag }}
         run: |
@@ -432,15 +434,15 @@ jobs:
       - name: Record the signed package's hash
         id: package
         env:
-          BUILD_INSTALLER: ${{ inputs.native_filesystem_policy != true }}
+          BUILD_MACOS_PACKAGES: ${{ inputs.native_filesystem_policy != true }}
           NEW_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
           sha256=$(shasum -a 256 "signed/box-cli-${NEW_TAG}-aarch64-apple-darwin.tar.gz" | cut -d ' ' -f 1)
           echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
-          image_sha256=$(shasum -a 256 "signed/box-cli-${NEW_TAG}-aarch64-apple-darwin.dmg" | cut -d ' ' -f 1)
-          echo "image_sha256=$image_sha256" >> "$GITHUB_OUTPUT"
-          if [ "$BUILD_INSTALLER" = true ]; then
+          if [ "$BUILD_MACOS_PACKAGES" = true ]; then
+            image_sha256=$(shasum -a 256 "signed/box-cli-${NEW_TAG}-aarch64-apple-darwin.dmg" | cut -d ' ' -f 1)
+            echo "image_sha256=$image_sha256" >> "$GITHUB_OUTPUT"
             hash=$(shasum -a 256 "signed/box-cli-${NEW_TAG}-aarch64-apple-darwin.pkg" | cut -d ' ' -f 1)
             echo "installer_sha256=$hash" >> "$GITHUB_OUTPUT"
           fi
@@ -530,6 +532,7 @@ jobs:
           path: unsigned-control
 
       - name: Verify the disk image ticket, signature, and contents
+        if: inputs.native_filesystem_policy != true
         env:
           NEW_TAG: ${{ inputs.tag }}
         run: |
@@ -657,7 +660,7 @@ jobs:
           IMAGE_SHA256: ${{ needs.sign-macos.outputs.image_sha256 }}
           SIGNED_SHA256: ${{ needs.sign-macos.outputs.package_sha256 }}
           INSTALLER_SHA256: ${{ needs.sign-macos.outputs.installer_sha256 }}
-          INCLUDE_INSTALLER: ${{ inputs.sign && !inputs.native_filesystem_policy }}
+          INCLUDE_MACOS_PACKAGES: ${{ inputs.sign && !inputs.native_filesystem_policy }}
           PUBLISH_LINUX_X86: ${{ inputs.publish_linux_x86 }}
         run: |
           set -euo pipefail
@@ -675,9 +678,6 @@ jobs:
           fi
           # A signed run bundles the archive that sign-macos made, checked by its hash.
           if [ "$SIGNED" = "true" ]; then
-            image="box-cli-${NEW_TAG}-aarch64-apple-darwin.dmg"
-            cp "signed/$image" release/
-            echo "$IMAGE_SHA256  release/$image" | sha256sum --check --strict
             cp "signed/box-cli-${NEW_TAG}-aarch64-apple-darwin.tar.gz" "$darwin"
             actual=$(sha256sum "$darwin" | cut -d ' ' -f 1)
             if [ "$actual" != "$SIGNED_SHA256" ]; then
@@ -690,7 +690,10 @@ jobs:
             echo "::error::missing the x86_64 Linux tarball $linux_x86"
             exit 1
           fi
-          if [ "$INCLUDE_INSTALLER" = true ]; then
+          if [ "$INCLUDE_MACOS_PACKAGES" = true ]; then
+            image="box-cli-${NEW_TAG}-aarch64-apple-darwin.dmg"
+            cp "signed/$image" release/
+            echo "$IMAGE_SHA256  release/$image" | sha256sum --check --strict
             installer="signed/box-cli-${NEW_TAG}-aarch64-apple-darwin.pkg"
             printf '%s  %s\n' "$INSTALLER_SHA256" "$installer" | sha256sum -c -
             cp "$installer" release/
@@ -707,9 +710,8 @@ jobs:
 
       - name: Assert the expected tarballs, each carrying box
         env:
-          SIGNED: ${{ needs.verify-macos.result == 'success' }}
           NEW_TAG: ${{ inputs.tag }}
-          INCLUDE_INSTALLER: ${{ inputs.sign && !inputs.native_filesystem_policy }}
+          INCLUDE_MACOS_PACKAGES: ${{ inputs.sign && !inputs.native_filesystem_policy }}
           PUBLISH_LINUX_X86: ${{ inputs.publish_linux_x86 }}
         run: |
           set -euo pipefail
@@ -741,14 +743,11 @@ jobs:
             "box-cli-${NEW_TAG}-aarch64-apple-darwin.tar.gz"
             "box-cli-${NEW_TAG}-aarch64-unknown-linux-gnu.tar.gz"
           )
-          if [ "$SIGNED" = "true" ]; then
-            bundle_assets+=("box-cli-${NEW_TAG}-aarch64-apple-darwin.dmg")
-          fi
           if [ "$PUBLISH_LINUX_X86" = "true" ]; then
             bundle_assets+=("box-cli-${NEW_TAG}-x86_64-unknown-linux-gnu.tar.gz")
           fi
-          if [ "$INCLUDE_INSTALLER" = true ]; then
-            bundle_assets+=("box-cli-${NEW_TAG}-aarch64-apple-darwin.pkg")
+          if [ "$INCLUDE_MACOS_PACKAGES" = true ]; then
+            bundle_assets+=("box-cli-${NEW_TAG}-aarch64-apple-darwin.pkg" "box-cli-${NEW_TAG}-aarch64-apple-darwin.dmg")
           fi
           expected_bundle=$(printf '%s\n' "${bundle_assets[@]}" | sort)
           if [ "$bundled" != "$expected_bundle" ]; then

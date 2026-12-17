@@ -526,15 +526,26 @@ def verify_image_signature(image, team):
     subprocess.run(["codesign", "--verify", "--strict", "-R", "=" + requirement, image], check=True)
 
 
+def create_disk_image(package, image):
+    command = ["hdiutil", "create", "-ov", "-format", "UDZO", "-fs", "HFS+", "-volname", "StrandsBox",
+               "-srcfolder", package, image]
+    for attempt in range(3):
+        result = subprocess.run(command, capture_output=True, text=True, env={**os.environ, "LC_ALL": "C"})
+        if result.returncode == 0:
+            return
+        if attempt == 2 or "resource busy" not in result.stderr.lower():
+            raise ValueError(f"Could not create {image.name}: {result.stderr.strip()}")
+        time.sleep(5)
+
+
 def sign_disk_image(signer, package, image, work, auth):
-    unsigned = work / "unsigned-image"
-    unsigned.mkdir()
-    subprocess.run(["hdiutil", "create", "-format", "UDZO", "-fs", "HFS+", "-volname", "StrandsBox",
-                    "-srcfolder", package, unsigned / image.name], check=True)
     configuration = manifest(signer.team)
     configuration["name"] = image.name
     configuration["outputs"][0]["path"] = image.name
-    signed = signer.sign(unsigned, configuration, work, "disk-image-signing") / image.name
+    with tempfile.TemporaryDirectory(dir=work, prefix="unsigned-image-") as directory:
+        unsigned = Path(directory)
+        create_disk_image(package, unsigned / image.name)
+        signed = signer.sign(unsigned, configuration, work, "disk-image-signing") / image.name
     verify_image_signature(signed, signer.team)
     submission = notarize_file(signed, auth, work / "disk-image-notarization")
     staple_ticket(signed)
@@ -652,10 +663,7 @@ def sign_installer(signer, package, version, work, output):
 
 
 def staple_installer(installer):
-    for delay in (0, 15, 30):
-        time.sleep(delay)
-        if subprocess.run(["xcrun", "stapler", "staple", str(installer)]).returncode == 0:
-            break
+    staple_ticket(installer)
     subprocess.run(["xcrun", "stapler", "validate", str(installer)], check=True)
     subprocess.run(["spctl", "--assess", "--type", "install", str(installer)], check=True)
 
