@@ -24,12 +24,30 @@ ALIAS_READ = (
 MISSING_MAIN_BUILD = "STRANDS_BOX_BASE_BINARY names no build of main, so {} did not run"
 OLD_FORMAT_ROUND_TRIP = MISSING_MAIN_BUILD.format("the old-format round trip")
 NEW_FORMAT_REFUSAL = MISSING_MAIN_BUILD.format("the new-format refusal")
+# Keep these texts aligned with crates/box/tests/box_resource_limits.rs. A capped box moves itself only
+# out of a login session and refuses from a service, so the runner's own cgroup runs one side; the
+# "Run the cgroup placement tests" step runs both sides and allows no skip.
+PLACEMENT_SESSION = "this test needs to start in a login session, as over SSH"
+PLACEMENT_SESSION_FIX = (
+    "Box asks the user's systemd for a scope only from a login session; run this test from an SSH login"
+)
+PLACEMENT_BUS_CAPPED = (
+    "a limited box refuses to start outside a login session, so the capped bus probe did not run"
+)
+PLACEMENT_SERVICE = (
+    "this test needs to start in a service's cgroup on a writable cgroup v2 file system, outside a "
+    "login session and the user's delegated subtree; run it from a service, such as a CI runner"
+)
 EXPECTED_SKIPS = {
     MISSING_DAEMON: "The real credential-daemon fixture remains untested in this job.",
     MISSING_TOKEN_FIXTURE: "The real credential-daemon token fixture remains untested in this job.",
     ALIAS_READ: "The alias test retains its write assertions; its read assertion remains omitted.",
     OLD_FORMAT_ROUND_TRIP: "An old-format box running under the main build remains untested in this job.",
     NEW_FORMAT_REFUSAL: "The main build refusing a new-format box remains untested in this job.",
+    PLACEMENT_SESSION: "The login-session placement test runs in the cgroup placement step.",
+    PLACEMENT_SESSION_FIX: "The login-session refusal test runs in the cgroup placement step.",
+    PLACEMENT_BUS_CAPPED: "The capped bus probe runs in the cgroup placement step.",
+    PLACEMENT_SERVICE: "The service refusal test runs in the cgroup placement step.",
 }
 ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*m")
 SKIP_DIAGNOSTIC = re.compile(r"^\s*(?:test \S+ \.\.\.\s+)?skipping:\s*(.*)$")

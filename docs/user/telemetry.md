@@ -347,6 +347,8 @@ A `workload_started` record states that the box finished its setup and the workl
 its containment. The box writes `box_started` before it records `policy_installed` and builds the sandbox, and
 `workload_started` once the workload's `exec` succeeds. The subject is the box's name. A run whose
 containment or `exec` fails has no `workload_started` record, and its `box_stopped` is `refused`.
+A box whose `[limits]` cap the host can't enforce stops before it reads any telemetry secret, so it
+writes no record at all; `error[B0123]` on stderr says why.
 
 A `policy_installed` record is written when the box starts and each time a library caller replaces
 the policy with `reload`. Its digest is the SHA-256 of the policy text the box received, so a

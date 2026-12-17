@@ -20,12 +20,44 @@ server:
 
 | Variable | Value |
 |---|---|
-| `HTTP_PROXY`, `HTTPS_PROXY`, `http_proxy`, `https_proxy` | `http://127.0.0.1:<gateway port>` |
+| `HTTP_PROXY`, `HTTPS_PROXY`, `http_proxy`, `https_proxy` | `http://box:<token>@127.0.0.1:<gateway port>` |
 | `NO_PROXY`, `no_proxy` | `127.0.0.1,localhost` |
 | `NODE_USE_ENV_PROXY` | `1` |
 
 `NODE_USE_ENV_PROXY` makes Node read the proxy variables. An operator can't set or override any of
 these names. `box.toml` rejects them in an `env` table.
+
+The gateway listens on a loopback port, and any process on the surrounding OS can connect to that
+port. So each `box run` draws a token of 64 hexadecimal characters from the operating system's
+random source. It puts the token in the proxy URL as the password. The common clients that read
+the proxy variables send the user and the password as `Proxy-Authorization: Basic`, and the gateway
+serves only a caller that presents them. It answers any other caller with `407` and
+`Proxy-Authenticate: Basic realm="strands-box"`. It decides this on the request line and that
+header alone, before any policy decision. It opens no connection and reads no request body. A
+caller that presents other credentials leaves one denial in the decision log, for the destination
+it named. A caller that presents none leaves no record: `git` and .NET's `HttpClient` send the
+credentials only after that challenge, so a record there would show a denial for a command that
+succeeds. A process outside the box that tries the port with no credentials is refused the same
+way, and also leaves no record. Chromium can't answer the challenge from the proxy variables,
+because it ignores the user and the password in them. See [clients that ignore the proxy
+credentials](../user/egress.md#clients-that-ignore-the-proxy-credentials) for what such a client
+needs.
+
+The token separates the processes of the box from a process outside it that finds the port. It
+doesn't separate the gateway-routed processes inside the box, which all hold it
+([the box is the credential boundary](./decisions.md#the-box-is-the-credential-boundary)). A process
+that can read the environment of a process of the box, or the arguments of the box's launcher, can
+read the token. On Linux, the launcher keeps those arguments for the whole run, and by default
+every local user can read them. So on Linux the token doesn't separate the box from another local
+user. It does separate the box from a process that reaches the port and can't read those arguments,
+such as a process in another container that shares the network namespace where the gateway listens.
+On macOS, the launcher holds those arguments at each start of a process of the box, until it starts
+the program. Another local user who lists the processes in that time can read the token. So on
+macOS too, the token doesn't separate the box from a local user who watches the process list.
+A server that gets the proxy URL as an argument holds the token in its arguments for as long as it
+runs, and another local user can read the arguments of a process.
+The check refuses a caller and permits nothing: policy still decides each request of a caller that
+passes.
 
 Each `box run` creates a new certificate authority in memory and writes only its certificate to
 `<box_dir>/trust/cert.pem`. Six variables point each common runtime at that file: `SSL_CERT_FILE`,

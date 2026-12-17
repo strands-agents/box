@@ -5,8 +5,6 @@ use std::sync::Arc;
 use credentials::{DestinationPattern, Inbound, Outbound, ResponseRedactor, Vault};
 use zeroize::{Zeroize, Zeroizing};
 
-#[cfg(feature = "tls-intercept")]
-use super::Outcome;
 use super::RequestMode;
 use crate::boundary::{InterceptedRequest, InterceptedResponse, Mutation, Target};
 
@@ -81,11 +79,15 @@ impl CredentialCapability {
     /// The SigV4 edits for a re-routed request whose `Host` the gateway has already rewritten to the
     /// backend. `outbound` presents the BACKEND host and the forwarded path, so the backend vault's
     /// signed route (keyed on the backend host) matches and signs over exactly the bytes the backend
-    /// receives. A backend carrying no signing auth matches nothing and returns no edits. Used only
-    /// by the `tls-intercept` backend signature pass.
+    /// receives. A backend carrying no signing auth matches nothing and returns no edits. The edits
+    /// carry the scrubber for the backend's response, which can echo the signing credentials. Used
+    /// only by the `tls-intercept` backend signature pass.
     #[cfg(feature = "tls-intercept")]
-    pub(super) fn on_backend_request(&self, outbound: Outbound<'_>) -> Outcome {
-        Ok(self.edits_for(outbound, RequestMode::Unpaired)?.mutations)
+    pub(super) fn on_backend_request(
+        &self,
+        outbound: Outbound<'_>,
+    ) -> Result<RequestEdits, String> {
+        self.edits_for(outbound, RequestMode::Paired)
     }
 
     /// Convert the vault attachment into staged request edits.

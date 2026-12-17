@@ -13,6 +13,8 @@ pub struct ResponseRedactor {
     fallback: Zeroizing<Vec<usize>>,
     matched: usize,
     pending: Zeroizing<Vec<u8>>,
+    /// Whether this form is scanned only in an error response, as [`Self::for_status`] decides.
+    error_only: bool,
     /// The scrubber for the credential's next wire form, fed this one's output.
     next: Option<Box<ResponseRedactor>>,
 }
@@ -20,16 +22,66 @@ pub struct ResponseRedactor {
 impl ResponseRedactor {
     /// Build one scrubber per wire form of `secret` under `inject`, each feeding the next.
     pub(crate) fn new(secret: &Secret, inject: &InjectMode) -> Self {
-        let chain = crate::legs::wire_forms(inject, secret.as_str())
-            .into_iter()
-            .rev()
-            .fold(None, |next, form| {
-                Some(Box::new(Self::for_form(form, next)))
-            });
-        *chain.expect("a credential always has its literal form")
+        Self::from_forms(crate::legs::wire_forms(inject, secret.as_str()), Vec::new())
+            .expect("a credential always has its literal form")
     }
 
-    fn for_form(secret: Zeroizing<String>, next: Option<Box<Self>>) -> Self {
+    /// Chain the non-empty `forms`, then the non-empty `error_forms`, or `None` without a form.
+    pub(crate) fn from_forms(
+        forms: Vec<Zeroizing<String>>,
+        error_forms: Vec<Zeroizing<String>>,
+    ) -> Option<Self> {
+        let tagged = forms
+            .into_iter()
+            .map(|form| (form, false))
+            .chain(error_forms.into_iter().map(|form| (form, true)))
+            .filter(|(form, _)| !form.is_empty())
+            .map(|(form, error_only)| Self::for_form(form, error_only, None));
+        Self::link(tagged.collect())
+    }
+
+    /// Scan for `later`'s forms after this scrubber's own.
+    pub(crate) fn followed_by(self, later: Self) -> Self {
+        let mut nodes = Self::unlink(self);
+        nodes.extend(Self::unlink(later));
+        Self::link(nodes).expect("both chains hold a form")
+    }
+
+    /// Keep the error-only forms for an error `status` (400 or above), and drop them otherwise.
+    ///
+    /// Returns `None` when no form is left. Call it before the first body chunk: a scrubber that
+    /// has already scanned bytes is returned whole.
+    pub fn for_status(self, status: u16) -> Option<Self> {
+        let fresh = std::iter::successors(Some(&self), |redactor| redactor.next.as_deref())
+            .all(|redactor| redactor.matched == 0 && redactor.pending.is_empty());
+        if status >= 400 || !fresh {
+            return Some(self);
+        }
+        let mut nodes = Self::unlink(self);
+        nodes.retain(|node| !node.error_only);
+        Self::link(nodes)
+    }
+
+    /// Split a chain into its scrubbers, in scan order.
+    fn unlink(self) -> Vec<Self> {
+        let mut nodes = Vec::new();
+        let mut current = Some(self);
+        while let Some(mut node) = current {
+            current = node.next.take().map(|next| *next);
+            nodes.push(node);
+        }
+        nodes
+    }
+
+    /// Join scrubbers into one chain in the given scan order, or `None` when there are none.
+    fn link(nodes: Vec<Self>) -> Option<Self> {
+        nodes.into_iter().rev().fold(None, |next, mut node| {
+            node.next = next.map(Box::new);
+            Some(node)
+        })
+    }
+
+    fn for_form(secret: Zeroizing<String>, error_only: bool, next: Option<Box<Self>>) -> Self {
         let needle = secret.as_bytes();
         let mut fallback = Zeroizing::new(vec![0; needle.len()]);
         for index in 1..needle.len() {
@@ -47,6 +99,7 @@ impl ResponseRedactor {
             secret,
             fallback,
             matched: 0,
+            error_only,
             next,
         }
     }
@@ -333,6 +386,76 @@ mod tests {
         }
         emitted += redactor.finish().len();
         assert_eq!(emitted, chunk.len() * 256);
+    }
+
+    fn forms(values: &[&str]) -> Vec<Zeroizing<String>> {
+        values
+            .iter()
+            .map(|value| Zeroizing::new((*value).to_owned()))
+            .collect()
+    }
+
+    /// Scan `body` whole through `redactor`.
+    fn scanned(mut redactor: ResponseRedactor, body: &[u8]) -> Vec<u8> {
+        let mut out = redactor.push(body);
+        out.extend(redactor.finish());
+        out
+    }
+
+    /// The error-only forms are scanned from status 400 up and dropped below it.
+    #[test]
+    fn error_forms_are_scanned_only_in_an_error_response() {
+        let build = || ResponseRedactor::from_forms(forms(&["text"]), forms(&["hexed"])).unwrap();
+        let body = b"text hexed";
+        for (status, expected) in [
+            (200, "[REDACTED] hexed".as_bytes()),
+            (399, b"[REDACTED] hexed"),
+            (400, b"[REDACTED] [REDACTED]"),
+            (503, b"[REDACTED] [REDACTED]"),
+        ] {
+            let redactor = build().for_status(status).unwrap();
+            assert_eq!(scanned(redactor, body), expected, "status {status}");
+        }
+    }
+
+    /// A chain of error-only forms scans nothing in a success response.
+    #[test]
+    fn a_chain_of_only_error_forms_has_nothing_for_a_success_response() {
+        let redactor = ResponseRedactor::from_forms(Vec::new(), forms(&["hexed"])).unwrap();
+        assert!(redactor.for_status(200).is_none());
+        assert!(ResponseRedactor::from_forms(forms(&[""]), Vec::new()).is_none());
+    }
+
+    /// A scrubber that has scanned bytes keeps every form, so no held byte is lost.
+    #[test]
+    fn a_started_scrubber_keeps_its_error_forms() {
+        let mut redactor =
+            ResponseRedactor::from_forms(forms(&["text"]), forms(&["hexed"])).unwrap();
+        let mut out = redactor.push(b"he");
+        let mut redactor = redactor.for_status(200).unwrap();
+        out.extend(redactor.push(b"xed"));
+        out.extend(redactor.finish());
+        assert_eq!(out, b"[REDACTED]");
+    }
+
+    /// A chained scrubber scans its own forms, then the later chain's, and a success response
+    /// drops the error-only forms of both.
+    #[test]
+    fn followed_by_scans_both_chains_and_drops_their_error_forms() {
+        let signed = ResponseRedactor::from_forms(forms(&["token"]), forms(&["hex"])).unwrap();
+        let fixed = ResponseRedactor::from_forms(forms(&["fixed"]), forms(&["code"])).unwrap();
+        let body = b"token hex fixed code";
+
+        let success = signed.followed_by(fixed).for_status(200).unwrap();
+        assert_eq!(scanned(success, body), b"[REDACTED] hex [REDACTED] code");
+
+        let signed = ResponseRedactor::from_forms(forms(&["token"]), forms(&["hex"])).unwrap();
+        let fixed = ResponseRedactor::from_forms(forms(&["fixed"]), forms(&["code"])).unwrap();
+        let error = signed.followed_by(fixed).for_status(403).unwrap();
+        assert_eq!(
+            scanned(error, body),
+            b"[REDACTED] [REDACTED] [REDACTED] [REDACTED]"
+        );
     }
 
     /// A prefix held from an earlier chunk is released into the buffer `push` already sized for it.

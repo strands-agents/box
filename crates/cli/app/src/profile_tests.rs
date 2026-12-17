@@ -1875,13 +1875,18 @@ fn the_shell_limits_are_checked_and_no_key_of_a_pack() {
         (
             "[limits]\nshell = 60\n",
             "`[limits]` holds only `shell.timeout`, `shell.max_input`, `shell.max_stdin`, \
-             and `shell.max_output`",
+             `shell.max_output`, `workload.processes`, `workload.memory`, \
+             `workload.memory-soft`, and `workload.cpu`",
         ),
         (
             "limits = 600\n",
             "`[limits]` holds only `shell.timeout`, `shell.max_input`, `shell.max_stdin`, \
-             and `shell.max_output`",
+             `shell.max_output`, `workload.processes`, `workload.memory`, \
+             `workload.memory-soft`, and `workload.cpu`",
         ),
+        // The profile spells the caps its own way, not as Box Core's `[limits]` does.
+        ("[limits]\nprocesses = 64\n", "processes"),
+        ("[limits]\nworkload.memory_soft = \"50%\"\n", "memory_soft"),
     ] {
         let text = if extra.starts_with('[') {
             format!("{agent}{extra}")
@@ -1900,6 +1905,91 @@ fn the_shell_limits_are_checked_and_no_key_of_a_pack() {
         refusal.contains("a pack holds no `limits`; `limits` belongs in a profile"),
         "{refusal}"
     );
+}
+
+#[test]
+fn the_workload_limits_reach_box_toml_under_box_cores_keys_on_linux_and_drop_elsewhere() {
+    let agent = "[agent]\ncommand = [\"/usr/bin/true\"]\nfilesystem.read = [\"/usr/bin/true\"]\n";
+    let limits = "[limits]\nshell.timeout = 600\nworkload.processes = 64\n\
+                  workload.memory = \"256M\"\nworkload.memory-soft = \"50%\"\nworkload.cpu = 0.5\n";
+    let compiled = Scene::new()
+        .compile(&profile(&format!("{agent}{limits}")), None)
+        .expect("a compile");
+    let engine = if cfg!(target_os = "linux") {
+        "processes = 64\nmemory = \"256M\"\nmemory_soft = \"50%\"\ncpu = 0.5\n\
+         [shell]\ntimeout = 600\n"
+    } else {
+        "[shell]\ntimeout = 600\n"
+    };
+    assert_eq!(
+        table(&compiled).get("limits"),
+        Some(&toml::Value::Table(engine.parse().expect("TOML")))
+    );
+    assert_eq!(
+        compiled.limits_dropped.as_deref(),
+        (!cfg!(target_os = "linux")).then_some(
+            "[limits] workload.processes, workload.memory, workload.memory-soft, workload.cpu: \
+             only Linux caps a box's processes, memory, and CPU"
+        )
+    );
+    // Without a workload cap, the run gets no Box Core cap and no `ignored` line.
+    let compiled = Scene::new()
+        .compile(
+            &profile(&format!("{agent}[limits]\nworkload = {{}}\n")),
+            None,
+        )
+        .expect("a compile");
+    assert_eq!(
+        table(&compiled).get("limits"),
+        Some(&toml::Value::Table(
+            "[shell]\ntimeout = false\n".parse().expect("TOML")
+        ))
+    );
+    assert_eq!(compiled.limits_dropped, None);
+}
+
+#[test]
+fn box_core_checks_the_workload_limits_and_the_refusal_names_the_profiles_key() {
+    let scene = Scene::new();
+    let agent = "[agent]\ncommand = [\"/usr/bin/true\"]\n";
+    for (line, expected) in [
+        (
+            "workload.processes = 0",
+            "`limits.workload.processes` must be a positive integer number of processes, at \
+             most 4194304",
+        ),
+        (
+            "workload.processes = 4194305",
+            "`limits.workload.processes` must be a positive integer",
+        ),
+        (
+            "workload.memory = \"8GB\"",
+            "`limits.workload.memory` must be a positive number of bytes, or a string such as \
+             \"512M\" or \"8G\"",
+        ),
+        (
+            "workload.memory = \"1G\"\nworkload.memory-soft = \"150%\"",
+            "`limits.workload.memory-soft` must be a percent of the memory cap from 1% to 100%",
+        ),
+        (
+            "workload.cpu = 0",
+            "`limits.workload.cpu` must be a number of CPUs from 0.01 to 4096",
+        ),
+        (
+            "workload.cpu = \"2\"",
+            "`limits.workload.cpu` must be a number of CPUs",
+        ),
+        (
+            "workload.memory-soft = \"50%\"",
+            "`limits.workload.memory-soft` is a share of `limits.workload.memory`; set \
+             `workload.memory`, or remove `workload.memory-soft`",
+        ),
+        ("workload.io = 1", "io"),
+        ("workload = 5", "`[limits]` holds only `shell.timeout`"),
+    ] {
+        let refusal = scene.resolve_refusal(&format!("{agent}[limits]\n{line}\n"));
+        assert!(refusal.contains(expected), "{line}: {refusal}");
+    }
 }
 
 #[test]

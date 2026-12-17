@@ -13,7 +13,8 @@ use crate::sources::{
 };
 use crate::vault::{OpaqueBinding, StripBinding};
 use crate::{
-    CredentialError, InjectMode, Locator, PhantomCheck, RequestId, Result, Vault, sign_request,
+    AwsSessionCredentials, CredentialError, InjectMode, Locator, PhantomCheck, RequestId, Result,
+    Vault, sign_request,
 };
 
 /// The header the `Header` / `BasicAuth` inject modes use when the mode carries no explicit name.
@@ -114,7 +115,8 @@ impl Vault {
         config: &Locator,
         scope: Option<&(String, String)>,
         req: &Outbound<'_>,
-    ) -> Result<Attachment> {
+        paired: bool,
+    ) -> Result<(Attachment, Option<crate::ResponseRedactor>)> {
         // An explicit route scope wins; else derive from the request host, never from the credential
         // (whose region is a non-secret hint). An underivable host with no explicit scope fails closed
         // rather than signing under a guessed scope.
@@ -169,7 +171,15 @@ impl Vault {
         for (name, value) in signed {
             attachment.set_header(name, value);
         }
-        Ok(attachment)
+        // The upstream can echo the injected token and key id, as S3 does in a signature error, so
+        // the response is scanned for the credentials this request was signed with.
+        let redactor = paired
+            .then(|| {
+                let (forms, error_forms) = signed_wire_forms(credentials);
+                crate::ResponseRedactor::from_forms(forms, error_forms)
+            })
+            .flatten();
+        Ok((attachment, redactor))
     }
 }
 
@@ -361,6 +371,80 @@ fn location_holds_a_value(req: &Outbound<'_>, location: &InjectMode) -> bool {
     }
 }
 
+/// The forms of signed credentials a response can carry: each value as text, then, for an error
+/// response only, its percent-encodings and the spaced hex bytes S3 echoes.
+///
+/// The session token, the secret access key, and the access key id are each scanned. S3 echoes
+/// the canonical request, which embeds the token, in a `SignatureDoesNotMatch` error, once as text
+/// and once as `<CanonicalRequestBytes>` hex.
+pub(crate) fn signed_wire_forms(
+    credentials: &AwsSessionCredentials,
+) -> (Vec<Zeroizing<String>>, Vec<Zeroizing<String>>) {
+    let values: Vec<&str> = credentials
+        .session_token
+        .iter()
+        .map(String::as_str)
+        .chain([
+            credentials.secret_access_key.as_str(),
+            credentials.access_key_id.as_str(),
+        ])
+        .filter(|value| !value.is_empty())
+        .collect();
+    let forms: Vec<Zeroizing<String>> = values
+        .iter()
+        .map(|value| Zeroizing::new((*value).to_owned()))
+        .collect();
+    let mut error_forms: Vec<Zeroizing<String>> = Vec::new();
+    for value in &values {
+        for upper in [true, false] {
+            for form in [percent_encoded(value, upper), spaced_hex(value, upper)] {
+                let seen = forms.iter().chain(&error_forms).any(|known| *known == form);
+                if !seen {
+                    error_forms.push(form);
+                }
+            }
+        }
+    }
+    (forms, error_forms)
+}
+
+/// Percent-encode every byte of `value` outside the RFC 3986 unreserved set.
+fn percent_encoded(value: &str, upper: bool) -> Zeroizing<String> {
+    let mut out = Zeroizing::new(String::with_capacity(value.len() * 3));
+    for &byte in value.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push('%');
+            push_hex(&mut out, byte, upper);
+        }
+    }
+    out
+}
+
+/// The bytes of `value` as two-digit hex separated by single spaces, as S3 writes them.
+fn spaced_hex(value: &str, upper: bool) -> Zeroizing<String> {
+    let mut out = Zeroizing::new(String::with_capacity(value.len() * 3));
+    for (index, &byte) in value.as_bytes().iter().enumerate() {
+        if index > 0 {
+            out.push(' ');
+        }
+        push_hex(&mut out, byte, upper);
+    }
+    out
+}
+
+/// Append `byte` as two hex digits, without an intermediate allocation.
+fn push_hex(out: &mut String, byte: u8, upper: bool) {
+    let digits: &[u8; 16] = if upper {
+        b"0123456789ABCDEF"
+    } else {
+        b"0123456789abcdef"
+    };
+    out.push(char::from(digits[usize::from(byte >> 4)]));
+    out.push(char::from(digits[usize::from(byte & 0x0f)]));
+}
+
 /// Read the phantom the harness placed at `location`.
 fn observe_phantom(req: &Outbound<'_>, location: &InjectMode) -> Option<Zeroizing<String>> {
     let observed = match location {
@@ -519,6 +603,53 @@ mod tests {
                 .expect("a credential is bound for this destination");
         }
         (at_open, drain_captured_warnings())
+    }
+
+    /// Every credential is scanned as text in any response, and as percent-encoded text and S3 hex
+    /// bytes in an error response, with a form that equals an earlier one listed once.
+    #[test]
+    fn signed_wire_forms_cover_each_credential_in_each_encoding() {
+        let credentials = AwsSessionCredentials {
+            access_key_id: "ASIAKEY".to_string(),
+            secret_access_key: "sec/ret".to_string(),
+            session_token: Some("tok+en=".to_string()),
+            region: None,
+        };
+        let (forms, error_forms) = signed_wire_forms(&credentials);
+        let forms: Vec<&str> = forms.iter().map(|form| form.as_str()).collect();
+        let error_forms: Vec<&str> = error_forms.iter().map(|form| form.as_str()).collect();
+
+        assert_eq!(forms, ["tok+en=", "sec/ret", "ASIAKEY"]);
+        assert_eq!(
+            error_forms,
+            [
+                "tok%2Ben%3D",
+                "74 6F 6B 2B 65 6E 3D",
+                "tok%2ben%3d",
+                "74 6f 6b 2b 65 6e 3d",
+                "sec%2Fret",
+                "73 65 63 2F 72 65 74",
+                "sec%2fret",
+                "73 65 63 2f 72 65 74",
+                // The key id needs no escape, so its percent-encoding is its text and is not listed.
+                "41 53 49 41 4B 45 59",
+                "41 53 49 41 4b 45 59",
+            ]
+        );
+    }
+
+    /// A long-lived key with no session token scans for the key pair alone.
+    #[test]
+    fn signed_wire_forms_without_a_session_token_cover_the_key_pair() {
+        let credentials = AwsSessionCredentials {
+            access_key_id: "AKIAKEY".to_string(),
+            secret_access_key: "secret".to_string(),
+            session_token: None,
+            region: None,
+        };
+        let (forms, _) = signed_wire_forms(&credentials);
+        let forms: Vec<&str> = forms.iter().map(|form| form.as_str()).collect();
+        assert_eq!(forms, ["secret", "AKIAKEY"]);
     }
 
     /// End to end through `Vault::sign_aws`: a bare `aws://` warns once when the vault opens and

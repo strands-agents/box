@@ -50,15 +50,30 @@ impl ExchangeResponse {
         }
     }
 
-    /// Apply the header checks and return the body checks from this request's attachments.
+    /// Add the response checks of a request edit made after the request leg, such as the backend
+    /// signature of a re-route.
+    #[cfg(feature = "tls-intercept")]
+    pub(crate) fn extend(&mut self, redactors: Vec<ResponseRedactor>) {
+        for redactor in redactors {
+            self.capture(Some(redactor));
+        }
+    }
+
+    /// Apply the header checks to a response with `status`, and return its body checks.
     #[cfg(feature = "tls-intercept")]
     pub(crate) fn controls(
         self,
+        status: u16,
         headers: &mut HeaderMap,
     ) -> std::result::Result<ResponseControls, String> {
         let Self::Matched(redactors) = self else {
             return Ok(ResponseControls::default());
         };
+        // Some forms are scanned only in an error response, where an upstream echoes the request.
+        let redactors: Vec<ResponseRedactor> = redactors
+            .into_iter()
+            .filter_map(|redactor| redactor.for_status(status))
+            .collect();
         let requires_empty_body = credential::content_encoding(headers).is_some();
         let edits = header_edits(&redactors, headers);
         let mut scratch = Target::new("", 0);
@@ -237,7 +252,8 @@ impl CapabilitySet {
     /// `req_headers` and `body` are the bytes that will leave (the `Host` already rewritten, the
     /// phantom already stripped, the forwarded body). Returns the mutations to apply to the request —
     /// the caller applies them, so this borrows nothing mutably and composes with a live borrow of
-    /// the body. An empty result means no backend signature applies.
+    /// the body. It also returns the scrubbers for the backend's response, which the caller adds to
+    /// the exchange's response checks. Empty results mean no backend signature applies.
     #[cfg(feature = "tls-intercept")]
     pub fn backend_signature_mutations<'a>(
         &self,
@@ -247,10 +263,10 @@ impl CapabilitySet {
         backend: &BackendDial,
         fwd_target: &str,
         body: &[u8],
-    ) -> std::result::Result<Vec<Mutation>, String> {
+    ) -> std::result::Result<(Vec<Mutation>, Vec<ResponseRedactor>), String> {
         let matching = self.matching(original);
         if matching.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
         // Sign over the headers already present (backend `Host`, phantom stripped) plus forced
         // `identity`, the forwarded target, and the forwarded body — the bytes that leave, less the
@@ -265,10 +281,11 @@ impl CapabilitySet {
         };
         let url = format!("{scheme}://{authority}{fwd_target}");
         let (fwd_path, fwd_query) = fwd_target.split_once('?').unwrap_or((fwd_target, ""));
+        let mut redactors = Vec::new();
         let outcomes: Vec<Outcome> = matching
             .iter()
             .map(|credential| {
-                credential.on_backend_request(credentials::Outbound {
+                let edits = credential.on_backend_request(credentials::Outbound {
                     destination: credentials::Destination {
                         host: &backend.host,
                         port: backend.port,
@@ -279,10 +296,12 @@ impl CapabilitySet {
                     query: fwd_query,
                     headers: &headers,
                     body,
-                })
+                })?;
+                redactors.extend(edits.redactor);
+                Ok(edits.mutations)
             })
             .collect();
-        fold(outcomes)
+        Ok((fold(outcomes)?, redactors))
     }
 
     /// Scrub `res`, the response to a request for `target`, in place, or return why it must not
@@ -816,7 +835,7 @@ mod tests {
                 set.apply_to_response(&mut baseline, &target).unwrap();
 
                 let controls = overlapping_response(&set, &target)
-                    .controls(&mut HeaderMap::new())
+                    .controls(200, &mut HeaderMap::new())
                     .unwrap();
                 let mut body = b"red-blue".to_vec();
                 for mut redactor in controls.redactors {
@@ -856,7 +875,7 @@ mod tests {
                 let mut baseline = InterceptedResponse::http(200, headers.clone(), Vec::new());
                 set.apply_to_response(&mut baseline, &target).unwrap();
                 overlapping_response(&set, &target)
-                    .controls(&mut headers)
+                    .controls(200, &mut headers)
                     .unwrap();
                 assert_eq!(headers.get("x-echo"), Some("echo [REDACTED] end"));
                 assert_eq!(headers.get("x-other"), Some("red-blue"));
@@ -879,7 +898,7 @@ mod tests {
             let mut baseline = InterceptedResponse::http(200, original.clone(), Vec::new());
             let expected = set.apply_to_response(&mut baseline, &target).unwrap_err();
             let actual = overlapping_response(&set, &target)
-                .controls(&mut headers)
+                .controls(200, &mut headers)
                 .unwrap_err();
             assert_eq!(actual, expected);
             assert!(actual.starts_with("mutation collision:"), "{actual}");
@@ -902,7 +921,7 @@ mod tests {
             let off_route = set
                 .apply_exchange_request(&mut outside)
                 .unwrap()
-                .controls(&mut original)
+                .controls(200, &mut original)
                 .unwrap();
             assert_eq!(original, headers);
             assert!(off_route.redactors.is_empty());
@@ -916,7 +935,7 @@ mod tests {
             let controls = set
                 .apply_exchange_request(&mut req)
                 .unwrap()
-                .controls(&mut headers)
+                .controls(200, &mut headers)
                 .unwrap();
             assert_eq!(controls.redactors.len(), 1);
             assert!(controls.requires_empty_body);
@@ -946,7 +965,7 @@ mod tests {
                 let controls = set
                     .apply_exchange_request(&mut request(&target.host, HeaderMap::new()))
                     .unwrap()
-                    .controls(&mut headers)
+                    .controls(200, &mut headers)
                     .unwrap();
                 assert!(controls.redactors.is_empty());
                 assert_eq!(controls.requires_empty_body, must_be_empty);
@@ -966,7 +985,7 @@ mod tests {
                 let controls = set
                     .apply_exchange_request(&mut req)
                     .unwrap()
-                    .controls(&mut headers)
+                    .controls(200, &mut headers)
                     .unwrap();
                 assert_eq!(headers.get("content-encoding"), Some("[REDACTED]"));
                 assert_eq!(controls.requires_empty_body, requires_empty_body);

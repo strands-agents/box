@@ -871,6 +871,9 @@ const SECRET_TYPE_RECORD_VERSION: u32 = 43;
 /// The record version of a record whose process declares a `mach` table, so an older build refuses
 /// the box rather than resuming it with those Mach services refused.
 const MACH_RECORD_VERSION: u32 = 44;
+/// The record version of a record that sets any resource key in `[limits]`, so an older build
+/// refuses the box rather than resuming it with its workload uncapped.
+const RESOURCE_LIMITS_RECORD_VERSION: u32 = 45;
 /// The record version of a record whose egress or remote MCP route has a `credential` table, a
 /// `secret.env` list, or `required`, so an older build refuses the box rather than attaching one
 /// credential under one variable.
@@ -942,7 +945,8 @@ impl ExperimentalFeatures {
                 all(target_os = "macos", feature = "native-filesystem-policy"),
                 all(
                     target_os = "linux",
-                    target_arch = "aarch64",
+                    any(target_arch = "aarch64", target_arch = "x86_64"),
+                    target_pointer_width = "64",
                     feature = "native-filesystem-policy"
                 )
             ))
@@ -977,6 +981,8 @@ fn record_version<'a>(
     let ingress = agent.is_some_and(|agent| !agent.ingress.is_empty());
     if multi_credential {
         MULTI_CREDENTIAL_RECORD_VERSION
+    } else if limits.has_resource_limits() {
+        RESOURCE_LIMITS_RECORD_VERSION
     } else if specs.clone().any(|spec| !spec.mach.is_empty()) {
         MACH_RECORD_VERSION
     } else if secret_type {
@@ -1344,6 +1350,7 @@ impl Record {
             MOUNTS_RECORD_VERSION,
             SECRET_TYPE_RECORD_VERSION,
             MACH_RECORD_VERSION,
+            RESOURCE_LIMITS_RECORD_VERSION,
             MULTI_CREDENTIAL_RECORD_VERSION,
         ]
         .contains(&stamped.version)
@@ -1401,6 +1408,7 @@ impl Record {
         }
         BoxName::parse(&record.name)?;
         record.gateway.validate()?;
+        record.limits.validate_platform()?;
         record.validate_processes()?;
         record.declared_sources()?;
         Ok(record)
@@ -1968,6 +1976,7 @@ impl ConfigFile {
         self.experimental_features.validate()?;
         BoxName::parse(&self.name)?;
         self.gateway.validate()?;
+        self.limits.validate_platform()?;
         if let Some(agent) = &self.agent {
             agent.validate("[agent]")?;
             mounts::validate_selection(agent, "[agent]", &self.experimental_features)?;
@@ -2448,7 +2457,10 @@ native-filesystem-policy = false
         ] {
             let text = format!("{base}{extra}");
             let parsed = ConfigFile::parse(&text, Path::new("box.toml"));
-            let file = if cfg!(target_arch = "aarch64") {
+            let file = if cfg!(all(
+                any(target_arch = "aarch64", target_arch = "x86_64"),
+                target_pointer_width = "64"
+            )) {
                 parsed.unwrap()
             } else {
                 assert!(matches!(
@@ -2814,7 +2826,8 @@ native-filesystem-policy = false
             all(target_os = "macos", feature = "native-filesystem-policy"),
             all(
                 target_os = "linux",
-                target_arch = "aarch64",
+                any(target_arch = "aarch64", target_arch = "x86_64"),
+                target_pointer_width = "64",
                 feature = "native-filesystem-policy"
             )
         )) {
@@ -6002,7 +6015,7 @@ command = ["mcp-server-fetch"]
                 "{body}"
             );
             let mut forged = stored.clone();
-            forged.version = MACH_RECORD_VERSION;
+            forged.version = RESOURCE_LIMITS_RECORD_VERSION;
             assert!(
                 matches!(
                     Record::parse(&forged.to_toml().unwrap(), Path::new("record.toml")),
@@ -6012,6 +6025,41 @@ command = ["mcp-server-fetch"]
                     })
                 ),
                 "{body}"
+            );
+        }
+    }
+
+    /// **A resource cap needs record version 45**, so an older build refuses the box rather than
+    /// resuming it with its workload uncapped.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_resource_limit_stores_its_own_record_version() {
+        for limits in [
+            "[limits]\nprocesses = 64\n",
+            "[limits]\nmemory = \"1G\"\n",
+            "[limits]\nprocesses = 64\nmemory = 1073741824\nshell.timeout = 60\n",
+        ] {
+            let stored = pinned_record(limits);
+            assert_eq!(stored.version, RESOURCE_LIMITS_RECORD_VERSION, "{limits}");
+            assert_eq!(RESOURCE_LIMITS_RECORD_VERSION, 45);
+            let text = stored.to_toml().unwrap();
+            assert_eq!(
+                Record::parse(&text, Path::new("record.toml"))
+                    .expect("this build reads its own record"),
+                stored,
+                "{limits}"
+            );
+            let mut forged = stored.clone();
+            forged.version = SECRET_TYPE_RECORD_VERSION;
+            assert!(
+                matches!(
+                    Record::parse(&forged.to_toml().unwrap(), Path::new("record.toml")),
+                    Err(ConfigError::RecordVersion {
+                        expected: RESOURCE_LIMITS_RECORD_VERSION,
+                        ..
+                    })
+                ),
+                "{limits}"
             );
         }
     }
