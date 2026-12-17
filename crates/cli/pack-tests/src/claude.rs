@@ -648,20 +648,6 @@ fn a_claude_box_reads_the_managed_policy_that_this_host_has() {
     assert_eq!(policy("exec"), present(exec));
 }
 
-/// Copy the folder `from` to `to`, so a test can change a shipped pack.
-fn copy_tree(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).expect("a folder");
-    for entry in std::fs::read_dir(from).expect("a listing") {
-        let entry = entry.expect("an entry");
-        let target = to.join(entry.file_name());
-        if entry.file_type().expect("a type").is_dir() {
-            copy_tree(&entry.path(), &target);
-        } else {
-            std::fs::copy(entry.path(), &target).expect("a copy");
-        }
-    }
-}
-
 #[test]
 fn a_claude_box_starts_with_an_organizations_managed_settings_folder() {
     let host = FakeHost::new();

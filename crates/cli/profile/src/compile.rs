@@ -11,7 +11,9 @@ use crate::host::{
 };
 use crate::lang::Storage;
 use crate::mcp::Servers;
-use crate::profile::{PROJECT_CONFIGURATION, Process, ProjectAccess, RECORDS, Resolved};
+use crate::profile::{
+    Filesystem, PROJECT_CONFIGURATION, Process, ProjectAccess, RECORDS, Resolved,
+};
 use crate::render::{Rules, SIGNAL_GROUPS, any_of, literal, pattern_below};
 
 /// The names and directories of one run.
@@ -65,6 +67,12 @@ pub struct Compiled {
     pub limits_dropped: Option<String>,
 }
 
+/// Drop each `read_file` and `write_file` of `lists` that its own `read` or `write` covers.
+fn drop_covered_files(lists: &mut Filesystem, home: &Path, resolve: &impl Fn(&str) -> PathBuf) {
+    drop_files_in_folders(&mut lists.read_file, &lists.read, home, resolve);
+    drop_files_in_folders(&mut lists.write_file, &lists.write, home, resolve);
+}
+
 /// The profile's limits as Box Core reads them, with each `[limits.workload]` cap under its Box Core
 /// key on Linux. Box Core refuses the caps on any other OS, so there they drop, and the second
 /// value names them for an `ignored` line.
@@ -77,21 +85,22 @@ fn engine_limits(mut limits: toml::Table, linux: bool) -> (toml::Table, Option<S
             .iter()
             .filter_map(|(key, limit)| workload.get(*key).map(|value| (*key, *limit, value)))
     };
-    if linux {
+    let dropped = if linux {
         for (_, limit, value) in caps() {
             limits.insert(limit.key().into(), value.clone());
         }
-        return (with_default_shell_timeout(limits), None);
-    }
-    let keys: Vec<String> = caps()
-        .map(|(key, _, _)| format!("workload.{key}"))
-        .collect();
-    let dropped = (!keys.is_empty()).then(|| {
-        format!(
-            "[limits] {}: only Linux caps a box's processes, memory, and CPU",
-            keys.join(", ")
-        )
-    });
+        None
+    } else {
+        let keys: Vec<String> = caps()
+            .map(|(key, _, _)| format!("workload.{key}"))
+            .collect();
+        (!keys.is_empty()).then(|| {
+            format!(
+                "[limits] {}: only Linux caps a box's processes, memory, and CPU",
+                keys.join(", ")
+            )
+        })
+    };
     (with_default_shell_timeout(limits), dropped)
 }
 
@@ -197,18 +206,7 @@ pub fn compile(run: &Run<'_>) -> Result<Compiled, Error> {
             fresh
         });
     }
-    drop_files_in_folders(
-        &mut filesystem.read_file,
-        &filesystem.read,
-        run.home,
-        &resolve,
-    );
-    drop_files_in_folders(
-        &mut filesystem.write_file,
-        &filesystem.write,
-        run.home,
-        &resolve,
-    );
+    drop_covered_files(filesystem, run.home, &resolve);
     let writes: Vec<PathBuf> = filesystem
         .write
         .iter()
@@ -226,9 +224,7 @@ pub fn compile(run: &Run<'_>) -> Result<Compiled, Error> {
         add(&mut process.filesystem.deny, &deny);
     }
     for (name, tool) in &mut profile.tool {
-        let lists = &mut tool.filesystem;
-        drop_files_in_folders(&mut lists.read_file, &lists.read, run.home, &resolve);
-        drop_files_in_folders(&mut lists.write_file, &lists.write, run.home, &resolve);
+        drop_covered_files(&mut tool.filesystem, run.home, &resolve);
         refuse_file_protections(
             &format!("[tool.{name}.filesystem] deny_write"),
             &tool.filesystem.deny_write,
@@ -1239,7 +1235,7 @@ fn with_flag_values(mut command: Vec<String>) -> Vec<String> {
 /// a path under the home, and each other such element or value as the path that it names from
 /// the folder that Box Core starts the program in. A path with a `..` step is there once more
 /// without it, because the reach check cannot follow that step through a folder that is absent.
-fn completed_paths(command: &[String], references: &[(String, String)]) -> Vec<(String, String)> {
+fn completed_paths(command: &[&str], references: &[(String, String)]) -> Vec<(String, String)> {
     let mut found = Vec::new();
     for element in command
         .iter()
@@ -1300,10 +1296,7 @@ fn without_parent_steps(path: &str) -> String {
 fn completed_by(profile: &Resolved, scheme: &str, source: &toml::Value) -> Vec<(String, String)> {
     let references =
         crate::plugin::reference_names(&profile.egress, &profile.mcp, &profile.telemetry);
-    let command: Vec<String> = strings_in(source.get("command"))
-        .into_iter()
-        .map(str::to_string)
-        .collect();
+    let command = strings_in(source.get("command"));
     completed_paths(&command, references.get(scheme).map_or(&[], Vec::as_slice))
 }
 
