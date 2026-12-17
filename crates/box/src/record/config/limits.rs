@@ -864,6 +864,19 @@ mod tests {
     }
 
     #[test]
+    fn the_keys_name_a_soft_memory_limit_set_alone_and_a_cpu_cap_set_alone() {
+        let keys = |text: &str| {
+            toml::from_str::<Limits>(text)
+                .unwrap()
+                .resources()
+                .unwrap()
+                .keys()
+        };
+        assert_eq!(keys("memory_soft = \"80%\"\n"), "`limits.memory_soft`");
+        assert_eq!(keys("cpu = 0.5\n"), "`limits.cpu`");
+    }
+
+    #[test]
     fn shell_size_limits_refuse_negative_or_non_integer_bytes() {
         for key in ["max_input", "max_output"] {
             for value in ["-1", "1.5", "\"65536\"", "false", "true", "[]", "{}"] {
