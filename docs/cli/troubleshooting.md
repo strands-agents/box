@@ -101,8 +101,7 @@ box: no automatic MCP declaration for tickets (from ~/.claude.json): runs docker
 
 The run goes on. If the server is in your agent's settings on your machine, it still comes into
 the box as you wrote it, but it gets only what your profile already grants, so it may fail when the
-agent uses it. A server that the reason says is turned off comes in as it does when it is on, and
-the box starts nothing for it. After you fix the cause, the next run declares the server. If you changed the
+agent uses it. After you fix the cause, the next run declares the server. If you changed the
 server's entry itself, the agent keeps the copy it saved until you follow the
 [refresh steps](#box-lists-an-mcp-server-but-my-agent-doesnt-show-it).
 

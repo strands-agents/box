@@ -1117,7 +1117,6 @@ Change these only when the host's MCP configuration format or saved destination 
 | `[[mcp-servers]]` key | Meaning |
 | --- | --- |
 | `file`, `kind`, `key` | Host path, required `json` or `toml` format, and nested key path to the server table. `file` and `key` may contain placeholders. |
-| `disabled-key` | Optional nested key path, in the same file, to a list of server names the agent turns off. A listed server is not declared, and it is written to the agent configuration as when it is on. A value that is not a list of names stops the row. May contain placeholders. |
 | `when` | Disable discovery for this row when false; leave any saved configuration unchanged |
 | `target`, `target-key` | Optional storage file and required destination key. The key may be a string or nested key list with placeholders. With no target, servers are declared but no agent configuration is written. |
 | `env-var-locations` | Map agent setting names to one of the roles below |

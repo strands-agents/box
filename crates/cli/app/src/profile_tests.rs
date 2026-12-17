@@ -12485,20 +12485,8 @@ fn an_mcp_servers_row_is_checked_where_it_is_written() {
         (
             "file = \"/a.json\"\nkind = \"json\"\nkey = [\"s\"]\nformat = \"json\"",
             "`mcp-servers[0]` holds the unknown key `format`; a row holds `file`, `kind`, `key`, \
-             `disabled-key`, `env-var-locations`, `env-var-syntax`, `command-prefix`, `target`, \
-             `target-key`, and `when`",
-        ),
-        (
-            "file = \"/a.json\"\nkind = \"json\"\nkey = [\"s\"]\ndisabled-key = []",
-            "`mcp-servers[0] disabled-key` is a list of one or more keys",
-        ),
-        (
-            "file = \"/a.json\"\nkind = \"json\"\nkey = [\"s\"]\ndisabled-key = \"off\"",
-            "`mcp-servers[0] disabled-key` is a list of one or more keys",
-        ),
-        (
-            "file = \"/a.json\"\nkind = \"json\"\nkey = [\"s\"]\ndisabled-key = [\"off\", 1]",
-            "`mcp-servers[0] disabled-key` is a list of one or more keys",
+             `env-var-locations`, `env-var-syntax`, `command-prefix`, `target`, `target-key`, \
+             and `when`",
         ),
         (
             "file = \"/a.json\"\nkind = \"json\"\nkey = [\"s\"]\nenv-var-locations = { headers = \"header-references\" }",
