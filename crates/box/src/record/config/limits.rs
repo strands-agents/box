@@ -93,7 +93,9 @@ impl ResourceLimits {
             (true, false, false) => "`limits.processes`",
             (false, true, true) => "`limits.memory` and `limits.cpu`",
             (false, true, false) => "`limits.memory`",
-            (false, false, _) => "`limits.cpu`",
+            (false, false, true) => "`limits.cpu`",
+            // `resources` gives caps only when a key is set, so this set has `memory_soft` alone.
+            (false, false, false) => "`limits.memory_soft`",
         }
     }
 
