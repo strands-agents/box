@@ -525,21 +525,22 @@ const SPACE_IN_PATH: &str = "the script's path holds a space, which the command 
 const OTHER_PROGRAM: &str = "the command starts a program other than sh, bash, or zsh; box \
      imports only a hook that runs one shell script";
 
-/// Whether `command`, without its quotes and its leading shell, is the path of a file on the host
-/// that holds a space and no other character outside a plain path.
+/// Whether `command`, without its quotes and its leading shell and with a leading `$HOME` or
+/// `${HOME}` read as the home, is the path of a host file that holds a space and no other
+/// character outside a plain path.
 fn names_a_path_with_a_space(command: &str, home: &Path) -> bool {
     let unquoted = command.replace('"', "");
     let path = match unquoted.split_once(' ') {
         Some((shell, rest)) if is_script_shell(shell) => rest.trim_start(),
         _ => unquoted.as_str(),
     };
-    let path = path
-        .strip_prefix("${HOME}/")
-        .or_else(|| path.strip_prefix("$HOME/"))
-        .map(|rest| format!("~/{rest}"))
-        .unwrap_or_else(|| path.to_string());
-    let path =
-        Some(crate::host::expand_home(home, Path::new(&path))).filter(|path| path.is_absolute());
+    let path = Path::new(path);
+    let path = ["$HOME", "${HOME}"]
+        .into_iter()
+        .find_map(|variable| path.strip_prefix(variable).ok())
+        .map(|rest| home.join(rest))
+        .unwrap_or_else(|| crate::host::expand_home(home, path));
+    let path = Some(path).filter(|path| path.is_absolute());
     path.is_some_and(|path| {
         path.to_str().is_some_and(|text| {
             text.contains(' ') && text.chars().all(|c| c == ' ' || is_plain_path_character(c))
