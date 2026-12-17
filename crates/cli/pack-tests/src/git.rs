@@ -201,12 +201,7 @@ fn without_the_command_line_tools_the_apple_stub_git_is_skipped() {
     let host = FakeHost::new();
     let trees = Trees::new();
     let (bin, _) = trees.apple();
-    let generated = Trial::for_project(host.project())
-        .home(host.home())
-        .resources(resources())
-        .with("claude")
-        .with("bedrock")
-        .search_path(format!("{}:/usr/bin:/bin", bin.display()))
+    let generated = trial(&host, &[&bin])
         .os("macos")
         .apple_stubs(&bin)
         .command_output(&["/usr/bin/xcode-select", "-p"], "")

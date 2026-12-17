@@ -4,7 +4,7 @@ use crate::support::*;
 fn a_standalone_pnpm_reads_its_program_and_not_pnpm_home() {
     let host = FakeHost::new();
     let standalone = host.home().join("Library/pnpm");
-    strands_box_cli_profile::fixtures::binary(&standalone.join("pnpm"));
+    binary(&standalone.join("pnpm"));
     let generated = host
         .trial()
         .with("claude")
@@ -13,45 +13,33 @@ fn a_standalone_pnpm_reads_its_program_and_not_pnpm_home() {
         .search_path(std::env::join_paths([&standalone, &host.brew().join("bin")]).expect("a PATH"))
         .generate()
         .expect("a configuration");
-    let file: toml::Value = toml::from_str(generated.box_toml()).expect("TOML");
-    let strings = |list: &str| -> Vec<String> {
-        file["tool"]["pnpm"]["filesystem"][list]
-            .as_array()
-            .map(|entries| {
-                entries
-                    .iter()
-                    .filter_map(toml::Value::as_str)
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    let read = strings("read");
+    let pnpm = tool(&generated, "pnpm");
+    let read = strings(&pnpm["filesystem"]["read"]);
     assert!(
         !read
             .iter()
             .any(|entry| standalone.starts_with(entry) || Path::new(entry).starts_with(&standalone)),
         "no read reaches PNPM_HOME, its store, or a folder above it: {read:?}"
     );
+    let read_file = strings(&pnpm["filesystem"]["read_file"]);
     assert!(
-        strings("read_file").contains(&standalone.join("pnpm").display().to_string()),
-        "{:?}",
-        strings("read_file")
+        read_file.contains(&text(&standalone.join("pnpm"))),
+        "{read_file:?}"
     );
 }
 
 /// The `read` and `read_file` lists of the pnpm table for an npm-global pnpm whose program is
-/// `bin/<program>`, with `~` and the Homebrew prefix written as `~` and `brew`.
+/// `bin/<program>`, with the project and the Homebrew prefix written as `project` and `brew`.
 fn npm_global_pnpm_reads(program: &str) -> (Vec<String>, Vec<String>) {
     let host = FakeHost::new();
     let package = host.brew().join("lib/node_modules/pnpm");
-    strands_box_cli_profile::fixtures::write(&package.join("package.json"), r#"{"name":"pnpm"}"#);
-    strands_box_cli_profile::fixtures::write(
+    write(&package.join("package.json"), r#"{"name":"pnpm"}"#);
+    write(
         &package.join(format!("bin/{program}")),
         "#!/usr/bin/env node\n",
     );
-    strands_box_cli_profile::fixtures::executable(&package.join(format!("bin/{program}")));
-    strands_box_cli_profile::fixtures::write(&package.join("dist/pnpm.cjs"), "");
+    executable(&package.join(format!("bin/{program}")));
+    write(&package.join("dist/pnpm.cjs"), "");
     strands_box_cli_profile::fixtures::link(
         &format!("../lib/node_modules/pnpm/bin/{program}"),
         &host.brew().join("bin/pnpm"),
@@ -63,20 +51,14 @@ fn npm_global_pnpm_reads(program: &str) -> (Vec<String>, Vec<String>) {
         .tools(["node", "pnpm"])
         .generate()
         .expect("a configuration");
-    let file: toml::Value = toml::from_str(generated.box_toml()).expect("TOML");
+    let pnpm = tool(&generated, "pnpm");
     let brew = host.brew().display().to_string();
     let project = generated.project().display().to_string();
     let list = |name: &str| -> Vec<String> {
-        file["tool"]["pnpm"]["filesystem"][name]
-            .as_array()
-            .map(|entries| {
-                entries
-                    .iter()
-                    .filter_map(toml::Value::as_str)
-                    .map(|entry| entry.replace(&project, "project").replace(&brew, "brew"))
-                    .collect()
-            })
-            .unwrap_or_default()
+        strings(&pnpm["filesystem"][name])
+            .into_iter()
+            .map(|entry| entry.replace(&project, "project").replace(&brew, "brew"))
+            .collect()
     };
     (list("read"), list("read_file"))
 }
@@ -120,10 +102,8 @@ fn an_npm_global_pnpm_reads_its_program_its_dist_and_its_package_json() {
     }
 }
 
-/// **@box/pnpm extends @box/node, so pnpm gets @box/node's variables, not only its interpreter.**
-/// pnpm is a `#!/usr/bin/env node` script. The interpreter step gives it node's reads, and
-/// `extend` gives it @box/node's `env` too. pnpm's own variables stay, and `PATH` and `TMPDIR` are
-/// its own.
+/// pnpm, a `#!/usr/bin/env node` script, gets @box/node's `env` through `extend` and keeps its own
+/// variables, `PATH`, and `TMPDIR`.
 #[test]
 fn pnpm_gets_the_variables_of_box_node_which_it_extends() {
     let host = FakeHost::new();

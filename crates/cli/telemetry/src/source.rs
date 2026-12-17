@@ -45,7 +45,11 @@ pub fn read_pack(
     Ok((text, location))
 }
 
-pub(crate) fn open_at(directory: &File, name: &str, flags: OFlag) -> Result<File, Errno> {
+pub(crate) fn open_at<P: ?Sized + nix::NixPath>(
+    directory: &File,
+    name: &P,
+    flags: OFlag,
+) -> Result<File, Errno> {
     let fd = openat(
         Some(directory.as_raw_fd()),
         name,
