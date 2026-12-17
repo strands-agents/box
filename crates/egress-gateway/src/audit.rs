@@ -1,5 +1,10 @@
 //! Audit records.
 
+/// The header in which Box's own Shell names the call a request belongs to. The gateway takes it
+/// off every request it reads and never forwards it; the box decides whether the name is one of
+/// its own live calls.
+pub const SHELL_CALL_HEADER: &str = "x-strands-box-shell-call";
+
 /// A request correlation id, tying every record about one exchange together.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RequestId {
@@ -77,6 +82,32 @@ impl RequestId {
         self
     }
 
+    /// Read one request's trace context from `headers`, and take its shell-call claim off them.
+    #[cfg(any(test, feature = "tls-intercept"))]
+    pub fn read_request_headers(self, headers: &mut crate::boundary::HeaderMap) -> Self {
+        self.with_headers(headers).take_shell_call(headers)
+    }
+
+    /// Take every [`SHELL_CALL_HEADER`] off `headers`, so none is forwarded, and keep the claim
+    /// only when exactly one well-formed value was sent.
+    #[cfg(any(test, feature = "tls-intercept"))]
+    pub(crate) fn take_shell_call(mut self, headers: &mut crate::boundary::HeaderMap) -> Self {
+        self.context.remove("shell_call");
+        let claim = {
+            let mut claims = headers
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case(SHELL_CALL_HEADER))
+                .map(|(_, value)| value);
+            match (claims.next(), claims.next()) {
+                (Some(claim), None) if is_shell_call_shape(claim) => Some(claim.to_string()),
+                _ => None,
+            }
+        };
+        headers.remove(SHELL_CALL_HEADER);
+        self.set_context("shell_call", claim.as_deref());
+        self
+    }
+
     #[cfg(feature = "tls-intercept")]
     pub(crate) fn with_mcp(mut self, body: &[u8]) -> Self {
         #[derive(serde::Deserialize)]
@@ -138,6 +169,15 @@ impl RequestId {
             self.context.insert(key.to_string(), value.to_string());
         }
     }
+}
+
+/// Whether `value` has the shape of a call name Box mints: 32 lowercase hexadecimal characters.
+#[cfg(any(test, feature = "tls-intercept"))]
+fn is_shell_call_shape(value: &str) -> bool {
+    value.len() == 32
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 /// Whether the boundary allowed or denied a request/response — the outcome an audit record carries
@@ -218,6 +258,48 @@ mod tests {
         let ambiguous = request.with_headers(&headers);
         assert_eq!(ambiguous.context("traceparent"), None);
         assert_eq!(ambiguous.context("tracestate"), None);
+    }
+
+    const CALL: &str = "0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn a_shell_call_claim_is_kept_once_and_never_left_to_forward() {
+        let mut headers = crate::boundary::HeaderMap::new();
+        headers.append("X-Strands-Box-Shell-Call", CALL);
+        headers.append("accept", "*/*");
+        let request = corr().take_shell_call(&mut headers);
+        assert_eq!(request.context("shell_call"), Some(CALL));
+        assert!(!headers.contains(SHELL_CALL_HEADER));
+        assert!(headers.contains("accept"));
+    }
+
+    #[test]
+    fn an_ambiguous_or_malformed_shell_call_claim_is_dropped_and_still_removed() {
+        for values in [
+            vec![CALL, CALL],
+            vec!["0123456789ABCDEF0123456789ABCDEF"],
+            vec!["0123456789abcdef"],
+            vec!["call-1"],
+            vec![""],
+        ] {
+            let mut headers = crate::boundary::HeaderMap::new();
+            for value in &values {
+                headers.append(SHELL_CALL_HEADER, *value);
+            }
+            let request = corr().take_shell_call(&mut headers);
+            assert_eq!(request.context("shell_call"), None, "{values:?}");
+            assert!(headers.is_empty(), "{values:?}");
+        }
+    }
+
+    #[test]
+    fn a_request_without_a_claim_never_reuses_an_earlier_one() {
+        let mut headers = crate::boundary::HeaderMap::new();
+        headers.append(SHELL_CALL_HEADER, CALL);
+        let earlier = corr().take_shell_call(&mut headers);
+        assert_eq!(earlier.context("shell_call"), Some(CALL));
+        let later = earlier.take_shell_call(&mut crate::boundary::HeaderMap::new());
+        assert_eq!(later.context("shell_call"), None);
     }
 
     #[test]

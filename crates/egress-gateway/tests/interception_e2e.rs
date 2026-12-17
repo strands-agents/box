@@ -322,6 +322,43 @@ fn opaque_swap_reaches_upstream_with_real_secret() {
     }
 }
 
+/// The shell-call claim is read into the request's correlation and never reaches the upstream.
+#[test]
+fn a_shell_call_claim_is_recorded_and_never_forwarded() {
+    const CALL: &str = "0123456789abcdef0123456789abcdef";
+    let host = "hook.example.test";
+    let upstream = TlsUpstream::start(host);
+    let port = upstream.port();
+    let handle = start_gateway(
+        host,
+        &upstream,
+        CapabilitySet::new(vec![]),
+        FixedPolicy::allowing(&[host]),
+    );
+
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+    client.send_request(
+        "POST",
+        "/hook",
+        &[(egress_gateway::SHELL_CALL_HEADER, CALL)],
+        b"{}",
+    );
+    assert_eq!(client.read_status(), 200);
+
+    let seen = upstream.last_request();
+    assert_eq!(seen.header(egress_gateway::SHELL_CALL_HEADER), None);
+    assert!(
+        !seen.raw.contains(CALL),
+        "the claim must not reach the upstream"
+    );
+    let claims: Vec<_> = records()
+        .into_iter()
+        .filter(|record| !record.method.is_empty())
+        .map(|record| record.correlation.context("shell_call").map(str::to_string))
+        .collect();
+    assert_eq!(claims, vec![Some(CALL.to_string())]);
+}
+
 // ============================================================================================
 // POSITIVE: a backend re-route presents the backend on the wire, policy judges the original
 // ============================================================================================

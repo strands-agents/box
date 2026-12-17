@@ -22,7 +22,7 @@ mod seams;
 #[cfg(feature = "tls-intercept")]
 mod transport;
 
-pub use audit::{Decision as AuditDecision, EgressDecision, RequestId};
+pub use audit::{Decision as AuditDecision, EgressDecision, RequestId, SHELL_CALL_HEADER};
 pub use boundary::{
     HeaderMap, InterceptedRequest, InterceptedResponse, Mutation, MutationTarget, Target,
 };
