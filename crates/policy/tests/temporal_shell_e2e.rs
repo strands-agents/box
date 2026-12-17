@@ -887,7 +887,7 @@ forbid(principal == Box::Agent::"self", action == Box::Action::"shell:exec", res
 when { context.input.program == "printf" }
 unless temporal {
     formerly within 60s
-    Box::Action::"shell:spawn"::response{ input.program: "hostname", output.status: 126 }
+    Box::Action::"shell:spawn"::response{ input.program: "printenv", output.status: 126 }
 };
 "#,
         );
@@ -895,7 +895,7 @@ unless temporal {
             Arc::new(|_| Box::pin(async { Err(std::io::Error::other("the leaf cannot start")) }));
         let mut shell = shell_with_spawner(&backend(&[]), adapter(policy, None), refusing);
 
-        let launched = shell.run("hostname").await;
+        let launched = shell.run("printenv").await;
         assert_eq!(launched.status, 126, "{}", rendered(&launched));
         let gated = shell.run("printf gated").await;
         assert_eq!(gated.status, 0, "{}", rendered(&gated));

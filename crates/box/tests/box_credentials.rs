@@ -994,13 +994,14 @@ fn a_tool_cannot_see_a_path_of_a_secret_source_and_policy_decides_the_shell() {
     const POLICY: &str = r#"
 permit(principal, action == Box::Action::"shell:exec", resource);
 permit(principal, action == Box::Action::"shell:spawn", resource)
-when { context.input.program == "stat" };
+when { context.input.program == "/usr/bin/stat" };
 permit(principal, action in [Box::Action::"fs:read", Box::Action::"fs:write"], resource);
 forbid(principal, action in [Box::Action::"fs:read", Box::Action::"fs:write"], resource)
 when { context.input.path == "~/.aws" || context.input.path like "~/.aws/*" };
 "#;
     const SETTINGS: &str = "the settings of the vault";
-    // The size of a file, as the `stat` of each operating system prints it.
+    // The size of a file, as the `stat` of each operating system prints it. The tool calls the host's
+    // `stat` by its path, because the Shell answers the bare name with its own `stat`.
     let size = if cfg!(target_os = "macos") {
         "-f plain=%z"
     } else {
@@ -1011,9 +1012,9 @@ when { context.input.path == "~/.aws" || context.input.path like "~/.aws/*" };
     // one for the ordinary file, and the tool half shows only that no grant reaches the vault:
     // `a_tool_reads_an_empty_file_in_place_of_a_protected_file` pins what the sandbox covers.
     let tool = if cfg!(target_os = "linux") {
-        "[tool.stat]\ncommand = [\"stat\"]\n[tool.stat.filesystem]\nread_file = [\"~/notes.txt\"]\n"
+        "[tool.stat]\ncommand = [\"/usr/bin/stat\"]\n[tool.stat.filesystem]\nread_file = [\"~/notes.txt\"]\n"
     } else {
-        "[tool.stat]\ncommand = [\"stat\"]\n"
+        "[tool.stat]\ncommand = [\"/usr/bin/stat\"]\n"
     };
     let program = StandInProgram::new(&format!("printf '%s\\n' {DECLARED_SECRET}"));
     let request = with_vault(
@@ -1038,8 +1039,8 @@ when { context.input.path == "~/.aws" || context.input.path like "~/.aws/*" };
 
     let vault = size.replace("plain", "vault");
     let output = box_.bash(&format!(
-        "zsh -lc 'stat {size} \"{plain}\"'; echo \"plain_rc=$?\"\n\
-         zsh -lc 'stat {vault} \"{settings}\"'; echo \"vault_rc=$?\"\n\
+        "zsh -lc '/usr/bin/stat {size} \"{plain}\"'; echo \"plain_rc=$?\"\n\
+         zsh -lc '/usr/bin/stat {vault} \"{settings}\"'; echo \"vault_rc=$?\"\n\
          zsh -lc 'printf changed > \"{plain}\"'; echo \"plain_write_rc=$?\"\n\
          zsh -lc 'printf changed > \"{settings}\"'; echo \"vault_write_rc=$?\"\n\
          zsh -lc 'printf changed > \"{forbidden}\"'; echo \"forbidden_write_rc=$?\"\n",
@@ -1092,7 +1093,7 @@ fn a_tool_reads_an_empty_file_in_place_of_a_protected_file() {
     const POLICY: &str = r#"
 permit(principal, action == Box::Action::"shell:exec", resource);
 permit(principal, action == Box::Action::"shell:spawn", resource)
-when { context.input.program == "stat" };
+when { context.input.program == "/usr/bin/stat" };
 "#;
     let size = |path: &str| {
         std::fs::symlink_metadata(path)
@@ -1112,14 +1113,14 @@ when { context.input.program == "stat" };
         POLICY,
         &declared_source(
             &program.path(),
-            &format!("deny = [{PROTECTED:?}]\n{route}[tool.stat]\ncommand = [\"stat\"]\n"),
+            &format!("deny = [{PROTECTED:?}]\n{route}[tool.stat]\ncommand = [\"/usr/bin/stat\"]\n"),
         ),
     )
     .expect();
 
     let output = box_.bash(&format!(
-        "zsh -lc 'stat -c control=%s {CONTROL}'; echo \"control_rc=$?\"\n\
-         zsh -lc 'stat -c vault=%s {PROTECTED}'; echo \"vault_rc=$?\"\n"
+        "zsh -lc '/usr/bin/stat -c control=%s {CONTROL}'; echo \"control_rc=$?\"\n\
+         zsh -lc '/usr/bin/stat -c vault=%s {PROTECTED}'; echo \"vault_rc=$?\"\n"
     ));
     let seen = String::from_utf8_lossy(&output.stdout).into_owned();
     let printed = |line: &str| seen.lines().any(|printed| printed == line);
