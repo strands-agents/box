@@ -17,8 +17,17 @@ Use the [Box versioning policy](../../VERSIONING.md) to choose the next `major.m
 Compare the changes since the latest stable tag. For a breaking change, put `!` before the colon in the pull request title, as in `feat(cli)!: remove a flag`.
 The squash merge preserves the title on `main`.
 
-Before publication, review the merged changes and prepare an upgrade note for each breaking change.
-Name the affected users, what changes for them, and the steps they need to take.
+Before publication, fetch the tags and review the changes on `main` since the latest stable tag.
+Set `previous_tag` to that tag (for example, `v0.4.2`) and `release_sha` to the commit you plan to publish.
+The first command lists all merged subjects. The second shows only titles marked as breaking.
+
+```sh
+git log --first-parent --format='%s' "$previous_tag..$release_sha"
+git log --first-parent --format='%s' "$previous_tag..$release_sha" | grep -E '^[a-z]+(\([^)]+\))?!:'
+```
+
+Check unmarked changes against the versioning policy, too. For each breaking change, prepare a note that names the affected users, what changes for them, and how to upgrade.
+For a security fix that closes unintended access, name the operation Box now refuses even when the fix ships in a patch.
 
 ### Release tags and platforms
 
@@ -87,8 +96,11 @@ Real releases require macOS signing and signed-package verification, including r
 Box Core's signing job and the CLI's signing job both run in the protected `macos-signing` environment, which only `main` can use.
 Approve the signing environment when requested, then approve `release-gate` after the checks pass.
 The workflow creates the tag and publishes the verified bundle from that run.
-For a breaking release, edit the published release on GitHub and add the prepared upgrade notes above the generated installation instructions.
 A new run rebuilds the package. Keep the hashes from the publication run.
+
+If you prepared upgrade or security notes, open the published tag on the repository's **Releases** page and select **Edit release**.
+Add the notes above the existing installation instructions, keep the download links and checksums, and select **Update release**.
+Open the published release again and verify that users can read the notes and the installation instructions together.
 
 By default, every release publishes these files, with the selected tag in place of `<tag>`:
 

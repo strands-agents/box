@@ -23,11 +23,16 @@ A change breaks compatibility when an upgrade stops a supported use from working
 For example, removing a key from the Box Core configuration file, `box.toml`, can force operators to edit their configuration before Box starts.
 Changing what a documented policy rule allows or requiring an existing client to take a new step before Box accepts a documented request also counts.
 
-A fix that restores documented behavior can ship in a patch if it preserves other supported uses.
-For example, enforcing a documented denial qualifies for a patch. Withdrawing access that Box documents as allowed is a breaking change.
+A security fix can ship in a patch when it closes unintended access and preserves supported uses.
+This includes an operation that used to succeed when Box never promised to allow it.
+Name the operation Box now refuses in the release notes. If the fix withdraws documented access or breaks another supported use, use the breaking-change increment in the table.
+
+During preview, the CLI can change its commands, profiles, packs, and files in `~/.strands/box` without providing a migration tool.
+If users must edit a documented profile key or change a command to keep using Box, choose a minor release and explain the upgrade.
+An internal file layout change qualifies for a patch when documented uses still work. See the [CLI development guidance](crates/cli/AGENTS.md#the-cli-is-not-interface-frozen).
 
 For Rust applications, Box covers the public interface of the
 [`strands-box` library](crates/box/README.md#use-box-as-a-rust-library), including types it re-exports.
 Adding a required argument to `strands_box::run`, for example, would force callers to edit their code.
-Rust interfaces available only through other workspace crates fall outside this versioning policy.
-Contributors still follow the [review rules for changes to component interfaces](CONTRIBUTING.md#strands-box-is-interface-frozen).
+For interfaces available only through a component crate, such as the egress gateway, contributors must follow the [Box Core approval rules](AGENTS.md#strands-box-is-interface-frozen) before changing the interface.
+Once approved, choose the release increment by its effect on documented Box behavior and the public `strands-box` library. A component-only signature change that preserves both qualifies for a patch.
