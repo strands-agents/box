@@ -299,13 +299,16 @@ except to `host.box.internal` when
 `dns_overrides` maps it to loopback, no backend re-routes it, and every matching pattern names it
 exactly. The gateway refuses, before policy, any dial to its own TCP listening address.
 
+`expected_token` is the caller check. When it is `Some`, a `CONNECT` and a plain request must carry those credentials in `Proxy-Authorization`, bare or after a `Basic` or `Bearer` scheme. Set it to the credentials alone. The adapter refuses to start, with `ProxyError::Config`, on a value that is empty, that has whitespace at either end, that holds a character other than visible ASCII, a space, or a tab, or that starts with a `Basic` or `Bearer` scheme. An empty value would match an empty header. No caller can present a value of the second or the third kind. A value that holds the scheme, such as `Basic dG9r`, matches only a header that states a scheme twice, such as `Basic Basic dG9r`, and no client sends that. The gateway compares the credentials byte for byte and decodes nothing. A caller without them gets `407` with `Proxy-Authenticate: Basic realm="strands-box"`. A caller that sent no `Proxy-Authorization` leaves no record, because a client such as `git` sends the header only after that challenge. A caller that sent one with other credentials, or with a value that is not text, makes the gateway emit one deny decision for the destination the caller named. The record holds no trace field that the caller sent. The challenge comes before every policy decision and before the gateway reads a request body, so the request raises no effect. `None` makes no caller check.
+
 `MitmHandle` exposes `port()`, `unix_socket_path()`, `intercept_ca_path()`,
 `env_vars()`, `upstream_host_roots()`, and `shutdown()`. `upstream_host_roots()` returns a
 `#[non_exhaustive]` `HostRoots`, with the roots added from the host, the certificates skipped, and
 the errors the store reported, when the gateway read the host's trust.
 `env_vars()` returns the four `HTTP_PROXY`/`HTTPS_PROXY` spellings on the TCP
 transport and no proxy variable on AF_UNIX. It adds `SSL_CERT_FILE` on both
-transports when a CA directory is configured. `Drop` shuts the adapter down and
+transports when a CA directory is configured. It adds no credentials to those
+URLs, so the code that sets `expected_token` writes them itself. `Drop` shuts the adapter down and
 joins the accept thread. A successful wakeup connection stays open until the
 accept thread exits. A failed wakeup connection or an exhausted connection limit
 can still block shutdown.

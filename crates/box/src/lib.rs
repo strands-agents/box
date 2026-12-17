@@ -117,6 +117,15 @@ impl std::fmt::Display for ReloadRefused {
 
 impl std::error::Error for ReloadRefused {}
 
+pub use record::config::limits::{ResourceLimit, ResourceLimitRefusal};
+
+/// Check workload cap values as a configuration's `[limits]` reads them, on any platform, so a tool
+/// that writes the configuration can name its own key for a value Box would refuse. Each value is
+/// TOML text, such as `64`, `"8G"`, or `0.5`. Whether this host can enforce a cap is not checked.
+pub fn check_resource_limits(values: &[(ResourceLimit, &str)]) -> Result<(), ResourceLimitRefusal> {
+    record::config::limits::check_resource_limits(values)
+}
+
 /// Check the policy that a Box configuration selects, as a box checks it when it opens.
 pub fn check_policy(config: PathBuf) -> Result<PolicyCheck, CheckFailed> {
     let (source, complete, grammars) =

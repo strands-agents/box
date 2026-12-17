@@ -706,6 +706,16 @@ impl WorkloadResponse {
         }
     }
 
+    /// The challenge that answers a caller without this box's proxy credentials.
+    pub(crate) fn proxy_authentication_required() -> Self {
+        let mut headers = HeaderMap::new();
+        headers.set("proxy-authenticate", r#"Basic realm="strands-box""#);
+        Self {
+            headers,
+            ..Self::bare(407)
+        }
+    }
+
     /// The CONNECT acknowledgement: the tunnel is open.
     pub(crate) fn connected() -> Self {
         Self {

@@ -34,6 +34,8 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+mod gateway_client;
+
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn main() {
@@ -329,19 +331,16 @@ fn fetch_direct(target: &str) -> Result<String, String> {
 /// `x-strands-box-egress: refused` marker, the named target) survives into the tool result for a
 /// test to judge.
 fn fetch_via_proxy(proxy: &str, target: &str) -> Result<String, String> {
-    let proxy_authority = proxy
-        .strip_prefix("http://")
-        .unwrap_or(proxy)
-        .trim_end_matches('/');
+    let (proxy_authority, proxy_authorization) = gateway_client::gateway_of(proxy);
     let (authority, path) = split_target(target);
-    let mut stream = TcpStream::connect(proxy_authority)
+    let mut stream = TcpStream::connect(&proxy_authority)
         .map_err(|error| format!("connect proxy {proxy_authority}: {error}"))?;
     stream
         .set_read_timeout(Some(CONNECT_TIMEOUT))
         .map_err(|error| format!("set read timeout: {error}"))?;
     let method = std::env::var("FIXTURE_FETCH_METHOD").unwrap_or_else(|_| "GET".to_string());
     let request = format!(
-        "{method} http://{authority}{path} HTTP/1.1\r\nHost: {authority}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        "{method} http://{authority}{path} HTTP/1.1\r\nHost: {authority}\r\n{proxy_authorization}Content-Length: 0\r\nConnection: close\r\n\r\n"
     );
     stream
         .write_all(request.as_bytes())
