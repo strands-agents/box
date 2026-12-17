@@ -275,6 +275,7 @@ The document holds what the text report prints, and `--full` adds `box_toml` and
 | `inputs` | `name`, `value`, and `source` of each option and variable. |
 | `skipped` | `tool` (the toolchain and its pack) and `reason` of each `skipped tool` line. |
 | `dropped` | `tool` and `path` of each folder or helper program that a toolchain's pack names and this machine lacks. |
+| `limits_ignored` | The text after `ignored` on the line for the `[limits] workload.*` caps that this platform leaves out, such as `[limits] workload.memory: only Linux caps a box's processes, memory, and CPU`. It's `null` on Linux, or when the profile sets no cap. |
 | `open_routes` | `route` and `destinations` (a list of its hosts) of each `route` line. |
 | `copies` | `source`, `target`, and `action` (such as `will copy`) of each `copy` line. |
 | `links` | `link` and `action` of each `link` line. |

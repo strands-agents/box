@@ -158,9 +158,11 @@ This example assumes the platform provides isolation between tenant environments
 specify a deployment technology or extend Box's guarantees. The
 [editable diagram](images/security-platform.drawio) shows the same arrangement for both tenants.
 
-The operator must obtain required resource controls from the surrounding environment. The
-[limitations page](limitations.md#protections-box-doesnt-provide) states the other protections
-to assess for that deployment.
+For who must authenticate an ingress caller, see [what the host must provide](ingress.md#what-the-host-must-provide).
+
+On Linux, an operator can [cap workload process count, memory, and CPU time](containment.md#process-and-memory-limits)
+in Box. On macOS, those limits depend on the host. The operator must arrange any disk usage limit
+on either platform. See [limits of Box's protection](limitations.md#protections-box-doesnt-provide).
 
 ## Identify the control that failed
 

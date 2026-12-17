@@ -1323,6 +1323,12 @@ impl BoxFixture {
         self.ws.with_file_name("listed")
     }
 
+    /// The one file that the agent's `read_file` list names, beside the workspace, which holds
+    /// `LISTED_SETTINGS`.
+    pub fn listed_file(&self) -> PathBuf {
+        listed_file_beside(&self.ws)
+    }
+
     /// Install a separate tool image outside the writable workspace.
     pub fn install_tool(&self, program: &Path) -> PathBuf {
         install_tool(&self.ws, program)
@@ -1434,6 +1440,11 @@ fn install_tool(workspace: &Path, program: &Path) -> PathBuf {
     destination
 }
 
+/// The file beside `workspace` that the agent's `read_file` list names.
+fn listed_file_beside(workspace: &Path) -> PathBuf {
+    workspace.with_file_name(".det-listed-settings.json")
+}
+
 /// Write the box's configuration and policy, and answer with the configuration template.
 fn prepare_box(workspace: &Path, state: &Path, name: &str) -> String {
     let config_directory = workspace.join(".strands-box");
@@ -1523,13 +1534,15 @@ fn prepare_box(workspace: &Path, state: &Path, name: &str) -> String {
     } else {
         String::new()
     };
-    // A single file under the operator home the agent may read, beside the unlisted home. Named by
-    // the kernel's spelling: the box refuses a grant whose path is not the one the kernel checks,
-    // and on the macOS instances HOME is /var/tmp/det-home, a link into /private.
+    // A single file under the operator home the agent may read, in a folder that no entry grants.
+    // Each fixture has its own, because the cases run in parallel and a file that every setup
+    // wrote would be empty for a moment while another fixture's workload reads it. Named by the
+    // kernel's spelling: the box refuses a grant whose path is not the one the kernel checks, and
+    // on the macOS instances HOME is /var/tmp/det-home, a link into /private.
     let operator = user_home()
         .canonicalize()
         .expect("DET_ERROR: resolve operator home");
-    let listed_file = operator.join(".det-listed-settings.json");
+    let listed_file = listed_file_beside(&workspace);
     std::fs::write(&listed_file, "{\"listed\": \"LISTED_SETTINGS\"}\n")
         .expect("DET_ERROR: write the listed file under the operator home");
     // A crate the cargo act builds inside a tool, with its own temporary directory.
@@ -1724,6 +1737,50 @@ mod tests {
     //! Fault injection for the assertions: every output a failed launch, a wrong
     //! interpreter, or a plain nonzero exit can produce must not satisfy a deny.
     use super::*;
+
+    /// The one file that the `read_file` list of `config` names under the operator home.
+    fn listed_file_of(config: &str) -> PathBuf {
+        let line = config
+            .lines()
+            .find(|line| line.starts_with("read_file = ["))
+            .expect("the agent's read_file list");
+        let entry = line
+            .trim_start_matches("read_file = [")
+            .trim_end_matches(']');
+        PathBuf::from(serde_json::from_str::<String>(entry).expect("one quoted path"))
+    }
+
+    /// **Each fixture's `read_file` entry names a file inside that fixture**, so no setup writes
+    /// the listed file that the workload of another fixture reads.
+    #[test]
+    fn each_fixture_lists_a_file_of_its_own() {
+        let base = user_home().join(".det-harness-boxes");
+        std::fs::create_dir_all(&base).expect("create the box base");
+        let boxes = tempfile::Builder::new()
+            .prefix("listed-")
+            .tempdir_in(&base)
+            .expect("tempdir");
+        let listed: Vec<PathBuf> = ["a", "b"]
+            .iter()
+            .map(|name| {
+                let root = boxes.path().join(name);
+                let config = prepare_box(&root.join("workspace"), &root.join("b/state"), name);
+                let listed = listed_file_of(&config);
+                assert!(
+                    listed.starts_with(root.canonicalize().expect("the fixture root")),
+                    "{} is outside the fixture {}",
+                    listed.display(),
+                    root.display()
+                );
+                assert_eq!(
+                    std::fs::read_to_string(&listed).expect("the listed file"),
+                    "{\"listed\": \"LISTED_SETTINGS\"}\n"
+                );
+                listed
+            })
+            .collect();
+        assert_ne!(listed[0], listed[1]);
+    }
 
     fn result(out: &str, rc: i32, decisions: Vec<Decision>) -> RunResult {
         RunResult {

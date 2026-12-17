@@ -77,6 +77,8 @@ pub(crate) struct DiscoveryRegistry {
     changes: tokio::sync::watch::Sender<u64>,
     fatal: tokio::sync::mpsc::UnboundedSender<crate::error::BoxError>,
     coordinator: Arc<DiscoveryCoordinator>,
+    /// The servers whose stop this run already reported to the operator.
+    reported_stops: Mutex<BTreeSet<String>>,
     #[cfg(test)]
     hooks: RegistryTestHooks,
 }
@@ -182,9 +184,18 @@ impl DiscoveryRegistry {
             changes,
             fatal,
             coordinator,
+            reported_stops: Mutex::new(BTreeSet::new()),
             #[cfg(test)]
             hooks: RegistryTestHooks::default(),
         })
+    }
+
+    /// Whether this is the first stop of `server` this run, which the operator is told about.
+    pub(crate) fn first_stop(&self, server: &str) -> bool {
+        self.reported_stops
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(server.to_string())
     }
 
     /// A registry over `declared` and a permissive test policy, with no coordinator to report to.

@@ -1392,6 +1392,50 @@ fn a_profile_deny_write_folder_runs_and_stays_read_only() {
     assert!(!scene.workspace().join(".venv/new").exists());
 }
 
+/// A file that a `read_file` or `write_file` entry names inside a folder that the same table
+/// already grants, such as an organization's managed Claude Code settings, does not stop the run.
+#[test]
+fn a_file_entry_inside_a_granted_folder_runs() {
+    let scene = Scene::new();
+    let managed = scene.home().join("managed");
+    std::fs::create_dir_all(&managed).expect("a managed folder");
+    std::fs::write(managed.join("managed-settings.json"), "managed\n").expect("a regular file");
+    let state = scene.home().join("state");
+    std::fs::create_dir_all(&state).expect("a writable folder");
+    std::fs::write(state.join("notes"), "notes\n").expect("a file in it");
+    let (managed, state) = (managed.display().to_string(), state.display().to_string());
+    scene.profile(
+        "managed",
+        &format!(
+            "packs = [\"@box/base\"]\n{PROBE}\
+             filesystem.read = [\"{managed}\", \"{state}\"]\n\
+             filesystem.read_file = [\"{managed}/managed-settings.json\"]\n\
+             filesystem.write = [\"{state}\"]\n\
+             filesystem.write_file = [\"{state}/notes\"]\n"
+        ),
+        PROBE_POLICY,
+    );
+    let script = [
+        check(
+            "read",
+            &format!("read -r line < {managed}/managed-settings.json"),
+        ),
+        check("write", &format!("echo more >> {state}/notes")),
+    ]
+    .concat();
+    let output = scene
+        .command(&scene.workspace(), "managed", &["-c", &script])
+        .output()
+        .expect("box runs");
+    succeeded(&output);
+    assert_eq!(
+        stdout(&output),
+        "read: yes\nwrite: yes\n",
+        "{}",
+        stderr(&output)
+    );
+}
+
 /// A run stops when an entry beneath a write grant became a link after the run before it.
 #[test]
 fn a_run_refuses_an_entry_that_became_a_link_beneath_a_write_grant() {
@@ -1762,6 +1806,7 @@ fn show_format_json_prints_one_document_with_what_the_text_and_full_print() {
         "inputs",
         "skipped",
         "dropped",
+        "limits_ignored",
         "open_routes",
         "copies",
         "links",
@@ -5832,5 +5877,69 @@ fn box_git_rewrites_github_ssh_remotes_to_https() {
     assert_eq!(
         stdout(&output),
         "https://github.com/owner/repo.git\nhttps://github.com/owner/repo.git\n"
+    );
+}
+
+/// The `[limits] workload.*` caps of the profile behind the capped probe.
+const WORKLOAD_CAPS: &str = "\n[limits]\nworkload.processes = 64\nworkload.memory = \"256M\"\n";
+
+/// The `ignored` line for [`WORKLOAD_CAPS`] off Linux.
+const CAPS_IGNORED: &str = "ignored [limits] workload.processes, workload.memory: \
+                            only Linux caps a box's processes, memory, and CPU";
+
+/// **`box profile show` hands the caps to Box Core on Linux and says it leaves them out
+/// elsewhere**, in the text and the JSON.
+#[test]
+fn show_puts_the_workload_caps_in_box_toml_on_linux_and_says_ignored_elsewhere() {
+    let scene = Scene::new();
+    scene.profile("probe", &format!("{PROBE}{WORKLOAD_CAPS}"), PROBE_POLICY);
+    let show = |args: &[&str]| {
+        let output = scene
+            .process(Path::new(env!("CARGO_BIN_EXE_box")))
+            .args(["profile", "show"])
+            .args(args)
+            .current_dir(scene.workspace())
+            .output()
+            .expect("box runs");
+        succeeded(&output);
+        stdout(&output)
+    };
+    let full = show(&["--full", "probe"]);
+    let json: serde_json::Value =
+        serde_json::from_str(&show(&["--full", "--format", "json", "probe"])).expect("JSON");
+    let limits = &json["box_toml"]["limits"];
+    if cfg!(target_os = "linux") {
+        assert!(!full.contains("ignored [limits]"), "{full}");
+        assert!(full.contains("processes = 64\n"), "{full}");
+        assert!(full.contains("memory = \"256M\"\n"), "{full}");
+        assert_eq!(json["limits_ignored"], serde_json::Value::Null, "{json}");
+        assert_eq!(limits["processes"], 64, "{json}");
+        assert_eq!(limits["memory"], "256M", "{json}");
+    } else {
+        assert!(full.contains(&format!("  ! {CAPS_IGNORED}\n")), "{full}");
+        assert!(!full.contains("processes = 64"), "{full}");
+        assert_eq!(
+            json["limits_ignored"],
+            CAPS_IGNORED.strip_prefix("ignored ").unwrap(),
+            "{json}"
+        );
+        assert_eq!(limits["processes"], serde_json::Value::Null, "{json}");
+    }
+}
+
+/// **A capped profile still starts on macOS**: `box run` leaves the caps out, which Box Core would
+/// refuse there, and says so.
+#[test]
+#[cfg(target_os = "macos")]
+fn a_capped_profile_runs_on_macos_and_says_the_caps_are_ignored() {
+    let scene = Scene::new();
+    scene.profile("probe", &format!("{PROBE}{WORKLOAD_CAPS}"), PROBE_POLICY);
+    let output = scene.probe(&scene.workspace(), "echo ran");
+    succeeded(&output);
+    assert_eq!(stdout(&output), "ran\n");
+    assert!(
+        stderr(&output).contains(&format!("box: warning: {CAPS_IGNORED}\n")),
+        "{}",
+        stderr(&output)
     );
 }

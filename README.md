@@ -39,14 +39,16 @@ preview, and it works on Apple silicon Macs with macOS 15 or later and on Linux 
 brew install --cask strands-agents/tap/box
 ```
 
-Or with the installer:
+Or install Box in your home directory without administrator access:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/strands-agents/box/main/install.sh | sh
 ```
 
-Then open a new terminal and run `box --version` to check that it worked. For the Linux
-requirements, upgrading, and uninstalling, see [Install Box](docs/cli/install.md).
+Then open a new terminal. Run `command -v box` to see which copy your shell selects and
+`box --version` to check it. On an Apple silicon Mac, you can also
+[install Box for all users with the macOS package](docs/cli/install.md#install-for-all-users-on-a-mac).
+For Linux requirements, upgrades, and removal, see [Install Box](docs/cli/install.md).
 
 ## Run your first agent
 

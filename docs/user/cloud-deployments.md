@@ -12,7 +12,9 @@ Check the [Linux requirements](./linux-requirements.md) for required libraries, 
 
 Use the [configuration reference](./config.md) to configure Box.
 
-On Linux ARM64, [experimental native filesystem policy](./native-filesystem-policy.md#linux-arm64-requirements) requires a compatible Box build, kernel features, and startup capabilities. Check those prerequisites in the target service before enabling it. Linux x86-64 refuses this setting.
+Linux ARM64 and x86-64 both support experimental native filesystem policy. Before enabling it,
+check that the Box build and the target service meet the
+[Linux kernel and startup requirements](./native-filesystem-policy.md#linux-requirements).
 
 <a id="shared-requirements"></a>
 ## Shared requirements

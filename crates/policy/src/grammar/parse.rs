@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::model::{EffectChanges, EffectName, LetterCase, OptionValue, Patterns};
+use super::model::{EffectChanges, EffectName, LetterCase, OptionValue, Patterns, When};
 use super::shell_grammar::{
     ActionGrammar, FieldKind, FieldSource, FieldValue, OptionTable, Parsed, ShellGrammar,
 };
@@ -30,16 +30,24 @@ impl ShellGrammar {
         }
         let mut seen = Occurrences::default();
         let mut globals_given = false;
-        while is_option_word(argv.get(index)?) {
-            index = read_option(&self.globals, argv, index, &mut seen)?;
-            globals_given = true;
+        while argv.get(index).is_some_and(|word| is_option_word(word)) {
+            let mut read = seen.clone();
+            match read_option(&self.globals, argv, index, &mut read) {
+                Some(next) => {
+                    index = next;
+                    seen = read;
+                    globals_given = true;
+                }
+                None if self.bare => break,
+                None => return None,
+            }
         }
-        let (action, index, mut seen) = self.match_words(argv, index, seen)?;
+        let (action, start, mut seen) = self.match_words(argv, index, seen)?;
         if (globals_given && !action.globals) || (toolchain.is_some() && action.toolchain.is_none())
         {
             return None;
         }
-        let operands = action.read_after_words(argv, index, &mut seen)?;
+        let operands = action.read_after_words(argv, start, start == index, &mut seen)?;
         Some(action.outcome(&seen, &operands, toolchain))
     }
 
@@ -75,6 +83,7 @@ impl ActionGrammar {
         &self,
         argv: &[String],
         mut index: usize,
+        bare: bool,
         seen: &mut Occurrences,
     ) -> Option<Vec<Vec<String>>> {
         let rest = self.operands.first().is_some_and(|operand| operand.rest);
@@ -99,10 +108,18 @@ impl ActionGrammar {
             } else if is_option_word(word) {
                 index = read_option(&self.after, argv, index, seen)?;
             } else {
-                verbatim = rest;
+                verbatim = rest || self.options_first;
                 before.push(word.clone());
                 index += 1;
             }
+        }
+        if bare
+            && before
+                .first()
+                .or(after.first())
+                .is_some_and(|word| !like_a_path(word))
+        {
+            return None;
         }
         fill(self, before, after, separated)
     }
@@ -128,8 +145,11 @@ impl ActionGrammar {
                     (toolchain.clone().map(|selector| vec![selector]), changes)
                 }
             };
+            let set = values
+                .as_ref()
+                .is_some_and(|values| values.first().is_none_or(|value| value != FALSE));
             let value = match field.kind {
-                FieldKind::Bool => Some(FieldValue::Bool(values.is_some())),
+                FieldKind::Bool => Some(FieldValue::Bool(set)),
                 FieldKind::Set => {
                     let mut set = values.clone().unwrap_or_default();
                     set.sort();
@@ -144,8 +164,11 @@ impl ActionGrammar {
             if let Some(value) = value {
                 fields.insert(field.name.clone(), value);
             }
-            if let Some(values) = &values {
-                apply(changes, values, &mut adds, &mut removes);
+            if let Some(values) = &values
+                && (field.kind != FieldKind::Bool || set)
+                && apply(changes, values, &mut adds, &mut removes).is_none()
+            {
+                return Parsed::Unmodeled;
             }
         }
         Parsed::Action {
@@ -179,6 +202,11 @@ fn spelled(
     Some(index)
 }
 
+/// Whether `word` reads as a path: it starts with `.` or holds a `/`.
+fn like_a_path(word: &str) -> bool {
+    word.starts_with('.') || word.contains('/')
+}
+
 fn is_option_word(word: &str) -> bool {
     word.starts_with('-') && word.len() > 1 && word != "--"
 }
@@ -198,6 +226,11 @@ impl Occurrences {
         values: Vec<String>,
     ) -> Option<()> {
         match self.values.get_mut(field) {
+            Some(existing) if value == OptionValue::Boolean => {
+                if *existing != values {
+                    return None;
+                }
+            }
             Some(_) if value != OptionValue::None && !repeated => return None,
             Some(existing) => existing.extend(values),
             None => {
@@ -220,6 +253,43 @@ fn many(argv: &[String], from: usize) -> Option<(Vec<String>, usize)> {
     (!values.is_empty()).then_some((values, next))
 }
 
+const TRUE: &str = "true";
+const FALSE: &str = "false";
+
+/// The words that some command line parser reads as a boolean value, compared without case.
+const BOOLEAN_WORDS: [&str; 12] = [
+    "true", "false", "yes", "no", "on", "off", "y", "n", "t", "f", "1", "0",
+];
+
+/// Whether a parser can read `word` as a boolean value.
+pub(super) fn boolean_word(word: &str) -> bool {
+    BOOLEAN_WORDS
+        .iter()
+        .any(|boolean| boolean.eq_ignore_ascii_case(word))
+}
+
+/// The value of a boolean option given as `value`, or `None` when it is not `true` or `false`.
+fn boolean(value: &str) -> Option<String> {
+    matches!(value, TRUE | FALSE).then(|| value.to_string())
+}
+
+/// The value of a boolean option with no attached value: `argv[from]` when that is `true` or
+/// `false`, `None` when a parser can read it as another boolean value, and otherwise `true`.
+fn boolean_next(argv: &[String], from: usize) -> Option<(Vec<String>, usize)> {
+    match argv.get(from) {
+        Some(word) if boolean_word(word) => Some((vec![boolean(word)?], from + 1)),
+        _ => Some((vec![TRUE.to_string()], from)),
+    }
+}
+
+/// The value an `optional-next` option takes from `argv[from]`: that word unless it is an option.
+fn optional_next(argv: &[String], from: usize) -> (Vec<String>, usize) {
+    match argv.get(from) {
+        Some(word) if !is_option_word(word) && word != "--" => (vec![word.clone()], from + 1),
+        _ => (vec![String::new()], from),
+    }
+}
+
 /// Read the option word at `argv[index]`, and return the position after it and its value.
 fn read_option(
     table: &OptionTable,
@@ -237,9 +307,12 @@ fn read_option(
         let (values, next) = match (option.value, attached) {
             (OptionValue::None, Some(_)) => return None,
             (OptionValue::None, None) => (Vec::new(), index + 1),
+            (OptionValue::Boolean, Some(value)) => (vec![boolean(value)?], index + 1),
             (_, Some(value)) => (vec![value.to_string()], index + 1),
             (OptionValue::Required, None) => (vec![argv.get(index + 1)?.clone()], index + 2),
             (OptionValue::Optional, None) => (vec![String::new()], index + 1),
+            (OptionValue::OptionalNext, None) => optional_next(argv, index + 1),
+            (OptionValue::Boolean, None) => boolean_next(argv, index + 1)?,
             (OptionValue::Many, None) => many(argv, index + 1)?,
         };
         seen.record(&option.field, option.value, option.repeated, values)?;
@@ -248,8 +321,18 @@ fn read_option(
     let cluster: Vec<char> = word.chars().skip(1).collect();
     for (position, character) in cluster.iter().enumerate() {
         let option = table.flags.get(&format!("-{character}"))?;
-        if option.value == OptionValue::None {
-            seen.record(&option.field, option.value, option.repeated, Vec::new())?;
+        let last = position + 1 == cluster.len();
+        if option.value == OptionValue::Boolean && last {
+            let (values, next) = boolean_next(argv, index + 1)?;
+            seen.record(&option.field, option.value, option.repeated, values)?;
+            return Some(next);
+        }
+        if option.value.is_flag() {
+            let values = match option.value {
+                OptionValue::Boolean => vec![TRUE.to_string()],
+                _ => Vec::new(),
+            };
+            seen.record(&option.field, option.value, option.repeated, values)?;
             continue;
         }
         let attached: String = cluster[position + 1..].iter().collect();
@@ -261,6 +344,7 @@ fn read_option(
         } else {
             match option.value {
                 OptionValue::Optional => (vec![String::new()], index + 1),
+                OptionValue::OptionalNext => optional_next(argv, index + 1),
                 OptionValue::Many => many(argv, index + 1)?,
                 _ => (vec![argv.get(index + 1)?.clone()], index + 2),
             }
@@ -311,18 +395,19 @@ fn fill(
     Some(filled)
 }
 
+/// Apply `changes` for `values`, or `None` when a value makes the line `unmodeled`.
 fn apply(
     changes: &EffectChanges,
     values: &[String],
     adds: &mut BTreeSet<EffectName>,
     removes: &mut BTreeSet<EffectName>,
-) {
-    let values: Vec<Cow<'_, str>> = values
+) -> Option<()> {
+    let folded: Vec<Cow<'_, str>> = values
         .iter()
         .map(|value| changes.case.fold(value))
         .collect();
     let matches = |patterns: &Patterns| {
-        values
+        folded
             .iter()
             .any(|value| patterns.matches(value, changes.case))
     };
@@ -331,11 +416,24 @@ fn apply(
         removes.extend(changes.removes.iter().cloned());
     }
     for when in &changes.when {
-        if matches(&when.patterns) {
-            adds.extend(when.adds.iter().cloned());
-            removes.extend(when.removes.iter().cloned());
+        match when {
+            When::Unmodeled { patterns, case } => {
+                if values
+                    .iter()
+                    .any(|value| patterns.matches(&case.fold(value), *case))
+                {
+                    return None;
+                }
+            }
+            When::Effects(when) => {
+                if matches(&when.patterns) {
+                    adds.extend(when.adds.iter().cloned());
+                    removes.extend(when.removes.iter().cloned());
+                }
+            }
         }
     }
+    Some(())
 }
 
 impl LetterCase {

@@ -16,6 +16,7 @@ use strands_shell::os::{
 };
 
 use crate::kernel::Follow;
+use crate::writes::Writer;
 
 /// The channel depth of one host writer, in chunks.
 const HOST_WRITER_DEPTH: usize = 16;
@@ -412,7 +413,7 @@ pub(super) async fn open(
     host_path: &Path,
     flags: &OpenFlags,
     expected: Option<&HostIdentity>,
-) -> io::Result<Fd> {
+) -> io::Result<(Fd, Option<Writer>)> {
     let mut file = open_file(host_path, flags, expected)?;
     if flags.read && !flags.write {
         let mut data = Vec::new();
@@ -420,10 +421,11 @@ pub(super) async fn open(
         let (tx, rx) = strands_shell::os::pipe(data.len().max(64));
         let _ = tx.send(bytes::Bytes::from(data)).await;
         drop(tx);
-        return proc.alloc_fd(FdKind::ChannelReader {
+        let fd = proc.alloc_fd(FdKind::ChannelReader {
             rx,
             buf: Vec::new(),
-        });
+        })?;
+        return Ok((fd, None));
     }
     if !flags.write {
         return Err(io::Error::new(
@@ -435,33 +437,46 @@ pub(super) async fn open(
         file.seek(SeekFrom::End(0))?;
     }
     let (tx, rx) = strands_shell::os::pipe(HOST_WRITER_DEPTH);
+    let sender = tx.downgrade();
     let failed = Arc::new(AtomicBool::new(false));
     let fd = proc.alloc_fd(FdKind::ChannelWriter {
         tx,
         error_flag: Some(Arc::clone(&failed)),
     })?;
-    tokio::task::spawn_local(drain(rx, file, flags.append, failed));
-    Ok(fd)
+    let drain = Box::pin(drain(rx, file, flags.append, failed));
+    // The drain sets the length to what it wrote on every close that is not an append.
+    let truncated = !flags.append;
+    Ok((
+        fd,
+        Some(Writer {
+            drain,
+            sender,
+            truncated,
+        }),
+    ))
 }
 
-/// Write each chunk to `file` as it arrives, before the writer sees it accepted.
+/// Write each chunk to `file` as it arrives, before the writer sees it accepted, and end with the
+/// bytes written, or the error that stopped the write partway.
 async fn drain(
     mut rx: tokio::sync::mpsc::Receiver<bytes::Bytes>,
     mut file: File,
     append: bool,
     failed: Arc<AtomicBool>,
-) {
+) -> io::Result<u64> {
     let mut written = 0_u64;
     while let Some(chunk) = rx.recv().await {
-        if file.write_all(&chunk).is_err() {
+        if let Err(error) = file.write_all(&chunk) {
             failed.store(true, Ordering::Relaxed);
-            return;
+            return Err(error);
         }
         written += chunk.len() as u64;
     }
-    if !append && file.set_len(written).is_err() {
+    if !append && let Err(error) = file.set_len(written) {
         failed.store(true, Ordering::Relaxed);
+        return Err(error);
     }
+    Ok(written)
 }
 
 /// List a host directory.

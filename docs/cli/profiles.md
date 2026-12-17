@@ -295,6 +295,24 @@ processes' own tables. On Linux the folder must exist, so add `optional = true` 
 run in many projects. On macOS, a process with `file-watching = true` can still see the names of
 files there ([File watching on macOS](limitations.md#file-watching-on-macos)).
 
+## Cap the box's processes and memory
+
+On Linux, a profile can cap what everything in the box uses together, so a fork bomb or a runaway
+build stops at the cap instead of slowing your machine:
+
+```toml
+[limits]
+workload.processes = 4096
+workload.memory = "8G"
+workload.cpu = 4
+```
+
+Here the agent, its tools, and its MCP servers share 4096 processes and threads, 8 GiB of memory,
+and four CPUs. Past the process cap a new process fails to start; past the memory cap Linux stops a
+process in the box, and the box says so. In a container, leave the caps out and cap the container
+with its platform's own limits, such as Docker's `--pids-limit` and `--memory`. On macOS `box`
+leaves them out and says so. [Workload caps](profiles-reference.md#workload-caps) lists the keys.
+
 ## MCP servers
 
 When a profile brings in your MCP servers

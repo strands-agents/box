@@ -15,7 +15,7 @@ operators inspecting egress decisions.
 
 ## Public Interface
 
-The crate root is the complete public API — 37 names, 31 unconditional and 6
+The crate root is the complete public API — 38 names, 32 unconditional and 6
 behind the `tls-intercept` feature:
 
 | Area | Items |
@@ -24,7 +24,7 @@ behind the `tls-intercept` feature:
 | Boundary values | `HeaderMap`, `InterceptedRequest`, `InterceptedResponse`, `Mutation`, `MutationTarget`, `Target` |
 | Credential mutators | `CapabilitySet`, `CredentialCapability` |
 | Host spelling | `is_bindable_host`, `normalize_host` |
-| Effect lifecycle | `EffectAttempt`, `EffectInterceptor`, `EffectOutcome`, `EffectPermit`, `McpFrame`, `McpListReply`, `ReplyObserver` |
+| Effect lifecycle | `EffectAttempt`, `EffectInterceptor`, `EffectOutcome`, `EffectPermit`, `McpFrame`, `McpListReply`, `McpSource`, `ReplyObserver` |
 | Remote MCP | `McpTarget`, `McpTargetIdentity`, `canonicalize_mcp_frame`, `mcp_denial_response`, `refuse_duplicate_mcp_keys` |
 | Audit seam | `Emitter`, `StubEmitter` |
 | Errors | `PROXY_ORIGIN_HEADER`, `PROXY_ORIGIN_VALUE`, `ProxyError`, `Result` |
@@ -65,18 +65,32 @@ kinds, and the proxy presents each one immediately before its effect:
 | Attempt | Fields | Reported when |
 |---|---|---|
 | `EffectAttempt::Connect` | `host`, `port`, `address`, `http_visibility` | before one upstream socket opens, once per pinned address |
-| `EffectAttempt::HttpRequest` | `host`, `port`, `method`, `path`, `body_bytes`, `websocket` | after the request is serialized, before it is written |
+| `EffectAttempt::HttpRequest` | `host`, `port`, `method`, `path`, `body_bytes`, `intercepted`, `mcp`, `mcp_source`, `websocket` | after the request is serialized, before it is written |
 | `EffectAttempt::ResponseRelease` | `host`, `port`, `method`, `path`, `status` | after header controls and required catalog capture, before the workload receives bytes |
 
-No attempt carries a header, a body, or credential material. `path` excludes the
+HTTP routing fields carry no credential header or body content. `path` excludes the
 query string and is the path the workload sent, captured before any credential
 edit. `HttpRequest::body_bytes` is the complete request body length. Response release requires
 no upfront body length.
 
+For an MCP request, `HttpRequest::mcp_source` identifies the HTTP method, upstream scheme, host, port,
+and the forwarded path and query after credential edits and any backend prefix. Backend routing and
+HTTP-to-HTTPS upgrades determine these upstream values; the logical policy routing fields stay unchanged.
+The source metadata contains an endpoint digest rather than the forwarded path and query. The effect's
+existing `path` field still carries the original path. The source also carries the request's single
+`Mcp-Session-Id`, when present. Its `Debug` implementation redacts that value.
+
+The corresponding `McpListReply` carries the same endpoint digest and session, the request's
+JSON-RPC identifier as JSON text, and its pagination cursor. The consumer must match the reply
+identifier and keep catalogs separate by source. A `tools/list` request must name JSON-RPC 2.0,
+carry a string or integer identifier, and use a string cursor when present. The gateway refuses
+ambiguous or invalid session headers before forwarding the request.
+
 Both `EffectPermit` methods consume `self: Box<Self>`, so one permit reaches
 exactly one terminal transition. The proxy reports `EffectOutcome::Connected`,
 `ConnectFailed`, `Replied`, `Completed`, `Failed`, `Partial`, or `Indeterminate`. A dropped
-permit becomes `mark_indeterminate`, so an early return or a panic still reports.
+permit becomes `mark_indeterminate`, so an early return or a panic still reports. A host that
+fails to resolve reports `ConnectFailed` on its `Resolve` permit.
 
 For an MCP `tools/call`, a permit can return a `ReplyObserver` from `reply_observer`, and the
 proxy asks the server for an uncompressed reply. The proxy copies the reply as it passes to the
@@ -285,13 +299,16 @@ except to `host.box.internal` when
 `dns_overrides` maps it to loopback, no backend re-routes it, and every matching pattern names it
 exactly. The gateway refuses, before policy, any dial to its own TCP listening address.
 
+`expected_token` is the caller check. When it is `Some`, a `CONNECT` and a plain request must carry those credentials in `Proxy-Authorization`, bare or after a `Basic` or `Bearer` scheme. Set it to the credentials alone. The adapter refuses to start, with `ProxyError::Config`, on a value that is empty, that has whitespace at either end, that holds a character other than visible ASCII, a space, or a tab, or that starts with a `Basic` or `Bearer` scheme. An empty value would match an empty header. No caller can present a value of the second or the third kind. A value that holds the scheme, such as `Basic dG9r`, matches only a header that states a scheme twice, such as `Basic Basic dG9r`, and no client sends that. The gateway compares the credentials byte for byte and decodes nothing. A caller without them gets `407` with `Proxy-Authenticate: Basic realm="strands-box"`. A caller that sent no `Proxy-Authorization` leaves no record, because a client such as `git` sends the header only after that challenge. A caller that sent one with other credentials, or with a value that is not text, makes the gateway emit one deny decision for the destination the caller named. The record holds no trace field that the caller sent. The challenge comes before every policy decision and before the gateway reads a request body, so the request raises no effect. `None` makes no caller check.
+
 `MitmHandle` exposes `port()`, `unix_socket_path()`, `intercept_ca_path()`,
 `env_vars()`, `upstream_host_roots()`, and `shutdown()`. `upstream_host_roots()` returns a
 `#[non_exhaustive]` `HostRoots`, with the roots added from the host, the certificates skipped, and
 the errors the store reported, when the gateway read the host's trust.
 `env_vars()` returns the four `HTTP_PROXY`/`HTTPS_PROXY` spellings on the TCP
 transport and no proxy variable on AF_UNIX. It adds `SSL_CERT_FILE` on both
-transports when a CA directory is configured. `Drop` shuts the adapter down and
+transports when a CA directory is configured. It adds no credentials to those
+URLs, so the code that sets `expected_token` writes them itself. `Drop` shuts the adapter down and
 joins the accept thread. A successful wakeup connection stays open until the
 accept thread exits. A failed wakeup connection or an exhausted connection limit
 can still block shutdown.

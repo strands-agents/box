@@ -909,7 +909,13 @@ pub(crate) fn bind_pack(layer: &mut Layer) -> Result<(), Error> {
 }
 
 /// The keys of a pack's `[mcp.<name>]` table.
-const PACK_ADDITION_KEYS: &[&str] = &["filesystem", "network"];
+const PACK_ADDITION_KEYS: &[&str] = &["filesystem", "network", MACH];
+
+/// The table of the macOS Mach services that one stdio MCP server may register and look up.
+const MACH: &str = "mach";
+
+/// The lists of a `mach` table, which Box Core checks.
+const MACH_LISTS: &[&str] = &["register", "lookup"];
 
 /// Refuse a pack's `[mcp]` table unless each `[mcp.<name>]` holds only the grants that it adds to a
 /// server that the run finds.
@@ -937,7 +943,7 @@ fn check_pack_additions(table: &toml::Table) -> Result<(), Refusal> {
             return Err(Refusal::at(
                 format!(
                     "{declares}; a pack's `[mcp.{name}]` adds to a server this run finds, and \
-                     holds only `filesystem` and `network`, not `{key}`"
+                     holds only `filesystem`, `network`, and `mach`, not `{key}`"
                 ),
                 &["mcp", name, key],
             ));
@@ -952,7 +958,7 @@ fn check_pack_additions(table: &toml::Table) -> Result<(), Refusal> {
                     format!(
                         "a pack's `[mcp.{name}.{section}]` takes no `when`, because the merged \
                          table would drop the profile's own keys too; put `when` on one \
-                         filesystem entry"
+                         filesystem or `mach` entry"
                     ),
                     &["mcp", name, section, "when"],
                 ));
@@ -965,9 +971,19 @@ fn check_pack_additions(table: &toml::Table) -> Result<(), Refusal> {
 /// The longest Shell timeout a profile sets, one year in seconds.
 const LONGEST_SHELL_TIMEOUT: i64 = 365 * 24 * 60 * 60;
 
+/// The workload caps a profile's `[limits.workload]` sets, by the profile's key, with the Box Core
+/// key each one becomes.
+pub(crate) const WORKLOAD_LIMITS: [(&str, strands_box::ResourceLimit); 4] = [
+    ("processes", strands_box::ResourceLimit::Processes),
+    ("memory", strands_box::ResourceLimit::Memory),
+    ("memory-soft", strands_box::ResourceLimit::MemorySoft),
+    ("cpu", strands_box::ResourceLimit::Cpu),
+];
+
 /// Refuse a `[limits]` table that holds a key other than `shell.timeout`, set to whole seconds from
 /// one second to one year or to `false`, `shell.max_input` and `shell.max_output`, set to a number
-/// of bytes or to `0` for no limit, or `shell.max_stdin`, set to a positive number of bytes.
+/// of bytes or to `0` for no limit, `shell.max_stdin`, set to a positive number of bytes, or a
+/// `workload` cap that Box Core's own check refuses.
 fn check_limits(table: &toml::Table) -> Result<(), Refusal> {
     let Some(limits) = table.get(LIMITS) else {
         return Ok(());
@@ -976,16 +992,18 @@ fn check_limits(table: &toml::Table) -> Result<(), Refusal> {
         Refusal::at(
             format!(
                 "`[{LIMITS}]` holds only `shell.timeout`, `shell.max_input`, `shell.max_stdin`, \
-                 and `shell.max_output`"
+                 `shell.max_output`, `workload.processes`, `workload.memory`, \
+                 `workload.memory-soft`, and `workload.cpu`"
             ),
             at,
         )
     };
-    let shell = match limits {
-        toml::Value::Table(limits) => limits.get("shell"),
+    let (shell, workload) = match limits {
+        toml::Value::Table(limits) => (limits.get("shell"), limits.get("workload")),
         _ => return Err(shape(&[LIMITS])),
     };
-    refuse_unknown_keys(table, &[LIMITS], &["shell"])?;
+    refuse_unknown_keys(table, &[LIMITS], &["shell", "workload"])?;
+    check_workload_limits(table, workload, &shape)?;
     match shell {
         None | Some(toml::Value::Table(_)) => {}
         Some(_) => return Err(shape(&[LIMITS, "shell"])),
@@ -1036,6 +1054,60 @@ fn check_limits(table: &toml::Table) -> Result<(), Refusal> {
                  it cannot be turned off"
             ),
             &[LIMITS, "shell", "max_stdin"],
+        )),
+    }
+}
+
+/// Refuse a `[limits.workload]` that holds a key other than the four caps, or a value that Box Core's
+/// own check refuses, named by the profile's key.
+fn check_workload_limits(
+    table: &toml::Table,
+    workload: Option<&toml::Value>,
+    shape: &dyn Fn(&[&str]) -> Refusal,
+) -> Result<(), Refusal> {
+    let workload = match workload {
+        None => return Ok(()),
+        Some(toml::Value::Table(workload)) => workload,
+        Some(_) => return Err(shape(&[LIMITS, "workload"])),
+    };
+    refuse_unknown_keys(
+        table,
+        &[LIMITS, "workload"],
+        &WORKLOAD_LIMITS.map(|(key, _)| key),
+    )?;
+    let values: Vec<(strands_box::ResourceLimit, String)> = WORKLOAD_LIMITS
+        .iter()
+        .filter_map(|(key, limit)| workload.get(*key).map(|value| (*limit, value.to_string())))
+        .collect();
+    let values: Vec<_> = values
+        .iter()
+        .map(|(limit, value)| (*limit, value.as_str()))
+        .collect();
+    let key_of = |wanted: strands_box::ResourceLimit| {
+        WORKLOAD_LIMITS
+            .iter()
+            .find(|(_, limit)| *limit == wanted)
+            .map_or("", |(key, _)| *key)
+    };
+    match strands_box::check_resource_limits(&values) {
+        Ok(()) => Ok(()),
+        Err(strands_box::ResourceLimitRefusal::Invalid(limit)) => {
+            let key = key_of(limit);
+            Err(Refusal::at(
+                format!("`{LIMITS}.workload.{key}` must be {}", limit.requirement()),
+                &[LIMITS, "workload", key],
+            ))
+        }
+        Err(strands_box::ResourceLimitRefusal::SoftWithoutMemory) => Err(Refusal::at(
+            format!(
+                "`{LIMITS}.workload.memory-soft` is a share of `{LIMITS}.workload.memory`; set \
+                 `workload.memory`, or remove `workload.memory-soft`"
+            ),
+            &[LIMITS, "workload", "memory-soft"],
+        )),
+        Err(refusal) => Err(Refusal::at(
+            format!("Box Core refuses the caps in `{LIMITS}.workload`: {refusal}"),
+            &[LIMITS, "workload"],
         )),
     }
 }
@@ -2187,6 +2259,8 @@ pub struct Merged {
     pub(crate) grammars: BTreeMap<String, toml::Table>,
     /// The pack file that last set each `[mcp.<name>]` that the profile does not set, by name.
     pub(crate) mcp_packs: BTreeMap<String, PathBuf>,
+    /// Each file that holds an `[mcp.<name>]` table of `mcp::LOCAL_GRANTS`, by name and key.
+    pub(crate) mcp_grant_sources: BTreeMap<(String, String), Vec<PathBuf>>,
     /// The plugin, or `the profile`, that declares each `[secret-source.<scheme>]`, by scheme.
     pub sources: BTreeMap<String, String>,
 }
@@ -2237,6 +2311,7 @@ pub fn merge(layers: &[Layer]) -> Result<Merged, Error> {
     let mut declared_tools: BTreeSet<String> = BTreeSet::new();
     let mut grammars: BTreeMap<String, (String, Grammar)> = BTreeMap::new();
     let mut mcp_packs = BTreeMap::new();
+    let mut mcp_grant_sources: BTreeMap<(String, String), Vec<PathBuf>> = BTreeMap::new();
     let mut program_inputs = BTreeMap::new();
     let operator_commands = operator_commands(layers);
     let root = layers
@@ -2371,11 +2446,19 @@ pub fn merge(layers: &[Layer]) -> Result<Merged, Error> {
             }
         })?;
         if let Some(servers) = table.get("mcp").and_then(toml::Value::as_table) {
-            for name in servers.keys() {
+            for (name, server) in servers {
                 if layer.shared {
                     mcp_packs.insert(name.clone(), layer.path.clone());
                 } else {
                     mcp_packs.remove(name);
+                }
+                for key in mcp::LOCAL_GRANTS {
+                    if server.get(*key).is_some() {
+                        mcp_grant_sources
+                            .entry((name.clone(), key.to_string()))
+                            .or_default()
+                            .push(layer.path.clone());
+                    }
                 }
             }
         }
@@ -2474,6 +2557,7 @@ pub fn merge(layers: &[Layer]) -> Result<Merged, Error> {
         hidden_tools,
         grammars,
         mcp_packs,
+        mcp_grant_sources,
         sources: declared,
     })
 }
@@ -3629,8 +3713,8 @@ fn replace_pack_ingress(rows: &mut Vec<toml::Value>) {
     });
 }
 
-/// Whether the list at `at` joins across profiles: a filesystem list, `dependency`,
-/// `[storage] directories`, or `[[storage.files]]`. Every other list is replaced, so `command` keeps its order.
+/// Whether the list at `at` joins across profiles: a filesystem list, an MCP server's `mach` list,
+/// `dependency`, `[storage] directories`, or `[[storage.files]]`. Every other list is replaced, so `command` keeps its order.
 fn joins(at: &[String]) -> bool {
     is_filesystem_list(at)
         || is_receive_mounts(at)
@@ -3641,6 +3725,7 @@ fn joins(at: &[String]) -> bool {
         || at == ["storage", "hooks"]
         || at == [MCP_SERVERS]
         || at == ["agent", "ingress"]
+        || matches!(at, [mcp, _, mach, list] if mcp == "mcp" && mach == MACH && MACH_LISTS.contains(&list.as_str()))
 }
 
 /// Refuse a malformed `[[mcp-servers]]` row in `table`.
@@ -3833,11 +3918,23 @@ fn check_path(value: &str, at: &str) -> Result<(), String> {
         return Ok(());
     }
     let path = Path::new(value);
+    refuse_double_slash_home(value, at)?;
     if !(path.is_absolute() || value.starts_with("~/")) {
         return Err(format!("`{at}` = {value:?} is not an absolute path"));
     }
     if path.components().any(|part| part == Component::ParentDir) {
         return Err(format!("`{at}` = {value:?} holds `..`"));
+    }
+    Ok(())
+}
+
+/// Refuse `value` when it starts with `~//`, which names no path under the home.
+fn refuse_double_slash_home(value: &str, at: &str) -> Result<(), String> {
+    if crate::host::is_double_slash_home(value.as_ref()) {
+        return Err(format!(
+            "`{at}` = {value:?} has a second `/` after `~`, so it names no path under the home; \
+             write one `/` after `~`"
+        ));
     }
     Ok(())
 }
@@ -4406,10 +4503,7 @@ pub fn write_grants(table: &toml::Table, home: &Path) -> Vec<PathBuf> {
                 .flatten()
         })
         .filter_map(toml::Value::as_str)
-        .map(|entry| match entry.strip_prefix("~/") {
-            Some(rest) => home.join(rest),
-            None => PathBuf::from(entry),
-        })
+        .map(|entry| crate::host::expand_home(home, Path::new(entry)))
         .filter(|grant| grant.is_absolute())
         .collect()
 }
@@ -4792,10 +4886,7 @@ impl<S: Sources> Resolver<'_, S> {
                 let source = self.text(&raw, &format!("{at} source"), true);
                 self.tool = None;
                 let source = source?;
-                let source = match source.strip_prefix("~/") {
-                    Some(rest) => self.inputs.home.join(rest),
-                    None => PathBuf::from(source),
-                };
+                let source = crate::host::expand_home(self.inputs.home, Path::new(&source));
                 if !source.is_absolute() {
                     return Err(format!("`{at} source` is not a full path"));
                 }
@@ -5405,10 +5496,7 @@ impl<S: Sources> Resolver<'_, S> {
         {
             return Err(format!("`{at}` = {raw:?} holds `..`"));
         }
-        let source = match source.strip_prefix("~/") {
-            Some(rest) => self.inputs.home.join(rest),
-            None => PathBuf::from(source),
-        };
+        let source = crate::host::expand_home(self.inputs.home, Path::new(&source));
         Ok((source, refused))
     }
 
@@ -5759,6 +5847,12 @@ impl<S: Sources> Resolver<'_, S> {
         match value {
             toml::Value::String(text) => {
                 if !has_placeholder(text) {
+                    if is_command(at)
+                        || is_receive_mounts(&at[..at.len().saturating_sub(1)])
+                        || is_telemetry_destination(at)
+                    {
+                        refuse_double_slash_home(text, &here)?;
+                    }
                     *text = self.text(text, &here, false)?;
                     return Ok(());
                 }
@@ -6031,10 +6125,7 @@ impl<S: Sources> Resolver<'_, S> {
         let path = self.text(&raw, at, true);
         self.globbing = false;
         let path = path?;
-        let expanded = match path.strip_prefix("~/") {
-            Some(rest) => self.inputs.home.join(rest),
-            None => PathBuf::from(&path),
-        };
+        let expanded = crate::host::expand_home(self.inputs.home, Path::new(&path));
         let Some(tool) = tool else {
             if optional && std::fs::metadata(&expanded).is_err() {
                 return Ok(Vec::new());
@@ -6133,11 +6224,15 @@ impl<S: Sources> Resolver<'_, S> {
         }
     }
 
-    /// `text` with each placeholder filled in, checked as a path when `path` is set.
+    /// `text` with each placeholder filled in, checked as a path when `path` is set. A `command`
+    /// element that starts with `~//` is refused too, because a tool or a secret source names its
+    /// program and its files there.
     fn text(&mut self, text: &str, at: &str, path: bool) -> Result<String, String> {
         let out = self.substitute(text, at, path)?;
         if path {
             check_path(&out, at)?;
+        } else if self.commanding {
+            refuse_double_slash_home(&out, at)?;
         }
         Ok(out)
     }
