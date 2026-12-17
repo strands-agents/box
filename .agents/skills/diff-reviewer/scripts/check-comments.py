@@ -6,7 +6,8 @@ Usage: check-comments.py <output_dir>/diff.txt <comments.json>
 <comments.json> is a JSON array, or an object with a "comments" array, of
 {"id", "file_path", "code_context", "comment", ...}. A comment passes when its file_path is in
 the diff and every non-blank line of code_context matches, in order, consecutive lines of one
-hunk for that file (diff markers and surrounding whitespace ignored).
+hunk for that file. Each line may be copied with or without its diff marker; surrounding
+whitespace is ignored. Tests: test_check_comments.py beside this script.
 
 Prints {"passed": [...], "rejected": [{"id", "reason"}]} and exits 1 when any comment was
 rejected, 2 on bad input.
@@ -30,14 +31,25 @@ def hunks_by_file(diff_path):
         elif current and line.startswith("@@"):
             hunk = []
             files[current].append(hunk)
-        elif hunk is not None and line[:1] in ("+", "-", " ") and not line.startswith(("+++", "---")):
-            hunk.append(line[1:].strip())
+        elif hunk is not None and line[:1] in ("+", "-", " "):
+            # Inside a hunk, a line starting with +++ or --- is content (an added "++" or a
+            # removed "--" line); the file headers come before the first @@ and never reach here.
+            hunk.append((line.strip(), line[1:].strip()))
     return files
+
+
+def line_matches(diff_line, want):
+    """A wanted line may be copied with or without its +, - or space marker."""
+    raw, text = diff_line
+    return want in (raw, text)
 
 
 def matches(hunk, wanted):
     n = len(wanted)
-    return any(hunk[i:i + n] == wanted for i in range(len(hunk) - n + 1))
+    return any(
+        all(line_matches(hunk[i + j], w) for j, w in enumerate(wanted))
+        for i in range(len(hunk) - n + 1)
+    )
 
 
 def main():
