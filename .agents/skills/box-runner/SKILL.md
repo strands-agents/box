@@ -37,8 +37,11 @@ These look like gaps and are not:
 
 ## Read the denials
 
-Start the box under `strace -f`. Box sets `PR_SET_DUMPABLE=0` on `strands-box`, so attaching to it
-later as the same non-root user fails.
+Trace only a box with no credential bindings, such as the probe box or a copy of the failing
+`box.toml` with its credentials removed: a tracer attached at launch keeps reading the trusted
+process's memory, which `PR_SET_DUMPABLE=0` exists to protect, and that memory holds the box's
+plaintext secrets. Start that box under `strace -f`; attaching later as the same non-root user
+fails, by design.
 
 ```sh
 strace -f -qq -e trace=openat,connect,execve,keyctl -e signal=none -o trace.txt \
