@@ -381,7 +381,12 @@ flowchart LR
 5. On the response, the gateway replaces each copy of the real secret in the headers and the body
    with `[REDACTED]`. On a credentialed request, it asks the server for an uncompressed response and
    refuses a compressed one, so that every copy of the secret can be found. A WebSocket's messages
-   after its `101` pass unchanged, as [WebSocket](#websocket) describes.
+   after its `101` pass unchanged, as [WebSocket](#websocket) describes. When the
+   gateway takes over the request's `Cookie` header for a route's or a backend's credential, it also
+   removes every `Set-Cookie` header from the response, including a `101`, before the redaction. On
+   these routes the gateway replaces or removes the whole `Cookie` header, or refuses the request,
+   so the process cannot send a cookie of its own there.
+   [Placement](../user/egress.md#placement) states what this does not cover.
 
 A placeholder sent anywhere else authenticates nothing. The gateway forwards it unchanged to a
 destination with no route. The random value reveals no real credential to the receiving server.
