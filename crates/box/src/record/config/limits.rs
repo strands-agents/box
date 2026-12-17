@@ -206,6 +206,11 @@ impl std::fmt::Display for ResourceLimitRefusal {
 
 impl std::error::Error for ResourceLimitRefusal {}
 
+/// The `[limits]` parse error for a value `limit` does not take, worded as the public refusal.
+fn refused<E: serde::de::Error>(limit: ResourceLimit) -> E {
+    E::custom(ResourceLimitRefusal::Invalid(limit))
+}
+
 /// Check workload cap values as `[limits]` reads them, whatever this platform can enforce. Each value
 /// is TOML text, such as `64`, `"8G"`, or `0.5`.
 ///
@@ -238,8 +243,6 @@ pub(crate) const DEFAULT_MEMORY_SOFT_PERCENT: u8 = 100;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SoftPercent(u8);
 
-const SOFT_EXPECTED: &str =
-    "limits.memory_soft must be a percent of limits.memory from 1% to 100%, such as \"80%\"";
 const SOFT_REQUIREMENT: &str = "a percent of the memory cap from 1% to 100%, such as \"80%\"";
 
 impl Serialize for SoftPercent {
@@ -251,13 +254,13 @@ impl Serialize for SoftPercent {
 impl<'de> Deserialize<'de> for SoftPercent {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let text =
-            String::deserialize(deserializer).map_err(|_| D::Error::custom(SOFT_EXPECTED))?;
+            String::deserialize(deserializer).map_err(|_| refused(ResourceLimit::MemorySoft))?;
         text.strip_suffix('%')
             .filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
             .and_then(|digits| digits.parse::<u8>().ok())
             .filter(|percent| (1..=100).contains(percent))
             .map(Self)
-            .ok_or_else(|| D::Error::custom(SOFT_EXPECTED))
+            .ok_or_else(|| refused(ResourceLimit::MemorySoft))
     }
 }
 
@@ -268,7 +271,7 @@ const PROCESSES_REQUIREMENT: &str = "a positive integer number of processes, at 
 fn positive_processes<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<NonZeroU64>, D::Error> {
-    let expected = || D::Error::custom(format!("limits.processes must be {PROCESSES_REQUIREMENT}"));
+    let expected = || refused(ResourceLimit::Processes);
     let count = u64::deserialize(deserializer).map_err(|_| expected())?;
     NonZeroU64::new(count)
         .filter(|count| count.get() <= MOST_PROCESSES)
@@ -287,8 +290,6 @@ const FEWEST_CPU_MILLIS: u64 = 10;
 struct CpuMillis(NonZeroU64);
 
 const CPU_REQUIREMENT: &str = "a number of CPUs from 0.01 to 4096, such as 2 or 0.5";
-const CPU_EXPECTED: &str =
-    "limits.cpu must be a number of CPUs from 0.01 to 4096, such as 2 or 0.5";
 
 impl Serialize for CpuMillis {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -310,22 +311,21 @@ impl<'de> Deserialize<'de> for CpuMillis {
             Whole(u64),
             Fraction(f64),
         }
-        let millis = match CpuValue::deserialize(deserializer)
-            .map_err(|_| D::Error::custom(CPU_EXPECTED))?
-        {
-            CpuValue::Whole(cpus) => cpus.checked_mul(1000),
-            CpuValue::Fraction(cpus) if cpus.is_finite() && cpus > 0.0 =>
-            {
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                Some((cpus * 1000.0).round() as u64)
-            }
-            CpuValue::Fraction(_) => None,
-        };
+        let millis =
+            match CpuValue::deserialize(deserializer).map_err(|_| refused(ResourceLimit::Cpu))? {
+                CpuValue::Whole(cpus) => cpus.checked_mul(1000),
+                CpuValue::Fraction(cpus) if cpus.is_finite() && cpus > 0.0 =>
+                {
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    Some((cpus * 1000.0).round() as u64)
+                }
+                CpuValue::Fraction(_) => None,
+            };
         millis
             .filter(|millis| (FEWEST_CPU_MILLIS..=MOST_CPUS * 1000).contains(millis))
             .and_then(NonZeroU64::new)
             .map(CpuMillis)
-            .ok_or_else(|| D::Error::custom(CPU_EXPECTED))
+            .ok_or_else(|| refused(ResourceLimit::Cpu))
     }
 }
 
@@ -340,8 +340,6 @@ pub(crate) fn format_cpu(millis: u64) -> String {
 struct MemoryBytes(NonZeroU64);
 
 const MEMORY_REQUIREMENT: &str = "a positive number of bytes, or a string such as \"512M\" or \"8G\" \
-     (K, M, G, and T are powers of 1024)";
-const MEMORY_EXPECTED: &str = "limits.memory must be a positive number of bytes, or a string such as \"512M\" or \"8G\" \
      (K, M, G, and T are powers of 1024)";
 
 impl Serialize for MemoryBytes {
@@ -360,7 +358,7 @@ impl<'de> Deserialize<'de> for MemoryBytes {
         }
 
         let bytes = match MemoryValue::deserialize(deserializer)
-            .map_err(|_| D::Error::custom(MEMORY_EXPECTED))?
+            .map_err(|_| refused(ResourceLimit::Memory))?
         {
             MemoryValue::Bytes(bytes) => Some(bytes),
             MemoryValue::Text(text) => parse_memory(&text),
@@ -368,7 +366,7 @@ impl<'de> Deserialize<'de> for MemoryBytes {
         bytes
             .and_then(NonZeroU64::new)
             .map(Self)
-            .ok_or_else(|| D::Error::custom(MEMORY_EXPECTED))
+            .ok_or_else(|| refused(ResourceLimit::Memory))
     }
 }
 
@@ -715,12 +713,16 @@ mod tests {
                 "{smuggled:?}"
             );
         }
-        // A refusal prints the configuration's own message: the key, then the same requirement.
+        // The configuration's error for a value out of range or of the wrong type is the refusal.
         for (limit, text) in [
             (L::Processes, "processes = 0"),
+            (L::Processes, "processes = \"64\""),
             (L::Memory, "memory = \"8GB\""),
+            (L::Memory, "memory = true"),
             (L::MemorySoft, "memory_soft = \"0%\""),
+            (L::MemorySoft, "memory_soft = 80"),
             (L::Cpu, "cpu = 0.001"),
+            (L::Cpu, "cpu = \"2\""),
         ] {
             let parsed = toml::from_str::<Limits>(text).expect_err(text).to_string();
             let refusal = R::Invalid(limit).to_string();
