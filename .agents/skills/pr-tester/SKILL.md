@@ -20,9 +20,7 @@ The repo's [Verify before commit](../../../AGENTS.md#verify-before-commit) and
 author's quick check before it.
 
 ## Core Concepts
-- **Gate**: build, test, clippy `--all-targets`, all `-p <pkg> --all-features`, plus `fmt --check`,
-  for each changed package. `--all-features` matters: without it `box_shell` and
-  `box_credentials` silently do not run.
+- **Gate**: the per-package checks in [Verify before commit](../../../AGENTS.md#verify-before-commit).
 - **Pin**: every new test MUST be shown to pin its guard. A test pins a guard only if it fails on its own assertion when the guard's effect is
   removed. A mutation that stops compilation proves nothing.
 - **Base comparison**: a red suite is evidence only next to the same suite on the base commit.
@@ -33,7 +31,7 @@ author's quick check before it.
   reviewers their own `CARGO_TARGET_DIR`.
 
 ## Workflow
-1. List changed packages: `git diff --name-only origin/main...HEAD` plus untracked files.
+1. List changed packages: `git diff --name-only <upstream>/main...HEAD`, where `<upstream>` is the remote whose URL is `strands-agents/box` (in a fork clone, usually not `origin`), plus untracked files.
 2. Rebuild helpers before integration tests: `cargo build -p strands-box --all-features --bins`
    (or `just build-cli` for CLI paths).
 3. Run `scripts/gate.sh <pkg>...`. Lower `CARGO_BUILD_JOBS` if the linker is killed (signal 9).
