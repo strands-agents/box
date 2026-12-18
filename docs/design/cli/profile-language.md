@@ -1239,10 +1239,10 @@ value = "${{ box }}/bin/bash"
 - **A `set` row can take a `when`**, read at load like any other `when`. A row whose `when` does
   not hold writes nothing, and the copy keeps whatever value it has there, so a value an earlier
   run set stays. Two rows on one key load when no run can hold both, such as one for each system.
-- **JSON** is written back with two-space indentation and its key order. A JSON file with comments
-  does not parse, so it stops the run. **TOML** keeps its comments and layout when `set` rewrites a
-  copy. A new table gets its own header, except inside an inline table, where it is an inline table
-  too.
+- **JSON** is written back with two-space indentation and its key order. A JSON file with comments,
+  or one that holds no object, such as `null`, does not parse, so it stops the run. **TOML** keeps
+  its comments and layout when `set` rewrites a copy. A new table gets its own header, except inside
+  an inline table, where it is an inline table too.
 
 #### `fill`
 
@@ -1308,17 +1308,18 @@ record, `copies.json` in the storage root, and compares the host file and the co
   are in its own folder of the root.
 - If the box deletes the whole copy, the next run copies it again, as for every row.
 
-A `sync` row with `keep` compares each kept value, not the file. The record holds, for the file
-and each kept key path, the SHA-256 of the value as JSON with sorted keys, or `null` when the host
-lacked the value, so key order and layout are not a change. The table above applies to each value:
-a value the host changed comes in, over a box edit too; a value only the box changed, or removed,
+A `sync` row with `keep` compares each kept value, not the file. The record holds, for the file and
+each kept key path, the SHA-256 of the value as JSON with sorted keys, or `null` when the host
+lacked the value, so key order and layout are not a change. The table above applies to each value: a
+value the host changed comes in, over a box edit too; a value only the box changed, or removed,
 stays; a value the host removed is removed from the copy. A path with no record, such as in a copy
-made before the row had `sync`, takes the host's value, over one that differs too, because the
-copy then holds what an earlier `box` copied once; a value the host lacks stays. The rest of the file, which the agent writes, is never read for the record. A first
-copy starts the file's record again. Each `set` row still applies on every run. When the host file
-is absent, unreadable, or refused, the kept values stay as they are and the run goes on; a copy
-that does not parse stops the run. When the host file holds none of the kept values and the row
-has no `set`, a first copy makes no file, so the agent can make its own.
+made before the row had `sync`, takes the host's value, over one that differs too, because the copy
+then holds what an earlier `box` copied once; a value the host lacks stays. The rest of the file,
+which the agent writes, is never read for the record. A first copy starts the file's record again.
+Each `set` row still applies on every run. When the host file is absent, unreadable, refused, or
+does not parse, the kept values stay as they are and the run goes on; a copy that does not parse
+stops the run. When the host file holds none of the kept values and the row has no `set`, a first
+copy makes no file, so the agent can make its own.
 
 A run writes a copy that the box can change, so the rewrite trusts nothing in it
 ([decisions.md](decisions.md#a-copy-belongs-to-the-box)):

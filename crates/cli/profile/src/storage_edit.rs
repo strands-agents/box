@@ -217,9 +217,12 @@ enum Document {
 impl Document {
     fn parse(kind: Format, text: &str) -> Result<Self, Failure> {
         match kind {
-            Format::Json => serde_json::from_str(text)
-                .map(Self::Json)
-                .map_err(|error| Failure::Parse(format!("not JSON: {error}"))),
+            Format::Json => match serde_json::from_str(text) {
+                Ok(value @ Value::Object(_)) => Ok(Self::Json(value)),
+                // else `null` or `[]` reads as a host that removed each kept value
+                Ok(_) => Err(Failure::Parse("not a JSON object".to_string())),
+                Err(error) => Err(Failure::Parse(format!("not JSON: {error}"))),
+            },
             Format::Toml => text
                 .parse::<DocumentMut>()
                 .map(Self::Toml)
@@ -924,6 +927,10 @@ mod tests {
             json.rewrite("// a comment\n{}"),
             Err(Failure::Parse(_))
         ));
+        assert_eq!(
+            json.rewrite("null"),
+            Err(Failure::Parse("not a JSON object".to_string()))
+        );
         let toml = edit(Format::Toml, None, &[(&["a"], "b")]);
         assert!(matches!(toml.rewrite("{\"a\": 1}"), Err(Failure::Parse(_))));
     }
