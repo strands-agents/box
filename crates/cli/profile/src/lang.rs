@@ -2629,9 +2629,11 @@ pub(crate) fn collect_declarations(
     let table = section
         .as_table()
         .ok_or_else(|| format!("`inputs.{}` is not a table", at.join(".")))?;
-    // A `default` table gives one value per OS, so it declares as a string does.
-    let declares = |key: &str, item: &toml::Value| {
-        DECLARATION_KEYS.contains(&key) && (key == "default" || !item.is_table())
+    // A `default` table gives one value per OS, so it declares as a string does. A table that
+    // holds a declaration key or another table is instead an input named `default`.
+    let declares = |key: &str, item: &toml::Value| match item.as_table() {
+        None => DECLARATION_KEYS.contains(&key),
+        Some(inner) => key == "default" && is_per_os_default(inner),
     };
     if table.iter().any(|(key, item)| declares(key, item)) {
         if let Some(key) = table
@@ -2819,6 +2821,14 @@ fn declare(
 
 /// The values of a `default = { linux = "...", macos = "..." }` table by OS, for an input whose
 /// usual place differs by OS, such as a program's data folder. The run picks the host's OS.
+/// Whether a `default` table gives a value per OS rather than declaring an input named `default`:
+/// it holds no declaration key and no table.
+fn is_per_os_default(table: &toml::Table) -> bool {
+    table
+        .iter()
+        .all(|(key, value)| !DECLARATION_KEYS.contains(&key.as_str()) && !value.is_table())
+}
+
 fn per_os_default(per_os: &toml::Table, owner: &str) -> Result<BTreeMap<String, String>, String> {
     if let Some(key) = per_os
         .keys()
@@ -7506,6 +7516,35 @@ mod tests {
             let reason =
                 declare(&mut BTreeMap::new(), "x", "@box/a", &declaration(text)).expect_err(text);
             assert!(reason.contains(why), "{text}: {reason}");
+        }
+    }
+
+    /// An input named `default` under another, such as `[inputs.team.default]`, loaded before
+    /// the per-OS default, so it must still declare `team.default` rather than read as a
+    /// `{ linux, macos }` table for `team`.
+    #[test]
+    fn an_input_named_default_still_declares_itself_and_not_a_per_os_default() {
+        for text in [
+            "[team.default]\ndefault = \"safe\"",
+            "[team.default.linux]\ndefault = \"safe\"",
+        ] {
+            let mut found = Vec::new();
+            collect_declarations(
+                &toml::Value::Table(declaration(text)),
+                &mut Vec::new(),
+                &mut found,
+            )
+            .expect(text);
+            let names: Vec<&str> = found.iter().map(|(name, _)| name.as_str()).collect();
+            let expected = if text.contains(".linux") {
+                "team.default.linux"
+            } else {
+                "team.default"
+            };
+            assert_eq!(names, [expected], "{text}");
+            let mut declarations = BTreeMap::new();
+            declare(&mut declarations, &found[0].0, "@box/a", &found[0].1).expect(text);
+            assert_eq!(declarations[expected].default_value(), Some("safe"));
         }
     }
 
