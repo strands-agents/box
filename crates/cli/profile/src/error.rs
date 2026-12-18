@@ -411,6 +411,35 @@ pub enum Error {
         protected: PathBuf,
     },
 
+    /// A pack's `[code]` names a runtime whose table of packed files the agent program lacks.
+    #[error(
+        "box cannot copy the native code of {program} for `[code] runtime = {runtime:?}`: \
+         {reason}. box reads the table that Bun 1.4 writes; a program built another way, or a \
+         later Bun that changed the table, needs a box that reads it"
+    )]
+    CodeTable {
+        /// The agent program.
+        program: PathBuf,
+        /// The runtime that `[code]` names.
+        runtime: &'static str,
+        /// What the reader found.
+        reason: String,
+    },
+
+    /// A code folder holds something other than the copies `box` writes for its program.
+    #[error(
+        "the code folder {folder} does not hold what box writes for {program}: {found}; delete \
+         the folder, and the next run writes it again"
+    )]
+    CodeFolderChanged {
+        /// The code folder.
+        folder: PathBuf,
+        /// The agent program.
+        program: PathBuf,
+        /// What differs.
+        found: String,
+    },
+
     /// The project configuration directory is a symbolic link or a file.
     #[error("{path} is not a directory; box refuses a `.box` that is a link or a file")]
     ProjectConfiguration {

@@ -259,6 +259,18 @@ has one. Then the message names the setting and ends `box runs no program from t
 stops before it runs the program at all. Set it to a program outside your project and outside every
 `write` folder.
 
+### The code folder doesn't hold what box wrote
+
+```text
+box: error: the code folder /Users/you/.strands/box/code/2acaa978... does not hold what box writes for /Users/you/.npm-global/lib/node_modules/@opencode/cli/bin/opencode.exe: .bun-501-1c3b2337968e21fc.dylib is not the copy that box writes; delete the folder, and the next run writes it again
+```
+
+An agent pack with a [code folder](packs-reference.md#code-the-agents-code-folder) keeps the
+native libraries of its program in `~/.strands/box/code/`. Before each run, `box` checks that the
+program's folder holds exactly the copies it wrote, and stops when a file was added, changed, or
+removed there, or when an older `box` wrote the folder. Delete the folder that the message names.
+The next run writes it again.
+
 ## A profile has a mistake
 
 When `box` can't use a profile, the message names the file and the line, then what's wrong:

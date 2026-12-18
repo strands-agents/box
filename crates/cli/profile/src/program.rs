@@ -90,6 +90,48 @@ pub(crate) fn check(spelling: &Path, writable: &Writable<'_>) -> Result<Checked,
     })
 }
 
+/// The real file of the agent program whose native code `[code]` copies, or why `box` refuses
+/// it: the program needs its full path, and neither it nor its real file may lie where a box can
+/// write.
+pub fn code_program(
+    spelling: &Path,
+    workspace: &Path,
+    storage: &Path,
+    home: &Path,
+    box_home: &Path,
+) -> Result<PathBuf, String> {
+    if !spelling.is_absolute() {
+        return Err(format!(
+            "the agent program `{}` has no full path, so `box` cannot tell which file's native \
+             code `[code]` copies; give the program's full path",
+            spelling.display()
+        ));
+    }
+    let writable = Writable {
+        workspace,
+        storage,
+        home,
+        box_home,
+    };
+    check(spelling, &writable)
+        .map(|checked| checked.real)
+        .map_err(|refused| match refused {
+            Refused::Planted { path, what } => format!(
+                "the agent program {} lies in {what}, which a box can write, so `[code]` copies no \
+                 code from it",
+                path.display()
+            ),
+            Refused::Dangling => format!(
+                "the agent program {} is a link that leads to no file",
+                spelling.display()
+            ),
+            Refused::NotExecutable => format!(
+                "the agent program {} is not an executable file",
+                spelling.display()
+            ),
+        })
+}
+
 /// The interpreter that a `#!` line names.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Interpreter {

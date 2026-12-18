@@ -93,6 +93,9 @@ pub struct Resolved {
     pub servers: crate::mcp::Servers,
     #[serde(skip)]
     pub tools: crate::tool::Tools,
+    /// The runtime that a pack's `[code]` names, whose native code the run copies first.
+    #[serde(skip)]
+    pub code: Option<CodeRuntime>,
 }
 
 /// The experimental features a profile can select.
@@ -177,6 +180,40 @@ impl ProjectAccess {
 
     pub fn writes(self) -> bool {
         self == Self::Write
+    }
+}
+
+/// The runtime of an agent program that unpacks native code at run time, which `[code]` names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodeRuntime {
+    /// A program that `bun build --compile` made.
+    Bun,
+}
+
+impl CodeRuntime {
+    /// The values of `[code] runtime`.
+    pub const VALUES: [&'static str; 1] = ["bun"];
+
+    /// The runtime that `value` names.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "bun" => Some(Self::Bun),
+            _ => None,
+        }
+    }
+
+    /// The value of `[code] runtime` for this runtime.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Bun => "bun",
+        }
+    }
+
+    /// The variable that names the folder where the runtime looks for its unpacked code.
+    pub fn variable(self) -> &'static str {
+        match self {
+            Self::Bun => "BUN_TMPDIR",
+        }
     }
 }
 

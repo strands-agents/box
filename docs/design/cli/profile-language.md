@@ -559,6 +559,36 @@ installed, and one resolver finds the one program the agent uses. How an install
 is host discovery, so it is code
 ([decision](decisions.md#an-installation-pack-names-a-layout)).
 
+## The agent's code folder
+
+A program that `bun build --compile` makes packs its native libraries in its own file. At run time
+Bun writes a copy of each one to `BUN_TMPDIR`, else the temporary folder, because `dlopen` opens a
+file, and then the loader maps the copy as code. Box Core refuses a map as code from any folder
+that the agent can write, so a copy in storage never loads. A pack's `[code] runtime = "bun"`
+makes `box` write the copies before the run, in a folder that the agent can read and map but never
+write.
+
+| Step | Who | What |
+| --- | --- | --- |
+| Program | `code_program` | The agent's command starts with a full path, and neither it nor its real file lies in the workspace, storage, or a box home. |
+| Read | `CodeFolder::for_program`, `bun_table::native_libraries` | `box` reads the program file once. The sha256 of those bytes names the folder, `code/<sha256>/` in the box home. The reader finds Bun's graph in the Mach-O section `__BUN,__bun` or the ELF section `.bun`, and refuses a graph that does not match Bun 1.4's layout: the trailer, a byte count that ends where the offsets start, whole 52-byte records whose names and contents lie in the graph, and names in Bun's virtual folder `/$bunfs/`. It keeps each Node-API add-on and each packed file with the system's library extension whose bytes are a library for the program's CPU, keeps one copy of a library that the table packs twice, and refuses two libraries whose bytes overlap. |
+| Name | `bun_table::native_libraries` | Each copy gets the name that Bun computes, `.bun-<user ID>-<wyhash of the bytes>.<extension>`: `node` for an add-on, and `dylib` or `so` for a library that `bun:ffi` opens. The user ID is the agent's in its box: the operator's on macOS, and 0 on Linux, where Box Core maps the operator to user 0 of the box's user namespace. A name comes from the bytes, never from the table, so no table entry names a path. |
+| Grant | `CodeFolder::grant` | `BUN_TMPDIR` names the folder, and the agent gets a read grant on it. On Linux each copy also gets an exec grant of its own, because Box Core adds the libraries that a file links only for an exec grant on that one file, and that grant needs mode `0500`. `compile::refuse_reach` refuses every write grant of the agent, a tool, or an MCP server that holds the box home or lies in it, except in storage and in the run's scratch folder, and `code/` is in neither. |
+| Fill | `CodeFolder::fill` | When the folder is missing, `box` writes each copy into a new folder beside it, with mode `0400`, or `0500` on Linux, and moves that folder into place in one step that replaces nothing and follows no link; when another run moved its folder there first, `box` checks that one. When the folder is there, `box` checks that it holds exactly the copies, each a regular file of the operator's with one link, its mode, and its bytes, and refuses the run otherwise. |
+
+Bun reuses a copy when it is a regular file of the agent's user with the right size, and it checks
+no content. That is why the folder must stay outside every write grant: the read-only folder, and
+not Bun, keeps planted code out. Each part of Bun's format that the reader relies on fails closed
+when a later Bun changes it: the reader refuses the table, or Bun asks for a name that `box` did not
+write, cannot write its own copy into the read-only folder, and the library does not load. A
+program from Bun 1.3 has the same table, but Bun 1.3 gives each copy a new random name and never
+reuses one, so its libraries do not load either. On Linux, Box Core refuses the run when a copy
+links a library that no system library folder holds, such as the musl build of a library that a
+program packs beside its glibc build, on a host with no `libc.so`.
+
+`box` copies only libraries. A packed helper program, such as OpenCode's `opencode-pty`, would need
+an exec grant of its own, and OpenCode's starts in a session of its own, so `box` leaves it out.
+
 ## Experimental native filesystem policy
 
 Only `profile.toml` accepts `[experimental-features].native-filesystem-policy` as a boolean,

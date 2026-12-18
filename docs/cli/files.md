@@ -156,11 +156,13 @@ the terminal.
 A new run that fails before the box starts leaves no folder. Every other run folder stays until you
 clean it up, and storage stays until you delete it.
 
-Two more items in `~/.strands/box` need no edits. `installation.toml` holds the choice made with
+Three more items in `~/.strands/box` need no edits. `installation.toml` holds the choice made with
 `box telemetry` and the random ID that [usage telemetry](../../CLI_TELEMETRY.md) sends. `packages/`
 holds each release that [the installer](install.md#what-the-installer-adds) put on this computer.
 [Upgrade or choose a version](install.md#upgrade-or-choose-a-version) says which old releases you
-can delete.
+can delete. `code/` holds one folder of native libraries for each agent program file of a pack with
+a [code folder](packs-reference.md#code-the-agents-code-folder). The agent can read it, but not
+write it.
 
 ## Deleting files
 
@@ -170,6 +172,7 @@ can delete.
   and sessions, and it may need a new sign-in. `box profile reset` deletes it.
 - **A profile folder** is gone for good once deleted, and so are your edits to it. Its storage and
   runs stay until you delete them too. `box profile delete` deletes all three together.
+- **A code folder** in `code/` is safe to delete when no run uses it. The next run writes it again.
 - **`editing-box-profile.md`** in `~/.strands/box` is from an older `box`. `box` no longer uses it, so it's
   safe to delete.
 
@@ -239,6 +242,8 @@ The whole of `~/.strands/box`, with one of each item:
 |       `-- default/                what the claude profile keeps between runs
 |-- r/
 |   `-- b-5b8e3d70c92f14ab/         one run
+|-- code/
+|   `-- <sha256>/                   the native libraries of one agent program
 `-- packages/                       the installed releases
 ```
 

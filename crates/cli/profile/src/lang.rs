@@ -35,7 +35,12 @@ const LANGUAGE_KEYS: &[&str] = &[
     BANNER,
     PLUGINS,
     MCP_SERVERS,
+    CODE,
 ];
+
+/// The pack table that names the runtime whose native code `box` copies into the agent's code
+/// folder before the run.
+pub const CODE: &str = "code";
 
 /// The profile table that names a profile `box run` loads from a path.
 pub(crate) const PROFILE_HEADER: &str = "profile";
@@ -67,7 +72,7 @@ pub(crate) const TOOL_KEYS: &[&str] = &[
 ];
 
 /// The tables a tool pack cannot write, because it writes one tool.
-const NOT_IN_A_TOOL_PACK: &[&str] = &["agent", "egress", "mcp", "tool", "telemetry"];
+const NOT_IN_A_TOOL_PACK: &[&str] = &["agent", "egress", "mcp", "tool", "telemetry", CODE];
 /// The profile key that fills the slot of `[agent] command`, and the name of that slot.
 const AGENT_ARGS: &str = "agent-args";
 
@@ -1142,6 +1147,31 @@ fn check_experimental_features(table: &toml::Table) -> Result<(), Refusal> {
     Ok(())
 }
 
+/// Refuse a `[code]` table that holds a key other than `runtime`, or a `runtime` that `box` does not
+/// know.
+fn check_code(table: &toml::Table) -> Result<(), Refusal> {
+    let Some(code) = table.get(CODE) else {
+        return Ok(());
+    };
+    let values = crate::profile::CodeRuntime::VALUES
+        .map(|value| format!("{value:?}"))
+        .join(", ");
+    refuse_unknown_keys(table, &[CODE], &["runtime"])?;
+    match code.get("runtime") {
+        Some(toml::Value::String(value)) if crate::profile::CodeRuntime::parse(value).is_some() => {
+            Ok(())
+        }
+        Some(_) => Err(Refusal::at(
+            format!("`{CODE}.runtime` is one of {values}"),
+            &[CODE, "runtime"],
+        )),
+        None => Err(Refusal::at(
+            format!("`[{CODE}]` needs `runtime`, one of {values}"),
+            &[CODE],
+        )),
+    }
+}
+
 /// Refuse a `[project]` table that holds a key other than `access`, or an `access` other than
 /// `"none"`, `"read"`, or `"write"`.
 fn check_project(table: &toml::Table) -> Result<(), Refusal> {
@@ -1324,7 +1354,7 @@ fn check_kind(layer: &mut Layer) -> Result<(), Refusal> {
             BANNER,
         ]
     } else {
-        &[EXTEND, INCLUDE, "inputs", "pack", MCP_SERVERS]
+        &[EXTEND, INCLUDE, "inputs", "pack", MCP_SERVERS, CODE]
     };
     if layer.shared && !is_tool_pack(&layer.table) {
         check_pack_additions(&layer.table)?;
@@ -1401,7 +1431,15 @@ fn check_kind(layer: &mut Layer) -> Result<(), Refusal> {
     let (kind, own): (&str, &[&str]) = if layer.shared {
         (
             "pack",
-            &["pack", EXTEND, INCLUDE, "inputs", "storage", MCP_SERVERS],
+            &[
+                "pack",
+                EXTEND,
+                INCLUDE,
+                "inputs",
+                "storage",
+                MCP_SERVERS,
+                CODE,
+            ],
         )
     } else {
         (
@@ -1435,6 +1473,7 @@ fn check_kind(layer: &mut Layer) -> Result<(), Refusal> {
     check_limits(&layer.table)?;
     check_experimental_features(&layer.table)?;
     check_project(&layer.table)?;
+    check_code(&layer.table)?;
     if !layer.shared {
         check_profile_filesystem(&layer.table)?;
     }
@@ -4226,6 +4265,8 @@ pub(crate) struct Expanded {
     pub(crate) mcp_sources: Vec<mcp::Source>,
     /// Each tool table path that does not exist on this host, as `(tool, path)`.
     pub(crate) dropped: Vec<(String, String)>,
+    /// The runtime that `[code]` names.
+    pub(crate) code: Option<crate::profile::CodeRuntime>,
 }
 
 /// Why `expand` stopped, and whether the reason is a file or a program the host lacks.
@@ -4371,6 +4412,11 @@ pub(crate) fn expand(
             tool_storage.insert(name.clone(), directories);
         }
     }
+    let code = table
+        .get(CODE)
+        .and_then(|code| code.get("runtime"))
+        .and_then(toml::Value::as_str)
+        .and_then(crate::profile::CodeRuntime::parse);
     for key in LANGUAGE_KEYS {
         table.remove(*key);
     }
@@ -4499,6 +4545,7 @@ pub(crate) fn expand(
         inputs: resolver.read,
         mcp_sources,
         dropped: resolver.dropped,
+        code,
     })
 }
 
@@ -9552,7 +9599,7 @@ mod tests {
     #[test]
     fn a_tool_pack_writes_one_tool() {
         let shelf = Shelf::new();
-        for key in ["agent", "egress", "tool", "telemetry"] {
+        for key in ["agent", "egress", "tool", "telemetry", CODE] {
             let reason = tool_pack_refusal(
                 &shelf,
                 key,

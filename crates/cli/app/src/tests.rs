@@ -2945,3 +2945,174 @@ fn a_profile_argument_is_a_path_when_it_holds_a_slash_or_ends_in_toml() {
         assert!(!crate::is_profile_path(name), "{name}");
     }
 }
+
+/// A Bun program for this host that packs one native library, and the copies that `box` writes.
+fn bun_program() -> (Vec<u8>, Vec<strands_box_cli_profile::bun_table::Library>) {
+    use strands_box_cli_profile::bun_table::{System, fixture};
+    let system = System::host();
+    let library = fixture::library(system, b"opentui");
+    let name = format!("/$bunfs/root/libopentui.{}", system.library_extension());
+    let program = fixture::program(system, &[(&name, 5, &library)]);
+    let user = if cfg!(target_os = "linux") {
+        0
+    } else {
+        nix::unistd::geteuid().as_raw()
+    };
+    let copies = strands_box_cli_profile::bun_table::native_libraries(&program, system, user)
+        .expect("a table");
+    (program, copies)
+}
+
+/// Write `bytes` as the program `program`, and the operator pack `work`: an agent that runs it,
+/// with `[code] runtime = "bun"`, `env` in its `[env]`, and `filesystem` after its grants.
+fn code_pack(host: &FakeHost, program: &Path, bytes: &[u8], env: &str, filesystem: &str) {
+    std::fs::create_dir_all(program.parent().expect("a folder")).expect("a folder");
+    std::fs::write(program, bytes).expect("a program");
+    crate::test_support::executable(program);
+    let path = program.display().to_string();
+    operator_pack(
+        host,
+        "work",
+        &format!(
+            "kind = \"agent\"\nextend = [\"@box/base\"]\n[run]\ncommand = [{path:?}]\n\
+             [code]\nruntime = \"bun\"\n[env]\n{env}\n\
+             [filesystem]\nread = [{path:?}]\nexec = [{path:?}]\n{filesystem}\n"
+        ),
+    );
+}
+
+#[test]
+fn a_run_of_a_bun_agent_copies_its_libraries_into_a_folder_that_the_agent_reads_and_never_writes() {
+    use sha2::{Digest as _, Sha256};
+
+    let host = FakeHost::new();
+    let program = host.brew().join("opt/bun-agent/bin/agent");
+    let (bytes, copies) = bun_program();
+    code_pack(&host, &program, &bytes, "", "");
+    host.profile()
+        .with("work")
+        .create()
+        .expect("a profile")
+        .write(false)
+        .expect("a write");
+    let launch = host
+        .launcher()
+        .prepare("work", &host.project(), None)
+        .expect("a run");
+    let digest: String = Sha256::digest(&bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let folder = host.home().join(".strands/box/code").join(digest);
+    for copy in &copies {
+        assert_eq!(
+            std::fs::read(folder.join(&copy.name)).expect("a copy"),
+            bytes[copy.bytes.clone()]
+        );
+    }
+    let config: toml::Value =
+        toml::from_str(&std::fs::read_to_string(launch.config()).expect("box.toml")).expect("TOML");
+    let agent = &config["agent"];
+    let shown = folder.display().to_string();
+    assert_eq!(agent["env"]["BUN_TMPDIR"].as_str(), Some(shown.as_str()));
+    let list = |process: &toml::Value, key: &str| -> Vec<String> {
+        process
+            .get("filesystem")
+            .and_then(|filesystem| filesystem.get(key))
+            .and_then(toml::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(toml::Value::as_str)
+            .map(str::to_string)
+            .collect()
+    };
+    assert!(list(agent, "read").contains(&shown), "{agent}");
+    let execs: Vec<String> = list(agent, "exec")
+        .into_iter()
+        .filter(|path| Path::new(path).starts_with(&folder))
+        .collect();
+    let expected: Vec<String> = if cfg!(target_os = "linux") {
+        copies
+            .iter()
+            .map(|copy| folder.join(&copy.name).display().to_string())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    assert_eq!(execs, expected);
+    let processes = std::iter::once(agent).chain(
+        ["tool", "mcp"]
+            .into_iter()
+            .filter_map(|key| config.get(key).and_then(toml::Value::as_table))
+            .flat_map(|tables| tables.values()),
+    );
+    for process in processes {
+        for key in ["write", "write_file"] {
+            for grant in list(process, key) {
+                assert!(
+                    !folder.starts_with(&grant) && !Path::new(&grant).starts_with(&folder),
+                    "{key} {grant}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_bun_agent_whose_program_or_code_folder_a_box_could_change_is_refused() {
+    let (bytes, _) = bun_program();
+    let refusal = |host: &FakeHost| {
+        host.trial()
+            .with("work")
+            .generate()
+            .expect_err("a refusal")
+            .to_string()
+    };
+    let host = FakeHost::new();
+    let program = host.brew().join("opt/bun-agent/bin/agent");
+    code_pack(&host, &program, &bytes, "", "");
+    let generated = host.trial().with("work").generate().expect("a run");
+    let config: toml::Value = toml::from_str(generated.box_toml()).expect("TOML");
+    let folder = PathBuf::from(
+        config["agent"]["env"]["BUN_TMPDIR"]
+            .as_str()
+            .expect("the code folder"),
+    );
+    std::fs::create_dir_all(&folder).expect("the code folder");
+    for grant in [folder.as_path(), folder.parent().expect("code/")] {
+        let write = format!("write = [{:?}]", grant.display().to_string());
+        code_pack(&host, &program, &bytes, "", &write);
+        let refused = refusal(&host);
+        assert!(
+            refused.contains("the agent could change files that box trusts"),
+            "{refused}"
+        );
+    }
+    code_pack(&host, &program, &bytes, "BUN_TMPDIR = \"/tmp\"", "");
+    let refused = refusal(&host);
+    assert!(
+        refused.contains("points BUN_TMPDIR at the agent's code folder"),
+        "{refused}"
+    );
+    code_pack(&host, &program, b"#!/bin/sh\nexit 0\n", "", "");
+    let refused = refusal(&host);
+    assert!(
+        refused.contains("box reads the table that Bun 1.4 writes"),
+        "{refused}"
+    );
+    code_pack(&host, &host.project().join("bin/agent"), &bytes, "", "");
+    let refused = refusal(&host);
+    assert!(
+        refused.contains("lies in the workspace, which a box can write"),
+        "{refused}"
+    );
+    let pack = host.home().join(".strands/box/packs/work/pack.toml");
+    let text = std::fs::read_to_string(&pack).expect("the pack");
+    let named = format!(
+        "command = [{:?}]",
+        host.project().join("bin/agent").display().to_string()
+    );
+    std::fs::write(&pack, text.replace(&named, "command = [\"agent\"]")).expect("a pack");
+    let refused = refusal(&host);
+    assert!(refused.contains("has no full path"), "{refused}");
+}

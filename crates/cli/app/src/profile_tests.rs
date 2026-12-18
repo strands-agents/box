@@ -537,6 +537,37 @@ fn a_misspelled_key_in_an_agent_pack_names_its_line() {
 }
 
 #[test]
+fn a_pack_names_the_runtime_of_its_code_folder_and_a_profile_cannot() {
+    let scene = Scene::new();
+    let pack = |code: &str| format!("[code]\n{code}\n[agent]\ncommand = [\"/bin/x\"]");
+    scene.share("bun", &pack("runtime = \"bun\""));
+    let resolved = scene
+        .resolve(&profile("packs = [\"@box/bun\"]"))
+        .expect("a resolved profile");
+    assert_eq!(resolved.code, Some(crate::profile::CodeRuntime::Bun));
+    for (code, expected) in [
+        ("", "`[code]` needs `runtime`, one of \"bun\""),
+        (
+            "runtime = \"pyinstaller\"",
+            "`code.runtime` is one of \"bun\"",
+        ),
+        (
+            "runtime = \"bun\"\nvariable = \"BUN_TMPDIR\"",
+            "`[code]` holds the unknown key `variable`",
+        ),
+    ] {
+        scene.share("bun", &pack(code));
+        let reason = scene.resolve_refusal("packs = [\"@box/bun\"]");
+        assert!(reason.contains(expected), "{reason}");
+    }
+    let reason = scene.resolve_refusal(&pack("runtime = \"bun\""));
+    assert!(
+        reason.contains("a profile holds no `code`; `code` belongs in a pack"),
+        "{reason}"
+    );
+}
+
+#[test]
 fn a_refusal_of_extends_and_of_a_key_of_run_names_its_line() {
     let scene = Scene::new();
     scene.share("claude", "[run]\ncommand = [\"/bin/claude\"]");

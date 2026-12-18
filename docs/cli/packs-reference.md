@@ -23,6 +23,7 @@ of a pack is in a table, and the file starts with `[pack]`.
 | `[[storage.hooks]]` | Agent and support packs. | Your hooks, [imported](#import-hooks-storagehooks) into a copy in storage. |
 | `[[mcp-servers]]` | Agent and support packs. | The files on your machine that hold the agent's [MCP servers](#mcp-servers-in-a-pack). |
 | `[mcp.<name>]` | Agent and support packs. | Only `filesystem`, `network`, and `mach` grants for one of your servers. See [MCP servers](profiles-reference.md#mcp-servers). |
+| `[code]` | Agent and support packs. | The runtime whose native code `box` copies into the agent's [code folder](#code-the-agents-code-folder). |
 | `[agent]` | Support packs. | Agent settings, as in [The `[agent]` table](profiles-reference.md#the-agent-table). |
 | `[tool.<name>]` | Agent and support packs. | A [tool table](profiles-reference.md#a-tool-table-in-the-full-form), or additions to a tool. |
 | `[egress.<name>]`, `[telemetry]` | Agent and support packs. | [Routes](profiles-reference.md#routes-and-other-hosts) and telemetry, with [placeholders](profiles-reference.md#placeholders) where a value depends on your machine. |
@@ -194,6 +195,37 @@ together, and `box profile create` never picks a provider. A profile still fails
 pack reads an input that no pack declares, when two packs declare one route, or when two packs'
 routes read one key. Any other mismatch fails when the agent runs, for example when the agent sends
 its model requests to a host that the profile does not route.
+
+## `[code]`: the agent's code folder
+
+Some agent programs carry native libraries inside the program file. At run time the program
+writes a copy of each one to a folder and then loads it. Inside a box, the agent cannot load code
+from a folder that it can write, so those libraries do not load. A `[code]` table names the
+runtime that built the program:
+
+```toml
+[code]
+runtime = "bun"
+```
+
+`runtime` is `"bun"`, for a program that `bun build --compile` made, such as OpenCode. Before the
+run, `box` reads the table of files inside the program file, and copies each native library to
+`~/.strands/box/code/<sha256 of the program file>/` under the name that Bun looks for. It points
+`BUN_TMPDIR` at that folder, and the agent can read the folder and load the copies, but not write
+there. Bun finds each copy and writes nothing. `box` runs no part of the program to do this, and
+it copies only libraries, not other files that the program packs, such as helper programs.
+
+`box` refuses the run when:
+
+- the agent's command does not start with the program's full path;
+- the program, as written or as its real file, lies in the workspace, storage, or the box home;
+- the agent's environment sets `BUN_TMPDIR`;
+- the program's table is not one that `box` reads. `box` reads the table that Bun 1.4 writes, and
+  a later Bun can change it;
+- the code folder holds files that `box` did not write for that program (see
+  [The code folder doesn't hold what box wrote](troubleshooting.md#the-code-folder-doesnt-hold-what-box-wrote)).
+
+Each version of the program gets its own folder. A tool pack cannot hold `[code]`.
 
 ## `[[mcp-servers]]` in a pack
 
