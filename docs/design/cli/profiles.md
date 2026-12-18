@@ -707,7 +707,8 @@ candidate it can run, and lists each candidate it passed over and why.
 - Two rows name one target, or one target lies inside another. When one row has a `when`, the
   error names both targets and the input that turns that row off.
 - A source file is not the file `box` planned to copy.
-- A row with `kind` names a folder, or its source does not parse as its `kind`.
+- A row with `kind` names a folder, or its source does not parse as its `kind`. A `sync` row with
+  `keep` whose copy is in storage leaves the copy as it is and goes on instead.
 - The copy that a `set` row rewrites no longer parses as its `kind`, or it, or a directory between
   the storage root and it, is a link.
 - A `set` key holds a table, or a parent on its path is not a table.

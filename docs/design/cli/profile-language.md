@@ -1240,9 +1240,9 @@ value = "${{ box }}/bin/bash"
   not hold writes nothing, and the copy keeps whatever value it has there, so a value an earlier
   run set stays. Two rows on one key load when no run can hold both, such as one for each system.
 - **JSON** is written back with two-space indentation and its key order. A JSON file with comments,
-  or one that holds no object, such as `null`, does not parse, so it stops the run. **TOML** keeps
-  its comments and layout when `set` rewrites a copy. A new table gets its own header, except inside
-  an inline table, where it is an inline table too.
+  or one that holds no object, such as `null`, does not parse. **TOML** keeps its comments and
+  layout when `set` rewrites a copy. A new table gets its own header, except inside an inline table,
+  where it is an inline table too.
 
 #### `fill`
 
