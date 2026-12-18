@@ -245,7 +245,8 @@ The first three roles are for a server at a URL, and the last two for a server o
 - `box` writes into `target` only while `target-key` is missing there, or is empty below the top
   level. After that it leaves the section alone, so a later change reaches the agent only after the
   [refresh steps](troubleshooting.md#box-lists-an-mcp-server-but-my-agent-doesnt-show-it).
-- A `target` cannot overlap a `[[storage.files]]` target, except a `fill` row. Rows that share a
+- A `target` cannot overlap a `[[storage.files]]` target, except a `fill` row or a `sync` row
+  with `keep`. Rows that share a
   target use the same `kind`, and one row's section is not inside another's.
 - `box` reads no file in your project, in `~/.strands/box`, in a folder the agent can write, or in a
   folder that a [plugin](plugins.md) keeps on your machine. A file or a key your machine does not
@@ -288,9 +289,9 @@ optional = true
 | `target` | Required. A storage directory, then a path below it, such as `config/CLAUDE.md`. A placeholder can fill one name below the storage directory, such as `config/projects/${{ workspace.dashed }}/memory`, so each project gets its own copy. |
 | `optional` | `true` copies nothing when your machine does not have the source. A row with `set` then writes a new file that holds only the values it sets. Without it, a missing source stops the run. |
 | `when` | Copy only when the condition holds, as in [`when`](profiles-reference.md#when). |
-| `sync` | `true` brings the copy up to date with your file on each run. Without it, the copy is made once. Not on a row with `kind`, `keep`, `set`, or `fill`. |
+| `sync` | `true` brings the copy up to date with your file on each run. Without it, the copy is made once. On a row with `keep`, each run brings each kept value up to date, and the rest of the file stays as the agent left it. Not on a row with `kind` and no `keep`, or with `fill`, and no `set` row on a kept value. |
 | `exclude` | Names that a folder copy leaves out, such as `["mcp.json"]`. Each is one file or folder name, with no `/` and no `*`, `?`, or `[`: a name is matched whole, not as a pattern, and without regard to case. The copy leaves out every entry of that name at any depth, on the first copy and on each `sync`. An `exclude` added to a row whose copy is already in storage does not delete what it names from the box: each `box run` and `box profile show` name the file it kept until you delete it in storage. Only on a row with `sync = true`, and not on a row with `kind`, `keep`, `set`, or `fill`. A source that is one file stops the run. |
-| `kind` | `"json"` or `"toml"`. Required with `keep`, `set`, or `fill`, and refused without them. |
+| `kind` | `"json"` or `"toml"`. Required with `keep`, `set`, or `fill`, and refused without them. A `"json"` file must hold an object: `null` or a list reads as a file that is not JSON. |
 | `keep` | The values to copy, as a list of key lists. Without it, the whole file is copied. See [Copy only part of a settings file](#copy-only-part-of-a-settings-file). |
 | `fill` | `true` adds each `keep` value that the copy lacks, on every run. See [Add missing values on every run](#add-missing-values-on-every-run). |
 | `[[storage.files.set]]` | Rows of `key` and `value` that write a value into the copy on every run. See [Set a value in the copy on every run](#set-a-value-in-the-copy-on-every-run). |
@@ -300,7 +301,9 @@ optional = true
   the copy is the agent's, apart from `set` values, and your edits to the source do not reach it.
   Delete the copy to take a fresh one. With `sync = true`, each run copies in each file of yours
   that changed since the last copy: your change replaces an agent edit to the same file, and other
-  agent edits stay. Do not use `sync` on a copy the agent adds to, such as Claude Code's memory.
+  agent edits stay. On a row with `keep`, each kept value works as one such file: a value you
+  change, add, or remove reaches the copy, and an agent edit stays until you change that value.
+  Do not use `sync` on a copy the agent adds to, such as Claude Code's memory.
 - **One row per target.** Rows from every pack and your profile add up. Two rows that both apply,
   with the same `target` or one target inside the other, stop the run. A pack that lets you turn a
   copy off gives it a `when` on an input, such as `claude.import-skills` in `@box/claude`. Turn the
@@ -347,8 +350,11 @@ Each entry is a list of keys, one for each level of the file, so `["spinnerVerbs
 its settings later. A TOML file loses its comments in the copy, so a key you commented out stays
 out too.
 
-`keep` applies once, when the run first copies the file. `box profile show` lists what the copy
-keeps, what it drops, and what your file does not have, by name only:
+`keep` applies once, when the run first copies the file, unless the row has `sync = true`: then
+each run brings each kept value up to date with your file, as for a synced file, and leaves the
+rest of the copy alone. When your file holds none of the kept values and the row has no `set`,
+the first copy makes no file. `box profile show` lists what the copy keeps, what it drops, and
+what your file does not have, by name only:
 
 ```text
   copy     ~/.claude/settings.json -> agent/config/settings.json (will copy)
@@ -373,9 +379,13 @@ fill = true
 keep = [["hasCompletedOnboarding"], ["projects", "${{ workspace }}", "hasTrustDialogAccepted"]]
 ```
 
+A later change of yours to a value that `fill` brought in does not reach the box. For values that
+must follow your file, use `sync = true` beside `keep` instead, as `@box/codex` does for
+Codex's `config.toml`.
+
 A row with `fill` needs `keep` and `kind`, and has no `set` rows. It can share its target with an
 `[[mcp-servers]]` row of the same format, as long as its `keep` paths do not overlap that row's
-`target-key`. `box profile show` prints a `fills` line with the names it would add. When the copy is
+`target-key`, and so can a `sync` row with `keep`. `box profile show` prints a `fills` line with the names it would add. When the copy is
 a link, a hard link, or not a file, `box run` leaves it alone and prints a `did not copy` line.
 
 ### Set a value in the copy on every run
@@ -421,7 +431,8 @@ row's status in parentheses:
 
 `box profile show` reads each copy only to compare it with your file, and changes none. A row with
 `sync = true` can print more than one status, joined by `;`, and each one names a path in storage,
-such as `agent/config/skills/review.md`.
+such as `agent/config/skills/review.md`, or a kept value in one, such as
+`permissions.deny in agent/config/settings.json`.
 
 | Status | What it means | What to do |
 | --- | --- | --- |
@@ -436,6 +447,8 @@ such as `agent/config/skills/review.md`.
 | `keeps the box's edit of <path>` | The box changed or deleted its copy, and you did not change the file, so the next run keeps the box's edit. | To take your version, delete the copy from storage, or edit your file. |
 | `keeps the box's copy of <path>, which differs from the host` | `box` has no record of an earlier copy of the row, and the copy differs from your file. The next run keeps the copy, and your next edit of the file replaces it. | To take your version now, delete the copy from storage. |
 | `keeps <path>, which the host no longer has` | You deleted the file, and the copy keeps it. | To remove it from the box, delete it from storage. |
+| `will remove <value>, which the host no longer has` | You removed a kept value from your file, so the next run removes it from the copy. | Nothing. |
+| `will remove the box's edit of <value>, which the host no longer has` | You removed a kept value from your file, and the box also changed it, so the next run removes the box's edit. | To keep the box's edit, copy it out of storage before the run. |
 | `cannot update <path>: <why>` | `box` cannot bring the file up to date, for the reason that `<why>` gives, and leaves the copy as it is. | Fix what `<why>` names. |
 
 When a run brings a `sync` copy up to date, it prints what it did, such as

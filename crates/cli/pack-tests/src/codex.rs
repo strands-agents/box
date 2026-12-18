@@ -357,7 +357,7 @@ fn a_codex_run_imports_both_skill_roots_syncs_and_can_disable_imports() {
 }
 
 #[test]
-fn codex_imports_host_preferences_preserves_saved_choices_and_supplies_no_defaults() {
+fn codex_imports_host_preferences_follows_host_changes_keeps_box_edits_and_supplies_no_defaults() {
     let host = FakeHost::new();
     host.profile()
         .with("codex")
@@ -459,7 +459,39 @@ no_memories_if_mcp_or_web_search = true
     host.launcher()
         .prepare("codex", &host.project(), None)
         .expect("second launch");
-    assert_eq!(std::fs::read_to_string(&target).expect("settings"), saved);
+    let text = std::fs::read_to_string(&target).expect("settings");
+    let config: toml::Table = text.parse().expect("TOML");
+    assert!(
+        text.starts_with("# user choice\nmodel = \"changed-host-model\""),
+        "{text}"
+    );
+    assert_eq!(config["model_verbosity"].as_str(), Some("medium"));
+    assert_eq!(config["personality"].as_str(), Some("none"));
+    assert_eq!(
+        config["other"].as_bool(),
+        Some(true),
+        "a key outside keep stays"
+    );
+    assert_eq!(config["tui"]["theme"].as_str(), Some("changed"));
+    assert_eq!(
+        config["tui"]["keymap"]["composer"]["queue"].as_str(),
+        Some("alt-w")
+    );
+    assert_eq!(
+        config["tui"]["presets"]["2"]["input"].as_str(),
+        Some("New prompt.")
+    );
+    assert_eq!(
+        config["features"]["memories"].as_bool(),
+        Some(false),
+        "the host did not change it, so the box's choice stays"
+    );
+    assert_eq!(
+        config["memories"].as_table().expect("memory preferences"),
+        &"version = \"v2\"\ndisable_on_external_context = true\n"
+            .parse::<toml::Table>()
+            .expect("TOML")
+    );
 }
 
 #[test]
