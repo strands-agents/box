@@ -1206,7 +1206,7 @@ impl BoxRoot {
         contents: &str,
         mode: u32,
     ) -> Result<(), BoxError> {
-        self.write_private_opened_file(path, contents, mode)?;
+        self.write_private_opened_file(path, contents, mode, Durability::Synced)?;
         Ok(())
     }
 
@@ -1216,13 +1216,19 @@ impl BoxRoot {
         path: &Path,
         contents: &str,
         mode: u32,
+        durability: Durability,
     ) -> Result<std::fs::File, BoxError> {
         self.verify_identity()?;
         let opened = match self.identity_anchor(path)? {
-            Some((anchor, relative)) => {
-                write_relative_opened_file(anchor, relative, path, contents.as_bytes(), mode)?
-            }
-            None => write_private_opened_file(path, contents, mode)?,
+            Some((anchor, relative)) => write_relative_opened_file(
+                anchor,
+                relative,
+                path,
+                contents.as_bytes(),
+                mode,
+                durability,
+            )?,
+            None => write_private_opened_file(path, contents, mode, durability)?,
         };
         self.verify_identity()?;
         Ok(opened)
@@ -1253,6 +1259,7 @@ impl BoxRoot {
             &pending_path,
             contents.as_bytes(),
             0o600,
+            Durability::Synced,
         )?);
         let binding = FirstUsePrivate {
             handle: Arc::clone(private),
@@ -1370,10 +1377,44 @@ pub(crate) fn open_without_following(path: &Path) -> std::io::Result<std::fs::Fi
     std::fs::File::open(path)
 }
 
+/// Whether a private write forces its bytes to disk before it is installed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Durability {
+    /// Synced, for state that must survive a crash because a later run reads it.
+    Synced,
+    /// Unsynced, for a file only this run consumes and binds by digest, which a crash discards.
+    Unsynced,
+}
+
+impl Durability {
+    fn sync(self, file: &std::fs::File) -> std::io::Result<()> {
+        match self {
+            Self::Synced => {
+                #[cfg(test)]
+                SYNCS.with(|syncs| syncs.set(syncs.get() + 1));
+                file.sync_all()
+            }
+            Self::Unsynced => Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many private writes on this thread have synced, so a test can pin which ones do.
+#[cfg(test)]
+pub(crate) fn private_syncs_on_this_thread() -> usize {
+    SYNCS.with(std::cell::Cell::get)
+}
+
 fn write_private_opened_file(
     path: &Path,
     contents: &str,
     mode: u32,
+    durability: Durability,
 ) -> Result<std::fs::File, BoxError> {
     let directory = path.parent().ok_or_else(|| LayoutError::NotADirectory {
         path: path.to_path_buf(),
@@ -1407,7 +1448,7 @@ fn write_private_opened_file(
         }
     };
     file.write_all(contents.as_bytes())
-        .and_then(|()| file.sync_all())
+        .and_then(|()| durability.sync(&file))
         .and_then(|()| file.set_permissions(std::fs::Permissions::from_mode(mode)))
         .and_then(|()| file.seek(std::io::SeekFrom::Start(0)).map(|_| ()))
         .map_err(|source| LayoutError::Create {
@@ -1805,6 +1846,7 @@ fn write_relative_opened_file(
     reported: &Path,
     contents: &[u8],
     mode: u32,
+    durability: Durability,
 ) -> Result<std::fs::File, BoxError> {
     let (parent, name) =
         open_relative_parent(anchor, relative).map_err(|source| LayoutError::Create {
@@ -1846,7 +1888,7 @@ fn write_relative_opened_file(
     // SAFETY: openat returned one fresh descriptor.
     let mut file = unsafe { std::fs::File::from_raw_fd(descriptor) };
     file.write_all(contents)
-        .and_then(|()| file.sync_all())
+        .and_then(|()| durability.sync(&file))
         .and_then(|()| file.set_permissions(std::fs::Permissions::from_mode(mode)))
         .and_then(|()| file.seek(std::io::SeekFrom::Start(0)).map(|_| ()))
         .map_err(|source| LayoutError::Create {
@@ -1884,6 +1926,7 @@ fn write_relative_opened_file(
     reported: &Path,
     _contents: &[u8],
     _mode: u32,
+    _durability: Durability,
 ) -> Result<std::fs::File, BoxError> {
     Err(LayoutError::UnsafeDirectory {
         path: reported.to_path_buf(),
@@ -2325,6 +2368,7 @@ impl FirstUsePrivate {
             &path,
             text.as_bytes(),
             0o600,
+            Durability::Synced,
         )?;
         let metadata = commit
             .metadata()

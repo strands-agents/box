@@ -1557,6 +1557,64 @@ mod tests {
         assert!(status.success(), "the opened cache must select the image");
     }
 
+    /// **The trampoline refuses an unsynced config whose bytes differ from the digest**, judging the
+    /// descriptor Box hands it rather than whatever the path names, so skipping the disk sync leaves
+    /// integrity with the digest.
+    #[tokio::test]
+    async fn an_unsynced_config_whose_bytes_differ_from_the_digest_is_refused() {
+        use crate::record::layout::{BoxRoot, Durability};
+        use sha2::{Digest as _, Sha256};
+
+        let fixture = tempfile::tempdir().unwrap();
+        let parent = fixture.path().join("boxes");
+        std::fs::create_dir_all(&parent).unwrap();
+        let root = parent.canonicalize().unwrap().join("pin");
+        let layout = crate::test_support::with_operator_home(fixture.path(), || {
+            BoxRoot::create_at(root, "pin")
+        })
+        .unwrap();
+        let authorized = containment::ContainmentConfig::new().to_json().unwrap();
+        let written = format!("{authorized} ");
+        let path = layout.containment_config("active");
+
+        let run = async |digest: String| {
+            let file = layout
+                .write_private_opened_file(&path, &written, 0o600, Durability::Unsynced)
+                .unwrap();
+            // The path now names the authorized bytes and the descriptor the written ones, so a
+            // trampoline that read the path would pass the refused case.
+            let replacement = path.with_extension("replacement");
+            std::fs::write(&replacement, &authorized).unwrap();
+            std::fs::rename(&replacement, &path).unwrap();
+            let mut command = Command::new(locate().unwrap());
+            command.arg("--config").arg(&path).kill_on_drop(true);
+            attach_descriptor(&mut command, &file, "--config-fd").unwrap();
+            command.args(["--config-sha256", &digest, "--target-env-json", "{}"]);
+            command.args(["--", "/bin/sh", "-c", "printf WORKLOAD_RAN"]);
+            tokio::time::timeout(std::time::Duration::from_secs(60), command.output())
+                .await
+                .expect("the trampoline exits")
+                .unwrap()
+        };
+        let hex = |bytes: &str| {
+            Sha256::digest(bytes.as_bytes())
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        };
+
+        let refused = run(hex(&authorized)).await;
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert_eq!(refused.status.code(), Some(2), "stderr:\n{stderr}");
+        assert!(stderr.contains("digest mismatch"), "stderr:\n{stderr}");
+        assert!(!String::from_utf8_lossy(&refused.stdout).contains("WORKLOAD_RAN"));
+
+        // Control: the descriptor's bytes under their own digest pass the digest check.
+        let matched = run(hex(&written)).await;
+        let stderr = String::from_utf8_lossy(&matched.stderr);
+        assert!(!stderr.contains("digest mismatch"), "stderr:\n{stderr}");
+    }
+
     // ── The setup-status pipe ──────────────────────────────────────────────────
 
     #[tokio::test]
