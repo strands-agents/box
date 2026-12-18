@@ -366,6 +366,10 @@ pub(crate) struct Boundary {
     /// Where the box listens for the agent, and the agent's own port, one pair per
     /// `[[agent.ingress]]` entry.
     ingress: Vec<(std::net::SocketAddr, u16)>,
+
+    /// The agent's `loopback_ports`, which the start check holds against other programs.
+    #[cfg(target_os = "macos")]
+    loopback_ports: Vec<u16>,
 }
 
 /// Every absolute directory the operator's own `PATH` names.
@@ -428,6 +432,14 @@ impl Boundary {
         // Only the agent is reached from outside.
         let ingress: &[crate::record::config::ingress::Ingress] =
             if mediated { &spec.ingress } else { &[] };
+        // On Linux the agent's network namespace holds a loopback of its own, so its loopback ports
+        // need no grant. On macOS the agent shares the surrounding OS's loopback, so each one is a
+        // connect grant and a listen grant, which no relay reaches.
+        let loopback_ports: &[u16] = if mediated && cfg!(target_os = "macos") {
+            &spec.loopback_ports
+        } else {
+            &[]
+        };
         // A leaf resolves its shebang hops on the search path its own `PATH` holds.
         let interpreter_search_path: OsString = if mediated {
             declared_search_path.clone()
@@ -526,10 +538,11 @@ impl Boundary {
             // (filesystem, PID, user, IPC, seccomp) is unchanged, so the grant is network-only.
             EgressMode::Native => Network::AllowAll,
             EgressMode::Gateway => Network::Localhost {
-                connect: served_ports.clone(),
+                connect: served_ports.iter().chain(loopback_ports).copied().collect(),
                 listen: ingress
                     .iter()
                     .map(|ingress| ingress.workload_port)
+                    .chain(loopback_ports.iter().copied())
                     .collect(),
             },
         };
@@ -955,6 +968,8 @@ impl Boundary {
                 .iter()
                 .filter_map(|ingress| Some((ingress.listen_address()?, ingress.workload_port)))
                 .collect(),
+            #[cfg(target_os = "macos")]
+            loopback_ports: loopback_ports.to_vec(),
         })
     }
 
@@ -1046,6 +1061,12 @@ impl Boundary {
     /// Where the box listens for the agent, and the agent's own port, one pair per entry.
     pub(crate) fn ingress(&self) -> &[(std::net::SocketAddr, u16)] {
         &self.ingress
+    }
+
+    /// The loopback ports the agent binds and connects to itself, on the surrounding OS's loopback.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn loopback_ports(&self) -> &[u16] {
+        &self.loopback_ports
     }
 
     /// Every port the Linux relay must receive a descriptor for, in grant order.
@@ -2340,6 +2361,7 @@ mod tests {
                 network: None,
                 grammar: None,
                 ingress: Vec::new(),
+                loopback_ports: Vec::new(),
             }
         }
 
@@ -3539,6 +3561,51 @@ mod tests {
             "a leaf ignores an ingress in its spec"
         );
         assert!(listening(&tool).is_empty(), "a tool listens on nothing");
+    }
+
+    /// **The agent's `loopback_ports` are connect and listen grants on macOS, and no grant on
+    /// Linux**, whose network namespace already gives the agent a loopback of its own. A tool
+    /// ignores them, and no relay reaches them.
+    #[test]
+    fn loopback_ports_reach_the_agent_on_macos_and_no_tool() {
+        let fixture = Fixture::new();
+        let mut declared = fixture.spec();
+        declared.loopback_ports = vec![50123];
+        let ports = |boundary: &Boundary| {
+            let config = ContainmentConfig::from_json(&boundary.containment_config_text())
+                .expect("the translated config");
+            match config.network() {
+                Network::Localhost { connect, listen } => (connect.clone(), listen.clone()),
+                other => panic!("the boundary routes through the gateway: {other:?}"),
+            }
+        };
+
+        let agent = fixture.translate_with_reach(&declared, "[agent]", RuntimeReach::Agent);
+        let (connect, listen) = ports(&agent);
+        assert_eq!(
+            connect.contains(&50123),
+            cfg!(target_os = "macos"),
+            "connect: {connect:?}"
+        );
+        assert_eq!(
+            listen,
+            if cfg!(target_os = "macos") {
+                vec![50123]
+            } else {
+                Vec::new()
+            }
+        );
+        assert!(
+            agent.ingress().is_empty(),
+            "no relay reaches a loopback port"
+        );
+
+        let tool = fixture.translate_with_reach(&declared, "[tool.git]", RuntimeReach::Leaf);
+        let (connect, listen) = ports(&tool);
+        assert!(
+            !connect.contains(&50123) && listen.is_empty(),
+            "a tool gets no loopback port: {connect:?} {listen:?}"
+        );
     }
 
     /// **The alias directory's existence allow renders beneath the home deny and reaches no other

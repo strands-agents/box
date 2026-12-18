@@ -441,6 +441,11 @@ pub(crate) struct Contained {
     /// workload's lifetime.
     _ingress: Vec<ingress::Ingress>,
 
+    /// The box's hold on `[::1]` at each of the agent's `loopback_ports`, for exactly the workload's
+    /// lifetime.
+    #[cfg(target_os = "macos")]
+    _loopback: Vec<LoopbackHold>,
+
     /// This box's trusted half. It outlives the workload it decides for: dropping it unbinds the
     /// broker socket, joins the gateway's thread, withdraws the live record, and releases the box
     /// lock. [`Contained::wait`] also watches its broker, because a boundary that stopped serving
@@ -505,6 +510,8 @@ impl Contained {
             #[cfg(target_os = "linux")]
             _relays: Vec::new(),
             _ingress: Vec::new(),
+            #[cfg(target_os = "macos")]
+            _loopback: Vec::new(),
             hosted,
             diagnostics: None,
         })
@@ -527,6 +534,22 @@ impl Contained {
         #[cfg(target_os = "linux")]
         let (relay_box_side, relay_child_side) =
             crate::run::netns_relay::NetnsRelay::control_pair()?;
+
+        // Held before the spawn, so a loopback port that another program holds refuses the run
+        // before the agent starts.
+        #[cfg(target_os = "macos")]
+        let loopback = {
+            let mut held = Vec::with_capacity(boundary.loopback_ports().len());
+            for &port in boundary.loopback_ports() {
+                held.push(hold_a_loopback_port(port)?);
+                ::diagnostics::diag!(
+                    B0706,
+                    "[agent] the agent's own port {port} is on 127.0.0.1; box holds [::1]:{port} \
+                     until the run ends, and no relay reaches either"
+                );
+            }
+            held
+        };
 
         // Bound before the spawn, so a port that is in use refuses the run before the agent starts.
         let mut ingress = Vec::with_capacity(boundary.ingress().len());
@@ -717,6 +740,8 @@ impl Contained {
             #[cfg(target_os = "linux")]
             _relays: relays,
             _ingress: ingress,
+            #[cfg(target_os = "macos")]
+            _loopback: loopback,
             hosted,
             #[cfg(unix)]
             diagnostics,
@@ -1399,6 +1424,76 @@ fn refuse_a_held_workload_port(port: u16) -> Result<(), BoxError> {
     Ok(())
 }
 
+/// The box's own listener on `[::1]` at one of the agent's `loopback_ports`, which closes each
+/// caller at once and stops listening when dropped.
+///
+/// On macOS the agent's grant on `localhost:<port>` also reaches `[::1]:<port>`, and a fetch of
+/// `http://localhost:<port>/` tries `[::1]` first. While the box listens there, no other program
+/// can, so the agent's own server on `127.0.0.1` is the only listener the agent reaches.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) struct LoopbackHold {
+    accepting: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl Drop for LoopbackHold {
+    fn drop(&mut self) {
+        self.accepting.abort();
+    }
+}
+
+/// Refuse the run when another process listens on the agent's loopback `port` at `127.0.0.1` or
+/// `[::1]`, then listen on `[::1]:<port>` for the rest of the run.
+#[cfg(any(target_os = "macos", test))]
+fn hold_a_loopback_port(port: u16) -> Result<LoopbackHold, BoxError> {
+    let refuse = |reason: String| -> BoxError {
+        crate::error::SuperviseError::LoopbackPort { reason }.into()
+    };
+    let v6 = std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port));
+    for address in [
+        std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)),
+        v6,
+    ] {
+        if std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_millis(200))
+            .is_ok()
+        {
+            return Err(refuse(format!(
+                "the agent's own port {port} already has a listener at {address}; another \
+                 process holds it, so the agent would reach that process and not its own server"
+            )));
+        }
+    }
+    let listener = match std::net::TcpListener::bind(v6) {
+        Ok(listener) => listener,
+        // No `::1` on this host: no program can listen there either.
+        Err(error) if error.kind() == std::io::ErrorKind::AddrNotAvailable => {
+            return Ok(LoopbackHold {
+                accepting: tokio::spawn(async {}),
+            });
+        }
+        Err(error) => {
+            return Err(refuse(format!(
+                "holding {v6} for the agent's own port {port}: {error}; another process may \
+                 hold it"
+            )));
+        }
+    };
+    let listener = listener
+        .set_nonblocking(true)
+        .and_then(|()| tokio::net::TcpListener::from_std(listener))
+        .map_err(|error| refuse(format!("holding {v6} for the agent's own port: {error}")))?;
+    let accepting = tokio::spawn(async move {
+        loop {
+            match listener.accept().await {
+                // Closed at once: the caller reads end of file and sends nothing anywhere.
+                Ok((caller, _)) => drop(caller),
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+            }
+        }
+    });
+    Ok(LoopbackHold { accepting })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1414,6 +1509,80 @@ mod tests {
         assert_eq!(connection_limit_for(10_240), 1_280);
         assert_eq!(connection_limit_for(64), INGRESS_CONNECTION_FLOOR);
         assert_eq!(connection_limit_for(1_048_576), INGRESS_CONNECTION_CEILING);
+    }
+
+    /// A port free on both `127.0.0.1` and `[::1]`, or `None` when this host has no `::1`.
+    fn a_port_free_on_both_loopbacks() -> Option<u16> {
+        use std::net::{Ipv4Addr, Ipv6Addr, TcpListener};
+        if let Err(error) = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)) {
+            println!("skipping: this host has no IPv6 loopback: {error}");
+            return None;
+        }
+        (0..20).find_map(|_| {
+            let v4 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a free port");
+            let port = v4.local_addr().expect("its address").port();
+            TcpListener::bind((Ipv6Addr::LOCALHOST, port))
+                .is_ok()
+                .then_some(port)
+        })
+    }
+
+    /// **The box holds `[::1]` at the agent's loopback port, so no other program can listen there
+    /// while the run lasts**, and a caller there reads end of file at once. On macOS the agent's
+    /// `localhost:<port>` grant also reaches `[::1]:<port>`, where Bun's fetch of
+    /// `http://localhost:<port>/` goes first. Dropping the hold, as the run's end does, frees it.
+    #[tokio::test]
+    async fn a_loopback_port_is_held_on_ipv6_until_the_hold_drops() {
+        use std::io::Read as _;
+        let Some(port) = a_port_free_on_both_loopbacks() else {
+            return;
+        };
+        let v6 = std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port));
+        let hold = hold_a_loopback_port(port).expect("a free port is held");
+
+        let impostor = std::net::TcpListener::bind(v6).map(|_| ());
+        assert_eq!(
+            impostor.map_err(|error| error.kind()),
+            Err(std::io::ErrorKind::AddrInUse),
+            "another program listens on {v6} beside the box's hold"
+        );
+        let mut caller = std::net::TcpStream::connect(v6).expect("the hold accepts a caller");
+        caller
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("a read timeout");
+        let mut byte = [0_u8; 1];
+        let read = tokio::task::spawn_blocking(move || caller.read(&mut byte))
+            .await
+            .expect("the read ends");
+        assert_eq!(read.expect("the hold closes the caller"), 0);
+
+        drop(hold);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        std::net::TcpListener::bind(v6).expect("the run's end frees the port");
+    }
+
+    /// **The start check refuses a loopback port that another program listens on, at `127.0.0.1`
+    /// and at `[::1]`**, and names the address.
+    #[tokio::test]
+    async fn a_loopback_port_held_on_either_family_refuses_the_start() {
+        let Some(port) = a_port_free_on_both_loopbacks() else {
+            return;
+        };
+        for address in [
+            std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)),
+            std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)),
+        ] {
+            let held = std::net::TcpListener::bind(address).expect("the other program listens");
+            let refusal = hold_a_loopback_port(port)
+                .err()
+                .unwrap_or_else(|| panic!("a listener at {address} must refuse the start"))
+                .to_string();
+            assert!(
+                refusal.contains(&format!("already has a listener at {address}")),
+                "{refusal}"
+            );
+            drop(held);
+        }
     }
 
     /// **A leaf setup failure carries the trampoline's message**, which names the binary and the

@@ -1449,6 +1449,7 @@ mod tests {
                 network: None,
                 grammar: None,
                 ingress: Vec::new(),
+                loopback_ports: Vec::new(),
             }),
             tool: Default::default(),
             egress: Default::default(),
@@ -2647,6 +2648,7 @@ when temporal {
             network: None,
             grammar: None,
             ingress: Vec::new(),
+            loopback_ports: Vec::new(),
         };
         let mut record = record(&root);
         record.tool.insert("t".to_string(), tool(vendor.clone()));
@@ -2733,6 +2735,7 @@ when temporal {
                 network: None,
                 grammar: None,
                 ingress: Vec::new(),
+                loopback_ports: Vec::new(),
             },
         );
 
@@ -3680,6 +3683,7 @@ while :; do :; done"#
             network: None,
             grammar: None,
             ingress: Vec::new(),
+            loopback_ports: Vec::new(),
         };
         let agent = spec(&["/bin/sh"]);
         Record {
@@ -4382,6 +4386,7 @@ while :; do :; done"#
             network: None,
             grammar: None,
             ingress: Vec::new(),
+            loopback_ports: Vec::new(),
         };
         tool.filesystem.read = vec![root_path.join("vendor")];
 

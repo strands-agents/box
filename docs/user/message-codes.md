@@ -219,6 +219,8 @@ is what you intended.
 | `B0702` | warning | Accepting a caller on a host listener failed, and the relay retries. | Read the reason in the text. See [`[[agent.ingress]]`](config.md#agentingress). |
 | `B0703` | warning | The agent's port did not answer a relayed caller. | Make the agent listen on its `workload_port` on `127.0.0.1` or `0.0.0.0`. See [`[[agent.ingress]]`](config.md#agentingress). |
 | `B0704` | error | An ingress listener could not be bound or relayed, so the box did not start or stopped. | Free the host address, or stop the process that already listens on the agent's port. See [`[[agent.ingress]]`](config.md#agentingress). |
+| `B0705` | error | Another program holds one of the agent's loopback ports, or the box could not hold it, so the box did not start. | Stop the process that listens on the port, or name another port. See [`loopback_ports`](config.md#loopback_ports). |
+| `B0706` | note | The agent's own server listens on a loopback port that the box holds for it, and no relay reaches the port. | No action. See [`loopback_ports`](config.md#loopback_ports). |
 
 <a id="b08"></a>
 

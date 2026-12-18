@@ -1313,6 +1313,7 @@ mod linked_command_mutation_tests {
                     network: None,
                     grammar: None,
                     ingress: Vec::new(),
+                    loopback_ports: Vec::new(),
                 },
             )]),
             egress: Default::default(),
