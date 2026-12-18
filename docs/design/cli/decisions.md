@@ -1686,10 +1686,11 @@ with an extra command, and again after each Kiro CLI update, or the box runs an 
 in a folder that `box` keeps: about 230 MB for each Kiro version, and the same files that the grant
 reads. Running `kiro-cli` on the host to fill the folder: `box` would run the agent outside the box.
 
-The pack also denies the sign-in files. Box cannot refuse a file that is absent when the run
-starts, so a deny of one inside a grant of the same process stops the run rather than being
-dropped. A runtime folder set to Kiro CLI's whole data folder, or a folder above it, is therefore
-refused unless every sign-in file is there to deny.
+The pack also denies the sign-in files, as optional entries. Box cannot refuse a file that is
+absent when the run starts, and SQLite removes and makes again its `-wal` and `-shm` files, which
+a running deny does not follow. So an optional deny inside a grant of the same process stops the
+run, and a runtime folder set to Kiro CLI's whole data folder, or a folder above it, is refused
+whether or not the sign-in files are there.
 
 **Cost.** The box reads each runtime version that the host keeps. A folder that holds only an older
 version still sends Kiro CLI to unpack into storage, where the box cannot run it, so the run fails

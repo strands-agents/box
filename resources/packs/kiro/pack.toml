@@ -298,8 +298,8 @@ read = [
 ]
 exec = ["${{ inputs.kiro.path }}", "${{ inputs.kiro.runtime }}"]
 # Kiro CLI keeps its sign-in beside the runtime. The read grant is only the runtime, and these
-# refuse the sign-in if KIRO_RUNTIME_DIR or `kiro.runtime` names the folder that holds it. While a
-# file is absent, Box cannot refuse it, so such a runtime stops the run instead.
+# make a runtime that holds the sign-in stop the run: SQLite removes and makes again its -wal and
+# -shm files, which a running deny does not follow, so the sign-in is safe only outside the grant.
 deny = [
     { path = "${{ inputs.kiro.data }}/kiro-cli/data.sqlite3", optional = true, when = "linux" },
     { path = "${{ inputs.kiro.data }}/kiro-cli/data.sqlite3-wal", optional = true, when = "linux" },

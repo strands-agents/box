@@ -419,9 +419,9 @@ fn a_kiro_box_follows_xdg_data_home_for_the_runtime_and_the_sign_in() {
 }
 
 /// **A `kiro.runtime` that holds Kiro CLI's sign-in folder is refused; a runtime beside it is
-/// not**: Box Core refuses only a path that exists, so a deny of a sign-in file made during the
-/// run would hold nothing. Kiro CLI's own `runtime` folder and a folder elsewhere still load, with
-/// no sign-in on the host yet.
+/// not**: SQLite removes and makes again `data.sqlite3-wal` and `-shm`, and a file made again
+/// during the run escapes a running deny, so the sign-in is safe only outside the grant, even with
+/// every sign-in file there. Kiro CLI's own `runtime` folder and a folder elsewhere still load.
 #[test]
 fn a_kiro_runtime_that_holds_kiro_clis_sign_in_folder_is_refused_and_one_beside_it_is_not() {
     let host = FakeHost::new();
@@ -429,6 +429,9 @@ fn a_kiro_runtime_that_holds_kiro_clis_sign_in_folder_is_refused_and_one_beside_
     let elsewhere = host.home().join("kiro-runtime");
     for folder in [data.join("runtime"), elsewhere.clone()] {
         std::fs::create_dir_all(folder).expect("a runtime folder");
+    }
+    for file in ["data.sqlite3", "data.sqlite3-wal", "data.sqlite3-shm"] {
+        std::fs::write(data.join(file), "sign-in").expect("a sign-in file");
     }
     for broad in [data.clone(), host.home().join(".local/share"), host.home()] {
         let refusal = format!(
@@ -441,7 +444,7 @@ fn a_kiro_runtime_that_holds_kiro_clis_sign_in_folder_is_refused_and_one_beside_
         );
         for part in [
             data.join("data.sqlite3").display().to_string(),
-            "is optional and not there".to_string(),
+            "is optional, so it can be absent or made again".to_string(),
             broad.display().to_string(),
         ] {
             assert!(refusal.contains(&part), "{part}: {refusal}");

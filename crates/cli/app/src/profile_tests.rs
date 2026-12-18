@@ -1242,34 +1242,49 @@ fn an_entry_cannot_be_both_optional_and_missing() {
     );
 }
 
-/// **An optional deny inside a grant refuses the run when its path is absent**: Box Core refuses
-/// only a path that exists, so dropping the deny would leave a file made there during the run
-/// reachable through the grant. A `deny_write` only meets a write grant, a `metadata` grant reads
-/// no file, and with no grant around it the absent deny is still dropped.
+/// **On Linux, an optional deny inside a grant refuses the run, present or absent**: Box Core on
+/// Linux denies only the file at the path when the box starts, and an optional path can be absent
+/// and so made again during the run. A `deny_write` only meets a write grant, a `metadata` grant
+/// reads no file, a deny with no grant around it loads, and macOS, which denies by path, loads.
 #[test]
-fn an_absent_optional_deny_inside_a_grant_refuses_the_run_and_one_outside_is_dropped() {
+fn an_optional_deny_inside_a_grant_refuses_a_linux_run_present_or_absent_and_one_outside_loads() {
     let dir = tempfile::tempdir().expect("a folder");
     let folder = dir.path().display();
     let absent = format!("{folder}/secret");
+    let present = format!("{folder}/present");
+    std::fs::write(&present, "x").expect("a file");
     let agent = |filesystem: &str| {
         format!("[agent]\ncommand = [\"/bin/x\"]\n[agent.filesystem]\n{filesystem}")
     };
-    for (lists, reach) in [
-        ("read", "deny"),
-        ("exec", "deny"),
-        ("write", "deny"),
-        ("write", "deny_write"),
+    let scene = Scene::new();
+    let on = |os: &'static str, text: &str| {
+        scene.resolve_with(
+            &profile(text),
+            &Context {
+                workspace: scene.workspace(),
+                os,
+            },
+        )
+    };
+    for (lists, reach, denied) in [
+        ("read", "deny", &absent),
+        ("read", "deny", &present),
+        ("exec", "deny", &absent),
+        ("write", "deny", &absent),
+        ("write", "deny_write", &absent),
     ] {
-        let reason = Scene::new().refusal(&agent(&format!(
-            "{lists} = [\"{folder}\"]\n{reach} = [{{ path = \"{absent}\", optional = true }}]"
-        )));
+        let text = agent(&format!(
+            "{lists} = [\"{folder}\"]\n{reach} = [{{ path = \"{denied}\", optional = true }}]"
+        ));
+        let reason = on("linux", &text).expect_err(&text).to_string();
+        assert!(!reason.contains("  "), "one space between words: {reason}");
         for part in [
-            absent.as_str(),
-            "is optional and not there",
-            "a file made there",
+            denied.as_str(),
+            "is optional, so it can be absent or made again",
         ] {
             assert!(reason.contains(part), "{lists}/{reach}: {part}: {reason}");
         }
+        on("macos", &text).unwrap_or_else(|error| panic!("macOS: {text}: {error:?}"));
     }
     for text in [
         agent(&format!(
@@ -1281,10 +1296,14 @@ fn an_absent_optional_deny_inside_a_grant_refuses_the_run_and_one_outside_is_dro
         agent(&format!(
             "deny = [{{ path = \"{absent}\", optional = true }}]"
         )),
+        agent(&format!(
+            "deny = [{{ path = \"{present}\", optional = true }}]"
+        )),
+        agent(&format!(
+            "read = [\"{folder}\"]\ndeny_write = [{{ path = \"{present}\", optional = true }}]"
+        )),
     ] {
-        Scene::new()
-            .resolve(&profile(&text))
-            .unwrap_or_else(|error| panic!("{text}: {error:?}"));
+        on("linux", &text).unwrap_or_else(|error| panic!("{text}: {error:?}"));
     }
 }
 

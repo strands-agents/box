@@ -259,6 +259,16 @@ box: error: the `exec` folder /Users/you holds the write grant /Users/you/src/my
 Give the runtime a folder of its own, such as Kiro CLI's own `~/.local/share/kiro-cli/runtime` on
 Linux or `~/.kiro-runtime` on macOS.
 
+### The runtime folder holds Kiro CLI's sign-in
+
+```text
+box: error: ... `agent.filesystem.deny[0]` = "/home/you/.local/share/kiro-cli/data.sqlite3" is optional, so it can be absent or made again during the run, which a deny does not follow, and `agent.filesystem.read[1]` = "/home/you/.local/share/kiro-cli" holds it; ...
+```
+
+On Linux, `KIRO_RUNTIME_DIR` or `kiro.runtime` names Kiro CLI's data folder, or a folder above it
+such as your home folder, so the box would reach the sign-in on your machine. Unset
+`KIRO_RUNTIME_DIR` to use Kiro CLI's own `runtime` folder inside it, or name a folder elsewhere.
+
 ### Kiro CLI crashes with `Attempted to create a NULL object`
 
 ```text

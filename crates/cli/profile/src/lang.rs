@@ -4264,9 +4264,9 @@ struct Resolver<'a, S> {
     list: Option<(String, String)>,
     /// Each read, write, or exec entry the walk kept: its process, list, key, and path.
     grants: Vec<(String, String, String, PathBuf)>,
-    /// Each optional `deny` or `deny_write` entry dropped because its path is absent: its process,
-    /// list, key, and path.
-    absent_denies: Vec<(String, String, String, PathBuf)>,
+    /// Each optional `deny` or `deny_write` entry whose `when` holds: its process, list, key, and
+    /// path.
+    optional_denies: Vec<(String, String, String, PathBuf)>,
 }
 
 /// The character that stands for a pack's literal `*` in a path until it is matched.
@@ -4391,7 +4391,7 @@ pub(crate) fn expand(
         entries: Vec::new(),
         list: None,
         grants: Vec::new(),
-        absent_denies: Vec::new(),
+        optional_denies: Vec::new(),
     };
     let mut table = resolver.fill(table).map_err(|reason| Unresolved {
         reason,
@@ -4748,7 +4748,7 @@ impl<S: Sources> Resolver<'_, S> {
             unreachable!("a table stays a table");
         };
         self.refuse_under_grants(&table)?;
-        self.refuse_absent_denies_under_grants()?;
+        self.refuse_optional_denies_under_grants()?;
         self.refuse_planted_links(&table)?;
         self.refuse_node_agent(&table)?;
         Ok(table)
@@ -4768,11 +4768,14 @@ impl<S: Sources> Resolver<'_, S> {
         }
     }
 
-    /// Refuse an optional `deny` or `deny_write` path that is absent at the start and lies inside
-    /// a grant of the same process, because Box Core refuses only a path that exists, so a file
-    /// made there during the run would be reachable.
-    fn refuse_absent_denies_under_grants(&self) -> Result<(), String> {
-        for (process, list, at, path) in &self.absent_denies {
+    /// Refuse, on Linux, an optional `deny` or `deny_write` path inside a grant of the same
+    /// process, because Box Core there denies only the file at the path when the box starts, and an
+    /// optional path is one that can be absent and so made again during the run.
+    fn refuse_optional_denies_under_grants(&self) -> Result<(), String> {
+        if self.inputs.os != "linux" {
+            return Ok(());
+        }
+        for (process, list, at, path) in &self.optional_denies {
             let reached = |grant_list: &str| match list.as_str() {
                 "deny_write" => matches!(grant_list, "write" | "write_file"),
                 _ => !matches!(grant_list, "list" | "metadata"),
@@ -4788,7 +4791,9 @@ impl<S: Sources> Resolver<'_, S> {
                 });
             if let Some((_, _, grant_at, grant)) = covering {
                 return Err(format!(
-                    "`{at}` = {} is optional and not there, so Box cannot refuse it, but                      `{grant_at}` = {} holds it, and a file made there during the run would be                      reachable; name a folder for `{grant_at}` that does not hold it",
+                    "`{at}` = {} is optional, so it can be absent or made again during the run, \
+                     which a deny does not follow, and `{grant_at}` = {} holds it; name a folder \
+                     for `{grant_at}` that does not hold it",
                     path.display(),
                     grant.display()
                 ));
@@ -6284,17 +6289,18 @@ impl<S: Sources> Resolver<'_, S> {
             ));
         }
         let Some(tool) = tool else {
+            if optional
+                && let Some((process, list)) = &self.list
+                && DENY_LISTS.contains(&list.as_str())
+            {
+                self.optional_denies.push((
+                    process.clone(),
+                    list.clone(),
+                    at.to_string(),
+                    expanded.clone(),
+                ));
+            }
             if optional && std::fs::metadata(&expanded).is_err() {
-                if let Some((process, list)) = &self.list
-                    && DENY_LISTS.contains(&list.as_str())
-                {
-                    self.absent_denies.push((
-                        process.clone(),
-                        list.clone(),
-                        at.to_string(),
-                        expanded.clone(),
-                    ));
-                }
                 return Ok(Vec::new());
             }
             self.record_grant(at, &expanded);

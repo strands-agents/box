@@ -226,7 +226,7 @@ read_file = [
 | Key | What it does |
 | --- | --- |
 | `path` | Required. A [path](#paths). |
-| `optional` | `true` drops the entry when the path does not exist, or is a link to something that does not exist. Without it, a missing path stops the run. A `deny` or `deny_write` entry can be `optional` too, and then it refuses nothing when the run starts without the path, even if the path appears later. If a read, write, or exec grant of the same process holds that absent path, the run stops instead, because a file made there during the run would be reachable. |
+| `optional` | `true` drops the entry when the path does not exist, or is a link to something that does not exist. Without it, a missing path stops the run. A `deny` or `deny_write` entry can be `optional` too, and then it refuses nothing when the run starts without the path, even if the path appears later. On Linux, a run stops when a read, write, or exec grant of the same process holds an optional `deny` path, or a write grant holds an optional `deny_write` path, whether the path exists or not. Box Core on Linux denies only the file at the path when the box starts, and an optional path is one that can be absent, and so made again during the run. |
 | `missing` | Text that the run's refusal adds when the path does not exist, such as how to create it. The refusal names the path first. `box profile create` still saves the profile and lists the text as a step before running. In a tool table, the run stops instead of dropping the entry. Not with `optional`. |
 | `when` | A condition that keeps the entry. See [`when`](#when). |
 
