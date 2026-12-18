@@ -368,6 +368,40 @@ mod tests {
         assert_eq!(set, [("X-Echo", "[REDACTED]")]);
     }
 
+    /// A `QueryParam` secret echoed back percent-encoded in a URL is redacted from both a header
+    /// and the body, while a literal echo of the same query-param secret still matches.
+    #[test]
+    fn scan_redacts_a_percent_encoded_query_param_secret() {
+        let inject = InjectMode::query_param("api_key").unwrap();
+        let secret = secret("q+secret/with=chars");
+        let encoded = "q%2Bsecret%2Fwith%3Dchars";
+        let headers = vec![(
+            "Location".to_string(),
+            format!("https://api.example.com/cb?api_key={encoded}"),
+        )];
+        let body = format!("{{\"url\":\"https://api.example.com/cb?api_key={encoded}\"}}");
+        let redactions = Redactions::scan(&inbound(&headers, body.as_bytes()), &secret, &inject)
+            .expect("the encoded secret leaked");
+        let set: Vec<(&str, &str)> = redactions.set_headers().collect();
+        assert_eq!(
+            set,
+            [("Location", "https://api.example.com/cb?api_key=[REDACTED]")]
+        );
+        let scrubbed = String::from_utf8(redactions.body().unwrap().to_vec()).unwrap();
+        assert_eq!(
+            scrubbed,
+            "{\"url\":\"https://api.example.com/cb?api_key=[REDACTED]\"}"
+        );
+
+        let literal =
+            Redactions::scan(&inbound(&[], b"echo q+secret/with=chars"), &secret, &inject)
+                .expect("the literal secret leaked");
+        assert_eq!(
+            String::from_utf8(literal.body().unwrap().to_vec()).unwrap(),
+            "echo [REDACTED]"
+        );
+    }
+
     #[test]
     fn scan_returns_none_when_nothing_leaked() {
         assert!(
