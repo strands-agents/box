@@ -721,8 +721,9 @@ async fn connect(socket: &Path) -> io::Result<UnixStream> {
 
 /// The frames that submit `command` to one Shell Program, started in `directory`.
 ///
-/// Stdin follows them in [`forward`]: each `Input` and then `InputEof`, or `InputEof` alone when
-/// the alias forwards no input.
+/// When the alias forwards stdin, each `Input` and then `InputEof` follow `Run` in [`forward`].
+/// When stdin is absent, `InputEof` precedes `Run` so the broker closes stdin before starting the
+/// command.
 fn submission(command: Command, directory: String) -> [Body; 2] {
     [
         Body::Open {
@@ -745,18 +746,24 @@ async fn forward(
     input: Option<Input>,
 ) -> io::Result<Outcome> {
     let mut stream = connect(socket).await?;
-    for body in submission(command, directory) {
-        write_alias_frame(&mut stream, body).await?;
+    let [open, run] = submission(command, directory);
+    write_alias_frame(&mut stream, open).await?;
+    if input.is_none() {
+        // Without the EOF, a command that reads stdin waits for its deadline. Sending it before
+        // `Run` closes the Program's stdin before the Shell starts, so a host binary receives
+        // `/dev/null` instead of racing `InputEof` and getting an empty pipe.
+        write_alias_frame(&mut stream, Body::InputEof).await?;
     }
+    write_alias_frame(&mut stream, run).await?;
     let (mut stream, mut writer) = stream.into_split();
     let refused: Refusal = input
         .as_ref()
         .map(|input| std::sync::Arc::clone(&input.refused))
         .unwrap_or_default();
-    match input {
-        // Without the EOF, a command that reads stdin waits for its deadline: a harness invoking
-        // `zsh -c` often gives the command nothing on stdin.
-        None => write_alias_frame(&mut writer, Body::InputEof).await?,
+    // Keep the write half alive when no stdin pump runs; dropping it shuts the socket down and
+    // causes the broker to reap the running Program.
+    let _writer = match input {
+        None => Some(writer),
         Some(Input { events, refused }) => {
             tokio::spawn(async move {
                 if let Err(error) = pump_input(&mut writer, events).await {
@@ -771,8 +778,9 @@ async fn forward(
                 // running Program, so it lives until the process exits.
                 std::future::pending::<()>().await;
             });
+            None
         }
-    }
+    };
     let refusal = || refused.lock().ok().and_then(|reason| reason.clone());
 
     // Relayed as it arrives rather than accumulated, so a long-running command is observable
@@ -1796,11 +1804,12 @@ mod tests {
         });
     }
 
-    /// An alias with no stdin to forward sends end-of-file right after the run: a Shell alias whose
-    /// stdin is absent, and every Python alias.
+    /// An alias with no stdin to forward sends end-of-file before the run so the broker closes
+    /// stdin before starting the command: a Shell alias whose stdin is absent, and every Python
+    /// alias.
     #[cfg(unix)]
     #[test]
-    fn a_shell_alias_with_no_stdin_sends_end_of_file_after_the_call() {
+    fn a_shell_alias_with_no_stdin_sends_end_of_file_before_the_call() {
         for command in [
             text("true"),
             Command::Words {
@@ -1813,11 +1822,11 @@ mod tests {
                 let socket = directory.path().join("box.sock");
                 let listener = tokio::net::UnixListener::bind(&socket).unwrap();
                 let broker = tokio::spawn(fake_broker(listener, 3, |kinds| {
-                    kinds.last() == Some(&"eof")
+                    kinds.last() == Some(&"run")
                 }));
                 let outcome = forward(&socket, command, workspace(), None).await.unwrap();
                 assert!(matches!(outcome, Outcome::Status(3)));
-                assert_eq!(broker.await.unwrap().kinds, ["open", "run", "eof"]);
+                assert_eq!(broker.await.unwrap().kinds, ["open", "eof", "run"]);
             });
         }
     }
