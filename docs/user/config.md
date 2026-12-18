@@ -534,8 +534,10 @@ server start with the open-file limit the box started with.
 The program is a full path or a bare name. A bare name uses `env.PATH` when set.
 Otherwise, Box uses the operator's `PATH`, or `/usr/bin:/bin` if it is absent. In the Shell, the last
 part of a `[tool]`'s program is the name that runs it, before the operator's `PATH`, and `run` prints
-``strands-box: note[B0208]: [tool.git]: a bare `git` in the Shell runs <file>`` for each. See
-[`PATH` in the Shell reference](shell.md#path). A relative path with more than one
+``strands-box: note[B0208]: [tool.git]: a bare `git` in the Shell runs <file>`` for each. A name the
+Shell implements, such as `stat`, stays the Shell's own, and `run` prints
+``strands-box: note[B0208]: [tool.stat]: not used for a bare `stat`, because the Shell implements it; name the program by its path to run the tool``.
+See [`PATH` in the Shell reference](shell.md#path). A relative path with more than one
 component is refused: ``` `command` element 0 "<program>" is a relative path; write an absolute
 path, or a bare name that `env.PATH` resolves```. Scripts on Linux require
 [interpreter grants](#script-commands-on-linux). The example's `command` runs

@@ -423,7 +423,7 @@ pub(super) async fn open(
         drop(tx);
         let fd = proc.alloc_fd(FdKind::ChannelReader {
             rx,
-            buf: Vec::new(),
+            buf: bytes::Bytes::new(),
         })?;
         return Ok((fd, None));
     }
