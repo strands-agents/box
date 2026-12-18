@@ -191,6 +191,12 @@ previously loaded and registered a binding nothing dispatched, so the request we
 with no credential. One refused route aborts the whole open, so the vault never comes up with
 the other routes bound and this one silently missing.
 
+A signed AWS route whose destination is a wildcard opens with a warning, because it signs for
+every AWS host under it. At request time it refuses to sign for an API Gateway host, or a us-east-1
+EC2 name, that it matches only by the wildcard: anyone can create one, and it delivers the signing
+headers to a server its owner picks. A route that names such a host exactly signs for it. `attach_for` and
+`attach_with_redactor` both make the check.
+
 An OAuth2 *config block* is refused a step earlier: no `RouteSpec` constructor accepts one, so
 it cannot be expressed here at all. The `oauth2://` locator refusal at `open` covers what a
 constructor cannot see, because `open` is the one seam every route passes whatever built it.

@@ -289,6 +289,16 @@ impl Vault {
             match route.kind() {
                 // A signed route carries a config block resolved at use, not a secret held here.
                 RouteKind::SignedAws { config, scope } => {
+                    if !route.destination().names_one_host() {
+                        vault.warn_at_open(&format!(
+                            "{} signs AWS requests for every host under it. Box refuses to sign \
+                             for an API Gateway or EC2 host it does not name, but each other AWS host \
+                             under it receives the signing headers, session token included. Name \
+                             each host to sign for, and let policy name the hosts the workload may \
+                             reach.",
+                            route.destination_display()
+                        ));
+                    }
                     vault
                         .signed_aws
                         .push((route.destination().clone(), (config.clone(), scope.clone())));
@@ -610,7 +620,12 @@ impl Vault {
     ) -> Result<Option<(Attachment, Option<ResponseRedactor>)>> {
         // A signed AWS binding first: it is signed in-boundary and never phantom-swapped, because
         // nothing was minted to match.
-        if let Some((config, scope)) = Self::first_match(&self.signed_aws, &req.destination) {
+        if let Some((pattern, (config, scope))) = self
+            .signed_aws
+            .iter()
+            .find(|(pattern, _)| pattern.matches(&req.destination))
+        {
+            Self::refuse_customer_created_host(pattern, req.destination.host)?;
             let (attachment, signed) = self.sign_aws(config, scope.as_ref(), &req, paired)?;
             // A fixed secret bound to this destination can still be echoed back, so its scrubber
             // runs after the one for the signing credentials.
@@ -689,6 +704,21 @@ impl Vault {
                 path = dest.path,
             ))),
         }
+    }
+
+    /// Refuse to sign for a host anyone can create when a wildcard matched it rather than named it.
+    fn refuse_customer_created_host(pattern: &DestinationPattern, host: &str) -> Result<()> {
+        // Such a host, an API Gateway endpoint or a us-east-1 EC2 name, delivers the request's
+        // headers to a server its owner picks, which can sit outside AWS.
+        if pattern.names_one_host() || !crate::legs::is_customer_created_host(host) {
+            return Ok(());
+        }
+        Err(CredentialError::Credential(format!(
+            "refusing to sign for {host:?}: anyone can create a host like it, such as an API \
+             Gateway or EC2 host, and {pattern} matches it only by wildcard. To sign for it, replace \
+             the wildcard with the exact hosts to sign for, including this one.",
+            pattern = pattern.as_written(),
+        )))
     }
 
     /// The first binding in `table` whose pattern matches `dest`.

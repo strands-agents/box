@@ -2658,3 +2658,71 @@ fn plain_secret_only_to_reserved_name() {
     );
     assert!(backend.requests().is_empty());
 }
+
+// ============================================================================================
+// NEGATIVE: a wildcard signed route sends nothing to a host anyone can create
+// ============================================================================================
+
+/// Open a vault with one signed route over `pattern`, and the capability set that serves it.
+fn signed_controls(pattern: &str) -> CapabilitySet {
+    let aws_auth = Locator::structured(
+        [("source".to_string(), "aws".to_string())]
+            .into_iter()
+            .collect(),
+    )
+    .unwrap();
+    let pattern = DestinationPattern::parse(pattern).unwrap();
+    let store = Arc::new(
+        Vault::open(
+            VaultConfig::new(Backend::local(), "t")
+                .route(RouteSpec::signed_aws(pattern.clone(), aws_auth)),
+        )
+        .unwrap()
+        .into_vault(),
+    );
+    CapabilitySet::new(vec![CredentialCapability::new(pattern, store)])
+}
+
+/// Under `*.amazonaws.com`, a request to an API Gateway host or a us-east-1 EC2 name, which serves
+/// a certificate the gateway trusts, is refused and never reaches it. A route that names the host
+/// signs for it, so the refusal is the wildcard's.
+#[test]
+fn a_wildcard_signed_route_sends_nothing_to_a_host_anyone_can_create() {
+    let _env = harness::AwsEnvGuard::set(
+        ECHO_KEY_ID,
+        "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+        Some(ECHO_TOKEN),
+    );
+    for host in [
+        "abc123.execute-api.us-west-2.amazonaws.com",
+        "ec2-203-0-113-7.compute-1.amazonaws.com",
+    ] {
+        let upstream = TlsUpstream::start(host);
+        let port = upstream.port();
+
+        let controls = signed_controls(&format!("*.amazonaws.com:{port}"));
+        let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+        let mut client = WorkloadClient::connect_to_ip(proxy_port(&handle), host, port);
+        client.send_request("GET", "/", &[], b"");
+        let response = client.read_response();
+        assert!(
+            response.starts_with("HTTP/1.1 403") && response.contains("blocked by egress control"),
+            "{host}: {response}"
+        );
+        assert_eq!(upstream.request_count(), 0, "{host} received the request");
+
+        let controls = signed_controls(&format!("{host}:{port}"));
+        let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+        let mut client = WorkloadClient::connect_to_ip(proxy_port(&handle), host, port);
+        client.send_request("GET", "/", &[], b"");
+        let response = client.read_response();
+        assert!(response.starts_with("HTTP/1.1 200"), "{host}: {response}");
+        let seen = upstream.last_request();
+        assert_eq!(
+            seen.header("x-amz-security-token").as_deref(),
+            Some(ECHO_TOKEN),
+            "a named {host} receives the signed request"
+        );
+        assert!(seen.header("authorization").is_some(), "{host}");
+    }
+}
