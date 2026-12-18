@@ -1,0 +1,9 @@
+permit (principal, action == Box::Action::"net:connect", resource)
+when { context.input.host == "model.example.invalid" && context.input.port == 443 };
+
+permit (principal, action == Box::Action::"http:request", resource)
+when {
+    context.input.host == "model.example.invalid" &&
+    context.input.method == "POST" &&
+    context.input.path == "/model/demo/converse"
+};
