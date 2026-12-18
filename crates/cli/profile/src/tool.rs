@@ -1004,8 +1004,8 @@ pub(crate) fn compose(resolved: &mut Resolved, tools: &mut Tools, workspace: &Pa
             Path::new("/"),
             &|file: &str| crate::host::resolved(Path::new(file)),
         );
-        found.read = kept.clone();
-        process.filesystem.read = kept.iter().map(|path| path.display().to_string()).collect();
+        found.read = kept;
+        process.filesystem.read = folders;
         if access.writes() && !process.filesystem.write.contains(&workspace) {
             process.filesystem.write.insert(0, workspace.clone());
         }

@@ -611,7 +611,17 @@ impl Vault {
         // A signed AWS binding first: it is signed in-boundary and never phantom-swapped, because
         // nothing was minted to match.
         if let Some((config, scope)) = Self::first_match(&self.signed_aws, &req.destination) {
-            return Ok(Some((self.sign_aws(config, scope.as_ref(), &req)?, None)));
+            let (attachment, signed) = self.sign_aws(config, scope.as_ref(), &req, paired)?;
+            // A fixed secret bound to this destination can still be echoed back, so its scrubber
+            // runs after the one for the signing credentials.
+            let redactor = match (
+                signed,
+                paired.then(|| self.response_redactor(req.destination)),
+            ) {
+                (Some(signed), Some(Some(fixed))) => Some(signed.followed_by(fixed)),
+                (signed, _) => signed,
+            };
+            return Ok(Some((attachment, redactor)));
         }
         // A re-route composes two edits on one destination (one credential authority, so one control):
         // a strip-phantom binding removes the workload's placeholder, and a box-owned binding attaches
@@ -1076,6 +1086,68 @@ mod tests {
             opened.phantoms().is_empty(),
             "a signed route mints no phantom"
         );
+    }
+
+    /// An AWS provider that returns one fixed session credential.
+    #[derive(Debug)]
+    struct SessionAwsProvider;
+
+    impl AwsCredentialProvider for SessionAwsProvider {
+        fn provide(&self, _profile: Option<&str>) -> Result<crate::AwsSessionCredentials> {
+            Ok(crate::AwsSessionCredentials {
+                access_key_id: "ASIASESSIONTEST".to_string(),
+                secret_access_key: "session-secret-test".to_string(),
+                session_token: Some("session-token-test".to_string()),
+                region: None,
+            })
+        }
+    }
+
+    /// A signed route takes precedence over a fixed secret bound to the same destination, and the
+    /// response is still scanned for both: the credentials it was signed with, then the fixed secret.
+    #[test]
+    fn a_signed_route_scrubber_also_scans_a_fixed_secret_on_its_destination() {
+        let host = "s3.us-west-2.amazonaws.com";
+        let vault = Vault::open_with_aws_provider(
+            VaultConfig::new(
+                backend_with(Box::new(FixedSource("fixed-secret-test"))),
+                "t",
+            )
+            .route(RouteSpec::signed_aws(
+                DestinationPattern::parse(host).unwrap(),
+                aws_config("prod"),
+            ))
+            .route(opaque_route(host)),
+            Arc::new(SessionAwsProvider),
+        )
+        .expect("both routes open")
+        .into_vault();
+
+        let (attachment, redactor) = vault
+            .attach_with_redactor(Outbound {
+                destination: dest(host, 443, "/"),
+                method: "GET",
+                url: "https://s3.us-west-2.amazonaws.com/",
+                query: "",
+                headers: &[],
+                body: b"",
+            })
+            .expect("the signed route attaches")
+            .expect("the destination is bound");
+        assert!(
+            attachment
+                .set_headers()
+                .any(|(name, _)| name.eq_ignore_ascii_case("x-amz-security-token")),
+            "the signed route, not the fixed secret, attaches"
+        );
+
+        let mut redactor = redactor
+            .expect("a signed attachment carries a scrubber")
+            .for_status(200)
+            .expect("the text forms are scanned in a success response");
+        let mut body = redactor.push(b"session-token-test fixed-secret-test ok");
+        body.extend(redactor.finish());
+        assert_eq!(body, b"[REDACTED] [REDACTED] ok");
     }
 
     // --- audit ---------------------------------------------------------------

@@ -35,6 +35,8 @@ The table's name, `fetch` or `github`, is the server name. Policy reads it as
 The stdio broker accepts MCP `2026-07-28` and the legacy versions `2024-11-05`,
 `2025-03-26`, `2025-06-18`, and `2025-11-25`. No configuration change is needed.
 Server frames with duplicate JSON object keys are refused for both protocol paths.
+Box also refuses a frame from a client to a stdio server when the frame holds a carriage return
+before its line end. A frame can end in a line feed, or in a carriage return and a line feed.
 
 A modern client sends its protocol version and capabilities with each request. It can list
 tools without an initialization handshake or a discovery request. A legacy client must complete
@@ -167,6 +169,10 @@ server:
 The same rule applies when executable paths have the same filename. Two installations can share
 `bin/npx` when their arguments distinguish them. Different executable paths alone do not distinguish
 the commands the harness sends.
+
+The Playwright entry shows how the commands match. To load a page, its browser also needs the box's
+proxy URL from the server: see
+[clients that ignore the proxy credentials](egress.md#clients-that-ignore-the-proxy-credentials).
 
 If no declared command matches, the alias runs the next ordinary program on the agent's `PATH`.
 When `PATH` is absent or empty, the alias searches `/usr/bin:/bin` instead of the working directory.
@@ -464,6 +470,7 @@ stops the whole run, and the error names the server.
 | `modern MCP requests require ...` | The client omitted required protocol metadata. Update the client to one that sends the fields on every request. |
 | `Unsupported MCP protocol version` | The request names a modern version Box does not support. The error lists the supported version. |
 | `modern MCP requests cannot use a legacy handshake connection` | The client mixed the modern request protocol with a legacy handshake. Start a new connection using one protocol era. |
+| `an MCP frame with a carriage return or a line feed before its line end is refused` | A client sent a stdio server a frame that holds a carriage return before its line end. The client gets the JSON-RPC error `-32600`, and the frame does not reach the server. Send each message as one line that ends in a line feed, or in a carriage return and a line feed. |
 | `MCP input answers do not match a pending server request` | A retry changed its original parameters or request state, used a consumed or evicted continuation, or arrived on another connection. Restart the operation. |
 | `too many retained cancelled MCP requests; reconnect` | Box already retains 1,024 cancelled request IDs without replies. Cancelling another active request closes the connection and stops the server. Start a new connection. |
 | `too much retained cancelled MCP request data; reconnect` | A cancellation exceeds the 16 MiB limit for retained request IDs and method names. Box closes the connection and stops the server. Start a new connection. |

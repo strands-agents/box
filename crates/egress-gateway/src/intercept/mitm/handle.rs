@@ -72,7 +72,8 @@ impl MitmHandle {
         self.ca_path.as_deref()
     }
 
-    /// The env vars that pin the workload's HTTP client to the proxy and its trust store.
+    /// The env vars that pin the workload's HTTP client to the proxy and its trust store, with no
+    /// credentials in the proxy URLs: the code that sets `expected_token` writes its own.
     pub fn env_vars(&self) -> Vec<(String, String)> {
         let mut vars = match &self.transport {
             BoundTransport::Tcp(port) => {
