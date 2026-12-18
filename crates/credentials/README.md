@@ -72,13 +72,19 @@ signed route the call is accepted and changes nothing, because there is no injec
 | `redact_leaks(res)` | Edits for echoes of a fixed secret in a complete response. |
 | `response_redactor(destination)` | An owned scrubber for a fixed secret in a streamed response. |
 
-Use `attach_with_redactor` for expiring tokens. Keep the returned scrubber with the request
-until its response completes. Looking up the destination again cannot identify which token
-an earlier request sent. Neither destination-based response method handles rotating tokens.
+Use `attach_with_redactor` for expiring tokens and for signed AWS routes. Keep the returned
+scrubber with the request until its response completes. Looking up the destination again cannot
+identify which token an earlier request sent, or which credentials signed it. Neither
+destination-based response method handles rotating tokens or signed routes.
 
 `ResponseRedactor` keeps credential material private and replaces exact secret occurrences with
 `[REDACTED]`. Both response scrubs search for the literal secret. Under `InjectMode::BasicAuth`
 they also search for [the other forms of the credential](../../docs/user/egress.md#placement).
+A signed route's scrubber searches for the session token, the secret access key, and the access
+key id it signed with, and also for some forms only in an error response: their percent-encodings
+and the space-separated hex bytes S3 echoes. Call `for_status(status)` with the response status
+before the first header or body chunk; it keeps those forms from status 400 up, drops them below,
+and returns `None` when no form is left.
 Use `redact_header()` for each header value and `push()` for each body chunk.
 Each `push()` returns bytes ready for delivery and retains a trailing window of up to one less than
 the byte length of each form it searches for, including any possible secret prefix. At clean
@@ -184,11 +190,6 @@ runs before any dispatch, so no branch can claim a route first and leave the fie
 previously loaded and registered a binding nothing dispatched, so the request went upstream
 with no credential. One refused route aborts the whole open, so the vault never comes up with
 the other routes bound and this one silently missing.
-
-`open` also refuses a signed AWS route whose destination host is a wildcard (`*.amazonaws.com`
-or `*`). The gateway sends the signing headers, session token included, to whichever host a request
-names, and anyone can create a host under `*.amazonaws.com`, such as an API Gateway endpoint. A
-signed route names each host it signs for; `DestinationPattern::names_one_host` is the check.
 
 An OAuth2 *config block* is refused a step earlier: no `RouteSpec` constructor accepts one, so
 it cannot be expressed here at all. The `oauth2://` locator refusal at `open` covers what a

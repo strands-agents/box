@@ -1256,18 +1256,6 @@ impl EgressEntry {
                  remote MCP server by its exact host, so name each host",
             );
         }
-        // A signed route sends its signing headers, session token included, to whichever host a
-        // request names, and anyone can create a host under `*.amazonaws.com`, such as an API Gateway
-        // endpoint. `Vault::open` refuses the same route; this names the entry first.
-        if self.secret.as_ref().is_some_and(Self::signs_in_boundary)
-            && !self.pattern(destination)?.names_one_host()
-        {
-            return refuse(
-                "a destination whose secret signs AWS requests may not be a wildcard: the gateway \
-                 would send the signing credentials to any host under it, including ones anyone \
-                 can create, so name each host, such as bedrock-runtime.us-west-2.amazonaws.com",
-            );
-        }
 
         // Port 0 survives `DestinationPattern::parse`, which only range-checks the u16. Nothing
         // listens there, so a destination naming it declares a secret for a request that cannot
@@ -3837,57 +3825,6 @@ mod tests {
             None,
             "a credsd route signs in-boundary, so it places no phantom"
         );
-    }
-
-    /// A signing secret on a wildcard destination is refused, for `aws://` and an AWS `credsd://`
-    /// alike, and the same wildcard with an `env://` token or a credsd token still loads.
-    #[test]
-    fn a_signing_secret_on_a_wildcard_destination_is_refused() {
-        for (destination, reference, kind) in [
-            ("*.amazonaws.com", "aws://prod", None),
-            ("*.us-west-2.amazonaws.com", "aws://", None),
-            ("*.amazonaws.com", "credsd://prod", None),
-            ("*.amazonaws.com", "credsd://prod", Some("aws")),
-        ] {
-            let kind = kind.map_or(String::new(), |kind| format!("secret.type = \"{kind}\"\n"));
-            let error = load(&format!(
-                "[egress.a]\ndestinations = [\"{destination}\"]\nsecret.ref = \"{reference}\"\n{kind}"
-            ))
-            .expect_err("a wildcard signed destination is refused");
-            assert!(
-                error
-                    .to_string()
-                    .contains("signs AWS requests may not be a wildcard"),
-                "{destination} with {reference}: {error}"
-            );
-        }
-
-        load(
-            r#"
-            [egress.a]
-            destinations = ["*.example.com"]
-            secret.ref = "env://EXAMPLE_TOKEN"
-            "#,
-        )
-        .expect("a wildcard destination with an env:// token loads");
-        load(
-            r#"
-            [egress.a]
-            destinations = ["*.amazonaws.com"]
-            secret.ref = "credsd://tok"
-            secret.type = "token"
-            secret.env = "TOK"
-            "#,
-        )
-        .expect("a wildcard destination with a credsd token loads");
-        load(
-            r#"
-            [egress.a]
-            destinations = ["bedrock-runtime.us-west-2.amazonaws.com"]
-            secret.ref = "aws://prod"
-            "#,
-        )
-        .expect("an exact signed destination loads");
     }
 
     /// A `credsd://` source with no declared type is accepted and opens a signed route, as it did

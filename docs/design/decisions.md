@@ -2726,8 +2726,7 @@ that an operator declares each provider, because Box finds no provider from a sc
 
 Validation asks the parsed destination pattern whether it matches every host, and refuses that
 entry. A text comparison could miss new authority forms supported by the parser. The two checks
-would then disagree. A suffix wildcard such as `*.example.com` stays valid, except on a route whose
-secret signs AWS requests, which names each host it signs for.
+would then disagree. A suffix wildcard such as `*.example.com` stays valid.
 
 <a id="a-refusal-stays-in-the-phase-that-holds-its-input"></a>
 ### A refusal stays in the phase that holds its input

@@ -5489,7 +5489,7 @@ command = ["mcp-server-fetch"]
             "[mcp.github]\ntype = \"http\"\ndestinations = [\"api.githubcopilot.com\"]\n\
              [[mcp.github.backends]]\nurl = \"https://gw.example.com/mcp\"\n\
              [egress.wild]\ndestinations = [\"*.githubcopilot.com:8443\"]\n\
-             secret.ref = \"env://WILD_TOKEN\"\n",
+             secret.ref = \"aws://prod\"\n",
         )
         .expect_err("an egress wildcard covering an MCP backend's re-route host is refused");
         assert!(

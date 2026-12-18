@@ -386,7 +386,7 @@ secret.ref   = "aws://prod"
 
 | Key | Default | Meaning |
 |---|---|---|
-| `destinations` | required | One or more destinations this secret is attached at. Each is an exact host, a `*.` suffix wildcard (not for a secret that signs AWS requests), an explicit `:port`, and a path prefix or `/*suffix`. Not a regex. |
+| `destinations` | required | One or more destinations this secret is attached at. Each is an exact host, a `*.` suffix wildcard, an explicit `:port`, and a path prefix or `/*suffix`. Not a regex. |
 | `protocol` | `http` | What the destination speaks. `mcp` makes the gateway parse JSON-RPC frames and raise `mcp:call`; `http` is an ordinary request. |
 | `secret.ref` | required unless a backend is declared | `env://NAME`, `aws://profile` (static keys), a bare `aws://` (the AWS default credential chain), `credsd://credential` (a credential the credsd daemon serves by that name), or a reference in a scheme that a `[secret-source.<scheme>]` table declares. No other scheme. See below. Beside a backend it must be `env://`, and it is phantom-only: the box provisions the placeholder and strips it, and never injects the real destination credential (the backend handles the destination's auth). |
 | `secret.env` | `NAME` for `env://NAME` | The workload variable that holds the phantom. Required with a declared scheme. With `env://NAME` it is optional and equals `NAME`. Optional with a credsd token; without it the token route needs `secret.inject = "always"`. A signed route and a backend `auth` take none. Two entries with one variable and different references are refused. |
@@ -495,7 +495,6 @@ Refused, each at startup with the destination named:
 | `destinations = ["api.test:0"]` | The port must be 1–65535. |
 | `destinations = [".api.test"]`, `["api..test"]`, `["bücher.example"]`, or `["10.5"]` | No connecting host can equal it, and a resolver reads a name that ends in a number as an IPv4 address. Write the host without an empty label, and an internationalized name in its punycode (`xn--`) form. A trailing dot is removed at load, so `api.test.` loads as `api.test`. |
 | A `[mcp.x] type = "http"` destination `*.example.com` | The gateway recognizes a remote MCP server by its exact host. |
-| `destinations = ["*.amazonaws.com"]` with an `aws://` or signing `credsd://` secret | The gateway would send the signing credentials to any host under it, including ones anyone can create, such as an API Gateway endpoint. Name each host. |
 | `secret.ref = ""` | A destination alone is a reachability claim. |
 | `secret.ref = "STRIPE_KEY"` | A bare name is not a URI. |
 | `secret.ref = "env://PATH"` | The box sets that variable itself. |
@@ -512,8 +511,8 @@ Refused, each at startup with the destination named:
 | A signed (`aws://`/`credsd://`) `backends.auth` | A re-route rewrites the `Host`, which invalidates a SigV4 signature. |
 | A `backends.auth` on an `http` backend | A credential does not ride a plaintext upstream. |
 
-`destinations = ["*.example.com"]`, for a secret that does not sign, and
-`destinations = ["api.example.com/v1"]` are **accepted**. Both narrow which requests carry the credential, and neither makes a
+`destinations = ["*.example.com"]` and `destinations = ["api.example.com/v1"]` are
+**accepted**. Both narrow which requests carry the credential, and neither makes a
 destination reachable.
 
 ## Box directory and filesystem

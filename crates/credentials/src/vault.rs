@@ -285,7 +285,6 @@ impl Vault {
             // Refuse before dispatching, so no branch can claim a route first and leave an unsupported
             // field unread.
             Self::refuse_unsupported(route)?;
-            Self::refuse_wildcard_signing(route)?;
 
             match route.kind() {
                 // A signed route carries a config block resolved at use, not a secret held here.
@@ -465,22 +464,6 @@ impl Vault {
         Ok(())
     }
 
-    /// Refuse a signed route on a wildcard host, which would sign for hosts anyone can create.
-    fn refuse_wildcard_signing(route: &RouteSpec) -> Result<()> {
-        if matches!(route.kind(), RouteKind::SignedAws { .. })
-            && !route.destination().names_one_host()
-        {
-            return Err(CredentialError::Credential(format!(
-                "{destination} signs AWS requests for a wildcard host, which would send the \
-                 signing credentials to any host under it, including ones anyone can create, \
-                 such as an API Gateway endpoint. Name each host to sign for, such as \
-                 bedrock-runtime.us-west-2.amazonaws.com.",
-                destination = route.destination_display(),
-            )));
-        }
-        Ok(())
-    }
-
     /// Resolve an opaque route at open, sharing one acquisition and refresh lock per credsd reference.
     fn resolve_secret_once(
         &self,
@@ -628,7 +611,17 @@ impl Vault {
         // A signed AWS binding first: it is signed in-boundary and never phantom-swapped, because
         // nothing was minted to match.
         if let Some((config, scope)) = Self::first_match(&self.signed_aws, &req.destination) {
-            return Ok(Some((self.sign_aws(config, scope.as_ref(), &req)?, None)));
+            let (attachment, signed) = self.sign_aws(config, scope.as_ref(), &req, paired)?;
+            // A fixed secret bound to this destination can still be echoed back, so its scrubber
+            // runs after the one for the signing credentials.
+            let redactor = match (
+                signed,
+                paired.then(|| self.response_redactor(req.destination)),
+            ) {
+                (Some(signed), Some(Some(fixed))) => Some(signed.followed_by(fixed)),
+                (signed, _) => signed,
+            };
+            return Ok(Some((attachment, redactor)));
         }
         // A re-route composes two edits on one destination (one credential authority, so one control):
         // a strip-phantom binding removes the workload's placeholder, and a box-owned binding attaches
@@ -1014,7 +1007,7 @@ mod tests {
         let opened = Vault::open(
             VaultConfig::new(backend_with(Box::new(FixedSource("x"))), "t").route(
                 RouteSpec::signed_aws(
-                    DestinationPattern::parse("s3.us-west-2.amazonaws.com").unwrap(),
+                    DestinationPattern::parse("*.amazonaws.com").unwrap(),
                     aws_config("prod"),
                 ),
             ),
@@ -1032,7 +1025,7 @@ mod tests {
         let opened = Vault::open(
             VaultConfig::new(backend_with(Box::new(BrokenSource)), "t").route(
                 RouteSpec::signed_aws(
-                    DestinationPattern::parse("s3.us-west-2.amazonaws.com").unwrap(),
+                    DestinationPattern::parse("*.amazonaws.com").unwrap(),
                     aws_config("prod"),
                 ),
             ),
@@ -1061,7 +1054,7 @@ mod tests {
         let error = Vault::open_with_aws_provider(
             VaultConfig::new(backend_with(Box::new(BrokenSource)), "t").route(
                 RouteSpec::signed_aws(
-                    DestinationPattern::parse("s3.us-west-2.amazonaws.com").unwrap(),
+                    DestinationPattern::parse("*.amazonaws.com").unwrap(),
                     aws_config(""),
                 ),
             ),
@@ -1082,7 +1075,7 @@ mod tests {
         let opened = Vault::open_with_aws_provider(
             VaultConfig::new(backend_with(Box::new(BrokenSource)), "t").route(
                 RouteSpec::signed_aws(
-                    DestinationPattern::parse("s3.us-west-2.amazonaws.com").unwrap(),
+                    DestinationPattern::parse("*.amazonaws.com").unwrap(),
                     aws_config("prod"),
                 ),
             ),
@@ -1095,36 +1088,66 @@ mod tests {
         );
     }
 
-    /// A signed route on a wildcard host is refused at open, and the same wildcard on an opaque
-    /// route still opens.
-    #[test]
-    fn a_signed_route_on_a_wildcard_host_is_refused_at_open() {
-        for pattern in ["*.amazonaws.com", "*.us-west-2.amazonaws.com", "*"] {
-            let error = Vault::open_with_aws_provider(
-                VaultConfig::new(backend_with(Box::new(FixedSource("unused"))), "t").route(
-                    RouteSpec::signed_aws(
-                        DestinationPattern::parse(pattern).unwrap(),
-                        aws_config("prod"),
-                    ),
-                ),
-                Arc::new(FailingAwsProvider),
-            )
-            .expect_err("a wildcard signed route is refused");
-            assert!(
-                !error.is_soft(),
-                "{pattern}: the refusal is hard: {error:?}"
-            );
-            assert!(
-                error.to_string().contains("wildcard host"),
-                "{pattern}: the refusal names the rule: {error}"
-            );
-        }
+    /// An AWS provider that returns one fixed session credential.
+    #[derive(Debug)]
+    struct SessionAwsProvider;
 
-        let _opened = Vault::open(
-            VaultConfig::new(backend_with(Box::new(FixedSource("s3cret"))), "t")
-                .route(opaque_route("*.github.com")),
+    impl AwsCredentialProvider for SessionAwsProvider {
+        fn provide(&self, _profile: Option<&str>) -> Result<crate::AwsSessionCredentials> {
+            Ok(crate::AwsSessionCredentials {
+                access_key_id: "ASIASESSIONTEST".to_string(),
+                secret_access_key: "session-secret-test".to_string(),
+                session_token: Some("session-token-test".to_string()),
+                region: None,
+            })
+        }
+    }
+
+    /// A signed route takes precedence over a fixed secret bound to the same destination, and the
+    /// response is still scanned for both: the credentials it was signed with, then the fixed secret.
+    #[test]
+    fn a_signed_route_scrubber_also_scans_a_fixed_secret_on_its_destination() {
+        let host = "s3.us-west-2.amazonaws.com";
+        let vault = Vault::open_with_aws_provider(
+            VaultConfig::new(
+                backend_with(Box::new(FixedSource("fixed-secret-test"))),
+                "t",
+            )
+            .route(RouteSpec::signed_aws(
+                DestinationPattern::parse(host).unwrap(),
+                aws_config("prod"),
+            ))
+            .route(opaque_route(host)),
+            Arc::new(SessionAwsProvider),
         )
-        .expect("a wildcard opaque route opens");
+        .expect("both routes open")
+        .into_vault();
+
+        let (attachment, redactor) = vault
+            .attach_with_redactor(Outbound {
+                destination: dest(host, 443, "/"),
+                method: "GET",
+                url: "https://s3.us-west-2.amazonaws.com/",
+                query: "",
+                headers: &[],
+                body: b"",
+            })
+            .expect("the signed route attaches")
+            .expect("the destination is bound");
+        assert!(
+            attachment
+                .set_headers()
+                .any(|(name, _)| name.eq_ignore_ascii_case("x-amz-security-token")),
+            "the signed route, not the fixed secret, attaches"
+        );
+
+        let mut redactor = redactor
+            .expect("a signed attachment carries a scrubber")
+            .for_status(200)
+            .expect("the text forms are scanned in a success response");
+        let mut body = redactor.push(b"session-token-test fixed-secret-test ok");
+        body.extend(redactor.finish());
+        assert_eq!(body, b"[REDACTED] [REDACTED] ok");
     }
 
     // --- audit ---------------------------------------------------------------

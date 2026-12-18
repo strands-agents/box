@@ -99,7 +99,7 @@ Each entry in `destinations` is a host, with an optional port and path.
 |---|---|
 | `api.github.com` | That host, on port 443 or 80 |
 | `api.github.com:8443` | That host, on port 8443 |
-| `*.example.com` | Every subdomain of `example.com`, on port 443 or 80. `example.com` itself needs its own entry. Refused for an `aws://` or AWS `credsd://` secret. |
+| `*.example.com` | Every subdomain of `example.com`, on port 443 or 80. `example.com` itself needs its own entry. |
 | `api.example.com/v1` | Paths under `/v1` on that host, by whole segment |
 | `api.example.com/*/upload` | Paths on that host that end in `/upload` |
 
@@ -113,11 +113,6 @@ resolver reads it as an IPv4 address: write an IP address as four decimal number
 `api.example.com`, as the gateway compares it. A path is matched case-sensitively, against the path in the
 gateway's canonical form. Two routes, or two entries in one route, can't match the same
 destination, and an http MCP server's host can't appear in a route.
-
-A route whose secret signs AWS requests, `aws://` or a `credsd://` credential that signs, names each
-host exactly. The gateway sends the signing headers, session token included, to the host a request
-names, and anyone can create a host under `*.amazonaws.com`, such as an API Gateway endpoint. So
-write `bedrock-runtime.us-west-2.amazonaws.com`, not `*.amazonaws.com`.
 
 The canonical form keeps repeated slashes, and a path prefix matches by whole segment. So
 `api.example.com/v1` covers `/v1//chat`, and `api.example.com/v1/chat` doesn't cover `/v1//chat`.
@@ -261,6 +256,14 @@ from the host, which ends in `.amazonaws.com` or `.api.aws`: `<service>.<region>
 global `<service>.amazonaws.com` (signed for `us-east-1`), or an API Gateway
 `<id>.execute-api.<region>.amazonaws.com`. Any other shape, such as a PrivateLink (`vpce`) host or an
 AgentCore gateway host, can't be signed, and the gateway refuses the request.
+
+The gateway replaces the credentials it signed a request with, wherever they appear in the response,
+with `[REDACTED]`. That covers the session token, the access key ID, and the secret access key, in
+the headers and the body. In an error response, status 400 or above, it also replaces their
+percent-encoded forms and the space-separated hex bytes that S3 writes in a
+`SignatureDoesNotMatch` error. A streamed response from a signed route waits for a tail as long as
+those credentials, about 1 KB for a session credential, before each chunk reaches the workload. This
+applies to a [backend](#backends) signed with `aws://` too.
 
 Both forms resolve through the AWS SDK, so they share one capability. A bare `aws://` resolves the
 default credential provider chain, in order: the `AWS_*` environment variables, the profile files
@@ -472,7 +475,6 @@ itself was not measured.
 | A destination host or a `backends.url` host ends in a number, such as `10.5` | Write an IPv4 address as four decimal numbers with no leading zero, such as `10.0.0.5`. |
 | A destination host or a `backends.url` host is longer than DNS allows | Write a host whose labels hold at most 63 bytes, and whose name holds at most 253. |
 | A `backends.url` host is a host that another entry re-routes, or a remote MCP server's host | Point the backend at a host that no other entry re-routes and that serves no declared MCP server. |
-| A route whose secret signs AWS requests has a `*.` wildcard destination | Name each host to sign for, such as `bedrock-runtime.us-west-2.amazonaws.com`. |
 | Two routes, or two entries in one route, match the same destination | Narrow one of them, for example by path or port. |
 | A route names an http MCP server's host | Put the credential on the `[mcp.<name>]` table. |
 | An entry declares more than one backend | Keep one backend. Routing across several is not yet available. |
