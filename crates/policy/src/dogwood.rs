@@ -1202,18 +1202,16 @@ fn refuse_before_discovery(
 
 /// The single-rule statements of a bundle that name only Box actions, lowered against one
 /// derivation of the action schema instead of one each.
-///
-/// Each statement is still judged on its own: `policies` holds each one's Cedar policies apart,
-/// in the order its own lowering gives them. `None` when no statement qualifies or the shared
-/// lowering fails, and the caller then lowers each statement alone.
 struct LoweredTogether {
     lowered: LoweredPolicySet,
     /// The authored position of each rule in `lowered`, by its index there.
     positions: Vec<usize>,
+    /// Each rule's own Cedar policies by authored position, in the order its lowering gives them.
     policies: BTreeMap<usize, cedar_policy::PolicySet>,
 }
 
 impl LoweredTogether {
+    /// Lower the qualifying rules together, or `None` so the caller lowers each rule alone.
     fn of(
         expanded: &[String],
         service: &ServiceSchema,
@@ -1228,8 +1226,9 @@ impl LoweredTogether {
                         .ok()?;
                 let mut policies = parsed.policies();
                 let only = policies.next()?;
-                (policies.next().is_none() && names_only_box_actions(&only.scope()))
-                    .then_some(())?;
+                if policies.next().is_some() || !names_only_box_actions(&only.scope()) {
+                    return None;
+                }
                 drop(policies);
                 Some((ordinal, parsed))
             })
@@ -1272,7 +1271,7 @@ fn names_only_box_actions(scope: &dogwood_language::PolicyScope) -> bool {
     }
 }
 
-/// Lower `parsed` against `policy_schema`. Dogwood parses the action schema text on each call.
+/// Lower `parsed` against `policy_schema`, which Dogwood parses again on each call.
 fn lower(
     parsed: &dogwood_language::ParsedPolicySet,
     policy_schema: &PolicySchema,
@@ -4986,6 +4985,25 @@ mod shared_lowering {
         assert_eq!(position(&refused), 1);
         assert!(
             matches!(refused.error, PolicyError::MixedActionNamespaces(_)),
+            "{}",
+            refused.error
+        );
+    }
+
+    #[test]
+    fn authored_order_wins_across_the_shared_and_lone_lowerings() {
+        let mixed = r#"@id("mixed") forbid(principal, action in [Box::Action::"fs:read", svc::Action::"deploy"], resource);"#;
+        let refused = refusal(&[mixed, ACROSS]);
+        assert_eq!(position(&refused), 1);
+        assert!(
+            matches!(refused.error, PolicyError::MixedActionNamespaces(_)),
+            "{}",
+            refused.error
+        );
+        let refused = refusal(&[ACROSS, mixed]);
+        assert_eq!(position(&refused), 1);
+        assert!(
+            matches!(refused.error, PolicyError::InputAcrossFamilies(_)),
             "{}",
             refused.error
         );
