@@ -23,7 +23,8 @@ Kiro CLI unpacks part of itself before it runs, and the box won't run files the 
 So the box runs the unpacked runtime from a folder on your machine that it only reads.
 
 **On Linux**, that's the folder where Kiro CLI unpacks its runtime on your machine,
-`~/.local/share/kiro-cli/runtime`. If you've used `kiro-cli` on your machine, it's already
+`~/.local/share/kiro-cli/runtime`, or `$XDG_DATA_HOME/kiro-cli/runtime` if you set
+`XDG_DATA_HOME`. If you've used `kiro-cli` on your machine, it's already
 there, and Kiro CLI keeps it current after each update. If you haven't, sign in and start it once:
 
 ```text

@@ -393,6 +393,31 @@ fn a_kiro_box_reads_kiro_clis_own_runtime_on_linux_and_kiro_runtime_on_macos() {
     }
 }
 
+/// **With `XDG_DATA_HOME` set, the box reads the runtime and denies the sign-in there**, because
+/// Kiro CLI keeps its data folder under it then, so `~/.local/share` would hold neither.
+#[test]
+fn a_kiro_box_follows_xdg_data_home_for_the_runtime_and_the_sign_in() {
+    let host = FakeHost::new();
+    let xdg = host.home().join("xdg");
+    let data = xdg.join("kiro-cli");
+    std::fs::create_dir_all(data.join("runtime")).expect("a runtime folder");
+    std::fs::write(data.join("data.sqlite3"), "sign-in").expect("a sign-in");
+    let generated = kiro(&host)
+        .os("linux")
+        .variable("XDG_DATA_HOME", xdg.display().to_string())
+        .generate()
+        .expect("a configuration");
+    let file: toml::Value = toml::from_str(generated.box_toml()).expect("TOML");
+    let agent = &file["agent"];
+    assert_eq!(
+        agent["env"]["KIRO_RUNTIME_DIR"].as_str(),
+        Some(data.join("runtime").display().to_string().as_str())
+    );
+    let deny = string_list(agent["filesystem"].get("deny"));
+    let sign_in = data.join("data.sqlite3").display().to_string();
+    assert!(deny.contains(&sign_in), "deny: {deny:?}");
+}
+
 /// **The sign-in beside Kiro CLI's runtime is denied, even when the runtime folder holds it**: a
 /// user who sets `kiro.runtime` to Kiro CLI's whole data folder grants the box that folder, and the
 /// deny keeps the host's sign-in out of it.

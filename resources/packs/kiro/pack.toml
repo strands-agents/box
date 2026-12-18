@@ -51,7 +51,14 @@ default = "dark"
 [inputs.kiro.runtime]
 description = "The folder that holds Kiro CLI's unpacked runtime. The box reads it and cannot change it. On Linux, kiro-cli fills it on its first run on your machine."
 from = "env:KIRO_RUNTIME_DIR"
-default = { linux = "${{ home }}/.local/share/kiro-cli/runtime", macos = "${{ home }}/.kiro-runtime" }
+default = { linux = "${{ inputs.kiro.data }}/kiro-cli/runtime", macos = "${{ home }}/.kiro-runtime" }
+
+# On Linux, Kiro CLI keeps its data, the runtime and the sign-in, under XDG_DATA_HOME when it is
+# set, as the XDG base directory spec says, and under ~/.local/share otherwise.
+[inputs.kiro.data]
+description = "The folder that holds Kiro CLI's data folder on Linux: XDG_DATA_HOME, or ~/.local/share."
+from = "env:XDG_DATA_HOME"
+default = "${{ home }}/.local/share"
 
 # A folder copy cannot drop keys, so each agent's file comes in whole, with its `hooks` and
 # `mcpServers`. [[storage.hooks]] and [[mcp-servers]] take one file and refuse a folder, and Kiro
@@ -293,9 +300,9 @@ exec = ["${{ inputs.kiro.path }}", "${{ inputs.kiro.runtime }}"]
 # Kiro CLI keeps its sign-in beside the runtime. The read grant is only the runtime, and these
 # refuse the sign-in even when KIRO_RUNTIME_DIR or `kiro.runtime` names the folder that holds it.
 deny = [
-    { path = "${{ home }}/.local/share/kiro-cli/data.sqlite3", optional = true, when = "linux" },
-    { path = "${{ home }}/.local/share/kiro-cli/data.sqlite3-wal", optional = true, when = "linux" },
-    { path = "${{ home }}/.local/share/kiro-cli/data.sqlite3-shm", optional = true, when = "linux" },
+    { path = "${{ inputs.kiro.data }}/kiro-cli/data.sqlite3", optional = true, when = "linux" },
+    { path = "${{ inputs.kiro.data }}/kiro-cli/data.sqlite3-wal", optional = true, when = "linux" },
+    { path = "${{ inputs.kiro.data }}/kiro-cli/data.sqlite3-shm", optional = true, when = "linux" },
 ]
 
 # Kiro's service, us-east-1 only: Kiro's other regions are not tested. With login, the sign-in

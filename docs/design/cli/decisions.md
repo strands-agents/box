@@ -1670,8 +1670,9 @@ the box.
 Kiro CLI unpacks the programs it runs, such as node and bun, into a runtime folder. The box cannot
 run them from storage ([trusted directories](#a-run-cannot-write-what-a-later-run-trusts)), so the
 Kiro pack reads and runs them from the host's folder. On Linux, that folder is the one Kiro CLI
-fills on the host, `~/.local/share/kiro-cli/runtime`. It sits in Kiro's own data folder, beside the
-sign-in, so this is the one part of an agent's folder that a pack grants, read and run only.
+fills on the host, `~/.local/share/kiro-cli/runtime`, or the same folder under `XDG_DATA_HOME`.
+It sits in Kiro's own data folder, beside the sign-in, so this is the one part of an agent's folder
+that a pack grants, read and run only.
 
 A planted program in that folder is no new risk. The grant is read and run, so the box cannot
 write the folder, and it does not run a file it can write, which is why Kiro CLI's own unpack into
