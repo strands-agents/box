@@ -1824,9 +1824,18 @@ fn elf_dependencies(
     Ok(dependencies)
 }
 
-/// An executable whose closure a plan has walked: its opened device and inode, the directory
-/// `$ORIGIN` names, and whether the workload can write it.
-type WalkedImage = (u64, u64, Option<PathBuf>, bool);
+/// An executable whose closure a plan has walked.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct WalkedImage {
+    /// The opened image's device.
+    device: u64,
+    /// The opened image's inode.
+    inode: u64,
+    /// The directory that `$ORIGIN` names.
+    origin: Option<PathBuf>,
+    /// Whether the workload can write the image.
+    restricted: bool,
+}
 
 /// The closure of `executable`, or none when `walked_images` already holds the same image.
 fn collect_elf_dependencies(
@@ -1855,12 +1864,12 @@ fn collect_elf_dependencies(
             executable.display()
         ))
     })?;
-    let walked_image = (
-        opened.dev(),
-        opened.ino(),
-        executable.parent().map(Path::to_path_buf),
+    let walked_image = WalkedImage {
+        device: opened.dev(),
+        inode: opened.ino(),
+        origin: executable.parent().map(Path::to_path_buf),
         restricted,
-    );
+    };
     if walked_images.contains(&walked_image) {
         return Ok(dependencies);
     }
@@ -1940,7 +1949,7 @@ fn collect_elf_dependencies(
             }
         }
     }
-    // Only a walk with no missing read counts, so the refusal names every link of such an image.
+    // Only a plan with no missing read records a walk, so a refusal still names every link.
     if missing.is_empty() {
         walked_images.insert(walked_image);
     }
