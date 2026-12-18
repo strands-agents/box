@@ -248,8 +248,11 @@ impl Program {
         }
         let previous = before.to_string_lossy().into_owned();
         let current = self.shell.proc.cwd.to_string_lossy().into_owned();
+        // Like the Shell's own `cd`, a move exports both, so the programs the Shell runs see them.
         self.shell.proc.set_env("OLDPWD", previous);
+        self.shell.proc.set_exported("OLDPWD", true);
         self.shell.proc.set_env("PWD", current);
+        self.shell.proc.set_exported("PWD", true);
         Ok(())
     }
 }

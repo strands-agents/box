@@ -6818,6 +6818,35 @@ done"#;
         }));
     }
 
+    /// An entered `run` exports `OLDPWD` and `PWD` beside setting them, as the Shell's `cd` does,
+    /// so a child shell sees both.
+    #[test]
+    fn an_entered_call_exports_its_directories_to_a_child_shell() {
+        let (runtime, local) = runtime();
+        runtime.block_on(local.run_until(async {
+            let marker = tempfile::tempdir().expect("marker");
+            let workspace = working_directory_of(&marker);
+            let sub = workspace.join("sub");
+            std::fs::create_dir(&sub).expect("a sub folder");
+            let (_dir, socket) = serving_socket(connection_spec(marker.path()));
+
+            let (output, status) = run_in(
+                &socket,
+                &sub,
+                Command::Text(
+                    "sh -c 'printf %s \"$OLDPWD\"; printf \"|%s\" \"$PWD\"'".to_string(),
+                ),
+            )
+            .await;
+            assert_eq!(status, 0, "{output}");
+            assert_eq!(
+                output,
+                format!("{}|{}", workspace.display(), sub.display()),
+                "a child shell must see the move's OLDPWD and PWD"
+            );
+        }));
+    }
+
     /// A Python alias's `run` reaches the Shell's own `python3`, which is Monty, and reads its
     /// script from the caller's directory.
     #[test]
