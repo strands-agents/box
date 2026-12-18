@@ -298,7 +298,7 @@ fn read_input(
 }
 
 /// Forward a Shell alias's stdin as `Input` frames, coalesced up to [`MAX_CHUNK_BYTES`], then
-/// `InputEof`. On a read error, record the reason in `refused` and interrupt the call.
+/// `InputEof`, or interrupt the call on a read failure that the reader has recorded.
 async fn pump_input(
     writer: &mut (impl tokio::io::AsyncWrite + Unpin),
     mut events: tokio::sync::mpsc::Receiver<InputEvent>,
