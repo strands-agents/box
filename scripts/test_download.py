@@ -2,8 +2,10 @@
 
 import hashlib
 import io
+import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -12,8 +14,19 @@ import tempfile
 import unittest
 
 
-SCRIPT = Path(__file__).resolve().parents[1] / "download.sh"
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = REPO_ROOT / "download.sh"
+INSTALL_SCRIPT = REPO_ROOT / "install.sh"
+MACOS_RELEASE_SCRIPT = REPO_ROOT / "scripts" / "macos-release.py"
 BINARIES = ("box", "strands-box-sock-alias", "strands-box-contain-trampoline")
+TEAM = "94KV3E626L"
+IDENTIFIER = "com.amazon.strands.box"
+MACOS_LAUNCHER = (
+    b"#!/bin/sh\n"
+    b"set -eu\n"
+    b'root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\n'
+    b'exec "$root/Box.app/Contents/MacOS/box" "$@"\n'
+)
 CLIENT = r"""
 import os
 from pathlib import Path
@@ -45,6 +58,64 @@ if not source.is_file():
 flag = "-o" if name == "curl" else "-qO"
 shutil.copyfile(source, args[args.index(flag) + 1])
 """
+APPLE_TOOLS = r"""
+import json
+import os
+from pathlib import Path
+import sys
+
+tool = Path(sys.argv[0]).name
+args = sys.argv[1:]
+target = Path(args[-1])
+log_path = os.environ.get("TEST_APPLE_CHECKS")
+team = os.environ.get("TEST_TEAM", "94KV3E626L")
+identifier = os.environ.get("TEST_IDENTIFIER", "com.amazon.strands.box")
+
+if tool == "codesign":
+    if "--display" in args:
+        if log_path:
+            with open(log_path, "a") as log:
+                log.write(json.dumps({"tool": "codesign", "action": "display", "target": target.name}) + "\n")
+        if os.environ.get("TEST_BAD_SIGNATURE"):
+            sys.exit(1)
+        if os.environ.get("TEST_ADHOC"):
+            print(f"Identifier={identifier}\nCodeDirectory v=20400 flags=0x2(adhoc)\nSignature=adhoc")
+            sys.exit(0)
+        flags = "flags=0x0(none)" if os.environ.get("TEST_NO_RUNTIME") else "flags=0x10000(runtime)"
+        print(
+            f"Identifier={identifier}\n"
+            f"Authority=Developer ID Application: Test ({team})\n"
+            f"TeamIdentifier={team}\n"
+            f"CodeDirectory v=20500 {flags}\n"
+            "Timestamp=Jan 1, 2026\n"
+            f'designated => identifier "{identifier}"'
+        )
+        sys.exit(0)
+    requirement = args[args.index("--test-requirement") + 1]
+    if log_path:
+        with open(log_path, "a") as log:
+            log.write(json.dumps({
+                "tool": "codesign", "action": "verify", "target": target.name, "requirement": requirement,
+            }) + "\n")
+    assert 'identifier "com.amazon.strands.box"' in requirement, requirement
+    assert 'subject.OU] = "94KV3E626L"' in requirement, requirement
+    if team != "94KV3E626L" or identifier != "com.amazon.strands.box" or os.environ.get("TEST_BAD_VERIFY"):
+        print(f"{args[-1]}: code failed to satisfy specified code requirement(s)", file=sys.stderr)
+        sys.exit(1)
+    print(f"{args[-1]}: valid on disk", file=sys.stderr)
+    sys.exit(0)
+
+if tool == "spctl":
+    assessment = args[args.index("--type") + 1]
+    if log_path:
+        with open(log_path, "a") as log:
+            log.write(json.dumps({"tool": "spctl", "type": assessment, "target": target.name}) + "\n")
+    if os.environ.get("TEST_BAD_GATEKEEPER"):
+        print(f"{args[-1]}: rejected", file=sys.stderr)
+        sys.exit(1)
+    print(f"{args[-1]}: accepted", file=sys.stderr)
+    sys.exit(0)
+"""
 
 
 class DownloaderTests(unittest.TestCase):
@@ -55,7 +126,7 @@ class DownloaderTests(unittest.TestCase):
         self.tools = self.root / "tools"
         self.tools.mkdir()
         # Use real archive/checksum tools, but prevent access to real HTTP clients.
-        for command in ("sh", "tar", "gzip", "awk", "mktemp", "mkdir", "rm", "sha256sum", "shasum", "find", "dirname", "mount", "chmod"):
+        for command in ("sh", "tar", "gzip", "awk", "cat", "cmp", "readlink", "mktemp", "mkdir", "rm", "sha256sum", "shasum", "find", "dirname", "mount", "chmod"):
             executable = shutil.which(command)
             if executable:
                 (self.tools / command).symlink_to(executable)
@@ -63,8 +134,13 @@ class DownloaderTests(unittest.TestCase):
             path = self.tools / name
             path.write_text(f"#!{sys.executable}\n" + CLIENT)
             path.chmod(0o755)
+        for name in ("codesign", "spctl"):
+            path = self.tools / name
+            path.write_text(f"#!{sys.executable}\n" + APPLE_TOOLS)
+            path.chmod(0o755)
         self.releases = self.root / "releases"
         self.requests = self.root / "requests"
+        self.apple_checks = self.root / "apple-checks.jsonl"
         self.destination = self.root / "download destination"
         self.destination.mkdir()
         (self.destination / "box").write_bytes(b"existing box")
@@ -73,8 +149,10 @@ class DownloaderTests(unittest.TestCase):
         self.temp.mkdir()
         self.env = dict(os.environ, PATH=str(self.tools), TEST_OS="Linux", TEST_ARCH="aarch64",
                         TEST_RELEASES=str(self.releases), TEST_REQUESTS=str(self.requests),
+                        TEST_APPLE_CHECKS=str(self.apple_checks),
                         BOX_VERSION="v1.2.3", BOX_REPO="example/box",
                         BOX_DOWNLOAD_DIR=str(self.destination), TMPDIR=str(self.temp))
+        self.env.pop("BOX_ALLOW_UNSIGNED", None)
 
     def archive(self, version="v1.2.3", triple="linux-arm64", omit=(),
                 non_executable=(), symlink=None, marker="", mac_bundle=False, box_program=None, modes=None):
@@ -100,13 +178,17 @@ class DownloaderTests(unittest.TestCase):
                     data = box_program
                 if mac_bundle and name != "box":
                     target = "Box.app/Contents/MacOS/" + name
-                    file(target, data)
+                    file(target, data, (modes or {}).get(name, 0o644 if name in non_executable else 0o755))
                     link(name, target)
                 elif name == symlink:
                     file("other-executable", data)
                     link(name, "other-executable")
                 else:
-                    file(name, data, (modes or {}).get(name, 0o644 if name in non_executable else 0o755))
+                    top_data = MACOS_LAUNCHER if (mac_bundle and name == "box" and box_program is None) else data
+                    file(name, top_data, (modes or {}).get(name, 0o644 if name in non_executable else 0o755))
+                    if mac_bundle and name == "box" and "Box.app/Contents/MacOS/box" not in omit:
+                        file("Box.app/Contents/MacOS/box", data,
+                             (modes or {}).get("Box.app/Contents/MacOS/box", 0o755))
             if mac_bundle:
                 file("Box.app/Contents/embedded.provisionprofile", b"fixture profile", 0o644)
         digest = hashlib.sha256(asset.read_bytes()).hexdigest()
@@ -149,6 +231,11 @@ exec "$1" "$2"
 
     def urls(self):
         return self.requests.read_text().splitlines() if self.requests.exists() else []
+
+    def checks(self):
+        if not self.apple_checks.exists():
+            return []
+        return [json.loads(line) for line in self.apple_checks.read_text().splitlines() if line]
 
     def assert_refused(self, message):
         before = {p.name: p.read_bytes() for p in self.destination.iterdir()}
@@ -292,6 +379,9 @@ exec "$1" "$2"
         self.env.update(TEST_OS="Darwin", TEST_ARCH="arm64")
         result = self.run_script()
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.destination / "box").read_bytes(), MACOS_LAUNCHER)
+        self.assertFalse((self.destination / "box").is_symlink())
+        self.assertIn("fixture v1.2.3 box", result.stdout)
         for name in BINARIES[1:]:
             self.assertTrue((self.destination / name).is_symlink())
             self.assertEqual(os.readlink(self.destination / name), "Box.app/Contents/MacOS/" + name)
@@ -300,7 +390,140 @@ exec "$1" "$2"
                          b"fixture profile")
         self.assertIn("aarch64-apple-darwin.tar.gz", self.urls()[-1])
         self.assertIn("(macOS ARM64)", result.stderr)
+        self.assertIn("Apple signature verified.", result.stderr)
         self.assertNotIn("EXPERIMENTAL_X86_SUPPORT", result.stderr)
+        verified = [c["target"] for c in self.checks() if c["tool"] == "codesign" and c["action"] == "verify"]
+        self.assertEqual(verified, ["Box.app", "strands-box-sock-alias", "strands-box-contain-trampoline"])
+        gatekeeper = [(c["target"], c["type"]) for c in self.checks() if c["tool"] == "spctl"]
+        self.assertEqual(gatekeeper, [
+            ("Box.app", "execute"),
+            ("strands-box-sock-alias", "install"),
+            ("strands-box-contain-trampoline", "install"),
+        ])
+
+    def test_macos_legacy_flat_release_refused_by_default_with_override_hint(self):
+        self.archive(version="v0.1.0", triple="aarch64-apple-darwin", mac_bundle=False)
+        self.env.update(TEST_OS="Darwin", TEST_ARCH="arm64", BOX_VERSION="v0.1.0")
+        self.assert_refused("box-v0.1.0-aarch64-apple-darwin.tar.gz predates signed macOS releases; set BOX_ALLOW_UNSIGNED=1 to download it")
+        self.assertEqual(self.checks(), [])
+
+    def test_macos_legacy_flat_release_allowed_with_allow_unsigned(self):
+        self.archive(version="v0.1.0", triple="aarch64-apple-darwin", mac_bundle=False)
+        (self.tools / "codesign").unlink()
+        (self.tools / "spctl").unlink()
+        self.env.update(TEST_OS="Darwin", TEST_ARCH="arm64", BOX_VERSION="v0.1.0", BOX_ALLOW_UNSIGNED="1")
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Allowing unsigned release; Apple signature and Gatekeeper checks are skipped.", result.stderr)
+        self.assertEqual(self.checks(), [])
+        for name in BINARIES:
+            self.assertIn(f"fixture v0.1.0 {name}".encode(), (self.destination / name).read_bytes())
+            self.assertFalse((self.destination / name).is_symlink())
+            self.assertTrue(os.access(self.destination / name, os.X_OK))
+
+    def test_constants_and_launcher_match_install_and_release_scripts(self):
+        download_text = SCRIPT.read_text()
+        install_text = INSTALL_SCRIPT.read_text()
+        release_text = MACOS_RELEASE_SCRIPT.read_text()
+        dl_team = re.search(r"^readonly BOX_TEAM_ID='([^']+)'$", download_text, re.MULTILINE)
+        inst_team = re.search(r"^readonly BOX_TEAM_ID='([^']+)'$", install_text, re.MULTILINE)
+        self.assertIsNotNone(dl_team)
+        self.assertIsNotNone(inst_team)
+        self.assertEqual(dl_team.group(1), inst_team.group(1))
+        self.assertEqual(dl_team.group(1), TEAM)
+
+        dl_id = re.search(r"^readonly BOX_IDENTIFIER='([^']+)'$", download_text, re.MULTILINE)
+        rel_id = re.search(r'^IDENTIFIER = "([^"]+)"$', release_text, re.MULTILINE)
+        self.assertIsNotNone(dl_id)
+        self.assertIsNotNone(rel_id)
+        self.assertEqual(dl_id.group(1), rel_id.group(1))
+        self.assertEqual(dl_id.group(1), IDENTIFIER)
+
+        dl_launcher = re.search(
+            r"<<'BOX_CORE_LAUNCHER'\n(.*?)^BOX_CORE_LAUNCHER$",
+            download_text,
+            re.MULTILINE | re.DOTALL,
+        )
+        rel_launcher = re.search(r"^LAUNCHER = '''(.*?)'''$", release_text, re.MULTILINE | re.DOTALL)
+        self.assertIsNotNone(dl_launcher)
+        self.assertIsNotNone(rel_launcher)
+        self.assertEqual(dl_launcher.group(1).encode(), rel_launcher.group(1).encode())
+        self.assertEqual(dl_launcher.group(1).encode(), MACOS_LAUNCHER)
+
+    def test_macos_rejects_bad_signatures_and_gatekeeper_failures_without_touching_destination(self):
+        self.archive(triple="aarch64-apple-darwin", mac_bundle=True)
+        cases = (
+            ("display-error", {"TEST_BAD_SIGNATURE": "1"}, "cannot read signing identity: Box.app"),
+            ("wrong-team", {"TEST_TEAM": "WRONGTEAM1"}, "unexpected publisher or signing options: Box.app"),
+            ("wrong-identifier", {"TEST_IDENTIFIER": "com.example.other"}, "unexpected publisher or signing options: Box.app"),
+            ("adhoc", {"TEST_ADHOC": "1"}, "unexpected publisher or signing options: Box.app"),
+            ("no-runtime", {"TEST_NO_RUNTIME": "1"}, "unexpected publisher or signing options: Box.app"),
+            ("verify-failed", {"TEST_BAD_VERIFY": "1"}, "signature verification failed: Box.app"),
+            ("gatekeeper-failed", {"TEST_BAD_GATEKEEPER": "1"}, "Gatekeeper assessment failed: Box.app"),
+        )
+        for label, overrides, expected in cases:
+            with self.subTest(case=label):
+                saved = dict(self.env)
+                try:
+                    self.env.update(TEST_OS="Darwin", TEST_ARCH="arm64", **overrides)
+                    self.assert_refused(expected)
+                finally:
+                    self.env = saved
+
+    def test_macos_allow_unsigned_skips_apple_checks_and_logs_warning(self):
+        self.archive(triple="aarch64-apple-darwin", mac_bundle=True)
+        (self.tools / "codesign").unlink()
+        (self.tools / "spctl").unlink()
+        self.env.update(TEST_OS="Darwin", TEST_ARCH="arm64", BOX_ALLOW_UNSIGNED="1")
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Allowing unsigned release; Apple signature and Gatekeeper checks are skipped.", result.stderr)
+        self.assertEqual(self.checks(), [])
+        self.assertIn(b"fixture v1.2.3", (self.destination / "Box.app/Contents/MacOS/box").read_bytes())
+
+    def test_invalid_allow_unsigned_is_refused_before_downloading(self):
+        self.archive(triple="aarch64-apple-darwin", mac_bundle=True)
+        for value in ("", "yes", "2"):
+            with self.subTest(value=value):
+                self.env.update(TEST_OS="Darwin", TEST_ARCH="arm64", BOX_ALLOW_UNSIGNED=value)
+                self.requests.write_text("")
+                self.assert_refused("BOX_ALLOW_UNSIGNED must be 0 or 1")
+                self.assertEqual(self.urls(), [])
+
+    def test_macos_missing_verification_tools_refuse_before_downloading(self):
+        self.archive(triple="aarch64-apple-darwin", mac_bundle=True)
+        for tool in ("readlink", "cmp", "codesign", "spctl"):
+            with self.subTest(tool=tool):
+                path = self.tools / tool
+                is_link = path.is_symlink()
+                target = os.readlink(path) if is_link else None
+                backup = None if is_link else path.read_text()
+                path.unlink()
+                try:
+                    self.env.update(TEST_OS="Darwin", TEST_ARCH="arm64")
+                    self.requests.write_text("")
+                    self.assert_refused(f"required command not found: {tool}")
+                    self.assertEqual(self.urls(), [])
+                finally:
+                    if is_link:
+                        path.symlink_to(target)
+                    else:
+                        path.write_text(backup)
+                        path.chmod(0o755)
+
+    def test_macos_bundle_missing_binary_preserves_destination(self):
+        self.archive(triple="aarch64-apple-darwin", mac_bundle=True, omit=("Box.app/Contents/MacOS/box",))
+        self.env.update(TEST_OS="Darwin", TEST_ARCH="arm64")
+        self.assert_refused("Box.app/Contents/MacOS/box")
+
+    def test_linux_does_not_require_apple_tools(self):
+        self.archive()
+        (self.tools / "codesign").unlink()
+        (self.tools / "spctl").unlink()
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.checks(), [])
+        self.assertNotIn("Apple", result.stderr)
 
     def test_unsupported_platforms_do_not_download(self):
         for system, arch in (("Linux", "i686"), ("Darwin", "x86_64"), ("FreeBSD", "aarch64")):
