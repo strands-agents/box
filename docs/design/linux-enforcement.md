@@ -203,9 +203,6 @@ The permit set includes `copy_file_range` and `sendfile`, which Node uses to cop
 Both calls move data from a file that the workload already has open, to a file, pipe, or connected socket that it already has open.
 So they reach only what the filesystem grants and the network restrictions already allow.
 
-The permit set includes `nanosleep` as well as `clock_nanosleep`, because musl sleeps with `nanosleep`.
-Each only waits.
-
 The permit set includes `getresuid` and `getresgid`.
 Linux reports the caller's real, effective, and saved ids in its own user namespace.
 
