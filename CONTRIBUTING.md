@@ -145,6 +145,26 @@ The box CLI under `crates/cli/` is not frozen.
 [crates/cli/AGENTS.md](crates/cli/AGENTS.md#the-cli-is-not-interface-frozen) states what it
 must not break.
 
+### Review a public interface change
+
+#### Product decisions
+
+The [Box product tenets](docs/design/tenets.md) govern what Box offers and guarantees. If a proposal changes either, explain who needs the change and which product tenet supports it. That decision takes precedence over interface preferences. For example, weigh the convenience of granting network access by default against “Secure by default, workable by default.”
+
+If API review uncovers an unresolved product choice that the interface depends on, raise it with maintainers before settling the interface. An independent product idea can go in a follow-up.
+
+#### API design tenets
+
+If only the interface changes, apply the API tenets directly. One example is choosing how an operator expresses an existing network grant.
+
+When a PR changes a public command, configuration key, or library call, show what a caller would write. Name the API design tenet below that explains why you chose that interface. When suggesting a different design, identify the tenet and explain what improves for the caller.
+
+- **Start with the caller's task.** Show how an operator would complete the task with the proposed command or configuration. If an existing flag or key almost works, show where it falls short. If a related use case would need a different interface, say why it falls outside this change.
+- **Reuse familiar concepts.** The `box` command compiles a reusable profile into a `box.toml` configuration for one run. Give shared tables such as `[egress]` the same meaning in both files. Keep per-run choices in `box run`. See the [profile design decision](docs/design/cli/decisions.md#a-profile-uses-box-core-table-names).
+- **Make defaults predictable.** Explain why the default fits the operator's workflow and which choices they control. For example, `box profile create` lets a terminal user change a detected provider. An unattended run can use the detected value without stopping for input.
+- **Account for existing callers.** Try an existing invocation and compare its output and exit status. Follow the [Box Core interface freeze](#strands-box-is-interface-frozen) for changes to Core. For a CLI change, test the affected operator workflow.
+- **Make failures actionable.** Show which operation failed, which input caused it, and how the operator can correct it. For configuration errors, see the [Box configuration guide](docs/user/config.md#errors).
+
 ## Preview the review queue
 
 Strandly explains the risk of a pull request in its review summary using the [repository risk criteria](.github/strands/pr-risk.md). The workflow applies `risk:low`, `risk:medium`, or `risk:high` from the assessment for the current commit. The publisher checks the review workflow’s log for the posted summary and the commit it reviewed. A missing or unverified rating leaves the commit unlabeled.
