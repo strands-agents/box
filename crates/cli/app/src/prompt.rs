@@ -102,9 +102,7 @@ impl Session {
             } else {
                 self.answers.insert(self.cursor, answer);
             }
-            for section in self.sections.iter_mut().skip(self.stage + 1) {
-                *section = None;
-            }
+            self.sections[self.stage + 1..].fill(None);
         }
         self.cursor += 1;
         self.active = self.active.max(self.cursor);
@@ -311,28 +309,21 @@ struct Choices<'a> {
 
 /// The menu rows for `height` rows and whether some choices are scrolled out of view.
 fn choice_rows(ask: &Choices<'_>, width: usize, height: usize, density: u8) -> (Vec<String>, bool) {
-    if ask.name_entry {
-        if ask.labels.is_empty() {
-            return (Vec::new(), false);
-        }
-        // The name entry rows below the choices take the last 2 rows.
-        return menu_view(
-            ask.labels,
-            ask.descriptions,
-            ask.selected,
-            ask.default,
-            "",
-            width,
-            height.saturating_sub(2),
-            density,
-        );
+    if ask.name_entry && ask.labels.is_empty() {
+        return (Vec::new(), false);
     }
+    // The name entry rows below the choices take the last 2 rows.
+    let (typed, height) = if ask.name_entry {
+        ("", height.saturating_sub(2))
+    } else {
+        (ask.typed, height)
+    };
     menu_view(
         ask.labels,
         ask.descriptions,
         ask.selected,
         ask.default,
-        ask.typed,
+        typed,
         width,
         height,
         density,
@@ -796,24 +787,25 @@ fn content_lines(text: &str, width: usize) -> Vec<String> {
             }
             let size = Span::raw(grapheme).width();
             if columns > 0 && columns + size > width {
-                lines.push(if style.is_empty() {
-                    line
-                } else {
-                    format!("{line}\x1b[0m")
-                });
+                lines.push(closed(line, &style));
                 line = style.clone();
                 columns = 0;
             }
             line.push_str(grapheme);
             columns += size;
         }
-        lines.push(if style.is_empty() {
-            line
-        } else {
-            format!("{line}\x1b[0m")
-        });
+        lines.push(closed(line, &style));
     }
     lines
+}
+
+/// `line` with its open style reset, when it has one.
+fn closed(line: String, style: &str) -> String {
+    if style.is_empty() {
+        line
+    } else {
+        format!("{line}\x1b[0m")
+    }
 }
 
 #[cfg(test)]
@@ -852,17 +844,27 @@ fn menu_view(
     height: usize,
     density: u8,
 ) -> (Vec<String>, bool) {
+    let entry = choices.is_empty() || !typed.is_empty();
+    let suffix = |index| {
+        if default == Some(index) {
+            " (default)"
+        } else {
+            ""
+        }
+    };
+    let fitted = |lines: Vec<String>| -> Vec<String> {
+        lines
+            .into_iter()
+            .map(|line| fit_line(&line, width))
+            .collect()
+    };
     let build = |budget: usize| -> Vec<Vec<String>> {
         choices
             .iter()
             .enumerate()
             .map(|(index, label)| {
                 let marker = if selected == Some(index) { ">" } else { " " };
-                let suffix = if default == Some(index) {
-                    " (default)"
-                } else {
-                    ""
-                };
+                let suffix = suffix(index);
                 let mut block = wrap_line(&format!("{marker} {label}{suffix}"), 2, width);
                 if let Some(description) = descriptions
                     .get(index)
@@ -884,11 +886,7 @@ fn menu_view(
             .collect()
     };
     // When every choice fits, the rows kept for the `1-2 of 3` line are not needed.
-    let typed_rows = if choices.is_empty() || !typed.is_empty() {
-        2
-    } else {
-        0
-    };
+    let typed_rows = if entry { 2 } else { 0 };
     let everything = height.saturating_sub(1 + typed_rows);
     let mut blocks = build(usize::MAX);
     let fits = blocks.iter().map(Vec::len).sum::<usize>() <= everything;
@@ -897,21 +895,12 @@ fn menu_view(
         if !choices.is_empty() {
             let index = selected.unwrap_or(0);
             let marker = if selected.is_some() { ">" } else { " " };
-            let suffix = if default == Some(index) {
-                " (default)"
-            } else {
-                ""
-            };
-            lines.push(format!("  {marker} {}{suffix}", choices[index]));
+            lines.push(format!("  {marker} {}{}", choices[index], suffix(index)));
         }
-        if choices.is_empty() || !typed.is_empty() {
+        if entry {
             lines.push(format!("  > {typed}"));
         }
-        let lines = lines
-            .into_iter()
-            .map(|line| fit_line(&line, width))
-            .collect();
-        return (lines, choices.len() > 1);
+        return (fitted(lines), choices.len() > 1);
     }
     let budget = if fits {
         everything
@@ -936,15 +925,11 @@ fn menu_view(
     if windowed {
         lines.push(format!("  {}-{} of {}", first + 1, last, choices.len()));
     }
-    if choices.is_empty() || !typed.is_empty() {
+    if entry {
         lines.push(format!("  > {typed}"));
         lines.push(String::new());
     }
-    let lines = lines
-        .into_iter()
-        .map(|line| fit_line(&line, width))
-        .collect();
-    (lines, windowed)
+    (fitted(lines), windowed)
 }
 
 fn clear_menu(terminal: &mut Terminal<'_>, rows: usize) -> io::Result<()> {
@@ -1069,9 +1054,7 @@ fn select_choice(
         .map(|(index, label)| {
             if name_entry {
                 format!("✓ {label}")
-            } else if filter {
-                label.to_string()
-            } else if terminal.session.is_some() || labeled {
+            } else if !filter && (terminal.session.is_some() || labeled) {
                 format!("[{}] {label}", index + 1)
             } else {
                 label.to_string()
@@ -1148,9 +1131,7 @@ fn select_choice(
         if let Some(content) = &content {
             scroll = scroll.min(content.len().saturating_sub(content_room));
         }
-        let input_text = std::str::from_utf8(&typed).unwrap_or_else(|error| {
-            std::str::from_utf8(&typed[..error.valid_up_to()]).expect("valid UTF-8 prefix")
-        });
+        let input_text = typed.utf8_chunks().next().map_or("", |chunk| chunk.valid());
         let text = entry_text(input_text, width.saturating_sub(5));
         let entering = if filter {
             true
@@ -1226,7 +1207,6 @@ fn select_choice(
             lines.push(String::new());
         }
         if let Some(mut section) = section {
-            let mut lines = lines;
             if height < 7 {
                 section.remove(0);
                 section.truncate(2);
@@ -1273,7 +1253,6 @@ fn select_choice(
             }
             draw_section(terminal, section, (width, height)).map_err(write_error)?;
         } else {
-            let mut lines = lines;
             lines.push(key_hint(
                 width,
                 false,
@@ -1300,16 +1279,15 @@ fn select_choice(
                 cursor = entry_cursor(&lines);
             }
             for (index, line) in lines.iter().enumerate() {
-                let code = if line.starts_with("  > ") {
-                    BOLD_ACCENT
-                } else {
-                    "2"
-                };
-                if index < content_room {
-                    write!(terminal.output, "{line}").map_err(write_error)?;
-                } else if terminal.choice_color
-                    && (line.starts_with("  > ") || !line.contains("] "))
-                {
+                let painted = index >= content_room
+                    && terminal.choice_color
+                    && (line.starts_with("  > ") || !line.contains("] "));
+                if painted {
+                    let code = if line.starts_with("  > ") {
+                        BOLD_ACCENT
+                    } else {
+                        "2"
+                    };
                     write!(terminal.output, "\x1b[{code}m{line}\x1b[0m").map_err(write_error)?;
                 } else {
                     write!(terminal.output, "{line}").map_err(write_error)?;
@@ -1343,8 +1321,7 @@ fn select_choice(
             Key::Cancel => {
                 if let Some(session) = &mut terminal.session {
                     session.step(-1);
-                }
-                if terminal.session.is_none() {
+                } else {
                     clear_menu(terminal, drawn).map_err(write_error)?;
                 }
                 return Ok(None);

@@ -2013,7 +2013,7 @@ interpreter.
 ### Box runs a pinned Strands Shell, never the host OS's shell
 
 Box runs every shell command the agent issues through Strands Shell, an open-source interpreter. Box
-builds against a pinned upstream revision, `754a534`, and holds no copy of its source. It never runs
+builds against a pinned upstream revision, `a6e7a9b`, and holds no copy of its source. It never runs
 `bash` or `zsh` from the surrounding OS for the agent's sandbox. A tool's or MCP server's sandbox
 runs programs of the surrounding OS, a shell included, inside that sandbox. A harness runs a real
 shell for its command tool, so Box gives it something with the same exit codes, the same stdout and
@@ -2640,8 +2640,8 @@ names. The phantom is a 256-bit random value, unique to one credential across th
 destination the gateway clears the harness's own credential location before it writes the real
 secret, so the request does not send the phantom alongside the real secret. A phantom sent elsewhere
 remains unchanged. It is random and authenticates nothing, so it gives the receiving upstream no
-credential. The box opens one vault per provisioned variable. Every route naming that variable
-shares the vault's one phantom because the variable can hold only one value.
+credential. The box opens one vault per credential, and every route that names one of its
+variables shares the vault's one phantom because a variable can hold only one value.
 `one_variable_for_two_hosts_provisions_one_phantom_accepted_at_both` checks this. We rejected one
 phantom per destination because the variable retained only the last phantom and strict checks
 refused every other host. We also rejected caller-chosen phantoms because the vault must generate
@@ -2787,6 +2787,9 @@ stripping at foreign locations remain unchanged. An `always` route drops the one
 request came from the box's own binding, and the only signals are a per-request warning on stderr
 and a journalled allow record. The key names what happens to the secret, not how the phantom is
 checked; it replaces `secret.phantom`, whose `strict` and `advisory` are `phantom` and `always`.
+`required = false` relaxes only the absent case, and a request with a mismatched phantom still fails
+closed; see
+[A route attaches several credentials](#a-route-attaches-several-credentials-through-a-named-credential-table).
 
 <a id="a-route-may-set-the-minted-phantoms-prefix"></a>
 ### A route may set the minted phantom's prefix
@@ -2798,6 +2801,31 @@ contain at most 64 characters, and use only the RFC 3986 unreserved set. A custo
 looks like a real key, so a reader of a log or a bug report can no longer recognize it as a
 placeholder.
 
+
+<a id="a-route-attaches-several-credentials-through-a-named-credential-table"></a>
+### A route attaches several credentials through a named `credential` table, and `secret` stays the short form of one
+
+A route whose API takes more than one credential on one request names each in
+`[egress.<name>.credential.<id>]`, and a remote `[mcp.<name>]` server takes the same table. Each
+credential takes the keys of `secret`, opens its own vault on the route's destinations, and attaches
+at a place of its own; at most one signs, and it signs last. `secret` stays the short form of one
+credential, with no deprecation, and `secret.env` also takes a list, so one placeholder can sit in
+several variables. `required` decides what a request without the placeholder gets, and defaults to
+`true`, which refuses it; `false` sends it on without that credential. A `box.toml` in
+the old format stores the record version and content it stored before, so an older build runs the
+box. One that uses the new keys stores a new version, which an older build refuses. The `box` CLI
+keeps writing `secret` for a profile with one credential under one name.
+
+**Rejected.** A list of credentials: a position names nothing that a refusal, a telemetry subject,
+or a later edit can point at, and an id does. A `secret.also_env` list of copies: two keys say what
+one list says. Separate routes on one destination: the overlap rule refuses them, and relaxing it
+gives one request several candidate secrets. `required = false` by default: an absent placeholder
+would stop being refused for every existing route. Deprecating `secret`: every existing `box.toml`
+would change for no gain to a route with one credential.
+
+**Cost.** Two credentials of one route can't share a header or a query parameter, and none can
+attach where a signature writes. A record with the new keys can't go back to an older build. The
+config loader, the gateway, and the CLI guards each learn the second spelling of a credential.
 
 <a id="a-credsd-route-declares-its-credential-type"></a>
 ### A credsd route declares its credential type, because explicit is better than implicit

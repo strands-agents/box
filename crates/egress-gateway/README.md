@@ -119,7 +119,10 @@ list of its own. A metadata or link-local address is refused by a policy `forbid
 
 ## Credential Mutators
 
-`CapabilitySet::new` takes one `CredentialCapability` per destination pattern.
+`CapabilitySet::new` takes one `CredentialCapability` per credential. Several capabilities on one
+destination pattern are one route's credentials: each attaches its own, and a signing credential
+signs last, over the request the others edited. `validate` refuses one vault registered twice on
+one pattern, and attachments from overlapping patterns still collide and fail closed.
 A capability returns either its mutations — empty when it does not apply to the
 exchange — or a fault on a credential integrity failure such as a phantom
 mismatch, an ambiguous binding, or a signer error. It cannot authorize.
@@ -134,7 +137,9 @@ Any fault denies the exchange, whatever the order of the capabilities.
 `apply_to_request` and `apply_to_response` apply the mutations only when no
 capability faults. Two set-like mutations on one header, path, or query
 parameter fail closed as a mutation collision; one capability's own
-strip-then-set swap is not a collision.
+strip-then-set swap is not a collision. A response header is scrubbed by every matching
+capability at once, with `ResponseRedactor::redact_header_all` over its original value, so one
+route's credentials write one edit per header value and do not collide.
 
 `CapabilitySet::validate` enforces one capability per destination pattern, and
 nothing else. A duplicate is a `ProxyError::Config` before the adapter starts.
@@ -275,7 +280,9 @@ Responses stream through bounded buffers, including credentialed responses and o
 results. Credential controls scrub headers before release and body chunks before delivery, including
 matches across chunk boundaries. A nonempty encoded response to a credentialed request is refused.
 `ResponseLimits::max_body_bytes` bounds collected requests and HTTP MCP `tools/list` responses;
-its default remains 16 MiB. Catalog pages retain the existing capture and schema-staging order.
+its default remains 16 MiB. A request body over it with a `Content-Length` streams to the upstream
+instead of being collected, unless a credential route, a backend, or an MCP server needs the whole
+body; a chunked body over it is refused. Catalog pages retain the existing capture and schema-staging order.
 
 The request outcome is recorded when the upstream response completes, fails, or reaches its deadline.
 After a workload disconnect or a response refusal, the connection discards the remaining upstream

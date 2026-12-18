@@ -19,6 +19,11 @@ ALIAS_READ = (
     "the namespace launcher cannot subtract read from an exec grant, so the alias-read "
     "assertion did not run. The write assertions did."
 )
+# Keep this text aligned with crates/box/tests/box_credentials.rs, whose two cross-version tests
+# need a build of main in STRANDS_BOX_BASE_BINARY.
+MISSING_MAIN_BUILD = "STRANDS_BOX_BASE_BINARY names no build of main, so {} did not run"
+OLD_FORMAT_ROUND_TRIP = MISSING_MAIN_BUILD.format("the old-format round trip")
+NEW_FORMAT_REFUSAL = MISSING_MAIN_BUILD.format("the new-format refusal")
 # Keep these texts aligned with crates/box/tests/box_resource_limits.rs. A capped box moves itself only
 # out of a login session and refuses from a service, so the runner's own cgroup runs one side; the
 # "Run the cgroup placement tests" step runs both sides and allows no skip.
@@ -37,6 +42,8 @@ EXPECTED_SKIPS = {
     MISSING_DAEMON: "The real credential-daemon fixture remains untested in this job.",
     MISSING_TOKEN_FIXTURE: "The real credential-daemon token fixture remains untested in this job.",
     ALIAS_READ: "The alias test retains its write assertions; its read assertion remains omitted.",
+    OLD_FORMAT_ROUND_TRIP: "An old-format box running under the main build remains untested in this job.",
+    NEW_FORMAT_REFUSAL: "The main build refusing a new-format box remains untested in this job.",
     PLACEMENT_SESSION: "The login-session placement test runs in the cgroup placement step.",
     PLACEMENT_SESSION_FIX: "The login-session refusal test runs in the cgroup placement step.",
     PLACEMENT_BUS_CAPPED: "The capped bus probe runs in the cgroup placement step.",

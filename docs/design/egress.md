@@ -275,7 +275,12 @@ HTTP MCP `tools/list` keeps bounded capture for each page and the existing schem
 The gateway attaches the actual request's source identity and identifier to each captured page.
 The policy hook matches the response and keeps its catalog separate from other addresses and MCP
 sessions. See [separate HTTP catalog sources](mcp-discovery.md#separate-http-catalog-sources).
-The default 16 MiB cap still applies to requests and these catalog responses.
+The default 16 MiB cap still applies to these catalog responses, and to every request body the
+gateway reads whole. A `Content-Length` request body over the cap streams to the upstream instead,
+after policy judges its declared length, when nothing before the upstream reads it: no credential
+route matches the destination (a SigV4 route hashes the payload), no backend re-routes it, and it
+is not an MCP server's frame. A chunked body over the cap is refused, because its length is unknown
+when policy judges it.
 
 For an HTTP MCP `tools/call`, the gateway asks the server for an uncompressed reply, and copies the
 reply as it streams, after redaction, so policy history sees the bytes the workload saw. It hands the copy to the request's reply observer

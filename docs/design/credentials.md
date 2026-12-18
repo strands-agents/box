@@ -193,10 +193,11 @@ names the route.
    its name must not be one Box sets itself, such as `HTTPS_PROXY`.
 3. Box runs the program of each declared secret source, once for each secret, and holds what it
    returns.
-4. Box opens one vault for each placeholder variable and one for each signed route. An `env://`
-   vault reads the variable. A vault for a declared scheme takes the secret that step 3 holds.
-   Each creates one placeholder, shared by every destination that names the variable. A signed
-   vault reads nothing yet.
+4. Box opens one vault for each credential and one for each signed route. Routes whose variables
+   overlap share one vault, so a `secret.env` list and every route that names one of its variables
+   hold one placeholder. An `env://` vault reads the variable that its reference names. A vault for
+   a declared scheme takes the secret that step 3 holds. Each creates one placeholder, placed under
+   every variable of its credential. A signed vault reads nothing yet.
 5. The agent, each tool, each stdio MCP server, and the hosted Shell get every placeholder in their
    environments.
 
@@ -238,7 +239,8 @@ flowchart TD
    names `host.box.internal` exactly. See [credentials
    require TLS](./decisions.md#a-secret-rides-only-tls).
 2. The gateway gives the request to each route whose destination matches it. A request that matches
-   no route goes on with nothing added.
+   no route goes on with nothing added. A route with [several credentials](#several-credentials-on-one-route)
+   runs each of them.
 3. An `env://` route replaces the placeholder. A signed route signs the request. Either way, the
    gateway also sets `Accept-Encoding: identity`, so the response arrives uncompressed.
 4. Policy decides `http:request` using the request as the process sent it, without the secret. The
@@ -296,6 +298,13 @@ always](./decisions.md#a-route-may-set-the-phantom-check-to-advisory).
 | `phantom`, the default | 403, before policy decides the request | The request carries the value Box gave the box |
 | `always` | The gateway adds the secret anyway, and warns on stderr for each request | Only that the sender presented this run's token |
 
+`required = false` sits between them. A request with nothing where the placeholder goes, such as no
+header of that name, goes on without this credential. A request with any other value there is still
+refused, including one that does not fit the credential's format, such as `token <placeholder>` for
+`Bearer {}`. A query key counts even with no value, and under every spelling the gateway strips,
+such as `api%5Fkey`, since an upstream may read either as the credential's. It suits a credential that only some calls need, beside one that every call needs. The credentials crate calls
+it `PhantomCheck::Optional`; `phantom` is `Strict` and `always` is `Advisory`.
+
 Some clients wait for an authentication challenge. They send their first request with no credential,
 wait for a `401` challenge, and only then send the credential. `git` over HTTPS works this way.
 Under `phantom`, the gateway answers that first request with a 403, so the client never sees the
@@ -327,6 +336,44 @@ sequenceDiagram
 An `always` route is no weaker inside the box than a `phantom` route, because every process holds
 every placeholder anyway. `always` no longer proves that the request came through the box's own
 binding. It records this only as a warning on stderr and an allow record.
+
+## Several credentials on one route
+
+Some APIs take two credentials on one request, such as an API key and an application key. A
+`credential` table gives one route several credentials, each under an id of its own. `secret` is the
+short form of one. Each credential opens its own vault on the route's destinations, so the gateway
+runs one credential capability per credential on one destination pattern. Policy still decides the
+request; the credentials only edit it.
+
+```mermaid
+flowchart LR
+    req["Request that policy<br/>may permit"] --> a["Attach each header<br/>or query credential"]
+    a --> s{"A signing<br/>credential?"}
+    s -->|"yes"| sign["Sign last, over the<br/>attached headers"]
+    s -->|"no"| out["Request with<br/>every credential"]
+    sign --> out
+```
+
+The gateway applies every attaching credential to a staged copy of the request, then gives the
+signing credential that copy, so the signature covers the headers the others attached. The load
+refuses what the gateway could not apply in one order:
+
+- Two credentials that attach at one header or query parameter, because one would overwrite the
+  other.
+- Two signing credentials, and an attaching credential at `Authorization` or an `x-amz-` header
+  beside a signing one, because the signature writes those headers.
+- Two credentials that hold their placeholders in one variable.
+- A `credential` table beside a backend, whose destination secret is phantom-only.
+
+The gateway's own check refuses one vault registered twice on one pattern, and edits from two
+overlapping patterns still collide and refuse the request. The forced
+`Accept-Encoding: identity` is written once per pattern, so two credentials of one route do not
+collide on it. Their response scrubs write one edit per header value, masked against its original
+text, so they do not collide there either.
+
+A record that holds a `credential` table, a `secret.env` list, or `required` stores its own record
+version, so an older build refuses it. A record without them keeps the version and content it had,
+so an older build runs a box that this build configured.
 
 ## Signed routes: `aws://`
 
@@ -399,9 +446,10 @@ instead. With `always`, a plain `git ls-remote` works.
 | Box guarantees | Box doesn't cover |
 |---|---|
 | No process in a box can read a real `env://` or `aws://` secret | A secret an operator writes into an `env` table |
+| A signed route signs for an API Gateway or EC2 host only when it names that host | Which other AWS host under a wildcard signed route receives the signing headers |
 | A secret goes only to its route's destinations | A credential file a filesystem grant exposes, such as `~/.aws/credentials`. See [containment](./containment.md) |
 | A secret goes only over TLS, except to `host.box.internal` | Keeping one route from one process in the box. Every process gets every route. |
-| A copy of an `env://` secret in a response is redacted | A server that returns the secret in a form the scrub can't match, for example re-encoded, or inside a [WebSocket](./egress.md#websocket) message after its `101`. When two forms of a `basic_auth` credential overlap in a response, part of one can pass. A password, or a user name when the password is empty, is also replaced where it matches text that overlaps a `[REDACTED]` marker the scrub already wrote, which reveals part or all of it. |
+| A copy of an `env://` secret in a response is redacted | A server that returns the secret in a form the scrub can't match, for example re-encoded, or inside a [WebSocket](./egress.md#websocket) message after its `101`. In a response body, when two forms of a `basic_auth` credential or the secrets of two credentials of one route overlap, part of one can pass. In a body, a password, or a user name when the password is empty, is also replaced where it matches text that overlaps a `[REDACTED]` marker the scrub already wrote, which reveals part or all of it. A header value has neither gap: the gateway finds every secret of the route in the original value and writes one marker over each stretch they cover. |
 | A copy of the credentials a signed request carried is redacted from its response | A success response that echoes them percent-encoded or as hex bytes, and any other encoding of them |
 | A request goes out only if policy permits it | What a permitted request does with the credential at the server |
 

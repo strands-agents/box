@@ -739,7 +739,8 @@ command = [
 ```
 
 This replaces the complete inherited command; retain its other required arguments in a real
-edit. Element 0 has no `when`. A route's `secret` also has no `when`; condition the entire route.
+edit. Element 0 has no `when`. A route's `secret` and `credential`, and each credential in it, also have
+no `when`; condition the entire route.
 A `when` on `[agent.env]` removes all merged variables when false, so condition individual
 variables when only those should change. A pack's MCP grants accept conditions on filesystem
 entries, not on the MCP table.
@@ -765,6 +766,8 @@ secret.ref = "env://GITHUB_TOKEN"
 | `secret.ref` | `env://<NAME>` reads a host variable; `aws://<profile>` signs with an AWS profile; `aws://` with no profile signs with the host's default AWS credential chain. A reference in a scheme that a plugin or the profile declares is read by that source's program. Input/environment `from` uses `env:<NAME>` instead. |
 | `secret.header` | Optional HTTP header, such as `x-api-key` |
 | `secret.phantom_prefix` | Optional prefix for the stand-in value, such as `sk-ant-`, when the agent checks key format |
+| `secret.env` | Variable, or list of variables, that hold the stand-in; with `env://`, the list includes that variable |
+| `credential.<id>` | One of several credentials on the route, each with the keys of `secret`; a route holds `secret` or `credential`, not both |
 
 The agent receives a stand-in, and the box supplies the real credential on requests. Do not
 also forward the credential in `env` or through an input. Give a credentialed route one

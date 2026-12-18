@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use credentials::{Backend, DestinationPattern, Locator, RouteSpec, Vault, VaultConfig};
 use egress_gateway::{
     AuditDecision, CapabilitySet, CredentialCapability, EffectAttempt, EffectInterceptor,
-    EffectOutcome, EffectPermit, MitmConfig, MitmInterceptor, StubEmitter,
+    EffectOutcome, EffectPermit, MitmConfig, MitmHandle, MitmInterceptor, StubEmitter,
 };
 
 /// Allows every effect.
@@ -80,21 +80,27 @@ fn refuse_link_local() -> Arc<dyn EffectInterceptor> {
     Arc::new(RefuseLinkLocal)
 }
 
-/// A tiny in-process plaintext HTTP upstream: accepts one connection, reads a request head, and
-/// replies `200 OK` with a fixed body. Returns its bound address.
-fn spawn_echo_upstream() -> std::net::SocketAddr {
+/// A tiny in-process plaintext HTTP upstream that reads each connection's request head and replies
+/// `200 OK` with a fixed body: its bound address, and how many connections it has accepted.
+fn spawn_echo_upstream() -> (std::net::SocketAddr, Arc<AtomicU32>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    std::thread::spawn(move || {
-        for incoming in listener.incoming() {
-            let Ok(mut stream) = incoming else { continue };
-            let mut buf = [0u8; 1024];
-            let _ = stream.read(&mut buf);
-            let _ = stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+    let accepted = Arc::new(AtomicU32::new(0));
+    std::thread::spawn({
+        let accepted = accepted.clone();
+        move || {
+            for incoming in listener.incoming() {
+                let Ok(mut stream) = incoming else { continue };
+                accepted.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                );
+            }
         }
     });
-    addr
+    (addr, accepted)
 }
 
 /// The adapter binds a real localhost port and surfaces the handle wiring (port, env vars).
@@ -126,7 +132,7 @@ fn adapter_starts_and_surfaces_handle_wiring() {
 /// three authorizations.
 #[test]
 fn a_plaintext_upstream_is_no_longer_reachable_un_inspected() {
-    let upstream = spawn_echo_upstream();
+    let (upstream, _) = spawn_echo_upstream();
     let host = "127.0.0.1";
 
     let handle = MitmInterceptor::start(
@@ -204,36 +210,33 @@ fn answer_to(
     )
 }
 
-/// A caller without the expected token gets the `407` challenge on both paths and opens no upstream
-/// socket, and a caller with it passes.
-#[test]
-fn only_the_expected_proxy_credentials_pass_on_both_paths() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let upstream = listener.local_addr().unwrap();
-    let accepted = Arc::new(AtomicU32::new(0));
-    std::thread::spawn({
-        let accepted = accepted.clone();
-        move || {
-            for incoming in listener.incoming() {
-                let Ok(mut stream) = incoming else { continue };
-                accepted.fetch_add(1, Ordering::SeqCst);
-                let mut buf = [0u8; 1024];
-                let _ = stream.read(&mut buf);
-                let _ = stream.write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-                );
-            }
-        }
-    });
-    let handle = MitmInterceptor::start(
+/// A gateway that serves only a caller presenting `token`, under an authority that allows every
+/// effect.
+fn gateway_expecting(token: &str) -> egress_gateway::Result<MitmHandle> {
+    MitmInterceptor::start(
         MitmConfig {
-            expected_token: Some("tok".to_string()),
+            expected_token: Some(token.to_string()),
             ..MitmConfig::default()
         },
         CapabilitySet::default(),
         permit_everything(),
     )
-    .unwrap();
+}
+
+/// The `407` answer that challenges a caller for the box's proxy credentials.
+fn challenged() -> (String, Option<String>) {
+    (
+        "HTTP/1.1 407 proxy authentication required".to_string(),
+        Some(r#"Basic realm="strands-box""#.to_string()),
+    )
+}
+
+/// A caller without the expected token gets the `407` challenge on both paths and opens no upstream
+/// socket, and a caller with it passes.
+#[test]
+fn only_the_expected_proxy_credentials_pass_on_both_paths() {
+    let (upstream, accepted) = spawn_echo_upstream();
+    let handle = gateway_expecting("tok").unwrap();
     let proxy = handle.port().expect("TCP mode has a port");
     let target = format!("127.0.0.1:{}", upstream.port());
     let connect = format!("CONNECT {target}");
@@ -245,12 +248,6 @@ fn only_the_expected_proxy_credentials_pass_on_both_paths() {
                 answer_to(proxy, request_line, &target, *credentials)
             })
             .collect()
-    };
-    let challenged = || {
-        (
-            "HTTP/1.1 407 proxy authentication required".to_string(),
-            Some(r#"Basic realm="strands-box""#.to_string()),
-        )
     };
 
     let refused = answers(&[
@@ -298,15 +295,7 @@ fn only_the_expected_proxy_credentials_pass_on_both_paths() {
 /// gateway's own WebSocket refusal with it.
 #[test]
 fn a_plain_websocket_handshake_meets_the_caller_check_first() {
-    let handle = MitmInterceptor::start(
-        MitmConfig {
-            expected_token: Some("tok".to_string()),
-            ..MitmConfig::default()
-        },
-        CapabilitySet::default(),
-        permit_everything(),
-    )
-    .unwrap();
+    let handle = gateway_expecting("tok").unwrap();
     let proxy = handle.port().expect("TCP mode has a port");
     let handshake = |credentials: &str| {
         exchange(
@@ -319,13 +308,7 @@ fn a_plain_websocket_handshake_meets_the_caller_check_first() {
         )
     };
 
-    assert_eq!(
-        handshake(""),
-        (
-            "HTTP/1.1 407 proxy authentication required".to_string(),
-            Some(r#"Basic realm="strands-box""#.to_string()),
-        )
-    );
+    assert_eq!(handshake(""), challenged());
     assert_eq!(
         handshake("Proxy-Authorization: Basic tok\r\n"),
         ("HTTP/1.1 403 Forbidden".to_string(), None)
@@ -336,15 +319,7 @@ fn a_plain_websocket_handshake_meets_the_caller_check_first() {
 /// reads the body the request states.
 #[test]
 fn a_refused_plain_caller_is_answered_before_its_body_is_read() {
-    let handle = MitmInterceptor::start(
-        MitmConfig {
-            expected_token: Some("tok".to_string()),
-            ..MitmConfig::default()
-        },
-        CapabilitySet::default(),
-        permit_everything(),
-    )
-    .unwrap();
+    let handle = gateway_expecting("tok").unwrap();
     let proxy = handle.port().expect("TCP mode has a port");
 
     // Each request states a body of 1024 bytes and sends none of it.
@@ -363,13 +338,7 @@ fn a_refused_plain_caller_is_answered_before_its_body_is_read() {
 
     assert_eq!(
         answers,
-        [
-            (
-                "HTTP/1.1 407 proxy authentication required".to_string(),
-                Some(r#"Basic realm="strands-box""#.to_string()),
-            ),
-            ("HTTP/1.1 400 bad request".to_string(), None),
-        ]
+        [challenged(), ("HTTP/1.1 400 bad request".to_string(), None)]
     );
 }
 
@@ -403,10 +372,6 @@ fn only_a_caller_that_presents_other_credentials_is_recorded_and_none_reaches_po
     )
     .unwrap();
     let proxy = handle.port().expect("TCP mode has a port");
-    let challenged = (
-        "HTTP/1.1 407 proxy authentication required".to_string(),
-        Some(r#"Basic realm="strands-box""#.to_string()),
-    );
     let recorded = || -> Vec<_> {
         emitter
             .records()
@@ -447,7 +412,7 @@ fn only_a_caller_that_presents_other_credentials_is_recorded_and_none_reaches_po
             None,
         ),
     ];
-    assert_eq!(unanswered, [challenged.clone(), challenged.clone()]);
+    assert_eq!(unanswered, [challenged(), challenged()]);
     // The gateway emits a record before it answers, so one would be here by now.
     assert_eq!(
         recorded(),
@@ -477,10 +442,7 @@ fn only_a_caller_that_presents_other_credentials_is_recorded_and_none_reaches_po
             Some("Basic t\u{f6}k"),
         ),
     ];
-    assert_eq!(
-        foreign,
-        [challenged.clone(), challenged.clone(), challenged]
-    );
+    assert_eq!(foreign, [challenged(), challenged(), challenged()]);
     let reason = "the caller presented proxy credentials that are not this box's, and the gateway \
                   serves only the processes of its own box";
     let denied = |host: &str, port: u16| {
@@ -515,16 +477,9 @@ fn only_a_caller_that_presents_other_credentials_is_recorded_and_none_reaches_po
 #[test]
 fn an_expected_token_that_is_empty_or_that_no_caller_could_present_refuses_startup() {
     let started = |token: &str| {
-        MitmInterceptor::start(
-            MitmConfig {
-                expected_token: Some(token.to_string()),
-                ..MitmConfig::default()
-            },
-            CapabilitySet::default(),
-            permit_everything(),
-        )
-        .err()
-        .map(|error| error.to_string())
+        gateway_expecting(token)
+            .err()
+            .map(|error| error.to_string())
     };
     assert_eq!(
         ["", "tok ", "t\u{f6}k", "Basic dG9r", "dG9r"].map(started),
@@ -628,7 +583,7 @@ fn unique_sock_path() -> PathBuf {
 /// client CONNECTs, the proxy pins + tunnels to the plaintext upstream, and the reply comes back.
 #[test]
 fn af_unix_pin_serves_connect_end_to_end() {
-    let upstream = spawn_echo_upstream();
+    let (upstream, _) = spawn_echo_upstream();
     let host = "127.0.0.1";
     let sock = unique_sock_path();
     // A stale socket file from a crashed prior run would fail bind; clear it first (best-effort).
