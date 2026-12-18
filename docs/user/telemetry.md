@@ -215,8 +215,18 @@ log record's `event_name` field is `strands.box.policy.decision`, and the scope 
 |---|---|
 | The decision | `strands.box.policy.action`, `.resource`, `.verdict`, `.cause`, `.reason` on a denial, and `.principal` |
 | The governing rule | `strands.box.policy.rule`, `.description`, `.category`, and `.determining.ids`, which lists every policy that determined the decision |
-| Correlation | `strands.box.request.id` on an egress decision, `jsonrpc.request.id` on an MCP request, and `strands.box.trace.parent_span_id` on the log record |
+| Correlation | `strands.box.request.id` on an egress decision, `jsonrpc.request.id` on an MCP request, `strands.box.shell.call.id` on a decision made during a shell call, and `strands.box.trace.parent_span_id` on the log record |
 | What it was about | `server.address` and `server.port` on a network decision, `http.request.method` on a request, `file.path` on an `fs:*` decision, and `process.command`, `process.command_args`, and `process.working_directory` on a shell decision |
+
+`strands.box.shell.call.id` names one call into Box's Shell, such as one `bash -c` from the
+agent, with 32 hexadecimal characters Box mints when the call starts. Every decision that call
+produces carries it: the files the call read, each `shell:exec`, and each `http:request` and
+`net:connect` its own `curl` or `fetch` sent through the egress gateway. So a reader can tell which
+commands sent a request, for example that a request to a hook's address came from the call that
+read the hook script. Box never takes the name from a request: a request names a call only when
+Box's Shell sent it while that call was running. A request from a program the box runs directly,
+such as the agent itself or an MCP server, carries none. The name says which call sent a request,
+not that the call is what it claims to be: a command can still run the hook script itself.
 
 `strands.box.policy.verdict` holds `deny` or `permit`. `strands.box.policy.cause` holds one of six
 values: `permitted`, `forbidden`, `no_match`, `policy_pending`, `internal_fault`, and `enforcement`.

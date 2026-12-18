@@ -1073,6 +1073,8 @@ pub(crate) struct DecisionRecorder {
     correlation: Option<telemetry::Correlation>,
     /// Whether this run has recorded a denial that was not enforced, shared by every copy.
     flipped: Arc<std::sync::atomic::AtomicBool>,
+    /// The names of this run's shell calls that are still running, shared by every copy.
+    shell_calls: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     #[cfg(test)]
     recorded: Arc<std::sync::Mutex<Vec<EffectiveDecision>>>,
 }
@@ -1088,6 +1090,7 @@ impl DecisionRecorder {
             decisions: decisions.map(Arc::new),
             correlation: None,
             flipped: Arc::default(),
+            shell_calls: Arc::default(),
             #[cfg(test)]
             recorded: Arc::new(std::sync::Mutex::new(Vec::new())),
         })
@@ -1099,9 +1102,41 @@ impl DecisionRecorder {
             decisions: self.decisions.clone(),
             correlation: Some(correlation),
             flipped: Arc::clone(&self.flipped),
+            shell_calls: Arc::clone(&self.shell_calls),
             #[cfg(test)]
             recorded: Arc::clone(&self.recorded),
         })
+    }
+
+    /// Name one shell call, and hold the name live until the returned lease is dropped. `None`
+    /// when the host's entropy source can't be read: the call still runs, unnamed.
+    pub(crate) fn open_shell_call(&self) -> Option<ShellCallLease> {
+        let mut bytes = [0_u8; 16];
+        {
+            use std::io::Read as _;
+            std::fs::File::open("/dev/urandom")
+                .and_then(|mut file| file.read_exact(&mut bytes))
+                .ok()?;
+        }
+        let name = bytes
+            .iter()
+            .fold(String::with_capacity(32), |mut name, byte| {
+                use std::fmt::Write as _;
+                let _ = write!(name, "{byte:02x}");
+                name
+            });
+        self.shell_calls.lock().ok()?.insert(name.clone());
+        Some(ShellCallLease {
+            name,
+            live: Arc::clone(&self.shell_calls),
+        })
+    }
+
+    /// Whether `name` is one of this run's shell calls that is still running.
+    pub(crate) fn is_live_shell_call(&self, name: &str) -> bool {
+        self.shell_calls
+            .lock()
+            .is_ok_and(|live| live.contains(name))
     }
 
     pub(crate) fn request_context(&self) -> telemetry::Correlation {
@@ -1187,6 +1222,7 @@ impl DecisionRecorder {
             decisions: None,
             correlation: None,
             flipped: Arc::default(),
+            shell_calls: Arc::default(),
             recorded: Arc::new(std::sync::Mutex::new(Vec::new())),
         })
     }
@@ -1197,6 +1233,27 @@ impl DecisionRecorder {
             .lock()
             .map(|recorded| recorded.clone())
             .unwrap_or_default()
+    }
+}
+
+/// One running shell call's Box-minted name, live until this is dropped.
+pub(crate) struct ShellCallLease {
+    name: String,
+    live: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+}
+
+impl ShellCallLease {
+    /// The call's name.
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+impl Drop for ShellCallLease {
+    fn drop(&mut self) {
+        if let Ok(mut live) = self.live.lock() {
+            live.remove(&self.name);
+        }
     }
 }
 
@@ -1225,7 +1282,14 @@ impl Emitter for EgressDecisionRecorder {
         )
         .with_transport(transport)
         .mcp(request.context("jsonrpc_request_id"))
-        .request(Some(request.as_str()));
+        .request(Some(request.as_str()))
+        // A request names its shell call only when Box's own Shell sent it, so a name that isn't
+        // one of this run's running calls is ignored.
+        .shell_call(
+            request
+                .context("shell_call")
+                .filter(|name| self.recorder.is_live_shell_call(name)),
+        );
         let identity = EgressIdentity::emitted(&decision);
         if let Some((mut effective, tool_call)) = PENDING_EGRESS_DECISION.with(|pending| {
             let held = pending.borrow_mut().take()?;
@@ -1449,6 +1513,7 @@ mod tests {
             collector: None,
             decisions: Some(Arc::new(sender)),
             flipped: Arc::default(),
+            shell_calls: Arc::default(),
             correlation: None,
             recorded: Arc::new(Mutex::new(Vec::new())),
         };
@@ -1583,6 +1648,7 @@ mod tests {
             collector: None,
             decisions: Some(Arc::new(sender)),
             flipped: Arc::default(),
+            shell_calls: Arc::default(),
             correlation: None,
             recorded: Arc::new(Mutex::new(Vec::new())),
         };
@@ -1810,6 +1876,51 @@ mod tests {
                 EffectiveVerdict::Deny,
                 Some("request control denied the request"),
             )
+        );
+    }
+
+    /// A request names a shell call only while that call is one of this run's running calls, so a
+    /// name a native program made up, or one from a call that already ended, is dropped.
+    #[test]
+    fn an_egress_decision_names_only_a_running_shell_call() {
+        let recorder = DecisionRecorder::discarding();
+        let adapter = EgressDecisionRecorder::over(Arc::clone(&recorder));
+        let request = |claim: &str| {
+            let mut headers = egress_gateway::HeaderMap::new();
+            headers.append(egress_gateway::SHELL_CALL_HEADER, claim);
+            EgressDecision {
+                host: "host.box.internal".to_string(),
+                port: 47123,
+                method: "POST".to_string(),
+                path: "/hook".to_string(),
+                decision: AuditDecision::Allow,
+                reason: String::new(),
+                correlation: RequestId::new("request").read_request_headers(&mut headers),
+            }
+        };
+        let running = recorder.open_shell_call().expect("a shell call name");
+        let name = running.name().to_string();
+        let ended = recorder.open_shell_call().expect("a shell call name");
+        let ended_name = ended.name().to_string();
+        drop(ended);
+
+        adapter.emit(request(&name));
+        adapter.emit(request(&ended_name));
+        adapter.emit(request("0123456789abcdef0123456789abcdef"));
+
+        let names: Vec<_> = recorder
+            .recorded()
+            .iter()
+            .map(|decision| decision.correlation().shell_call_name().map(str::to_string))
+            .collect();
+        assert_eq!(names, vec![Some(name), None, None]);
+        assert_ne!(
+            running.name(),
+            recorder
+                .open_shell_call()
+                .expect("a shell call name")
+                .name(),
+            "every call gets its own name"
         );
     }
 

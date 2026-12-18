@@ -1077,6 +1077,14 @@ async fn serve_transport(
                         .await?;
                         continue;
                     }
+                    // Box names the call itself, so every record it produces, and every request
+                    // its Shell sends through the gateway, carries a name the caller can't set.
+                    let shell_call = spec.recorder.open_shell_call();
+                    let correlation = correlation.shell_call(
+                        shell_call
+                            .as_ref()
+                            .map(crate::run::telemetry::ShellCallLease::name),
+                    );
                     let recorder = spec.recorder.for_request(correlation.clone());
                     match spec.build_on(Arc::clone(&slot.backend), &recorder) {
                         Ok(shell) => slot.program.use_shell(shell),
@@ -1114,6 +1122,7 @@ async fn serve_transport(
                             ))
                             .await
                             .unwrap_or(BOUNDARY_FAILURE_STATUS);
+                        drop(shell_call);
                         // A send failure means the connection is already gone, which drops the slot
                         // and reaps the Program — the same outcome by a shorter path.
                         let _ = finished

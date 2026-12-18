@@ -132,7 +132,8 @@ async fn run_l7_legs(
     handshake: Handshake<websocket::Upgrade>,
     revalidate: impl FnOnce(&str, &str, &HeaderMap) -> Result<()>,
 ) -> Result<WorkloadResponse> {
-    let correlation = correlation.with_headers(&req.headers);
+    // The shell-call claim is the box's to check, never the upstream's to read.
+    let correlation = correlation.read_request_headers(&mut req.headers);
     let mcp = state.mcp_server_for(&connect.host).is_some();
     let correlation = if mcp {
         correlation.with_mcp(&req.body)
