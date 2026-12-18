@@ -30,8 +30,10 @@ fn egress(host: &FakeHost, agent: &str, pack: &str, auth: Option<&str>) -> toml:
         trial = trial.option("bedrock.sign-in", auth);
     }
     let generated = trial.generate().expect("a configuration");
-    let file: toml::Table = toml::from_str(generated.box_toml()).expect("TOML");
-    file["egress"].as_table().expect("egress").clone()
+    box_toml(&generated)["egress"]
+        .as_table()
+        .expect("egress")
+        .clone()
 }
 
 #[test]

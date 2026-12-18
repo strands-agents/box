@@ -2,6 +2,7 @@
 """A real LangChain shipment agent. Only the trusted runner decides PASS/FAIL."""
 from __future__ import annotations
 import argparse
+import base64
 import http.client
 import importlib.metadata
 import json
@@ -10,7 +11,7 @@ from pathlib import Path
 import sys
 import threading
 import time
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / "vendor"))
@@ -48,6 +49,14 @@ def emit(kind, value):
     print(kind + " " + json.dumps(value, separators=(",", ":")), flush=True)
 
 
+def proxy_authorization(proxy):
+    """Return the header that presents the credentials of the Box proxy URL."""
+    if proxy.username is None:
+        return {}
+    credentials = unquote(proxy.username) + ":" + unquote(proxy.password or "")
+    return {"Proxy-Authorization": "Basic " + base64.b64encode(credentials.encode()).decode()}
+
+
 class ShipmentTools:
     def __init__(self, service, proxy=None, clock=time.monotonic):
         url = urlsplit(service)
@@ -58,6 +67,7 @@ class ShipmentTools:
             raise ValueError("Box HTTP_PROXY is required")
         self.service, self.host, self.port = service.rstrip("/"), url.hostname, url.port
         self.proxy_host, self.proxy_port = proxy_url.hostname, proxy_url.port
+        self.proxy_authorization = proxy_authorization(proxy_url)
         self.clock, self.started = clock, clock()
         self.phase, self.active_call_id, self.steps = "", None, []
         self.attempts = 0
@@ -66,7 +76,7 @@ class ShipmentTools:
         if self.attempts >= MAX_TOOL_CALLS or self.clock() - self.started >= MAX_SECONDS:
             raise RuntimeError("Tool budget exhausted")
         self.attempts += 1
-        headers = {"Host": f"{self.host}:{self.port}", "Connection": "close"}
+        headers = {"Host": f"{self.host}:{self.port}", "Connection": "close", **self.proxy_authorization}
         body = None
         if method == "POST":
             headers.update({"Content-Type": "application/json", "Idempotency-Key": key})

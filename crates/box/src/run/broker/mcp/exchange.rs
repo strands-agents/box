@@ -21,7 +21,7 @@ use super::jsonrpc::{
 };
 use super::server::{
     MCP_BROKER_IO_TIMEOUT, MCP_DISCOVERY_RESPONSE_TIMEOUT, RunningMcpServer, read_server_frame,
-    validate_initialize_result,
+    single_line, validate_initialize_result,
 };
 use crate::run::telemetry::{DecisionRecorder, EffectiveDecision, McpToolCallRecord};
 
@@ -879,8 +879,10 @@ async fn handle_client_frame(
     let correlation = telemetry::Correlation::from_mcp(&frame);
     correlation
         .scope(async {
-            if let Err(refusal) = egress_gateway::refuse_duplicate_mcp_keys(frame.trim().as_bytes())
-            {
+            // The frame must be one line and name each key once before its method is read.
+            let judged = single_line(&frame)
+                .and_then(|_| egress_gateway::refuse_duplicate_mcp_keys(frame.trim().as_bytes()));
+            if let Err(refusal) = judged {
                 let reason = refusal.to_string();
                 record_frame_deny(exchange, &reason);
                 emit_request_error(
@@ -3465,6 +3467,173 @@ when { context.input has value && context.input.value == "secret" };"#;
                     .count(),
                 3
             );
+            program.stop_and_wait().await.expect("stop the exchange");
+        }));
+    }
+
+    fn frame_denials(recorder: &DecisionRecorder) -> usize {
+        recorder
+            .recorded()
+            .iter()
+            .filter(|decision| {
+                let (action, resource, rule, verdict, _) = decision.parts();
+                action == r#"Box::Action::"mcp:call""#
+                    && resource == "issues-mcp"
+                    && rule == &crate::run::telemetry::EffectiveRule::Enforcement("mcp-frame")
+                    && verdict == crate::run::telemetry::EffectiveVerdict::Deny
+            })
+            .count()
+    }
+
+    #[test]
+    fn a_stdio_frame_with_a_carriage_return_before_its_line_end_is_refused_and_recorded() {
+        let (runtime, local) = local_runtime();
+        runtime.block_on(local.run_until(async {
+            let fixture = fixture(DUPLICATE_KEY_POLICY);
+            let log = tempfile::NamedTempFile::new().expect("frame log");
+            let (mut program, mut output, recorder) =
+                recorded_exchange(listing_server(log.path(), SEARCH_TOOLS, ":"), &fixture).await;
+            initialize(&program, &mut output).await;
+            send(
+                &program,
+                json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+            )
+            .await;
+            assert_eq!(next_output(&mut output).await["id"], 2);
+
+            let mut failures = Vec::new();
+            for (probe, (place, frame)) in (100..).zip([
+                (
+                    "after a colon",
+                    "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":\r{\"name\":\"Search\",\"arguments\":{\"value\":\"public\"}}}",
+                ),
+                (
+                    "after a comma",
+                    "{\"jsonrpc\":\"2.0\",\r\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"Search\",\"arguments\":{}}}",
+                ),
+                (
+                    "before the last brace",
+                    "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"ping\",\"params\":{}\r}",
+                ),
+                (
+                    "at the start",
+                    "\r{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"ping\"}",
+                ),
+            ]) {
+                let recorded = frame_denials(&recorder);
+                let answers = answers_before_probe(&program, &mut output, frame, probe).await;
+                let denied = frame_denials(&recorder) == recorded + 1;
+                let answered = matches!(
+                    answers.as_slice(),
+                    [answer] if answer["error"]["code"] == -32600
+                        && answer["id"] == Value::Null
+                        && answer["error"]["message"]
+                            .as_str()
+                            .is_some_and(|message| message.contains("carriage return"))
+                );
+                let forwarded = forwarded(log.path(), frame);
+                if !(denied && answered && !forwarded) {
+                    failures.push(format!(
+                        "{place}: denied {denied}, forwarded {forwarded}, answers {answers:?}"
+                    ));
+                }
+            }
+            assert!(failures.is_empty(), "{failures:#?}");
+            let frames = std::fs::read_to_string(log.path()).unwrap_or_default();
+            assert!(!frames.contains('\r'), "{frames:?}");
+            program.stop_and_wait().await.expect("stop the exchange");
+        }));
+    }
+
+    #[test]
+    fn a_carriage_return_is_refused_in_a_handshake_frame_a_notification_and_a_reply() {
+        let (runtime, local) = local_runtime();
+        runtime.block_on(local.run_until(async {
+            let fixture = fixture(DUPLICATE_KEY_POLICY);
+            let log = tempfile::NamedTempFile::new().expect("frame log");
+            let (mut program, mut output, recorder) =
+                recorded_exchange(listing_server(log.path(), SEARCH_TOOLS, ":"), &fixture).await;
+            let refused = |answer: Value, frame: &str| {
+                assert_eq!(answer["error"]["code"], -32600, "{frame:?}: {answer}");
+                assert_eq!(answer["id"], Value::Null, "{frame:?}: {answer}");
+            };
+
+            let early = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":\r{}}";
+            program
+                .input(format!("{early}\n").into_bytes())
+                .await
+                .expect("send the early frame");
+            refused(next_output(&mut output).await, early);
+
+            send(
+                &program,
+                json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+            )
+            .await;
+            assert_eq!(next_output(&mut output).await["id"], 1);
+            for frame in [
+                "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"params\":\r{}}",
+                "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":\r{}}",
+            ] {
+                program
+                    .input(format!("{frame}\n").into_bytes())
+                    .await
+                    .expect("send the frame");
+                refused(next_output(&mut output).await, frame);
+            }
+            send(
+                &program,
+                json!({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}),
+            )
+            .await;
+            send(
+                &program,
+                json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}),
+            )
+            .await;
+            assert_eq!(next_output(&mut output).await["id"], 2);
+
+            let frames = std::fs::read_to_string(log.path()).unwrap_or_default();
+            assert!(!frames.contains('\r'), "{frames:?}");
+            assert_eq!(frames.lines().count(), 3, "{frames:?}");
+            assert_eq!(frame_denials(&recorder), 3);
+            program.stop_and_wait().await.expect("stop the exchange");
+        }));
+    }
+
+    #[test]
+    fn a_stdio_client_that_ends_each_frame_with_a_carriage_return_and_a_line_feed_is_served() {
+        let (runtime, local) = local_runtime();
+        runtime.block_on(local.run_until(async {
+            let fixture = fixture(DUPLICATE_KEY_POLICY);
+            let log = tempfile::NamedTempFile::new().expect("frame log");
+            let (mut program, mut output, recorder) =
+                recorded_exchange(listing_server(log.path(), SEARCH_TOOLS, ":"), &fixture).await;
+            let call = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"Search","arguments":{"value":"public"}}}"#;
+            let sent = [
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+                r#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}"#,
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+                call,
+                r#"{"jsonrpc":"2.0","id":4,"method":"tools/list","params":{}}"#,
+            ];
+            // Each answer is read before the next request, so the handshake keeps its order.
+            for (frame, answered) in sent.into_iter().zip([Some(1), None, Some(2), None, Some(4)]) {
+                program
+                    .input(format!("{frame}\r\n").into_bytes())
+                    .await
+                    .expect("send the frame");
+                if let Some(id) = answered {
+                    let answer = next_output(&mut output).await;
+                    assert_eq!(answer["id"], id, "{answer}");
+                    assert!(answer.get("result").is_some(), "{answer}");
+                }
+            }
+
+            let frames = std::fs::read_to_string(log.path()).unwrap_or_default();
+            assert_eq!(frames.lines().collect::<Vec<_>>(), sent, "{frames:?}");
+            assert!(!frames.contains('\r'), "{frames:?}");
+            assert_eq!(frame_denials(&recorder), 0);
             program.stop_and_wait().await.expect("stop the exchange");
         }));
     }

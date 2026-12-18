@@ -24,10 +24,8 @@ struct CoordinatorState {
     verdict_ran: bool,
 }
 
-/// Runs the single cross-door `finish_mcp_discovery` verdict once every configured door has drained
-/// its discovery. It replaces the shared atomic that let the egress door reach into the stdio
-/// registry's completion check, and closes the re-trigger gap: each door reports with an explicit
-/// call, so the door that finishes last runs the verdict itself.
+/// Runs the single cross-door `finish_mcp_discovery` verdict in whichever configured door reports
+/// last that it has drained its discovery.
 pub(crate) struct DiscoveryCoordinator {
     state: Mutex<CoordinatorState>,
     policy: Arc<PolicyEngine>,

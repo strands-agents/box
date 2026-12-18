@@ -44,7 +44,7 @@ SYSTEM_PROMPT = (
 def make_client(environment):
     """Use the Box proxy, certificate, and credential placeholder for Google requests."""
     proxy = environment["HTTPS_PROXY"]
-    endpoint(proxy, {"127.0.0.1", "localhost"})
+    endpoint(proxy, {"127.0.0.1", "localhost"}, credentials=True)
     placeholder = environment["GOOGLE_TOKEN"]
     if not placeholder.startswith("strands_box_"):
         raise ValueError("GOOGLE_TOKEN must contain a Box credential placeholder")

@@ -14,7 +14,7 @@ fn npm_is_keyed_on_its_script_and_finds_node_through_its_own_path() {
         npm.identity,
         host.brew().join("lib/node_modules/npm/bin/npm-cli.js")
     );
-    let file: toml::Value = toml::from_str(generated.box_toml()).expect("TOML");
+    let file = box_toml(&generated);
     let path = file["tool"]["npm"]["env"]["PATH"].as_str().expect("a PATH");
     assert!(path.starts_with(&format!(
         "{}:",

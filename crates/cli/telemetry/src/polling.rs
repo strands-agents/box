@@ -22,6 +22,9 @@ const ACTIONS: [&str; 12] = [
     "mcp_tool",
     "unknown",
 ];
+const FS_OTHER: usize = 4;
+const MCP_TOOL: usize = 10;
+const UNKNOWN_ACTION: usize = ACTIONS.len() - 1;
 const OUTCOMES: [&str; 7] = [
     "permitted",
     "forbidden",
@@ -52,34 +55,31 @@ impl ActionCatalog {
     }
 
     fn action(&self, decision: &Decision) -> usize {
-        let unknown = ACTIONS.len() - 1;
+        let category = Some(decision.category.as_str());
         if !self.known || decision.category.starts_with("Tool::") {
-            return unknown;
+            return UNKNOWN_ACTION;
         }
         if self.mcp.contains(&decision.category) {
-            let collision = ACTIONS.iter().any(|action| {
-                action
-                    .split_once(':')
-                    .is_some_and(|(category, _)| category == decision.category)
-            });
-            return if collision { unknown } else { 10 };
+            let collision = ACTIONS.iter().any(|action| namespace(action) == category);
+            return if collision { UNKNOWN_ACTION } else { MCP_TOOL };
         }
-        if !decision
-            .action
-            .split_once(':')
-            .is_some_and(|(category, _)| category == decision.category)
-        {
-            return unknown;
+        if namespace(&decision.action) != category {
+            return UNKNOWN_ACTION;
         }
         ACTIONS
             .iter()
             .position(|action| *action == decision.action)
             .unwrap_or(if decision.category == "fs" {
-                4
+                FS_OTHER
             } else {
-                unknown
+                UNKNOWN_ACTION
             })
     }
+}
+
+/// The namespace before the first `:` of `action`, or none when it has no `:`.
+fn namespace(action: &str) -> Option<&str> {
+    action.split_once(':').map(|(namespace, _)| namespace)
 }
 
 fn mcp_namespace(name: &str) -> String {
@@ -131,7 +131,7 @@ impl DecisionInterval {
         Self {
             started,
             catalog,
-            counts: [[0; OUTCOMES.len()]; ACTIONS.len()],
+            counts: Default::default(),
         }
     }
 
@@ -154,7 +154,7 @@ impl DecisionInterval {
     pub fn finish(&mut self, completed: Instant, complete: bool) -> Option<Polling> {
         let duration = completed.saturating_duration_since(self.started);
         self.started = completed;
-        let counts = std::mem::replace(&mut self.counts, [[0; OUTCOMES.len()]; ACTIONS.len()]);
+        let counts = std::mem::take(&mut self.counts);
         complete.then(|| Polling {
             interval_duration_ms: elapsed_ms(duration),
             decisions: counts
