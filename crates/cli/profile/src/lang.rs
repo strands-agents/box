@@ -4260,6 +4260,13 @@ struct Resolver<'a, S> {
     skipped: BTreeMap<PathBuf, (PathBuf, String)>,
     /// Each filesystem entry that the walk kept: its key, its text, and its path as written.
     entries: Vec<(String, String, PathBuf)>,
+    /// The process and list of the filesystem list that the walk is in.
+    list: Option<(String, String)>,
+    /// Each read, write, or exec entry the walk kept: its process, list, key, and path.
+    grants: Vec<(String, String, String, PathBuf)>,
+    /// Each optional `deny` or `deny_write` entry dropped because its path is absent: its process,
+    /// list, key, and path.
+    absent_denies: Vec<(String, String, String, PathBuf)>,
 }
 
 /// The character that stands for a pack's literal `*` in a path until it is matched.
@@ -4382,6 +4389,9 @@ pub(crate) fn expand(
         agent_root: None,
         skipped: BTreeMap::new(),
         entries: Vec::new(),
+        list: None,
+        grants: Vec::new(),
+        absent_denies: Vec::new(),
     };
     let mut table = resolver.fill(table).map_err(|reason| Unresolved {
         reason,
@@ -4712,6 +4722,9 @@ const HOOK_KEYS: &[&str] = &[
     "disable-key",
 ];
 
+/// The filesystem lists that refuse a path.
+const DENY_LISTS: &[&str] = &["deny", "deny_write"];
+
 /// The filesystem lists Box Core reads.
 const FILESYSTEM_LISTS: &[&str] = &[
     "read",
@@ -4735,9 +4748,53 @@ impl<S: Sources> Resolver<'_, S> {
             unreachable!("a table stays a table");
         };
         self.refuse_under_grants(&table)?;
+        self.refuse_absent_denies_under_grants()?;
         self.refuse_planted_links(&table)?;
         self.refuse_node_agent(&table)?;
         Ok(table)
+    }
+
+    /// Record `path`, kept at `at`, when the list the walk is in reads, writes, or runs.
+    fn record_grant(&mut self, at: &str, path: &Path) {
+        if let Some((process, list)) = &self.list
+            && !DENY_LISTS.contains(&list.as_str())
+        {
+            self.grants.push((
+                process.clone(),
+                list.clone(),
+                at.to_string(),
+                path.to_path_buf(),
+            ));
+        }
+    }
+
+    /// Refuse an optional `deny` or `deny_write` path that is absent at the start and lies inside
+    /// a grant of the same process, because Box Core refuses only a path that exists, so a file
+    /// made there during the run would be reachable.
+    fn refuse_absent_denies_under_grants(&self) -> Result<(), String> {
+        for (process, list, at, path) in &self.absent_denies {
+            let reached = |grant_list: &str| match list.as_str() {
+                "deny_write" => matches!(grant_list, "write" | "write_file"),
+                _ => !matches!(grant_list, "list" | "metadata"),
+            };
+            let real = resolved(path);
+            let covering = self
+                .grants
+                .iter()
+                .find(|(grant_process, grant_list, _, grant)| {
+                    (process.is_empty() || grant_process == process)
+                        && reached(grant_list)
+                        && (path.starts_with(grant) || real.starts_with(resolved(grant)))
+                });
+            if let Some((_, _, grant_at, grant)) = covering {
+                return Err(format!(
+                    "`{at}` = {} is optional and not there, so Box cannot refuse it, but                      `{grant_at}` = {} holds it, and a file made there during the run would be                      reachable; name a folder for `{grant_at}` that does not hold it",
+                    path.display(),
+                    grant.display()
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Refuse a filesystem entry that resolves through a link inside a place a box can write: the
@@ -5966,16 +6023,31 @@ impl<S: Sources> Resolver<'_, S> {
                 }
                 let tool = (resolved && !deny).then(|| at[1].clone());
                 let read_file = at.last().is_some_and(|list| list == "read_file");
+                let process = if at[0] == PROFILE_FILESYSTEM {
+                    String::new()
+                } else {
+                    at[..at.len() - 2].join(".")
+                };
+                self.list = Some((process, at[at.len() - 1].clone()));
                 let mut kept = Vec::new();
                 for (index, item) in items.iter().enumerate() {
                     let at = format!("{here}[{index}]");
-                    for path in self.entry(item, &at, tool.as_deref(), read_file)? {
+                    let paths = self.entry(item, &at, tool.as_deref(), read_file);
+                    let paths = match paths {
+                        Ok(paths) => paths,
+                        Err(reason) => {
+                            self.list = None;
+                            return Err(reason);
+                        }
+                    };
+                    for path in paths {
                         let path = toml::Value::String(path);
                         if !kept.contains(&path) {
                             kept.push(path);
                         }
                     }
                 }
+                self.list = None;
                 if read_file {
                     let targets: Vec<_> = kept
                         .iter()
@@ -6213,8 +6285,19 @@ impl<S: Sources> Resolver<'_, S> {
         }
         let Some(tool) = tool else {
             if optional && std::fs::metadata(&expanded).is_err() {
+                if let Some((process, list)) = &self.list
+                    && DENY_LISTS.contains(&list.as_str())
+                {
+                    self.absent_denies.push((
+                        process.clone(),
+                        list.clone(),
+                        at.to_string(),
+                        expanded.clone(),
+                    ));
+                }
                 return Ok(Vec::new());
             }
+            self.record_grant(at, &expanded);
             self.entries
                 .push((at.to_string(), path.clone(), expanded.clone()));
             if std::fs::symlink_metadata(&expanded).is_err() {
@@ -6233,6 +6316,9 @@ impl<S: Sources> Resolver<'_, S> {
                 .push((tool.to_string(), path.replace(WILDCARD, "*")));
         }
         let path = path.replace(WILDCARD, "*");
+        for found in &matches {
+            self.record_grant(at, found);
+        }
         self.entries.extend(
             matches
                 .iter()

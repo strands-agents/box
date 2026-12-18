@@ -1242,6 +1242,52 @@ fn an_entry_cannot_be_both_optional_and_missing() {
     );
 }
 
+/// **An optional deny inside a grant refuses the run when its path is absent**: Box Core refuses
+/// only a path that exists, so dropping the deny would leave a file made there during the run
+/// reachable through the grant. A `deny_write` only meets a write grant, a `metadata` grant reads
+/// no file, and with no grant around it the absent deny is still dropped.
+#[test]
+fn an_absent_optional_deny_inside_a_grant_refuses_the_run_and_one_outside_is_dropped() {
+    let dir = tempfile::tempdir().expect("a folder");
+    let folder = dir.path().display();
+    let absent = format!("{folder}/secret");
+    let agent = |filesystem: &str| {
+        format!("[agent]\ncommand = [\"/bin/x\"]\n[agent.filesystem]\n{filesystem}")
+    };
+    for (lists, reach) in [
+        ("read", "deny"),
+        ("exec", "deny"),
+        ("write", "deny"),
+        ("write", "deny_write"),
+    ] {
+        let reason = Scene::new().refusal(&agent(&format!(
+            "{lists} = [\"{folder}\"]\n{reach} = [{{ path = \"{absent}\", optional = true }}]"
+        )));
+        for part in [
+            absent.as_str(),
+            "is optional and not there",
+            "a file made there",
+        ] {
+            assert!(reason.contains(part), "{lists}/{reach}: {part}: {reason}");
+        }
+    }
+    for text in [
+        agent(&format!(
+            "read = [\"{folder}\"]\ndeny_write = [{{ path = \"{absent}\", optional = true }}]"
+        )),
+        agent(&format!(
+            "metadata = [\"{folder}\"]\ndeny = [{{ path = \"{absent}\", optional = true }}]"
+        )),
+        agent(&format!(
+            "deny = [{{ path = \"{absent}\", optional = true }}]"
+        )),
+    ] {
+        Scene::new()
+            .resolve(&profile(&text))
+            .unwrap_or_else(|error| panic!("{text}: {error:?}"));
+    }
+}
+
 #[test]
 fn an_env_variable_from_the_host_comes_in_only_when_the_host_sets_it() {
     let scene = Scene::new();

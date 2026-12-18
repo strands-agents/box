@@ -418,20 +418,59 @@ fn a_kiro_box_follows_xdg_data_home_for_the_runtime_and_the_sign_in() {
     assert!(deny.contains(&sign_in), "deny: {deny:?}");
 }
 
-/// **The sign-in beside Kiro CLI's runtime is denied, even when the runtime folder holds it**: a
-/// user who sets `kiro.runtime` to Kiro CLI's whole data folder grants the box that folder, and the
-/// deny keeps the host's sign-in out of it.
+/// **A `kiro.runtime` that holds Kiro CLI's sign-in folder is refused; a runtime beside it is
+/// not**: Box Core refuses only a path that exists, so a deny of a sign-in file made during the
+/// run would hold nothing. Kiro CLI's own `runtime` folder and a folder elsewhere still load, with
+/// no sign-in on the host yet.
 #[test]
-fn a_kiro_runtime_set_to_kiro_clis_data_folder_still_cannot_read_the_sign_in() {
+fn a_kiro_runtime_that_holds_kiro_clis_sign_in_folder_is_refused_and_one_beside_it_is_not() {
+    let host = FakeHost::new();
+    let data = host.home().join(".local/share/kiro-cli");
+    let elsewhere = host.home().join("kiro-runtime");
+    for folder in [data.join("runtime"), elsewhere.clone()] {
+        std::fs::create_dir_all(folder).expect("a runtime folder");
+    }
+    for broad in [data.clone(), host.home().join(".local/share"), host.home()] {
+        let refusal = format!(
+            "{:?}",
+            kiro(&host)
+                .os("linux")
+                .option("kiro.runtime", broad.display().to_string())
+                .generate()
+                .expect_err("a refusal")
+        );
+        for part in [
+            data.join("data.sqlite3").display().to_string(),
+            "is optional and not there".to_string(),
+            broad.display().to_string(),
+        ] {
+            assert!(refusal.contains(&part), "{part}: {refusal}");
+        }
+    }
+    for runtime in [data.join("runtime"), elsewhere] {
+        let generated = kiro(&host)
+            .os("linux")
+            .option("kiro.runtime", runtime.display().to_string())
+            .generate()
+            .unwrap_or_else(|error| panic!("{}: {error:?}", runtime.display()));
+        let file: toml::Value = toml::from_str(generated.box_toml()).expect("TOML");
+        let exec = string_list(file["agent"]["filesystem"].get("exec"));
+        assert!(
+            exec.contains(&runtime.display().to_string()),
+            "exec: {exec:?}"
+        );
+    }
+}
+
+/// **A sign-in that is there when the run starts is denied**: Kiro CLI keeps it beside its
+/// runtime, so the box gets the runtime and a deny of the sign-in.
+#[test]
+fn a_kiro_sign_in_on_the_host_is_denied_beside_the_runtime() {
     let host = FakeHost::new();
     let data = host.home().join(".local/share/kiro-cli");
     std::fs::create_dir_all(data.join("runtime")).expect("a runtime folder");
     std::fs::write(data.join("data.sqlite3"), "sign-in").expect("a sign-in");
-    let generated = kiro(&host)
-        .os("linux")
-        .option("kiro.runtime", data.display().to_string())
-        .generate()
-        .expect("a configuration");
+    let generated = kiro(&host).os("linux").generate().expect("a configuration");
     let file: toml::Value = toml::from_str(generated.box_toml()).expect("TOML");
     let deny = string_list(file["agent"]["filesystem"].get("deny"));
     let sign_in = data.join("data.sqlite3").display().to_string();
