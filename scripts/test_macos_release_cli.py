@@ -530,16 +530,23 @@ class MacOSReleaseTests(unittest.TestCase):
         release.unpack_build(self.build(), programs, kept)
         release.stage_package(programs, kept, stage)
         version = "2.3.4-preview.5"
-        installer = self.root / "release.pkg"
-        release.build_installer(stage, version, installer)
-        expanded = self.root / "expanded"
-        subprocess.run(["pkgutil", "--expand-full", installer, expanded], check=True)
-        info = ElementTree.parse(expanded / "PackageInfo").getroot()
-        self.assertEqual([info.get(key) for key in ("identifier", "version", "install-location")],
-                         ["org.strandsagents.box.cli", version, "/Library/Strands/Box"])
-        active = expanded / "Payload/cli"
-        self.assertRegex(os.readlink(active), rf"^cli-versions/{re.escape(version)}-[0-9a-f]{{32}}$")
-        subprocess.run(["diff", "-qr", stage, active], check=True)
+        native_stage = self.root / "native"
+        app = release.prepare_native_bundle(programs, kept, self.root / "app-input", version)
+        release.stage_native_package(app, native_stage)
+        for package in (stage, native_stage):
+            with self.subTest(package=package.name):
+                installer = self.root / f"{package.name}.pkg"
+                release.build_installer(package, version, installer)
+                expanded = self.root / f"expanded-{package.name}"
+                subprocess.run(["pkgutil", "--expand-full", installer, expanded], check=True)
+                info = ElementTree.parse(expanded / "PackageInfo").getroot()
+                self.assertEqual([info.get(key) for key in ("identifier", "version", "install-location")],
+                                 ["org.strandsagents.box.cli", version, "/Library/Strands/Box"])
+                active = expanded / "Payload/cli"
+                self.assertRegex(os.readlink(active), rf"^cli-versions/{re.escape(version)}-[0-9a-f]{{32}}$")
+                subprocess.run(["diff", "-qr", package, active], check=True)
+                if package == native_stage:
+                    self.assertEqual(release.native_inventory(active.resolve()), release.native_inventory(package))
 
     @unittest.skipUnless(sys.platform == "darwin" and os.environ.get("BOX_TEST_INSTALLER_UPGRADE") == "1",
                          "requires a disposable macOS runner with passwordless sudo")
@@ -1198,6 +1205,40 @@ class NativeMacOSReleaseTests(unittest.TestCase):
         for name in release.BINARIES[1:]:
             self.assertEqual((package / name).read_bytes(), b"helper code")
 
+    def test_native_installer_uses_the_same_stapled_app_and_aliases_as_the_archive(self):
+        self.args.installer_output = self.root / "dist/box.pkg"
+        captured = {}
+
+        def inspect(command, *, check):
+            root = Path(command[command.index("--root") + 1])
+            active = (root / "cli").resolve()
+            captured.update(release.native_inventory(active))
+            settings = Path(command[command.index("--component-plist") + 1])
+            component, = plistlib.loads(settings.read_bytes())
+            self.assertEqual(root / component["RootRelativeBundlePath"], active / "Box.app")
+            self.assertFalse(component["BundleIsRelocatable"])
+            self.assertEqual((active / "Box.app/Contents/CodeResources").read_bytes(), b"stapled ticket")
+            Path(command[-1]).write_bytes(b"signed installer")
+
+        def sign_installer(signer, package, version, work, output):
+            signed = work / output.name
+            with patch.object(release.subprocess, "run", side_effect=inspect):
+                release.build_installer(package, version, signed)
+            return signed
+
+        def staple(path):
+            path.write_bytes(b"stapled installer")
+
+        with patch.object(release, "sign_installer", side_effect=sign_installer), \
+                patch.object(release, "notarize_file", return_value=INSTALLER_SUBMISSION), \
+                patch.object(release, "staple_installer", side_effect=staple):
+            _, receipt = self.run_native_release()
+        self.assertEqual(captured, release.archive_inventory(self.args.output))
+        self.assertEqual(captured, receipt["package_files"])
+        self.assertEqual(self.args.installer_output.read_bytes(), b"stapled installer")
+        self.assertEqual(receipt["installer_sha256"], release.digest(self.args.installer_output))
+        self.assertEqual(receipt["installer_notarization_id"], INSTALLER_SUBMISSION)
+
     def test_native_release_refuses_service_changes_to_helpers_or_resources(self):
         for index, target in enumerate(["Contents/MacOS/strands-box-sock-alias",
                                         "Contents/Resources/resources/config.toml",
@@ -1587,14 +1628,15 @@ class WorkflowGateTests(unittest.TestCase):
         self.assertIn("    needs: sign-macos\n", check)
         self.assertIn("      CD_SIGNER_TEAM_ID: ${{ needs.sign-macos.outputs.team_id }}\n", check)
 
-    def test_installer_gates_use_the_signed_standard_build(self):
+    def test_installer_gates_include_every_signed_build(self):
         for name in ("Collect the CLI tarballs", "Assert the expected tarballs, each carrying box"):
-            self.assertIn("INCLUDE_INSTALLER: ${{ inputs.sign && !inputs.native_filesystem_policy }}",
+            self.assertIn("INCLUDE_INSTALLER: ${{ inputs.sign }}",
                           workflow_step("bundle", name))
         for name in ("Collect tarballs and compute SHA256SUMS.txt", "Assert the expected tarballs, each carrying box"):
-            self.assertIn("INCLUDE_INSTALLER: ${{ needs.cli.outputs.signed == 'true' && !inputs.native_filesystem_policy }}",
+            self.assertIn("INCLUDE_INSTALLER: ${{ needs.cli.outputs.signed == 'true' }}",
                           workflow_step("inspect", name))
         install = workflow_step("verify-macos", "Install the stapled package on a clean runner")
+        self.assertNotIn("        if:", install)
         self.assertIn("INSTALLER_SHA256: ${{ needs.sign-macos.outputs.installer_sha256 }}", install)
         self.assertIn('"$INSTALLER_SHA256" "$installer" | shasum -a 256 -c -', install)
 
@@ -1631,7 +1673,7 @@ esac
 
     def test_installer_approval_preflight_requires_a_configured_reviewer(self):
         step = workflow_step("build", "Check approval settings for installer signing")
-        self.assertIn("inputs.sign && !inputs.native_filesystem_policy", step)
+        self.assertIn("if: matrix.target.triple == 'aarch64-apple-darwin' && inputs.sign\n", step)
         command = workflow_command("Check approval settings for installer signing")
         with tempfile.TemporaryDirectory() as directory:
             curl = Path(directory) / "curl"

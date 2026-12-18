@@ -540,15 +540,25 @@ def build_installer(package, version, output):
         # Installer overlays directories during upgrades. Give each build its own tree,
         # including when a signed dry run rebuilds the same release version.
         tree = Path("cli-versions") / f"{version}-{uuid.uuid4().hex}"
-        shutil.copytree(package, root / tree)
+        shutil.copytree(package, root / tree, symlinks=True)
         # Installer preserves directory modes. All users must be able to traverse
         # the payload, even when the signing process has a private umask.
         root.chmod(0o755)
         for path in root.rglob("*"):
-            if path.is_dir():
+            if not path.is_symlink() and path.is_dir():
                 path.chmod(0o755)
         (root / "cli").symlink_to(tree)
-        subprocess.run(["pkgbuild", "--root", str(root), "--install-location", INSTALL_LOCATION,
+        components = []
+        if (package / "Box.app").is_dir():
+            # Keep this copy inside the versioned CLI tree, even on Macs with another Box.app.
+            settings = Path(directory) / "components.plist"
+            settings.write_bytes(plistlib.dumps([{
+                "RootRelativeBundlePath": str(tree / "Box.app"),
+                "BundleIsRelocatable": False, "BundleIsVersionChecked": False,
+                "BundleHasStrictIdentifier": True, "BundleOverwriteAction": "upgrade",
+            }]))
+            components = ["--component-plist", str(settings)]
+        subprocess.run(["pkgbuild", *components, "--root", str(root), "--install-location", INSTALL_LOCATION,
                         "--identifier", INSTALLER_ID, "--version", version,
                         "--ownership", "recommended", str(output)], check=True)
 
@@ -698,7 +708,6 @@ def release(args):
             f"Notarization credentials were refused: {(checked.stderr or checked.stdout)[-500:]}")
     stage = work / "package"
     installer = getattr(args, "installer_output", None)
-    require(not (native and installer), "Installer requires the standard CLI package")
     if native:
         with notary_auth(args.notary_keychain_profile, credential, signer.team) as auth:
             signed, submission, resources = sign_native(signer, unsigned, kept, work, args, profile, auth)
@@ -706,16 +715,16 @@ def release(args):
         signed = signer.sign(unsigned.parent, manifest(signer.team), work, "executables") / SIGNED
         verify(signed, signer.team, work / "verification")
         stage_package(signed, kept, stage)
-        if installer:
-            signed_installer = sign_installer(signer, stage, args.version, work, installer)
         with notary_auth(args.notary_keychain_profile, credential, signer.team) as auth:
             submission = notarize(signed, auth, work / "notarization")
-            if installer:
-                installer_submission = notarize_file(signed_installer, auth, work / "installer-notarization")
-                staple_installer(signed_installer)
-                installer.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(signed_installer, installer)
         verify_notarization(signed, work / "verification")
+    if installer:
+        signed_installer = sign_installer(signer, stage, args.version, work, installer)
+        with notary_auth(args.notary_keychain_profile, credential, signer.team) as auth:
+            installer_submission = notarize_file(signed_installer, auth, work / "installer-notarization")
+        staple_installer(signed_installer)
+        installer.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(signed_installer, installer)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(["gtar", "-czf", str(args.output.resolve()), "-C", str(stage), "."], check=True)
     receipt = {
