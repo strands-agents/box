@@ -265,6 +265,13 @@ read = [
     { path = "/lib64", optional = true, when = "linux" },
     { path = "/usr/lib64", optional = true, when = "linux" },
 ]
+# An organization's Kiro policy applies in the box as on the surrounding OS. Grant only each
+# platform's fixed policy file, in place and read-only
+# (docs/design/cli/decisions.md#an-organizations-agent-policy-applies-in-the-box).
+read_file = [
+    { path = "/etc/kiro/managed-settings.json", optional = true, when = "linux" },
+    { path = "/Library/Application Support/Kiro/managed-settings.json", optional = true, when = "macos" },
+]
 exec = ["${{ inputs.kiro.path }}", "${{ inputs.kiro.runtime }}"]
 
 # Kiro's service, us-east-1 only: Kiro's other regions are not tested. With login, the sign-in

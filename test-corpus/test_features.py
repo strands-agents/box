@@ -203,6 +203,21 @@ class FeatureSkip(unittest.TestCase):
                              f"host-has-managed-settings:{managed}")
             self.assertIsNone(rc.feature_skip(dict(check, harness="probe"), "/usr/bin:/bin", True, True))
 
+    def test_kiro_checks_skip_when_either_managed_settings_file_exists(self) -> None:
+        """Exercise Kiro's system paths without modifying the host's policy."""
+        check = {"id": "kiro-probe", "harness": "kiro", "holds": ["a"]}
+        paths = ("/etc/kiro/managed-settings.json",
+                 "/Library/Application Support/Kiro/managed-settings.json")
+        for managed_path in paths:
+            with self.subTest(path=managed_path), unittest.mock.patch.object(
+                rc.os.path, "lexists", side_effect=lambda path, expected=managed_path: path == expected,
+            ):
+                self.assertEqual(rc.feature_skip(check, "/usr/bin:/bin", True, True),
+                                 f"host-has-managed-settings:{managed_path}")
+                self.assertIsNone(rc.feature_skip(dict(check, harness="codex"), "/usr/bin:/bin", True, True))
+        with unittest.mock.patch.object(rc.os.path, "lexists", return_value=False):
+            self.assertIsNone(rc.feature_skip(check, "/usr/bin:/bin", True, True))
+
     def test_an_entry_with_no_pattern_is_no_check(self):
         self.assertEqual(rc.feature_skip({"id": "x", "note": "why"}, "/usr/bin:/bin", True, True), "no-check")
         self.assertEqual(rc.feature_kind({"id": "x", "note": "why"}), "no-check")
@@ -240,8 +255,12 @@ class FeatureRunner(unittest.TestCase):
         if "BOX_FEATURES_SYSTEM" not in (env or {}):
             environment.pop("BOX_FEATURES_SYSTEM", None)
         environment["PATH"] = "/usr/bin:/bin"
-        result = subprocess.run([sys.executable, str(Path(rc.__file__)), "--layer", "features", *args,
-                                 "--out", str(self.out)], capture_output=True, text=True, env=environment)
+        # The stub agents read no host policy. Keep real system files out of these tests.
+        environment["PYTHONPATH"] = str(Path(rc.__file__).parent)
+        runner = "import run_corpus as rc\nrc.MANAGED_SETTINGS.clear()\nraise SystemExit(rc.main())"
+        result = subprocess.run([sys.executable, "-c", runner, "--layer", "features", *args,
+                                 "--out", str(self.out)], capture_output=True, text=True,
+                                env=environment, check=False)
         results = self.out / "features.json"
         rows = json.loads(results.read_text()) if results.exists() else []
         return result, {r["id"]: r for r in rows}

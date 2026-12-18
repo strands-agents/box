@@ -755,7 +755,7 @@ note = "No check. A session is kept in the box only, and a test of resume needs 
 id = "kiro-org-managed"
 row = "Org-managed settings"
 harness = "kiro"
-note = "No check. A test needs a Kiro sign-in that an organization manages."
+note = "No check. Kiro reads the local managed-settings.json without an organization sign-in. A runtime check needs a test host where the runner can install the file and observe an administrator denial."
 
 [[feature]]
 id = "kiro-hello"
