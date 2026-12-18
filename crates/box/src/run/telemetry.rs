@@ -688,6 +688,7 @@ impl EgressEffectInterceptor for EgressDecisionInterceptor {
         &self,
         effect: &EgressEffectAttempt<'_>,
     ) -> io::Result<Box<dyn EgressEffectPermit>> {
+        let _admission = crate::run::hosted::policy_admission();
         let Some(identity) = EgressIdentity::of(effect) else {
             return self.inner.intercept(effect);
         };
@@ -2901,3 +2902,6 @@ forbid(principal, action == Box::Action::"websocket:connect", resource);"#
         }
     }
 }
+
+#[cfg(test)]
+mod reload_tests;
