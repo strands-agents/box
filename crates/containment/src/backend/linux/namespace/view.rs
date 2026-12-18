@@ -84,6 +84,8 @@ pub(crate) struct MountView {
     /// Each link at the top of the view, as `(name, link text)`: the host's own `/bin -> usr/bin`
     /// and its kin, which reach only what the entries bind.
     root_links: Vec<(PathBuf, PathBuf)>,
+    /// Each link the view adds to its `/dev`, as `(name, link text)`, from [`DEVICE_LINKS`].
+    device_links: Vec<(PathBuf, PathBuf)>,
     protected_parents: BTreeSet<PathBuf>,
     grant_identities: BTreeMap<PathBuf, ObjectIdentity>,
     grant_pins: Vec<ObjectPin>,
@@ -643,10 +645,12 @@ impl MountView {
             &grant_identities,
         )?);
         let root_links = root_links(&entries, &host_links);
+        let device_links = root_links_of(&entries, DEVICE_LINKS);
         Ok(Self {
             entries,
             incoming_mounts,
             root_links,
+            device_links,
             protected_parents,
             grant_identities,
             grant_pins: config
@@ -675,6 +679,12 @@ impl MountView {
     #[cfg(test)]
     pub(crate) fn planned_root_links(&self) -> &[(PathBuf, PathBuf)] {
         &self.root_links
+    }
+
+    /// The planned links in the view's `/dev`, as `(name, link text)`.
+    #[cfg(test)]
+    pub(crate) fn planned_device_links(&self) -> &[(PathBuf, PathBuf)] {
+        &self.device_links
     }
 
     /// Execute the plan and `pivot_root` into it.
@@ -739,9 +749,9 @@ impl MountView {
         std::fs::create_dir_all(&old_root)
             .map_err(|e| refusal(format!("creating the pivot target: {e}")))?;
 
-        // The host's merged-/usr links, written after every mount so no mount target is reached
-        // through one. `symlink` refuses an existing entry rather than replacing it.
-        for (name, link) in &self.root_links {
+        // The host's merged-/usr links and the `/dev` links, written after every mount so no mount
+        // target is reached through one. `symlink` refuses an existing entry rather than replacing it.
+        for (name, link) in self.root_links.iter().chain(&self.device_links) {
             std::os::unix::fs::symlink(link, root.join(name)).map_err(|e| {
                 refusal(format!(
                     "creating the view's '/{}' -> '{}' link: {e}",
@@ -1630,18 +1640,35 @@ fn view_spelling(path: &Path, links: &[(PathBuf, PathBuf)]) -> PathBuf {
     path.to_path_buf()
 }
 
-/// The host links the view copies: each one no planned mount sits at or under. [`view_spelling`]
-/// places every grant under its `/usr` name, so this keeps each link unless a scaffold mount
-/// were ever planned there.
+/// The links the view writes: each one that no planned mount but the root sits at, under, or
+/// above, since writing a link there would hit the mount and refuse the view.
 fn root_links(entries: &[MountEntry], links: &[(PathBuf, PathBuf)]) -> Vec<(PathBuf, PathBuf)> {
+    // [`view_spelling`] places every grant under its `/usr` name, so a host `/usr` link is kept
+    // unless a scaffold mount were ever planned there. A `/dev` link gives way to a mount at or
+    // above it, such as a refusal of `/dev`. A grant or refusal that names a `/dev` link resolves
+    // through it, so no planned mount lands at a link's name; the check keeps the view building
+    // if one ever did.
+    let root = Path::new("/");
     links
         .iter()
         .filter(|(name, _)| {
-            let top = Path::new("/").join(name);
-            !entries.iter().any(|entry| entry.target.starts_with(&top))
+            let top = root.join(name);
+            !entries.iter().any(|entry| {
+                entry.target.starts_with(&top)
+                    || (entry.target != root && top.starts_with(&entry.target))
+            })
         })
         .cloned()
         .collect()
+}
+
+/// The links of `links` that [`root_links`] keeps.
+fn root_links_of(entries: &[MountEntry], links: &[(&str, &str)]) -> Vec<(PathBuf, PathBuf)> {
+    let links: Vec<(PathBuf, PathBuf)> = links
+        .iter()
+        .map(|(name, link)| (PathBuf::from(name), PathBuf::from(link)))
+        .collect();
+    root_links(entries, &links)
 }
 
 /// `mount(2)`, with `Option`s for the arguments the kernel accepts as NULL.
@@ -1702,6 +1729,15 @@ fn path_to_c(path: &Path) -> Result<std::ffi::CString, ContainmentError> {
 
 /// The character devices every planned view contains.
 const DEVICE_NODES: &[&str] = &["/dev/null", "/dev/zero", "/dev/urandom", "/dev/random"];
+
+/// The links a host's `/dev` holds into the opening process's own descriptors, which name no file
+/// that the view's fresh `/proc/self/fd` does not already reach.
+const DEVICE_LINKS: &[(&str, &str)] = &[
+    ("dev/fd", "/proc/self/fd"),
+    ("dev/stdin", "/proc/self/fd/0"),
+    ("dev/stdout", "/proc/self/fd/1"),
+    ("dev/stderr", "/proc/self/fd/2"),
+];
 
 /// One resolved dependency of an executable.
 struct Dependency {
@@ -2342,6 +2378,14 @@ mod tests {
             "the decoded point must still prefix its target, or the remount silently skips it: \
              {point:?} vs {target:?}"
         );
+    }
+
+    /// Drop every scaffold mount but the root, with the `/dev` links that need the scaffold's `/dev`.
+    fn without_scaffold_below_the_root(view: &mut MountView) {
+        view.entries.retain(|entry| {
+            entry.origin != MountOrigin::Scaffold || entry.target == Path::new("/")
+        });
+        view.device_links.clear();
     }
 
     fn planned(config: &ContainmentConfig) -> Vec<MountEntry> {
@@ -3322,9 +3366,7 @@ mod tests {
                 .protect_write(&protected, &opened)
                 .unwrap();
             let mut view = MountView::plan(&config).unwrap();
-            view.entries.retain(|entry| {
-                entry.origin != MountOrigin::Scaffold || entry.target == Path::new("/")
-            });
+            without_scaffold_below_the_root(&mut view);
             assert!(view.protected_parents.contains(&parent));
             view.materialize().unwrap();
             assert!(std::fs::write(&protected, b"changed").is_err());
@@ -3360,9 +3402,7 @@ mod tests {
                 .refuse(&denied, scope)
                 .unwrap();
             let mut view = MountView::plan(&config).unwrap();
-            view.entries.retain(|entry| {
-                entry.origin != MountOrigin::Scaffold || entry.target == Path::new("/")
-            });
+            without_scaffold_below_the_root(&mut view);
             view.materialize().unwrap();
             let error = std::fs::rename(&parent, root.join("moved")).unwrap_err();
             assert_eq!(error.raw_os_error(), Some(libc::EBUSY));
@@ -3422,9 +3462,7 @@ mod tests {
                 .refuse(&denied, scope)
                 .unwrap();
             let mut view = MountView::plan(&config).unwrap();
-            view.entries.retain(|entry| {
-                entry.origin != MountOrigin::Scaffold || entry.target == Path::new("/")
-            });
+            without_scaffold_below_the_root(&mut view);
             view.materialize().unwrap();
             let error = std::fs::rename(&parent, root.join("moved")).unwrap_err();
             assert_eq!(error.raw_os_error(), Some(libc::EBUSY));
@@ -3517,9 +3555,7 @@ mod tests {
                 .allow(&root, Operation::Read, Scope::Dir)
                 .unwrap();
             let mut view = MountView::plan(&config).unwrap();
-            view.entries.retain(|entry| {
-                entry.origin != MountOrigin::Scaffold || entry.target == Path::new("/")
-            });
+            without_scaffold_below_the_root(&mut view);
             view.materialize().unwrap();
             assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
             assert!(std::fs::write(root.join("new"), b"refused").is_err());
@@ -3534,9 +3570,7 @@ mod tests {
             std::fs::write(&path, b"host bytes").unwrap();
             let config = ContainmentConfig::new().refuse(&path, Scope::File).unwrap();
             let mut view = MountView::plan(&config).unwrap();
-            view.entries.retain(|entry| {
-                entry.origin != MountOrigin::Scaffold || entry.target == Path::new("/")
-            });
+            without_scaffold_below_the_root(&mut view);
             view.materialize().unwrap();
             assert_eq!(std::fs::read(&path).unwrap(), b"");
             assert!(std::fs::write(&path, b"refused").is_err());
@@ -3669,6 +3703,91 @@ mod tests {
             assert_eq!(entry.kind, MountKind::Bind);
             assert_eq!(entry.origin, MountOrigin::Scaffold);
         }
+    }
+
+    /// **Every view links `/dev/fd` and the three standard streams into its fresh `/proc`.** Bash
+    /// process substitution and tools that open `/dev/stdin` or `/dev/stderr` by name fail with
+    /// `ENOENT` without them, and the links name only the process's own descriptors.
+    #[test]
+    fn every_view_links_dev_fd_and_the_standard_streams_into_its_own_proc() {
+        let view = MountView::plan(&ContainmentConfig::new()).expect("plan must succeed");
+        let expected: Vec<(PathBuf, PathBuf)> = [
+            ("dev/fd", "/proc/self/fd"),
+            ("dev/stdin", "/proc/self/fd/0"),
+            ("dev/stdout", "/proc/self/fd/1"),
+            ("dev/stderr", "/proc/self/fd/2"),
+        ]
+        .iter()
+        .map(|(name, link)| (PathBuf::from(name), PathBuf::from(link)))
+        .collect();
+        assert_eq!(view.planned_device_links(), expected.as_slice());
+    }
+
+    /// **A mount above a `/dev` link drops every link under it.** A refusal of `/dev` mounts an
+    /// empty read-only directory there, and writing a link into it would refuse the whole view.
+    #[test]
+    fn a_mount_at_dev_drops_every_dev_link() {
+        let view = MountView::plan(
+            &ContainmentConfig::new()
+                .refuse("/dev", Scope::Root)
+                .expect("refuse /dev"),
+        )
+        .expect("plan must succeed");
+        assert!(
+            view.entries()
+                .iter()
+                .any(|entry| entry.target == Path::new("/dev")),
+            "the refusal must plan a mount at /dev, or the links have nothing to give way to"
+        );
+        assert_eq!(view.planned_device_links(), &[]);
+    }
+
+    /// **A mount at a `/dev` link's name drops only that link, and the view still builds.** Writing
+    /// the link over the mount would make `symlink` fail with `EEXIST` and refuse the whole view.
+    /// The mount is placed by hand: a grant or refusal naming `/dev/stdin` resolves through the
+    /// test process's own standard input, so it would not plan the same mount on every run.
+    #[test]
+    fn a_mount_at_a_dev_link_name_drops_that_link_and_the_view_still_builds() {
+        super::super::failure_tests::in_fresh_process_with_user_namespace(true, || {
+            let mut view = MountView::plan(&ContainmentConfig::new()).unwrap();
+            // A fresh `/proc` needs the PID namespace this harness does not enter; `/dev` stays.
+            view.entries
+                .retain(|entry| entry.target != Path::new("/proc"));
+            view.entries.push(MountEntry {
+                source: None,
+                target: PathBuf::from("/dev/stdin"),
+                kind: MountKind::Fresh { fstype: "tmpfs" },
+                writable: false,
+                executable: false,
+                origin: MountOrigin::Scaffold,
+            });
+            view.device_links = root_links_of(&view.entries, DEVICE_LINKS);
+            let names: Vec<&Path> = view
+                .device_links
+                .iter()
+                .map(|(name, _)| name.as_path())
+                .collect();
+            assert_eq!(
+                names,
+                [
+                    Path::new("dev/fd"),
+                    Path::new("dev/stdout"),
+                    Path::new("dev/stderr")
+                ]
+            );
+            view.materialize().unwrap();
+            assert!(
+                Path::new("/dev/stdin").is_dir(),
+                "the mount holds /dev/stdin"
+            );
+            assert!(
+                std::fs::symlink_metadata("/dev/fd")
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "/dev/fd remains a link beside the mount"
+            );
+        });
     }
 
     /// No grant means no host path at all beyond the scaffold. This is the
@@ -4471,6 +4590,7 @@ mod tests {
             incoming_mounts: Vec::new(),
             entries: Vec::new(),
             root_links: Vec::new(),
+            device_links: Vec::new(),
             protected_parents: BTreeSet::new(),
             grant_identities: BTreeMap::new(),
             grant_pins: Vec::new(),
@@ -4502,6 +4622,7 @@ mod tests {
             incoming_mounts: Vec::new(),
             entries: Vec::new(),
             root_links: Vec::new(),
+            device_links: Vec::new(),
             protected_parents: BTreeSet::new(),
             grant_identities: BTreeMap::new(),
             grant_pins: Vec::new(),
@@ -4545,6 +4666,7 @@ mod tests {
             incoming_mounts: Vec::new(),
             entries: vec![parent],
             root_links: Vec::new(),
+            device_links: Vec::new(),
             protected_parents: BTreeSet::new(),
             grant_identities: BTreeMap::new(),
             grant_pins: Vec::new(),
@@ -4608,6 +4730,7 @@ mod tests {
                 incoming_mounts: Vec::new(),
                 entries: Vec::new(),
                 root_links: Vec::new(),
+                device_links: Vec::new(),
                 protected_parents: BTreeSet::new(),
                 grant_identities: BTreeMap::from([(source.clone(), identity)]),
                 grant_pins: Vec::new(),
@@ -4750,6 +4873,7 @@ mod tests {
             // A root-only view tests the build sequence without requiring a fresh PID namespace.
             let mut view = MountView::plan(&ContainmentConfig::new()).unwrap();
             view.entries.retain(|entry| entry.target == Path::new("/"));
+            view.device_links.clear();
             refuse_syscall(number, argument);
             let error = view.materialize().unwrap_err();
             assert!(error.to_string().contains(reason), "{error}");
@@ -4855,6 +4979,7 @@ mod tests {
                 incoming_mounts: Vec::new(),
                 entries: Vec::new(),
                 root_links: Vec::new(),
+                device_links: Vec::new(),
                 protected_parents: BTreeSet::new(),
                 grant_identities: BTreeMap::new(),
                 grant_pins: Vec::new(),
@@ -4937,6 +5062,7 @@ mod tests {
                 incoming_mounts: Vec::new(),
                 entries: Vec::new(),
                 root_links: Vec::new(),
+                device_links: Vec::new(),
                 protected_parents: BTreeSet::new(),
                 grant_identities,
                 grant_pins: Vec::new(),
@@ -5055,6 +5181,7 @@ mod tests {
             incoming_mounts: Vec::new(),
             entries: Vec::new(),
             root_links: Vec::new(),
+            device_links: Vec::new(),
             protected_parents: BTreeSet::new(),
             grant_identities,
             grant_pins: Vec::new(),
