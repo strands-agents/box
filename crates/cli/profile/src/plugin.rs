@@ -1165,8 +1165,8 @@ pub(crate) fn reference_names(
 }
 
 /// Each credential reference in `table`, as `(its key path, its key as written, the reference)`:
-/// the `secret` of each egress route, MCP server, and telemetry target, and the `auth` of each
-/// backend of a route.
+/// the `secret` and each `credential.<id>` of each egress route, MCP server, and telemetry target,
+/// and the `auth` of each backend of a route.
 fn references(table: &toml::Table) -> Vec<(Vec<String>, String, String)> {
     let mut found = Vec::new();
     for section in ["egress", "mcp", "telemetry"] {
@@ -1191,6 +1191,24 @@ fn references(table: &toml::Table) -> Vec<(Vec<String>, String, String)> {
                     &["secret", "ref"]
                 };
                 found.push((path(rest), format!("{owner} secret{key}"), reference));
+            }
+            let credentials = entry
+                .get("credential")
+                .map(lang::unwrapped)
+                .and_then(toml::Value::as_table);
+            for (id, credential) in credentials.into_iter().flatten() {
+                if let Some((key, reference)) = reference_of(Some(credential)) {
+                    let rest: &[&str] = if key.is_empty() {
+                        &["credential", id.as_str()]
+                    } else {
+                        &["credential", id.as_str(), "ref"]
+                    };
+                    found.push((
+                        path(rest),
+                        format!("{owner} credential.{id}{key}"),
+                        reference,
+                    ));
+                }
             }
             let backends = entry
                 .get("backends")
@@ -2540,6 +2558,12 @@ mod tests {
                 "[egress.github]\ndestinations = [\"api.github.com\"]\n\
                  secret = \"op://Private/GitHub/token\"",
                 "[egress.github] secret",
+            ),
+            (
+                "[egress.github]\ndestinations = [\"api.github.com\"]\n\
+                 credential.token.ref = \"op://Private/GitHub/token\"\n\
+                 credential.token.env = [\"GH_TOKEN\"]",
+                "[egress.github] credential.token.ref",
             ),
             (
                 "[egress.github]\ndestinations = [\"api.github.com\"]\n\

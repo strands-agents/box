@@ -485,7 +485,7 @@ strands-box: note[B0217]: [locations] caches: ~/.cache/my-agent, /srv/cache  (a 
 strands-box: note[B0217]: [locations] project: ~/src/app  (a name for policy rules; grants no access)
 ```
 
-A box that declares a location stores its record at version 46, and an older build refuses it.
+A box that declares a location stores its record at version 47, and an older build refuses it.
 Without `[locations]`, the record is unchanged.
 
 ## `monty`
@@ -606,8 +606,10 @@ server start with the open-file limit the box started with.
 The program is a full path or a bare name. A bare name uses `env.PATH` when set.
 Otherwise, Box uses the operator's `PATH`, or `/usr/bin:/bin` if it is absent. In the Shell, the last
 part of a `[tool]`'s program is the name that runs it, before the operator's `PATH`, and `run` prints
-``strands-box: note[B0208]: [tool.git]: a bare `git` in the Shell runs <file>`` for each. See
-[`PATH` in the Shell reference](shell.md#path). A relative path with more than one
+``strands-box: note[B0208]: [tool.git]: a bare `git` in the Shell runs <file>`` for each. A name the
+Shell implements, such as `stat`, stays the Shell's own, and `run` prints
+``strands-box: note[B0208]: [tool.stat]: not used for a bare `stat`, because the Shell implements it; name the program by its path to run the tool``.
+See [`PATH` in the Shell reference](shell.md#path). A relative path with more than one
 component is refused: ``` `command` element 0 "<program>" is a relative path; write an absolute
 path, or a bare name that `env.PATH` resolves```. Scripts on Linux require
 [interpreter grants](#script-commands-on-linux). The example's `command` runs
@@ -1443,11 +1445,13 @@ requests out. The current reference for this table is
 
 | Key | Type | Meaning |
 |---|---|---|
-| `destinations` | string array | A host, `host:port`, a path prefix or `/*` suffix, or a `*.` wildcard. A pattern that matches every host is refused, and two entries may not overlap. |
+| `destinations` | string array | A host, `host:port`, a path prefix or `/*` suffix, or a `*.` wildcard. A pattern that matches every host is refused, and two entries may not overlap. A wildcard on a secret that signs AWS requests warns, and signs for no API Gateway or EC2 host it doesn't name: see [Destinations](egress.md#destinations). |
 | `protocol` | string | `http`, the default and the only accepted value. |
 | `secret.ref` | string | `env://NAME` for a variable on the operator's side, `aws://PROFILE` to SigV4-sign as a named profile (resolved through the AWS SDK), a bare `aws://` to sign with the AWS SDK default credential provider chain (the host's ambient identity), `credsd://NAME` for a credential that the credsd daemon serves, or a reference in a scheme that a [`[secret-source.<scheme>]`](#secret-sourcescheme) table declares, such as `op://Personal/GitHub/token`. Required. A literal value, or any other scheme, is refused. |
 | `secret.type` | string | For a `credsd://` reference only: `aws`, which signs each request with SigV4, or `token`, which attaches the credential's access token at the placement below, behind a placeholder. Without the key the route signs as `aws`, and the box warns when it starts. Refused with any other scheme. See [Credential sources](egress.md#credential-sources). |
-| `secret.env` | string | The variable that holds the placeholder in the workload. Required with a reference in a declared scheme. Optional with `env://NAME`, where it must equal `NAME`, and with a credsd token. Refused with `aws://` and a credsd AWS route. |
+| `secret.env` | string or string array | The variable that holds the placeholder in the workload, or a list of variables that each hold the same placeholder. Required with a reference in a declared scheme. Optional with `env://NAME`, where one name must equal `NAME` and a list must include it, and with a credsd token. Refused with `aws://` and a credsd AWS route. |
+| `secret.required` | boolean | `true` refuses a request to the destinations that carries no placeholder; `false` sends it on without this credential. A request with another value where the placeholder goes is refused either way. Valid only for a credential with a placeholder, and not beside `inject = "always"`. |
+| `credential.<id>` | table | One credential of a route that attaches several, under an id of letters, digits, `_`, and `-`. Each takes the `secret.*` keys above. An entry uses `secret` or a `credential` table, never both. See [several credentials on one route](egress.md#several-credentials-on-one-route). |
 | `secret.placement` | string | `header` (default), `basic_auth`, or `query_param`. |
 | `secret.header` | string | The header the secret lands in. Defaults to `Authorization`. |
 | `secret.prefix` | string | Text before the secret in the header value. Defaults to `Bearer ` on `Authorization`, and empty elsewhere. |
@@ -1498,6 +1502,13 @@ beside an `http` backend, a destination `secret.inject` beside a backend (the re
 phantom-only, so `inject` has no effect), and an `auth` on an `http` backend.
 [The egress table](egress.md#backends) describes the backend, and
 [egress design](../design/egress.md) describes how the box dials it.
+
+The credentials of one route attach at different headers or query parameters, at most one of them
+signs, and none attaches at a header that the signature writes. Each variable holds the placeholder
+of one credential, and a route with a backend takes no `credential` table, `secret.env` list, or
+`required`. A `box.toml` that holds a `credential` table, a `secret.env` list, or `required` stores
+its record at a version that an older Box refuses; without them the record is the one an older Box
+reads.
 
 One placeholder variable holds one secret. Two entries that place a placeholder in one variable
 must name the same reference, and an `env://NAME` entry counts under `NAME`. Otherwise the load is
@@ -1749,7 +1760,9 @@ read = ["~/.local/share/uv/tools/mcp-server-fetch", "~/.local/share/uv/python"]
 | `destinations` | string array | For `http`: the hosts the server answers on. |
 | `secret.ref` | string | For `http`: the credential the gateway attaches on the way out. |
 | `secret.type` | string | For `http`, with a `credsd://` reference: `aws` or `token`, as on [`[egress.<name>]`](#egressname). |
-| `secret.env` | string | For `http`: the variable that holds the placeholder in the workload. Required with a reference in a [declared scheme](#secret-sourcescheme). |
+| `secret.env` | string or string array | For `http`: the variable, or the list of variables, that holds the placeholder in the workload. Required with a reference in a [declared scheme](#secret-sourcescheme). |
+| `secret.required` | boolean | For `http`: as on [`[egress.<name>]`](#egressname). |
+| `credential.<id>` | table | For `http`: one credential of a server that takes several, as on [`[egress.<name>]`](#egressname). |
 | `backends` | table array | For `http`: a backend to re-route the server's requests to, at most one. The same shape and rules as an `[egress.<name>]` backend; a `stdio` table refuses it. See [Backends](mcp.md#backends). |
 
 Without native filesystem mediation, no `fs:*` decision covers a `stdio` server's direct file operations.

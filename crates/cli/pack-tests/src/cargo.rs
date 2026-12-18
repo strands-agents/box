@@ -109,7 +109,7 @@ fn cargo_trusts_the_certificate_authority_in_its_runs_box_folder() {
         .tools(["cargo"])
         .generate()
         .expect("a configuration");
-    let file: toml::Value = toml::from_str(generated.box_toml()).expect("TOML");
+    let file = box_toml(&generated);
     let folder = file["box_dir"].as_str().expect("a box folder");
     assert_eq!(
         tool(&generated, "cargo")["env"]

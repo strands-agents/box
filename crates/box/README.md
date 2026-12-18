@@ -396,7 +396,9 @@ secret.ref   = "aws://prod"
 | `destinations` | required | One or more destinations this secret is attached at. Each is an exact host, a `*.` suffix wildcard, an explicit `:port`, and a path prefix or `/*suffix`. Not a regex. |
 | `protocol` | `http` | What the destination speaks. `mcp` makes the gateway parse JSON-RPC frames and raise `mcp:call`; `http` is an ordinary request. |
 | `secret.ref` | required unless a backend is declared | `env://NAME`, `aws://profile` (static keys), a bare `aws://` (the AWS default credential chain), `credsd://credential` (a credential the credsd daemon serves by that name), or a reference in a scheme that a `[secret-source.<scheme>]` table declares. No other scheme. See below. Beside a backend it must be `env://`, and it is phantom-only: the box provisions the placeholder and strips it, and never injects the real destination credential (the backend handles the destination's auth). |
-| `secret.env` | `NAME` for `env://NAME` | The workload variable that holds the phantom. Required with a declared scheme. With `env://NAME` it is optional and equals `NAME`. Optional with a credsd token; without it the token route needs `secret.inject = "always"`. A signed route and a backend `auth` take none. Two entries with one variable and different references are refused. |
+| `secret.env` | `NAME` for `env://NAME` | The workload variable that holds the phantom, or a list of variables that each hold the same phantom. Required with a declared scheme. With `env://NAME` it is optional and equals or lists `NAME`; the box reads only `NAME`. Optional with a credsd token; without it the token route needs `secret.inject = "always"`. A signed route and a backend `auth` take none. Two entries with one variable and different references are refused. |
+| `secret.required` | `true` | For a credential with a phantom: `false` maps to `PhantomCheck::Optional`, which forwards a request with no phantom without this credential and still refuses a foreign one. Refused beside `inject = "always"`. |
+| `credential` | none | A named map of credentials, `[egress.<name>.credential.<id>]`, each taking the `secret.*` keys. One route names each secret once and attaches each at its own place; at most one signs, and it signs last. Refused beside `secret` and beside a backend. |
 | `secret.type` | `aws`, with a warning | `credsd://` only: `aws` signs in the boundary, and `token` attaches the credential's access token behind a phantom and refreshes it near expiry. It accepts the placement keys of an `env://` route. Refused with every other scheme. A token route needs `secret.env` or `secret.inject = "always"`. |
 | `backends.url` | — | A single backend this destination re-routes to, as `scheme://host[:port][/prefix]` (`https` or `http`; a path prefix is allowed, a query or fragment is not). Box dials the backend, presents the backend host (SNI, certificate, and `Host`), prepends the `url`'s path prefix to the agent's path, and keeps the original destination and path in policy and audit. At most one. |
 | `backends.auth.ref` | — | `env://NAME`, or a reference in a declared scheme, for the backend's own token. The box attaches it (no phantom; it takes `backends.auth.header`, `backends.auth.placement`, `backends.auth.prefix`, `backends.auth.param`, but no `env`, `inject`, or `phantom_prefix`). A signed (`aws://` or `credsd://`) auth is refused, and an auth needs an `https` backend. |
@@ -442,7 +444,11 @@ unambiguous credential.
 An `env://` credential mints one phantom and places it in the workload's
 environment under that name; the real secret is read by the box and never crosses
 the boundary, and the proxy swaps the phantom back at the edge. Every destination that names
-one variable, in one route or in several, shares that one phantom.
+one variable, in one route or in several, shares that one phantom. A `secret.env` list places that
+one phantom under each name. Each `credential.<id>` of a route opens its own vault on the route's
+destinations, so the gateway runs one `CredentialCapability` per credential on one pattern.
+A configuration with a credential table, an env list, or `required` stores record version 46,
+which an older build refuses; one without them stores the version and content it stored before.
 
 **Every process in the box gets every route.** The agent, each tool, and each MCP server receive
 every phantom and every signing placeholder the box provisions. No table selects a subset, because
@@ -675,7 +681,7 @@ credential phantom can never displace proxy routing or CA trust:
 | `PWD` | The process's own `workspace`. It is the working directory, and it grants nothing |
 | `USER` | `strands-box` — the operator's real username never reaches the workload |
 | `PATH` | The box's alias directory, prepended to this process's own declared `PATH` |
-| `HTTP_PROXY`, `HTTPS_PROXY`, `http_proxy`, `https_proxy` | The box's proxy on localhost |
+| `HTTP_PROXY`, `HTTPS_PROXY`, `http_proxy`, `https_proxy` | The box's proxy on localhost, with this run's token as the password of the URL |
 | `NO_PROXY`, `no_proxy` | `127.0.0.1,localhost`, so only loopback bypasses the proxy |
 | `NODE_USE_ENV_PROXY` | `1`, so a Node harness reads the proxy names |
 | `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `CODEX_CA_CERTIFICATE`, `AWS_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`, `GIT_SSL_CAINFO` | The proxy's ephemeral CA |

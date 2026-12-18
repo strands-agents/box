@@ -7,7 +7,7 @@ use nix::libc;
 use strands_box_cli::Error;
 
 const PANEL_SIGNALS: [libc::c_int; 2] = [libc::SIGINT, libc::SIGTERM];
-const LEAVE_PANEL: &[u8] = b"\x1b[?25h\x1b[?1049l";
+const LEAVE_PANEL: &str = "\x1b[?25h\x1b[?1049l";
 static PANEL_ACTIVE: AtomicBool = AtomicBool::new(false);
 // shortcut: one terminal snapshot per process; revisit if commands open multiple panels.
 static PANEL_TERMINAL: OnceLock<libc::termios> = OnceLock::new();
@@ -114,7 +114,7 @@ impl Panel {
 
 impl Drop for Panel {
     fn drop(&mut self) {
-        let _ = self.write("\x1b[?25h\x1b[?1049l");
+        let _ = self.write(LEAVE_PANEL);
         for (signal, previous) in PANEL_SIGNALS.into_iter().zip(&self.signals) {
             if let Some(previous) = previous {
                 // SAFETY: previous is the disposition returned when this panel opened.

@@ -19,6 +19,7 @@
 //! | `resource_limits` | the workload's cgroup, which `[limits]` `processes`, `memory`, `memory_soft`, and `cpu` cap (Linux) |
 
 pub(crate) mod broker;
+pub(crate) mod caller;
 pub(crate) mod commands;
 pub(crate) mod configure;
 pub(crate) mod contain;

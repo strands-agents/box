@@ -128,8 +128,8 @@ pub(crate) struct RemoteMcpServer {
     pub(crate) name: String,
     /// The Streamable-HTTP endpoint to discover, derived from the destination.
     pub(crate) url: String,
-    /// The credential to attach, if the entry names one.
-    pub(crate) secret: Option<egress::EgressSecret>,
+    /// Each credential to attach, in the order the entry names them.
+    pub(crate) credentials: Vec<egress::EgressSecret>,
 }
 
 /// Read the remote MCP servers (egress entries speaking `mcp`) from one workspace config.
@@ -165,7 +165,11 @@ pub(crate) fn read_remote_mcp_servers(path: &Path) -> Result<Vec<RemoteMcpServer
         servers.push(RemoteMcpServer {
             name,
             url: remote_mcp_url(destination),
-            secret: remote.secret,
+            credentials: remote
+                .secret
+                .into_iter()
+                .chain(remote.credential.into_values())
+                .collect(),
         });
     }
     Ok(servers)
@@ -254,6 +258,7 @@ fn remote_mcp_entries(servers: Vec<mcp::HttpMcp>) -> BTreeMap<String, EgressEntr
                     destinations: remote.destinations,
                     protocol: Protocol::Mcp,
                     secret: remote.secret,
+                    credential: remote.credential,
                     // A remote MCP server re-routes to its declared backend, exactly as an
                     // `[egress.<name>]` entry does; an empty list means no re-route.
                     backends: remote.backends,
@@ -633,6 +638,7 @@ impl RunContract {
                         .as_ref()
                         .map_or(Enforcement::Enforce, |key| key.enforcement),
                     egress::holds_secret_type(&egress, &remote_mcp),
+                    holds_multi_credential_keys(&egress, &remote_mcp),
                 ),
                 experimental_features: self.file.experimental_features.in_record(
                     holds_secret_source_keys(&self.file.secret_source, &egress, &remote_mcp),
@@ -876,9 +882,13 @@ const MACH_RECORD_VERSION: u32 = 44;
 /// The record version of a record that sets any resource key in `[limits]`, so an older build
 /// refuses the box rather than resuming it with its workload uncapped.
 const RESOURCE_LIMITS_RECORD_VERSION: u32 = 45;
+/// The record version of a record whose egress or remote MCP route has a `credential` table, a
+/// `secret.env` list, or `required`, so an older build refuses the box rather than attaching one
+/// credential under one variable.
+const MULTI_CREDENTIAL_RECORD_VERSION: u32 = 46;
 /// The record version of a record that declares `[locations]`, so an older build refuses the box
 /// rather than resuming it with rules on a location that match nothing.
-const LOCATIONS_RECORD_VERSION: u32 = 46;
+const LOCATIONS_RECORD_VERSION: u32 = 47;
 
 /// Experimental mechanisms require explicit operator selection.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -978,10 +988,13 @@ fn record_version<'a>(
     secret_source_keys: bool,
     enforcement: Enforcement,
     secret_type: bool,
+    multi_credential: bool,
 ) -> u32 {
     let ingress = agent.is_some_and(|agent| !agent.ingress.is_empty());
     if !locations.is_empty() {
         LOCATIONS_RECORD_VERSION
+    } else if multi_credential {
+        MULTI_CREDENTIAL_RECORD_VERSION
     } else if limits.has_resource_limits() {
         RESOURCE_LIMITS_RECORD_VERSION
     } else if specs.clone().any(|spec| !spec.mach.is_empty()) {
@@ -1063,6 +1076,18 @@ fn holds_secret_source_keys(
             .values()
             .chain(remote_mcp.values())
             .any(EgressEntry::names_a_placeholder_variable)
+}
+
+/// Whether an egress or remote-MCP route uses a key that only `MULTI_CREDENTIAL_RECORD_VERSION`
+/// reads.
+fn holds_multi_credential_keys(
+    egress: &BTreeMap<String, EgressEntry>,
+    remote_mcp: &BTreeMap<String, EgressEntry>,
+) -> bool {
+    egress
+        .values()
+        .chain(remote_mcp.values())
+        .any(EgressEntry::holds_multi_credential_keys)
 }
 
 fn process_record_version<'a>(
@@ -1340,6 +1365,7 @@ impl Record {
             SECRET_TYPE_RECORD_VERSION,
             MACH_RECORD_VERSION,
             RESOURCE_LIMITS_RECORD_VERSION,
+            MULTI_CREDENTIAL_RECORD_VERSION,
             LOCATIONS_RECORD_VERSION,
         ]
         .contains(&stamped.version)
@@ -1388,6 +1414,7 @@ impl Record {
             holds_secret_source_keys(&record.secret_source, &record.egress, &record.remote_mcp),
             record.enforcement,
             egress::holds_secret_type(&record.egress, &record.remote_mcp),
+            holds_multi_credential_keys(&record.egress, &record.remote_mcp),
         );
         if record.version != expected {
             return Err(ConfigError::RecordVersion {
@@ -2116,6 +2143,7 @@ mod tests {
                             false,
                             Enforcement::Enforce,
                             false,
+                            false,
                         ),
                         expected_version
                     );
@@ -2174,6 +2202,7 @@ mod tests {
                 &stored.telemetry,
                 false,
                 Enforcement::Enforce,
+                false,
                 false,
             ),
             MCP_ARGUMENT_WILDCARDS_RECORD_VERSION
@@ -2716,6 +2745,7 @@ native-filesystem-policy = false
                                     &BTreeMap::new(),
                                     false,
                                     Enforcement::Enforce,
+                                    false,
                                     false,
                                 ),
                                 27
@@ -3759,10 +3789,12 @@ native-filesystem-policy = false
             BTreeMap::from([(
                 "a".to_string(),
                 EgressEntry {
+                    credential: Default::default(),
                     backends: Vec::new(),
                     destinations: vec!["api.stripe.com".to_string()],
                     protocol: Protocol::Http,
                     secret: Some(EgressSecret {
+                        required: None,
                         reference: format!("env://{variable}"),
                         env: None,
                         header: Some("x-api-key".to_string()),
@@ -4000,6 +4032,7 @@ env = {}
                 )]),
                 false,
                 Enforcement::Enforce,
+                false,
                 false,
             )
         };
@@ -4288,10 +4321,12 @@ env = {}
                 (
                     "wildcard".to_string(),
                     EgressEntry {
+                        credential: Default::default(),
                         backends: Vec::new(),
                         destinations: vec!["*.stripe.com".to_string()],
                         protocol: Protocol::Http,
                         secret: Some(EgressSecret {
+                            required: None,
                             reference: "env://ONE".to_string(),
                             env: None,
                             header: None,
@@ -4308,10 +4343,12 @@ env = {}
                 (
                     "exact".to_string(),
                     EgressEntry {
+                        credential: Default::default(),
                         backends: Vec::new(),
                         destinations: vec!["api.stripe.com".to_string()],
                         protocol: Protocol::Http,
                         secret: Some(EgressSecret {
+                            required: None,
                             reference: "env://TWO".to_string(),
                             env: None,
                             header: None,
@@ -4343,10 +4380,12 @@ env = {}
             BTreeMap::from([(
                 "a".to_string(),
                 EgressEntry {
+                    credential: Default::default(),
                     backends: Vec::new(),
                     destinations: vec!["*:443".to_string()],
                     protocol: Protocol::Http,
                     secret: Some(EgressSecret {
+                        required: None,
                         reference: "env://ONE".to_string(),
                         env: None,
                         header: None,
@@ -4401,10 +4440,12 @@ env = {}
         stored.egress.insert(
             "model".to_string(),
             EgressEntry {
+                credential: Default::default(),
                 backends: Vec::new(),
                 destinations: vec!["api.stripe.com".to_string()],
                 protocol: Protocol::Http,
                 secret: Some(EgressSecret {
+                    required: None,
                     reference: "env://ONE".to_string(),
                     env: None,
                     header: None,
@@ -6047,15 +6088,17 @@ command = ["mcp-server-fetch"]
             stored.egress["github"]
                 .secret
                 .as_ref()
-                .and_then(|secret| secret.env.as_deref()),
-            Some("GH_TOKEN")
+                .and_then(|secret| secret.env.as_ref())
+                .map(egress::EnvNames::names),
+            Some(&["GH_TOKEN".to_string()][..])
         );
         assert_eq!(
             stored.remote_mcp["tools"]
                 .secret
                 .as_ref()
-                .and_then(|secret| secret.env.as_deref()),
-            Some("TOOLS_TOKEN")
+                .and_then(|secret| secret.env.as_ref())
+                .map(egress::EnvNames::names),
+            Some(&["TOOLS_TOKEN".to_string()][..])
         );
         assert_eq!(
             stored.telemetry["otlp"]
@@ -6140,6 +6183,65 @@ command = ["mcp-server-fetch"]
                 ..
             })
         ));
+    }
+
+    /// **A `credential` table, a `secret.env` list, or `required` needs its own record version**,
+    /// on an egress route or a remote MCP server, so a build that knows one credential under one
+    /// name refuses the box. A route with neither stores what an earlier build stored.
+    #[test]
+    fn a_multi_credential_key_stores_its_own_record_version() {
+        let variable = present_variable();
+        let old = pinned_record(&format!(
+            "[egress.a]\ndestinations = [\"api.a.com\"]\nsecret.ref = \"env://{variable}\"\n"
+        ));
+        assert_eq!(old.version, RECORD_VERSION);
+        let text = old.to_toml().unwrap();
+        assert!(
+            !text.contains("credential") && !text.contains("required"),
+            "{text}"
+        );
+        let bodies = [
+            format!(
+                "[egress.a]\ndestinations = [\"api.a.com\"]\n\
+                 [egress.a.credential.key]\nref = \"env://{variable}\"\nheader = \"x-key\"\n"
+            ),
+            format!(
+                "[egress.a]\ndestinations = [\"api.a.com\"]\nsecret.ref = \"env://{variable}\"\n\
+                 secret.env = [\"{variable}\", \"ALIAS\"]\n"
+            ),
+            format!(
+                "[egress.a]\ndestinations = [\"api.a.com\"]\nsecret.ref = \"env://{variable}\"\n\
+                 secret.required = false\n"
+            ),
+            format!(
+                "[mcp.tools]\ntype = \"http\"\ndestinations = [\"mcp.example.com\"]\n\
+                 [mcp.tools.credential.key]\nref = \"env://{variable}\"\nheader = \"x-key\"\n"
+            ),
+        ];
+        for body in bodies {
+            let stored = pinned_record(&body);
+            assert_eq!(stored.version, MULTI_CREDENTIAL_RECORD_VERSION, "{body}");
+            assert_eq!(MULTI_CREDENTIAL_RECORD_VERSION, 46);
+            let text = stored.to_toml().unwrap();
+            assert_eq!(
+                Record::parse(&text, Path::new("record.toml"))
+                    .expect("this build reads its own record"),
+                stored,
+                "{body}"
+            );
+            let mut forged = stored.clone();
+            forged.version = RESOURCE_LIMITS_RECORD_VERSION;
+            assert!(
+                matches!(
+                    Record::parse(&forged.to_toml().unwrap(), Path::new("record.toml")),
+                    Err(ConfigError::RecordVersion {
+                        expected: MULTI_CREDENTIAL_RECORD_VERSION,
+                        ..
+                    })
+                ),
+                "{body}"
+            );
+        }
     }
 
     /// **A resource cap needs record version 45**, so an older build refuses the box rather than
@@ -6283,12 +6385,14 @@ command = ["mcp-server-fetch"]
             BTreeMap::from([(
                 "github".to_string(),
                 EgressEntry {
+                    credential: Default::default(),
                     backends: Vec::new(),
                     destinations: vec!["api.github.com".to_string()],
                     protocol: Protocol::Http,
                     secret: Some(EgressSecret {
+                        required: None,
                         reference: format!("env://{variable}"),
-                        env: Some(variable.clone()),
+                        env: Some(egress::EnvNames::One(variable.clone())),
                         header: None,
                         prefix: None,
                         placement: None,
@@ -6353,12 +6457,14 @@ command = ["mcp-server-fetch"]
             BTreeMap::from([(
                 "github".to_string(),
                 EgressEntry {
+                    credential: Default::default(),
                     backends: Vec::new(),
                     destinations: vec!["api.github.com".to_string()],
                     protocol: Protocol::Http,
                     secret: Some(EgressSecret {
+                        required: None,
                         reference: "op://Personal/GitHub/token".to_string(),
-                        env: Some("GH_TOKEN".to_string()),
+                        env: Some(egress::EnvNames::One("GH_TOKEN".to_string())),
                         header: None,
                         prefix: None,
                         placement: None,
@@ -6430,7 +6536,16 @@ command = ["mcp-server-fetch"]
         let read = read_remote_mcp_servers(&path).map(|servers| {
             servers
                 .into_iter()
-                .map(|server| (server.name, server.secret.map(|secret| secret.reference)))
+                .map(|server| {
+                    (
+                        server.name,
+                        server
+                            .credentials
+                            .into_iter()
+                            .next()
+                            .map(|secret| secret.reference),
+                    )
+                })
                 .collect::<Vec<_>>()
         });
         assert_eq!(

@@ -287,12 +287,14 @@ impl SecretSources {
             entries
                 .iter()
                 .flat_map(move |(name, entry)| {
-                    let own = entry.secret.iter().map(|secret| ("secret.ref", secret));
+                    let own = entry
+                        .credentials()
+                        .map(|(key, secret)| (format!("{key}.ref"), secret));
                     let backends = entry
                         .backends
                         .iter()
                         .filter_map(|backend| backend.auth.as_ref())
-                        .map(|auth| ("backends.auth.ref", auth));
+                        .map(|auth| ("backends.auth.ref".to_string(), auth));
                     own.chain(backends).filter_map(move |(key, secret)| {
                         Some(SecretUse {
                             entry: format!("[{table}.{name}] {key}"),
