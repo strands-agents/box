@@ -448,6 +448,7 @@ such as `agent/config/skills/review.md`, or a kept value in one, such as
 | `keeps the box's copy of <path>, which differs from the host` | `box` has no record of an earlier copy of the row, and the copy differs from your file. The next run keeps the copy, and your next edit of the file replaces it. | To take your version now, delete the copy from storage. |
 | `keeps <path>, which the host no longer has` | You deleted the file, and the copy keeps it. | To remove it from the box, delete it from storage. |
 | `will remove <value>, which the host no longer has` | You removed a kept value from your file, so the next run removes it from the copy. | Nothing. |
+| `will remove the box's edit of <value>, which the host no longer has` | You removed a kept value from your file, and the box also changed it, so the next run removes the box's edit. | To keep the box's edit, copy it out of storage before the run. |
 | `cannot update <path>: <why>` | `box` cannot bring the file up to date, for the reason that `<why>` gives, and leaves the copy as it is. | Fix what `<why>` names. |
 
 When a run brings a `sync` copy up to date, it prints what it did, such as

@@ -1312,14 +1312,14 @@ A `sync` row with `keep` compares each kept value, not the file. The record hold
 each kept key path, the SHA-256 of the value as JSON with sorted keys, or `null` when the host
 lacked the value, so key order and layout are not a change. The table above applies to each value: a
 value the host changed comes in, over a box edit too; a value only the box changed, or removed,
-stays; a value the host removed is removed from the copy. A path with no record, such as in a copy
-made before the row had `sync`, takes the host's value, over one that differs too, because the copy
-then holds what an earlier `box` copied once; a value the host lacks stays. The rest of the file,
-which the agent writes, is never read for the record. A first copy starts the file's record again.
-Each `set` row still applies on every run. When the host file is absent, unreadable, refused, or
-does not parse, the kept values stay as they are and the run goes on; a copy that does not parse
-stops the run. When the host file holds none of the kept values and the row has no `set`, a first
-copy makes no file, so the agent can make its own.
+stays; a value the host removed is removed from the copy, over a box edit too. A path with no
+record, such as in a copy made before the row had `sync`, takes the host's value, over one that
+differs too, because the copy then holds what an earlier `box` copied once; a value the host lacks
+stays. The rest of the file, which the agent writes, is never read for the record. A first copy
+starts the file's record again. Each `set` row still applies on every run. When the host file is
+absent, unreadable, refused, or does not parse, the kept values stay as they are and the run goes
+on; a copy that does not parse stops the run. When the host file holds none of the kept values and
+the row has no `set`, a first copy makes no file, so the agent can make its own.
 
 A run writes a copy that the box can change, so the rewrite trusts nothing in it
 ([decisions.md](decisions.md#a-copy-belongs-to-the-box)):

@@ -171,6 +171,8 @@ pub struct Update {
     pub(crate) excluded: Vec<String>,
     /// Kept values that the host no longer has, removed from the copy.
     pub(crate) removed: Vec<String>,
+    /// Kept values that the box changed and the host no longer has, removed from the copy.
+    pub(crate) removed_edits: Vec<String>,
     /// Files `box` could not update, with the reason.
     pub(crate) blocked: Vec<(String, String)>,
     /// Each link or entry on the host that the copy leaves out, as `(host path, reason)`.
@@ -217,6 +219,12 @@ impl Update {
             lines.push(format!(
                 "removed {}, which {source} no longer has",
                 self.removed.join(", ")
+            ));
+        }
+        if !self.removed_edits.is_empty() {
+            lines.push(format!(
+                "removed the box's edit of {}, which {source} no longer has",
+                self.removed_edits.join(", ")
             ));
         }
         lines.extend(
@@ -267,6 +275,12 @@ impl Update {
             parts.push(format!(
                 "will remove {}, which the host no longer has",
                 self.removed.join(", ")
+            ));
+        }
+        if !self.removed_edits.is_empty() {
+            parts.push(format!(
+                "will remove the box's edit of {}, which the host no longer has",
+                self.removed_edits.join(", ")
             ));
         }
         parts.extend(
@@ -769,7 +783,8 @@ pub fn update_values(
             Step::Same => {}
             Step::Kept => update.kept.push(named(path)),
             Step::Adopted => update.adopted.push(named(path)),
-            Step::Copied | Step::Replaced if gone => update.removed.push(named(path)),
+            Step::Copied if gone => update.removed.push(named(path)),
+            Step::Replaced if gone => update.removed_edits.push(named(path)),
             Step::Copied => update.copied.push(named(path)),
             Step::Replaced => update.replaced.push(named(path)),
         }
@@ -1213,6 +1228,25 @@ mod tests {
             ]
         );
         assert_eq!(value(), serde_json::json!({"a": 11, "z": 0}));
+
+        std::fs::write(&file.target, r#"{"a": 12, "z": 0}"#).expect("a box edit");
+        fixture.write("s.json", r#"{"c": 3}"#);
+        let refusals = Refusals {
+            home: fixture.home.clone(),
+            ..Refusals::default()
+        };
+        let record = load(&fixture.root).expect("a record");
+        let (preview, _) = update_values(&file, record.values(&file.relative), &refusals, false)
+            .expect("an update");
+        assert_eq!(
+            preview.summary(),
+            "will remove the box's edit of a in config/s.json, which the host no longer has"
+        );
+        assert_eq!(
+            fixture.run(&file).synced,
+            ["removed the box's edit of a in config/s.json, which ~/s.json no longer has"]
+        );
+        assert_eq!(value(), serde_json::json!({"z": 0}));
     }
 
     /// A host file that no longer parses, or holds no JSON object, is the host's problem: the run
