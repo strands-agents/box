@@ -112,16 +112,18 @@ resolver reads it as an IPv4 address: write an IP address as four decimal number
 `10.0.0.5`. A label holds at most 63 bytes, and a name at most 253. The loader removes a trailing dot from a host, so `api.example.com.` loads as
 `api.example.com`, as the gateway compares it. A path is matched case-sensitively, against the path in the
 gateway's canonical form. Two routes, or two entries in one route, can't match the same
-destination, and an http MCP server's host can't appear in a route.
+destination, except a host beside a wildcard over it on a route that signs AWS requests, as the next
+paragraph explains. An http MCP server's host can't appear in a route.
 
 A wildcard on a route that signs AWS requests, `aws://` or a `credsd://` credential that signs,
 signs for every AWS host under it. Each of those hosts receives the signing headers, session token
 included. Anyone can create an API Gateway host, such as
 `abc123.execute-api.us-west-2.amazonaws.com`, and send what it receives to a server outside AWS.
 Anyone can also run an EC2 instance named `ec2-<ip>.compute-1.amazonaws.com`. So the gateway signs
-for either kind of host only when the route names it, and refuses the request otherwise. A route
-can't hold a wildcard and a host under it, since both would match one destination. To sign for such
-a host, replace the wildcard with the exact hosts to sign for, including that one. Name each host a signed route signs for, such as
+for either kind of host only when the route names it, and refuses the request otherwise. To sign for
+such a host, add it to the route's `destinations` beside the wildcard, for example
+`["*.amazonaws.com", "abc123.execute-api.us-west-2.amazonaws.com"]`. The named host then signs and
+the wildcard still covers the rest. Name each host a signed route signs for, such as
 `bedrock-runtime.us-west-2.amazonaws.com`. A wildcard signed route prints a warning when the box
 starts:
 
@@ -495,7 +497,7 @@ itself was not measured.
 | A destination host or a `backends.url` host ends in a number, such as `10.5` | Write an IPv4 address as four decimal numbers with no leading zero, such as `10.0.0.5`. |
 | A destination host or a `backends.url` host is longer than DNS allows | Write a host whose labels hold at most 63 bytes, and whose name holds at most 253. |
 | A `backends.url` host is a host that another entry re-routes, or a remote MCP server's host | Point the backend at a host that no other entry re-routes and that serves no declared MCP server. |
-| Two routes, or two entries in one route, match the same destination | Narrow one of them, for example by path or port. |
+| Two routes, or two entries in one route, match the same destination, other than a host beside a wildcard over it on a signed route | Narrow one of them, for example by path or port. |
 | A route names an http MCP server's host | Put the credential on the `[mcp.<name>]` table. |
 | An entry declares more than one backend | Keep one backend. Routing across several is not yet available. |
 | A `backends.url` has a query, fragment, no host, or a scheme other than `http`/`https` | Name the backend as `scheme://host[:port][/prefix]`. A path prefix is allowed; a query or fragment is not. |

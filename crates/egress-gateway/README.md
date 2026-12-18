@@ -150,6 +150,8 @@ enter `ResponseRelease` before workload delivery.
 ## Destination Matching
 
 A capability governs the requests its `credentials::DestinationPattern` matches.
+When a wildcard capability and an exact-host capability over one vault both match, as for a
+signed route that names a host beside its wildcard, only the exact-host capability acts.
 This crate adds no matcher of its own: `Target::as_destination()` borrows a
 `Target` as a `credentials::Destination` (`host`, `port`, `path`), and a
 capability whose pattern does not match returns no mutations on either leg. On

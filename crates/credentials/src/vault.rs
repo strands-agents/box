@@ -620,10 +620,13 @@ impl Vault {
     ) -> Result<Option<(Attachment, Option<ResponseRedactor>)>> {
         // A signed AWS binding first: it is signed in-boundary and never phantom-swapped, because
         // nothing was minted to match.
+        // An exact host takes precedence over a wildcard that also matches, so a route that names a
+        // host anyone can create signs for it.
         if let Some((pattern, (config, scope))) = self
             .signed_aws
             .iter()
-            .find(|(pattern, _)| pattern.matches(&req.destination))
+            .filter(|(pattern, _)| pattern.matches(&req.destination))
+            .min_by_key(|(pattern, _)| !pattern.names_one_host())
         {
             Self::refuse_customer_created_host(pattern, req.destination.host)?;
             let (attachment, signed) = self.sign_aws(config, scope.as_ref(), &req, paired)?;
@@ -715,8 +718,8 @@ impl Vault {
         }
         Err(CredentialError::Credential(format!(
             "refusing to sign for {host:?}: anyone can create a host like it, such as an API \
-             Gateway or EC2 host, and {pattern} matches it only by wildcard. To sign for it, replace \
-             the wildcard with the exact hosts to sign for, including this one.",
+             Gateway or EC2 host, and {pattern} matches it only by wildcard. To sign for it, add the \
+             host, with no path, to the route's destinations.",
             pattern = pattern.as_written(),
         )))
     }

@@ -145,7 +145,7 @@ impl DestinationPattern {
     }
 
     /// Whether this pattern's host half names exactly one host, with no `*`.
-    pub(crate) fn names_one_host(&self) -> bool {
+    pub fn names_one_host(&self) -> bool {
         matches!(self.host, HostPattern::Exact(_))
     }
 

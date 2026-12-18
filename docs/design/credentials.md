@@ -193,7 +193,7 @@ names the route.
    its name must not be one Box sets itself, such as `HTTPS_PROXY`.
 3. Box runs the program of each declared secret source, once for each secret, and holds what it
    returns.
-4. Box opens one vault for each placeholder variable and one for each signed route. An `env://`
+4. Box opens one vault for each placeholder variable and one for each signing credential. An `env://`
    vault reads the variable. A vault for a declared scheme takes the secret that step 3 holds.
    Each creates one placeholder, shared by every destination that names the variable. A signed
    vault reads nothing yet.

@@ -430,7 +430,10 @@ every permitted request, including hosts the operator never considered. The refu
 asks the parsed pattern, not the text, so a suffix wildcard such as `*.example.com`
 is still accepted. Two entries that could both match one request are refused at startup,
 by overlap rather than by string equality, because such a request would have no
-unambiguous credential.
+unambiguous credential. One exception: an entry whose secret signs AWS requests may name a
+host beside a wildcard over it, such as an API Gateway host beside `*.amazonaws.com`. Both
+sign with one credential, and the named host is what lets the gateway sign for a host anyone
+can create.
 
 An `env://` credential mints one phantom and places it in the workload's
 environment under that name; the real secret is read by the box and never crosses
@@ -502,7 +505,7 @@ Refused, each at startup with the destination named:
 | An `aws://` secret with any other `secret` key | A signature has no single attach location. |
 | `secret.header = "X-Bad: injected"` | An HTTP field name is a token (RFC 7230 §3.2.6). |
 | `heder = "x-api-key"` | An unknown key is a load error, not a silent drop. |
-| Two entries whose destinations overlap | Such a request has no unambiguous credential. Checked by overlap, not string equality. |
+| Two entries whose destinations overlap | Such a request has no unambiguous credential. Checked by overlap, not string equality. A signed entry may still name a host beside a wildcard over it. |
 | A signed (`aws://`/`credsd://`) `secret` beside a backend | A re-routed destination secret is phantom-only, so it must be `env://`; a signed secret mints no phantom to strip. |
 | Two `[[egress.x.backends]]` tables | At most one backend per destination in this version. |
 | A backend `url` with a query or fragment | A backend is an origin plus an optional path prefix; merging a query or sending a fragment is request rewriting. |

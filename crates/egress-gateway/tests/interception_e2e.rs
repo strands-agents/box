@@ -2726,3 +2726,82 @@ fn a_wildcard_signed_route_sends_nothing_to_a_host_anyone_can_create() {
         assert!(seen.header("authorization").is_some(), "{host}");
     }
 }
+
+/// A route that names an API Gateway host beside `*.amazonaws.com` opens one vault for both, as the
+/// box composes it. The named host gets one signed request, and another API Gateway host under the
+/// wildcard is still refused.
+#[test]
+fn a_named_host_beside_its_wildcard_is_signed_once() {
+    let _env = harness::AwsEnvGuard::set(
+        ECHO_KEY_ID,
+        "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+        Some(ECHO_TOKEN),
+    );
+    let named = "abc123.execute-api.us-west-2.amazonaws.com";
+    let other = "other.execute-api.us-west-2.amazonaws.com";
+    let named_upstream = TlsUpstream::start(named);
+    let other_upstream = TlsUpstream::start(other);
+    let aws_auth = Locator::structured(
+        [("source".to_string(), "aws".to_string())]
+            .into_iter()
+            .collect(),
+    )
+    .unwrap();
+    let controls = |port: u16| {
+        let wildcard = DestinationPattern::parse(&format!("*.amazonaws.com:{port}")).unwrap();
+        let exact = pat(named, port);
+        let store = Arc::new(
+            Vault::open(
+                VaultConfig::new(Backend::local(), "t")
+                    .route(RouteSpec::signed_aws(wildcard.clone(), aws_auth.clone()))
+                    .route(RouteSpec::signed_aws(exact.clone(), aws_auth.clone())),
+            )
+            .unwrap()
+            .into_vault(),
+        );
+        CapabilitySet::new(vec![
+            CredentialCapability::new(wildcard, Arc::clone(&store)),
+            CredentialCapability::new(exact, store),
+        ])
+    };
+
+    let port = named_upstream.port();
+    let handle = start_gateway(
+        named,
+        &named_upstream,
+        controls(port),
+        FixedPolicy::allowing(&[named]),
+    );
+    let mut client = WorkloadClient::connect_to_ip(proxy_port(&handle), named, port);
+    client.send_request("GET", "/", &[], b"");
+    let response = client.read_response();
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert_eq!(named_upstream.request_count(), 1);
+    let seen = named_upstream.last_request();
+    assert_eq!(
+        seen.header("x-amz-security-token").as_deref(),
+        Some(ECHO_TOKEN)
+    );
+    assert_eq!(
+        seen.raw.matches("x-amz-security-token").count(),
+        1,
+        "signed once: {}",
+        seen.raw
+    );
+
+    let port = other_upstream.port();
+    let handle = start_gateway(
+        other,
+        &other_upstream,
+        controls(port),
+        FixedPolicy::allowing(&[other]),
+    );
+    let mut client = WorkloadClient::connect_to_ip(proxy_port(&handle), other, port);
+    client.send_request("GET", "/", &[], b"");
+    let response = client.read_response();
+    assert!(
+        response.starts_with("HTTP/1.1 403") && response.contains("blocked by egress control"),
+        "{response}"
+    );
+    assert_eq!(other_upstream.request_count(), 0);
+}

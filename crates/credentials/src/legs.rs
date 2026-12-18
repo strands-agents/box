@@ -1005,6 +1005,42 @@ mod tests {
         );
     }
 
+    /// A vault holding a wildcard and a host under it signs for that host whichever route comes
+    /// first, and still refuses an API Gateway host it does not name.
+    #[test]
+    fn a_named_host_beside_its_wildcard_is_signed() {
+        let named = "abc123.execute-api.us-west-2.amazonaws.com";
+        for patterns in [["*.amazonaws.com", named], [named, "*.amazonaws.com"]] {
+            let vault = Vault::open_with_aws_provider(
+                patterns.iter().fold(
+                    VaultConfig::new(Backend::local(), "tenant-a"),
+                    |config, pattern| {
+                        config.route(RouteSpec::signed_aws(
+                            DestinationPattern::parse(pattern).unwrap(),
+                            Locator::parse_uri("aws://prod").unwrap(),
+                        ))
+                    },
+                ),
+                Arc::new(FixedProvider),
+            )
+            .expect("the signed routes open")
+            .into_vault();
+            for paired in [false, true] {
+                let signed = attach_to(&vault, named, paired)
+                    .expect("the named host is signed")
+                    .expect("a credential is bound for this destination");
+                assert!(
+                    signed
+                        .set_headers()
+                        .any(|(name, _)| name.eq_ignore_ascii_case("authorization")),
+                    "{patterns:?}, paired {paired}"
+                );
+                attach_to(&vault, "other.execute-api.us-west-2.amazonaws.com", paired)
+                    .expect_err("an unnamed API Gateway host is still refused");
+            }
+        }
+    }
+
     /// A wildcard signed route warns at open and names its destination, and an exact one does not.
     #[test]
     fn a_wildcard_signed_route_warns_at_open() {
