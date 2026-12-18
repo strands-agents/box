@@ -5450,6 +5450,52 @@ mod tests {
         }
     }
 
+    /// **A second name of an image in the same directory is not walked again**: the plan already
+    /// holds its closure.
+    #[test]
+    fn a_hard_link_in_the_same_directory_is_walked_once() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let root = directory.path().canonicalize().expect("canonical");
+        let first = planted_image(
+            &root,
+            "bin/app",
+            &synthetic_elf(None, &["libapp.so"], Some("$ORIGIN/lib")),
+        );
+        let alias = root.join("bin/alias");
+        std::fs::hard_link(&first, &alias).expect("a hard link");
+        let library = planted_image(&root, "bin/lib/libapp.so", &synthetic_elf(None, &[], None));
+        let config = ContainmentConfig::new()
+            .allow(&first, Operation::Exec, Scope::File)
+            .expect("execute grant")
+            .allow(&alias, Operation::Exec, Scope::File)
+            .expect("execute grant");
+        let mut missing = MissingReads::default();
+        let mut walked_images = BTreeSet::new();
+
+        let first_walk =
+            collect_elf_dependencies(&first, &config, &mut missing, &mut walked_images)
+                .expect("the first name's closure");
+        let second_walk =
+            collect_elf_dependencies(&alias, &config, &mut missing, &mut walked_images)
+                .expect("the second name");
+
+        let paths = |walk: &[Dependency]| -> Vec<PathBuf> {
+            walk.iter()
+                .map(|dependency| dependency.path.clone())
+                .collect()
+        };
+        assert!(
+            paths(&first_walk).contains(&library),
+            "the first name pulls its library: {:?}",
+            paths(&first_walk)
+        );
+        assert!(
+            second_walk.is_empty(),
+            "the second name is not walked again: {:?}",
+            paths(&second_walk)
+        );
+    }
+
     #[cfg(target_env = "gnu")]
     #[test]
     fn an_executable_runpath_does_not_shadow_a_system_librarys_child() {
