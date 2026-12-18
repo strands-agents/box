@@ -1755,6 +1755,37 @@ mod tests {
         assert_eq!(kinds, ["input", "eof"]);
     }
 
+    /// Writes inside the coalescing window go out as one frame when the window closes, while the
+    /// input stays open.
+    #[tokio::test(start_paused = true)]
+    async fn writes_inside_the_window_go_out_together_while_the_input_stays_open() {
+        let (sender, events) = tokio::sync::mpsc::channel(4);
+        let (mut writer, mut reader) = tokio::io::duplex(4096);
+        let pump = tokio::spawn(async move { pump_input(&mut writer, events).await });
+        sender.send(InputEvent::Data(b"a".to_vec())).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        sender.send(InputEvent::Data(b"b".to_vec())).await.unwrap();
+
+        let frame =
+            tokio::time::timeout(Duration::from_secs(1), read_frame::<Frame, _>(&mut reader))
+                .await
+                .expect("a frame while the input is open")
+                .unwrap()
+                .expect("a frame");
+        match frame.body {
+            Body::Input { data } => assert_eq!(decode_payload(&data).unwrap(), b"ab"),
+            other => panic!("unexpected frame {other:?}"),
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), read_frame::<Frame, _>(&mut reader))
+                .await
+                .is_err(),
+            "no other frame while the input is open"
+        );
+        drop(sender);
+        pump.await.unwrap().unwrap();
+    }
+
     /// A stdin write that times out fails the alias instead of being dropped.
     #[cfg(unix)]
     #[test]
