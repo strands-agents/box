@@ -50,7 +50,7 @@ type = "bool"
 default = true
 
 [inputs.claude.import-app-state]
-description = "Bring your finished onboarding, this project's folder trust, and your interface toggles from ~/.claude.json into the box."
+description = "Bring your finished onboarding, this project's folder trust and turned-off MCP servers, and your interface toggles from ~/.claude.json into the box."
 type = "bool"
 default = true
 
@@ -247,8 +247,11 @@ value = "bash"
 key = ["args"]
 value = ["-c", ". ${{ script }}"]
 
-# Your finished onboarding, this project's folder trust, and your interface toggles. Each run adds
-# a value that the box's .claude.json lacks, and never replaces one. The MCP import fills mcpServers.
+# Your finished onboarding, this project's folder trust and turned-off MCP servers, and your
+# interface toggles. Each run adds a value that the box's .claude.json lacks, and never replaces one.
+# The MCP import fills mcpServers. Without the turned-off list, Claude Code in the box shows those
+# servers as on and starts them. box.toml still declares them: the list is what Claude Code shows,
+# and the agent can change it.
 [[storage.files]]
 source = "${{ home }}/.claude.json"
 target = "config/.claude.json"
@@ -260,6 +263,7 @@ keep = [
     ["hasCompletedOnboarding"],
     ["lastOnboardingVersion"],
     ["projects", "${{ workspace }}", "hasTrustDialogAccepted"],
+    ["projects", "${{ workspace }}", "disabledMcpServers"],
     ["copyFullResponse"],
     ["copyOnSelect"],
     ["externalEditorContext"],
