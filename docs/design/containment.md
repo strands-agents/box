@@ -207,13 +207,19 @@ the alternative of running a native interpreter with a readable script argument.
 
 ### The runtime minimum
 
-Box adds the system paths a process needs to start. It uses an agent set and a toolchain set. The
-agent set contains the null device, time zone data, and system libraries. The toolchain set adds
-what a compiler or version control tool reads, such as locale data, linker caches, and the
-certificate authority bundle. The agent gets only the agent set, and a tool or a local MCP server
-gets both. See [the runtime minimum is two
-sets](decisions.md#the-runtime-minimum-is-two-sets-and-the-agent-takes-the-smaller-one). A path the
-surrounding OS does not have is left out. Each platform's paths are listed in
+Box adds the system paths a process needs to start. It uses an agent set and a toolchain set, and on
+Linux a third set that holds resolver files. The agent set contains the null device, time zone data,
+and system libraries. The toolchain set adds what a compiler or version control tool reads, such as
+locale data, linker caches, and the certificate authority bundle. The agent gets only the agent set,
+and a tool or a local MCP server gets the agent and toolchain sets. See [the runtime minimum is
+three sets](decisions.md#the-runtime-minimum-is-two-sets-and-the-agent-takes-the-smaller-one). On
+Linux, a tool or a local MCP server with `contain_egress = false` also gets the third set:
+`/etc/resolv.conf`, `/etc/hosts`, and `/etc/nsswitch.conf`, the files the C library reads to resolve
+a host name. That process connects from the surrounding OS's network namespace, so the C library
+finds the same name servers and host names as a process outside the box. A process that uses the
+gateway gets none of the three, because the gateway resolves names for it. On macOS, the same
+process asks the system resolver through the `mDNSResponder` socket. A path the surrounding OS does
+not have is left out. Each platform's paths are listed in
 [`os-paths.macos.json`](../../crates/containment/src/containment-data/os-paths.macos.json) and
 [`os-paths.linux.json`](../../crates/containment/src/containment-data/os-paths.linux.json).
 
@@ -796,7 +802,7 @@ tool's sandbox. Give a tool its own table when it should reach less than the age
 | Program execution | Its `command` and each `exec` entry | Any helper, on macOS | Any helper, on macOS |
 | Run or load writable files as code | Only where `exec` and `write` overlap; Box warns | Its own writable grants, on macOS | Its own writable grants, on macOS |
 | Existence and metadata under the home | Only where a list names the path | Across the home on macOS, minus the box directory and credential stores | Same as a tool |
-| System paths | The agent set | Both sets | Both sets |
+| System paths | The agent set | The agent and toolchain sets, and on Linux the resolver files with `contain_egress = false` | Same as a tool |
 | Route back to Box | Aliases and the broker socket | None | None |
 | Network | Through the egress gateway | The gateway, unless `contain_egress = false` | The gateway, unless `contain_egress = false` |
 | In the startup report | Yes | Yes | No |
