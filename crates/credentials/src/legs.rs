@@ -469,7 +469,8 @@ const AWS_HOST_SUFFIXES: [&str; 2] = [".amazonaws.com", ".api.aws"];
 pub(crate) fn is_customer_created_host(host: &str) -> bool {
     // An API Gateway host forwards to a backend its owner picks. A us-east-1 EC2 public name,
     // `ec2-<ip>.compute-1.amazonaws.com`, is the owner's instance and derives a nonsense scope.
-    // Every other customer-created shape derives no scope, so `sign_aws` already refuses it.
+    // Every other customer-created shape tested derives no scope, so `sign_aws` already refuses
+    // it, except a legacy `bucket.s3.amazonaws.com` host, which AWS terminates.
     // When `derive_service_region` learns a new shape, add it here if a customer can create a host
     // of that shape and serve it themselves, and add it to
     // `customer_created_aws_hosts_are_unsigned_or_refused`.

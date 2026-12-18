@@ -768,7 +768,10 @@ The agent receives a stand-in, and the box supplies the real credential on reque
 also forward the credential in `env` or through an input. Give a credentialed route one
 destination; Box Core does not attach credentials to a route with two hosts.
 Credentialed destinations may specify a port or path; `*.example.com` matches subdomains.
-Destinations are not URLs.
+Destinations are not URLs. Prefer exact hosts on a credentialed route: a wildcard sends the
+credential to every host under it, including hosts that others can create under a shared suffix
+such as `*.amazonaws.com`. A wildcard on an `aws://` route loads with a warning, and the box
+refuses to sign for an API Gateway or EC2 host that only the wildcard matches.
 
 For public access, use a route with only `destinations` (and an optional route-level `when`):
 
