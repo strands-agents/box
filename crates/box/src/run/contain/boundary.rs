@@ -20,7 +20,7 @@ use crate::error::{BoxError, ConfigError, TrampolineError};
 use crate::record::config::filesystem::{self, DirectGrant, DirectReach, FilesystemContext};
 use crate::record::config::process::{MachTable, ProcessSpec};
 use crate::record::config::{AuthoritySource, ProcessTables, Record};
-use crate::record::layout::{BoxRoot, disk_identity, lies_within, respelled_under};
+use crate::record::layout::{BoxRoot, Durability, disk_identity, lies_within, respelled_under};
 use crate::run::contain::executable;
 use crate::run::contain::runtime_minimum::{self, MinimumCell};
 use crate::run::hosted::Attachment;
@@ -909,9 +909,15 @@ impl Boundary {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
+        // Unsynced: the trampoline reads it through the retained descriptor, the digest binds its
+        // integrity, and every start writes a fresh one, so durability would buy nothing.
         let containment_config = layout.containment_config("active");
-        let containment_config_file =
-            layout.write_private_opened_file(&containment_config, &config_json, 0o600)?;
+        let containment_config_file = layout.write_private_opened_file(
+            &containment_config,
+            &config_json,
+            0o600,
+            Durability::Unsynced,
+        )?;
 
         // Only the spec's own arguments expand. The trailing argv is what the operator typed, and a
         // prompt holding `${...}` is prompt text rather than a token.
@@ -2536,6 +2542,32 @@ mod tests {
 
     fn environment_of(boundary: &Boundary) -> BTreeMap<String, String> {
         serde_json::from_str(boundary.target_environment()).expect("the environment is JSON")
+    }
+
+    /// **A boundary writes its per-start containment config without a disk sync**, while a private
+    /// file a later run reads still syncs.
+    #[test]
+    fn the_per_start_containment_config_is_written_without_a_sync() {
+        use crate::record::layout::private_syncs_on_this_thread;
+
+        let fixture = Fixture::new();
+        let spec = fixture.spec();
+        for (table, reach) in [
+            ("[agent]", RuntimeReach::Agent),
+            ("[tool.build]", RuntimeReach::Leaf),
+        ] {
+            let before = private_syncs_on_this_thread();
+            let boundary = fixture.translate_with_reach(&spec, table, reach);
+            assert_eq!(private_syncs_on_this_thread(), before, "{table}");
+            assert!(boundary.containment_config.is_file(), "{table}");
+        }
+
+        let before = private_syncs_on_this_thread();
+        fixture
+            .root
+            .write_private_file(&fixture.root.policy(), "permit;", 0o400)
+            .unwrap();
+        assert_eq!(private_syncs_on_this_thread(), before + 1);
     }
 
     /// **Each process is refused each path that a secret source protects**: the agent and a
