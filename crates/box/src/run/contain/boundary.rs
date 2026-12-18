@@ -2544,9 +2544,6 @@ mod tests {
         serde_json::from_str(boundary.target_environment()).expect("the environment is JSON")
     }
 
-    /// **Each process is refused each path that a secret source protects**: the agent and a
-    /// tool carry a denial of the path beside their own, and a grant that reaches the path
-    /// stops the translation.
     /// **A boundary writes its per-start containment config without a disk sync**, while a private
     /// file a later run reads still syncs.
     #[test]
@@ -2573,6 +2570,9 @@ mod tests {
         assert_eq!(private_syncs_on_this_thread(), before + 1);
     }
 
+    /// **Each process is refused each path that a secret source protects**: the agent and a
+    /// tool carry a denial of the path beside their own, and a grant that reaches the path
+    /// stops the translation.
     #[test]
     fn each_boundary_refuses_each_path_of_a_secret_source() {
         let mut fixture = Fixture::new();
