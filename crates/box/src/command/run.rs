@@ -886,10 +886,12 @@ fn store_configuration(
     Ok(state)
 }
 
-/// Commit `request.record` when it differs from the box's committed record.
+/// Commit `request.record` when it differs from the box's committed record, and say whether the
+/// configuration needs writing.
 ///
 /// A new box's record is not committed again: its first use committed these same bytes, and the
 /// history file it opened next made its own name durable (`BoxRoot::open_dogwood_database`).
+/// A policy-only change leaves the committed record in place.
 fn store_record(
     root: &BoxRoot,
     request: &ConfigureRequest,
@@ -898,17 +900,17 @@ fn store_record(
     if !existed {
         return Ok(Some("created"));
     }
-    if project_matches_record(request, root)? {
+    let record_matches = root.read_record()? == request.record;
+    if record_matches && policy_matches(request, root)? {
         return Ok(None);
     }
-    root.write_committed_record(&request.record.to_toml()?)?;
+    if !record_matches {
+        root.write_committed_record(&request.record.to_toml()?)?;
+    }
     Ok(Some("updated"))
 }
 
-fn project_matches_record(request: &ConfigureRequest, root: &BoxRoot) -> Result<bool, BoxError> {
-    if root.read_record()? != request.record {
-        return Ok(false);
-    }
+fn policy_matches(request: &ConfigureRequest, root: &BoxRoot) -> Result<bool, BoxError> {
     let stored_policy = root.read_policy()?;
     let authored_policy = request.policy.as_ref().map(|source| source.text.clone());
     Ok(stored_policy == authored_policy)
@@ -1047,6 +1049,21 @@ mod tests {
             record_inode(&root),
             committed,
             "an unchanged record is not committed"
+        );
+
+        request.policy = Some(policy::Policy {
+            origin: PathBuf::from("/box/policy.dw"),
+            text: "permit(principal, action, resource);".to_string(),
+        });
+        assert_eq!(store(&root, &request, true), Some(Some("updated")));
+        assert_eq!(
+            record_inode(&root),
+            committed,
+            "a policy-only change is not committed to the record"
+        );
+        assert_eq!(
+            root.read_policy().expect("the policy reads").as_deref(),
+            Some("permit(principal, action, resource);")
         );
 
         request.record.name = "renamed".to_string();
