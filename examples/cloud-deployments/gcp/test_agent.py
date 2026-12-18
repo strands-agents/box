@@ -112,6 +112,18 @@ class ClientTests(unittest.TestCase):
             asyncio.run(client.aio.aclose())
             client.close()
 
+    def test_proxy_credentials_are_kept_for_the_client(self):
+        environment = self.environment()
+        environment["HTTPS_PROXY"] = "http://box:token@127.0.0.1:12345"
+        with patch.object(agent.httpx, "Client", wraps=httpx.Client) as sync_client, \
+             patch("google.auth.default", side_effect=AssertionError("Unexpected default credential lookup")):
+            client = agent.make_client(environment)
+        try:
+            self.assertEqual(sync_client.call_args.kwargs["proxy"], "http://box:token@127.0.0.1:12345")
+        finally:
+            asyncio.run(client.aio.aclose())
+            client.close()
+
     def test_raw_credential_is_rejected(self):
         environment = self.environment()
         environment["GOOGLE_TOKEN"] = "synthetic-value-not-a-box-placeholder"

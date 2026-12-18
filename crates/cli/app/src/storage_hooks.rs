@@ -540,12 +540,11 @@ fn names_a_path_with_a_space(command: &str, home: &Path) -> bool {
         .find_map(|variable| path.strip_prefix(variable).ok())
         .map(|rest| home.join(rest))
         .unwrap_or_else(|| crate::host::expand_home(home, path));
-    let path = Some(path).filter(|path| path.is_absolute());
-    path.is_some_and(|path| {
-        path.to_str().is_some_and(|text| {
+    path.is_absolute()
+        && path.to_str().is_some_and(|text| {
             text.contains(' ') && text.chars().all(|c| c == ' ' || is_plain_path_character(c))
-        }) && std::fs::symlink_metadata(&path).is_ok_and(|metadata| !metadata.is_dir())
-    })
+        })
+        && std::fs::symlink_metadata(&path).is_ok_and(|metadata| !metadata.is_dir())
 }
 
 /// The script that an exec-form command runs: `sh`, `bash`, or `zsh` with one argument, or a

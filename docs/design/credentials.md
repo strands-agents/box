@@ -35,7 +35,7 @@ scheme determines how Box reads and uses the secret.
 | A process in the box gets | A placeholder in `NAME` | Placeholder `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` | The same placeholder AWS keys |
 | The gateway | Swaps the placeholder for the secret | Signs the request with SigV4 | Signs with SigV4, with a [warning](../user/egress.md#credential-sources) that it uses the ambient identity |
 | Where the secret goes | A header, HTTP basic auth, or a query parameter | The SigV4 headers | The SigV4 headers |
-| The response | Every copy of the secret in an HTTP reply, and in a WebSocket's `101`, is redacted | Not scanned | Not scanned |
+| The response | Every copy of the secret in an HTTP reply, and in a WebSocket's `101`, is redacted | Every copy of the credentials the request was signed with is redacted, in more forms in an error | The same |
 | The usual failure | A request without the placeholder gets a 403 | The host names no AWS service and region | The chain resolves no credentials |
 
 An HTTP MCP server, `[mcp.<name>] type = "http"`, takes the same `secret` keys. Its credential uses
@@ -248,6 +248,12 @@ flowchart TD
    `[REDACTED]`. With `basic_auth`, the secret reaches the server in more than one form, so the
    gateway replaces [each form the user page lists](../user/egress.md#placement). A credsd token
    route is scanned the same way.
+   For a signed route, it replaces the session token, the access key ID, and the secret access key
+   the request was signed with, which it keeps with the request until the response completes. In a
+   response with status 400 or above it also replaces their percent-encoded forms and S3's
+   space-separated hex bytes, because S3 echoes the canonical request, token included, in a
+   `SignatureDoesNotMatch` error. A success response is scanned for the text forms only, so that a
+   streamed reply waits for a tail of about 1 KB rather than about 10 KB.
    It scans body chunks before delivery, retaining a trailing window bounded by the credential
    length across chunks.
 
@@ -288,7 +294,7 @@ always](./decisions.md#a-route-may-set-the-phantom-check-to-advisory).
 | `inject` | No placeholder, or a different value | What it proves |
 |---|---|---|
 | `phantom`, the default | 403, before policy decides the request | The request carries the value Box gave the box |
-| `always` | The gateway adds the secret anyway, and warns on stderr for each request | Nothing about the sender |
+| `always` | The gateway adds the secret anyway, and warns on stderr for each request | Only that the sender presented this run's token |
 
 Some clients wait for an authentication challenge. They send their first request with no credential,
 wait for a `401` challenge, and only then send the credential. `git` over HTTPS works this way.
@@ -314,7 +320,9 @@ sequenceDiagram
 - Send the placeholder up front. Configure the client to send its credential on the first request.
   For `git`, that is `http.extraHeader`. The route keeps the `phantom` check.
 - Set `inject = "always"`. The client works unchanged. The gateway then adds the secret to every
-  request to those destinations, from any process, with or without the placeholder.
+  request to those destinations, from any process that presents this run's token (see
+  [how traffic reaches the gateway](./egress.md#how-traffic-reaches-the-gateway)), with or without
+  the placeholder.
 
 An `always` route is no weaker inside the box than a `phantom` route, because every process holds
 every placeholder anyway. `always` no longer proves that the request came through the box's own
@@ -394,6 +402,7 @@ instead. With `always`, a plain `git ls-remote` works.
 | A secret goes only to its route's destinations | A credential file a filesystem grant exposes, such as `~/.aws/credentials`. See [containment](./containment.md) |
 | A secret goes only over TLS, except to `host.box.internal` | Keeping one route from one process in the box. Every process gets every route. |
 | A copy of an `env://` secret in a response is redacted | A server that returns the secret in a form the scrub can't match, for example re-encoded, or inside a [WebSocket](./egress.md#websocket) message after its `101`. When two forms of a `basic_auth` credential overlap in a response, part of one can pass. A password, or a user name when the password is empty, is also replaced where it matches text that overlaps a `[REDACTED]` marker the scrub already wrote, which reveals part or all of it. |
+| A copy of the credentials a signed request carried is redacted from its response | A success response that echoes them percent-encoded or as hex bytes, and any other encoding of them |
 | A request goes out only if policy permits it | What a permitted request does with the credential at the server |
 
 ## Failures

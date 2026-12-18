@@ -2412,8 +2412,8 @@ fn open_uses_declared_command_and_trusted_launch_context() {
         .and_then(Value::as_str)
         .expect("the leaf is pointed at the egress gateway");
     assert!(
-        proxy.starts_with("http://127.0.0.1:"),
-        "the gateway proxy is on loopback: {proxy}"
+        proxy.starts_with("http://box:") && proxy.contains("@127.0.0.1:"),
+        "the gateway proxy is on loopback, with the run's caller token"
     );
     let ca = environment
         .get("SSL_CERT_FILE")

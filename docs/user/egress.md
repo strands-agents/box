@@ -257,6 +257,14 @@ global `<service>.amazonaws.com` (signed for `us-east-1`), or an API Gateway
 `<id>.execute-api.<region>.amazonaws.com`. Any other shape, such as a PrivateLink (`vpce`) host or an
 AgentCore gateway host, can't be signed, and the gateway refuses the request.
 
+The gateway replaces the credentials it signed a request with, wherever they appear in the response,
+with `[REDACTED]`. That covers the session token, the access key ID, and the secret access key, in
+the headers and the body. In an error response, status 400 or above, it also replaces their
+percent-encoded forms and the space-separated hex bytes that S3 writes in a
+`SignatureDoesNotMatch` error. A streamed response from a signed route waits for a tail as long as
+those credentials, about 1 KB for a session credential, before each chunk reaches the workload. This
+applies to a [backend](#backends) signed with `aws://` too.
+
 Both forms resolve through the AWS SDK, so they share one capability. A bare `aws://` resolves the
 default credential provider chain, in order: the `AWS_*` environment variables, the profile files
 (including `credential_process`), web identity, the ECS or EKS container endpoint, then EC2 instance
@@ -409,6 +417,53 @@ scheme, a port, a path, a `*` wildcard, or an IP address when the configuration 
 The match ignores case and a trailing dot, and names one host: listing `static.rust-lang.org` does
 not upgrade `rust-lang.org`.
 
+## Clients that ignore the proxy credentials
+
+The gateway serves only a request that presents the run's token, and answers any other with
+[an HTTP 407](#errors-and-exit-codes). The common clients send the token from the proxy variables.
+Chromium and the JDK's own HTTP clients don't.
+
+Chromium reads the proxy variables on Linux and ignores the user and the password in them. So it
+gets the 407 for each request and can't load a page, and the decision log shows nothing for it. A
+browser that Playwright drives reports `ERR_INVALID_AUTH_CREDENTIALS`. On macOS, Chromium reads no
+proxy variable (measured with the headless shell of Chrome for Testing 151). It reaches no site from
+a box, and the remedy is the same. Chromium's own `--proxy-server` option does not take a user and a
+password either. Give the proxy URL to a program that answers the 407 for the browser. The
+Playwright MCP server (measured with version 0.0.86) does that when its
+`PLAYWRIGHT_MCP_PROXY_SERVER` variable holds the URL. The URL is new on each run, so the server's
+`env` table can't hold it. Make the server's `command` a script of your own. The script copies the
+URL from the server's own `HTTPS_PROXY`, and then starts the server with its arguments:
+
+```sh
+#!/bin/bash
+export PLAYWRIGHT_MCP_PROXY_SERVER="$HTTPS_PROXY"
+exec npx -y @playwright/mcp --headless --ignore-https-errors
+```
+
+```toml
+[mcp.playwright]
+type = "stdio"
+command = ["/opt/mcp/bin/playwright-mcp.sh"]
+```
+
+With or without the token, Chromium doesn't trust the certificate that Box makes for each run. So
+without `--ignore-https-errors`, a page fails with `ERR_CERT_AUTHORITY_INVALID`. On Linux, the
+server's [filesystem lists](mcp.md#filesystem) must also cover the script's interpreter, for
+example in `read_file`. Box refuses the server's start and names the file to add when no list
+covers it: see [script commands on Linux](config.md#script-commands-on-linux). On macOS, Box grants
+the interpreter itself. On both platforms, the lists must cover the programs that the script
+starts. In the harness's MCP settings, the server's command is then `playwright-mcp.sh`, with no
+arguments. [Connect the harness](mcp-policy.md#step-2-connect-the-harness) shows where. The server
+also takes the URL as its `--proxy-server` argument. The token is then in the arguments of the
+server's process, and another local user can read the arguments of a process.
+
+The JDK's own HTTP clients, `HttpURLConnection` and `java.net.http.HttpClient`, do not read the
+proxy variables. When you point a Java program at the port with the JDK's proxy properties, the
+program must present the credentials through an `Authenticator`. The JVM also needs
+`-Djdk.http.auth.tunneling.disabledSchemes=`, because the JDK does not answer a Basic challenge for
+a tunnel by default (measured with JDK 8 to 25). A Java library that reads the proxy variables
+itself was not measured.
+
 ## Errors and exit codes
 
 `box run` exits with an error before the agent starts when a route breaks a rule on this page.
@@ -473,6 +528,20 @@ A request inside a `CONNECT` that the gateway can't read gets an HTTP 400 with t
 body says why, such as `intercept error: request body length exceeds limit 16777216` for a body
 over the request limit, or `intercept error: malformed Connection header`. Nothing reaches the
 server.
+
+A request with no proxy credentials, or with other credentials, gets an HTTP 407 with the header
+`Proxy-Authenticate: Basic realm="strands-box"`. Nothing reaches the server. The decision log
+records one denial for a request with other credentials, and nothing for a request with none. Each
+`box run` puts a new token in the proxy variables, as the password of
+`http://box:<token>@127.0.0.1:<port>`. The common clients that read `HTTPS_PROXY` send it. A client
+that opens its own connection to the port must send the header
+`Proxy-Authorization: Basic <credentials>`, where `<credentials>` is the base64 form of
+`box:<token>`. A client that sends a large request body with no credentials can get a connection
+error in place of the 407, because the gateway answers before it reads the body. See
+[how traffic reaches the gateway](../design/egress.md#how-traffic-reaches-the-gateway) for what the
+token separates.
+[Clients that ignore the proxy credentials](#clients-that-ignore-the-proxy-credentials) covers
+Chromium and the JDK's HTTP clients.
 
 A request the gateway doesn't refuse but can't complete gets an HTTP 502 with the header
 `x-strands-box-egress: failed`. The body says why, for example:

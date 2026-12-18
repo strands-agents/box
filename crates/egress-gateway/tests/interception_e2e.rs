@@ -610,6 +610,231 @@ fn a_backend_aws_auth_signs_over_the_backend_host() {
 }
 
 // ============================================================================================
+// NEGATIVE: a signed upstream that echoes the signing credentials does not leak them
+// ============================================================================================
+
+/// The session token, holding `/`, `+`, and `=` so its percent-encoding differs from its text.
+const ECHO_TOKEN: &str = "FwoGZXIvYXdzEExampleSession/Token+Value==";
+const ECHO_KEY_ID: &str = "ASIAECHOEXAMPLE";
+
+/// The bytes of `value` as S3 writes them in `<CanonicalRequestBytes>`.
+fn s3_hex(value: &str) -> String {
+    value
+        .bytes()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// An upstream answering every request as S3 answers a signature it cannot verify: a 403 whose
+/// body echoes the received security token as text and as hex bytes, and the access key id.
+fn signature_mismatch_upstream(host: &str) -> TlsUpstream {
+    echo_upstream(host, "403 Forbidden")
+}
+
+/// An upstream answering every request with `status` and a body that echoes the received security
+/// token as text and as hex bytes, and the access key id.
+fn echo_upstream(host: &str, status: &'static str) -> TlsUpstream {
+    TlsUpstream::start_custom(host, move |tls, request| {
+        use std::io::Write as _;
+        let token = request
+            .header("x-amz-security-token")
+            .expect("a signed request carries the session token");
+        let authorization = request.header("authorization").unwrap_or_default();
+        let key_id = authorization
+            .split("Credential=")
+            .nth(1)
+            .and_then(|rest| rest.split('/').next())
+            .unwrap_or_default()
+            .to_string();
+        let canonical = format!("x-amz-security-token:{token}\n");
+        let body = format!(
+            "<Error><Code>SignatureDoesNotMatch</Code><AWSAccessKeyId>{key_id}</AWSAccessKeyId>\
+             <CanonicalRequest>{canonical}</CanonicalRequest>\
+             <CanonicalRequestBytes>{}</CanonicalRequestBytes></Error>",
+            s3_hex(&canonical)
+        );
+        write!(
+            tls,
+            "HTTP/1.1 {status}\r\nContent-Type: application/xml\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        tls.flush().unwrap();
+    })
+}
+
+/// Assert that `response` reached the workload with no form of the signing credentials.
+fn assert_no_signing_credential(response: &str) {
+    assert!(
+        response.contains("SignatureDoesNotMatch"),
+        "the upstream's error reached the workload: {response}"
+    );
+    for (form, leaked) in [
+        ("token text", ECHO_TOKEN.to_string()),
+        ("token hex", s3_hex(ECHO_TOKEN)),
+        ("key id", ECHO_KEY_ID.to_string()),
+    ] {
+        assert!(!response.contains(&leaked), "the {form} leaked: {response}");
+    }
+}
+
+/// The reported bypass: a signed route's `SignatureDoesNotMatch` echo of the canonical request is
+/// scrubbed before it reaches the workload.
+#[test]
+fn a_signed_route_echo_of_the_signing_credentials_is_redacted() {
+    let _env = harness::AwsEnvGuard::set(
+        ECHO_KEY_ID,
+        "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+        Some(ECHO_TOKEN),
+    );
+    let host = "s3.us-east-1.amazonaws.com";
+    let upstream = signature_mismatch_upstream(host);
+    let port = upstream.port();
+    let aws_auth = Locator::structured(
+        [("source".to_string(), "aws".to_string())]
+            .into_iter()
+            .collect(),
+    )
+    .unwrap();
+    let store = Arc::new(
+        Vault::open(
+            VaultConfig::new(Backend::local(), "t")
+                .route(RouteSpec::signed_aws(pat(host, port), aws_auth)),
+        )
+        .unwrap()
+        .into_vault(),
+    );
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(host, port), store)]);
+    let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+    let mut client = WorkloadClient::connect_to_ip(proxy_port(&handle), host, port);
+    client.send_request("GET", "/?x=%2F", &[], b"");
+    let response = client.read_response();
+
+    assert_eq!(
+        upstream.request_count(),
+        1,
+        "the signed request reached the upstream"
+    );
+    assert_no_signing_credential(&response);
+}
+
+/// A success response from a signed route is scanned for the credentials' text, and not for their
+/// hex bytes, so a streamed reply holds back only a text-sized tail.
+#[test]
+fn a_signed_route_success_response_is_scanned_for_the_text_forms_only() {
+    let _env = harness::AwsEnvGuard::set(
+        ECHO_KEY_ID,
+        "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+        Some(ECHO_TOKEN),
+    );
+    let host = "s3.us-east-1.amazonaws.com";
+    let upstream = echo_upstream(host, "200 OK");
+    let port = upstream.port();
+    let aws_auth = Locator::structured(
+        [("source".to_string(), "aws".to_string())]
+            .into_iter()
+            .collect(),
+    )
+    .unwrap();
+    let store = Arc::new(
+        Vault::open(
+            VaultConfig::new(Backend::local(), "t")
+                .route(RouteSpec::signed_aws(pat(host, port), aws_auth)),
+        )
+        .unwrap()
+        .into_vault(),
+    );
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(host, port), store)]);
+    let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+    let mut client = WorkloadClient::connect_to_ip(proxy_port(&handle), host, port);
+    client.send_request("GET", "/", &[], b"");
+    let response = client.read_response();
+
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(
+        !response.contains(ECHO_TOKEN),
+        "the token text leaked: {response}"
+    );
+    assert!(
+        !response.contains(ECHO_KEY_ID),
+        "the key id leaked: {response}"
+    );
+    assert!(
+        response.contains(&s3_hex(ECHO_TOKEN)),
+        "a success response is not scanned for the hex bytes: {response}"
+    );
+}
+
+/// A re-route whose backend `auth` is `aws://` scrubs the backend's echo of its signing credentials.
+#[test]
+fn a_backend_echo_of_its_signing_credentials_is_redacted() {
+    let _env = harness::AwsEnvGuard::set(
+        ECHO_KEY_ID,
+        "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+        Some(ECHO_TOKEN),
+    );
+    let backend_host = "gw.gateway.bedrock-agentcore.us-east-1.amazonaws.com";
+    let upstream = signature_mismatch_upstream(backend_host);
+    let port = upstream.port();
+    let original = "api.github.test";
+    let aws_auth = Locator::structured(
+        [("source".to_string(), "aws".to_string())]
+            .into_iter()
+            .collect(),
+    )
+    .unwrap();
+    let store = Arc::new(
+        Vault::open(
+            VaultConfig::new(Backend::local(), "t").route(
+                RouteSpec::signed_aws(pat(backend_host, port), aws_auth)
+                    .aws_scope("bedrock-agentcore", "us-east-1"),
+            ),
+        )
+        .unwrap()
+        .into_vault(),
+    );
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(original, port), store)]);
+    let config = MitmConfig {
+        upstream_ca_pems: vec![upstream.ca_pem()],
+        dns_overrides: vec![(backend_host.to_string(), "127.0.0.1".parse().unwrap())],
+        backends: vec![(
+            pat(original, port),
+            BackendDial {
+                host: backend_host.to_string(),
+                port,
+                tls: true,
+                path_prefix: "/github".to_string(),
+            },
+        )],
+        ..MitmConfig::default()
+    };
+    let emitter = Box::new(RECORDS.with(Clone::clone));
+    let handle = MitmInterceptor::start_with(
+        config,
+        controls,
+        FixedPolicy::allowing(&[original]),
+        emitter,
+        None,
+    )
+    .unwrap();
+
+    let mut client = WorkloadClient::connect(proxy_port(&handle), original, port);
+    client.send_request("GET", "/zen", &[], b"");
+    let response = client.read_response();
+
+    assert_eq!(
+        upstream.request_count(),
+        1,
+        "the signed request reached the backend"
+    );
+    assert_no_signing_credential(&response);
+}
+
+// ============================================================================================
 // NEGATIVE: a re-route does not open a Host pivot; the binding check runs before the rewrite
 // ============================================================================================
 
@@ -1531,24 +1756,6 @@ mod rotating_credsd {
         assert_eq!(request.target, target);
         assert_eq!(request.body, b"unchanged");
         assert_eq!(request.advisory_note.as_deref(), Some(original_note));
-
-        let backend = BackendDial {
-            host: host.into(),
-            port: 443,
-            tls: true,
-            path_prefix: String::new(),
-        };
-        let reason = set
-            .backend_signature_mutations(
-                &request.target.as_destination(),
-                &request.method,
-                request.headers.iter(),
-                &backend,
-                "/",
-                &request.body,
-            )
-            .unwrap_err();
-        assert!(reason.contains("paired response redactor"), "{reason}");
         daemon.join().unwrap();
     }
 
