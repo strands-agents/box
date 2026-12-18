@@ -262,7 +262,7 @@ Linux or `~/.kiro-runtime` on macOS.
 ### The runtime folder holds Kiro CLI's sign-in
 
 ```text
-box: error: ... `agent.filesystem.deny[0]` = "/home/you/.local/share/kiro-cli/data.sqlite3" is optional, so it can be absent or made again during the run, which a deny does not follow, and `agent.filesystem.read[1]` = "/home/you/.local/share/kiro-cli" holds it; ...
+box: error: ... `agent.filesystem.deny[0]` = /home/you/.local/share/kiro-cli/data.sqlite3 is optional, so it can be absent or made again during the run, which a deny does not follow, and `agent.filesystem.exec[1]` = /home/you/.local/share/kiro-cli holds it; name a folder for `agent.filesystem.exec[1]` that does not hold it
 ```
 
 On Linux, `KIRO_RUNTIME_DIR` or `kiro.runtime` names Kiro CLI's data folder, or a folder above it
