@@ -6,7 +6,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use zeroize::Zeroizing;
 
-use crate::attach::{Attachment, Outbound, extract_slot, header_value, query_value};
+use crate::attach::{Attachment, Outbound, extract_slot, header_value, query_names, query_value};
 use crate::sources::{
     AwsAcquisition, AwsResolution, AwsSource, CREDSD_SCHEME, CredsdClient,
     credsd_session_credentials,
@@ -35,7 +35,8 @@ const STRIP_SIGNING_HEADERS: &[&str] = &[
 ];
 
 impl Vault {
-    /// Check the phantom on `req` per the binding's mode, then produce the strip + attach-real edits.
+    /// Check the phantom on `req` per the binding's mode, then produce the strip + attach-real edits,
+    /// which are empty when an `Optional` binding's request carries no placeholder.
     pub(crate) fn swap_phantom(
         &self,
         binding: &OpaqueBinding,
@@ -44,7 +45,8 @@ impl Vault {
     ) -> Result<(Attachment, Option<crate::ResponseRedactor>)> {
         // Read the phantom the harness placed, wherever it placed it. A `Strict` route fails closed
         // on an absent or mismatched placeholder; an `Advisory` route warns and attaches anyway,
-        // for a workload the box cannot seed the placeholder into.
+        // for a workload the box cannot seed the placeholder into; an `Optional` route attaches
+        // nothing to a request without the placeholder, and fails closed on a mismatch.
         let observed = observe_phantom(req, binding.harness());
         let matches = observed
             .as_deref()
@@ -59,6 +61,13 @@ impl Vault {
                 "an unrecognised placeholder token"
             };
             match binding.phantom_check() {
+                // Only an empty location means "no placeholder"; a value there that holds no
+                // placeholder slot, such as `token <phantom>` for `Bearer {}`, is refused below.
+                PhantomCheck::Optional
+                    if observed.is_none() && !location_holds_a_value(req, binding.harness()) =>
+                {
+                    return Ok((Attachment::new(), None));
+                }
                 PhantomCheck::Strict if observed.is_none() => {
                     return Err(CredentialError::UnsupportedInjectType(
                         "no phantom token found at the harness credential location; refusing to \
@@ -66,7 +75,7 @@ impl Vault {
                             .to_string(),
                     ));
                 }
-                PhantomCheck::Strict => {
+                PhantomCheck::Strict | PhantomCheck::Optional => {
                     return Err(CredentialError::UnsupportedInjectType(
                         "observed phantom token does not match the destination's bound credential; \
                          refusing to attach a secret against an unrecognised placeholder"
@@ -344,6 +353,22 @@ pub(crate) fn wire_forms(inject: &InjectMode, secret: &str) -> Vec<Zeroizing<Str
         }
     }
     forms
+}
+
+/// Whether the request holds any value where `location` reads the phantom, counting a query key
+/// under every spelling the gateway strips.
+fn location_holds_a_value(req: &Outbound<'_>, location: &InjectMode) -> bool {
+    match location {
+        InjectMode::Header { header_name, .. } => header_value(
+            req.headers,
+            header_name.as_deref().unwrap_or(DEFAULT_CRED_HEADER),
+        )
+        .is_some(),
+        InjectMode::BasicAuth => header_value(req.headers, DEFAULT_CRED_HEADER).is_some(),
+        // A path is always there, so a path route never reads an absent placeholder.
+        InjectMode::UrlPath { .. } => true,
+        InjectMode::QueryParam { name, .. } => query_names(req.query, name),
+    }
 }
 
 /// The forms of signed credentials a response can carry: each value as text, then, for an error

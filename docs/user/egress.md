@@ -65,7 +65,9 @@ when { context.input.host == "api.github.com" };
 | `destinations` | string array | required | The destinations the credential goes to. See [Destinations](#destinations). |
 | `secret.ref` | string | required, unless the entry declares a backend | Where the credential comes from: `env://NAME`, `aws://PROFILE`, a bare `aws://` for the default credential chain, `credsd://NAME` for a credential in the credentials daemon, or a reference in a declared scheme. See [Credential sources](#credential-sources). |
 | `secret.type` | string | `aws`, with a warning | For `credsd://` only: the kind of credential that credsd serves under that name. `aws` signs each request with SigV4. `token` attaches an access token, as an `env://` route attaches its variable. Other schemes refuse the key, because the scheme sets the type. A later release requires the key. |
-| `secret.env` | string | `NAME` for `env://NAME` | The variable that holds the placeholder in the workload. Required for a reference in a declared scheme. For `env://NAME` it is optional and must equal `NAME`. Optional for a credsd token. Refused for `aws://` and a credsd AWS route. |
+| `secret.env` | string or string array | `NAME` for `env://NAME` | The variable that holds the placeholder in the workload, or a list of variables that each hold the same placeholder. Required for a reference in a declared scheme. For `env://NAME` it is optional: one name must equal `NAME`, and a list must include `NAME`. Box reads only `NAME` from its own environment. Optional for a credsd token. Refused for `aws://` and a credsd AWS route. |
+| `secret.required` | boolean | `true` | For `env://`, a declared scheme, and a credsd token: whether a request to the destinations must carry the placeholder. `true` refuses a request without it. `false` sends that request on without this credential. A request that carries another value where the placeholder goes is refused either way. Refused beside `inject = "always"`. |
+| `credential.<id>` | table | none | One credential of a route that attaches several. Each takes the keys of `secret`. See [Several credentials on one route](#several-credentials-on-one-route). |
 | `backends` | table array | none | A destination to re-route this entry's requests to. At most one. See [Backends](#backends). |
 | `secret.placement` | string | `header` | For `env://`, a declared scheme, and a credsd token: where the credential goes. `header`, `basic_auth`, or `query_param`. |
 | `secret.header` | string | `Authorization` | For `env://`, a declared scheme, and a credsd token, with `placement = "header"`: the header name. |
@@ -90,6 +92,78 @@ store the credential as `<key>:` with an empty password when the server accepts 
 not, use `header` placement only if the API accepts the key in a header of its own. The gateway
 replaces a short or common password wherever it appears in a response. On any other `basic_auth`
 route whose server accepts any password, use a long one that does not occur in ordinary responses.
+
+## Several credentials on one route
+
+An API that takes two keys on one request gets one route with a `credential` table. Each entry is
+one credential, under an id of your own, and takes the keys of `secret`:
+
+```toml
+[egress.datadog]
+destinations = ["api.datadoghq.com"]
+
+[egress.datadog.credential.api_key]
+ref    = "env://DD_API_KEY"
+header = "DD-API-KEY"
+
+[egress.datadog.credential.app_key]
+ref      = "env://DD_APP_KEY"
+header   = "DD-APPLICATION-KEY"
+required = false
+```
+
+The agent gets a placeholder in `DD_API_KEY` and another in `DD_APP_KEY`. The gateway replaces each
+placeholder with its own key on each request to `api.datadoghq.com`. A call that needs only the API
+key, such as submitting metrics, sends no `DD-APPLICATION-KEY` and goes out with `DD-API-KEY` alone,
+because `app_key` sets `required = false`. Without it, the gateway refuses that call.
+
+`secret` is the short form of one credential, and an entry uses `secret` or `credential.<id>`,
+never both. Every Box release reads `secret`, and the `box` CLI keeps writing it for a route with
+one credential. A `box.toml` that holds a `credential` table, a `secret.env` list, or `required` stores its
+record at a version that an older Box refuses, and the older Box says so before the agent starts.
+
+The credentials of one route follow five rules, and the load refuses a route that breaks one:
+
+- Each credential names a secret of its own: two credentials can't share a `ref`.
+- Each credential attaches at a place of its own: two credentials can't share a header or a query
+  parameter.
+- At most one credential signs, with `aws://` or a credsd AWS credential. It signs last, over the
+  headers the others attach, so no other credential attaches at `Authorization` or an `x-amz-`
+  header, which the signature writes.
+- Each variable holds the placeholder of one credential.
+- A route with a backend takes no `credential` table.
+
+An id holds letters, digits, `_`, and `-`. A refusal of one of these rules, or of a credential's
+`env`, `inject`, or `required`, names the credential's key, such as `credential.app_key`.
+
+### One placeholder in several variables
+
+A program that reads its key from a variable of its own gets the same placeholder in a list:
+
+```toml
+[egress.github]
+destinations = ["api.github.com"]
+secret.ref   = "env://GITHUB_TOKEN"
+secret.env   = ["GITHUB_TOKEN", "GH_TOKEN"]
+```
+
+Box reads `GITHUB_TOKEN` from its own environment, and the workload gets one placeholder in both
+`GITHUB_TOKEN` and `GH_TOKEN`. You don't set `GH_TOKEN`.
+
+### A credential that some requests skip
+
+A credential with `required = false` goes only on a request that carries its placeholder:
+
+```toml
+[egress.api.credential.user]
+ref      = "env://USER_TOKEN"
+required = false
+```
+
+A request without the placeholder goes on without this credential, and policy still decides it. A
+request that carries another value where the placeholder goes is refused, as it is with `required =
+true`. For a query parameter, a key with no value counts as a value there, and so does each spelling
+of the key that the gateway strips, such as `api%5Fkey` for `api_key`.
 
 ## Destinations
 
@@ -515,6 +589,17 @@ itself was not measured.
 | An expiring credsd token fails to load or refresh | The refusal gives the same reason and remedy as a failure at startup, such as the `creds login` or `creds revalidate` command to run. For re-authentication, the box warns on stderr once, and again only after a read succeeds and later fails for that reason. Each replacement must include a future RFC 3339 `expires_at`. Box reads again within 10 seconds after the source recovers. |
 | A `credsd://` route has no `secret.type`, at startup (a warning) | Set `secret.type = "aws"`, or `"token"` for a token. A later release requires the key. |
 | `secret.env` on an `env://NAME` route is not `NAME`, or an `aws://` route sets `secret.env` | Remove `secret.env`. |
+| `secret.env` is a list on an `env://NAME` route and does not include `NAME` | Add `NAME` to the list. Box reads the key from `NAME`. |
+| `env` is an empty list, or names one variable twice | Name each variable once. |
+| An entry sets both `secret` and a `credential` table | Keep one. `secret` is the short form of one credential. |
+| A `credential` id is empty, or holds a character other than a letter, a digit, `_`, or `-` | Rename the credential. |
+| Two credentials of one route name one `ref` | Give each credential a secret of its own, or keep one credential. |
+| Two credentials of one route attach at one header or query parameter | Give each credential a place of its own. |
+| Two credentials of one route hold a placeholder in one variable | Give each credential a variable of its own. |
+| Two credentials of one route sign the request, or one attaches at `Authorization` or an `x-amz-` header beside a signing credential | Keep one signing credential, and attach the others at headers the signature doesn't write. |
+| An entry has a backend and a `credential` table, a `secret.env` list, or `required` | Keep the single `env://` `secret` that a backend takes. |
+| `required` is set on a signed (`aws://`/`credsd://` AWS) route, or beside `inject = "always"` | Remove `required`. It applies only to a credential that mints a placeholder. |
+| An older Box reads a box directory that a newer one configured with a `credential` table, a `secret.env` list, or `required` | Run the newer Box, or configure the box again without those keys. |
 | Two entries hold a placeholder in one variable and name different secrets | Give one of them another variable. One placeholder variable holds one secret. |
 | An entry holds a placeholder in `AWS_ACCESS_KEY_ID` or `AWS_SECRET_ACCESS_KEY` beside a signed (`aws://`/`credsd://`) route | Give the entry another variable. A signed route fills those two variables with its own placeholders. |
 | `env://NAME` names a variable that a `pass-secret-env` list of a `[secret-source.<scheme>]` table names | Use another variable. No `env://` reference can read the credential of a declared source's vault. |

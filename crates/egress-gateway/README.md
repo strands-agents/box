@@ -119,7 +119,10 @@ list of its own. A metadata or link-local address is refused by a policy `forbid
 
 ## Credential Mutators
 
-`CapabilitySet::new` takes one `CredentialCapability` per destination pattern.
+`CapabilitySet::new` takes one `CredentialCapability` per credential. Several capabilities on one
+destination pattern are one route's credentials: each attaches its own, and a signing credential
+signs last, over the request the others edited. `validate` refuses one vault registered twice on
+one pattern, and attachments from overlapping patterns still collide and fail closed.
 A capability returns either its mutations — empty when it does not apply to the
 exchange — or a fault on a credential integrity failure such as a phantom
 mismatch, an ambiguous binding, or a signer error. It cannot authorize.
@@ -134,7 +137,9 @@ Any fault denies the exchange, whatever the order of the capabilities.
 `apply_to_request` and `apply_to_response` apply the mutations only when no
 capability faults. Two set-like mutations on one header, path, or query
 parameter fail closed as a mutation collision; one capability's own
-strip-then-set swap is not a collision.
+strip-then-set swap is not a collision. A response header is scrubbed by every matching
+capability at once, with `ResponseRedactor::redact_header_all` over its original value, so one
+route's credentials write one edit per header value and do not collide.
 
 `CapabilitySet::validate` enforces one capability per destination pattern, and
 nothing else. A duplicate is a `ProxyError::Config` before the adapter starts.

@@ -86,6 +86,10 @@ and the space-separated hex bytes S3 echoes. Call `for_status(status)` with the 
 before the first header or body chunk; it keeps those forms from status 400 up, drops them below,
 and returns `None` when no form is left.
 Use `redact_header()` for each header value and `push()` for each body chunk.
+`redact_header_all()` masks a header value for several scrubbers at once. Header masking finds
+every form in the original value and writes one marker over each stretch the forms cover, so
+overlapping forms leave no fragment. Each body form scans the previous form's output, so overlapping
+forms in a body can leave part of one.
 Each `push()` returns bytes ready for delivery and retains a trailing window of up to one less than
 the byte length of each form it searches for, including any possible secret prefix. At clean
 completion, call `finish()` to release the tail; on failure, drop the scrubber. Matches can cross
@@ -265,6 +269,10 @@ rule: `&`, `%`, and `#` are legal RFC 7230 token bytes, and each is a URL metach
 separates query parameters, `%` begins a percent-escape, and `#` begins the fragment. Only
 `basic_auth` is infallible, because it carries no operator-supplied value. Each refused shape
 used to open a vault cleanly and then fail every request to that destination.
+
+`decode_query_key` decodes one query-string key, `+` as a space and `%XX` as its byte. An optional
+`query_param` credential counts its key under every spelling this decodes, and the gateway strips
+each such spelling before it appends the credential, so both read one key the same way.
 
 **Nothing here vends plaintext.** The resolved secret is a private field; the request path
 returns *edits*. `Backend::resolve` is the one public door that yields a string, for a caller

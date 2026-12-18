@@ -691,6 +691,138 @@ fn an_advisory_route_injects_without_a_placeholder_but_stays_bound() {
     clear_var("E2E_ADVISORY_TOKEN");
 }
 
+/// An optional route attaches nothing to a request without its placeholder, refuses a foreign
+/// placeholder, and swaps its own placeholder like a strict route.
+#[test]
+fn an_optional_route_skips_an_absent_placeholder_and_refuses_a_foreign_one() {
+    set_var("E2E_OPTIONAL_TOKEN", "optional_real_secret");
+
+    let opened = Vault::open(
+        VaultConfig::new(Backend::local(), "tenant-a").route(
+            RouteSpec::opaque(
+                DestinationPattern::parse("api.optional.example").unwrap(),
+                Locator::parse_uri("env://E2E_OPTIONAL_TOKEN").unwrap(),
+                header("Bearer {}"),
+            )
+            .phantom_check(PhantomCheck::Optional),
+        ),
+    )
+    .unwrap();
+    let phantom = opened.phantoms()[0].token().to_string();
+    let store = opened.into_vault();
+    let request = |headers| {
+        bearer_request(
+            dest("api.optional.example", 443, "/"),
+            headers,
+            "https://api.optional.example/",
+        )
+    };
+
+    let empty: Vec<(String, String)> = Vec::new();
+    let skipped = store
+        .attach_for(request(&empty))
+        .expect("an absent placeholder is no failure on an optional route")
+        .expect("the optional route governs the destination");
+    assert!(
+        skipped.set_headers().next().is_none()
+            && skipped.strip_headers().next().is_none()
+            && skipped.set_query().next().is_none(),
+        "an optional route attaches nothing to a request without its placeholder"
+    );
+
+    let foreign = bearer_headers(
+        "strands_box_0000000000000000000000000000000000000000000000000000000000000000",
+    );
+    assert!(
+        store.attach_for(request(&foreign)).is_err(),
+        "an optional route refuses a placeholder that is not its own"
+    );
+
+    // A value at the credential's place that holds no placeholder slot is refused, not forwarded.
+    let unslotted: Vec<Vec<(String, String)>> =
+        [format!("token {phantom}"), "Basic dXNlcjpwYXNz".into()]
+            .into_iter()
+            .map(|value| vec![("Authorization".to_string(), value)])
+            .collect();
+    for headers in &unslotted {
+        assert!(
+            store.attach_for(request(headers)).is_err(),
+            "an optional route refuses {headers:?} at its place"
+        );
+    }
+
+    let own = bearer_headers(&phantom);
+    assert_eq!(
+        attached_authorization(&store, request(&own)),
+        "Bearer optional_real_secret"
+    );
+
+    clear_var("E2E_OPTIONAL_TOKEN");
+}
+
+/// An optional query route skips only a request that names its key under no spelling, because the
+/// gateway strips every spelling and the upstream may decode any of them.
+#[test]
+fn an_optional_query_route_refuses_its_key_under_any_spelling() {
+    set_var("E2E_OPTIONAL_QUERY_KEY", "optional_real_query_key");
+
+    let opened = Vault::open(
+        VaultConfig::new(Backend::local(), "tenant-a").route(
+            RouteSpec::opaque(
+                DestinationPattern::parse("api.optional-query.example").unwrap(),
+                Locator::parse_uri("env://E2E_OPTIONAL_QUERY_KEY").unwrap(),
+                InjectMode::query_param("api_key").unwrap(),
+            )
+            .phantom_check(PhantomCheck::Optional),
+        ),
+    )
+    .unwrap();
+    let phantom = opened.phantoms()[0].token().to_string();
+    let store = opened.into_vault();
+    let attach = |query: &str| {
+        store.attach_for(Outbound {
+            destination: dest("api.optional-query.example", 443, "/v1/data"),
+            method: "GET",
+            url: "https://api.optional-query.example/v1/data",
+            query,
+            headers: &[],
+            body: b"",
+        })
+    };
+
+    let skipped = attach("a=1")
+        .expect("a request without the key is no failure on an optional route")
+        .expect("the optional route governs the destination");
+    assert!(
+        skipped.set_query().next().is_none(),
+        "an optional route attaches nothing to a request without its key"
+    );
+
+    for query in [
+        "api_key=OWN",
+        "api%5Fkey=OWN",
+        "api%5fkey=OWN",
+        "%61pi_key=OWN",
+        "a=1&api%5Fkey",
+    ] {
+        assert!(
+            attach(query).is_err(),
+            "an optional route refuses {query:?}, a value at its key"
+        );
+    }
+
+    let attached = attach(&format!("api_key={phantom}"))
+        .expect("the route's own placeholder attaches")
+        .expect("the optional route governs the destination");
+    let set: Vec<(&str, &str)> = attached
+        .set_query()
+        .map(|(name, value)| (name, value.as_str()))
+        .collect();
+    assert_eq!(set, [("api_key", "optional_real_query_key")]);
+
+    clear_var("E2E_OPTIONAL_QUERY_KEY");
+}
+
 /// Two bindings matching one destination fail closed rather than the vault guessing which secret
 /// to attach to the host.
 #[test]
@@ -1168,41 +1300,49 @@ fn a_basic_auth_env_route_scans_the_user_name_after_the_base64_value() {
     assert_eq!(scrubbed, ["echo [REDACTED] end"; 4]);
 }
 
-/// Known limit, not a goal: each form is scanned over the previous pass's output, so a password
-/// that overlaps an echoed pair keeps the bytes before the pair.
+/// Known limit of the body scrub, not a goal: each form is scanned over the previous pass's output,
+/// so a password that overlaps an echoed pair keeps the bytes before the pair. A header value is
+/// masked against its original text, so it loses the whole stretch.
 #[test]
 fn a_basic_auth_env_route_keeps_part_of_a_password_that_overlaps_an_echoed_pair() {
     // The pair pass takes `u:abcu`, which breaks the match of the password `abcu` before it.
-    let scrubbed = scrubbed_echo(
+    let [streamed, streamed_header, whole, whole_header] = scrubbed_echo(
         "E2E_BASIC_ECHO_OVERLAP",
         "u:abcu",
         InjectMode::basic_auth(),
         "abcu:abcu",
     );
-    assert_eq!(scrubbed, ["echo abc[REDACTED] end"; 4]);
+    assert_eq!([streamed, whole], ["echo abc[REDACTED] end"; 2]);
+    assert_eq!([streamed_header, whole_header], ["echo [REDACTED] end"; 2]);
 }
 
-/// Known limit, not a goal: each form is scanned over the previous pass's output, so a password
-/// that matches text overlapping a marker an earlier pass wrote is replaced there.
+/// Known limit of the body scrub, not a goal: each form is scanned over the previous pass's output,
+/// so a password that matches text overlapping a marker an earlier pass wrote is replaced there. A
+/// header value is masked against its original text, so its marker stays whole.
 #[test]
 fn a_basic_auth_env_route_rewrites_a_marker_that_holds_the_password() {
     // The pair pass writes `[REDACTED]`, and the password pass then replaces the `RED` inside it.
-    let scrubbed = scrubbed_echo(
+    let [streamed, streamed_header, whole, whole_header] = scrubbed_echo(
         "E2E_BASIC_ECHO_MARKER",
         "fake-user:RED",
         InjectMode::basic_auth(),
         "fake-user:RED",
     );
-    assert_eq!(scrubbed, ["echo [[REDACTED]ACTED] end"; 4]);
+    assert_eq!([streamed, whole], ["echo [[REDACTED]ACTED] end"; 2]);
+    assert_eq!([streamed_header, whole_header], ["echo [REDACTED] end"; 2]);
 
     // The password pass also matches the marker's `]` together with the `x1` after it.
-    let scrubbed = scrubbed_echo(
+    let [streamed, streamed_header, whole, whole_header] = scrubbed_echo(
         "E2E_BASIC_ECHO_MARKER_EDGE",
         "fake-user:]x1",
         InjectMode::basic_auth(),
         "fake-user:]x1x1",
     );
-    assert_eq!(scrubbed, ["echo [REDACTED[REDACTED] end"; 4]);
+    assert_eq!([streamed, whole], ["echo [REDACTED[REDACTED] end"; 2]);
+    assert_eq!(
+        [streamed_header, whole_header],
+        ["echo [REDACTED]x1 end"; 2]
+    );
 }
 
 /// A box-owned `basic_auth` route redacts the password an upstream echoes without its user name.

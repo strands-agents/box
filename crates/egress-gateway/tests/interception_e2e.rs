@@ -1219,6 +1219,89 @@ fn aws_sigv4_signs_the_accept_encoding_that_reaches_upstream() {
     panic!("no two requests were signed in the same second");
 }
 
+/// A signing credential signs after the header credentials of its destination are attached, so the
+/// signature covers the real header value the upstream receives.
+#[test]
+fn a_signing_credential_signs_after_header_credentials_are_attached() {
+    let _env = harness::AwsEnvGuard::set(
+        "AKIDEXAMPLE",
+        "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+        None,
+    );
+    let host = "execute-api.us-west-2.amazonaws.com";
+    let upstream = TlsUpstream::start(host);
+    let port = upstream.port();
+
+    let opened = Vault::open(
+        VaultConfig::new(Backend::local(), "key").route(RouteSpec::opaque(
+            pat(host, port),
+            env_locator("xk_REALKEY"),
+            InjectMode::header("{}", Some("x-api-key".to_string())).unwrap(),
+        )),
+    )
+    .unwrap();
+    let phantom = opened.phantoms()[0].token().to_string();
+    let header_store = Arc::new(opened.into_vault());
+    let aws_auth = Locator::structured(
+        [("source".to_string(), "aws".to_string())]
+            .into_iter()
+            .collect(),
+    )
+    .unwrap();
+    let signer = Arc::new(
+        Vault::open(
+            VaultConfig::new(Backend::local(), "sign")
+                .route(RouteSpec::signed_aws(pat(host, port), aws_auth)),
+        )
+        .unwrap()
+        .into_vault(),
+    );
+    // The signer is registered first, so the order of the set does not decide the order of edits.
+    let controls = CapabilitySet::new(vec![
+        CredentialCapability::new(pat(host, port), signer),
+        CredentialCapability::new(pat(host, port), header_store),
+    ]);
+    let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+    let mut client = WorkloadClient::connect_to_ip(proxy_port(&handle), host, port);
+    client.send_request("POST", "/prod/orders", &[("x-api-key", &phantom)], b"{}");
+    assert_eq!(client.read_status(), 200);
+
+    let seen = upstream.last_request();
+    assert_eq!(seen.header("x-api-key").as_deref(), Some("xk_REALKEY"));
+    assert!(
+        !seen.raw.contains(&phantom),
+        "the phantom reached the upstream"
+    );
+    let authz = seen.header("authorization").expect("a signed request");
+    let credential = authz
+        .split("Credential=")
+        .nth(1)
+        .and_then(|rest| rest.split(',').next())
+        .expect("a credential scope");
+    let signed_headers = authz
+        .split("SignedHeaders=")
+        .nth(1)
+        .and_then(|rest| rest.split(',').next())
+        .expect("signed headers");
+    assert!(
+        signed_headers.split(';').any(|name| name == "x-api-key"),
+        "the signature covers the attached header: {authz}"
+    );
+    let signature = authz.rsplit("Signature=").next().unwrap();
+    assert_eq!(
+        signature,
+        recompute_sigv4(
+            &seen,
+            "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+            credential,
+            signed_headers,
+            b"{}"
+        ),
+        "the signature is over the real header value"
+    );
+}
+
 /// The trace and agent headers get to the upstream with no change, and the signature does not
 /// include them.
 #[test]
@@ -1505,29 +1588,28 @@ fn advisory_route_injects_without_a_matching_phantom() {
 }
 
 // ============================================================================================
-// NEGATIVE: config-load fail-closed — two credential controls on one pattern is a startup error
+// NEGATIVE: config-load fail-closed — one vault registered twice on one pattern is a startup error
 // ============================================================================================
 
 #[test]
-fn duplicate_credential_pattern_is_rejected_at_config_load() {
+fn one_vault_registered_twice_on_one_pattern_is_rejected_at_config_load() {
     let host = "api.dupe.test";
     let port = 443;
-    let (store_a, _a) = opaque_store(host, port, "sk_live_A");
-    let (store_b, _b) = opaque_store(host, port, "sk_live_B");
+    let (store, _phantom) = opaque_store(host, port, "sk_live_A");
     let controls = CapabilitySet::new(vec![
-        CredentialCapability::new(pat(host, port), store_a),
-        CredentialCapability::new(pat(host, port), store_b),
+        CredentialCapability::new(pat(host, port), store.clone()),
+        CredentialCapability::new(pat(host, port), store),
     ]);
 
-    // start() runs CapabilitySet::validate against the adapter's max visibility; two controls on
-    // one pattern would collide on `Authorization` for every request, so it is rejected before a socket
-    // is bound. (MitmHandle is not Debug, so match rather than expect_err.)
+    // start() runs CapabilitySet::validate; one vault twice on one pattern would attach its
+    // credential twice, so it is rejected before a socket is bound. (MitmHandle is not Debug, so
+    // match rather than expect_err.)
     match MitmInterceptor::start(
         MitmConfig::default(),
         controls,
         FixedPolicy::allowing(&[host]),
     ) {
-        Ok(_) => panic!("two credential controls on one pattern must fail config-load"),
+        Ok(_) => panic!("one vault twice on one pattern must fail config-load"),
         Err(err) => {
             let msg = err.to_string();
             assert!(
@@ -1617,6 +1699,59 @@ fn a_plain_echo_of_the_real_secret_is_redacted() {
     assert!(
         !response.contains("sk_live_REALSECRET") && response.contains("[REDACTED]"),
         "the echoed secret must be redacted: {response:?}"
+    );
+}
+
+/// An upstream reply that echoes two overlapping secrets in one header value: the first ends with
+/// the text the second starts with.
+const OVERLAPPING_HEADER_ECHO_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nX-Echo: echo fake-key-abc123-fake-app end\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+
+/// Two credentials of one route that both appear in one echoed header mask it once, against its
+/// original value, so the response is delivered with no fragment of either secret.
+#[test]
+fn two_credentials_echoed_in_one_header_are_masked_together() {
+    let host = "api.echo.test";
+    let upstream = TlsUpstream::start_with_response(host, OVERLAPPING_HEADER_ECHO_RESPONSE);
+    let port = upstream.port();
+    let (bearer, bearer_phantom) = opaque_store(host, port, "fake-key-abc123");
+    let opened = Vault::open(
+        VaultConfig::new(Backend::local(), "app").route(RouteSpec::opaque(
+            pat(host, port),
+            env_locator("abc123-fake-app"),
+            InjectMode::header("{}", Some("x-app-key".to_string())).unwrap(),
+        )),
+    )
+    .unwrap();
+    let app_phantom = opened.phantoms()[0].token().to_string();
+    let controls = CapabilitySet::new(vec![
+        CredentialCapability::new(pat(host, port), bearer),
+        CredentialCapability::new(pat(host, port), Arc::new(opened.into_vault())),
+    ]);
+    let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+    client.send_request(
+        "GET",
+        "/v1/echo",
+        &[
+            ("Authorization", &format!("Bearer {bearer_phantom}")),
+            ("x-app-key", &app_phantom),
+        ],
+        b"",
+    );
+    let response = client.read_response();
+
+    let seen = upstream.last_request();
+    assert_eq!(
+        seen.header("authorization").as_deref(),
+        Some("Bearer fake-key-abc123")
+    );
+    assert_eq!(seen.header("x-app-key").as_deref(), Some("abc123-fake-app"));
+    assert!(response.starts_with("HTTP/1.1 200"), "{response:?}");
+    assert_eq!(
+        harness::header_value(&response, "x-echo"),
+        Some("echo [REDACTED] end"),
+        "{response:?}"
     );
 }
 

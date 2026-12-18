@@ -1150,6 +1150,13 @@ fn a_host_variable_input_cannot_read_a_credential_variable() {
          secret.ref = \" env://MY_KEY \"\nsecret.header = \"x-api-key\"",
         "[telemetry.otlp]\nkind = \"otlp\"\ndestination = \"http://localhost:4318\"\n\
          secret.ref = \"secret://MY_KEY\"\nsecret.header = \"x-api-key\"",
+        "[egress.model]\ndestinations = [\"example.com\"]\nsecret.ref = \"env://OTHER\"\n\
+         secret.env = [\"OTHER\", \"MY_KEY\"]",
+        "[egress.model]\ndestinations = [\"example.com\"]\n\
+         credential.api.ref = \"env://OTHER\"\ncredential.api.header = \"x-api-key\"\n\
+         credential.app.ref = \"env://MY_KEY\"\ncredential.app.header = \"x-app-key\"",
+        "[egress.model]\ndestinations = [\"example.com\"]\n\
+         credential.api.ref = \"op://Private/Model/key\"\ncredential.api.env = [\"A\", \"MY_KEY\"]",
     ] {
         let reason = scene.refusal(&format!(
             "packs = [\"@box/key\"]\n\n[agent]\ncommand = [\"/bin/x\"]\n\
@@ -1233,6 +1240,12 @@ fn an_env_variable_from_the_host_comes_in_only_when_the_host_sets_it() {
         (
             "[agent]\ncommand = [\"/bin/x\"]\n[agent.env]\nA = { from = \"env:MY_KEY\" }\n\
              [egress.model]\ndestinations = [\"example.com\"]\nsecret.ref = \"env://MY_KEY\"",
+            "would give the workload the host's `MY_KEY`, which a route or a server names as its credential",
+        ),
+        (
+            "[agent]\ncommand = [\"/bin/x\"]\n[agent.env]\nA = { from = \"env:MY_KEY\" }\n\
+             [mcp.docs]\ntype = \"http\"\ndestinations = [\"docs.example.com\"]\n\
+             credential.key.ref = \"op://Private/Docs/key\"\ncredential.key.env = \"MY_KEY\"",
             "would give the workload the host's `MY_KEY`, which a route or a server names as its credential",
         ),
     ] {
@@ -4792,6 +4805,30 @@ fn the_secret_of_a_route_takes_no_when() {
 }
 
 #[test]
+fn a_credential_of_a_route_takes_no_when() {
+    let scene = Scene::new();
+    for (route, why) in [
+        (
+            "[egress.login]\ndestinations = [\"login.example.com\"]\n\
+             [egress.login.credential.key]\nref = \"env://KEY\"\nwhen = \"linux\"",
+            "`[egress.login] credential.key` takes no `when`, because the route without it sends \
+             its request with one credential fewer",
+        ),
+        (
+            "[egress.login]\ndestinations = [\"login.example.com\"]\n\
+             credential = { value = { key = { ref = \"env://KEY\" } }, when = \"macos\" }",
+            "`[egress.login] credential` takes no `when`, because the route without it opens its \
+             hosts with no credential; a credential's id is not `when` either, which a profile \
+             reads as a condition",
+        ),
+    ] {
+        scene.share("login", route);
+        let (_, _, reason) = scene.located("packs = [\"@box/login\"]");
+        assert_eq!(reason, why, "{route}");
+    }
+}
+
+#[test]
 fn a_when_inside_a_secret_keeps_the_route_in_box_toml() {
     let scene = Scene::new();
     for os in ["linux", "macos"] {
@@ -4812,6 +4849,33 @@ fn a_when_inside_a_secret_keeps_the_route_in_box_toml() {
         let egress = config["egress"].as_table().expect("the routes");
         assert!(crate::compile::open_routes(egress).is_empty(), "{os}");
     }
+}
+
+/// **A profile with one credential under one name compiles to `secret.*`**, the form every Box
+/// release reads, so its `box.toml` keeps the record version that an older build runs.
+#[test]
+fn one_credential_under_one_name_compiles_to_the_short_form() {
+    let scene = Scene::new();
+    let compiled = scene
+        .compile(
+            &profile(
+                "[agent]\ncommand = [\"/usr/bin/true\"]\n[egress.github]\n\
+                 destinations = [\"api.github.com\"]\nsecret.ref = \"env://GITHUB_TOKEN\"\n\
+                 secret.header = \"x-token\"",
+            ),
+            None,
+        )
+        .expect("a profile");
+    let config: toml::Table = compiled.box_toml.parse().expect("box.toml");
+    let route = config["egress"]["github"].as_table().expect("the route");
+    assert!(!route.contains_key("credential"), "{}", compiled.box_toml);
+    let secret = route["secret"].as_table().expect("a secret table");
+    assert_eq!(secret["ref"].as_str(), Some("env://GITHUB_TOKEN"));
+    assert!(
+        secret.get("env").is_none_or(toml::Value::is_str) && !secret.contains_key("required"),
+        "no new-format key: {}",
+        compiled.box_toml
+    );
 }
 
 #[test]
@@ -5690,7 +5754,10 @@ mod on_the_host {
             &host,
             "two",
             "[egress.a]\ndestinations = [\"a.example.com\"]\nsecret.ref = \"env://A\"\n\
-             [egress.b]\ndestinations = [\"b.example.com\"]\nsecret.ref = \"aws://dev\"\n",
+             [egress.b]\ndestinations = [\"b.example.com\"]\nsecret.ref = \"aws://dev\"\n\
+             [egress.c]\ndestinations = [\"c.example.com\"]\n\
+             credential.api.ref = \"env://C_API\"\ncredential.api.header = \"x-api\"\n\
+             credential.app.ref = \"env://C_APP\"\ncredential.app.header = \"x-app\"\n",
         );
         let steps = host
             .profile()
@@ -5702,7 +5769,9 @@ mod on_the_host {
         for expected in [
             "  1. Put the key for a.example.com in A.\n",
             "  2. The b route signs with the AWS profile dev.",
-            "  3. Start Claude Code in the box",
+            "  3. Put the key for c.example.com in C_API.\n",
+            "  4. Put the key for c.example.com in C_APP.\n",
+            "  5. Start Claude Code in the box",
         ] {
             assert!(steps.contains(expected), "{expected:?} in\n{steps}");
         }
