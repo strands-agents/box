@@ -15,8 +15,8 @@ pub(crate) fn write(
     root.write_committed_record(&request.record.to_toml()?)?;
     match &request.policy {
         Some(source) => root.write_private_file(&root.policy(), &source.text, 0o400)?,
-        // Removed rather than left: a `configure` that drops the policy must not
-        // leave the previous one enforced, which is exactly what a stale file here
+        // Removed rather than left: a configuration that drops the policy must not leave the
+        // previous one enforced through a stale file here.
         None => {
             root.remove_file(&root.policy())?;
         }
