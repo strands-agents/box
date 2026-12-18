@@ -28,7 +28,7 @@ writes. `packs`, `plugins`, `policies`, `agent-args`, and `file-attributes` go a
 | `[filesystem] deny_write` | Folders that no process in the box can change, such as `${{ workspace }}/.venv`. `box` adds each one to the agent, each tool, and each MCP server that can write it. See [Protect a folder the agent runs from](profiles.md#protect-a-folder-the-agent-runs-from). |
 | `[filesystem] deny` | Paths that no process in the box can reach, such as a folder of keys. `box` adds each one to the agent, each tool, and each MCP server, and refuses the box's shell and Python a read or change there. `[filesystem]` holds no other key but a `when` for the whole table. See [Keep a folder away from every process](profiles.md#keep-a-folder-away-from-every-process). |
 | `[banner] enabled` | `false` turns off the activity banner for this profile, and `true` turns it on. [`[banner]`](config.md#banner) says which setting wins. See [The activity banner](cli.md#the-activity-banner). |
-| `[limits]` | Limits of the box's shell. See [Limits](#limits). |
+| `[limits]` | Limits of the box's shell, and on Linux the process, memory, and CPU caps of everything in the box. See [Limits](#limits). |
 | `[experimental-features]` | See [Experimental native filesystem policy](#experimental-native-filesystem-policy). |
 | `[agent]`, `[tool.<name>]`, `[egress.<name>]`, `[mcp.<name>]`, [`[storage]`](packs-reference.md#storage) | Additions to what the packs say, such as a second project folder in `[agent.filesystem]` or your own credential in `[egress.bedrock.secret]`. They merge over the packs, as [Merge order](#merge-order) states. |
 | `[telemetry]` | Where the box exports its records, such as to an OTLP collector. Box's [`[telemetry.<label>]` reference](../user/config.md#telemetrylabel) lists the keys. A target's `project`, `region`, `log_group`, and `log_stream` can hold [placeholders](#which-fields-take-a-placeholder), so a target can read them from your machine. So can its `destination`, unless it's a `file` target. |
@@ -66,7 +66,8 @@ A profile's table replaces a pack's value, so `file-watching = false` in a profi
 
 ## Limits
 
-`[limits]` holds the limits of the box's shell. Only a profile holds it.
+`[limits]` holds the limits of the box's shell, and the caps of the box's workload: the agent, its
+tools, and its MCP servers together. Only a profile holds it, so packs can't change it.
 
 | Key | What it limits |
 | --- | --- |
@@ -78,6 +79,43 @@ A profile's table replaces a pack's value, so `file-watching = false` in a profi
 A larger limit lets the shell hold more data in the box's trusted process. Box's
 [`[limits]` reference](../user/config.md#limits)
 has the details.
+
+### Workload caps
+
+| Key | What it caps |
+| --- | --- |
+| `workload.processes` | The most processes and threads in the box at once, a whole number from 1 to 4194304. |
+| `workload.memory` | The most memory, in bytes, or as a string such as `"512M"` or `"8G"` (K, M, G, and T are powers of 1024). Linux stops a process in the box when the box reaches it. |
+| `workload.memory-soft` | Where Linux starts slowing the box to reclaim memory, as a percent of `workload.memory` from `"1%"` to `"100%"`. It needs `workload.memory`. Without it, nothing slows the box before the cap. |
+| `workload.cpu` | The most CPU time, in CPUs, from `0.01` to `4096`, such as `2` or `0.5`. |
+
+No key has a default, and `box profile create` writes none, so a profile caps nothing until you
+add one. The caps cover everything in the box together, not each process, and leave out the box's
+trusted process. [Cap the box's processes and memory](profiles.md#cap-the-boxs-processes-and-memory)
+shows an example.
+
+Box checks each value as Box Core reads it, and a refusal names the profile's key, such as
+`` `limits.workload.memory` must be a positive number of bytes ``. Only Linux can cap a whole process
+tree, so on macOS `box run` and `box profile show` leave the caps out and say
+`ignored [limits] workload.memory: only Linux caps a box's processes, memory, and CPU`, which
+`box run` prints as a warning. A profile with caps runs on both, and nothing caps the agent on
+macOS.
+
+On Linux, Box Core sets the caps on a cgroup when the box starts, and its messages name its own
+keys:
+
+| In the message | In your profile |
+| --- | --- |
+| `limits.processes` | `workload.processes` |
+| `limits.memory` | `workload.memory` |
+| `limits.memory_soft` | `workload.memory-soft` |
+| `limits.cpu` | `workload.cpu` |
+
+A box with a cap needs a cgroup that systemd delegates to you. In an SSH session or a service, it
+asks your systemd for one, which needs your user manager to run; in most containers it doesn't
+start: [A cap stops the box from
+starting](troubleshooting.md#a-cap-stops-the-box-from-starting). Box's
+[process and memory limits](../user/config.md#process-and-memory-limits) has the rest.
 
 ## The `[agent]` table
 
@@ -621,9 +659,8 @@ tools, and its local MCP servers make directly, on top of their filesystem grant
 `box` built with the `native-filesystem-policy` Cargo feature, and:
 
 - On macOS: the [native policy requirements](../user/native-filesystem-policy.md#macos-requirements).
-- On Linux: an ARM64 machine with the required kernel support, and the `CAP_BPF` and
-  `CAP_PERFMON` capabilities for `box`, which a normal install does not give it. Linux x86-64
-  refuses selection.
+- On Linux: an ARM64 or x86-64 machine with the required kernel support, and the `CAP_BPF` and
+  `CAP_PERFMON` capabilities for `box`, which a normal install does not give it.
 
 See the
 [prerequisites in Box's own guide](../user/native-filesystem-policy.md)

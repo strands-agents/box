@@ -288,7 +288,7 @@ always](./decisions.md#a-route-may-set-the-phantom-check-to-advisory).
 | `inject` | No placeholder, or a different value | What it proves |
 |---|---|---|
 | `phantom`, the default | 403, before policy decides the request | The request carries the value Box gave the box |
-| `always` | The gateway adds the secret anyway, and warns on stderr for each request | Nothing about the sender |
+| `always` | The gateway adds the secret anyway, and warns on stderr for each request | Only that the sender presented this run's token |
 
 Some clients wait for an authentication challenge. They send their first request with no credential,
 wait for a `401` challenge, and only then send the credential. `git` over HTTPS works this way.
@@ -314,7 +314,9 @@ sequenceDiagram
 - Send the placeholder up front. Configure the client to send its credential on the first request.
   For `git`, that is `http.extraHeader`. The route keeps the `phantom` check.
 - Set `inject = "always"`. The client works unchanged. The gateway then adds the secret to every
-  request to those destinations, from any process, with or without the placeholder.
+  request to those destinations, from any process that presents this run's token (see
+  [how traffic reaches the gateway](./egress.md#how-traffic-reaches-the-gateway)), with or without
+  the placeholder.
 
 An `always` route is no weaker inside the box than a `phantom` route, because every process holds
 every placeholder anyway. `always` no longer proves that the request came through the box's own
