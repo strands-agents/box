@@ -155,9 +155,22 @@ impl CapabilitySet {
     /// The credentials whose pattern matches `destination`. Only these act, so an off-route
     /// credential never adds an edit that collides with the governing one's.
     fn matching(&self, destination: &credentials::Destination<'_>) -> Vec<&CredentialCapability> {
-        self.credentials
+        let matching: Vec<&CredentialCapability> = self
+            .credentials
             .iter()
             .filter(|credential| credential.pattern().matches(destination))
+            .collect();
+        // A route that names a host beside a wildcard over it opens one vault for both, so the exact
+        // host acts alone rather than colliding with the wildcard's identical edits.
+        matching
+            .iter()
+            .copied()
+            .filter(|credential| {
+                credential.pattern().names_one_host()
+                    || !matching.iter().any(|other| {
+                        other.pattern().names_one_host() && other.shares_vault_with(credential)
+                    })
+            })
             .collect()
     }
 

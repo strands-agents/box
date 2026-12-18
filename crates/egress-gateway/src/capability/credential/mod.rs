@@ -37,6 +37,11 @@ impl CredentialCapability {
         &self.pattern
     }
 
+    /// Whether `other` resolves against the same vault, so both attach one route's credential.
+    pub(super) fn shares_vault_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.store, &other.store)
+    }
+
     /// The request edits, retaining a redactor for any rotating credential attached.
     pub(super) fn on_request(
         &self,

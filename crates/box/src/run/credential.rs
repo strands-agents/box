@@ -82,20 +82,27 @@ const SIGNING_PLACEHOLDERS: [(&str, &str); 2] = [
 ];
 
 /// The bindings that share one vault: every binding provisioned under one variable, every binding of
-/// one credential that the workload holds no placeholder for, or one binding that provisions none.
+/// one credential that the workload holds no placeholder for, every signed binding of one credential,
+/// or one binding that provisions none.
 fn credential_groups(bindings: &[EgressRoute]) -> Vec<Vec<&EgressRoute>> {
     let mut groups: Vec<Vec<&EgressRoute>> = Vec::new();
     for binding in bindings {
-        // Routes share a vault when they name one placeholder variable, or one credential that the
-        // workload holds no placeholder for, so the box reads that credential once.
+        // Routes share a vault when they name one placeholder variable, one credential that the
+        // workload holds no placeholder for, so the box reads that credential once, or one signing
+        // credential, so a host named beside a wildcard over it is one authority at the gateway.
         let shared = groups.iter_mut().find(|group| {
             match (binding.provisioned_name(), group[0].provisioned_name()) {
                 (Some(name), Some(other)) => name == other,
-                (None, None) => binding
-                    .credential_without_placeholder()
-                    .is_some_and(|locator| {
-                        group[0].credential_without_placeholder() == Some(locator)
-                    }),
+                (None, None) => {
+                    binding
+                        .credential_without_placeholder()
+                        .is_some_and(|locator| {
+                            group[0].credential_without_placeholder() == Some(locator)
+                        })
+                        || binding
+                            .signing_credential()
+                            .is_some_and(|locator| group[0].signing_credential() == Some(locator))
+                }
                 _ => false,
             }
         });
@@ -224,7 +231,7 @@ fn workspace(bindings: &[EgressRoute], backend: &Backend) -> Result<Projection, 
                 });
             }
             // A signed route mints nothing to place. It does need the process to believe it holds
-            // credentials, which `SIGNING_PLACEHOLDERS` supplies, once per signed route. `signs()` is
+            // credentials, which `SIGNING_PLACEHOLDERS` supplies, once per signing credential. `signs()` is
             // asked directly rather than inferred from the absent name: a box-owned route shares that
             // shape (no name, no phantom) yet must not get placeholders, so the distinction is
             // explicit even though only ordinary routes reach here (see the next arm).
@@ -308,6 +315,25 @@ mod tests {
         let groups = credential_groups(&routes);
         let sizes: Vec<usize> = groups.iter().map(Vec::len).collect();
         assert_eq!(sizes, [2, 1], "one vault for each credential");
+    }
+
+    /// A signing credential opens one vault for all its destinations, so a host named beside a
+    /// wildcard over it is one authority at the gateway, and a second credential gets its own.
+    #[test]
+    fn one_signing_credential_shares_one_vault() {
+        let signed = target(
+            "destinations = [\"*.amazonaws.com\", \"abc123.execute-api.us-west-2.amazonaws.com\"]\n\
+             secret.ref = \"aws://prod\"\n",
+        );
+        let other = target(
+            "destinations = [\"bedrock-runtime.us-west-2.amazonaws.com\"]\n\
+             secret.ref = \"aws://dev\"\n",
+        );
+        let mut routes = signed.to_bindings().expect("bindings build");
+        routes.extend(other.to_bindings().expect("bindings build"));
+        let groups = credential_groups(&routes);
+        let sizes: Vec<usize> = groups.iter().map(Vec::len).collect();
+        assert_eq!(sizes, [2, 1], "one vault for each signing credential");
     }
 
     /// A resolved binding mints exactly one phantom, and both copies agree.

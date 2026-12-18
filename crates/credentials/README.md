@@ -96,9 +96,10 @@ Both request methods select the binding, check the phantom and sign AWS requests
 ambiguous opaque bindings, missing or incorrect phantoms on strict routes, and signed requests
 whose service or region cannot be derived from the host.
 
-Signed AWS bindings take precedence over opaque bindings. The first matching signed pattern
-selects the profile, even if another signed pattern also matches.
-Declare signed patterns that do not overlap.
+Signed AWS bindings take precedence over opaque bindings. Among matching signed patterns, one
+that names the host exactly wins over a wildcard, and otherwise the first one selects the profile.
+Overlap signed patterns only as an exact host beside a wildcard over it with one credential, which
+is how a route names a host that the wildcard alone may not sign for.
 
 `Backend::local().resolve(&locator)` resolves one locator to plaintext. Its signature is
 `resolve(&self, locator: &Locator) -> Result<Zeroizing<String>>`. The caller owns the

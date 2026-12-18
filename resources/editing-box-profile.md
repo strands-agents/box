@@ -765,10 +765,14 @@ secret.ref = "env://GITHUB_TOKEN"
 | `secret.phantom_prefix` | Optional prefix for the stand-in value, such as `sk-ant-`, when the agent checks key format |
 
 The agent receives a stand-in, and the box supplies the real credential on requests. Do not
-also forward the credential in `env` or through an input. Give a credentialed route one
-destination; Box Core does not attach credentials to a route with two hosts.
+also forward the credential in `env` or through an input. Every destination of a
+credentialed route receives its credential.
 Credentialed destinations may specify a port or path; `*.example.com` matches subdomains.
-Destinations are not URLs.
+Destinations are not URLs. Prefer exact hosts on a credentialed route: a wildcard sends the
+credential to every host under it, including hosts that others can create under a shared suffix
+such as `*.amazonaws.com`. A wildcard on an `aws://` route loads with a warning, and the box
+refuses to sign for an API Gateway or EC2 host that only the wildcard matches. To sign for one, add
+that host to the same route's `destinations` beside the wildcard.
 
 For public access, use a route with only `destinations` (and an optional route-level `when`):
 

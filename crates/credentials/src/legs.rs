@@ -469,7 +469,8 @@ const AWS_HOST_SUFFIXES: [&str; 2] = [".amazonaws.com", ".api.aws"];
 pub(crate) fn is_customer_created_host(host: &str) -> bool {
     // An API Gateway host forwards to a backend its owner picks. A us-east-1 EC2 public name,
     // `ec2-<ip>.compute-1.amazonaws.com`, is the owner's instance and derives a nonsense scope.
-    // Every other customer-created shape derives no scope, so `sign_aws` already refuses it.
+    // Every other customer-created shape tested derives no scope, so `sign_aws` already refuses
+    // it, except a legacy `bucket.s3.amazonaws.com` host, which AWS terminates.
     // When `derive_service_region` learns a new shape, add it here if a customer can create a host
     // of that shape and serve it themselves, and add it to
     // `customer_created_aws_hosts_are_unsigned_or_refused`.
@@ -1002,6 +1003,42 @@ mod tests {
                 .any(|(name, _)| name.eq_ignore_ascii_case("authorization")),
             "the request is signed"
         );
+    }
+
+    /// A vault holding a wildcard and a host under it signs for that host whichever route comes
+    /// first, and still refuses an API Gateway host it does not name.
+    #[test]
+    fn a_named_host_beside_its_wildcard_is_signed() {
+        let named = "abc123.execute-api.us-west-2.amazonaws.com";
+        for patterns in [["*.amazonaws.com", named], [named, "*.amazonaws.com"]] {
+            let vault = Vault::open_with_aws_provider(
+                patterns.iter().fold(
+                    VaultConfig::new(Backend::local(), "tenant-a"),
+                    |config, pattern| {
+                        config.route(RouteSpec::signed_aws(
+                            DestinationPattern::parse(pattern).unwrap(),
+                            Locator::parse_uri("aws://prod").unwrap(),
+                        ))
+                    },
+                ),
+                Arc::new(FixedProvider),
+            )
+            .expect("the signed routes open")
+            .into_vault();
+            for paired in [false, true] {
+                let signed = attach_to(&vault, named, paired)
+                    .expect("the named host is signed")
+                    .expect("a credential is bound for this destination");
+                assert!(
+                    signed
+                        .set_headers()
+                        .any(|(name, _)| name.eq_ignore_ascii_case("authorization")),
+                    "{patterns:?}, paired {paired}"
+                );
+                attach_to(&vault, "other.execute-api.us-west-2.amazonaws.com", paired)
+                    .expect_err("an unnamed API Gateway host is still refused");
+            }
+        }
     }
 
     /// A wildcard signed route warns at open and names its destination, and an exact one does not.

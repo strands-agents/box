@@ -310,7 +310,7 @@ fn validate_pairs(
 ) -> Result<(), ConfigError> {
     // Each pattern remembers the entry it came from, so an overlap names both by the name the
     // operator keyed them under rather than quoting two patterns back at them.
-    let mut patterns: Vec<(&str, String, DestinationPattern)> = Vec::new();
+    let mut patterns: Vec<(Origin, &str, String, DestinationPattern)> = Vec::new();
     // Which entry owns each host, and its protocol. The gateway matches a remote MCP server by host
     // alone, so a host that names an MCP server may name nothing else; a collision is refused here
     // rather than mislabelled there. Keyed by the normalized host so a case- or IP-form-only
@@ -456,9 +456,14 @@ fn validate_pairs(
                 }
             }
             let pattern = entry.pattern(destination)?;
-            if let Some((earlier, host, _)) = patterns
-                .iter()
-                .find(|(_, _, existing)| existing.overlaps(&pattern))
+            if let Some((_, earlier, host, _)) =
+                patterns
+                    .iter()
+                    .find(|(earlier_origin, earlier, _, existing)| {
+                        existing.overlaps(&pattern)
+                            && !((*earlier_origin, *earlier) == (origin, name)
+                                && entry.names_a_signed_host_under_its_wildcard(existing, &pattern))
+                    })
             {
                 return Err(ConfigError::Credential {
                     host: destination.clone(),
@@ -468,7 +473,7 @@ fn validate_pairs(
                     ),
                 });
             }
-            patterns.push((name, destination.clone(), pattern));
+            patterns.push((origin, name, destination.clone(), pattern));
         }
     }
     // The gateway dials a backend directly, so a backend host that another entry re-routes or
@@ -631,6 +636,11 @@ impl EgressRoute {
     /// absence of a name.
     pub(crate) fn signs(&self) -> bool {
         matches!(self.placement, Placement::SignedInBoundary)
+    }
+
+    /// The credential a signed route signs with, or `None` for a route that does not sign.
+    pub(crate) fn signing_credential(&self) -> Option<&Locator> {
+        self.signs().then_some(&self.locator)
     }
 
     /// The credential of an opaque route that holds no placeholder in the workload, such as a credsd
@@ -987,6 +997,22 @@ impl EgressSecret {
 }
 
 impl EgressEntry {
+    /// Whether `a` and `b` are an exact host and a wildcard over it on this signed entry.
+    fn names_a_signed_host_under_its_wildcard(
+        &self,
+        a: &DestinationPattern,
+        b: &DestinationPattern,
+    ) -> bool {
+        // A signed route signs for a host anyone can create only when it names that host, so it may
+        // name one beside the wildcard that covers it. Both sign with one credential, and the vault
+        // and the gateway take the exact host. A token route keeps the overlap refusal, because its
+        // vault refuses two bindings that match one request.
+        self.backends.is_empty()
+            && self.protocol == Protocol::Http
+            && self.secret.as_ref().is_some_and(Self::signs_in_boundary)
+            && a.names_one_host() != b.names_one_host()
+    }
+
     /// Each secret this entry names: its own, and the `auth` of each backend.
     fn secrets(&self) -> impl Iterator<Item = &EgressSecret> {
         self.secret.iter().chain(
@@ -2410,6 +2436,45 @@ mod tests {
         )
         .expect_err("an entry with no destination must be refused");
         assert!(empty.to_string().contains("empty"), "{empty}");
+    }
+
+    /// A signed entry may name a host beside a wildcard over it, so it can sign for a host anyone can
+    /// create, while two wildcards in it, the same pair across two entries, or the pair on a token
+    /// entry still overlap.
+    #[test]
+    fn a_signed_entry_may_name_a_host_under_its_wildcard() {
+        for secret in ["aws://prod", "aws://", "credsd://prod"] {
+            load(&format!(
+                "[egress.a]\ndestinations = [\"*.amazonaws.com\", \
+                 \"abc123.execute-api.us-west-2.amazonaws.com\"]\nsecret.ref = \"{secret}\"\n"
+            ))
+            .unwrap_or_else(|error| {
+                panic!("{secret}: a named host beside its wildcard loads: {error}")
+            });
+        }
+
+        for (text, why) in [
+            (
+                "[egress.a]\ndestinations = [\"*.amazonaws.com\", \"*.us-west-2.amazonaws.com\"]\n\
+                 secret.ref = \"aws://prod\"\n",
+                "two wildcards in one signed entry",
+            ),
+            (
+                "[egress.a]\ndestinations = [\"*.amazonaws.com\"]\nsecret.ref = \"aws://prod\"\n\n\
+                 [egress.b]\ndestinations = [\"abc123.execute-api.us-west-2.amazonaws.com\"]\n\
+                 secret.ref = \"aws://prod\"\n",
+                "the pair across two signed entries",
+            ),
+            (
+                "[egress.a]\ndestinations = [\"*.amazonaws.com\", \
+                 \"abc123.execute-api.us-west-2.amazonaws.com\"]\nsecret.ref = \"credsd://tok\"\n\
+                 secret.type = \"token\"\nsecret.env = \"TOK\"\n",
+                "the pair on a token entry",
+            ),
+        ] {
+            let error = load(text).expect_err(why);
+            assert!(error.to_string().contains("overlaps"), "{why}: {error}");
+        }
     }
 
     /// Two remote MCP servers on one host are refused, even on distinct ports.
