@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::report::NAME_COLUMN;
-use crate::test_support::{Trial, codex_settings, no_agent, resolution, script};
+use crate::test_support::{Trial, codex_settings, copy_tree, no_agent, resolution, script};
 use crate::{Error, FakeHost};
 
 fn codex(host: &FakeHost) -> Trial {
@@ -2049,20 +2049,6 @@ fn a_profile_with_no_agent_pack_names_no_agent_in_its_error() {
         !text.contains("claude") && !text.contains("codex"),
         "{text}"
     );
-}
-
-/// Copy the folder `from` to `to`, with every file and folder in it.
-fn copy_tree(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).expect("a folder");
-    for entry in std::fs::read_dir(from).expect("a listing") {
-        let entry = entry.expect("an entry");
-        let target = to.join(entry.file_name());
-        if entry.file_type().expect("a type").is_dir() {
-            copy_tree(&entry.path(), &target);
-        } else {
-            std::fs::copy(entry.path(), &target).expect("a copy");
-        }
-    }
 }
 
 /// A copy of the shipped resources whose `[tools] defaults` is `defaults`.

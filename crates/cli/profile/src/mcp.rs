@@ -1045,9 +1045,10 @@ pub(crate) fn detect(
         }
     }
     for (name, entry) in mcp.iter_mut() {
-        if entry.get("type").and_then(toml::Value::as_str) == Some("http")
-            && let toml::Value::Table(table) = entry
-        {
+        if entry.get("type").and_then(toml::Value::as_str) != Some("http") {
+            continue;
+        }
+        if let toml::Value::Table(table) = entry {
             for (key, reason) in drop_local_grants(name, table, context) {
                 servers.declared_drops.push((
                     name.clone(),
@@ -1057,12 +1058,8 @@ pub(crate) fn detect(
                 ));
             }
         }
-    }
-    for (name, entry) in mcp.iter() {
-        if entry.get("type").and_then(toml::Value::as_str) == Some("http") {
-            for host in destinations(entry) {
-                hosts.push((format!("the server {name}"), host));
-            }
+        for host in destinations(entry) {
+            hosts.push((format!("the server {name}"), host));
         }
     }
     for candidate in candidates {
