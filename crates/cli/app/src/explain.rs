@@ -1,6 +1,6 @@
 //! `box explain`: what a Box message code means and what to do about it, from the page built in.
 
-use std::io::{self, Write};
+use std::io::Write;
 use std::ops::Range;
 
 use diagnostics::Code;
@@ -41,10 +41,9 @@ pub fn explain(code: &str, format: OutputFormat, output: &mut impl Write) -> Res
     let width = crate::Report::new(false, false).columns().min(WIDTH);
     let written = match format {
         OutputFormat::Json => crate::output::json_line(output, &explanation),
-        OutputFormat::Text => match output.write_all(text(&explanation, width).as_bytes()) {
-            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
-            result => result,
-        },
+        OutputFormat::Text => {
+            crate::output::unless_closed(output.write_all(text(&explanation, width).as_bytes()))
+        }
     };
     written.map_err(|source| Error::ExplainOutput { source })
 }

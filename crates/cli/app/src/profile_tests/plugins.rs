@@ -38,7 +38,7 @@ impl Sources for Host {
     }
 
     fn program(&mut self, name: &str) -> Option<PathBuf> {
-        Some(self.bin.join(name)).filter(|candidate| candidate.is_file())
+        self.search(name)
     }
 
     fn search(&self, name: &str) -> Option<PathBuf> {
@@ -128,7 +128,12 @@ secret.header = "x-api-key"
 
 /// Write the plugin `@box/<name>` beside the scene's packs.
 fn plugin(scene: &Scene, name: &str, text: &str) {
-    let folder = scene.root.join("plugins").join(name);
+    write_plugin(&scene.root.join("plugins"), name, text);
+}
+
+/// Write `text` as the `plugin.toml` of the plugin `name` in the plugins folder `plugins`.
+fn write_plugin(plugins: &Path, name: &str, text: &str) {
+    let folder = plugins.join(name);
     std::fs::create_dir_all(&folder).expect("a plugin folder");
     std::fs::write(folder.join("plugin.toml"), text).expect("a plugin");
 }
@@ -2485,9 +2490,7 @@ impl PathProfiles {
                 ),
             ),
         ] {
-            let folder = home.join(".strands/box/plugins").join(name);
-            std::fs::create_dir_all(&folder).expect("a plugin folder");
-            std::fs::write(folder.join("plugin.toml"), text).expect("a plugin");
+            write_plugin(&home.join(".strands/box/plugins"), name, &text);
         }
         Self {
             _root: root,
@@ -2691,19 +2694,17 @@ const READS_PROFILE: [(&str, &str, &str, &str, &str); 4] = [
 
 /// Write the plugin `name` of `READS_PROFILE` into `~/.strands/box/plugins/`, with the scheme `name`.
 fn reads_profile(homes: &PathProfiles, name: &str, input: &str, argument: &str) {
-    let folder = homes.home.join(".strands/box/plugins").join(name);
-    std::fs::create_dir_all(&folder).expect("a plugin folder");
-    std::fs::write(
-        folder.join("plugin.toml"),
-        format!(
+    write_plugin(
+        &homes.home.join(".strands/box/plugins"),
+        name,
+        &format!(
             "[plugin]\nname = {name:?}\nversion = 1\nkind = \"secret-source\"\n\
              scheme = \"{name}\"\n\n\
              [inputs.p.path]\ntype = \"program\"\n{input}\n\n\
              [run]\n\
              command = [\"${{{{ inputs.p.path }}}}\"{argument}, \"read\", \"{{ref}}\"]\n"
         ),
-    )
-    .expect("a plugin");
+    );
 }
 
 /// **A profile file that runs by its path lists no plugin that reads `${{ profile }}`**: in that
