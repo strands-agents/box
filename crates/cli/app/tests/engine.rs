@@ -1168,6 +1168,949 @@ done
     }
 }
 
+/// The drafts in the feedback queue of `scene`'s operator, oldest first.
+fn feedback_drafts(scene: &Scene) -> Vec<serde_json::Value> {
+    let queue = scene.home().join(".strands/box/feedback/drafts");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(queue)
+        .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
+        .unwrap_or_default();
+    files.sort();
+    files
+        .iter()
+        .map(|file| serde_json::from_slice(&std::fs::read(file).expect("a draft")).expect("JSON"))
+        .collect()
+}
+
+/// A probe whose temporary folder is in its profile's storage, as an agent pack's is, and that
+/// folder. Each run of the probe drafts in the folder that `BOX_FEEDBACK_DIR` names.
+fn feedback_probe(scene: &Scene) -> PathBuf {
+    let text = PROBE.replace(
+        r#"env.TMPDIR = "${{ workspace }}""#,
+        r#"env.TMPDIR = "${{ storage.tmp }}""#,
+    );
+    assert_ne!(text, PROBE, "the probe sets TMPDIR");
+    scene.profile(
+        "reporter",
+        &format!("{text}\n[storage]\ndirectories = [\"tmp\"]\n"),
+        PROBE_POLICY,
+    );
+    let first = scene
+        .command(
+            &scene.workspace(),
+            "reporter",
+            &["-c", r#"printf '%s' "$TMPDIR""#],
+        )
+        .output()
+        .expect("box runs");
+    succeeded(&first);
+    let temporary = PathBuf::from(stdout(&first));
+    assert!(
+        temporary.starts_with(scene.home().join(".strands/box/storage")),
+        "{temporary:?}"
+    );
+    temporary
+}
+
+/// The folder in `temporary` for the feedback reports of the box `id`.
+fn feedback_folder(temporary: &Path, id: &Path) -> PathBuf {
+    let id = id.file_name().and_then(|id| id.to_str()).expect("a box ID");
+    temporary.join(format!("box-feedback-{id}"))
+}
+
+/// The folders in the temporary folder `temporary` that hold a run's feedback reports, sorted.
+fn feedback_folders(temporary: &Path) -> Vec<PathBuf> {
+    let mut folders: Vec<PathBuf> = std::fs::read_dir(temporary)
+        .expect("the temporary folder")
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("box-feedback-"))
+        })
+        .collect();
+    folders.sort();
+    folders
+}
+
+const FEEDBACK_REPORT: &str = r#"{"kind":"tool_differs","unblocked":"workaround","title":"curl rejects --retry","goal":"fetch a page","tried":"curl --retry 3","box_output":"invalid option"}"#;
+
+#[test]
+fn a_report_the_agent_leaves_in_its_temporary_folder_is_queued_when_the_run_ends() {
+    let scene = Scene::new();
+    let temporary = feedback_probe(&scene);
+    let script = format!(r#"printf '%s' '{FEEDBACK_REPORT}' > "$BOX_FEEDBACK_DIR/curl.json""#);
+    let run = |script: &str| {
+        let output = scene
+            .command(&scene.workspace(), "reporter", &["-c", script])
+            .output()
+            .expect("box runs");
+        succeeded(&output);
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+
+    let before = scene.runs();
+    let said = run(&script);
+    assert!(
+        !said.contains("feedback"),
+        "one report with a workaround waits without a word: {said}"
+    );
+    assert_eq!(
+        feedback_folders(&temporary),
+        Vec::<PathBuf>::new(),
+        "the report left the agent's reach, and the run's folder went with it"
+    );
+    let drafts = feedback_drafts(&scene);
+    assert_eq!(drafts.len(), 1);
+    assert_eq!(drafts[0]["report"]["title"], "curl rejects --retry");
+    // Box IDs are random, so the report's run is the one that was not there before.
+    let runs: Vec<PathBuf> = scene
+        .runs()
+        .into_iter()
+        .filter(|run| !before.contains(run))
+        .collect();
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(
+        drafts[0]["run"],
+        serde_json::json!({"box_id": runs[0].file_name().unwrap().to_str().unwrap(),
+            "profile": "reporter", "project": "~/project"}),
+        "the draft says which run it came from"
+    );
+
+    // The same problem in a later run is counted on the first draft, without a word.
+    let said = run(&script);
+    assert!(!said.contains("feedback"), "{said}");
+    let drafts = feedback_drafts(&scene);
+    assert_eq!(drafts.len(), 1);
+    assert_eq!(drafts[0]["seen"], 2);
+}
+
+#[test]
+fn runs_of_one_profile_that_overlap_each_queue_their_own_reports_under_their_own_run() {
+    let scene = Scene::new();
+    let temporary = feedback_probe(&scene);
+    let other = scene.home().join("other");
+    std::fs::create_dir_all(&other).expect("a second project");
+    let before = scene.runs();
+    // Three distinct reports from one run, each in the folder of that run.
+    let reports = |who: &str| -> String {
+        (1..=3)
+            .map(|number| {
+                let report = FEEDBACK_REPORT
+                    .replace("curl rejects --retry", &format!("{who} {number}"))
+                    .replace("invalid option", &format!("{who} error {number}"));
+                format!(r#"printf '%s' '{report}' > "$BOX_FEEDBACK_DIR/{number}.json"; "#)
+            })
+            .collect()
+    };
+    // The run in the second project has drafted its reports and is still running when the run in
+    // the first project ends.
+    let waits = format!(
+        r#"{}: > "$TMPDIR/drafted"; while [ ! -e "$TMPDIR/go" ] && [ $SECONDS -lt 120 ]; do :; done"#,
+        reports("api")
+    );
+    let second = scene
+        .command(&other, "reporter", &["-c", &waits])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("box runs");
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !temporary.join("drafted").exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the second run wrote nothing"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let first = scene
+        .command(&scene.workspace(), "reporter", &["-c", &reports("shop")])
+        .output()
+        .expect("box runs");
+    succeeded(&first);
+    let waiting = feedback_folders(&temporary);
+    assert_eq!(
+        waiting.len(),
+        1,
+        "only the running box has a folder: {waiting:?}"
+    );
+    std::fs::write(temporary.join("go"), "").expect("a file");
+    succeeded(&second.wait_with_output().expect("a run"));
+    assert_eq!(feedback_folders(&temporary), Vec::<PathBuf>::new());
+
+    // The run that is still going when the other ends is the one whose folder waited.
+    let id = |run: &PathBuf| run.file_name().unwrap().to_str().unwrap().to_owned();
+    let runs: Vec<PathBuf> = scene
+        .runs()
+        .into_iter()
+        .filter(|run| !before.contains(run))
+        .collect();
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    let api = waiting[0]
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix("box-feedback-"))
+        .expect("a box ID")
+        .to_owned();
+    let shop = runs.iter().map(id).find(|run| *run != api).expect("a run");
+    let mut queued: Vec<(String, serde_json::Value)> = feedback_drafts(&scene)
+        .iter()
+        .map(|draft| {
+            let title = draft["report"]["title"].as_str().unwrap_or_default();
+            (title.to_owned(), draft["run"].clone())
+        })
+        .collect();
+    queued.sort_by(|one, other| one.0.cmp(&other.0));
+    let expected: Vec<(String, serde_json::Value)> =
+        [("api", &api, "~/other"), ("shop", &shop, "~/project")]
+            .iter()
+            .flat_map(|(who, id, project)| {
+                (1..=3).map(move |number| {
+            (
+                format!("{who} {number}"),
+                serde_json::json!({"box_id": id, "profile": "reporter", "project": project}),
+            )
+        })
+            })
+            .collect();
+    assert_eq!(queued, expected, "each run's reports, under its own run");
+}
+
+/// Run the `reporter` profile in `project`, kill `box` once the agent has drafted a report, and
+/// return the run's folder. The report waits in the run's folder in `temporary`.
+fn killed_run(scene: &Scene, temporary: &Path, project: &Path) -> PathBuf {
+    let before = scene.runs();
+    let script = format!(
+        r#"printf '%s' '{FEEDBACK_REPORT}' > "$BOX_FEEDBACK_DIR/curl.json"; : > "$TMPDIR/drafted"; while [ ! -e "$TMPDIR/go" ] && [ $SECONDS -lt 120 ]; do :; done"#
+    );
+    let mut killed = scene
+        .command(project, "reporter", &["-c", &script])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("box runs");
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !temporary.join("drafted").exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the run wrote nothing"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    killed.kill().expect("a signal");
+    killed.wait().expect("the run is gone");
+    // The agent can outlive `box`, and this ends it.
+    std::fs::write(temporary.join("go"), "").expect("a file");
+    let run = scene
+        .runs()
+        .into_iter()
+        .find(|run| !before.contains(run))
+        .expect("a run");
+    let report = feedback_folder(temporary, &run).join("curl.json");
+    assert!(report.is_file(), "the report waits");
+    assert!(feedback_drafts(scene).is_empty());
+    run
+}
+
+#[test]
+fn a_run_that_is_killed_keeps_its_reports_in_its_folder_until_its_box_runs_again() {
+    let scene = Scene::new();
+    let temporary = feedback_probe(&scene);
+    let other = scene.home().join("other");
+    std::fs::create_dir_all(&other).expect("a second project");
+    let id = killed_run(&scene, &temporary, &other);
+    let report = feedback_folder(&temporary, &id).join("curl.json");
+
+    // Another run of the profile reads no folder but its own.
+    let output = scene
+        .command(&scene.workspace(), "reporter", &["-c", "true"])
+        .output()
+        .expect("box runs");
+    succeeded(&output);
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("feedback"));
+    assert!(feedback_drafts(&scene).is_empty(), "nothing was queued");
+    assert!(report.is_file(), "the report of the killed run waits");
+
+    // The box of the killed run runs again, and its report is queued under that box.
+    let id = id.file_name().and_then(|id| id.to_str()).expect("a box ID");
+    let output = scene
+        .command_with(&other, "reporter", &["--box-id", id], &["-c", "true"])
+        .output()
+        .expect("box runs");
+    succeeded(&output);
+    let drafts = feedback_drafts(&scene);
+    assert_eq!(drafts.len(), 1, "the report of the killed run is queued");
+    assert_eq!(
+        drafts[0]["run"],
+        serde_json::json!({"box_id": id, "profile": "reporter", "project": "~/other"})
+    );
+    assert_eq!(feedback_folders(&temporary), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn a_run_reads_no_folder_but_its_own() {
+    let scene = Scene::new();
+    let temporary = feedback_probe(&scene);
+    // Folders with the names of other boxes: one that `box` has no record of, one of another
+    // profile, and one of this profile whose run has ended. An agent can make each of them.
+    let ended = scene.runs().remove(0);
+    succeeded(&scene.probe(&scene.workspace(), "true"));
+    let foreign = scene
+        .runs()
+        .into_iter()
+        .find(|run| *run != ended)
+        .expect("a run");
+    let folders = [
+        temporary.join("box-feedback-b-0123456789abcdef"),
+        feedback_folder(&temporary, &foreign),
+        feedback_folder(&temporary, &ended),
+    ];
+    for (number, folder) in folders.iter().enumerate() {
+        std::fs::create_dir(folder).expect("a folder");
+        let report = FEEDBACK_REPORT.replace("invalid option", &format!("message {number}"));
+        std::fs::write(folder.join("one.json"), report).expect("a file");
+    }
+    let output = scene
+        .command(&scene.workspace(), "reporter", &["-c", "true"])
+        .output()
+        .expect("box runs");
+    succeeded(&output);
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("feedback"));
+    assert!(feedback_drafts(&scene).is_empty(), "nothing was queued");
+    for folder in &folders {
+        assert!(folder.join("one.json").is_file(), "{folder:?} stays");
+    }
+}
+
+#[test]
+fn a_run_queues_at_most_sixty_four_new_drafts_and_the_rest_wait_for_its_box_to_run_again() {
+    let scene = Scene::new();
+    let temporary = feedback_probe(&scene);
+    let run = scene.runs().remove(0);
+    let report =
+        |number: usize| FEEDBACK_REPORT.replace("invalid option", &format!("message {number}"));
+    // The box left 60 reports, as a killed run does, and its next run drafts 10 more.
+    let folder = feedback_folder(&temporary, &run);
+    std::fs::create_dir(&folder).expect("a folder");
+    for number in 0..60 {
+        std::fs::write(folder.join(format!("left-{number}.json")), report(number)).expect("a file");
+    }
+    let script: String = (60..70)
+        .map(|number| {
+            format!(
+                r#"printf '%s' '{}' > "$BOX_FEEDBACK_DIR/new-{number}.json"; "#,
+                report(number)
+            )
+        })
+        .collect();
+    let id = run
+        .file_name()
+        .and_then(|id| id.to_str())
+        .expect("a box ID");
+    let output = scene
+        .command_with(
+            &scene.workspace(),
+            "reporter",
+            &["--box-id", id],
+            &["-c", &script],
+        )
+        .output()
+        .expect("box runs");
+    succeeded(&output);
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(!said.contains("discarded"), "{said}");
+    assert_eq!(
+        feedback_drafts(&scene).len(),
+        64,
+        "its start and its end together"
+    );
+    assert_eq!(
+        std::fs::read_dir(&folder).expect("the folder").count(),
+        6,
+        "the rest wait, and none is removed"
+    );
+
+    // The next run of the box takes them.
+    let output = scene
+        .command_with(
+            &scene.workspace(),
+            "reporter",
+            &["--box-id", id],
+            &["-c", "true"],
+        )
+        .output()
+        .expect("box runs");
+    succeeded(&output);
+    assert_eq!(feedback_drafts(&scene).len(), 70);
+    assert_eq!(feedback_folders(&temporary), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn a_run_whose_first_take_fails_part_way_queues_no_more_than_sixty_four_drafts() {
+    let scene = Scene::new();
+    let temporary = feedback_probe(&scene);
+    // One draft waits, and a folder is where its count of repeats is written.
+    let output = scene
+        .command(
+            &scene.workspace(),
+            "reporter",
+            &[
+                "-c",
+                &format!(r#"printf '%s' '{FEEDBACK_REPORT}' > "$BOX_FEEDBACK_DIR/curl.json""#),
+            ],
+        )
+        .output()
+        .expect("box runs");
+    succeeded(&output);
+    let queue = scene.home().join(".strands/box/feedback/drafts");
+    let draft = std::fs::read_dir(&queue)
+        .expect("the queue")
+        .flatten()
+        .next()
+        .expect("a draft")
+        .path();
+    let blocks = draft.with_extension("tmp");
+    std::fs::create_dir(&blocks).expect("a folder");
+    // An earlier box left a new report and then a repeat of that draft: the take at the start of
+    // its next run queues the first and fails on the second.
+    let first = scene.runs().remove(0);
+    let folder = feedback_folder(&temporary, &first);
+    std::fs::create_dir(&folder).expect("a folder");
+    let new = FEEDBACK_REPORT.replace("invalid option", "left by the box");
+    std::fs::write(folder.join("a.json"), new).expect("a file");
+    std::thread::sleep(Duration::from_millis(20));
+    std::fs::write(folder.join("b.json"), FEEDBACK_REPORT).expect("a file");
+    // The run drafts 64 more, and what made the take fail is gone before the run ends.
+    let script: String = (0..64)
+        .map(|number| {
+            let report = FEEDBACK_REPORT.replace("invalid option", &format!("message {number}"));
+            format!(r#"printf '%s' '{report}' > "$BOX_FEEDBACK_DIR/new-{number}.json"; "#)
+        })
+        .chain([
+            r#": > "$TMPDIR/drafted"; while [ ! -e "$TMPDIR/go" ] && [ $SECONDS -lt 120 ]; do :; done"#
+                .to_owned(),
+        ])
+        .collect();
+    let id = first
+        .file_name()
+        .and_then(|id| id.to_str())
+        .expect("a box ID");
+    let running = scene
+        .command_with(
+            &scene.workspace(),
+            "reporter",
+            &["--box-id", id],
+            &["-c", &script],
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("box runs");
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !temporary.join("drafted").exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the run wrote nothing"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::fs::remove_dir(&blocks).expect("the folder");
+    std::fs::write(temporary.join("go"), "").expect("a file");
+    let output = running.wait_with_output().expect("a run");
+    succeeded(&output);
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        said.contains("box: could not queue the agent's feedback reports: "),
+        "{said}"
+    );
+    assert_eq!(
+        feedback_drafts(&scene).len(),
+        2,
+        "the draft that waited and the one that the first take queued: {said}"
+    );
+    // The repeat stays too when it is not among the entries that the take looks at.
+    let waiting = std::fs::read_dir(&folder)
+        .expect("the folder")
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("new-"))
+        .count();
+    assert_eq!(
+        waiting, 64,
+        "the run's reports wait for its box to run again"
+    );
+}
+
+#[test]
+fn a_killed_box_that_runs_again_in_another_project_keeps_its_reports_under_the_first_project() {
+    let scene = Scene::new();
+    let temporary = feedback_probe(&scene);
+    let other = scene.home().join("other");
+    std::fs::create_dir_all(&other).expect("a second project");
+    let id = killed_run(&scene, &temporary, &other);
+    let id = id.file_name().and_then(|id| id.to_str()).expect("a box ID");
+
+    // The same box, so the same folder, and the box now records the first project as its own.
+    let script = format!(r#"printf '%s' '{FEEDBACK_REPORT}' > "$BOX_FEEDBACK_DIR/again.json""#)
+        .replace("invalid option", "another message");
+    let output = scene
+        .command_with(
+            &scene.workspace(),
+            "reporter",
+            &["--box-id", id],
+            &["-c", &script],
+        )
+        .output()
+        .expect("box runs");
+    succeeded(&output);
+    let projects: Vec<(String, String)> = feedback_drafts(&scene)
+        .iter()
+        .map(|draft| {
+            let text = |value: &serde_json::Value| value.as_str().unwrap_or_default().to_owned();
+            (
+                text(&draft["report"]["box_output"]),
+                text(&draft["run"]["project"]),
+            )
+        })
+        .collect();
+    assert_eq!(
+        projects,
+        [
+            ("invalid option".to_owned(), "~/other".to_owned()),
+            ("another message".to_owned(), "~/project".to_owned())
+        ],
+        "each report under the project of the run that drafted it"
+    );
+    assert_eq!(feedback_folders(&temporary), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn a_run_speaks_about_feedback_once_for_a_blocked_report_a_fifth_draft_or_a_last_call() {
+    let scene = Scene::new();
+    feedback_probe(&scene);
+    let run = |script: &str| {
+        let output = scene
+            .command(&scene.workspace(), "reporter", &["-c", script])
+            .output()
+            .expect("box runs");
+        succeeded(&output);
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    let report = |unblocked: &str, output: &str| {
+        let report = FEEDBACK_REPORT
+            .replace("workaround", unblocked)
+            .replace("invalid option", output);
+        format!(r#"printf '%s' '{report}' > "$BOX_FEEDBACK_DIR/one.json""#)
+    };
+
+    let said = run(&report("no", "refused"));
+    assert!(
+        said.contains(
+            "box: Box blocked your agent, and it drafted a report; review it with: box feedback\n"
+        ),
+        "{said}"
+    );
+    assert!(!run("true").contains("feedback"), "it is said once");
+
+    for output in ["second", "third", "fourth"] {
+        let said = run(&report("workaround", output));
+        assert!(!said.contains("feedback"), "{output}: {said}");
+    }
+
+    // A draft is in its last day when a run takes the number waiting past 5: the run prints one
+    // line, and the last call waits for the next run.
+    let queue = scene.home().join(".strands/box/feedback/drafts");
+    let draft = std::fs::read_dir(&queue)
+        .expect("the queue")
+        .flatten()
+        .next()
+        .expect("a draft")
+        .path();
+    let age = std::time::Duration::from_secs(6 * 24 * 60 * 60 + 12 * 60 * 60);
+    std::fs::File::options()
+        .write(true)
+        .open(&draft)
+        .expect("the draft")
+        .set_modified(std::time::SystemTime::now() - age)
+        .expect("an older time");
+    let two = report("workaround", "fifth").replace("one.json", "two.json");
+    let said = run(&format!("{}; {two}", report("workaround", "sixth")));
+    assert!(
+        said.contains("box: 6 feedback drafts are waiting; review them with: box feedback\n"),
+        "{said}"
+    );
+    assert_eq!(said.matches("feedback").count(), 2, "one line: {said}");
+    let said = run("true");
+    assert!(
+        said.contains(
+            "box: 1 feedback draft is deleted within a day; review it with: box feedback\n"
+        ),
+        "{said}"
+    );
+    assert_eq!(said.matches("feedback").count(), 2, "one line: {said}");
+    assert!(!run("true").contains("feedback"), "it is said once");
+    assert_eq!(feedback_drafts(&scene).len(), 6);
+}
+
+#[test]
+fn a_file_that_does_not_parse_and_is_newer_than_its_run_waits_for_the_next_run() {
+    let scene = Scene::new();
+    let temporary = feedback_probe(&scene);
+    let id = scene.runs().remove(0);
+    let id = id.file_name().and_then(|id| id.to_str()).expect("a box ID");
+    // The same box each time, so each run has the same folder.
+    let run = |script: &str| {
+        let output = scene
+            .command_with(
+                &scene.workspace(),
+                "reporter",
+                &["--box-id", id],
+                &["-c", script],
+            )
+            .output()
+            .expect("box runs");
+        succeeded(&output);
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    // Half of a report, as a writer leaves that has not finished.
+    let said = run(r#"printf '%s' '{"kind":"refus' > "$BOX_FEEDBACK_DIR/half.json""#);
+    assert!(!said.contains("feedback"), "{said}");
+    let half = temporary.join(format!("box-feedback-{id}/half.json"));
+    assert!(half.is_file(), "the file stays");
+    // The next run began after the file was written, so the file is not a report.
+    let said = run("true");
+    assert!(said.contains("box: discarded 1 feedback file(s)"), "{said}");
+    assert!(!half.exists());
+}
+
+#[test]
+fn a_run_that_drafts_five_reports_has_all_five_queued() {
+    let scene = Scene::new();
+    let temporary = feedback_probe(&scene);
+    let script: String = (1..=5)
+        .map(|number| {
+            let report = FEEDBACK_REPORT.replace("invalid option", &format!("message {number}"));
+            format!(r#"printf '%s' '{report}' > "$BOX_FEEDBACK_DIR/{number}.json"; "#)
+        })
+        .collect();
+    let output = scene
+        .command(&scene.workspace(), "reporter", &["-c", &script])
+        .output()
+        .expect("box runs");
+    succeeded(&output);
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(!said.contains("discarded"), "{said}");
+    assert_eq!(feedback_drafts(&scene).len(), 5, "{said}");
+    assert_eq!(feedback_folders(&temporary), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn a_run_that_fails_before_its_box_starts_leaves_no_folder_for_reports() {
+    let scene = Scene::new();
+    // A box home too long for the box's sockets: Box Core refuses the box before it writes
+    // anything, and `box` removes the run's folder.
+    let long = long_box_home(&scene, 150);
+    let text = PROBE.replace(
+        r#"env.TMPDIR = "${{ workspace }}""#,
+        r#"env.TMPDIR = "${{ storage.tmp }}""#,
+    );
+    let folder = long.join("profiles/reporter");
+    std::fs::create_dir_all(&folder).expect("a profile folder");
+    std::fs::write(
+        folder.join("profile.toml"),
+        format!("policies = [\"policy.dw\"]\n{text}\n[storage]\ndirectories = [\"tmp\"]\n"),
+    )
+    .expect("a profile");
+    std::fs::write(folder.join("policy.dw"), PROBE_POLICY).expect("a policy");
+    let output = scene
+        .command(&scene.workspace(), "reporter", &["-c", "true"])
+        .env("BOX_HOME", &long)
+        .output()
+        .expect("box runs");
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{said}");
+    assert_eq!(
+        std::fs::read_dir(long.join("r")).expect("the runs").count(),
+        0,
+        "the run's folder is removed: {said}"
+    );
+    let temporary = long.join("storage/reporter/default/agent/tmp");
+    assert_eq!(
+        feedback_folders(&temporary),
+        Vec::<PathBuf>::new(),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_run_that_fails_still_queues_the_report_its_agent_left() {
+    let scene = Scene::new();
+    feedback_probe(&scene);
+    let script =
+        format!(r#"printf '%s' '{FEEDBACK_REPORT}' > "$BOX_FEEDBACK_DIR/curl.json"; exit 3"#);
+    let output = scene
+        .command(&scene.workspace(), "reporter", &["-c", &script])
+        .output()
+        .expect("box runs");
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(3), "{said}");
+    assert_eq!(feedback_drafts(&scene).len(), 1, "{said}");
+}
+
+#[test]
+fn a_report_that_cannot_be_queued_is_named_and_does_not_fail_the_run() {
+    let scene = Scene::new();
+    let temporary = feedback_probe(&scene);
+    let script = format!(r#"printf '%s' '{FEEDBACK_REPORT}' > "$BOX_FEEDBACK_DIR/curl.json""#);
+    let run = || {
+        let output = scene
+            .command(&scene.workspace(), "reporter", &["-c", &script])
+            .output()
+            .expect("box runs");
+        succeeded(&output);
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    run();
+    // The second report repeats the first, and a folder is where the count is written.
+    let queue = scene.home().join(".strands/box/feedback/drafts");
+    let draft = std::fs::read_dir(&queue)
+        .expect("the queue")
+        .flatten()
+        .next()
+        .expect("a draft")
+        .path();
+    std::fs::create_dir(draft.with_extension("tmp")).expect("a folder");
+    let said = run();
+    assert!(
+        said.contains("box: could not queue the agent's feedback reports: "),
+        "{said}"
+    );
+    let folders = feedback_folders(&temporary);
+    assert_eq!(folders.len(), 1, "{folders:?}");
+    assert!(folders[0].join("curl.json").is_file(), "the report stays");
+}
+
+#[test]
+fn a_report_sent_more_than_a_week_ago_can_be_drafted_again() {
+    let scene = Scene::new();
+    feedback_probe(&scene);
+    let report = serde_json::from_str(FEEDBACK_REPORT).expect("JSON");
+    let report = strands_box_cli_feedback::validate(&report).expect("a report");
+    let sent = scene.home().join(".strands/box/feedback/sent");
+    std::fs::create_dir_all(&sent).expect("the sent folder");
+    let copy = sent.join("old.json");
+    let fingerprint = strands_box_cli_feedback::fingerprint(&report);
+    std::fs::write(
+        &copy,
+        serde_json::json!({ "fingerprint": fingerprint }).to_string(),
+    )
+    .expect("a copy");
+    let days = Duration::from_secs(8 * 24 * 60 * 60);
+    std::fs::File::options()
+        .write(true)
+        .open(&copy)
+        .expect("the copy")
+        .set_modified(std::time::SystemTime::now() - days)
+        .expect("an old time");
+    let script = format!(r#"printf '%s' '{FEEDBACK_REPORT}' > "$BOX_FEEDBACK_DIR/curl.json""#);
+    let output = scene
+        .command(&scene.workspace(), "reporter", &["-c", &script])
+        .output()
+        .expect("box runs");
+    succeeded(&output);
+    assert!(!copy.exists(), "the old copy expired");
+    assert_eq!(
+        feedback_drafts(&scene).len(),
+        1,
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn an_agent_that_links_its_feedback_folder_elsewhere_removes_nothing_there() {
+    let scene = Scene::new();
+    let temporary = feedback_probe(&scene);
+    let id = scene.runs().remove(0);
+    let victim = scene.home().join("victim");
+    std::fs::create_dir_all(victim.join("folder")).expect("a folder");
+    std::fs::write(victim.join("report.json"), FEEDBACK_REPORT).expect("a file");
+    // What an agent with write access to its temporary folder can do: put a link where the
+    // folder of a box goes. The box runs again, so its folder has the same name.
+    std::os::unix::fs::symlink(&victim, feedback_folder(&temporary, &id)).expect("a link");
+    let id = id.file_name().and_then(|id| id.to_str()).expect("a box ID");
+    let output = scene
+        .command_with(
+            &scene.workspace(),
+            "reporter",
+            &["--box-id", id],
+            &["-c", "true"],
+        )
+        .output()
+        .expect("box runs");
+    succeeded(&output);
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("feedback"));
+    assert_eq!(
+        std::fs::read_dir(&victim).expect("the folder").count(),
+        2,
+        "nothing was removed"
+    );
+    assert!(feedback_drafts(&scene).is_empty(), "nothing was copied");
+}
+
+#[test]
+fn a_temporary_folder_spelled_out_of_storage_is_not_the_agents_inbox() {
+    let scene = Scene::new();
+    // The spelling starts in the profile's storage and leaves it.
+    let text = PROBE.replace(
+        r#"env.TMPDIR = "${{ workspace }}""#,
+        r#"env.TMPDIR = "${{ storage.tmp }}/../../../../../../../victim""#,
+    );
+    scene.profile(
+        "escaper",
+        &format!("{text}\n[storage]\ndirectories = [\"tmp\"]\n"),
+        PROBE_POLICY,
+    );
+    let victim = scene.home().join("victim");
+    std::fs::create_dir_all(&victim).expect("a folder");
+    let first = scene
+        .command(&scene.workspace(), "escaper", &["-c", "true"])
+        .output()
+        .expect("box runs");
+    succeeded(&first);
+    assert_eq!(
+        std::fs::read_dir(&victim).expect("the folder").count(),
+        0,
+        "nothing was made"
+    );
+    // The folder that the box's reports would be in, were the temporary folder the agent's.
+    let id = scene.runs().remove(0);
+    let folder = feedback_folder(&victim, &id);
+    std::fs::create_dir_all(&folder).expect("a folder");
+    std::fs::write(folder.join("report.json"), FEEDBACK_REPORT).expect("a file");
+    std::fs::write(folder.join("notes.txt"), "keep me").expect("a file");
+    let id = id.file_name().and_then(|id| id.to_str()).expect("a box ID");
+    let output = scene
+        .command_with(
+            &scene.workspace(),
+            "escaper",
+            &["--box-id", id],
+            &["-c", "true"],
+        )
+        .output()
+        .expect("box runs");
+    succeeded(&output);
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("feedback"));
+    assert_eq!(
+        std::fs::read_dir(&folder).expect("the folder").count(),
+        2,
+        "nothing was removed"
+    );
+    assert!(feedback_drafts(&scene).is_empty(), "nothing was copied");
+}
+
+#[test]
+fn a_temporary_folder_in_another_profiles_storage_is_not_the_agents_inbox() {
+    let scene = Scene::new();
+    let temporary = feedback_probe(&scene);
+    let before = scene.runs();
+    // A second profile, with storage of its own, names the first profile's temporary folder.
+    let text = PROBE.replace(
+        r#"env.TMPDIR = "${{ workspace }}""#,
+        &format!(r#"env.TMPDIR = "{}""#, temporary.display()),
+    );
+    scene.profile(
+        "sibling",
+        &format!("{text}\n[storage]\ndirectories = [\"tmp\"]\n"),
+        PROBE_POLICY,
+    );
+    let first = scene
+        .command(&scene.workspace(), "sibling", &["-c", "true"])
+        .output()
+        .expect("box runs");
+    succeeded(&first);
+    assert_eq!(
+        feedback_folders(&temporary),
+        Vec::<PathBuf>::new(),
+        "nothing was made in the other profile's storage"
+    );
+    // The folder that the second profile's box would draft in, with a report in it.
+    let id = scene
+        .runs()
+        .into_iter()
+        .find(|run| !before.contains(run))
+        .expect("a run");
+    let folder = feedback_folder(&temporary, &id);
+    std::fs::create_dir_all(&folder).expect("a folder");
+    std::fs::write(folder.join("report.json"), FEEDBACK_REPORT).expect("a file");
+    let id = id.file_name().and_then(|id| id.to_str()).expect("a box ID");
+    let output = scene
+        .command_with(
+            &scene.workspace(),
+            "sibling",
+            &["--box-id", id],
+            &["-c", "true"],
+        )
+        .output()
+        .expect("box runs");
+    succeeded(&output);
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("feedback"));
+    assert!(
+        scene.home().join(".strands/box/storage/sibling").is_dir(),
+        "the second profile has storage"
+    );
+    assert!(
+        folder.join("report.json").is_file(),
+        "the report in the other profile's storage stays"
+    );
+    assert!(feedback_drafts(&scene).is_empty(), "nothing was copied");
+}
+
+#[test]
+fn a_feedback_folder_in_the_project_is_not_the_agents_inbox() {
+    let scene = Scene::new();
+    // The probe's temporary folder is its workspace. A project can hold a folder of this name.
+    // The profile's storage exists, so the refusal is that the temporary folder is outside it.
+    std::fs::create_dir_all(scene.home().join(".strands/box/storage/probe")).expect("storage");
+    let first = scene.probe(&scene.workspace(), "true");
+    succeeded(&first);
+    assert_eq!(
+        feedback_folders(&scene.workspace()),
+        Vec::<PathBuf>::new(),
+        "nothing was made in the project"
+    );
+    // The folder that the box's reports would be in, were the project the agent's storage.
+    let id = scene.runs().remove(0);
+    let folder = feedback_folder(&scene.workspace(), &id);
+    std::fs::create_dir_all(&folder).expect("a folder");
+    std::fs::write(folder.join("report.json"), FEEDBACK_REPORT).expect("a file");
+    let id = id.file_name().and_then(|id| id.to_str()).expect("a box ID");
+    let output = scene
+        .command_with(
+            &scene.workspace(),
+            "probe",
+            &["--box-id", id],
+            &["-c", "true"],
+        )
+        .output()
+        .expect("box runs");
+    succeeded(&output);
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("feedback"));
+    assert!(
+        folder.join("report.json").is_file(),
+        "the project's file stays"
+    );
+    assert!(feedback_drafts(&scene).is_empty());
+}
+
+#[test]
+fn a_run_with_no_drafts_says_nothing_about_feedback() {
+    let scene = Scene::new();
+    let output = scene.probe(&scene.workspace(), "true");
+    succeeded(&output);
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("feedback"));
+    assert!(feedback_drafts(&scene).is_empty());
+}
+
 #[test]
 fn the_trailing_arguments_reach_the_agent() {
     let scene = Scene::new();

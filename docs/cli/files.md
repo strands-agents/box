@@ -162,6 +162,17 @@ holds each release that [the installer](install.md#what-the-installer-adds) put 
 [Upgrade or choose a version](install.md#upgrade-or-choose-a-version) says which old releases you
 can delete.
 
+`feedback/` holds the reports your agent drafted about trouble with Box. `drafts/` has the ones
+you have not yet sent or discarded, `sent/` has a copy of each report you sent, and `id` holds the
+random ID that your reports carry, which is not the telemetry ID. Each draft records the profile,
+the project folder, and the box ID of the run it came from, and `box` never sends them. `box` deletes a draft 7 days
+after it queued it, last counted a repeat on it, or last saved your edit to it. It deletes the copy
+of a sent report 7 days after you sent it, and the same problem can then be drafted again. The
+agent writes a report in its run's folder, `box-feedback-<box ID>` in its own temporary folder.
+`box run` makes that folder when the run starts, and moves the reports here and removes the
+folder when the run ends, so the agent can't change a report once it is queued. [`box feedback`](cli.md#box-feedback) reads
+and removes them.
+
 ## Deleting files
 
 - **A run folder** is safe to delete once the run has finished. After that, its box ID no longer
@@ -203,6 +214,7 @@ run `box telemetry off` on the new computer too.
 | Remove the runs of a profile, or every run | [`box profile clean`](cli.md#box-profile-clean) |
 | Start a profile's agent fresh, without its settings and sessions | [`box profile reset`](cli.md#box-profile-reset) |
 | Delete a profile, with its runs and storage | [`box profile delete`](cli.md#box-profile-delete) |
+| Review and send the reports your agent drafted | [`box feedback`](cli.md#box-feedback) |
 | Turn usage telemetry on or off | [`box telemetry`](cli.md#box-telemetry) |
 
 [The command reference](cli.md) has every command and flag.
@@ -234,6 +246,10 @@ The whole of `~/.strands/box`, with one of each item:
 |       `-- policy.dw
 |-- external/
 |   `-- acme/                       a collection, cloned from a team's repository
+|-- feedback/
+|   |-- id                          the random ID your reports carry
+|   |-- drafts/                     reports your agent drafted, waiting for you
+|   `-- sent/                       a copy of each report you sent
 |-- storage/
 |   `-- claude/
 |       `-- default/                what the claude profile keeps between runs
