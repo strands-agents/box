@@ -533,3 +533,65 @@ fn a_reply_to_a_handshake_with_no_body_framing_is_refused() {
     let head = session.handshake("");
     assert!(head.starts_with("HTTP/1.1 502"), "{head}");
 }
+
+/// Send a `Content-Length` body over the session's 16-byte limit, with `extra` header lines, and
+/// return the gateway's whole reply.
+fn send_over_limit(session: &mut Session, request_line: &str, extra: &str) -> String {
+    let port = session.upstream.port();
+    session.client.send_raw(
+        format!(
+            "{request_line}\r\nHost: {HOST}:{port}\r\n{extra}Content-Length: 64\r\n\r\n{}",
+            "x".repeat(64)
+        )
+        .as_bytes(),
+    );
+    session.client.read_response()
+}
+
+/// A body over the read limit to an MCP server keeps the limit, because the gateway classifies the
+/// whole frame before it forwards it.
+#[test]
+fn an_upload_over_the_read_limit_to_an_mcp_server_is_refused() {
+    let deadline = MitmConfig::default().upstream_read_deadline;
+    let mut session = Session::open(false, 16, Route::Mcp, deadline, echo(Arc::default()));
+    let reply = send_over_limit(&mut session, "POST /mcp HTTP/1.1", "");
+    assert!(reply.starts_with("HTTP/1.1 400"), "{reply}");
+    assert!(
+        reply.contains("request body length 64 exceeds limit 16 for an MCP server"),
+        "{reply}"
+    );
+    assert_eq!(session.upstream.request_count(), 0);
+}
+
+/// A body over the read limit to a re-routed destination keeps the limit, because a backend `auth`
+/// may sign the whole body.
+#[test]
+fn an_upload_over_the_read_limit_to_a_re_routed_destination_is_refused() {
+    let deadline = MitmConfig::default().upstream_read_deadline;
+    let mut session = Session::open(false, 16, Route::Backend, deadline, echo(Arc::default()));
+    let reply = send_over_limit(&mut session, "POST /upload HTTP/1.1", "");
+    assert!(reply.starts_with("HTTP/1.1 400"), "{reply}");
+    assert!(
+        reply.contains("request body length 64 exceeds limit 16 for a re-routed destination"),
+        "{reply}"
+    );
+    assert_eq!(session.upstream.request_count(), 0);
+}
+
+/// A WebSocket handshake that declares a body over the read limit is refused as malformed, so its
+/// body never streams.
+#[test]
+fn a_websocket_handshake_with_a_body_over_the_read_limit_is_refused() {
+    let mut session = Session::start(false, 16, echo(Arc::default()));
+    let reply = send_over_limit(
+        &mut session,
+        "GET /v1/realtime HTTP/1.1",
+        &format!(
+            "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: {KEY}\r\n"
+        ),
+    );
+    assert!(reply.starts_with("HTTP/1.1 400"), "{reply}");
+    assert!(reply.contains("malformed WebSocket handshake"), "{reply}");
+    assert_eq!(session.upstream.request_count(), 0);
+}

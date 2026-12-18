@@ -525,9 +525,19 @@ A request the gateway refuses while the box runs gets an HTTP 403 with the heade
 | `response blocked by egress control` | The server sent a compressed response to a credentialed request. |
 
 A request inside a `CONNECT` that the gateway can't read gets an HTTP 400 with the same header. The
-body says why, such as `intercept error: request body length exceeds limit 16777216` for a body
-over the request limit, or `intercept error: malformed Connection header`. Nothing reaches the
-server.
+body says why, such as `intercept error: malformed Connection header`. Nothing reaches the server.
+
+A request body over 16 MiB (16777216 bytes) reaches the server only when it declares its
+`Content-Length`, and only to a destination that has no credential route, is not an MCP server,
+and is not re-routed to a backend. The gateway forwards such a body as the workload sends it, and
+`http:request` judges the declared length as `body_bytes`. Any other body over the limit reaches no
+server, and gets a 400 unless an earlier refusal applies: a plain `http://` request to a
+credential route gets the 403 `credential not permitted on a plaintext request` first. A body with a
+`Content-Length` to one of those destinations reads, for example,
+`request body length 20000000 exceeds limit 16777216 for a destination with a credential, which may
+sign the body`. A chunked body over the limit reads
+`intercept error: request body length exceeds limit 16777216` inside a `CONNECT`, and gets a 400 with
+no body on a plain `http://` request.
 
 A request with no proxy credentials, or with other credentials, gets an HTTP 407 with the header
 `Proxy-Authenticate: Basic realm="strands-box"`. Nothing reaches the server. The decision log
@@ -550,7 +560,7 @@ A request the gateway doesn't refuse but can't complete gets an HTTP 502 with th
 |---|---|
 | `io error: upstream TLS handshake: <reason>` | The server's certificate chains to no root the gateway trusts, or the TLS handshake failed. See [networks that re-sign TLS](#networks-that-re-sign-tls). |
 | `io error: upstream exchange: <reason>` | The server closed the connection before it replied. |
-| `io error: upstream deadline passed` | The server didn't reply within the upstream deadline. |
+| `io error: upstream deadline passed` | The request wasn't sent, or the server didn't reply, within the upstream deadline. A large upload shares the deadline with the reply. |
 | `effect interceptor unavailable` | The box's policy check failed. |
 
 Except for `effect interceptor unavailable`, policy permitted the request, so it may have reached
@@ -580,9 +590,10 @@ message. The handshake can be refused:
 The gateway ends both connections, with no Close frame, when no byte moves for 300 seconds.
 
 Responses arrive progressively, including on credentialed routes. Credential redaction retains a
-short tail until more bytes arrive or the response completes cleanly. Requests and HTTP MCP
-`tools/list` responses retain the default 16 MiB cap. The gateway's 300-second upstream deadline
-covers complete response receipt; expiry or a later transfer error closes an unfinished response.
+short tail until more bytes arrive or the response completes cleanly. HTTP MCP `tools/list`
+responses, and request bodies that cannot stream, retain the default 16 MiB cap. The gateway's
+300-second upstream deadline covers sending the request, including a streamed body, and complete
+response receipt; expiry or a later transfer error closes an unfinished response.
 
 While the workload runs, Ctrl-C sends it an interrupt. After the workload stops,
 `strands-box run` restores the terminal before waiting for cleanup. While Box waits for

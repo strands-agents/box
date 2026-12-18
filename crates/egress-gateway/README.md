@@ -275,7 +275,9 @@ Responses stream through bounded buffers, including credentialed responses and o
 results. Credential controls scrub headers before release and body chunks before delivery, including
 matches across chunk boundaries. A nonempty encoded response to a credentialed request is refused.
 `ResponseLimits::max_body_bytes` bounds collected requests and HTTP MCP `tools/list` responses;
-its default remains 16 MiB. Catalog pages retain the existing capture and schema-staging order.
+its default remains 16 MiB. A request body over it with a `Content-Length` streams to the upstream
+instead of being collected, unless a credential route, a backend, or an MCP server needs the whole
+body; a chunked body over it is refused. Catalog pages retain the existing capture and schema-staging order.
 
 The request outcome is recorded when the upstream response completes, fails, or reaches its deadline.
 After a workload disconnect or a response refusal, the connection discards the remaining upstream
