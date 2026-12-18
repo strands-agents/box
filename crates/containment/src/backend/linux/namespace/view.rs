@@ -331,8 +331,11 @@ impl MountView {
             .collect();
         let mut dependency_sources = BTreeMap::new();
         let mut missing = MissingReads::default();
+        let mut walked_images = BTreeSet::new();
         for executable in exec_files {
-            for mut dependency in collect_elf_dependencies(&executable, config, &mut missing)? {
+            for mut dependency in
+                collect_elf_dependencies(&executable, config, &mut missing, &mut walked_images)?
+            {
                 dependency.path = in_view(&dependency.path);
                 if covering
                     .iter()
@@ -1815,16 +1818,25 @@ fn elf_dependencies(
     config: &ContainmentConfig,
 ) -> Result<Vec<Dependency>, ContainmentError> {
     let mut missing = MissingReads::default();
-    let dependencies = collect_elf_dependencies(executable, config, &mut missing)?;
+    let dependencies =
+        collect_elf_dependencies(executable, config, &mut missing, &mut BTreeSet::new())?;
     missing.require_complete(MECHANISM)?;
     Ok(dependencies)
 }
 
+/// An executable whose closure a plan has walked: its opened device and inode, the directory
+/// `$ORIGIN` names, and whether the workload can write it.
+type WalkedImage = (u64, u64, Option<PathBuf>, bool);
+
+/// The closure of `executable`, or none when `walked_images` already holds the same image.
 fn collect_elf_dependencies(
     executable: &Path,
     config: &ContainmentConfig,
     missing: &mut MissingReads,
+    walked_images: &mut BTreeSet<WalkedImage>,
 ) -> Result<Vec<Dependency>, ContainmentError> {
+    use std::os::unix::fs::MetadataExt as _;
+
     let mut dependencies: Vec<Dependency> = Vec::new();
     let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
     let mut walked = BTreeSet::new();
@@ -1836,6 +1848,22 @@ fn collect_elf_dependencies(
         ))
     })?;
     let file = Rc::new(open_dependency(&resolved)?);
+    // Hard links of one image in one directory, such as the interpreter aliases, share a closure.
+    let opened = file.metadata().map_err(|error| {
+        refusal(format!(
+            "dependency '{}' cannot be granted: {error}",
+            executable.display()
+        ))
+    })?;
+    let walked_image = (
+        opened.dev(),
+        opened.ino(),
+        executable.parent().map(Path::to_path_buf),
+        restricted,
+    );
+    if walked_images.contains(&walked_image) {
+        return Ok(dependencies);
+    }
     let mut pending =
         std::collections::VecDeque::from([(executable.to_path_buf(), file, None, restricted)]);
     while let Some((image, file, inherited_rpath, restricted)) = pending.pop_front() {
@@ -1911,6 +1939,10 @@ fn collect_elf_dependencies(
                 });
             }
         }
+    }
+    // Only a walk with no missing read counts, so the refusal names every link of such an image.
+    if missing.is_empty() {
+        walked_images.insert(walked_image);
     }
     Ok(dependencies)
 }
@@ -5367,6 +5399,46 @@ mod tests {
             !entries.iter().any(|entry| entry.target == root.join("lib")),
             "the library directory itself is not bound: {entries:#?}"
         );
+    }
+
+    /// **Hard links of one image in two directories each bring their own `$ORIGIN` libraries**,
+    /// so a plan walks an image once per directory, not once per inode.
+    #[test]
+    fn hard_links_in_two_directories_each_pull_their_own_origin_libraries() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let root = directory.path().canonicalize().expect("canonical");
+        let first = planted_image(
+            &root,
+            "first/app",
+            &synthetic_elf(None, &["libapp.so"], Some("$ORIGIN/lib")),
+        );
+        std::fs::create_dir(root.join("second")).expect("the second directory");
+        let second = root.join("second/app");
+        std::fs::hard_link(&first, &second).expect("a hard link");
+        let libraries = ["first", "second"].map(|parent| {
+            planted_image(
+                &root,
+                &format!("{parent}/lib/libapp.so"),
+                &synthetic_elf(None, &[], None),
+            )
+        });
+        let config = ContainmentConfig::new()
+            .allow(&first, Operation::Exec, Scope::File)
+            .expect("execute grant")
+            .allow(&second, Operation::Exec, Scope::File)
+            .expect("execute grant");
+
+        let entries = planned(&config);
+
+        for library in &libraries {
+            assert!(
+                entries
+                    .iter()
+                    .any(|entry| entry.target == *library && entry.origin == MountOrigin::Library),
+                "{} must be planned: {entries:#?}",
+                library.display()
+            );
+        }
     }
 
     #[cfg(target_env = "gnu")]
