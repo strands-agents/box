@@ -11,6 +11,7 @@
 
 use std::ffi::CString;
 use std::fs::File;
+use std::io::PipeReader;
 use std::num::NonZeroU64;
 use std::os::fd::{FromRawFd as _, OwnedFd};
 use std::path::{Path, PathBuf};
@@ -41,7 +42,7 @@ struct Join {
     cap: Option<(CString, CString)>,
     /// A pipe that holds one byte for each start Box refused because the leaf was over its
     /// process cap: the reader end, then the writer end.
-    refused: (OwnedFd, OwnedFd),
+    refused: (PipeReader, OwnedFd),
 }
 
 /// Why this host cannot enforce the box's resource limits.
@@ -367,12 +368,12 @@ impl WorkloadCgroup {
                 Ok::<_, Unenforceable>((file("pids.current")?, file("pids.max")?))
             })
             .transpose()?;
-        let refused = refusal_pipe()
+        let (reader, writer) = refusal_pipe()
             .map_err(|source| Unenforceable::io("creating", Path::new("pipe"), source))?;
         Ok(Join {
             procs,
             cap,
-            refused,
+            refused: (PipeReader::from(reader), writer),
         })
     }
 
@@ -572,7 +573,7 @@ impl WorkloadCgroup {
 
     /// How many starts Box refused because the leaf was over its process cap.
     fn refused_starts(&self) -> u64 {
-        use std::os::fd::AsRawFd as _;
+        use std::io::Read as _;
 
         let Some(join) = JOIN
             .lock()
@@ -584,18 +585,10 @@ impl WorkloadCgroup {
         let mut count = 0u64;
         let mut buffer = [0u8; 512];
         loop {
-            // SAFETY: `read` writes at most `buffer.len()` bytes into the buffer; the reader end
-            // is non-blocking, so an empty pipe returns at once.
-            let read = unsafe {
-                libc::read(
-                    join.refused.0.as_raw_fd(),
-                    buffer.as_mut_ptr().cast(),
-                    buffer.len(),
-                )
-            };
-            match u64::try_from(read) {
+            // The reader end is non-blocking, so an empty pipe returns an error at once.
+            match (&join.refused.0).read(&mut buffer) {
                 Ok(0) | Err(_) => return count,
-                Ok(read) => count += read,
+                Ok(read) => count += read as u64,
             }
         }
     }
@@ -681,34 +674,17 @@ pub(crate) fn join_in_child(command: &mut tokio::process::Command) {
     }
 }
 
-/// A pipe whose ends close on `exec` and never block, made atomically where the platform allows,
-/// so no other thread's spawn inherits an end: the reader end, then the writer end.
+/// A pipe whose ends close on `exec` and never block, made atomically so no other thread's spawn
+/// inherits an end: the reader end, then the writer end.
 fn refusal_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
     let mut ends = [0; 2];
-    #[cfg(target_os = "linux")]
     // SAFETY: pipe2 writes two descriptors into the two-element array it receives.
     let made = unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) };
-    #[cfg(not(target_os = "linux"))]
-    // SAFETY: pipe writes two descriptors into the two-element array it receives. Off Linux no
-    // box cgroup is ever created, so this path only keeps the module building.
-    let made = unsafe { libc::pipe(ends.as_mut_ptr()) };
     if made == -1 {
         return Err(std::io::Error::last_os_error());
     }
     // SAFETY: the pipe call returned two new descriptors that nothing else owns.
     let ends = unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) };
-    #[cfg(not(target_os = "linux"))]
-    for end in [&ends.0, &ends.1] {
-        use std::os::fd::AsRawFd as _;
-        // SAFETY: fcntl takes no pointer; each descriptor is one this function just opened.
-        let set = unsafe {
-            libc::fcntl(end.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) != -1
-                && libc::fcntl(end.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) != -1
-        };
-        if !set {
-            return Err(std::io::Error::last_os_error());
-        }
-    }
     Ok(ends)
 }
 
