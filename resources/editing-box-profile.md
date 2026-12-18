@@ -701,7 +701,8 @@ A filesystem entry is a path. So are copy sources, the program in a command, and
 Existing filesystem paths are resolved through links. A path through a link in the project,
 run storage, `~/.strands/box`, or a folder that a `write` entry names fails because the workload
 can change it; name the real path. A missing required path can resolve but
-Box Core refuses it when the run starts. Use an entry table for a path that is optional or
+Box Core refuses it when the run starts, unless the entry has `missing`, which stops `box run` first
+with its text. Use an entry table for a path that is optional or
 conditional:
 
 ```toml
@@ -711,8 +712,9 @@ read_file = [
 ]
 ```
 
-The only entry keys are required `path`, optional `optional` (default `false`), and `when`.
-An optional missing path or broken link is dropped.
+The only entry keys are required `path`, optional `optional` (default `false`), `missing`, and `when`.
+An optional missing path or broken link is dropped. `missing` is text that a refusal of a missing path
+adds after naming it, such as how to create it, and an entry cannot have both `missing` and `optional`.
 A `read_file` or `write_file` entry for an existing file inside a folder that the same table's
 `read` or `write` names is dropped too, unless the file is a link that points outside that
 folder. The folder entry covers the file, and a `deny` entry still refuses it.

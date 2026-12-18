@@ -1,9 +1,82 @@
 use crate::support::*;
 
+/// Where the pack looks for Kiro CLI's runtime by default: on Linux, the folder where Kiro CLI
+/// unpacks it on the host, and on macOS, a folder the operator fills.
+fn runtime(host: &FakeHost) -> std::path::PathBuf {
+    host.home().join(if cfg!(target_os = "linux") {
+        ".local/share/kiro-cli/runtime"
+    } else {
+        ".kiro-runtime"
+    })
+}
+
+/// The step the missing-runtime message names: on Linux, one start of Kiro CLI on the host, and on
+/// macOS, a sign-in and a run that fills the folder.
+fn fill_steps() -> &'static [&'static str] {
+    if cfg!(target_os = "linux") {
+        &["Run `kiro-cli` once on your machine"]
+    } else {
+        &[
+            "`kiro-cli login`",
+            "`kiro-cli --v3 chat --list-sessions`",
+            "KIRO_RUNTIME_DIR",
+        ]
+    }
+}
+
+/// A fake host whose Kiro CLI runtime folder is filled, as the pack requires before a run, in both
+/// of the pack's places, so a test that runs as another OS finds it too.
+fn kiro_host() -> FakeHost {
+    let host = FakeHost::new();
+    for folder in [".local/share/kiro-cli/runtime", ".kiro-runtime"] {
+        std::fs::create_dir_all(host.home().join(folder)).expect("a runtime folder");
+    }
+    host
+}
+
+/// **A missing runtime folder stops the run with how to fill it**, instead of Box Core's bare
+/// refusal of the grant: without it, sign-in in the box cannot start, and Kiro CLI fills the
+/// folder only after a sign-in on the host, so the message names both steps.
+#[test]
+fn a_kiro_run_without_its_runtime_folder_says_how_to_fill_it() {
+    let host = FakeHost::new();
+    let refusal = format!("{:?}", kiro(&host).generate().expect_err("a refusal"));
+    let folder = format!("{}, which is not there", runtime(&host).display());
+    for part in std::iter::once(folder.as_str()).chain(fill_steps().iter().copied()) {
+        assert!(refusal.contains(part), "{part}: {refusal}");
+    }
+}
+
+/// **`box profile create` saves a Kiro profile before the runtime folder is filled and lists the
+/// fill as a step before running**: a new user signs in on the host only after setup, so refusing
+/// the profile would stop setup at its first step.
+#[test]
+fn a_kiro_profile_is_saved_without_its_runtime_folder_and_lists_how_to_fill_it() {
+    let host = FakeHost::new();
+    let created = host
+        .profile()
+        .with("kiro")
+        .create()
+        .expect("a profile before the runtime folder is filled");
+    let summary = created.guided_summary(false);
+    let (_, steps) = summary
+        .split_once("BEFORE RUNNING\n")
+        .unwrap_or_else(|| panic!("the steps before running: {summary}"));
+    let steps = steps.split_whitespace().collect::<Vec<_>>().join(" ");
+    for part in std::iter::once("which is not there").chain(fill_steps().iter().copied()) {
+        assert!(steps.contains(part), "{part}: {steps}");
+    }
+    let plain = created.summary(false);
+    assert!(
+        !plain.contains("Kiro CLI is not on this host") && plain.contains("which is not there"),
+        "the plain summary names a step, not a missing program: {plain}"
+    );
+}
+
 #[test]
 fn a_kiro_run_brings_in_the_model_but_not_the_engine_and_turns_off_updates_and_the_trust_all_question()
  {
-    let host = FakeHost::new();
+    let host = kiro_host();
     host.profile()
         .with("kiro")
         .create()
@@ -33,13 +106,22 @@ fn a_kiro_run_brings_in_the_model_but_not_the_engine_and_turns_off_updates_and_t
         serde_json::from_str(&std::fs::read_to_string(copy).expect("read")).expect("JSON");
     assert_eq!(
         copied,
-        serde_json::json!({
+        as_the_box_writes_it(serde_json::json!({
             "chat.defaultModel": "auto",
             "chat.enableContextUsageIndicator": true,
             "app.disableAutoupdates": true,
             "chat.disableTrustAllConfirmation": true,
-        })
+        }))
     );
+}
+
+/// A Kiro `cli.json` as a box writes it: on Linux, with Kiro's root warning off, because the box
+/// makes the agent user 0 inside it.
+fn as_the_box_writes_it(mut settings: serde_json::Value) -> serde_json::Value {
+    if cfg!(target_os = "linux") {
+        settings["app.warnOnElevatedPrivileges"] = serde_json::Value::Bool(false);
+    }
+    settings
 }
 
 /// Writes a host agent whose file names a hook and an MCP server, and a `cli.json` that names it
@@ -76,7 +158,7 @@ fn kiro_agent_storage(host: &FakeHost) -> std::path::PathBuf {
 
 #[test]
 fn a_kiro_run_leaves_the_hosts_agents_and_default_agent_out_unless_import_agents_is_on() {
-    let host = FakeHost::new();
+    let host = kiro_host();
     host.profile()
         .with("kiro")
         .create()
@@ -96,7 +178,7 @@ fn a_kiro_run_leaves_the_hosts_agents_and_default_agent_out_unless_import_agents
 
 #[test]
 fn a_kiro_run_with_import_agents_copies_each_agent_whole_and_keeps_the_default_agent() {
-    let host = FakeHost::new();
+    let host = kiro_host();
     host.profile()
         .with("kiro")
         .option("kiro.import-agents", "true")
@@ -123,18 +205,18 @@ fn a_kiro_run_with_import_agents_copies_each_agent_whole_and_keeps_the_default_a
     .expect("JSON");
     assert_eq!(
         settings,
-        serde_json::json!({
+        as_the_box_writes_it(serde_json::json!({
             "chat.defaultModel": "auto",
             "chat.defaultAgent": "team-agent",
             "app.disableAutoupdates": true,
             "chat.disableTrustAllConfirmation": true,
-        })
+        }))
     );
 }
 
 #[test]
 fn a_kiro_run_puts_the_box_guidance_beside_the_hosts_steering() {
-    let host = FakeHost::new();
+    let host = kiro_host();
     host.profile()
         .with("kiro")
         .create()
@@ -174,7 +256,7 @@ fn a_kiro_run_puts_the_box_guidance_beside_the_hosts_steering() {
 
 /// A host with one installed legacy power, `probe-power`, that names an MCP server.
 fn host_with_a_power() -> FakeHost {
-    let host = FakeHost::new();
+    let host = kiro_host();
     let powers = host.home().join(".kiro/powers");
     let power = powers.join("installed/probe-power");
     std::fs::create_dir_all(power.join("steering")).expect("a folder");
@@ -288,12 +370,56 @@ fn kiro(host: &FakeHost) -> Trial {
     host.trial().with("kiro").option("kiro.sign-in", "api-key")
 }
 
+/// **The runtime folder follows the run's OS**: on Linux it is the folder where Kiro CLI unpacks
+/// its runtime on the host, so a user who has started Kiro CLI there needs no step of their own,
+/// and on macOS it stays `~/.kiro-runtime`, so a Mac that filled that folder keeps working.
+#[test]
+fn a_kiro_box_reads_kiro_clis_own_runtime_on_linux_and_kiro_runtime_on_macos() {
+    let host = FakeHost::new();
+    for (os, folder) in [
+        ("linux", ".local/share/kiro-cli/runtime"),
+        ("macos", ".kiro-runtime"),
+    ] {
+        let runtime = host.home().join(folder);
+        std::fs::create_dir_all(&runtime).expect("a runtime folder");
+        let generated = kiro(&host).os(os).generate().expect("a configuration");
+        let file: toml::Value = toml::from_str(generated.box_toml()).expect("TOML");
+        assert_eq!(
+            file["agent"]["env"]["KIRO_RUNTIME_DIR"].as_str(),
+            Some(runtime.display().to_string().as_str()),
+            "{os}"
+        );
+        std::fs::remove_dir_all(&runtime).expect("remove the folder");
+    }
+}
+
+/// **The sign-in beside Kiro CLI's runtime is denied, even when the runtime folder holds it**: a
+/// user who sets `kiro.runtime` to Kiro CLI's whole data folder grants the box that folder, and the
+/// deny keeps the host's sign-in out of it.
+#[test]
+fn a_kiro_runtime_set_to_kiro_clis_data_folder_still_cannot_read_the_sign_in() {
+    let host = FakeHost::new();
+    let data = host.home().join(".local/share/kiro-cli");
+    std::fs::create_dir_all(data.join("runtime")).expect("a runtime folder");
+    std::fs::write(data.join("data.sqlite3"), "sign-in").expect("a sign-in");
+    let generated = kiro(&host)
+        .os("linux")
+        .option("kiro.runtime", data.display().to_string())
+        .generate()
+        .expect("a configuration");
+    let file: toml::Value = toml::from_str(generated.box_toml()).expect("TOML");
+    let deny = string_list(file["agent"]["filesystem"].get("deny"));
+    let sign_in = data.join("data.sqlite3").display().to_string();
+    assert!(deny.contains(&sign_in), "deny: {deny:?}");
+}
+
 #[test]
 fn a_kiro_box_runs_its_runtime_from_a_host_folder_it_cannot_write() {
-    let host = FakeHost::new();
+    let host = kiro_host();
     let shared = host.home().join("kiro-runtime");
+    std::fs::create_dir_all(&shared).expect("a runtime folder");
     for (trial, runtime) in [
-        (kiro(&host), host.home().join(".kiro-runtime")),
+        (kiro(&host), runtime(&host)),
         (
             kiro(&host).variable("KIRO_RUNTIME_DIR", shared.display().to_string()),
             shared.clone(),
@@ -315,6 +441,17 @@ fn a_kiro_box_runs_its_runtime_from_a_host_folder_it_cannot_write() {
                 string_list(filesystem.get(list)).contains(&runtime),
                 "{list}: {filesystem:?}"
             );
+        }
+        // Only the runtime: Kiro CLI keeps its sign-in in the data folder that holds it, and the
+        // pack refuses the sign-in itself, even to a runtime folder that holds it.
+        let data = host.home().join(".local/share/kiro-cli");
+        for list in ["read", "exec", "write"] {
+            for path in string_list(filesystem.get(list)) {
+                assert!(
+                    !data.starts_with(&path) && !path.ends_with("data.sqlite3"),
+                    "{list} grants {path}, which holds Kiro CLI's sign-in"
+                );
+            }
         }
         let tmp = generated.storage().join("agent/tmp").display().to_string();
         assert_eq!(agent["env"]["TMPDIR"].as_str(), Some(tmp.as_str()));
@@ -348,7 +485,7 @@ fn a_kiro_box_runs_its_runtime_from_a_host_folder_it_cannot_write() {
 
 #[test]
 fn a_kiro_box_reads_the_system_library_folders_on_linux_only() {
-    let host = FakeHost::new();
+    let host = kiro_host();
     let folders = ["/lib", "/usr/lib", "/lib64", "/usr/lib64"];
     for os in ["linux", "macos"] {
         let generated = kiro(&host).os(os).generate().expect("a configuration");
@@ -371,7 +508,7 @@ fn a_kiro_box_reads_the_system_library_folders_on_linux_only() {
 
 #[test]
 fn a_kiro_box_names_its_profile_for_the_guidance() {
-    let host = FakeHost::new();
+    let host = kiro_host();
     let generated = kiro(&host).generate().expect("a configuration");
     let file: toml::Value = toml::from_str(generated.box_toml()).expect("TOML");
     let profile = profiles_root(&host.home().join(".strands/box")).join("kiro");
@@ -383,7 +520,7 @@ fn a_kiro_box_names_its_profile_for_the_guidance() {
 
 #[test]
 fn kiro_starts_on_v3_and_skip_permissions_starts_its_chat_with_trust_all_tools() {
-    let host = FakeHost::new();
+    let host = kiro_host();
     let binary = host
         .home()
         .join(".local/bin/kiro-cli")
@@ -427,7 +564,7 @@ fn kiro_starts_on_v3_and_skip_permissions_starts_its_chat_with_trust_all_tools()
 
 #[test]
 fn a_kiro_login_profile_opens_the_login_hosts_with_no_credential_and_an_api_key_one_does_not() {
-    let host = FakeHost::new();
+    let host = kiro_host();
     let generated = host
         .trial()
         .with("kiro")
@@ -458,7 +595,7 @@ fn a_kiro_login_profile_opens_the_login_hosts_with_no_credential_and_an_api_key_
 
 #[test]
 fn the_next_steps_of_a_kiro_profile_name_its_key_for_both_hosts() {
-    let host = FakeHost::new();
+    let host = kiro_host();
     let steps = host
         .profile()
         .with("kiro")
@@ -512,7 +649,7 @@ fn kiro_profile(host: &FakeHost, import_memory: Option<&str>) {
 #[test]
 fn a_kiro_run_leaves_the_hosts_memory_out_unless_import_memory_is_on() {
     for import_memory in [None, Some("false")] {
-        let host = FakeHost::new();
+        let host = kiro_host();
         kiro_profile(&host, import_memory);
         write_host_memory(&host);
         host.launcher()
@@ -531,7 +668,7 @@ fn a_kiro_run_leaves_the_hosts_memory_out_unless_import_memory_is_on() {
 
 #[test]
 fn a_kiro_run_with_import_memory_copies_the_memory_once_and_writes_nothing_back() {
-    let host = FakeHost::new();
+    let host = kiro_host();
     kiro_profile(&host, Some("true"));
     write_host_memory(&host);
     host.launcher()
@@ -578,7 +715,7 @@ fn a_kiro_run_with_import_memory_copies_the_memory_once_and_writes_nothing_back(
 
 #[test]
 fn mcp_import_declares_the_hosts_kiro_servers_and_keeps_their_keys_out_of_the_boxs_mcp_json() {
-    let host = FakeHost::new();
+    let host = kiro_host();
     brew_program(&host, "mcp-local");
     let source = host.home().join(".kiro/settings/mcp.json");
     std::fs::create_dir_all(source.parent().expect("a parent")).expect("a folder");

@@ -1183,6 +1183,65 @@ fn an_optional_entry_through_a_broken_link_is_dropped() {
     assert!(files[0].ends_with("present.json"), "{files:?}");
 }
 
+/// **An entry with `missing` reports a path that is not there as a host absence with that text**,
+/// so a pack can say how to make the folder, `box profile create` still saves the profile, and the
+/// path is granted as usual once the folder exists.
+#[test]
+fn an_entry_with_missing_names_the_absent_path_and_the_packs_reason() {
+    let scene = Scene::new();
+    let dir = tempfile::tempdir().expect("a folder");
+    let runtime = dir.path().join("runtime");
+    let text = format!(
+        "[agent]\ncommand = [\"/bin/x\"]\n[agent.filesystem]\nread = [\n\
+         {{ path = {runtime:?}, missing = \"Fill it with `x setup` first.\" }},\n]",
+        runtime = runtime.display().to_string(),
+    );
+    let error = scene
+        .compile(&profile(&text), None)
+        .expect_err("a missing folder");
+    let Error::NotOnHost { reason, .. } = &error else {
+        panic!("a host absence, which `box profile create` keeps, not {error:?}");
+    };
+    assert!(
+        reason.contains(&format!("names {}, which is not there", runtime.display())),
+        "{reason}"
+    );
+    assert!(
+        reason.ends_with("Fill it with `x setup` first."),
+        "{reason}"
+    );
+    std::fs::create_dir(&runtime).expect("the folder");
+    let resolved = scene.resolve(&profile(&text)).expect("a resolve");
+    let read = &resolved.agent.filesystem.read;
+    assert!(
+        read.iter().any(|path| path.ends_with("runtime")),
+        "{read:?}"
+    );
+}
+
+/// **`missing` is refused with `optional` or a `*` path**: an optional entry is dropped when
+/// absent, so its text could never show, and a `*` path is never there as written, so it would
+/// always stop the run.
+#[test]
+fn an_entry_cannot_be_both_optional_and_missing() {
+    let reason = Scene::new().refusal(
+        "[agent]\ncommand = [\"/bin/x\"]\n[agent.filesystem]\nread = [\n\
+         { path = \"/nowhere\", optional = true, missing = \"never shown\" },\n]",
+    );
+    assert!(
+        reason.contains("holds both `optional` and `missing`"),
+        "{reason}"
+    );
+    let reason = Scene::new().refusal(
+        "[agent]\ncommand = [\"/bin/x\"]\n[agent.filesystem]\nread = [\n\
+         { path = \"/opt/x-*\", missing = \"never shown\" },\n]",
+    );
+    assert!(
+        reason.contains("holds `missing` and a `*` path"),
+        "{reason}"
+    );
+}
+
 #[test]
 fn an_env_variable_from_the_host_comes_in_only_when_the_host_sets_it() {
     let scene = Scene::new();

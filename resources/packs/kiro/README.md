@@ -20,17 +20,35 @@ To switch later, set `kiro.sign-in` under `[options]` in `~/.strands/box/profile
 ## Set up the runtime folder first
 
 Kiro CLI unpacks part of itself before it runs, and the box won't run files the agent can change.
-So before the first run, unpack it into a folder on your machine that the box only reads:
+So the box runs the unpacked runtime from a folder on your machine that it only reads.
+
+**On Linux**, that's the folder where Kiro CLI unpacks its runtime on your machine,
+`~/.local/share/kiro-cli/runtime`. If you've used `kiro-cli` on your machine, it's already
+there, and Kiro CLI keeps it current after each update. If you haven't, sign in and start it once:
 
 ```text
+$ kiro-cli login
+$ kiro-cli --v3 chat --list-sessions
+```
+
+**On macOS**, unpack it into `~/.kiro-runtime`. Kiro CLI unpacks it only once you're signed in on
+your machine, so sign in there first, even if the box will use an API key:
+
+```text
+$ kiro-cli login
 $ echo 'export KIRO_RUNTIME_DIR="$HOME/.kiro-runtime"' >> ~/.zshrc
 $ export KIRO_RUNTIME_DIR="$HOME/.kiro-runtime"
 $ kiro-cli --v3 chat --list-sessions
 No saved chat sessions for /Users/you
 ```
 
-After Kiro CLI updates itself, run `kiro-cli --v3 chat --list-sessions` again, or start Kiro CLI
-on your machine once. Until then the box stops with `failed to spawn the v3 engine`.
+If `kiro-cli --v3 chat --list-sessions` prints `Not logged in`, it unpacked nothing: sign in and run
+it again. On macOS, after Kiro CLI updates itself, run it again, or the box stops with
+`failed to spawn the v3 engine`.
+
+Until the folder is there, `box profile create` lists filling it as a step before running, and
+`box run kiro` stops and says how to fill it. To use another folder on either OS, set
+`KIRO_RUNTIME_DIR` in the terminal you run `box run` from, or `kiro.runtime` under `[options]`.
 
 ## Run Kiro CLI without its interface
 
@@ -216,23 +234,19 @@ root, Kiro CLI waits about 15 seconds each time it starts. See
 ### Kiro CLI's runtime folder is missing or out of date
 
 ```text
-strands-box: error[B0102]: `[agent]` filesystem entry "/Users/you/.kiro-runtime" is refused: /Users/you/.kiro-runtime is not there
+box: error: /home/you/.strands/box/profiles/kiro/profile.toml: `agent.filesystem.read[1]` names /home/you/.local/share/kiro-cli/runtime, which is not there. Kiro CLI unpacks its runtime into this folder on your machine, ...
 ```
 
 ```text
 error: failed to spawn the v3 engine: node binary `/Users/you/.strands/box/storage/kiro/default/agent/home/Library/Application Support/kiro-cli/node` ... Operation not permitted
 ```
 
-The first message means you haven't filled Kiro CLI's runtime folder yet. The second means Kiro CLI
-updated itself since you last filled it. Either way, fill it again on your machine, as in
-[Set up the runtime folder first](#set-up-the-runtime-folder-first), then start the run again:
-
-```sh
-KIRO_RUNTIME_DIR="$HOME/.kiro-runtime" kiro-cli --v3 chat --list-sessions
-```
-
-If you keep the folder somewhere else, set `KIRO_RUNTIME_DIR` to it in the terminal you run
-`box run` from.
+The first message means Kiro CLI hasn't unpacked its runtime on your machine yet. The second means
+the folder doesn't hold the runtime of the Kiro CLI that the box runs, so Kiro CLI unpacked into
+the box's storage, where the box won't run it. On Linux the path ends in
+`.local/share/kiro-cli/node`, or the message is `failed to launch Bun TUI runtime ... Permission
+denied`. Either way, start Kiro CLI on your machine once, as in
+[Set up the runtime folder first](#set-up-the-runtime-folder-first), then start the run again.
 
 ### The runtime folder holds your project
 
@@ -241,7 +255,8 @@ box: error: the `exec` folder /Users/you holds the write grant /Users/you/src/my
 ```
 
 `KIRO_RUNTIME_DIR` names a folder that holds your project or `~/.strands/box`, such as your home folder.
-Give the runtime a folder of its own, such as `~/.kiro-runtime`.
+Give the runtime a folder of its own, such as Kiro CLI's own `~/.local/share/kiro-cli/runtime` on
+Linux or `~/.kiro-runtime` on macOS.
 
 ### Kiro CLI crashes with `Attempted to create a NULL object`
 

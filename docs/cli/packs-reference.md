@@ -102,7 +102,7 @@ starts. A pack declares it as `[inputs.<name>]` under its full name, such as
 | `installation` | For a `program` input with `program`: `["npm"]`, so that an npm global install's launcher on your `PATH` runs the native program of its platform package. It grants nothing by itself. See [A layout that resolves the program](../design/cli/profile-language.md#a-layout-that-resolves-the-program). |
 | `from` | `env:<NAME>`: a variable in the shell where you run `box`. |
 | `key` | With `from`: one key of a variable that holds a list of `key=value` items separated by commas. The value is that key's value, with spaces at either end removed and each `%XX` escape decoded. A list that names the key twice is an error, and so is a value with a bad `%XX` escape, a value that isn't UTF-8 once decoded, or a value that decodes to a NUL. |
-| `default` | The value when neither your profile nor `from` gives one. A string, or `true` or `false`. It can hold placeholders. A `program` input with `program` has no `default`. |
+| `default` | The value when neither your profile nor `from` gives one. A string, or `true` or `false`. It can hold placeholders. For a value whose usual place differs by OS, a table with a string for each OS: `{ linux = "...", macos = "..." }`. A `program` input with `program` has no `default`. |
 | `pattern` | A regular expression, in the syntax of the Rust `regex` crate, that the whole value must match. |
 | `values` | The list of allowed values. |
 | `warning` | What picking a value lets the box do. `box profile create` asks for every input that has one, shows the warning under the question, and saves the answer in the profile, even when it is the default. An input with `from` or `program` has none. |

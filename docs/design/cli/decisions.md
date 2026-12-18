@@ -89,7 +89,8 @@ pull request that changes what an entry says fixes that entry.
   - [Only a profile turns off a tool's network containment](#only-a-profile-turns-off-a-tools-network-containment)
   - [`box` creates no file in the workspace, except an empty `.box` on Linux](#a-profile-can-name-launch-directories)
   - [The profile is the unit of isolation, so the state that a box keeps between runs is one folder per profile](#storage-is-one-directory-per-profile-and-workspace)
-  - [An agent's configuration folder is private to the box, and the host's folder is never granted](#an-agent-gets-a-private-configuration-folder)
+  - [An agent's configuration folder is private to the box, and the host's folder is not granted, except an unpacked runtime](#an-agent-gets-a-private-configuration-folder)
+  - [A pack reads an agent's unpacked runtime from the host, and only that folder](#a-pack-reads-an-agents-unpacked-runtime-from-the-host)
   - [A copy of a host file is made once, and then belongs to the box, unless its row syncs or its pack changes or adds values](#a-copy-belongs-to-the-box)
   - [The packs decide what is copied and what changes in the copy, and a copy never reads a place a box can write or a path that a secret source protects](#the-packs-decide-what-is-copied)
   - [A hook is a command, so each run writes the imported hooks from the host file and permits each script](#imported-hooks-are-rebuilt-on-each-run)
@@ -1646,12 +1647,13 @@ sessions, and cached server code that the profile's boxes use in every other pro
 setup, so an operator who isolates projects keeps each profile's setup apart.
 
 <a id="an-agent-gets-a-private-configuration-folder"></a>
-### An agent's configuration folder is private to the box, and the host's folder is never granted
+### An agent's configuration folder is private to the box, and the host's folder is not granted, except an unpacked runtime
 
 An agent pack points the agent at a folder in storage, such as `CLAUDE_CONFIG_DIR` for Claude Code,
 and copies into it only what the pack names ([copies](#a-copy-belongs-to-the-box)). The agent
 reads and writes all of its state through that one folder, so `box` grants no part of the
-operator's own folder, such as `~/.claude` or `~/.claude.json`.
+operator's own folder, such as `~/.claude` or `~/.claude.json`. The one exception is an agent's
+unpacked runtime, read and run only ([runtime](#a-pack-reads-an-agents-unpacked-runtime-from-the-host)).
 
 **Rejected.** A grant on the host folder. A grant on all of it is too wide: the folder holds the
 login, the transcripts of every project, and settings that later host sessions run, such as hooks,
@@ -1661,6 +1663,35 @@ narrow: the agent writes all of its state through the one folder, so it cannot s
 **Cost.** The box starts from the pack's copies, not from the operator's live folder. A setting
 that the pack does not name stays on the host, and a change the agent makes in the box stays in
 the box.
+
+<a id="a-pack-reads-an-agents-unpacked-runtime-from-the-host"></a>
+### A pack reads an agent's unpacked runtime from the host, and only that folder
+
+Kiro CLI unpacks the programs it runs, such as node and bun, into a runtime folder. The box cannot
+run them from storage ([trusted directories](#a-run-cannot-write-what-a-later-run-trusts)), so the
+Kiro pack reads and runs them from the host's folder. On Linux, that folder is the one Kiro CLI
+fills on the host, `~/.local/share/kiro-cli/runtime`. It sits in Kiro's own data folder, beside the
+sign-in, so this is the one part of an agent's folder that a pack grants, read and run only.
+
+A planted program in that folder is no new risk. The grant is read and run, so the box cannot
+write the folder, and it does not run a file it can write, which is why Kiro CLI's own unpack into
+storage fails. Only the operator, or a program that runs as the operator, can change the folder,
+and such a program can already replace the agent's own program, which the box runs too. A link in
+the folder to the sign-in would need the same access, and the box opens a link's target only when
+a grant covers that target.
+
+**Rejected.** A folder that only the box reads, such as `~/.kiro-runtime`: the operator fills it
+with an extra command, and again after each Kiro CLI update, or the box runs an old runtime. A copy
+in a folder that `box` keeps: about 230 MB for each Kiro version, and the same files that the grant
+reads. Running `kiro-cli` on the host to fill the folder: `box` would run the agent outside the box.
+
+The pack also denies the sign-in files, so a runtime folder set to Kiro CLI's whole data folder
+still cannot read them.
+
+**Cost.** The box reads each runtime version that the host keeps. A folder that holds only an older
+version still sends Kiro CLI to unpack into storage, where the box cannot run it, so the run fails
+instead of running the copy. On macOS, where the folder is not
+confirmed, the pack keeps `~/.kiro-runtime`.
 
 <a id="a-copy-belongs-to-the-box"></a>
 ### A copy of a host file is made once, and then belongs to the box, unless its row syncs or its pack changes or adds values

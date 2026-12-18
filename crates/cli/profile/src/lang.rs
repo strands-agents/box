@@ -250,6 +250,9 @@ pub const DECLARATION_KEYS: &[&str] = &[
 /// The words of a search refusal that list the candidates the search passed over.
 pub const PASSED_OVER: &str = "; passed over ";
 
+/// The words of a refusal of a filesystem entry with `missing` whose path is not on this host.
+pub const NOT_THERE: &str = ", which is not there. ";
+
 /// Where a `program` input finds its program: the file name, and the folders it lies in.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Search {
@@ -2190,6 +2193,8 @@ pub struct Declaration {
     descriptions: Vec<String>,
     warnings: Vec<String>,
     defaults: Vec<(String, String)>,
+    /// Each pack's `default = { linux, macos }` table, by OS name, picked by the host's OS.
+    os_defaults: Vec<(String, BTreeMap<String, String>)>,
     froms: Vec<(String, HostSource)>,
     patterns: Vec<String>,
     values: Vec<Vec<String>>,
@@ -2211,11 +2216,24 @@ impl Declaration {
     /// The `default` that applies when no option sets the input: the one default that every pack
     /// that gives one agrees on.
     pub fn default_value(&self) -> Option<&str> {
-        let (_, first) = self.defaults.first()?;
-        self.defaults
+        let defaults = self.defaults_on(std::env::consts::OS);
+        let (_, first) = defaults.first()?;
+        defaults
             .iter()
             .all(|(_, value)| value == first)
-            .then_some(first.as_str())
+            .then_some(*first)
+    }
+
+    /// Each pack's default on `os`: its string, or its `default` table's value for `os`.
+    fn defaults_on(&self, os: &str) -> Vec<(&str, &str)> {
+        let plain = self
+            .defaults
+            .iter()
+            .map(|(pack, value)| (pack.as_str(), value.as_str()));
+        let per_os = self.os_defaults.iter().filter_map(|(pack, values)| {
+            values.get(os).map(|value| (pack.as_str(), value.as_str()))
+        });
+        plain.chain(per_os).collect()
     }
 
     /// Whether a `pattern` or `values` bounds the input.
@@ -2611,8 +2629,10 @@ pub(crate) fn collect_declarations(
     let table = section
         .as_table()
         .ok_or_else(|| format!("`inputs.{}` is not a table", at.join(".")))?;
-    let declares =
-        |key: &str, item: &toml::Value| DECLARATION_KEYS.contains(&key) && !item.is_table();
+    // A `default` table gives one value per OS, so it declares as a string does.
+    let declares = |key: &str, item: &toml::Value| {
+        DECLARATION_KEYS.contains(&key) && (key == "default" || !item.is_table())
+    };
     if table.iter().any(|(key, item)| declares(key, item)) {
         if let Some(key) = table
             .iter()
@@ -2691,13 +2711,18 @@ fn declare(
             "`{owner} type = {kind:?}`; use string, bool, or program"
         ));
     }
+    let mut os_default = None;
     let default = match table.get("default") {
         None => None,
         Some(toml::Value::String(text)) => Some(text.clone()),
         Some(toml::Value::Boolean(flag)) => Some(flag.to_string()),
+        Some(toml::Value::Table(per_os)) => {
+            os_default = Some(per_os_default(per_os, &owner)?);
+            None
+        }
         Some(_) => {
             return Err(format!(
-                "`{owner} default` is not a string or true or false"
+                "`{owner} default` is not a string, true or false, or a `{{ linux, macos }}` table"
             ));
         }
     };
@@ -2743,7 +2768,7 @@ fn declare(
             "`{owner}`: `program` and `search` are only for `type = \"program\"`"
         ));
     }
-    if search.is_some() && default.is_some() {
+    if search.is_some() && (default.is_some() || os_default.is_some()) {
         return Err(format!(
             "`{owner}` holds `program` and `default`; a program input is found by `search` or \
              given by `default`"
@@ -2779,6 +2804,9 @@ fn declare(
         .defaults
         .extend(default.map(|value| (pack.to_string(), value)));
     entry
+        .os_defaults
+        .extend(os_default.map(|values| (pack.to_string(), values)));
+    entry
         .froms
         .extend(from.map(|from| (pack.to_string(), HostSource { from, key })));
     entry.patterns.extend(pattern);
@@ -2787,6 +2815,30 @@ fn declare(
         .searches
         .extend(search.map(|search| (pack.to_string(), search)));
     Ok(())
+}
+
+/// The values of a `default = { linux = "...", macos = "..." }` table by OS, for an input whose
+/// usual place differs by OS, such as a program's data folder. The run picks the host's OS.
+fn per_os_default(per_os: &toml::Table, owner: &str) -> Result<BTreeMap<String, String>, String> {
+    if let Some(key) = per_os
+        .keys()
+        .find(|key| !matches!(key.as_str(), "linux" | "macos"))
+    {
+        return Err(format!(
+            "`{owner} default` holds `{key}`; a default table holds only linux and macos"
+        ));
+    }
+    let mut values = BTreeMap::new();
+    for os in ["linux", "macos"] {
+        let Some(toml::Value::String(text)) = per_os.get(os) else {
+            return Err(format!(
+                "`{owner} default` table needs a string for `{os}`; it holds a value for each of \
+                 linux and macos"
+            ));
+        };
+        values.insert(os.to_string(), text.clone());
+    }
+    Ok(values)
 }
 
 /// The `program` and `search` of an input declaration, with `search` as `PATH` when absent.
@@ -6095,12 +6147,12 @@ impl<S: Sources> Resolver<'_, S> {
         tool: Option<&str>,
         read_file: bool,
     ) -> Result<Vec<String>, String> {
-        let (raw, optional, when) = match item {
-            toml::Value::String(text) => (text.clone(), false, None),
+        let (raw, optional, when, missing) = match item {
+            toml::Value::String(text) => (text.clone(), false, None, None),
             toml::Value::Table(table) => {
                 if let Some(key) = table
                     .keys()
-                    .find(|key| !matches!(key.as_str(), "path" | "optional" | "when"))
+                    .find(|key| !matches!(key.as_str(), "path" | "optional" | "when" | "missing"))
                 {
                     return Err(format!("`{at}` holds the unknown key `{key}`"));
                 }
@@ -6111,8 +6163,20 @@ impl<S: Sources> Resolver<'_, S> {
                     Some(toml::Value::Boolean(flag)) => *flag,
                     Some(_) => return Err(format!("`{at} optional` is not true or false")),
                 };
+                let missing = string_field(table, "missing", at)?;
+                if optional && missing.is_some() {
+                    return Err(format!(
+                        "`{at}` holds both `optional` and `missing`; an optional entry is never missing"
+                    ));
+                }
+                if missing.is_some() && path.contains('*') {
+                    return Err(format!(
+                        "`{at}` holds `missing` and a `*` path; `missing` names one path that is \
+                         not there"
+                    ));
+                }
                 let when = table.get("when").cloned();
-                (path, optional, when)
+                (path, optional, when, missing)
             }
             _ => return Err(format!("`{at}` is not a path or an entry table")),
         };
@@ -6126,6 +6190,17 @@ impl<S: Sources> Resolver<'_, S> {
         self.globbing = false;
         let path = path?;
         let expanded = crate::host::expand_home(self.inputs.home, Path::new(&path));
+        if let Some(missing) = missing
+            && std::fs::metadata(&expanded).is_err()
+        {
+            // The host lacks it, as a program that is not installed: `box profile create` keeps
+            // the profile and lists the step, and a run stops.
+            self.absent = true;
+            return Err(format!(
+                "`{at}` names {}{NOT_THERE}{missing}",
+                expanded.display()
+            ));
+        }
         let Some(tool) = tool else {
             if optional && std::fs::metadata(&expanded).is_err() {
                 return Ok(Vec::new());
@@ -6672,7 +6747,7 @@ impl<S: Sources> Resolver<'_, S> {
             return Err(disagree(name, "search list", &declaration.searches));
         }
         if let Some((_, search)) = declaration.searches.first() {
-            if let Some((pack, _)) = declaration.defaults.first() {
+            if let Some((pack, _)) = declaration.defaults_on(self.inputs.os).first() {
                 return Err(format!(
                     "`inputs.{name}` has a `search` in {} and a `default` in {pack}; set `{name}` \
                      in your profile's `[options]`",
@@ -6682,10 +6757,15 @@ impl<S: Sources> Resolver<'_, S> {
             let (value, written) = self.find(name, search)?;
             return Ok((value, "search".to_string(), written));
         }
-        if distinct(&declaration.defaults) > 1 {
-            return Err(disagree(name, "default", &declaration.defaults));
+        let defaults: Vec<(String, String)> = declaration
+            .defaults_on(self.inputs.os)
+            .into_iter()
+            .map(|(pack, value)| (pack.to_string(), value.to_string()))
+            .collect();
+        if distinct(&defaults) > 1 {
+            return Err(disagree(name, "default", &defaults));
         }
-        let Some((_, default)) = declaration.defaults.first().cloned() else {
+        let Some((_, default)) = defaults.first().cloned() else {
             let why = unread.map(|why| format!(": {why}")).unwrap_or_default();
             return Err(format!(
                 "`inputs.{name}` has no value{why}; set `{name}` in your profile's `[options]`"
@@ -7358,7 +7438,10 @@ mod tests {
             ("from = \"setup\"", "use env:<NAME>"),
             ("from = \"file:/etc/hosts\"", "use env:<NAME>"),
             ("pattern = \"(\"", "`[inputs.x] pattern` is invalid"),
-            ("default = 1", "is not a string or true or false"),
+            (
+                "default = 1",
+                "is not a string, true or false, or a `{ linux, macos }` table",
+            ),
             ("values = [1]", "is not a list of strings"),
             (
                 "pattern = \"${{ home }}\"",
@@ -7376,6 +7459,48 @@ mod tests {
             (
                 "type = \"program\"\nprogram = \"x\"\nwarning = \"w\"",
                 "a warning goes on an input that the operator answers",
+            ),
+        ] {
+            let reason =
+                declare(&mut BTreeMap::new(), "x", "@box/a", &declaration(text)).expect_err(text);
+            assert!(reason.contains(why), "{text}: {reason}");
+        }
+    }
+
+    /// **A `default` table gives the value for the OS `box` runs on**, so a pack can default to a
+    /// folder whose usual place differs by OS, and a table that leaves out an OS or names another
+    /// key is refused instead of leaving that OS with no value.
+    #[test]
+    fn a_default_table_gives_the_value_for_this_os_and_needs_both() {
+        let mut declarations = BTreeMap::new();
+        let mut found = Vec::new();
+        collect_declarations(
+            &toml::Value::Table(declaration(
+                "[folder]\ndefault = { linux = \"/on/linux\", macos = \"/on/macos\" }",
+            )),
+            &mut Vec::new(),
+            &mut found,
+        )
+        .expect("a default table declares the input");
+        let [(name, table)] = &found[..] else {
+            panic!("one input, not {found:?}");
+        };
+        declare(&mut declarations, name, "@box/a", table).expect("a declaration");
+        let expected = if cfg!(target_os = "linux") {
+            "/on/linux"
+        } else {
+            "/on/macos"
+        };
+        assert_eq!(declarations[name].default_value(), Some(expected));
+        for (text, why) in [
+            ("default = { linux = \"/a\" }", "needs a string for `macos`"),
+            (
+                "default = { linux = \"/a\", macos = true }",
+                "needs a string for `macos`",
+            ),
+            (
+                "default = { linux = \"/a\", macos = \"/b\", windows = \"/c\" }",
+                "holds `windows`; a default table holds only linux and macos",
             ),
         ] {
             let reason =
