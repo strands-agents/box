@@ -1829,7 +1829,7 @@ fn declared_port(destination: &str) -> Option<u16> {
 /// this does not parse — the caller distinguishes an absent port (use the default) from a present but
 /// unparseable one (refuse). A bracketed IPv6 (`[::1]:443`) reads the port after `]`; a bare IPv6
 /// (`::1`, more than one colon) names no port.
-fn declared_port_str(authority: &str) -> Option<&str> {
+pub(crate) fn declared_port_str(authority: &str) -> Option<&str> {
     if let Some(rest) = authority.strip_prefix('[') {
         rest[rest.find(']')?..].strip_prefix("]:")
     } else if authority.matches(':').count() > 1 {
