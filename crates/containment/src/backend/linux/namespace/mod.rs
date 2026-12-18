@@ -2394,6 +2394,60 @@ mod tests {
         }
     }
 
+    /// **Only a sandbox on the surrounding OS's network is permitted `sendmmsg`**, and every
+    /// network mode refuses `recvmmsg`.
+    #[test]
+    fn only_the_surrounding_network_mode_permits_sendmmsg() {
+        for (network, permitted) in [
+            (Network::Blocked, false),
+            (
+                Network::Localhost {
+                    connect: vec![8080],
+                    listen: Vec::new(),
+                },
+                false,
+            ),
+            (Network::AllowAll, true),
+        ] {
+            let filters = syscall::SyscallPolicy::for_config(&network)
+                .compile()
+                .expect("the filters compile");
+            // SAFETY: each call acts on a socket this child makes, and passes no message to read.
+            let outcome = in_filtered_child(&filters, || unsafe {
+                let refused = |answer: libc::c_int| {
+                    answer == -1
+                        && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+                };
+                let socket = libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0);
+                if socket == -1 {
+                    return 10;
+                }
+                // No message: a permitted call sends nothing and answers 0, and the filter
+                // answers a refused one before the kernel reads the arguments.
+                let sent = libc::sendmmsg(socket, std::ptr::null_mut(), 0, 0);
+                if permitted && sent != 0 || !permitted && !refused(sent) {
+                    return 11;
+                }
+                let received = libc::recvmmsg(
+                    socket,
+                    std::ptr::null_mut(),
+                    0,
+                    libc::MSG_DONTWAIT,
+                    std::ptr::null_mut(),
+                );
+                if !refused(received) {
+                    return 12;
+                }
+                0
+            });
+            assert_eq!(
+                outcome, 0,
+                "{network:?}: 10 = AF_INET socket refused, 11 = sendmmsg answered against the \
+                 mode, 12 = recvmmsg passed"
+            );
+        }
+    }
+
     /// Whether this host lets the launcher build a mount view at all, measured once.
     fn the_host_can_build_a_view() -> bool {
         static USABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
