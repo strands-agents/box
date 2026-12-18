@@ -22,18 +22,17 @@ The agent runs inside an operating system sandbox. Box enforces what it can reac
 
 - The sandbox limits the agent's own file access, such as its tools that read and edit files, to
   the files and folders that the profile grants.
-- Box checks everything else against your policy before it happens: each shell command and the
-  files that command touches, each network request, and each MCP tool call.
+- Box checks requests handled by its shell, egress gateway, and tool broker against your policy.
+  A tool or local server configured for direct network access can connect without gateway checks.
 
 ![The agent runs in an OS sandbox inside the box. Its requests go to Box, which checks each one against your policy before it reaches files, commands, the network, or MCP tools. Denied requests stop there.](images/how-box-works.png)
 
 The picture is simplified: the agent's own file reads and writes reach only the files the profile
-grants, and the sandbox enforces that. Box checks the rest against policy, including each command
+grants, and the sandbox enforces that. Box checks each command
 the box's shell runs itself, such as `echo`, `cp`, or a redirect. A program that the shell starts,
 such as `git` or `node`, runs in a sandbox of its own, which reaches only the files its toolchain
-grants. So a file rule in your policy decides the shell's own commands, and not what those
-programs or the agent's file tools open
-([Where file rules apply](file-rules.md)).
+grants. By default, a direct file open uses those grants alone. Experimental native filesystem
+policy adds checks for selected operations. See [Where file rules apply](file-rules.md).
 A sandbox refusal fails with an error such as `operation not permitted`.
 It isn't a policy decision, so the activity banner and the run history don't show it.
 
@@ -42,7 +41,7 @@ answer, and the agent can't change its own policy. When a rule denies something,
 agent the rule's reason, so it can stop or ask you instead of retrying.
 
 While the agent runs, the [activity banner](cli.md#the-activity-banner) below it shows what the box
-allows and denies. Afterward, [`box runs history`](cli.md#box-runs-history) lists every decision.
+allows and denies. Afterward, [`box runs history`](cli.md#box-runs-history) lists the decisions recorded for the run.
 
 ## Profiles
 

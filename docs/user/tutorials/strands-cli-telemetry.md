@@ -5,8 +5,8 @@ file: its own spans, which show what the model loop did, and its own metrics, wh
 cycles. Then one file answers both "what did the agent do?" and "what did the box allow?".
 
 The box side is already done. A box relays the agent's spans and metrics, listens for them on a
-loopback address, and tells the agent where. A box with no `[telemetry.*]` table writes everything it
-receives to the records file. On this page you configure the agent's half.
+loopback address, and tells the agent where. A box with no `[telemetry.*]` table uses the records file as its
+default telemetry target. On this page you configure the agent's half.
 
 Audience: an operator who has run [getting started](../getting-started.md) on a Mac.
 [Telemetry](../telemetry.md) covers record targets, what each record carries, and how to read a

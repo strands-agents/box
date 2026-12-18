@@ -25,7 +25,7 @@ The box refuses anything no rule permits, and a `forbid` always wins over a `per
 block something a pack allows. The rules are written in [Dogwood](how-box-works.md#policy).
 
 > [!WARNING]
-> A file rule decides only the files that the box's shell and Python touch. The agent's own file
+> With native filesystem policy disabled, a file rule decides only the files that the box's shell and Python touch. The agent's own file
 > tools, such as Claude Code's Read and Edit, the tools the box starts, such as `git` and `node`,
 > and local MCP servers open files directly. Only the profile's
 > [filesystem lists](profiles.md#files-and-folders) limit them, and the sandbox enforces those

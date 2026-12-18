@@ -223,8 +223,8 @@ write = ["~/src/shared-lib"]     # and change it
 
 ### Give the agent read-only access to the project
 
-Set `access` to `"read"`. The agent, its toolchains, and its MCP servers can then read every file
-in your project and change none. Each run says so when it starts. A toolchain that writes into
+Set `access` to `"read"` to grant read-only project access to the agent, its toolchains, and its
+local MCP servers. Denied paths and any applicable native policy checks still restrict reads. Each run says so when it starts. A toolchain that writes into
 your project then fails, such as `cargo build` writing `target`. The `locked` policy starts a
 profile this way, and `"write"` gives the access back.
 
@@ -276,8 +276,8 @@ link.
 ### Keep a folder away from every process
 
 List the folder in `[filesystem] deny`, and nothing in the box can read, list, or change it, even
-when a pack grants it. A `forbid` rule in your policy can't do this, because it decides only the
-box's shell and Python ([Where file rules apply](file-rules.md)):
+when a pack grants it. By default, a file rule checks Shell and Python operations. A sandbox
+denial also applies to direct access. See [Where file rules apply](file-rules.md).
 
 ```toml
 [filesystem]
