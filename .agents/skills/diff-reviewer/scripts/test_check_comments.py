@@ -12,10 +12,12 @@ SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "check-comment
 DIFF = """diff --git a/src/a.rs b/src/a.rs
 --- a/src/a.rs
 +++ b/src/a.rs
-@@ -1,4 +1,4 @@
+@@ -1,5 +1,5 @@
  fn main() {
 -    let x = 1;
 +    let x = 2;
+ 
+     x
  }
 diff --git a/notes.md b/notes.md
 --- a/notes.md
@@ -60,6 +62,12 @@ class CheckComments(unittest.TestCase):
         code, out = one("+++ b/src/a.rs")
         self.assertEqual(code, 1)
         self.assertIn("does not match", out["rejected"][0]["reason"])
+
+    def test_context_across_a_blank_line_passes(self):
+        self.assertEqual(one("    let x = 2;\n\n    x")[0], 0)
+
+    def test_context_across_a_blank_line_with_markers_passes(self):
+        self.assertEqual(one("+    let x = 2;\n \n     x")[0], 0)
 
     def test_non_consecutive_lines_rejected(self):
         self.assertEqual(one("fn main() {\n}")[0], 1)

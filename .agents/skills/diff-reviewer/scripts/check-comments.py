@@ -31,9 +31,10 @@ def hunks_by_file(diff_path):
         elif current and line.startswith("@@"):
             hunk = []
             files[current].append(hunk)
-        elif hunk is not None and line[:1] in ("+", "-", " "):
+        elif hunk is not None and line[:1] in ("+", "-", " ") and line[1:].strip():
             # Inside a hunk, a line starting with +++ or --- is content (an added "++" or a
             # removed "--" line); the file headers come before the first @@ and never reach here.
+            # Blank lines are skipped, as they are in code_context.
             hunk.append((line.strip(), line[1:].strip()))
     return files
 
@@ -62,7 +63,9 @@ def main():
     passed, rejected = [], []
     for c in comments:
         cid = c.get("id", "?")
-        wanted = [l.strip() for l in str(c.get("code_context", "")).splitlines() if l.strip()]
+        # Blank lines, with or without a marker, are skipped on both sides.
+        wanted = [l.strip() for l in str(c.get("code_context", "")).splitlines()
+                  if l.strip() not in ("", "+", "-")]
         if c.get("file_path") not in files:
             rejected.append({"id": cid, "reason": f"file_path {c.get('file_path')!r} is not in the diff"})
         elif not wanted:
