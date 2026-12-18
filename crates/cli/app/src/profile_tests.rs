@@ -1242,12 +1242,13 @@ fn an_entry_cannot_be_both_optional_and_missing() {
     );
 }
 
-/// **On Linux, an optional deny inside a grant refuses the run, present or absent**: Box Core on
-/// Linux denies only the file at the path when the box starts, and an optional path can be absent
-/// and so made again during the run. A `deny_write` only meets a write grant, a `metadata` grant
-/// reads no file, a deny with no grant around it loads, and macOS, which denies by path, loads.
+/// **An optional deny inside a grant refuses the run when absent, and on Linux also when there**:
+/// Box drops an absent optional deny, so a file made there during the run would be reachable, and
+/// Box Core on Linux denies only the file at the path when the box starts. macOS denies a present
+/// path by path, a `deny_write` only meets a write grant, a `metadata` grant reads no file, and a
+/// deny with no grant around it loads.
 #[test]
-fn an_optional_deny_inside_a_grant_refuses_a_linux_run_present_or_absent_and_one_outside_loads() {
+fn an_optional_deny_inside_a_grant_refuses_an_absent_path_and_on_linux_a_present_one() {
     let dir = tempfile::tempdir().expect("a folder");
     let folder = dir.path().display();
     let absent = format!("{folder}/secret");
@@ -1284,7 +1285,13 @@ fn an_optional_deny_inside_a_grant_refuses_a_linux_run_present_or_absent_and_one
         ] {
             assert!(reason.contains(part), "{lists}/{reach}: {part}: {reason}");
         }
-        on("macos", &text).unwrap_or_else(|error| panic!("macOS: {text}: {error:?}"));
+        let mac = on("macos", &text);
+        if denied == &present {
+            mac.unwrap_or_else(|error| panic!("macOS: {text}: {error:?}"));
+        } else {
+            let reason = mac.expect_err(&text).to_string();
+            assert!(reason.contains(denied.as_str()), "macOS: {reason}");
+        }
     }
     for text in [
         agent(&format!(
@@ -1302,8 +1309,14 @@ fn an_optional_deny_inside_a_grant_refuses_a_linux_run_present_or_absent_and_one
         agent(&format!(
             "read = [\"{folder}\"]\ndeny_write = [{{ path = \"{present}\", optional = true }}]"
         )),
+        // The documented patterns: the project is granted by `[project]`, not a filesystem list.
+        "[agent]\ncommand = [\"/bin/x\"]\n[project]\naccess = \"write\"\n[filesystem]\n\
+         deny = [{ path = \"${{ workspace }}/.env\", optional = true }]\n\
+         deny_write = [{ path = \"${{ workspace }}/.venv\", optional = true }]"
+            .to_string(),
     ] {
         on("linux", &text).unwrap_or_else(|error| panic!("{text}: {error:?}"));
+        on("macos", &text).unwrap_or_else(|error| panic!("macOS: {text}: {error:?}"));
     }
 }
 

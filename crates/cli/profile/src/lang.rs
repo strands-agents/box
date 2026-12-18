@@ -4768,14 +4768,14 @@ impl<S: Sources> Resolver<'_, S> {
         }
     }
 
-    /// Refuse, on Linux, an optional `deny` or `deny_write` path inside a grant of the same
-    /// process, because Box Core there denies only the file at the path when the box starts, and an
-    /// optional path is one that can be absent and so made again during the run.
+    /// Refuse an optional `deny` or `deny_write` path inside a grant of the same process when it is
+    /// absent, as Box drops it, and on Linux also when it is there, as Box Core there denies only
+    /// the file at the path when the box starts and an optional path can be made again.
     fn refuse_optional_denies_under_grants(&self) -> Result<(), String> {
-        if self.inputs.os != "linux" {
-            return Ok(());
-        }
         for (process, list, at, path) in &self.optional_denies {
+            if self.inputs.os != "linux" && std::fs::metadata(path).is_ok() {
+                continue;
+            }
             let reached = |grant_list: &str| match list.as_str() {
                 "deny_write" => matches!(grant_list, "write" | "write_file"),
                 _ => !matches!(grant_list, "list" | "metadata"),
