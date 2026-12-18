@@ -325,6 +325,24 @@ mod tests {
         assert_eq!(emitted, chunk.len() * 4096);
     }
 
+    /// A `QueryParam` secret echoed percent-encoded is redacted whole and across every chunk split,
+    /// in either hex case an upstream may emit for the URL it echoes.
+    #[test]
+    fn a_percent_encoded_query_param_secret_redacts_whole_and_across_chunks() {
+        let secret = secret("q+secret/with=chars");
+        let inject = InjectMode::query_param("api_key").unwrap();
+        let body = b"upper: q%2Bsecret%2Fwith%3Dchars lower: q%2bsecret%2fwith%3dchars";
+        let expected = b"upper: [REDACTED] lower: [REDACTED]";
+        assert_eq!(whole_body(&secret, &inject, body), expected);
+        for split in 0..=body.len() {
+            let mut redactor = ResponseRedactor::new(&secret, &inject);
+            let mut actual = redactor.push(&body[..split]);
+            actual.extend(redactor.push(&body[split..]));
+            actual.extend(redactor.finish());
+            assert_eq!(actual, expected, "split {split}");
+        }
+    }
+
     /// The password `pw` sits inside the base64 text `dTpwdw==`, so the scan order decides the result.
     #[test]
     fn every_partition_of_a_basic_auth_body_matches_whole_body_redaction() {
