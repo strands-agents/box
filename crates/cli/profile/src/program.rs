@@ -1,6 +1,7 @@
 //! A program on the host that a tool, an agent, or an MCP server runs: the checks that refuse a
 //! program a box could have planted, and the interpreter that its `#!` line names.
 
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use crate::host::{canonical, is_executable_file};
@@ -131,7 +132,7 @@ pub(crate) fn shebang(path: &Path) -> Vec<String> {
         return Vec::new();
     };
     let mut first = Vec::new();
-    let _ = std::io::Read::read_to_end(&mut std::io::Read::take(file, 256), &mut first);
+    let _ = file.take(256).read_to_end(&mut first);
     let line = first
         .split(|byte| *byte == b'\n')
         .next()
@@ -193,7 +194,7 @@ pub(crate) fn interpreter(path: &Path) -> Result<Option<Interpreter>, Vec<String
                 Flag::Alone => {}
             }
         }
-        return Err(words.clone());
+        return Err(words);
     }
     Ok(Some(Interpreter::Path(PathBuf::from(first))))
 }
