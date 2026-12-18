@@ -1164,9 +1164,7 @@ pub(crate) fn refuse_input_reads_before_discovery(expanded: &[String]) -> Result
             let rule_of = |cedar_policy_id: &str| {
                 rule_ref(&together.lowered, cedar_policy_id, &together.positions)
             };
-            crate::spelling::refuse_removed_address_attribute(policies, &rule_of)?;
-            crate::spelling::refuse_input_across_families(policies, &rule_of)?;
-            crate::spelling::refuse_mixed_action_namespaces(policies, &rule_of)?;
+            refuse_before_discovery(policies, &rule_of)?;
             continue;
         }
         let positions = [ordinal];
@@ -1186,11 +1184,20 @@ pub(crate) fn refuse_input_reads_before_discovery(expanded: &[String]) -> Result
             continue;
         };
         let rule_of = |cedar_policy_id: &str| rule_ref(&lowered, cedar_policy_id, &positions);
-        crate::spelling::refuse_removed_address_attribute(lowered.as_cedar(), &rule_of)?;
-        crate::spelling::refuse_input_across_families(lowered.as_cedar(), &rule_of)?;
-        crate::spelling::refuse_mixed_action_namespaces(lowered.as_cedar(), &rule_of)?;
+        refuse_before_discovery(lowered.as_cedar(), &rule_of)?;
     }
     Ok(())
+}
+
+/// Run every refusal one lowered rule faces before discovery, so a shared and a lone lowering
+/// cannot drift apart.
+fn refuse_before_discovery(
+    policies: &cedar_policy::PolicySet,
+    rule_of: &dyn Fn(&str) -> Option<RuleRef>,
+) -> Result<(), Refused> {
+    crate::spelling::refuse_removed_address_attribute(policies, rule_of)?;
+    crate::spelling::refuse_input_across_families(policies, rule_of)?;
+    crate::spelling::refuse_mixed_action_namespaces(policies, rule_of)
 }
 
 /// The single-rule statements of a bundle that name only Box actions, lowered against one
