@@ -17,6 +17,8 @@ fn expected(
 ) -> Value {
     json!({
         "box_version": crate::telemetry::VERSION,
+        "core_version": strands_box::VERSION,
+        "core_commit": strands_box::GIT_COMMIT,
         "os_family": match std::env::consts::OS {
             "macos" | "linux" | "windows" => std::env::consts::OS,
             _ => "other",
@@ -305,6 +307,8 @@ fn missing_profiles_and_invalid_names_leave_observations_unknown() {
             assert_eq!(context[field], Value::Null, "{name}: {field}");
         }
         assert_eq!(context["box_version"], crate::telemetry::VERSION);
+        assert_eq!(context["core_version"], strands_box::VERSION);
+        assert_eq!(context["core_commit"], json!(strands_box::GIT_COMMIT));
         assert_eq!(
             context["os_family"],
             match std::env::consts::OS {

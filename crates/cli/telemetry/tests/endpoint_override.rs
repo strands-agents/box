@@ -35,7 +35,9 @@ fn endpoint_override_reaches_the_local_receiver() {
         let started = SystemTime::now();
         let invocation = Invocation::new(
             InstallationId::load_or_create(directory.path()).unwrap(),
-            ContextBuilder::new("1.2.3").unwrap().finish(),
+            ContextBuilder::new("1.2.3", "4.5.6", None)
+                .unwrap()
+                .finish(),
             Instant::now(),
             started,
         )
@@ -138,7 +140,9 @@ fn non_utf8_endpoint_override_disables_delivery_in_the_compiled_library() {
         let started = SystemTime::now();
         let invocation = Invocation::new(
             InstallationId::load_or_create(directory.path()).unwrap(),
-            ContextBuilder::new("1.2.3").unwrap().finish(),
+            ContextBuilder::new("1.2.3", "4.5.6", None)
+                .unwrap()
+                .finish(),
             Instant::now(),
             started,
         )

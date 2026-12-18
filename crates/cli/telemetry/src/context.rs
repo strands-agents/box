@@ -6,6 +6,8 @@ use crate::Error;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RunContext {
     pub(crate) box_version: String,
+    pub(crate) core_version: String,
+    pub(crate) core_commit: Option<String>,
     pub(crate) os_family: OsFamily,
     pub(crate) os_version: Option<String>,
     pub(crate) build_arch: BuildArch,
@@ -37,25 +39,39 @@ pub(crate) enum BuildArch {
 }
 
 impl RunContext {
-    /// A context with the CLI version and binary target.
+    /// A context with the CLI and linked Core versions and binary target.
     pub(crate) fn new(
-        version: &str,
+        box_version: &str,
+        core_version: &str,
+        core_commit: Option<&str>,
         os: &str,
         os_version: Option<String>,
         arch: &str,
     ) -> Result<Self, Error> {
-        let components: Vec<_> = version.split('.').collect();
-        if components.len() != 3
-            || components.iter().any(|component| {
-                !(1..=4).contains(&component.len())
-                    || !component.bytes().all(|byte| byte.is_ascii_digit())
-                    || (component.len() > 1 && component.starts_with('0'))
-            })
-        {
+        for version in [box_version, core_version] {
+            let components: Vec<_> = version.split('.').collect();
+            if components.len() != 3
+                || components.iter().any(|component| {
+                    !(1..=4).contains(&component.len())
+                        || !component.bytes().all(|byte| byte.is_ascii_digit())
+                        || (component.len() > 1 && component.starts_with('0'))
+                })
+            {
+                return Err(Error);
+            }
+        }
+        if core_commit.is_some_and(|commit| {
+            commit.len() != 40
+                || !commit
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        }) {
             return Err(Error);
         }
         Ok(Self {
-            box_version: version.to_owned(),
+            box_version: box_version.to_owned(),
+            core_version: core_version.to_owned(),
+            core_commit: core_commit.map(str::to_owned),
             os_family: match os {
                 "macos" => OsFamily::Macos,
                 "linux" => OsFamily::Linux,

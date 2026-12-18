@@ -128,6 +128,21 @@ impl Server {
             let body: Value = serde_json::from_slice(&request.body).unwrap();
             assert!(validator().is_valid(&body), "{body}");
             for event in events_in(body) {
+                assert_eq!(event["context"]["core_version"], strands_box::VERSION);
+                assert_eq!(
+                    event["context"].get("core_commit"),
+                    Some(&json!(strands_box::GIT_COMMIT))
+                );
+                assert_eq!(
+                    event["context"]["box_version"],
+                    concat!(
+                        env!("CARGO_PKG_VERSION_MAJOR"),
+                        ".",
+                        env!("CARGO_PKG_VERSION_MINOR"),
+                        ".",
+                        env!("CARGO_PKG_VERSION_PATCH"),
+                    )
+                );
                 assert_eq!(
                     request.headers["user-agent"],
                     format!("box/{}", event["context"]["box_version"].as_str().unwrap()),
