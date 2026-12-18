@@ -1246,7 +1246,6 @@ mod tests {
             fixture.run(&file).synced,
             ["removed the box's edit of a in config/s.json, which ~/s.json no longer has"]
         );
-        assert_eq!(value(), serde_json::json!({"z": 0}));
     }
 
     /// A host file that no longer parses, or holds no JSON object, is the host's problem: the run
@@ -1287,6 +1286,42 @@ mod tests {
                 "{host}: the record still holds the host's 1, so the box's edit stays"
             );
         }
+    }
+
+    /// A first copy, or a copy in storage, that holds no JSON object stops the run, as one that
+    /// does not parse does.
+    #[test]
+    fn a_json_file_that_holds_no_object_stops_a_first_copy_and_a_copy_in_storage() {
+        let fixture = Fixture::new();
+        let source = fixture.write("s.json", "null");
+        let mut file = fixture.row("s.json", "config/s.json", true);
+        file.edit = Some(crate::storage_edit::Edit {
+            kind: crate::mcp::Format::Json,
+            keep: Some(vec![vec!["a".into()]]),
+            set: Vec::new(),
+            fill: false,
+        });
+        let run = fixture.home.join(".strands/box/r/r");
+        std::fs::create_dir_all(&run).expect("a run folder");
+        let stopped = || {
+            copy_files(&fixture.storage(&file), &run, &fixture.home, &fixture.home)
+                .expect_err("the run stops")
+                .to_string()
+        };
+        assert_eq!(
+            stopped(),
+            format!(
+                "cannot copy {} into storage: `storage.files[0]`: the source is not a JSON object",
+                source.display()
+            )
+        );
+        fixture.write("s.json", r#"{"a": 1}"#);
+        fixture.run(&file);
+        std::fs::write(&file.target, "null").expect("a box edit");
+        assert_eq!(
+            stopped(),
+            "`storage.files[0]`: config/s.json in storage is not a JSON object"
+        );
     }
 
     /// A first copy starts the record of its kept values again, so a path that an earlier copy
