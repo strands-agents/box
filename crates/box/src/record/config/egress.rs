@@ -927,6 +927,15 @@ pub(crate) struct AwsScope {
 }
 
 impl EgressSecret {
+    /// The credential a `credsd://` reference with `secret.type = "token"` reads, or `None` for
+    /// every other secret.
+    pub(crate) fn credsd_token(&self) -> Option<&str> {
+        match self.deliverable()? {
+            (SecretScheme::CredsdToken, credential) => Some(credential),
+            _ => None,
+        }
+    }
+
     /// The scheme this secret names and the value behind it, or `None` when the box cannot deliver
     /// it.
     fn deliverable(&self) -> Option<(SecretScheme, &str)> {

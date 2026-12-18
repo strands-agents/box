@@ -687,11 +687,11 @@ response bytes does not add the broker's request/reply correlation.
 `policy generate-schema` uses a Streamable-HTTP discovery client for remote MCP servers. For each
 `type = "http"` server, it runs `initialize`, captures the session id, sends the initialized
 notification, and reads a paginated `tools/list`. A remote server's credential resolves directly
-through the credentials backend at generation time, not through the runtime vault and phantom path,
-because generation has no workload to protect and the egress gateway is not running. Generation
-makes a real network call to each remote server. Each server must be reachable and have credentials
-available at generation time. A credential placement that the discovery path does not support
-produces a named error.
+at generation time, through the credentials backend or, for a credsd token, from the daemon, not
+through the runtime vault and phantom path, because generation has no workload to protect and the
+egress gateway is not running. Generation makes a real network call to each remote server. Each
+server must be reachable and have credentials available at generation time. A credential placement
+that the discovery path does not support produces a named error.
 
 <a id="a-harness-hook-runs-only-in-exec-form"></a>
 ### A harness hook runs only in exec form, and Box rewrites nothing

@@ -39,7 +39,8 @@ impl Secret {
         &self.0
     }
 
-    /// Give up the wrapper, for the one public signature that predates this type.
+    /// Give up the wrapper, for the public signatures that return plaintext: `Backend::resolve`
+    /// and `credsd_token`.
     pub(crate) fn into_inner(self) -> Zeroizing<String> {
         self.0
     }

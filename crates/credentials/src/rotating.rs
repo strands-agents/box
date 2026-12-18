@@ -137,20 +137,26 @@ pub(crate) struct CachedToken {
 impl CachedToken {
     /// Fix the daemon's RFC 3339 `expires_at` on both clocks at `now`, the moment of the read.
     pub(crate) fn new(secret: Secret, expires_at: &str, now: Moment) -> Result<Self, TokenFailure> {
-        let expiry: SystemTime = chrono::DateTime::parse_from_rfc3339(expires_at)
-            .map_err(|_| TokenFailure::InvalidExpiry)?
-            .into();
-        let remaining = expiry
-            .duration_since(now.wall)
-            .ok()
-            .filter(|remaining| !remaining.is_zero())
-            .ok_or(TokenFailure::Expired)?;
+        let remaining = token_lifetime(expires_at, now)?;
         Ok(Self {
             secret: Arc::new(secret),
             refresh: now.after(remaining - refresh_margin(remaining)),
             expiry: now.after(remaining),
         })
     }
+}
+
+/// How long a token whose daemon `expires_at` is `expires_at` has left at `now`, refusing an
+/// expiry that is not RFC 3339 or that `now` has reached.
+pub(crate) fn token_lifetime(expires_at: &str, now: Moment) -> Result<Duration, TokenFailure> {
+    let expiry: SystemTime = chrono::DateTime::parse_from_rfc3339(expires_at)
+        .map_err(|_| TokenFailure::InvalidExpiry)?
+        .into();
+    expiry
+        .duration_since(now.wall)
+        .ok()
+        .filter(|remaining| !remaining.is_zero())
+        .ok_or(TokenFailure::Expired)
 }
 
 /// How long before expiry a token is read again: the last fifth of its lifetime, at most a minute.
