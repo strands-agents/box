@@ -466,10 +466,13 @@ fn observe_phantom(req: &Outbound<'_>, location: &InjectMode) -> Option<Zeroizin
 const AWS_HOST_SUFFIXES: [&str; 2] = [".amazonaws.com", ".api.aws"];
 
 /// Whether `host` is a signable AWS host that anyone can create and serve from their own backend.
-///
-/// An API Gateway host forwards to a backend its owner picks. A us-east-1 EC2 public name,
-/// `ec2-<ip>.compute-1.amazonaws.com`, is the owner's instance, and derives a nonsense scope.
 pub(crate) fn is_customer_created_host(host: &str) -> bool {
+    // An API Gateway host forwards to a backend its owner picks. A us-east-1 EC2 public name,
+    // `ec2-<ip>.compute-1.amazonaws.com`, is the owner's instance and derives a nonsense scope.
+    // Every other customer-created shape derives no scope, so `sign_aws` already refuses it.
+    // When `derive_service_region` learns a new shape, add it here if a customer can create a host
+    // of that shape and serve it themselves, and add it to
+    // `customer_created_aws_hosts_are_unsigned_or_refused`.
     derive_service_region(host)
         .is_some_and(|(service, region)| service == "execute-api" || region == "compute-1")
 }
@@ -1019,8 +1022,6 @@ mod tests {
 
     /// Each host shape a customer can create under an AWS suffix either derives no scope, so nothing
     /// is signed for it, or is refused under a wildcard.
-    ///
-    /// A new derivable shape that a customer can create must be refused under a wildcard too.
     #[test]
     fn customer_created_aws_hosts_are_unsigned_or_refused() {
         for host in [

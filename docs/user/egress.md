@@ -119,7 +119,9 @@ signs for every AWS host under it. Each of those hosts receives the signing head
 included. Anyone can create an API Gateway host, such as
 `abc123.execute-api.us-west-2.amazonaws.com`, and send what it receives to a server outside AWS.
 Anyone can also run an EC2 instance named `ec2-<ip>.compute-1.amazonaws.com`. So the gateway signs
-for either kind of host only when the route names it, and refuses the request otherwise. Name each host a signed route signs for, such as
+for either kind of host only when the route names it, and refuses the request otherwise. A route
+can't hold a wildcard and a host under it, since both would match one destination. To sign for such
+a host, replace the wildcard with the exact hosts to sign for, including that one. Name each host a signed route signs for, such as
 `bedrock-runtime.us-west-2.amazonaws.com`. A wildcard signed route prints a warning when the box
 starts:
 
