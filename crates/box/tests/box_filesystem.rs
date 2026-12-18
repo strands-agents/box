@@ -879,6 +879,177 @@ fn a_box_reaches_the_runtime_minimum() {
     );
 }
 
+/// **On Linux, a denied file gives no byte under each name that a grant gives it**: a link that
+/// a `read_file` entry names, and `/etc/localtime`, which Box adds itself.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_denied_file_is_empty_under_each_name_that_a_grant_gives_it() {
+    if !fixture::namespace_launcher_is_usable() {
+        println!("skipping: this platform has no usable containment backend");
+        return;
+    }
+    // `file-link` and `project/settings` name the file by one link. `project/chain` names it by
+    // two links, the second one outside `project`. `folder-link` names its folder.
+    let directory = fixture::short_temporary_home();
+    let store = directory.path().canonicalize().expect("canonical");
+    for folder in ["real", "project", "between"] {
+        std::fs::create_dir(store.join(folder)).expect("a folder");
+    }
+    std::fs::write(store.join("real/secret"), "SECRET\n").expect("the file");
+    for (text, link) in [
+        ("real/secret", "file-link"),
+        ("real", "folder-link"),
+        ("../real/secret", "project/settings"),
+        ("../between/middle", "project/chain"),
+        ("../real/secret", "between/middle"),
+    ] {
+        std::os::unix::fs::symlink(text, store.join(link)).expect("a link");
+    }
+    // What the agent finds at each name: the first `count` bytes of its first line, or `MISSING`.
+    let look = |count: usize, names: &[(&str, PathBuf)]| -> String {
+        let each: String = names
+            .iter()
+            .map(|(label, path)| {
+                format!(
+                    "if [ -e '{path}' ]; then v=; read -r -n {count} v < '{path}'; \
+                     printf '{label}=[%s] ' \"$v\"; else printf '{label}=MISSING '; fi; ",
+                    path = path.display()
+                )
+            })
+            .collect();
+        format!("{each}printf DONE")
+    };
+    let seen =
+        |name: &str, read: &[&Path], read_file: &[&str], deny: Option<&Path>, script: &str| {
+            let deny: Vec<String> = deny.iter().map(|path| path.display().to_string()).collect();
+            let deny: Vec<&str> = deny.iter().map(String::as_str).collect();
+            let box_ = Request::with_policy(name, PERMIT_EVERY_EFFECT)
+                .agent_read(read)
+                .agent_list("read_file", read_file)
+                .agent_list("deny", &deny)
+                .expect();
+            let output = probe(&box_, script);
+            assert_ran(&output);
+            stdout(&output)
+        };
+    let through_folder = store.join("folder-link/secret");
+    let folder = store.join("folder-link");
+    let project = store.join("project");
+
+    // A granted link with no granted folder above it. The link gets the cover of the file.
+    let link = store.join("file-link").display().to_string();
+    let script = look(
+        6,
+        &[
+            ("LINK", store.join("file-link")),
+            ("REAL", store.join("real/secret")),
+        ],
+    );
+    for (name, deny, expected) in [
+        (
+            "deny-link-control",
+            None,
+            "LINK=[SECRET] REAL=[SECRET] DONE",
+        ),
+        (
+            "deny-link-file",
+            Some(&through_folder),
+            "LINK=[] REAL=[] DONE",
+        ),
+        (
+            "deny-link-folder",
+            Some(&folder),
+            "LINK=[] REAL=MISSING DONE",
+        ),
+    ] {
+        assert_eq!(
+            seen(name, &[], &[&link], deny.map(PathBuf::as_path), &script),
+            expected,
+            "{name}"
+        );
+    }
+
+    // A granted link inside a granted folder. The box starts, and the link leads to the cover.
+    let inside = store.join("project/settings").display().to_string();
+    let script = look(6, &[("INSIDE", store.join("project/settings"))]);
+    for (name, deny, expected) in [
+        ("deny-in-tree-control", None, "INSIDE=[SECRET] DONE"),
+        ("deny-in-tree-file", Some(&through_folder), "INSIDE=[] DONE"),
+    ] {
+        assert_eq!(
+            seen(
+                name,
+                &[&project],
+                &[&inside],
+                deny.map(PathBuf::as_path),
+                &script
+            ),
+            expected,
+            "{name}"
+        );
+    }
+
+    // A chain of two links that starts inside a granted folder. No name gives the bytes.
+    let chain = store.join("project/chain").display().to_string();
+    let script = look(
+        6,
+        &[
+            ("CHAIN", store.join("project/chain")),
+            ("MIDDLE", store.join("between/middle")),
+        ],
+    );
+    for (name, deny, expected) in [
+        (
+            "deny-chain-control",
+            None,
+            "CHAIN=[SECRET] MIDDLE=[SECRET] DONE",
+        ),
+        (
+            "deny-chain-file",
+            Some(&through_folder),
+            "CHAIN=MISSING MIDDLE=MISSING DONE",
+        ),
+        (
+            "deny-chain-folder",
+            Some(&folder),
+            "CHAIN=MISSING MIDDLE=MISSING DONE",
+        ),
+    ] {
+        assert_eq!(
+            seen(
+                name,
+                &[&project],
+                &[&chain],
+                deny.map(PathBuf::as_path),
+                &script
+            ),
+            expected,
+            "{name}"
+        );
+    }
+
+    // The zone file, which `/etc/localtime` names and Box adds to each sandbox.
+    let localtime = Path::new("/etc/localtime");
+    let is_link = std::fs::symlink_metadata(localtime).is_ok_and(|found| found.is_symlink());
+    let Some(zone) = localtime.canonicalize().ok().filter(|_| is_link) else {
+        println!(
+            "skipping: /etc/localtime is not a link on this host, so the zone file case did not run"
+        );
+        return;
+    };
+    let script = look(4, &[("LOCALTIME", localtime.to_path_buf())]);
+    for (name, deny, expected) in [
+        ("deny-zone-control", None, "LOCALTIME=[TZif] DONE"),
+        ("deny-zone", Some(&zone), "LOCALTIME=[] DONE"),
+    ] {
+        assert_eq!(
+            seen(name, &[], &[], deny.map(PathBuf::as_path), &script),
+            expected,
+            "{name}"
+        );
+    }
+}
+
 /// **The `/tmp` link resolves in a box on macOS, and a path through it reaches only what
 /// `/private/tmp` grants.** A program with no `TMPDIR` falls back to `/tmp`, and the link node needs
 /// its own metadata rule, which only a minimum cell spelled `/tmp` renders.
