@@ -114,6 +114,23 @@ resolver reads it as an IPv4 address: write an IP address as four decimal number
 gateway's canonical form. Two routes, or two entries in one route, can't match the same
 destination, and an http MCP server's host can't appear in a route.
 
+A wildcard on a route that signs AWS requests, `aws://` or a `credsd://` credential that signs,
+signs for every AWS host under it. Each of those hosts receives the signing headers, session token
+included. Anyone can create an API Gateway host, such as
+`abc123.execute-api.us-west-2.amazonaws.com`, and send what it receives to a server outside AWS.
+Anyone can also run an EC2 instance named `ec2-<ip>.compute-1.amazonaws.com`. So the gateway signs
+for either kind of host only when the route names it, and refuses the request otherwise. Name each host a signed route signs for, such as
+`bedrock-runtime.us-west-2.amazonaws.com`. A wildcard signed route prints a warning when the box
+starts:
+
+```
+strands-box: warning[B0602]: *.amazonaws.com signs AWS requests for every host under it. Box refuses to sign for an API Gateway or EC2 host it does not name, but each other AWS host under it receives the signing headers, session token included. Name each host to sign for, and let policy name the hosts the workload may reach.
+```
+
+A route decides which requests carry a credential, not which hosts the workload reaches. Policy
+decides that. A policy that permits every host under `amazonaws.com` lets the workload send data to
+a host someone else created, with or without a credential.
+
 The canonical form keeps repeated slashes, and a path prefix matches by whole segment. So
 `api.example.com/v1` covers `/v1//chat`, and `api.example.com/v1/chat` doesn't cover `/v1//chat`.
 [Forbid one URL path on a host](policy.md#forbid-one-url-path-on-a-host) shows rules for these
@@ -254,7 +271,8 @@ An `aws://` route, or a `credsd://` route that signs, takes no placement, `heade
 `phantom_prefix`. The gateway signs each request to the destinations. The service and region come
 from the host, which ends in `.amazonaws.com` or `.api.aws`: `<service>.<region>.amazonaws.com`, a
 global `<service>.amazonaws.com` (signed for `us-east-1`), or an API Gateway
-`<id>.execute-api.<region>.amazonaws.com`. Any other shape, such as a PrivateLink (`vpce`) host or an
+`<id>.execute-api.<region>.amazonaws.com` that the route names exactly, as
+[Destinations](#destinations) explains. Any other shape, such as a PrivateLink (`vpce`) host or an
 AgentCore gateway host, can't be signed, and the gateway refuses the request.
 
 The gateway replaces the credentials it signed a request with, wherever they appear in the response,
@@ -518,7 +536,7 @@ A request the gateway refuses while the box runs gets an HTTP 403 with the heade
 | Body | Cause |
 |---|---|
 | The policy decision, naming the rule | `net:connect` or `http:request` refused the request. |
-| `blocked by egress control` | A request to a route's destinations lacks the placeholder, carries a different value, or can't be signed. A bare `aws://` chain that resolved at startup but later stops (a rotated-away credential, a `credential_process` that begins to fail) can't be signed and refuses here; one that is already broken at startup stops `box run` instead. |
+| `blocked by egress control` | A request to a route's destinations lacks the placeholder, carries a different value, or can't be signed. That includes an API Gateway or EC2 host that a signed route matches only by a wildcard. A bare `aws://` chain that resolved at startup but later stops (a rotated-away credential, a `credential_process` that begins to fail) can't be signed and refuses here; one that is already broken at startup stops `box run` instead. |
 | `credential not permitted on a plaintext request` | A plain `http://` request went to a route's destination, including one the gateway [upgrades to HTTPS](#upgrade-plain-http-to-https). |
 | `... the gateway's own listener ...` | The request named the gateway's own port. |
 | `request authority rejected` | The request inside a `CONNECT` named a different host. |

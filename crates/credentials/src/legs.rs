@@ -465,6 +465,15 @@ fn observe_phantom(req: &Outbound<'_>, location: &InjectMode) -> Option<Zeroizin
 /// The two suffixes are disjoint — no host ends with both — so the order here carries no meaning.
 const AWS_HOST_SUFFIXES: [&str; 2] = [".amazonaws.com", ".api.aws"];
 
+/// Whether `host` is a signable AWS host that anyone can create and serve from their own backend.
+///
+/// An API Gateway host forwards to a backend its owner picks. A us-east-1 EC2 public name,
+/// `ec2-<ip>.compute-1.amazonaws.com`, is the owner's instance, and derives a nonsense scope.
+pub(crate) fn is_customer_created_host(host: &str) -> bool {
+    derive_service_region(host)
+        .is_some_and(|(service, region)| service == "execute-api" || region == "compute-1")
+}
+
 /// Derive `(service, region)` from an AWS endpoint host.
 pub(crate) fn derive_service_region(host: &str) -> Option<(String, String)> {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
@@ -647,7 +656,7 @@ mod tests {
         );
         assert!(signing.is_empty(), "a bare sign warns no more: {signing:?}");
 
-        let (at_open, signing) = sign_through_fake("*.amazonaws.com", "aws://prod", 1);
+        let (at_open, signing) = sign_through_fake("s3.us-west-2.amazonaws.com", "aws://prod", 1);
         assert!(
             at_open.is_empty() && signing.is_empty(),
             "a scoped profile emits no warning: {at_open:?} {signing:?}"
@@ -689,8 +698,8 @@ mod tests {
     /// do, print its warning once.
     #[test]
     fn a_destination_warns_once_across_vaults() {
-        let (first, _) = sign_through_fake("*.us-west-2.amazonaws.com", "aws://", 0);
-        let (second, _) = sign_through_fake("*.us-west-2.amazonaws.com", "aws://", 0);
+        let (first, _) = sign_through_fake("sts.us-west-2.amazonaws.com", "aws://", 0);
+        let (second, _) = sign_through_fake("sts.us-west-2.amazonaws.com", "aws://", 0);
         assert_eq!(first.len(), 1, "{first:?}");
         assert!(
             second.is_empty(),
@@ -884,6 +893,161 @@ mod tests {
         assert_eq!(
             derive_service_region("s3.us-east-1.amazonaws.com."),
             Some(("s3".to_string(), "us-east-1".to_string()))
+        );
+    }
+
+    /// Open a signed `aws://prod` vault over `pattern` with the fake provider, and return the
+    /// warnings emitted at open with the vault.
+    fn open_signed(pattern: &str) -> (Vec<String>, Vault) {
+        let _ = drain_captured_warnings();
+        let opened = Vault::open_with_aws_provider(
+            VaultConfig::new(Backend::local(), "tenant-a").route(RouteSpec::signed_aws(
+                DestinationPattern::parse(pattern).unwrap(),
+                Locator::parse_uri("aws://prod").unwrap(),
+            )),
+            Arc::new(FixedProvider),
+        )
+        .expect("the signed route opens");
+        (drain_captured_warnings(), opened.into_vault())
+    }
+
+    /// Ask `vault` for the edits of one GET to `host`, unpaired or paired with a response scrubber.
+    fn attach_to(vault: &Vault, host: &str, paired: bool) -> Result<Option<Attachment>> {
+        let url = format!("https://{host}/");
+        let req = Outbound {
+            destination: Destination {
+                host,
+                port: 443,
+                path: "/",
+            },
+            method: "GET",
+            url: &url,
+            query: "",
+            headers: &[],
+            body: b"",
+        };
+        if paired {
+            Ok(vault
+                .attach_with_redactor(req)?
+                .map(|(attachment, _)| attachment))
+        } else {
+            vault.attach_for(req)
+        }
+    }
+
+    /// Under a wildcard, an API Gateway or us-east-1 EC2 host is refused before signing, on both
+    /// attach paths, while an AWS service host under the same wildcard is still signed.
+    #[test]
+    fn a_wildcard_signed_route_refuses_an_api_gateway_host() {
+        for (pattern, gateway) in [
+            (
+                "*.amazonaws.com",
+                "abc123.execute-api.us-west-2.amazonaws.com",
+            ),
+            (
+                "*.us-west-2.amazonaws.com",
+                "abc123.execute-api.us-west-2.amazonaws.com",
+            ),
+            (
+                "*.execute-api.us-west-2.amazonaws.com",
+                "abc123.execute-api.us-west-2.amazonaws.com",
+            ),
+            ("*.api.aws", "abc123.execute-api.us-west-2.api.aws"),
+            ("*", "abc123.execute-api.us-west-2.amazonaws.com"),
+            ("*.amazonaws.com", "ec2-203-0-113-7.compute-1.amazonaws.com"),
+            (
+                "*.compute-1.amazonaws.com",
+                "ec2-203-0-113-7.compute-1.amazonaws.com",
+            ),
+        ] {
+            let (_, vault) = open_signed(pattern);
+            for paired in [false, true] {
+                let error = attach_to(&vault, gateway, paired)
+                    .expect_err("an unnamed API Gateway host is not signed");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("anyone can create a host like it"),
+                    "{pattern} on {gateway}, paired {paired}: {error}"
+                );
+            }
+        }
+
+        let (_, vault) = open_signed("*.amazonaws.com");
+        let signed = attach_to(&vault, "s3.us-west-2.amazonaws.com", false)
+            .expect("an AWS service host under the wildcard is signed")
+            .expect("a credential is bound for this destination");
+        assert!(
+            signed
+                .set_headers()
+                .any(|(name, _)| name.eq_ignore_ascii_case("authorization")),
+            "the request is signed"
+        );
+    }
+
+    /// A route that names an API Gateway host exactly still signs for it.
+    #[test]
+    fn a_named_api_gateway_host_is_signed() {
+        let host = "abc123.execute-api.us-west-2.amazonaws.com";
+        let (_, vault) = open_signed(host);
+        let signed = attach_to(&vault, host, false)
+            .expect("a named API Gateway host is signed")
+            .expect("a credential is bound for this destination");
+        assert!(
+            signed
+                .set_headers()
+                .any(|(name, _)| name.eq_ignore_ascii_case("authorization")),
+            "the request is signed"
+        );
+    }
+
+    /// A wildcard signed route warns at open and names its destination, and an exact one does not.
+    #[test]
+    fn a_wildcard_signed_route_warns_at_open() {
+        let (warnings, _) = open_signed("*.eu-north-1.amazonaws.com");
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("*.eu-north-1.amazonaws.com")
+                    && warning.contains("Name each host")),
+            "{warnings:?}"
+        );
+
+        let (warnings, _) = open_signed("s3.eu-north-1.amazonaws.com");
+        assert!(warnings.is_empty(), "an exact host warns not: {warnings:?}");
+    }
+
+    /// Each host shape a customer can create under an AWS suffix either derives no scope, so nothing
+    /// is signed for it, or is refused under a wildcard.
+    ///
+    /// A new derivable shape that a customer can create must be refused under a wildcard too.
+    #[test]
+    fn customer_created_aws_hosts_are_unsigned_or_refused() {
+        for host in [
+            "abc123.execute-api.us-west-2.amazonaws.com",
+            "abc123.execute-api.us-west-2.api.aws",
+            "ec2-203-0-113-7.compute-1.amazonaws.com",
+            "attacker-bucket.s3.us-west-2.amazonaws.com",
+            "attacker-bucket.s3-website.us-west-2.amazonaws.com",
+            "my-alb-1234.us-west-2.elb.amazonaws.com",
+            "ec2-203-0-113-7.us-west-2.compute.amazonaws.com",
+            "abc123.appsync-api.us-west-2.amazonaws.com",
+            "search-domain-abc123.us-west-2.es.amazonaws.com",
+            "abc123-ats.iot.us-west-2.amazonaws.com",
+        ] {
+            assert!(
+                derive_service_region(host).is_none() || is_customer_created_host(host),
+                "{host} is signed under a wildcard"
+            );
+        }
+
+        // A legacy S3 bucket host derives a scope, but AWS ends its TLS session, so the bucket owner
+        // never reads the headers.
+        let legacy_bucket = "attacker-bucket.s3.amazonaws.com";
+        assert!(
+            derive_service_region(legacy_bucket).is_some()
+                && !is_customer_created_host(legacy_bucket),
+            "{legacy_bucket}"
         );
     }
 }
