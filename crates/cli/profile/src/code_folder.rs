@@ -124,6 +124,8 @@ impl CodeFolder {
         }
         let staged = tempfile::Builder::new()
             .prefix(".fill-")
+            // tempfile leaves a folder's mode to the umask unless it is given one.
+            .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir_in(code)
             .map_err(|source| io_error("create a folder in", code, source))?;
         for (name, bytes) in &self.copies {
