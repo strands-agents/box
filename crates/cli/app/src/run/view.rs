@@ -794,7 +794,7 @@ mod tests {
             let narrow = text(&banner.view(79, ROWS, 0));
             assert!(narrow.contains(if enabled { "POLICY ON" } else { "POLICY OFF" }));
             assert!(narrow.contains(r"Ctrl+\"));
-            assert!(narrow.contains("All Operations"), "{narrow}");
+            assert!(narrow.contains("Top Denials"), "{narrow}");
             for (width, before) in &layouts {
                 let after = banner.view(*width, ROWS, 0).heading.unwrap().1;
                 assert_eq!(
@@ -826,7 +826,7 @@ mod tests {
         }
         banner.policy.enabled = true;
         banner.policy.changed_at = Some(Instant::now() - Duration::from_secs(6));
-        assert!(text(&banner.view(79, ROWS, 0)).contains("All Operations"));
+        assert!(text(&banner.view(79, ROWS, 0)).contains("Top Denials"));
     }
 
     #[test]
@@ -912,6 +912,7 @@ mod tests {
             "a".repeat(30)
         );
         let mut banner = Banner::new("claude", "/p/profile.toml", "/p/policy.dw");
+        banner.activity = ActivityView::AllOperations;
         banner.record(
             false,
             "fs:read",

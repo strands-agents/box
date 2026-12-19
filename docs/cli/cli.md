@@ -101,7 +101,7 @@ While the view is open, your keys go to `box`, not to the agent:
 
 | Press | To |
 | --- | --- |
-| **Tab** | Switch the table between every decision, which it shows first, the top denials, and the latest denials. |
+| **Tab** | Switch the table between the top denials, which it shows first, the latest denials, and every decision. |
 | **Up**, **Down**, **Page Up**, **Page Down**, **Home**, **End** | Move through the table. The mouse wheel does too. |
 | **Ctrl+Alt+R** | Apply a policy edit you just saved, without restarting the agent. The view says **UPDATE READY** when one is waiting. |
 | **Ctrl+\\** | Turn policy off or on, without restarting the agent. Policy stays off after you go back to the agent, until you turn it on in the view. [What a box does not protect](limitations.md#before-turning-permission-prompts-off) says what policy off still limits. |

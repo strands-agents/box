@@ -651,10 +651,9 @@ mod tests {
         let mut banner = Banner::new("custom", "/run/box.toml", "/run/policy.dw");
         assert_eq!(
             banner.activity,
-            ActivityView::AllOperations,
-            "the view opens on every decision"
+            ActivityView::TopDenials,
+            "the view opens on the top denials"
         );
-        banner.activity = ActivityView::TopDenials;
         banner.record(false, "http:request", "blocked", None, "private");
         banner.record(true, "http:request", "allowed", None, "permit");
         banner.record(false, "http:request", "blocked", None, "private");
