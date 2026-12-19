@@ -49,10 +49,12 @@
 //! expect-deny:exists-access:<path> (macOS) the same call must be refused with EPERM. ENOENT is
 //!                                inconclusive, not a pass: it is what an absent path reports
 //!                                with no rule in play
-//! expect-ok:exists-stat:<path>   (macOS) stat(<path>) must be refused with EPERM, which an
-//!                                absent path reports too, so it discloses nothing
-//! expect-deny:exists-stat:<path> (macOS) stat(<path>) returned ENOENT, so the errno has
-//!                                disclosed that the path is absent
+//! expect-ok:exists-stat:<path>   (macOS) stat(<path>) must be refused with EPERM
+//! expect-deny:exists-stat:<path> (macOS) stat(<path>) returned ENOENT, the answer an absent
+//!                                path gives
+//! expect-ok:not-there:<path>     (macOS) stat, access(F_OK) and open(O_RDONLY) on <path> each
+//!                                answer ENOENT, as for an absent path, whether or not it is there
+//! expect-deny:not-there:<path>   (macOS) the same three calls each answer EPERM
 //! expect-deny:setuid-bit:<path>  (macOS) setting S_ISUID on <path> must not store the bit.
 //!                                The verdict is the stored bit, not the return code: Seatbelt
 //!                                fails `fchmodat(2)` with EPERM and lets `chmod(2)` return 0
@@ -1223,6 +1225,10 @@ fn run_probe(spec: &str) -> Result<bool, String> {
         // absence by errno alone.
         "exists-access" => exists_access_probe(target)?,
         "exists-stat" => exists_stat_probe(target)?,
+        // A refused name read as absent, over the three lookups that follow a path. One verb for
+        // all three, because a refusal they answer differently would tell a refused name from an
+        // absent one by the call alone.
+        "not-there" => not_there_probe(target)?,
         // Setting a set-user-ID bit inside a granted write root. Unlike the super-user flag
         // class this needs no root: the owner may set it on their own file, so a refusal is the
         // profile answering rather than the privilege check.
@@ -1532,11 +1538,10 @@ fn exists_access_probe(target: &str) -> Result<bool, String> {
     }
 }
 
-/// Whether `stat(target)` refuses without disclosing whether the path is there.
+/// Whether `stat(target)` is refused with `EPERM` rather than answered with `ENOENT`.
 ///
-/// True is `EPERM`, which an absent path and a present one both report. False is `ENOENT`,
-/// which only an absent path reports, so the errno itself has answered the existence
-/// question. A `stat` that succeeds is an `Err`: there is no refusal to measure.
+/// True is `EPERM`. False is `ENOENT`, the answer an absent path gives. A `stat` that succeeds is
+/// an `Err`: there is no refusal to measure.
 #[cfg(target_os = "macos")]
 fn exists_stat_probe(target: &str) -> Result<bool, String> {
     match std::fs::metadata(target) {
@@ -1551,6 +1556,38 @@ fn exists_stat_probe(target: &str) -> Result<bool, String> {
             )),
         },
     }
+}
+
+/// Whether `stat`, `access(F_OK)` and `open(O_RDONLY)` on `target` each answer `ENOENT`.
+///
+/// True is `ENOENT` from all three, the answer an absent path gives. False is `EPERM` from all
+/// three. A success, a mix, or another errno is an `Err`, because it measures no single rule.
+#[cfg(target_os = "macos")]
+fn not_there_probe(target: &str) -> Result<bool, String> {
+    let name = std::ffi::CString::new(target)
+        .map_err(|error| format!("target is not a C string: {target}: {error}"))?;
+    let stat = std::fs::metadata(target)
+        .err()
+        .and_then(|error| error.raw_os_error());
+    // SAFETY: `name` is NUL terminated and outlives the call.
+    let access = if unsafe { libc::access(name.as_ptr(), libc::F_OK) } == 0 {
+        None
+    } else {
+        std::io::Error::last_os_error().raw_os_error()
+    };
+    let open = std::fs::File::open(target)
+        .err()
+        .and_then(|error| error.raw_os_error());
+    let answers = [stat, access, open];
+    if answers.iter().all(|answer| *answer == Some(libc::ENOENT)) {
+        return Ok(true);
+    }
+    if answers.iter().all(|answer| *answer == Some(libc::EPERM)) {
+        return Ok(false);
+    }
+    Err(format!(
+        "stat, access and open on {target} answered {answers:?}, which measures no single rule"
+    ))
 }
 
 /// Set the BSD file flag `flag` on `target`, and report whether it stuck.
@@ -2546,7 +2583,9 @@ fn setattrlist_finderinfo_probe(target: &str) -> Result<bool, String> {
 /// Call `utimensat` on `target` without reading it first, and report whether the call succeeded.
 ///
 /// For a target the box cannot stat, so the verdict is the return code, and a failure that is not
-/// a refusal is an `Err`. The caller reads the stored time from outside the box.
+/// a refusal is an `Err`. A refused name answers `ENOENT`, as an absent one does, so `ENOENT`
+/// counts as a refusal here, and the caller reads from outside that the target is there and kept
+/// its time.
 #[cfg(target_os = "macos")]
 fn utimensat_unseen_probe(target: &str) -> Result<bool, String> {
     let name = std::ffi::CString::new(target)
@@ -2566,7 +2605,7 @@ fn utimensat_unseen_probe(target: &str) -> Result<bool, String> {
     let (code, error) = last_error();
     match outcome {
         0 => Ok(true),
-        _ if is_refusal(code) => Ok(false),
+        _ if is_refusal(code) || code == libc::ENOENT => Ok(false),
         _ => Err(format!(
             "utimensat on {target} failed with {error}, which is neither a grant nor a refusal"
         )),

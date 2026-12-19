@@ -154,11 +154,10 @@ fn an_entry_of_a_granted_directory_answers_and_an_ungranted_sibling_does_not() {
                 "expect-deny:exists-stat:{}",
                 project.join("deep").join("nope").display()
             ),
-            // Outside every grant, and still inside the home: refused, present or absent alike.
-            format!("expect-ok:exists-stat:{}", ungranted.display()),
-            format!("expect-deny:exists-access:{}", ungranted.display()),
+            // Outside every grant, and still inside the home: absent, present or not.
+            format!("expect-ok:not-there:{}", ungranted.display()),
             format!(
-                "expect-ok:exists-stat:{}",
+                "expect-ok:not-there:{}",
                 root.join("sibling-that-does-not-exist").display()
             ),
         ],
@@ -180,13 +179,12 @@ fn a_present_name_and_an_absent_name_are_the_same_answer() {
     std::fs::create_dir(&present).expect("a sibling the box is not granted");
     let absent = root.join("sibling-that-does-not-exist");
 
-    // Present and absent report the same refusal, over both operations that answer.
+    // Present and absent both answer that nothing is there, over each lookup.
     let output = probed(
         &root,
         &[
-            format!("expect-deny:exists-access:{}", present.display()),
-            format!("expect-ok:exists-stat:{}", present.display()),
-            format!("expect-ok:exists-stat:{}", absent.display()),
+            format!("expect-ok:not-there:{}", present.display()),
+            format!("expect-ok:not-there:{}", absent.display()),
         ],
     );
 
@@ -230,10 +228,9 @@ fn every_spelling_of_the_operator_home_answers_nothing() {
 
     let mut probes = Vec::new();
     for respelled in &respellings {
-        probes.push(format!("expect-deny:exists-access:{}", respelled.display()));
-        probes.push(format!("expect-ok:exists-stat:{}", respelled.display()));
+        probes.push(format!("expect-ok:not-there:{}", respelled.display()));
         probes.push(format!(
-            "expect-ok:exists-stat:{}",
+            "expect-ok:not-there:{}",
             respelled
                 .parent()
                 .expect("a parent")
@@ -268,7 +265,7 @@ fn no_respelling_of_a_refused_path_answers() {
     std::os::unix::fs::symlink(&absent, &to_absent).expect("planted dangling link");
 
     let text = present.display().to_string();
-    let mut respellings = vec![
+    let respellings = vec![
         // Lexical variants the kernel normalizes before Seatbelt matches.
         format!("/{text}"),
         text.replacen('/', "/./", 1),
@@ -283,14 +280,20 @@ fn no_respelling_of_a_refused_path_answers() {
             .strip_prefix("/")
             .expect("the fixture path is absolute"),
     );
-    if through_a_linked_prefix.exists() {
-        respellings.push(through_a_linked_prefix.display().to_string());
-    }
-
     let mut probes = Vec::new();
     for respelled in &respellings {
-        probes.push(format!("expect-deny:exists-access:{respelled}"));
-        probes.push(format!("expect-ok:exists-stat:{respelled}"));
+        probes.push(format!("expect-ok:not-there:{respelled}"));
+    }
+    // The box cannot look up `/Volumes`, so the linked prefix refuses present and absent alike.
+    if through_a_linked_prefix.exists() {
+        let linked_absent = Path::new("/Volumes/Macintosh HD").join(
+            absent
+                .strip_prefix("/")
+                .expect("the fixture path is absolute"),
+        );
+        for linked in [&through_a_linked_prefix, &linked_absent] {
+            probes.push(format!("expect-ok:exists-stat:{}", linked.display()));
+        }
     }
     let output = probed(&root, &probes);
 

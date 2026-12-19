@@ -3417,7 +3417,7 @@ mod tests {
             home.display()
         );
         let exist_deny = format!(
-            "(deny file-test-existence (subpath \"{}\"))",
+            "(deny file-test-existence (subpath \"{}\") (with errno 2))",
             home.display()
         );
         let profile = |reach| {
@@ -3564,7 +3564,7 @@ mod tests {
         };
 
         let home_deny = format!(
-            "(deny file-test-existence (subpath \"{}\"))",
+            "(deny file-test-existence (subpath \"{}\") (with errno 2))",
             home.display()
         );
         let bin_allow = rule("file-test-existence", "subpath", &root.join("bin"));

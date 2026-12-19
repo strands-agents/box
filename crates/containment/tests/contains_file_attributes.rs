@@ -162,7 +162,7 @@ fn with_the_switch_a_write_root_still_refuses_flags_acls_ownership_and_chmod_set
 }
 
 /// With the switch, a protected object, a refused path inside the write root, and a path outside
-/// every write root stay unwritable.
+/// every write root stay unwritable, and the refused path answers as absent.
 #[test]
 fn with_the_switch_a_protected_object_a_refused_path_and_an_outside_path_stay_refused() {
     use std::os::unix::fs::MetadataExt as _;
@@ -172,6 +172,7 @@ fn with_the_switch_a_protected_object_a_refused_path_and_an_outside_path_stay_re
         .expect("the refused fixture")
         .mtime();
     fixture.expect(&[
+        ("expect-ok", "not-there", &fixture.refused),
         ("expect-deny", "write", &fixture.refused),
         ("expect-deny", "utimensat-unseen", &fixture.refused),
         ("expect-deny", "write", &fixture.protected),

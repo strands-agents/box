@@ -69,6 +69,8 @@ File access has several separate parts. Knowing that a file exists, listing its 
 | List directories | Enumerate directory entries without granting file-content reads. | `list` names a directory tree. |
 | Inspect file information | Query metadata, such as existence and attributes, without reading file contents. | The agent's `metadata` list names a directory tree. |
 
+A path under the operator's home that no grant names answers as absent. The profile refuses its existence test with `ENOENT`, so every call that looks the path up fails with "no such file or directory", whether it reads, queries metadata, or writes, and whether or not the path is there. Linux gives the same answer, because an ungranted path is not in the sandbox view. A program that searches the parent directories for a configuration file therefore reads each refused name as absent. The box's private state, the credential stores, and each `deny` entry answer the same way wherever they are. Outside the home, a path that exists and that no grant names is refused with `EPERM`, and an existence test reports that it is there.
+
 Setting `workspace` chooses the program's initial working directory. Setting `HOME` chooses its home directory. Neither setting grants access to the contents of that directory.
 
 The process also needs system libraries and other runtime files. Box adds a [minimum set of system paths](decisions.md#the-runtime-minimum-is-two-sets-and-the-agent-takes-the-smaller-one) to the filesystem grants configured by the operator. The agent and external tools receive different sets, and [`os-paths.macos.json`](../../crates/containment/src/containment-data/os-paths.macos.json) lists both.

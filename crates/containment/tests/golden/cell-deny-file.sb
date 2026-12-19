@@ -112,12 +112,14 @@
 
 ; The existence test, refused across the operator's home. Denying by default leaves it answerable,
 ; and denying this one operation is what makes an absent path and a refused path indistinguishable.
+; Each deny answers ENOENT, as an absent path does, so a tool that walks up the tree for a file
+; reads the refused name as absent, as on Linux.
 ; Three parts in one block, and their order decides the outcome under last-match-wins: the home
 ; first, then the operation allowed back on each granted path and on the ancestor chain a lookup
 ; walks, then every credential store denied last. A machine-wide deny is unavailable, because it
 ; refuses the workload's own exec.
-(deny file-test-existence (subpath "{PASSWD_HOME}"))
-(deny file-test-existence (subpath "/System/Volumes/Data{PASSWD_HOME}"))
+(deny file-test-existence (subpath "{PASSWD_HOME}") (with errno 2))
+(deny file-test-existence (subpath "/System/Volumes/Data{PASSWD_HOME}") (with errno 2))
 (allow file-test-existence (path-ancestors "{ROOT}/agent"))
 (allow file-test-existence (literal "{ROOT}/agent"))
 (allow file-test-existence (path-ancestors "{ROOT}/proxy-ca.pem"))
@@ -125,7 +127,8 @@
 (allow file-test-existence (path-ancestors "{ROOT}/home"))
 (allow file-test-existence (subpath "{ROOT}/home"))
 
-; Refused trees remain closed to content reads, writes, and execution.
+; Refused trees remain closed to content reads, writes, and execution. A lookup there answers
+; ENOENT, as an absent path does.
 (deny file-read* (literal "{ROOT}/home/secrets.env"))
 (deny file-write* (literal "{ROOT}/home/secrets.env"))
 (deny file-write-data (literal "{ROOT}/home/secrets.env"))
@@ -136,7 +139,7 @@
 (deny file-write-times (literal "{ROOT}/home/secrets.env"))
 (deny file-read-data (literal "{ROOT}/home/secrets.env"))
 (deny file-read-metadata (literal "{ROOT}/home/secrets.env"))
-(deny file-test-existence (literal "{ROOT}/home/secrets.env"))
+(deny file-test-existence (literal "{ROOT}/home/secrets.env") (with errno 2))
 (deny process-exec (literal "{ROOT}/home/secrets.env"))
 (deny file-map-executable (literal "{ROOT}/home/secrets.env"))
 (deny network-bind (literal "{ROOT}/home/secrets.env"))
@@ -152,7 +155,7 @@
 (deny file-write-times (literal "/System/Volumes/Data{ROOT}/home/secrets.env"))
 (deny file-read-data (literal "/System/Volumes/Data{ROOT}/home/secrets.env"))
 (deny file-read-metadata (literal "/System/Volumes/Data{ROOT}/home/secrets.env"))
-(deny file-test-existence (literal "/System/Volumes/Data{ROOT}/home/secrets.env"))
+(deny file-test-existence (literal "/System/Volumes/Data{ROOT}/home/secrets.env") (with errno 2))
 (deny process-exec (literal "/System/Volumes/Data{ROOT}/home/secrets.env"))
 (deny file-map-executable (literal "/System/Volumes/Data{ROOT}/home/secrets.env"))
 (deny network-bind (literal "/System/Volumes/Data{ROOT}/home/secrets.env"))
@@ -168,7 +171,7 @@
 (deny file-write-times (literal "{ROOT}/home/not-yet-written.env"))
 (deny file-read-data (literal "{ROOT}/home/not-yet-written.env"))
 (deny file-read-metadata (literal "{ROOT}/home/not-yet-written.env"))
-(deny file-test-existence (literal "{ROOT}/home/not-yet-written.env"))
+(deny file-test-existence (literal "{ROOT}/home/not-yet-written.env") (with errno 2))
 (deny process-exec (literal "{ROOT}/home/not-yet-written.env"))
 (deny file-map-executable (literal "{ROOT}/home/not-yet-written.env"))
 (deny network-bind (literal "{ROOT}/home/not-yet-written.env"))
@@ -184,7 +187,7 @@
 (deny file-write-times (literal "/System/Volumes/Data{ROOT}/home/not-yet-written.env"))
 (deny file-read-data (literal "/System/Volumes/Data{ROOT}/home/not-yet-written.env"))
 (deny file-read-metadata (literal "/System/Volumes/Data{ROOT}/home/not-yet-written.env"))
-(deny file-test-existence (literal "/System/Volumes/Data{ROOT}/home/not-yet-written.env"))
+(deny file-test-existence (literal "/System/Volumes/Data{ROOT}/home/not-yet-written.env") (with errno 2))
 (deny process-exec (literal "/System/Volumes/Data{ROOT}/home/not-yet-written.env"))
 (deny file-map-executable (literal "/System/Volumes/Data{ROOT}/home/not-yet-written.env"))
 (deny network-bind (literal "/System/Volumes/Data{ROOT}/home/not-yet-written.env"))

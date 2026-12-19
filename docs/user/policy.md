@@ -110,9 +110,10 @@ Three refusals look like a denial, and no `permit` lifts them:
   removed, or run by the agent under a name that only a stdio `[mcp.<name>]` declares, is refused
   whatever the policy says.** The tail is `[tool-grammar]`, then the
   reason, then `No policy can permit it.` [`shell:spawn`](shell.md#shellspawn) states the cases.
-- **A file tool of the harness itself fails with "operation not permitted" on macOS, or "no such
-  file or directory" on Linux, and the decision log holds no record.** The path is outside every
-  `[agent.filesystem]` list. Add it to a list in `box.toml` if the agent is meant to reach it.
+- **A file tool of the harness itself fails with "no such file or directory", and the decision log
+  holds no record.** The path is outside every `[agent.filesystem]` list. On macOS, a path that
+  exists outside the operator's home fails with "operation not permitted" instead. Add the path to
+  a list in `box.toml` if the agent is meant to reach it.
 
 ## The actions
 

@@ -73,6 +73,10 @@ const RUNTIME_SERVICES: &str = "{{RUNTIME_SERVICES}}";
 const DENY_EXISTENCE: &str = "{{DENY_EXISTENCE}}";
 const DENY_REFUSED: &str = "{{DENY_REFUSED}}";
 const IDENTITY_LOOKUP: &str = "{{IDENTITY_LOOKUP}}";
+/// The answer to a refused existence test, which sets the errno of every lookup through the name:
+/// `ENOENT`, which an absent path gives too, so a refused name and an absent one stay alike and a
+/// tool that walks up the tree for a file moves on, as on Linux, where an ungranted path is absent.
+const NOT_THERE: &str = "(with errno 2)";
 /// Not a cell: the leaf-only additive overlay (broad exec). Empty for the agent box.
 const LEAF_OVERLAY: &str = "{{LEAF_OVERLAY}}";
 
@@ -664,7 +668,7 @@ pub(crate) fn render_profile_with_streams(
         }
         let escaped_home = escaped(home)?;
         cells.entry(DENY_EXISTENCE).or_default().push_str(&format!(
-            "(deny file-test-existence (subpath \"{escaped_home}\"))\n"
+            "(deny file-test-existence (subpath \"{escaped_home}\") {NOT_THERE})\n"
         ));
     }
     // Leaf discovery
@@ -698,7 +702,7 @@ pub(crate) fn render_profile_with_streams(
                 let Some(spelling) = spelling else { continue };
                 let escaped_deny = escaped(&spelling)?;
                 cells.entry(DENY_EXISTENCE).or_default().push_str(&format!(
-                    "(deny file-test-existence (subpath \"{escaped_deny}\"))\n\
+                    "(deny file-test-existence (subpath \"{escaped_deny}\") {NOT_THERE})\n\
                      (deny file-read-metadata (subpath \"{escaped_deny}\"))\n"
                 ));
             }
@@ -748,7 +752,7 @@ pub(crate) fn render_profile_with_streams(
     for path in credential_store_paths(config.operator_home())? {
         let path = escaped(&path)?;
         cells.entry(DENY_EXISTENCE).or_default().push_str(&format!(
-            "(deny file-test-existence (subpath \"{path}\"))\n"
+            "(deny file-test-existence (subpath \"{path}\") {NOT_THERE})\n"
         ));
         if discovering {
             // Discovery allowed metadata across the home, so a credential store needs its own
@@ -793,7 +797,8 @@ pub(crate) fn render_profile_with_streams(
     }
 
     // Each refused tree or file keeps every spelling, its data-volume twin included, closed to
-    // content reads, writes, and execution, whether or not the path exists.
+    // content reads, writes, and execution, whether or not the path exists. A lookup there
+    // answers `NOT_THERE`.
     for refused in config.refusals() {
         let filter = if refused.scope == Scope::File {
             "literal"
@@ -816,7 +821,7 @@ pub(crate) fn render_profile_with_streams(
                  (deny file-write* ({filter} \"{path}\"))\n\
                  {}(deny file-read-data ({filter} \"{path}\"))\n\
                  (deny file-read-metadata ({filter} \"{path}\"))\n\
-                 (deny file-test-existence ({filter} \"{path}\"))\n\
+                 (deny file-test-existence ({filter} \"{path}\") {NOT_THERE})\n\
                  (deny process-exec ({filter} \"{path}\"))\n\
                  (deny file-map-executable ({filter} \"{path}\"))\n\
                  (deny network-bind ({filter} \"{path}\"))\n\
@@ -1436,7 +1441,8 @@ mod tests {
         let profile = render_profile(&config).expect("the exception renders");
         let escaped_store =
             escaped(&store.canonicalize().expect("the store resolves")).expect("the path escapes");
-        let deny = format!("(deny file-test-existence (subpath \"{escaped_store}\"))");
+        let deny =
+            format!("(deny file-test-existence (subpath \"{escaped_store}\") (with errno 2))");
         let allow = format!("(allow file-test-existence (subpath \"{escaped_store}\"))");
 
         assert!(
@@ -1512,7 +1518,7 @@ mod tests {
         let escaped_home = escaped(&home_path).expect("the home escapes");
         assert!(
             profile.contains(&format!(
-                "(deny file-test-existence (subpath \"{escaped_home}\"))"
+                "(deny file-test-existence (subpath \"{escaped_home}\") (with errno 2))"
             )),
             "the agent box keeps its home existence-deny: {profile}"
         );
@@ -2254,7 +2260,8 @@ mod tests {
         let escaped_store = escaped(&store).expect("the store escapes");
         let home_exist_allow = format!("(allow file-test-existence (subpath \"{escaped_home}\"))");
         let home_meta_allow = format!("(allow file-read-metadata (subpath \"{escaped_home}\"))");
-        let store_exist_deny = format!("(deny file-test-existence (subpath \"{escaped_store}\"))");
+        let store_exist_deny =
+            format!("(deny file-test-existence (subpath \"{escaped_store}\") (with errno 2))");
         let store_meta_deny = format!("(deny file-read-metadata (subpath \"{escaped_store}\"))");
 
         assert!(
@@ -2265,9 +2272,10 @@ mod tests {
             profile.contains(&home_meta_allow),
             "discovery allows home metadata: {profile}"
         );
+        // The rule's head alone, so the absence holds whatever modifier the deny carries.
         assert!(
             !profile.contains(&format!(
-                "(deny file-test-existence (subpath \"{escaped_home}\"))"
+                "(deny file-test-existence (subpath \"{escaped_home}\")"
             )),
             "the home existence-deny is suppressed under discovery: {profile}"
         );
@@ -2336,7 +2344,8 @@ mod tests {
         let escaped_boxes = escaped(&boxes).expect("boxes escapes");
         let escaped_cert = escaped(&cert).expect("cert escapes");
         let home_meta_allow = format!("(allow file-read-metadata (subpath \"{escaped_home}\"))");
-        let boxes_exist_deny = format!("(deny file-test-existence (subpath \"{escaped_boxes}\"))");
+        let boxes_exist_deny =
+            format!("(deny file-test-existence (subpath \"{escaped_boxes}\") (with errno 2))");
         let boxes_meta_deny = format!("(deny file-read-metadata (subpath \"{escaped_boxes}\"))");
         let cert_exist_allow = format!("(allow file-test-existence (subpath \"{escaped_cert}\"))");
         let cert_meta_allow = format!("(allow file-read-metadata (subpath \"{escaped_cert}\"))");
@@ -2401,7 +2410,7 @@ mod tests {
             profile.contains(&format!(
                 "(deny file-read-metadata (subpath \"{escaped_twin}\"))"
             )) && profile.contains(&format!(
-                "(deny file-test-existence (subpath \"{escaped_twin}\"))"
+                "(deny file-test-existence (subpath \"{escaped_twin}\") (with errno 2))"
             )),
             "the box-state data-volume twin is denied too: {profile}"
         );
@@ -2427,7 +2436,7 @@ mod tests {
         let escaped_home = escaped(&home_path).expect("the home escapes");
         assert!(
             profile.contains(&format!(
-                "(deny file-test-existence (subpath \"{escaped_home}\"))"
+                "(deny file-test-existence (subpath \"{escaped_home}\") (with errno 2))"
             )),
             "the agent box keeps its home existence-deny: {profile}"
         );
@@ -2475,7 +2484,7 @@ mod tests {
         );
         assert!(
             profile.contains(&format!(
-                "(deny file-test-existence (subpath \"{escaped_home}\"))"
+                "(deny file-test-existence (subpath \"{escaped_home}\") (with errno 2))"
             )),
             "the home keeps its existence-deny when only a child is discovered: {profile}"
         );
@@ -2568,7 +2577,12 @@ mod tests {
         let escaped_refused = escaped(&refused).expect("the refusal escapes");
         for operation in ["file-test-existence", "file-read-metadata"] {
             let allow = format!("(allow {operation} (subpath \"{escaped_home}\"))");
-            let deny = format!("(deny {operation} (subpath \"{escaped_refused}\"))");
+            let errno = if operation == "file-test-existence" {
+                " (with errno 2)"
+            } else {
+                ""
+            };
+            let deny = format!("(deny {operation} (subpath \"{escaped_refused}\"){errno})");
             assert!(
                 profile.rfind(&deny).expect("the refusal deny renders")
                     > profile.rfind(&allow).expect("the discovery allow renders"),
@@ -3091,9 +3105,14 @@ mod tests {
                 "process-exec",
                 "file-map-executable",
             ] {
+                let errno = if operation == "file-test-existence" {
+                    " (with errno 2)"
+                } else {
+                    ""
+                };
                 assert!(
                     profile.contains(&format!(
-                        "(deny {operation} (subpath \"{}\"))",
+                        "(deny {operation} (subpath \"{}\"){errno})",
                         refused.display()
                     )),
                     "the {operation} refusal must remain: {profile}"

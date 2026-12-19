@@ -727,9 +727,9 @@ under the home. On macOS, it has the following access:
   its whole toolchain](decisions.md#a-leaf-runs-its-whole-toolchain-and-loads-what-it-builds).
 - It can load files in its own writable grants as code. It cannot do so elsewhere in the home,
   system directories, or box state.
-- It can test existence and read metadata across the home, so a probe for `~/.gitconfig` can report
-  "not found". Contents stay behind its `read` grants, and the box directory and credential stores
-  stay hidden. See [a tool or MCP server discovers existence and
+- It can test existence and read metadata across the home, so a probe for `~/.gitconfig` finds the
+  file when it is there. Contents stay behind its `read` grants, and the box directory and
+  credential stores answer as absent. See [a tool or MCP server discovers existence and
   metadata](decisions.md#a-leaf-discovers-existence-and-metadata-content-stays-gated).
 - It receives both the agent and toolchain runtime sets.
 - It can read the `net.*` system settings and use a routing socket at startup. A bundled JavaScript

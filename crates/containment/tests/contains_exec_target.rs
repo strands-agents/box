@@ -309,8 +309,10 @@ fn private_executables_cross_the_boundary(read_installation: bool) {
     std::fs::write(&config_path, &json).expect("write probe config");
     let mut probes = vec![
         format!("expect-deny:read-errno:{}", alias.display()),
+        // The loaded authority answers its identity lookup, so its read is the refusal; its
+        // sibling in the refused tree answers as absent.
         format!("expect-deny:read-errno:{}", authority.display()),
-        format!("expect-deny:read-errno:{}", sibling.display()),
+        format!("expect-ok:not-there:{}", sibling.display()),
         format!("expect-deny:write:{}", protected.display()),
     ];
     if read_installation {
@@ -749,13 +751,12 @@ fn no_credential_store_answers_an_existence_test() {
     let mut command = Command::new(&probe);
     command.arg(&config_path);
     for anchor in &protected {
-        // The anchor, and a child that certainly is not there. Both must report EPERM.
+        // The anchor, and a child that certainly is not there. Both must answer as absent.
         for path in [
             anchor.clone(),
             anchor.join("absent-c2f0b7d4-existence-probe"),
         ] {
-            command.arg(format!("expect-deny:exists-access:{}", path.display()));
-            command.arg(format!("expect-ok:exists-stat:{}", path.display()));
+            command.arg(format!("expect-ok:not-there:{}", path.display()));
         }
     }
     let output = command.output().expect("spawn containment-test-probe");
