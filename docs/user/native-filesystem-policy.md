@@ -295,7 +295,7 @@ If both builds support the same policy history format, run once with the current
 This writes a version 21 record while retaining that history.
 Changing TOML alone does not rewrite an existing record.
 
-The [Dogwood 1.1.2 upgrade](policy.md#start-with-fresh-history-after-a-dogwood-upgrade) requires a new box directory.
+A box directory created before Dogwood 1.1.2 [requires a new box directory](policy.md#start-with-fresh-history-after-a-dogwood-upgrade).
 To return to the earlier build, use its preserved configuration and box directory.
 Keep the old and new directories separate.
 Activity recorded in the new directory does not carry back; Box does not convert that history.

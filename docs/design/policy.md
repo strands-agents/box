@@ -289,20 +289,20 @@ the history omits that outcome and a `::response` count is too low.
 
 ### Dogwood upgrades
 
-Box pins the Dogwood language and local engine packages to 1.1.2. The adapter marks new history
+Box pins `dogwood-language` to 1.2.1 and `dogwood-local-engine` to 1.2.0. The adapter marks new history
 with Box-owned compatibility generation `1` under `box.dogwood.history-generation`. The generation
 identifies compatible saved policies and activity, independently of the package versions. Change it
 only when recovery or policy/state identity changes make existing history incompatible. Compatible
 package upgrades retain the generation. The adapter refuses previously used history without a
 supported generation before recovery or policy reconciliation. The workload does not start.
 
-The operator can keep the old box directory and select a new directory for the new build. The
-new directory has no earlier activity, so counts reset and history-based prerequisites must be
+History written before Dogwood 1.1.2 has no generation. The operator can keep the old box directory
+and select a new directory for the new build. The new directory has no earlier activity, so counts reset and history-based prerequisites must be
 satisfied again. Box does not erase or convert the old directory's history. See
 [start with fresh history](../user/policy.md#start-with-fresh-history-after-a-dogwood-upgrade).
 
-*Figure: the Box policy adapter uses Dogwood 1.1.2 in a new box directory. The old history stays
-with the old directory. Box batches history writes.*
+*Figure: moving from Dogwood 1.0.0 history, the Box policy adapter uses a new box directory. The old
+history stays with the old directory. Box batches history writes.*
 
 ![Before the upgrade, the Box policy adapter uses dogwood-language and dogwood-local-engine 1.0.0. After the upgrade, it uses both packages at 1.1.2 and dogwood-language depends on dogwood-syntax 1.1.2. The new box directory starts with fresh history; the old history remains separate. Cedar and redb versions remain fixed. Box batches history writes.](images/dogwood-upgrade.png)
 
@@ -436,8 +436,10 @@ The inert-rule check sorts each rule into one of three classes:
   that is provably inert, such as one ending in `/`, is still refused. A rule that covers every home-relative form the pattern reaches, or leaves the home out in an
   `unless` clause, does not warn. The exact forms are listed once, in
   [the user page](../user/policy.md#a-literal-that-nothing-can-match).
-- The validator accepts two forms it cannot prove inert: a comparison between different enum types
-  and a `has`-guarded read of `context.output` outside a `when temporal` clause.
+- The validator refuses a condition that is false for every request, such as a comparison between
+  different enum types.
+- The validator accepts one form it cannot prove inert: a `has`-guarded read of `context.output`
+  outside a `when temporal` clause.
 
 A refusal names the rule and says what to write instead.
 
@@ -459,7 +461,7 @@ has these limits:
 
 - Decisions serialize. Every decision waits for one disk sync and for the one lock, so requests in a
   burst wait for earlier decisions.
-- A temporal macro can lose its history. In Dogwood 1.1.2, a rule that calls a temporal macro such
+- A temporal macro can lose its history. In the pinned Dogwood, a rule that calls a temporal macro such
   as `count_within` loses its accumulated state when the text before the call changes, even by a
   comment. A rule written inline keeps its state. Nothing Box ships calls a macro.
 - A verdict is allow or deny. No rule can pause a request for human approval. See [there is no

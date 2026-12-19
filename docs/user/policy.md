@@ -548,7 +548,8 @@ Cargo rejects builds that request the retired feature.
 
 ## Start with fresh history after a Dogwood upgrade
 
-This upgrade to Dogwood 1.1.2 requires a new box directory. If the configured directory contains
+A box directory created before Dogwood 1.1.2 needs a new box directory. A box directory created
+by a later build keeps its history. If the configured directory contains
 unsupported history, Box refuses to start the workload. The error directs you to start with a new
 box directory; Box does not erase or convert the old history. Later restarts reuse the new history.
 
@@ -1037,6 +1038,23 @@ when { context.input.path like "*/Users/dev/project/*" };
 rule @id("later_home") compares context.input.path with the pattern "*/Users/dev/project/*", which names the operator home after a wildcard; a path under the operator home is spelled ~/…, so the pattern may match nothing
 ```
 
+### A condition no request can satisfy
+
+Each action has its own set of operation values, and a value from another action's set never
+matches. This `fs:read` rule compares with a write operation:
+
+```text
+permit (principal, action == Box::Action::"fs:read", resource)
+when { context.input.operation == Box::FsWriteOperation::"write_content" };
+```
+
+```text
+policy fails schema validation: for policy `policy_0`, policy is impossible: the policy expression evaluates to false for all valid requests at line 1, column 1 (no request the rule's scope admits satisfies its condition, so the rule never applies; check the scope's principal and resource types against the action's `appliesTo`, and the condition)
+```
+
+The same refusal covers any condition that is false for every request, such as `when { false }`.
+Use the operation from the action's own set, here `Box::FsReadOperation::"read_content"`.
+
 ### A rule that checks `context.input` for two kinds of action
 
 The same field name can mean different things on different actions. On `fs:read`, `path` is a
@@ -1218,12 +1236,9 @@ cap.
 
 ### A rule that loads and never matches
 
-The box refuses what it can prove inert. Two shapes load and decide nothing:
-
-- `context.input.operation == Box::FsWriteOperation::"write_content"` on `fs:read`. Each action
-  has its own set of operation values, and a value from another action's set never matches.
-- `context has output && context.output.status == 200` outside `when temporal`. A decision carries
-  no `output`; only a `::response` event does.
+The box refuses what it can prove inert. One shape still loads and decides nothing:
+`context has output && context.output.status == 200` outside `when temporal`. A decision carries no
+`output`; only a `::response` event does.
 
 ### A reused box whose history and record disagree
 

@@ -894,8 +894,8 @@ the run.
 
 The cost has three parts. A policy that loaded yesterday stops the box when a check is added. The
 home check judges a literal against this operator's home, so one policy text loads on one machine
-and refuses on another. Some inert rules remain unprovable and still load: a comparison across two
-enum types, and a `has`-guarded read of `context.output` outside a temporal clause.
+and refuses on another. Some inert rules remain unprovable and still load, such as a `has`-guarded read of
+`context.output` outside a temporal clause.
 
 The loader judges a cap written as a `permit` against the other rules. It refuses the cap if another
 permit admits the same action without a condition because one permit cannot narrow another. It warns

@@ -94,6 +94,6 @@ fn crates_io_generator_composes_with_box_and_preserves_closed_context() {
     );
     assert!(
         extra.is_err(),
-        "Cedar 4.11.0 must reject an input field absent from the generated schema"
+        "Cedar must reject an input field absent from the generated schema"
     );
 }

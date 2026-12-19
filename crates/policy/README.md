@@ -338,9 +338,9 @@ The enums are `Box::FsReadOperation` (`read_content`, `read_metadata`, `enumerat
 `set_permissions`, `symlink`), `Box::FsDeleteOperation` (`remove_file`, `remove_dir`),
 `Box::FsMoveOperation` (`rename`), and `Box::FsOtherOperation` (`other`). A verb the enum does
 not declare — a misspelling, or a verb from another action spelled with this action's
-enum — is a load error, not a rule that quietly never matches. One caveat: comparing
-against another enum's value (`Box::FsWriteOperation::"write_content"` in an `fs:read`
-rule) loads and is statically false, because Cedar permits `==` across entity types.
+enum — is a load error, not a rule that quietly never matches. Comparing against another
+enum's value (`Box::FsWriteOperation::"write_content"` in an `fs:read` rule) is refused too,
+because the condition is false for every request.
 
 A temporal predicate names the coarse action and may bind `operation` to keep the fine
 distinction: `Box::Action::"fs:read"::response{ input.path: …, input.operation: Box::FsReadOperation::"read_content" }`.
@@ -507,9 +507,9 @@ Rules written against history:
   engine attempts a checkpoint. A successful checkpoint snapshots monitor state and removes
   the covered log records. A failed checkpoint increases the durable log replay depth.
 
-## Dogwood 1.1.2 history
+## Dogwood history
 
-The runtime pins both `dogwood-language` and `dogwood-local-engine` to `1.1.2`.
+The runtime pins `dogwood-language` to `1.2.1` and `dogwood-local-engine` to `1.2.0`.
 `PolicyEngine::open` marks a new history with Box-owned compatibility generation `1` under
 `box.dogwood.history-generation`. This generation identifies compatible saved policies and activity;
 it is independent of the Dogwood package version. Change it only when recovery or policy/state
@@ -517,8 +517,8 @@ identity changes make saved history incompatible. Compatible package upgrades re
 The adapter refuses previously used history without a supported generation before recovery or
 policy reconciliation.
 
-To adopt this build, deliberately select a new history file. Box operators select a new box
-directory through `box_dir`; see [the upgrade procedure](../../docs/user/policy.md#start-with-fresh-history-after-a-dogwood-upgrade).
+To adopt a build from history written before Dogwood 1.1.2, deliberately select a new history
+file. Box operators select a new box directory through `box_dir`; see [the upgrade procedure](../../docs/user/policy.md#start-with-fresh-history-after-a-dogwood-upgrade).
 Earlier activity does not carry over: counts start at zero, and prior events no longer satisfy
 history-based prerequisites. The adapter does not erase or convert existing history.
 
