@@ -30,7 +30,8 @@ BOXPID=$!
 # Sample Box's open descriptors once a second (boxfs holds one per known inode).
 [ -n "${WL:-}" ] && ( while kill -0 $BOXPID 2>/dev/null; do echo "$(date +%s) $(ls /proc/$BOXPID/fd 2>/dev/null | wc -l)" >> /handoff/fdcount; sleep 1; done ) &
 i=0; while [ ! -s /handoff/workload.env ] && [ $i -lt 200 ]; do sleep 0.1; i=$((i+1)); done
-EG=$(sed -n 's/^declare -x HTTPS_PROXY="http:\/\/127.0.0.1:\([0-9]*\)"/\1/p' /handoff/workload.env)
+# The proxy URL carries the run's caller credentials before the address; take the port after them.
+EG=$(sed -n 's/^declare -x HTTPS_PROXY="[^"]*:\([0-9]*\)"$/\1/p' /handoff/workload.env)
 OT=$(sed -n 's/^declare -x OTEL_EXPORTER_OTLP_ENDPOINT="http:\/\/127.0.0.1:\([0-9]*\)"/\1/p' /handoff/workload.env)
 S=/home/box/pair/state
 B="setpriv --reuid=1000 --regid=1000 --clear-groups"
