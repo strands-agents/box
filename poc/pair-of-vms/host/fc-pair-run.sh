@@ -1,16 +1,19 @@
 #!/bin/bash
-# PROTOTYPE (Firecracker): host orchestrator for the pair of VMs on Firecracker (Marc's fork plus
-# the vhost-user-fs device). Usage: fc-pair-run.sh AGENT_CMD...
+# PROTOTYPE (Firecracker): host orchestrator for the pair of VMs on Firecracker, built from the
+# fork's `box` branch with its vhost-user-fs device. Usage: fc-pair-run.sh AGENT_CMD...
 # Scope: the file path only. The agent's boxfs mount goes agent kernel -> Firecracker
 # vhost-user-fs -> vufs-relay (host) -> trusted VM's vsock 1028 -> boxfs in Box. The handoff and
 # contract shares are stock virtiofsd through the same device. No NIC in either VM.
 set -u
 ulimit -n 524288
-FC=${FC:-$HOME/fc-mb/build/cargo_target/release/firecracker}
+# The musl build carries Firecracker's default seccomp filter, which allows the fs device's calls.
+FC=${FC:-$HOME/fc-box/build/cargo_target/aarch64-unknown-linux-musl/release/firecracker}
+FC_ARGS=${FC_ARGS:-}   # --no-seccomp for a gnu build, which has no default filter
 KERNEL=${KERNEL:-$HOME/linux-6.1.195/arch/arm64/boot/Image}
 RELAY=${RELAY:-$HOME/vufs-relay/target/release/vufs-relay}
 VFSD=/usr/libexec/virtiofsd
-H=/srv/handoff; P=/tmp/pair; I=/srv/fc
+# Per-user paths, so concurrent runs on one host do not share sockets or images.
+H=${HANDOFF:-/srv/handoff}; P=${PAIR_DIR:-/tmp/pair}; I=${FC_IMAGES:-/srv/fc}
 pids=()
 cleanup() { for p in "${pids[@]}"; do kill $p 2>/dev/null; done; }
 trap cleanup EXIT
@@ -36,7 +39,7 @@ for i in $(seq 50); do [ -S $P/vfsd-handoff.sock ] && break; sleep 0.05; done
 PENV="REMOTE_EXEC= BOXFS=${BOXFS:-} BOXFS_PLANT=${BOXFS_PLANT:-} BOXFS_LOCAL=${BOXFS_LOCAL:-} BOXFS_STATE=${BOXFS_STATE:-} BOXFS_PERF= BOXFS_TTL_MS=${BOXFS_TTL_MS:-0} BOXCFG=${BOXCFG:-/poc/fc/box.toml} WL= BOXFS_NOFILE= BOXFS_DIR_FDS=${BOXFS_DIR_FDS:-}"
 vm_config policy 3 ${POLICY_CPUS:-4} ${POLICY_MEM:-2048} "{\"fs_id\": \"handoff\", \"socket\": \"$P/vfsd-handoff.sock\"}" "$PENV -- /poc/policy-init.sh"
 T0=$(date +%s.%N)
-$FC --no-api --no-seccomp --config-file $P/policy.json --id policy > $P/policy-console.log 2>&1 & POLICY=$!; pids+=($POLICY)
+$FC --no-api $FC_ARGS --config-file $P/policy.json --id policy > $P/policy-console.log 2>&1 & POLICY=$!; pids+=($POLICY)
 for i in $(seq 300); do [ -e $H/ready ] && break; kill -0 $POLICY 2>/dev/null || break; sleep 0.1; done
 [ -e $H/ready ] || { echo "policy VM not ready"; tail -30 $P/policy-console.log; cat $H/box.log 2>/dev/null; exit 1; }
 T1=$(date +%s.%N); echo "fc-pair: policy ready in $(python3 -c "print(round($T1-$T0,2))")s ($(cat $H/ready))"
@@ -61,11 +64,11 @@ for i in $(seq 50); do [ -S $P/vfsd-contract.sock ] && { [ -z "${BOXFS:-}" ] || 
 vm_config agent 4 ${AGENT_CPUS:-4} ${AGENT_MEM:-2048} "$FSJ" "BOXFS=${BOXFS:-} BOXFS_TTL_MS=${BOXFS_TTL_MS:-0} PROBE= TOOL_UID= REMOTE_EXEC= SFTP_WORK= -- /poc/agent-init.sh $*"
 [ -n "${AGENT_API:-}" ] && API=(--api-sock $P/agent.api) || API=(--no-api)
 if [ -n "${AGENT_API:-}" ]; then
-  $FC --api-sock $P/agent.api --config-file $P/agent.json --no-seccomp --id agent > $P/agent-console.log 2>&1 & AGENT=$!
+  $FC --api-sock $P/agent.api --config-file $P/agent.json $FC_ARGS --id agent > $P/agent-console.log 2>&1 & AGENT=$!
   echo "fc-pair: agent VM pid $AGENT, API $P/agent.api; console $P/agent-console.log"
   wait $AGENT
 else
-  $FC --no-api --no-seccomp --config-file $P/agent.json --id agent 2>&1 | tee $P/agent-console.log | grep -v -E '^\[ *[0-9]+\.[0-9]+\]|^\[anonymous-instance|^20[0-9][0-9]-' 
+  $FC --no-api $FC_ARGS --config-file $P/agent.json --id agent 2>&1 | tee $P/agent-console.log | grep -v -E '^\[ *[0-9]+\.[0-9]+\]|^\[anonymous-instance|^20[0-9][0-9]-' 
 fi
 touch $H/agent.done
 for i in $(seq 100); do kill -0 $POLICY 2>/dev/null || break; sleep 0.1; done
