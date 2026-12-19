@@ -2212,8 +2212,8 @@ fn the_operators_config_refuses_a_table_it_cannot_read() {
     for (user, reason) in [
         (
             "[banner]\nenabled = false\n",
-            "`config.toml` holds the unknown key `banner`; it holds `[starters]` and \
-             `[policy-starters]`",
+            "`config.toml` holds the unknown key `banner`; it holds `[starters]`, \
+             `[policy-starters]`, and `[key-bindings]`",
         ),
         (
             "[starters]\nonly = [\"@box/claude\"]\nadd = [\"x\"]\n",
@@ -2249,9 +2249,13 @@ fn the_operators_config_refuses_a_table_it_cannot_read() {
             "`[policy-starters] default` is @box/nope, which is not in the list",
         ),
         (
+            "[key-bindings]\nactivity-view = \"ctrl+c\"\n",
+            "`key-bindings.activity-view`: `ctrl+c` is a key the shell or terminal needs",
+        ),
+        (
             "[run]\nbanner = false\n",
-            "`config.toml` holds the unknown key `run`; it holds `[starters]` and \
-             `[policy-starters]`",
+            "`config.toml` holds the unknown key `run`; it holds `[starters]`, \
+             `[policy-starters]`, and `[key-bindings]`",
         ),
     ] {
         let host = FakeHost::new();

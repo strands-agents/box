@@ -294,14 +294,19 @@ fn read_config(path: &Path, kind: Kind) -> Result<Option<toml::Table>, Error> {
     };
     let known: &[&str] = match kind {
         Kind::Shipped => &["starters", "policy-starters", "tools"],
-        Kind::Operator => &["starters", "policy-starters"],
+        Kind::Operator => &["starters", "policy-starters", crate::key_bindings::TABLE],
     };
     if let Some(key) = table.keys().find(|key| !known.contains(&key.as_str())) {
-        let holds = known
+        let holds = match known
             .iter()
             .map(|key| format!("`[{key}]`"))
             .collect::<Vec<_>>()
-            .join(" and ");
+            .as_slice()
+        {
+            [only] => only.clone(),
+            [first @ .., last] => format!("{}, and {last}", first.join(", ")),
+            [] => String::new(),
+        };
         return Err(Error::Config {
             path: path.to_path_buf(),
             reason: format!("`config.toml` holds the unknown key `{key}`; it holds {holds}"),

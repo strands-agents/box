@@ -1036,7 +1036,7 @@ mod tests {
     }
 
     #[test]
-    fn the_view_offers_ctrl_bracket_to_close_it() {
+    fn the_view_offers_its_key_to_close_it() {
         let panel = sample(0).view(120, 30, 0);
         let (row, heading) = panel.heading.as_ref().unwrap();
         assert_eq!(*row, 29);
@@ -1047,5 +1047,10 @@ mod tests {
             .map(|column| panel.buffer[(column as u16, *row)].symbol())
             .collect();
         assert_eq!(control, "Ctrl+] close");
+        let mut banner = sample(1);
+        banner.view_key = "Ctrl+G".into();
+        let heading = banner.view(120, ROWS, 0).heading.unwrap().1;
+        assert!(heading.line.ends_with(" Ctrl+G close "), "{}", heading.line);
+        assert!(!heading.line.contains("Ctrl+]"), "{}", heading.line);
     }
 }

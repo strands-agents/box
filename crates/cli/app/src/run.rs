@@ -496,6 +496,8 @@ pub struct Launch {
     project: Option<String>,
     mcp_names: Vec<String>,
     policy: policy::ProfilePolicy,
+    /// The keys the run takes from the agent's terminal.
+    key_bindings: crate::key_bindings::KeyBindings,
     _claim: Arc<RunClaim>,
 }
 
@@ -593,11 +595,11 @@ impl Launcher {
     }
 
     /// Check the whole of `~/.strands/box/config.toml` before a run.
-    fn check_config(&self) -> Result<(), Error> {
+    fn check_config(&self) -> Result<crate::key_bindings::KeyBindings, Error> {
         let lookup = lookup(&self.host)?;
         Menu::load(&lookup)?;
         crate::policy_starter::PolicyMenu::check_config(&lookup)?;
-        Ok(())
+        crate::key_bindings::KeyBindings::load(&lookup)
     }
 
     /// Protect no resources directory, for a host whose home is a stand-in: Box Core's policy
@@ -1087,7 +1089,7 @@ impl Launcher {
             }
         })?;
         let name = name.as_str();
-        self.check_config()?;
+        let key_bindings = self.check_config()?;
         let launcher = self.clone();
         let starting = startup::Startup::start("Resolving profile and tools");
         let phase = |label: &str| {
@@ -1253,6 +1255,7 @@ impl Launcher {
                 project,
                 mcp_names: resolved.mcp.keys().cloned().collect(),
                 policy: refresh,
+                key_bindings: key_bindings.clone(),
                 _claim: Arc::new(RunClaim(claim)),
             })
         })();

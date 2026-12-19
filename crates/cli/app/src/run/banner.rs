@@ -69,6 +69,8 @@ pub(super) struct Banner {
     pub(super) copied: Option<(String, Instant)>,
     /// The `box runs history` commands for this run, which the full view offers to copy.
     pub(super) history: Option<HistoryCommands>,
+    /// The label of the key that closes the view, as `[key-bindings]` sets it.
+    pub(super) view_key: String,
     blocked: u64,
     total: u64,
     denials: VecDeque<Arc<Operation>>,
@@ -108,6 +110,9 @@ impl Banner {
             policy_file: policy_file.into(),
             copied: None,
             history: None,
+            view_key: crate::key_bindings::KeyBindings::default()
+                .activity_view
+                .to_string(),
             blocked: 0,
             total: 0,
             denials: VecDeque::new(),
@@ -275,7 +280,7 @@ impl Banner {
             policy_notice.then(|| display_width(identity) + display_width(&profile) + policy_width);
         let title = self.activity.title();
         let compact_activity = format!("{title} • {} denied", self.blocked);
-        let minimum_controls = display_width(r" Ctrl+\ • Ctrl+] ");
+        let minimum_controls = display_width(&format!(r" Ctrl+\ • {} ", self.view_key));
         let reload_hint = if self.policy.pending && self.policy.enabled && !policy_notice {
             fit(
                 "Ctrl+Alt+R to reload policy",
@@ -305,7 +310,7 @@ impl Banner {
         } else {
             String::new()
         };
-        let size_control = "Ctrl+] close";
+        let size_control = format!("{} close", self.view_key);
         let (retained, total) = self.retained();
         let scope = if total > retained as u64 {
             format!("Latest {retained} of {total} • ")
@@ -333,7 +338,7 @@ impl Banner {
                 [compact_activity.as_str(), title]
                     .into_iter()
                     .find_map(|activity| {
-                        [size_control, "Ctrl+]"]
+                        [size_control.as_str(), self.view_key.as_str()]
                             .into_iter()
                             .find(|close| {
                                 let width = display_width(policy) + display_width(close) + 3;

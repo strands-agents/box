@@ -54,7 +54,7 @@ shows how to set it up, run it, and change what the agent can reach.
 - [Plugin reference](plugins-reference.md): every key a plugin can hold, and the rules for plugins.
 - [Starter reference](starters-reference.md): every key a starter and a policy starter can hold.
 - [Box config reference](config.md): the `config.toml` tables that set the starter and policy
-  menus for every profile.
+  menus, and the key that opens the activity view, for every profile.
 - [Policy reference](policies-reference.md): how `box` joins a run's policy, and each rule it
   writes.
 - [Usage telemetry](../../CLI_TELEMETRY.md): what `box` sends about your runs, and how to turn it off.

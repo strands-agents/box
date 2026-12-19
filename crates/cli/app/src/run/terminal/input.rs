@@ -4,6 +4,7 @@ use ratatui::layout::Rect;
 
 use super::super::banner::Heading;
 use super::mouse::Click;
+use crate::key_bindings::{Key, KeyBindings};
 
 pub(super) struct Input {
     /// Whether the activity view is open, so keys and the mouse belong to `box`.
@@ -27,6 +28,8 @@ pub(super) struct Input {
     mouse_captured: bool,
     /// Whether the agent asked for SGR mouse reports, so a closed view forwards them.
     pub(super) agent_mouse: bool,
+    /// The key that opens and closes the view, as `[key-bindings]` sets it.
+    pub(super) view_key: Key,
     pub(super) actions: Vec<Action>,
 }
 
@@ -63,6 +66,7 @@ impl Input {
             pointer: None,
             mouse_captured: false,
             agent_mouse: false,
+            view_key: KeyBindings::default().activity_view,
             actions: Vec::new(),
         }
     }
@@ -139,8 +143,12 @@ impl Input {
             legacy.contains(&bytes)
                 || report.is_some_and(|(code, modifiers, _)| code == key && modifiers == mask)
         };
-        // Ctrl+] opens or closes the activity view.
-        if self.available && shortcut(&[b"\x1d"], 93, 5) {
+        // The view key, Ctrl+] unless `[key-bindings]` sets another, opens or closes the view.
+        if self.available
+            && self
+                .view_key
+                .matches(bytes, report.map(|(code, modifiers, _)| (code, modifiers)))
+        {
             if pressed {
                 self.toggle();
             }

@@ -2690,7 +2690,7 @@ fn your_config_cannot_set_the_default_tools() {
         .expect_err("a refusal")
         .to_string();
     assert!(
-        error.contains("`config.toml` holds the unknown key `tools`; it holds `[starters]` and `[policy-starters]`"),
+        error.contains("`config.toml` holds the unknown key `tools`; it holds `[starters]`, `[policy-starters]`, and `[key-bindings]`"),
         "{error}"
     );
     assert_eq!(

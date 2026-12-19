@@ -56,6 +56,7 @@ pub(super) fn run(
     execute: impl for<'a> FnOnce(strands_box::RunOptions<'a>) -> ExitCode,
 ) -> Result<ExitCode, Error> {
     let mut terminal = Terminal::new().map_err(terminal_error)?;
+    terminal.view_key = launch.key_bindings.activity_view.clone();
     let mut reporting = nonblocking_output(io::stderr()).map_err(terminal_error)?;
     let pair = openpty(&terminal.size, &terminal.original)
         .map_err(|error| terminal_error(error.into()))?;
@@ -83,6 +84,7 @@ pub(super) fn run(
             .display()
             .to_string(),
     );
+    banner.view_key = launch.key_bindings.activity_view.to_string();
     banner.history = Some(HistoryCommands {
         all: launch.history_command(false),
         denials: launch.history_command(true),
@@ -394,6 +396,7 @@ fn relay(
     let started = Instant::now();
     let mut loading_frame = None;
     let mut input = Input::new();
+    input.view_key = terminal.view_key.clone();
     let mut output = Vec::new();
     let mut written = 0;
     let mut finishing = false;
@@ -1054,6 +1057,8 @@ struct Terminal {
     size: Winsize,
     /// Whether the host shows the activity view's alternate screen, which `box` must leave.
     view_screen: bool,
+    /// The key that opens and closes the view.
+    view_key: crate::key_bindings::Key,
     active: bool,
     color: bool,
     output_state: native::OutputState,
@@ -1068,6 +1073,7 @@ impl Terminal {
             original: termios::tcgetattr(io::stdin())?,
             size: terminal_size(0)?,
             view_screen: false,
+            view_key: crate::key_bindings::KeyBindings::default().activity_view,
             active: false,
             output_state: native::OutputState::default(),
             color: std::env::var("TERM").is_ok_and(|term| term != "dumb")
@@ -1376,6 +1382,7 @@ mod tests {
                 resizes: Signals::new([libc::SIGWINCH]).unwrap(),
                 size,
                 view_screen: false,
+                view_key: crate::key_bindings::KeyBindings::default().activity_view,
                 active: false,
                 color: false,
                 output_state: native::OutputState::default(),
@@ -1514,6 +1521,7 @@ mod tests {
             original: raw,
             size,
             view_screen: false,
+            view_key: crate::key_bindings::KeyBindings::default().activity_view,
             active: false,
             color: false,
         };
@@ -1539,7 +1547,19 @@ mod tests {
         fn start(
             worker: impl FnOnce(BannerRequest) -> io::Result<BannerWorker> + Send + 'static,
         ) -> Self {
+            Self::with_key(
+                crate::key_bindings::KeyBindings::default().activity_view,
+                worker,
+            )
+        }
+
+        /// Start a session whose view opens on `key`.
+        fn with_key(
+            key: crate::key_bindings::Key,
+            worker: impl FnOnce(BannerRequest) -> io::Result<BannerWorker> + Send + 'static,
+        ) -> Self {
             let (mut terminal, host, mut master, child) = relay_terminal();
+            terminal.view_key = key;
             let workload_terminal = child.try_clone().unwrap();
             let size = terminal.size;
             let (read, write) = nix::unistd::pipe().unwrap();
@@ -1846,6 +1866,21 @@ mod tests {
     }
 
     #[test]
+    fn the_configured_view_key_opens_the_view_and_ctrl_bracket_reaches_the_agent() {
+        let key = crate::key_bindings::Key::parse("ctrl+g").unwrap();
+        let mut session = Session::with_key(key, drawing("ACTIVITY VIEW"));
+        session.type_keys(b"\x1d");
+        assert_eq!(session.agent_input(1), b"\x1d");
+        session.type_keys(b"\x1b[103;5u");
+        session.wait(|screen| screen.contents().contains("ACTIVITY VIEW"));
+        session.type_keys(b"\x07");
+        session.wait(|screen| !screen.alternate_screen());
+        session.type_keys(b"a");
+        assert_eq!(session.agent_input(1), b"a");
+        session.finish();
+    }
+
+    #[test]
     fn a_view_that_cannot_start_forwards_its_shortcut_to_the_agent() {
         let mut session = Session::start(|_| Err(io::Error::other("spawn refused")));
         session.type_keys(b"\x1d\x1cx");
@@ -2059,6 +2094,7 @@ mod tests {
             resizes: Signals::new([libc::SIGWINCH]).unwrap(),
             size,
             view_screen: false,
+            view_key: crate::key_bindings::KeyBindings::default().activity_view,
             active: false,
             color: false,
         };

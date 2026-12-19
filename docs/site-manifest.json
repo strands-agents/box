@@ -209,7 +209,7 @@
       "source": "docs/cli/config.md",
       "slug": "reference/box-config",
       "title": "Box config reference",
-      "description": "The config.toml tables that set the starter and policy menus for every profile.",
+      "description": "The config.toml tables that set the starter and policy menus and the activity view key for every profile.",
       "nav": {
         "group": "Reference",
         "order": 7

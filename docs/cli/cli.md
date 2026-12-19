@@ -106,6 +106,9 @@ While the view is open, your keys go to `box`, not to the agent:
 | **Ctrl+Alt+R** | Apply a policy edit you just saved, without restarting the agent. The view says **UPDATE READY** when one is waiting. |
 | **Ctrl+\\** | Turn policy off or on, without restarting the agent. Policy stays off after you go back to the agent, until you turn it on in the view. [What a box does not protect](limitations.md#before-turning-permission-prompts-off) says what policy off still limits. |
 
+To open the view with a key other than **Ctrl+]**, set
+[`[key-bindings] activity-view`](config.md#key-bindings) in `config.toml`.
+
 Click **Config File** or **Policy File** in the view to copy that file's path. An edit to a
 folder or a program the agent can use takes effect on the next run.
 

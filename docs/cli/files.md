@@ -21,7 +21,7 @@ settings, or rules across profiles or with a team. A team can keep its own in a
 | [A custom starter](#custom-packs-starters-and-policies) | `~/.strands/box/starters/<name>/` | A ready-made choice in `box profile create`, such as a team's standard setup. |
 | [A custom policy](#custom-packs-starters-and-policies) | `~/.strands/box/policies/<name>/` | The rules that a new profile starts from. |
 | [A collection](#collections) | `~/.strands/box/external/<name>/` | A team's packs, plugins, starters, and policies, kept together in one repository. |
-| [The menus](config.md) | `~/.strands/box/config.toml` | Which starters and policies `box profile create` offers. |
+| [The menus and keys](config.md) | `~/.strands/box/config.toml` | Which starters and policies `box profile create` offers, and the key that opens the activity view. |
 
 `box profile create` writes a user profile for you. You write everything else by hand, and `box`
 only reads it. A project keeps only its profile file: the packs that file lists come from Box,
@@ -123,10 +123,10 @@ every run and `box profile create` until you fix it. Because a collection is ins
 `~/.strands/box`, each run protects it the way it protects the rest of that folder: no box can
 change it.
 
-## Menus: `config.toml`
+## Menus and keys: `config.toml`
 
 `~/.strands/box/config.toml` is also written by hand. It sets the starter and policy menus of
-`box profile create` for every profile.
+`box profile create`, and the key that opens the activity view, for every profile.
 [Box config reference](config.md) has each table and key.
 
 ## Profile storage and runs
@@ -213,7 +213,7 @@ The whole of `~/.strands/box`, with one of each item:
 
 ```text
 ~/.strands/box/
-|-- config.toml                     the starter and policy menus
+|-- config.toml                     the starter and policy menus, and keys
 |-- installation.toml
 |-- profiles/
 |   `-- claude/                     one user profile
