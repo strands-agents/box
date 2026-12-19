@@ -18,8 +18,9 @@ static void require(int condition, const char *operation) {
     }
 }
 
+/* A refused name answers ENOENT on macOS, as an absent one does. */
 static int refused(void) {
-    return errno == EPERM || errno == EACCES;
+    return errno == EPERM || errno == EACCES || errno == ENOENT;
 }
 
 static void check_access(const char *root) {
