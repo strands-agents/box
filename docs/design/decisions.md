@@ -2013,16 +2013,16 @@ interpreter.
 ### Box runs a pinned Strands Shell, never the host OS's shell
 
 Box runs every shell command the agent issues through Strands Shell, an open-source interpreter. Box
-builds against a pinned upstream revision, `a6e7a9b`, and holds no copy of its source. It never runs
-`bash` or `zsh` from the surrounding OS for the agent's sandbox. A tool's or MCP server's sandbox
-runs programs of the surrounding OS, a shell included, inside that sandbox. A harness runs a real
-shell for its command tool, so Box gives it something with the same exit codes, the same stdout and
-stderr shape, and the same argument conventions. Each filesystem operation is a call on Box's own
-kernel, which Box intercepts before acting. The Shell does not make that operation as a syscall on
-its own authority. Box uses the interpreter instead of writing one, because upstream already holds
-the parser, the pipelines, the control flow, and more than fifty builtins. Box must keep every
-builtin on the interception path. A Shell defect that Box needs fixed is fixed upstream, and Box
-moves its pin to the revision that holds the fix.
+builds against an exact upstream release from crates.io, `=0.8.0`, and holds no copy of its source.
+It never runs `bash` or `zsh` from the surrounding OS for the agent's sandbox. A tool's or MCP
+server's sandbox runs programs of the surrounding OS, a shell included, inside that sandbox. A
+harness runs a real shell for its command tool, so Box gives it something with the same exit codes,
+the same stdout and stderr shape, and the same argument conventions. Each filesystem operation is a
+call on Box's own kernel, which Box intercepts before acting. The Shell does not make that operation
+as a syscall on its own authority. Box uses the interpreter instead of writing one, because upstream
+already holds the parser, the pipelines, the control flow, and more than fifty builtins. Box must
+keep every builtin on the interception path. A Shell defect that Box needs fixed is fixed upstream,
+and Box moves its pin to the release that holds the fix.
 
 <a id="the-interpreters-run-in-the-trusted-process"></a>
 ### Both interpreters run in the box's trusted process, and that is stated residual risk

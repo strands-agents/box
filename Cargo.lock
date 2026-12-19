@@ -5250,8 +5250,9 @@ dependencies = [
 
 [[package]]
 name = "strands-shell"
-version = "0.0.0"
-source = "git+https://github.com/strands-agents/shell?rev=a6e7a9b269fd1d64645ec85fb98e22d27e8c4cfb#a6e7a9b269fd1d64645ec85fb98e22d27e8c4cfb"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b3e83218d5dafbec8ccefe1fc27206c2f78c6dedd7b8e9ad0412b318ec04d6e"
 dependencies = [
  "aho-corasick",
  "async-trait",
@@ -5283,8 +5284,9 @@ dependencies = [
 
 [[package]]
 name = "strands-shell-macros"
-version = "0.1.0"
-source = "git+https://github.com/strands-agents/shell?rev=a6e7a9b269fd1d64645ec85fb98e22d27e8c4cfb#a6e7a9b269fd1d64645ec85fb98e22d27e8c4cfb"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "af183589b19dfbff0da3fe15c264b49f58ab7af0f7b795192e3d58e45742ba8a"
 dependencies = [
  "proc-macro2",
  "quote",
