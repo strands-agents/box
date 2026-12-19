@@ -52,7 +52,7 @@ const SERVE_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 const MCP_OPEN_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// How long a Shell alias waits after a read of stdin for more before it sends a frame.
+/// The longest a Shell alias waits after a read of stdin for more before it sends a frame.
 const INPUT_COALESCE_WAIT: Duration = Duration::from_millis(10);
 
 enum Outcome {
@@ -298,7 +298,7 @@ fn read_input(
 }
 
 /// Forward a Shell alias's stdin as `Input` frames, coalesced up to [`MAX_CHUNK_BYTES`], then
-/// `InputEof`. On a read error, record the reason in `refused` and interrupt the call.
+/// `InputEof`, or interrupt the call on a read failure that the reader has recorded.
 async fn pump_input(
     writer: &mut (impl tokio::io::AsyncWrite + Unpin),
     mut events: tokio::sync::mpsc::Receiver<InputEvent>,
@@ -310,18 +310,16 @@ async fn pump_input(
         let mut pending = Vec::new();
         let mut last = None;
         match first {
-            InputEvent::Data(bytes) => {
-                pending.extend(bytes);
-                // A short wait merges a writer's small writes into one frame.
-                tokio::time::sleep(INPUT_COALESCE_WAIT).await;
-            }
+            InputEvent::Data(bytes) => pending.extend(bytes),
             other => last = Some(other),
         }
+        // A short wait merges a writer's small writes into one frame; the input's end cuts it short.
+        let coalesced = tokio::time::Instant::now() + INPUT_COALESCE_WAIT;
         while last.is_none() && pending.len() < MAX_CHUNK_BYTES {
-            match events.try_recv() {
-                Ok(InputEvent::Data(bytes)) => pending.extend(bytes),
-                Ok(other) => last = Some(other),
-                Err(_) => break,
+            match tokio::time::timeout_at(coalesced, events.recv()).await {
+                Ok(Some(InputEvent::Data(bytes))) => pending.extend(bytes),
+                Ok(Some(other)) => last = Some(other),
+                Ok(None) | Err(_) => break,
             }
         }
         for chunk in pending.chunks(MAX_CHUNK_BYTES) {
@@ -1727,6 +1725,65 @@ mod tests {
             .await
             .expect("the test finishes within its limit");
         });
+    }
+
+    /// Input that has already ended goes out at once, not after the coalescing wait.
+    #[tokio::test(start_paused = true)]
+    async fn ended_input_is_sent_without_the_coalescing_wait() {
+        let (sender, events) = tokio::sync::mpsc::channel(4);
+        sender
+            .send(InputEvent::Data(b"hello\n".to_vec()))
+            .await
+            .unwrap();
+        sender.send(InputEvent::End).await.unwrap();
+        let started = tokio::time::Instant::now();
+        let mut sent = Vec::new();
+        pump_input(&mut sent, events).await.unwrap();
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        let mut frames = sent.as_slice();
+        let mut kinds = Vec::new();
+        while let Some(frame) = read_frame::<Frame, _>(&mut frames).await.unwrap() {
+            kinds.push(match frame.body {
+                Body::Input { data } => {
+                    assert_eq!(decode_payload(&data).unwrap(), b"hello\n");
+                    "input"
+                }
+                Body::InputEof => "eof",
+                other => panic!("unexpected frame {other:?}"),
+            });
+        }
+        assert_eq!(kinds, ["input", "eof"]);
+    }
+
+    /// Writes inside the coalescing window go out as one frame when the window closes, while the
+    /// input stays open.
+    #[tokio::test(start_paused = true)]
+    async fn writes_inside_the_window_go_out_together_while_the_input_stays_open() {
+        let (sender, events) = tokio::sync::mpsc::channel(4);
+        let (mut writer, mut reader) = tokio::io::duplex(4096);
+        let pump = tokio::spawn(async move { pump_input(&mut writer, events).await });
+        sender.send(InputEvent::Data(b"a".to_vec())).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        sender.send(InputEvent::Data(b"b".to_vec())).await.unwrap();
+
+        let frame =
+            tokio::time::timeout(Duration::from_secs(1), read_frame::<Frame, _>(&mut reader))
+                .await
+                .expect("a frame while the input is open")
+                .unwrap()
+                .expect("a frame");
+        match frame.body {
+            Body::Input { data } => assert_eq!(decode_payload(&data).unwrap(), b"ab"),
+            other => panic!("unexpected frame {other:?}"),
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), read_frame::<Frame, _>(&mut reader))
+                .await
+                .is_err(),
+            "no other frame while the input is open"
+        );
+        drop(sender);
+        pump.await.unwrap().unwrap();
     }
 
     /// A stdin write that times out fails the alias instead of being dropped.
