@@ -2054,7 +2054,7 @@ fn image_needs_from_file(file: &mut std::fs::File) -> Result<ImageNeeds, Contain
     /// A 64-bit ELF header, and the fixed part of one program header.
     const ELF_HEADER_BYTES: usize = 64;
     const PROGRAM_HEADER_BYTES: usize = 56;
-    /// A ceiling on the two variable-length reads.
+    /// A ceiling on each variable-length read, and on the strings read from one image.
     const MAXIMUM_SEGMENT_BYTES: usize = 4 * 1024 * 1024;
 
     /// Read exactly `length` bytes at `offset`, refusing an implausible length.
@@ -2078,16 +2078,47 @@ fn image_needs_from_file(file: &mut std::fs::File) -> Result<ImageNeeds, Contain
         Ok(bytes)
     }
 
-    /// Read up to `length` bytes at `offset`, returning however many exist.
-    fn read_at_most(file: &mut std::fs::File, offset: u64, length: usize) -> Vec<u8> {
-        if length > MAXIMUM_SEGMENT_BYTES || file.seek(std::io::SeekFrom::Start(offset)).is_err() {
-            return Vec::new();
+    /// The bytes that one read of a string asks for, which is more than a library name holds.
+    const STRING_PIECE_BYTES: usize = 256;
+
+    /// Read the string at `offset` up to its NUL or the end of the file, charging `budget` for
+    /// each byte that it asks for.
+    fn string_at(
+        file: &std::fs::File,
+        mut offset: u64,
+        budget: &mut usize,
+    ) -> std::io::Result<Option<String>> {
+        use std::os::unix::fs::FileExt as _;
+
+        // An error is a read that failed, or strings that ask for more than `budget` in total.
+        // `Ok(None)` is one string to skip, because it is empty or is not UTF-8.
+        let mut text = Vec::new();
+        loop {
+            let mut piece = [0u8; STRING_PIECE_BYTES];
+            let wanted = piece.len().min(*budget);
+            if wanted == 0 {
+                return Err(std::io::Error::other("strings above the ceiling"));
+            }
+            let read = match file.read_at(&mut piece[..wanted], offset) {
+                Ok(read) => read,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            };
+            // The charge is the bytes asked for, not the bytes that arrived. So the ceiling also
+            // bounds the count of reads when each one ends at the last byte of the file.
+            *budget -= wanted;
+            let end = piece[..read].iter().position(|byte| *byte == 0);
+            text.extend_from_slice(&piece[..end.unwrap_or(read)]);
+            if end.is_some() || read == 0 {
+                break;
+            }
+            offset = offset
+                .checked_add(read as u64)
+                .ok_or_else(|| std::io::Error::other("string past the last file offset"))?;
         }
-        let mut bytes = Vec::new();
-        if file.take(length as u64).read_to_end(&mut bytes).is_err() {
-            return Vec::new();
-        }
-        bytes
+        Ok(String::from_utf8(text)
+            .ok()
+            .filter(|string| !string.is_empty()))
     }
 
     let mut needs = ImageNeeds::default();
@@ -2223,41 +2254,44 @@ fn image_needs_from_file(file: &mut std::fs::File) -> Result<ImageNeeds, Contain
         return Ok(needs);
     };
 
-    // One bounded read covers every name: they are contiguous in the string table,
-    // and the largest offset plus a name's maximum length bounds it.
-    let furthest = needed_offsets
-        .iter()
-        .chain(&runpath_offsets)
-        .chain(&rpath_offsets)
-        .copied()
-        .max()
-        .unwrap_or(0);
-    let span = usize::try_from(furthest).unwrap_or(0).saturating_add(4096);
-    // A short read is expected here rather than exceptional: the span is an upper bound (largest
-    // offset plus a name's maximum length), so it routinely runs past the end of the file.
-    let strings = read_at_most(file, string_table_offset, span);
-    if strings.is_empty() {
-        return Ok(needs);
-    }
-    let string_at = |name_offset: u64| -> Option<String> {
-        let start = usize::try_from(name_offset).unwrap_or(usize::MAX);
-        let text = strings.get(start..)?.split(|byte| *byte == 0).next()?;
-        let name = String::from_utf8(text.to_vec()).ok()?;
-        (!name.is_empty()).then_some(name)
+    // **Each string is read where it starts, never as one span from the table's first byte.** The
+    // table also holds the image's symbol names, megabytes of them in a large library. The linker
+    // may put the library names after them. The ceiling bounds the bytes these reads ask for, not
+    // the offsets of the strings. A string that cannot be read plans NOTHING for this image, as a
+    // malformed table does.
+    let mut budget = MAXIMUM_SEGMENT_BYTES;
+    let mut strings_at = |offsets: &[u64]| -> std::io::Result<Vec<String>> {
+        let mut strings = Vec::new();
+        for name_offset in offsets {
+            if let Some(offset) = string_table_offset.checked_add(*name_offset)
+                && let Some(string) = string_at(file, offset, &mut budget)?
+            {
+                strings.push(string);
+            }
+        }
+        Ok(strings)
     };
-
-    needs.needed = needed_offsets.into_iter().filter_map(string_at).collect();
-    let paths_at = |offsets: Vec<u64>| -> Vec<String> {
-        offsets
-            .into_iter()
-            .filter_map(string_at)
-            .flat_map(|list| list.split(':').map(str::to_owned).collect::<Vec<String>>())
+    let strings = (|| -> std::io::Result<_> {
+        Ok((
+            strings_at(&needed_offsets)?,
+            strings_at(&runpath_offsets)?,
+            strings_at(&rpath_offsets)?,
+        ))
+    })();
+    let Ok((needed, runpath, rpath)) = strings else {
+        return Ok(needs);
+    };
+    let paths = |lists: Vec<String>| -> Vec<String> {
+        lists
+            .iter()
+            .flat_map(|list| list.split(':').map(str::to_owned))
             .collect()
     };
+    needs.needed = needed;
     if !runpath_offsets.is_empty() {
-        needs.runpath = Some(paths_at(runpath_offsets));
+        needs.runpath = Some(paths(runpath));
     }
-    needs.rpath = paths_at(rpath_offsets);
+    needs.rpath = paths(rpath);
 
     Ok(needs)
 }
@@ -4321,7 +4355,20 @@ mod tests {
         runpath: Option<&str>,
         rpath: Option<&str>,
     ) -> Vec<u8> {
-        let mut strtab: Vec<u8> = vec![0];
+        synthetic_elf_after_names(interpreter, needed, runpath, rpath, 0)
+    }
+
+    /// An image whose string table holds `earlier` bytes of other names before its own, as the
+    /// symbol names of a large library come before its library names.
+    fn synthetic_elf_after_names(
+        interpreter: Option<&str>,
+        needed: &[&str],
+        runpath: Option<&str>,
+        rpath: Option<&str>,
+        earlier: usize,
+    ) -> Vec<u8> {
+        let mut strtab: Vec<u8> = vec![b's'; earlier];
+        strtab.push(0);
         let mut needed_offsets = Vec::new();
         for name in needed {
             needed_offsets.push(strtab.len() as u64);
@@ -5153,9 +5200,9 @@ mod tests {
         overflowing_range[80..88].copy_from_slice(&u64::MAX.to_le_bytes());
         overflowing_range[dynamic + 24..dynamic + 32].copy_from_slice(&u64::MAX.to_le_bytes());
         cases.push(("overflowing virtual range", overflowing_range));
-        let mut oversized_strings = base.clone();
-        oversized_strings[dynamic + 8..dynamic + 16].copy_from_slice(&4_194_305u64.to_le_bytes());
-        cases.push(("oversized strings", oversized_strings));
+        let mut name_past_the_file = base.clone();
+        name_past_the_file[dynamic + 8..dynamic + 16].copy_from_slice(&4_194_305u64.to_le_bytes());
+        cases.push(("library name past the end of the file", name_past_the_file));
         let mut absent_strings = base.clone();
         absent_strings[72..80].copy_from_slice(&1_000_000u64.to_le_bytes());
         cases.push(("strings past EOF", absent_strings));
@@ -5267,6 +5314,117 @@ mod tests {
         );
     }
 
+    /// The byte count that the string-table reads of one image may not pass.
+    const STRING_CEILING: usize = 4 * 1024 * 1024;
+
+    /// **A library's names are read wherever they sit in its string table**, such as after the
+    /// megabytes of symbol names in the `libnode.so` of a distribution's Node.js.
+    #[test]
+    fn library_names_after_megabytes_of_symbol_names_are_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let image = synthetic_elf_after_names(
+            None,
+            &["libfirst.so", "libsecond.so"],
+            Some("/one:/two"),
+            None,
+            STRING_CEILING + 1,
+        );
+        let path = planted_image(directory.path(), "large-table", &image);
+        let needs = image_needs(&path).unwrap();
+        assert_eq!(needs.needed, ["libfirst.so", "libsecond.so"]);
+        assert_eq!(needs.runpath.unwrap(), ["/one", "/two"]);
+    }
+
+    /// **An exec file brings the libraries of a library with a large string table**, and the walk
+    /// goes on beneath them.
+    #[test]
+    fn a_library_with_a_large_string_table_brings_its_own_libraries() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let program = planted_image(
+            &root,
+            "program",
+            &synthetic_elf(None, &["liblarge.so"], Some("$ORIGIN")),
+        );
+        let large = planted_image(
+            &root,
+            "liblarge.so",
+            &synthetic_elf_after_names(
+                None,
+                &["libleaf.so"],
+                Some("$ORIGIN"),
+                None,
+                STRING_CEILING + 1,
+            ),
+        );
+        let leaf = planted_image(&root, "libleaf.so", &synthetic_elf(None, &[], None));
+        let dependencies = elf_dependencies(&program, &ContainmentConfig::new()).unwrap();
+        let paths: Vec<&Path> = dependencies
+            .iter()
+            .map(|entry| entry.path.as_path())
+            .collect();
+        assert_eq!(paths, [large.as_path(), leaf.as_path()]);
+    }
+
+    /// **A search list longer than one read arrives whole.**
+    #[test]
+    fn a_search_list_longer_than_one_read_is_whole() {
+        let list = (0..600)
+            .map(|index| format!("/search/{index:04}"))
+            .collect::<Vec<_>>();
+        let image = synthetic_elf(None, &["libfixture.so"], Some(&list.join(":")));
+        let directory = tempfile::tempdir().unwrap();
+        let path = planted_image(directory.path(), "long-list", &image);
+        let runpath = image_needs(&path).unwrap().runpath.unwrap();
+        // Not `assert_eq!` on the lists: a failure would print 600 entries two times.
+        assert_eq!(runpath.len(), list.len());
+        assert!(runpath == list, "the last entry is {:?}", runpath.last());
+    }
+
+    /// **Strings longer in total than the ceiling plan no libraries**, so a file cannot make the
+    /// walk hold more than the ceiling.
+    #[test]
+    fn names_longer_in_total_than_the_ceiling_plan_no_libraries() {
+        // Each of the two names is below the ceiling.
+        let half = "n".repeat(STRING_CEILING / 2 + 1);
+        let directory = tempfile::tempdir().unwrap();
+        let one = synthetic_elf(None, &[&half], Some("/one"));
+        let path = planted_image(directory.path(), "one-long-name", &one);
+        assert_eq!(image_needs(&path).unwrap().needed, [half.as_str()]);
+        let two = synthetic_elf(None, &[&half, &half], Some("/one"));
+        let path = planted_image(directory.path(), "two-long-names", &two);
+        let needs = image_needs(&path).unwrap();
+        assert!(needs.needed.is_empty());
+        assert!(needs.runpath.is_none());
+    }
+
+    /// **The ceiling also bounds the count of reads**, so a table of entries that each cost a
+    /// whole read cannot make a start slow.
+    #[test]
+    fn more_reads_than_the_ceiling_allows_plan_no_libraries() {
+        const TAIL: &[u8] = b"tail.so\0";
+        let tail_image = |entries: usize| {
+            let names = vec!["n"; entries];
+            let mut image = synthetic_elf(None, &names, None);
+            let dynamic = u64::from_le_bytes(image[128..136].try_into().unwrap()) as usize;
+            // The string table starts at 176. Each entry names the string that ends the file, so
+            // its read returns 8 bytes and is charged as a whole read.
+            let tail = (image.len() - 176) as u64;
+            for entry in 0..entries {
+                let value = dynamic + 16 * entry + 8;
+                image[value..value + 8].copy_from_slice(&tail.to_le_bytes());
+            }
+            image.extend_from_slice(TAIL);
+            image
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let path = planted_image(directory.path(), "few-reads", &tail_image(3));
+        assert_eq!(image_needs(&path).unwrap().needed, ["tail.so"; 3]);
+        let reads = STRING_CEILING / 256 + 1;
+        let path = planted_image(directory.path(), "many-reads", &tail_image(reads));
+        assert!(image_needs(&path).unwrap().needed.is_empty());
+    }
+
     #[test]
     fn an_unseekable_string_table_offset_plans_no_libraries() {
         let mut image = synthetic_elf(None, &["fixture.so"], None);
@@ -5282,12 +5440,15 @@ mod tests {
     fn an_unreadable_string_table_plans_no_libraries() {
         super::super::failure_tests::in_fresh_process(|| {
             let directory = tempfile::tempdir().unwrap();
-            let mut image = synthetic_elf(None, &["fixture.so"], None);
-            image.resize(2048, 0);
+            let image = synthetic_elf(None, &["first.so", "second.so"], None);
             let path = planted_image(directory.path(), "unreadable-strings", &image);
-            assert_eq!(image_needs(&path).unwrap().needed, ["fixture.so"]);
-            // A later read fails after the string reader has collected a valid dependency name.
-            super::super::failure_tests::refuse_syscall(libc::SYS_read, Some((2, 256)));
+            assert_eq!(
+                image_needs(&path).unwrap().needed,
+                ["first.so", "second.so"]
+            );
+            // The table starts at 176, and `second.so` is 10 bytes into it. The read of that name
+            // fails after the reader has collected the first one.
+            super::super::failure_tests::refuse_syscall(libc::SYS_pread64, Some((3, 186)));
             assert!(image_needs(&path).unwrap().needed.is_empty());
         });
     }
