@@ -1271,7 +1271,7 @@ mod tests {
                                 screen
                                     .screen()
                                     .rows(0, width)
-                                    .nth(usize::from(area.y - 2))
+                                    .nth(usize::from(area.y - 1))
                                     .unwrap()
                                     .contains("Copied path")
                             );

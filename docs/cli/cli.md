@@ -92,8 +92,8 @@ prints the same notes, with `!`, before you run.
 
 The agent has the whole terminal, and `box` passes what it draws to your terminal unchanged, so its
 tab title, notifications, clipboard, and graphics work as they do outside a box. Press **Ctrl+]** to
-open the activity view over the agent: the profile, your project, the policy state, and what the
-box allowed or denied, in as many rows as your terminal has. Press **Ctrl+]** again, **Esc**, or
+open the activity view over the agent: your profile and policy files across the top, and below them
+what the box allowed or denied, across the full width and in as many rows as your terminal has. Press **Ctrl+]** again, **Esc**, or
 **q** to go back to the agent, which is as you left it. What the agent printed meanwhile appears
 then. An agent that prints a lot while the view is open waits until you go back to it.
 
@@ -101,7 +101,7 @@ While the view is open, your keys go to `box`, not to the agent:
 
 | Press | To |
 | --- | --- |
-| **Tab** | Switch the table between top denials, latest denials, and all operations. |
+| **Tab** | Switch the table between every decision, which it shows first, the top denials, and the latest denials. |
 | **Up**, **Down**, **Page Up**, **Page Down**, **Home**, **End** | Move through the table. The mouse wheel does too. |
 | **Ctrl+Alt+R** | Apply a policy edit you just saved, without restarting the agent. The view says **UPDATE READY** when one is waiting. |
 | **Ctrl+\\** | Turn policy off or on, without restarting the agent. Policy stays off after you go back to the agent, until you turn it on in the view. [What a box does not protect](limitations.md#before-turning-permission-prompts-off) says what policy off still limits. |

@@ -579,6 +579,7 @@ mod tests {
             .unwrap();
 
         let mut banner = Banner::new("claude", "/p/profile.toml", "/p/policy.dw");
+        banner.activity = ActivityView::TopDenials;
         banner.restore(saved);
         assert_eq!((banner.blocked, banner.total), (3, 4));
         assert!(banner.recent_denial().is_none());
@@ -621,6 +622,7 @@ mod tests {
     #[test]
     fn top_denials_groups_refused_requests_by_host_and_shows_the_latest_path() {
         let mut banner = Banner::new("custom", "/run/box.toml", "/run/policy.dw");
+        banner.activity = ActivityView::TopDenials;
         for path in ["/v1/a", "/v1/b", "/v1/a", "/v1/c"] {
             let resource = format!("example.org:443{path}");
             banner.record(false, "http:request", &resource, None, "no_org");
@@ -647,6 +649,12 @@ mod tests {
     #[test]
     fn views_keep_counts_and_individual_approved_and_denied_operations() {
         let mut banner = Banner::new("custom", "/run/box.toml", "/run/policy.dw");
+        assert_eq!(
+            banner.activity,
+            ActivityView::AllOperations,
+            "the view opens on every decision"
+        );
+        banner.activity = ActivityView::TopDenials;
         banner.record(false, "http:request", "blocked", None, "private");
         banner.record(true, "http:request", "allowed", None, "permit");
         banner.record(false, "http:request", "blocked", None, "private");

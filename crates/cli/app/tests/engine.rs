@@ -709,8 +709,13 @@ fn the_activity_view_counts_every_denial_of_a_burst_that_the_records_hold() {
         &["READY", "DONE"],
         &[".denied", &counted],
     );
-    // A 40-row view lists every row of the burst that fits.
-    assert!(shown.matches(".denied").count() > 20, "{shown}");
+    // A 40-row view fills its table with the burst's decisions, allowed and denied.
+    let rows = shown
+        .lines()
+        .filter(|line| line.contains(" DENY ") || line.contains(" ALLOW "))
+        .count();
+    assert!(rows > 30, "{shown}");
+    assert!(shown.contains(".denied"), "{shown}");
     let run = new_run(&[], &scene.runs());
     let refused = decisions(&run)
         .into_iter()
