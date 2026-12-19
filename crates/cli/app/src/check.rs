@@ -7,12 +7,12 @@ use crate::profile::POLICY_FILE;
 
 /// One problem that Box Core finds in a compiled policy.
 #[derive(Debug, Clone)]
-pub(crate) struct Problem {
-    pub(crate) message: String,
-    pub(crate) help: Option<String>,
-    pub(crate) line: Option<usize>,
+struct Problem {
+    message: String,
+    help: Option<String>,
+    line: Option<usize>,
     /// Each rule the problem names, as its position from 1 and its `@id`.
-    pub(crate) rules: Vec<(usize, Option<String>)>,
+    rules: Vec<(usize, Option<String>)>,
 }
 
 impl Problem {
@@ -69,11 +69,7 @@ pub(crate) fn policy(checked: &Checked<'_>) -> Result<Vec<String>, Error> {
 }
 
 /// A problem in the combined `policy.dw`, with a hint for rules that `box` writes.
-pub(crate) fn place(
-    problem: &Problem,
-    own_lines: usize,
-    generated_ids: &[String],
-) -> PolicyFinding {
+fn place(problem: &Problem, own_lines: usize, generated_ids: &[String]) -> PolicyFinding {
     let mut reason = problem.message.clone();
     if let Some(help) = &problem.help {
         reason.push_str(&format!("; {help}"));
@@ -110,13 +106,14 @@ pub(crate) fn place(
         line,
         reason,
     };
-    let generated = |line, reason: String| PolicyFinding {
-        path: PathBuf::from(POLICY_FILE),
-        line,
-        reason: format!(
-            "{reason}; this is a rule that box writes, so report it as a box bug \
-             (`box profile show --full` prints the policy)"
-        ),
+    let generated = |line, reason: String| {
+        mine(
+            line,
+            format!(
+                "{reason}; this is a rule that box writes, so report it as a box bug \
+                 (`box profile show --full` prints the policy)"
+            ),
+        )
     };
     match problem.line {
         Some(line) if line <= own_lines => mine(Some(line), reason),

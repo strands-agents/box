@@ -14,10 +14,8 @@
 //! **contained workload** runs; the host is trusted code holding the box's one `PolicyEngine`. They share
 //! only [`protocol`], which is why that module carries the framing rules rather than either side.
 //!
-//! There were two of these — `shell/` and `script/`, each with its own socket, host, and wire
-//! format. What differed was never the boundary, only the interpreter, so `Open` names one and the
-//! rest is shared. See [`host`] for why the interpreters run in the daemon and what bounds
-//! them there.
+//! The interpreters share one boundary, so `Open` names the interpreter and the rest is shared.
+//! See [`host`] for why the interpreters run in the daemon and what bounds them there.
 //!
 //! [`shell`] and [`python`] are siblings holding what each interpreter needs, so a third costs an
 //! `Interpreter` variant and a constructor. Their confinement is checked at different moments and

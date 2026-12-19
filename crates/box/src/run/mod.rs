@@ -16,8 +16,10 @@
 //! | `descriptor_limit` | the box's raised open-file limit, and the limit each child starts with |
 //! | [`telemetry`] | this box's own collector and effective decision recorder |
 //! | `netns_relay` | splicing the workload's namespace-bound listeners to their sinks (Linux) |
+//! | `resource_limits` | the workload's cgroup, which `[limits]` `processes`, `memory`, `memory_soft`, and `cpu` cap (Linux) |
 
 pub(crate) mod broker;
+pub(crate) mod caller;
 pub(crate) mod commands;
 pub(crate) mod configure;
 pub(crate) mod contain;
@@ -45,5 +47,9 @@ pub(crate) mod netns_relay;
 // PROTOTYPE (pair-of-VMs): tools run in the agent VM through its exec helper.
 #[cfg(target_os = "linux")]
 pub(crate) mod remote_exec;
+#[cfg(target_os = "linux")]
+pub(crate) mod resource_limits;
 pub(crate) mod secret_sources;
 pub(crate) mod telemetry;
+#[cfg(target_os = "linux")]
+pub(crate) mod user_scope;

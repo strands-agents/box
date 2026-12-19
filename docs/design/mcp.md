@@ -85,7 +85,12 @@ that address through the Box HTTP gateway, the gateway also preserves the empty 
 it forwards to the origin. Each request still requires its applicable policy checks.
 
 Box leaves URIs with other schemes exactly as the workload wrote them. Write each `uri` literal
-in the normalized form. Rules compare text exactly, so another spelling never matches.
+in the normalized form. Rules compare text exactly, so another spelling never matches. Box refuses
+to load an `mcp:call` rule whose `when` or `unless` clause compares `uri` with a literal in another
+spelling ([a rule that cannot fire is refused at
+load](decisions.md#a-rule-that-cannot-fire-is-refused-at-load-and-an-uncertain-one-warns)). A
+`like` pattern is checked only in part, and a temporal pattern is not checked;
+[the inert-rule check](policy.md) states both limits.
 
 A URI must include the delimiters its scheme requires. Otherwise, a URL parser can supply them
 and open a resource that Box never checked. RFC 8089 defines `local-path = path-absolute`, so a

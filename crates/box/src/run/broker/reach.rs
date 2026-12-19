@@ -431,6 +431,20 @@ impl Reach {
         self.approve_with_source_access(named, reported_as, mutates, Follow::No)
     }
 
+    /// Translate the visible home prefix using its identity recorded at startup.
+    pub(super) fn host_identity<'a>(&'a self, named: &'a Path) -> Cow<'a, Path> {
+        if self.home != self.home_source
+            && let Ok(relative) = named.strip_prefix(&self.home)
+        {
+            let source = Path::new(&self.home_source);
+            if relative.as_os_str().is_empty() {
+                return Cow::Borrowed(source);
+            }
+            return Cow::Owned(source.join(relative));
+        }
+        Cow::Borrowed(named)
+    }
+
     fn approve_with_source_access(
         &self,
         named: &Path,
@@ -455,10 +469,7 @@ impl Reach {
         if !self.is_inside_the_set(named) {
             return Err(Refused::new(reported_as, OUTSIDE_THE_SET));
         }
-        let identity = named
-            .strip_prefix(&self.home)
-            .map(|relative| Path::new(&self.home_source).join(relative))
-            .unwrap_or_else(|_| named.to_path_buf());
+        let identity = self.host_identity(named);
         let approved = match follow {
             Follow::Yes => self.resolver.approve_host(&identity),
             Follow::No => self.resolver.approve_host_entry(&identity),

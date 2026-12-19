@@ -17,6 +17,7 @@ pull request that changes what an entry says fixes that entry.
   - [The command is `box`](#the-command-is-box)
   - [The macOS `box` shares Box Core's identifier and signing setup](#box-signs-through-box-core)
   - [`box` supports macOS and Linux](#box-supports-macos-only)
+  - [A profile's caps are left out on macOS, with a warning](#a-profiles-caps-are-left-out-on-macos-with-a-warning)
   - [Packs and profiles are their own crate](#packs-and-profiles-are-their-own-crate)
 - **Profiles and packs**
   - [A profile and its packs make an agent run in a box as it runs on the host, and never extend it](#a-pack-makes-an-agent-run-and-never-extends-it)
@@ -206,6 +207,27 @@ run would read what the box wrote there.
 
 **Cost.** A Linux run leaves an empty `.box` folder in each workspace.
 
+<a id="a-profiles-caps-are-left-out-on-macos-with-a-warning"></a>
+### A profile's caps are left out on macOS, with a warning
+
+A profile's `[limits] workload.*` caps go to Box Core's `[limits]` keys on Linux. On macOS `box`
+leaves them out of `box.toml`, so the run starts uncapped, and `box run` prints
+`box: warning: ignored [limits] ...` while `box profile show` lists the same line under Access
+notes and as `limits_ignored` in its JSON. This differs from Box Core, which refuses a cap it
+cannot enforce ([One cgroup caps the box's whole workload](../decisions.md#one-cgroup-caps-the-whole-workload)).
+The difference is the file: a `box.toml` is written for one host, while one profile is shared
+across a team's Macs and Linux hosts, and a refusal would make every capped profile fail on macOS.
+A host that a cap can't be enforced on, such as an undelegated Linux session or a container,
+still refuses with `B0123`, because there the operator expects the cap and Box Core can say what
+to fix.
+
+**Rejected.** Refusing on macOS, as Box Core does: a team would then need a separate profile for
+macOS, and no macOS setting could make the cap hold. A per-profile switch to choose between the
+two: it adds a key for a case the warning already names.
+
+**Cost.** On macOS nothing caps the agent's processes, memory, or CPU, and the only sign is the
+warning. An operator who relies on a cap must run the profile on Linux.
+
 <a id="packs-and-profiles-are-their-own-crate"></a>
 ### Packs and profiles are their own crate
 
@@ -245,11 +267,13 @@ or when the operator's host configuration holds the value.
 `box` then becomes a runner with its own features, not an invisible one. So `box` refuses an
 `[mcp.<name>]` table with a `type` in a `pack.toml`: a pack names where its harness keeps the
 operator's servers, and only the profile declares a server. A pack's `[mcp.<name>]` table adds no
-server: it holds only `filesystem` and `network`, and a `when` goes only on one filesystem entry. It merges over a server that the
-operator configured, and a run that finds no server of that name drops it. So a pack can grant
-what a known server needs to start in a box, as a pack grants what a host tool needs, and it
-cannot change the program, the arguments, the environment, the destinations, or the key of the
-server.
+server: it holds only `filesystem`, `network`, and `mach`, and a `when` goes only on one entry of
+a list. It merges over a server that the operator configured, and a run that finds no server of
+that name drops it. A remote server drops its `filesystem`, `mach`, and `network`, which configure nothing there. So a pack can grant what a known server needs to start in a box, as a pack
+grants what a host tool needs, and it cannot change the program, the arguments, the environment,
+the destinations, or the key of the server. A `mach` grant is one such need: it applies only to
+that server's processes, and a server has none unless a table names it, so a pack can let a
+browser that the server starts hand Mach ports between its own processes.
 
 A copy of the operator's own instructions and skills into storage
 ([copies](#a-copy-belongs-to-the-box)) is not an added capability: it is the configuration the
@@ -264,7 +288,9 @@ host. From the agent's settings file, only the display preferences, the model, t
 variables, and the permission settings that its pack names come into the box. Its other settings, hooks, and sessions stay outside.
 The agent receives the selected MCP entries with their command arguments. Box Core holds
 the environment values of declared local servers
-([MCP import](#mcp-import-does-not-require-generated-policy)).
+([MCP import](#mcp-import-does-not-require-generated-policy)). A pack's `mach` lookup reaches
+whichever process registered that name, on the host too, with no policy decision over its
+messages ([Mach services](../../user/config.md#mach-services)).
 
 <a id="an-agent-pack-tells-its-agent-about-the-box"></a>
 ### An agent pack tells its agent about the box in the agent's command

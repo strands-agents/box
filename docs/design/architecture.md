@@ -288,7 +288,13 @@ interpreters are part of the code the operator must trust.
    It then prints a `left out` line on stderr for each tool that it left out. No later step sees
    a left-out tool, so it gets no grants, no file of its own, and no tool selection. Its grammar
    stays in the policy and still decides another table with the same program name.
-3. It runs the programs of the declared secret sources to read the secrets of telemetry targets,
+3. On Linux, when `[limits]` sets `processes`, `memory`, or `cpu`, Box first, when it started in
+   a login session outside `user@<uid>.service`, as over SSH, asks the user's systemd over the user
+   bus to move the trusted process into a scope of its own below that service, and reads the move
+   back. Started anywhere else outside that service, it refuses. It then creates the box's cgroup and
+   prints `note[B0216]` with the caps it applied. A cap the host can't enforce stops startup before
+   any secret-source program runs. See [process and memory limits](containment.md#process-and-memory-limits).
+   It then runs the programs of the declared secret sources to read the secrets of telemetry targets,
    and opens the collector to record the steps that follow. A read that fails here is on stderr
    alone.
 4. It installs the policy, in log-only mode when the `policy` table says so, and prints one line on
@@ -303,7 +309,8 @@ interpreters are part of the code the operator must trust.
    Rules for `shell:spawn` do not apply to a spawn of those programs by the bound name.
    Box also prints, for each bare name a `[tool]` answers to, the file the Shell runs for it.
 5. It runs the programs of the declared secret sources to read every other secret, and records
-   each read. It resolves bound secrets and starts the gateway with its own certificate authority.
+   each read. It resolves bound secrets, raises its own open-file limit, and starts the gateway
+   with its own certificate authority.
    The gateway reads the host's trusted roots once, and Box prints how many it added on stderr.
    It refuses a write grant that covers a configured tool program or the program of a secret source.
    It checks each process specification's filesystem grants, then binds the broker socket.
@@ -331,7 +338,8 @@ interpreters are part of the code the operator must trust.
    [configuration reference](../user/config.md#agentfilesystem-and-toolnamefilesystem) shows the output.
    Each disclosure line starts with `strands-box: note[<code>]:`, and
    [Message codes](../user/message-codes.md) explains each code.
-7. It starts the trampoline, which becomes the agent, and waits for the workload to end.
+7. It starts the trampoline, which becomes the agent, and waits for the workload to end. When a cap
+   ended the workload or refused its starts, Box says which one, then removes the cgroup.
 
 Before a selected Linux workload starts, native filesystem setup probes whether the kernel can transfer path-only file handles.
 When that optional transfer is unsupported, Box reports the limit on stderr and refuses those opens.

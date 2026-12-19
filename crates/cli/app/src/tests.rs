@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::report::NAME_COLUMN;
-use crate::test_support::{Trial, codex_settings, no_agent, resolution, script};
+use crate::test_support::{Trial, codex_settings, copy_tree, no_agent, resolution, script};
 use crate::{Error, FakeHost};
 
 fn codex(host: &FakeHost) -> Trial {
@@ -2051,20 +2051,6 @@ fn a_profile_with_no_agent_pack_names_no_agent_in_its_error() {
     );
 }
 
-/// Copy the folder `from` to `to`, with every file and folder in it.
-fn copy_tree(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).expect("a folder");
-    for entry in std::fs::read_dir(from).expect("a listing") {
-        let entry = entry.expect("an entry");
-        let target = to.join(entry.file_name());
-        if entry.file_type().expect("a type").is_dir() {
-            copy_tree(&entry.path(), &target);
-        } else {
-            std::fs::copy(entry.path(), &target).expect("a copy");
-        }
-    }
-}
-
 /// A copy of the shipped resources whose `[tools] defaults` is `defaults`.
 fn resources_with_default_tools(defaults: &[&str]) -> tempfile::TempDir {
     let directory = tempfile::tempdir().expect("a folder");
@@ -2374,6 +2360,57 @@ fn a_profile_file_outside_the_project_resolves_under_its_declared_name() {
             .ends_with(".strands/box/storage/weather/default"),
         "{}",
         preview.storage.display()
+    );
+}
+
+/// **A server's Mach grant reaches `box.toml`, and Box Core's refusal of a name stops the preview.**
+#[test]
+fn a_servers_mach_grant_reaches_box_toml_and_box_core_refuses_an_apple_name() {
+    let host = FakeHost::new();
+    let file = profile_file(&host, "repo/box", Some("weather"));
+    let declared = |lookup: &str| {
+        let base = std::fs::read_to_string(&file).expect("a profile file");
+        let base = base.split("\n[mcp.notes]").next().expect("a profile");
+        std::fs::write(
+            &file,
+            format!(
+                "{base}\n[mcp.notes]\ntype = \"stdio\"\ncommand = [\"/usr/bin/true\"]\n\
+                 [mcp.notes.mach]\nregister = [\"org.example.notes.*\"]\nlookup = [{lookup:?}]\n"
+            ),
+        )
+        .expect("a profile file");
+    };
+    declared("org.example.helper");
+    let preview = host
+        .launcher()
+        .preview(&argument(&file), &host.project())
+        .expect("a preview");
+    let config: toml::Value = toml::from_str(&preview.box_toml).expect("a box.toml");
+    assert_eq!(
+        config["mcp"]["notes"]["mach"],
+        toml::Value::Table(toml::Table::from_iter([
+            (
+                "register".to_string(),
+                toml::Value::from(vec!["org.example.notes.*"])
+            ),
+            (
+                "lookup".to_string(),
+                toml::Value::from(vec!["org.example.helper"])
+            ),
+        ])),
+        "{}",
+        preview.box_toml
+    );
+    declared("com.apple.pasteboard.1");
+    let error = host
+        .launcher()
+        .preview(&argument(&file), &host.project())
+        .expect_err("Box Core refuses an Apple service");
+    let text = error.to_string();
+    assert!(
+        text.contains("`[mcp.notes]`")
+            && text.contains("Mach service \"com.apple.pasteboard.1\" is refused"),
+        "{text}"
     );
 }
 

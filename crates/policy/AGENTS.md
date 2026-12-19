@@ -50,6 +50,22 @@ before changing persistence; code and tests own its current commit and recovery 
 - Deny unmapped Monty calls, environment reads, and recursive mkdir until the vocabulary can bound
   them. The admitted clock calls remain unrecorded. Do not copy upstream `monty-dogwood`'s ungated
   fallback for an unmapped call.
+- A Shell write records `descriptor_issued` at open, so a rule about a write to a path fires while
+  the write is still open. When its last descriptor closes it records `completed` or
+  `indeterminate`; the adapter drops a close outcome of `descriptor_issued`, so an append that wrote
+  nothing records once. The Shell kernel waits for each closed writer to record before each
+  decision it presents, including the start of a `python` or host program, before a Shell HTTP
+  request, and before a Call replies. A Call that is cancelled or passes its deadline replies without
+  waiting; the next Call's decisions still wait for its writes. Each path
+  effect waits before it resolves, never between its resolve and its guard, where another job's
+  create can make the resolution stale (`concurrent_background_touches_all_land`). So one command
+  that changes paths in turn, such as `sed -i d a b` or `cp -r file dir dst`, has each decided after
+  its earlier writes land (`a_budget_of_one_refuses_the_second_file_of_one_sed`).
+  The writers belong to the
+  Program's filesystem, so a later Call's kernel also waits for a write an earlier Call's kernel
+  closed. A `<>` open in the Shell's own filesystem is served upstream and records
+  `descriptor_issued` only. See `tests/temporal_shell_write_outcomes_e2e.rs`;
+  `crates/shell/tests/write_outcome_order.rs` pins the waits with a slow recorder.
 - Shell HTTP is governed through Box's gateway, not this crate's Shell adapter. Adding egress
   decisions to that adapter would duplicate the network authority.
 - One common schema type per grammar action caused quadratic load time in measured Dogwood builds.

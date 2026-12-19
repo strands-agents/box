@@ -57,6 +57,10 @@ From the top:
 - **`when { … }`** is the condition. It reads the request's `context.input` fields, and `path` is
   one of the fields `fs:read` carries.
 
+`@id` and `@description` are the only annotations a rule may carry, each at most once. [Any other
+annotation](#an-annotation-the-box-does-not-know) and [a repeated
+one](#an-annotation-written-twice-on-one-rule) refuse to load.
+
 A rule with a `when temporal { … }` clause also reads the box's recorded history, so it can count
 earlier events or require one. [A budget over time](#a-budget-over-time) and [commit only after
 the tests passed](#commit-only-after-the-tests-passed) show the two shapes.
@@ -166,11 +170,13 @@ strands-shell: tee: policy denied this operation on '~/project/notes.md' [policy
 
 - The rule counts `fs:write::response` events with result `completed`, which the box records when a
   content write finishes. A refused write does not count, and a write still in flight does not count
-  yet, so a burst of writes started together can exceed the budget by the size of the burst.
-- In the Shell, a redirect, `tee`, or `cp` records `descriptor_issued` when it opens the file, not
-  `completed`, so this rule doesn't count it. Only a time change from `touch` records `completed`.
-  A Python `open(path, "w")` empties the file and isn't counted either; each write on its handle is.
-  [What a temporal rule observes](policy/actions.md#what-a-temporal-rule-observes) has the rule.
+  yet, so a burst of writes started together can exceed the budget by the size of the burst. One
+  command that opens several files at once is such a burst: under a budget of 1,
+  `printf x | tee a b c d e` writes all five files.
+- A Shell write counts when its file is closed, not when it opens. A program the box runs in its
+  sandbox, such as a native `tee` or `cp`, isn't counted. Box sees it open the file but not finish
+  writing. [What a temporal rule observes](policy/actions.md#what-a-temporal-rule-observes) has what
+  each surface records.
 - A `touch` changes a file's times as a `write_content` write, so it counts toward the budget. Only
   a plain `touch` that creates a file doesn't count; with `-d`, `-t`, or `-r` it then sets the new
   file's times, and that counts.
@@ -219,7 +225,8 @@ when temporal {
   count. Pending exchanges do not count yet, so several requests can pass before earlier exchanges
   end. Those requests can make the total exceed the limit.
 - The `when` clause scopes the `forbid` to the one host, so a request to any other host is
-  unaffected. The same shape on `net:connect` limits connections rather than requests.
+  unaffected. The same shape on `net:connect` limits connections rather than requests. A
+  connect that failed counts too, so the limit holds against an agent that probes closed ports.
 - The agent receives a `403` whose body names the rule, as `[policy: github_rate_limit]`, and its
   description. [How a denial reads](#how-a-denial-reads) shows the form.
 
@@ -717,6 +724,18 @@ when temporal { formerly within 1h ( Box::Action::"mcp:call"::error{ input.serve
 policy uses an unsupported clause: the forbid rule with no @id (rule 1): a temporal predicate names Box::Action::"mcp:call"::error; Box records every MCP outcome as `::response`, so the predicate cannot match; name `::response` instead
 ```
 
+A connect always records `::response` as well, with `output.connected` set to `false` when the
+connect failed. A predicate on `net:connect::error` can't match:
+
+```text
+forbid (principal, action == Box::Action::"net:connect", resource)
+when temporal { formerly within 1h ( Box::Action::"net:connect"::error{ input.host: _ } ) };
+```
+
+```text
+policy uses an unsupported clause: the forbid rule with no @id (rule 1): a temporal predicate names Box::Action::"net:connect"::error; Box records every connect outcome as `::response`, so the predicate cannot match; name `::response{ output.connected: false }` for a connect that failed
+```
+
 ### A literal that nothing can match
 
 A path under the operator's home is reported `~/…`, and the home itself is reported `~`. A directory
@@ -848,6 +867,31 @@ Two other host spellings each get their own refusal:
   `context.input.port` for the port.
 - **An internationalized domain**, such as `bücher.example`. The gateway sees the punycode form, so
   write `xn--bcher-kva.example`.
+
+An MCP resource URI reaches policy in its
+[normalized form](../design/mcp.md#policy-levels), so an `mcp:call` rule spells its
+`uri` literal that way:
+
+```text
+@id("no_secret")
+forbid (principal, action == Box::Action::"mcp:call", resource)
+when { context.input has uri && context.input.uri == "file:/data/secret.txt" };
+```
+
+```text
+policy compares an inert literal: rule @id("no_secret") compares context.input.uri with "file:/data/secret.txt", and a decision reads a resource uri in its canonical spelling; write "file:///data/secret.txt"
+```
+
+A URI that Box refuses to read, such as a `file:` URI with a query, is refused as a literal too. A
+`like` pattern is judged by its text before the first `*`, up to the last `/`: `"file:/data/*"` is
+refused, and the refusal names `"file:///data/*"`. A pattern that names its scheme before the
+first `*` and holds a space, a control character, or a backslash anywhere is refused too, because
+Box reads no such URI; write a space as `%20`. Nothing else after the first `*` is judged.
+
+The normalized spelling makes the rule match, but an exact `file:///…` literal names one host
+spelling. A `forbid` on a `file:` resource needs the pattern form in
+[the MCP design page](../design/mcp.md#policy-levels), `like "file://*/data/secret.txt"`, to cover a
+server that ignores the host.
 
 A pinned address reaches policy as two fields, one per address family. `ip4` holds the IPv4
 address, as a dotted quad. `ip6` holds the IPv6 address, compressed and in lowercase. Each needs its
@@ -1077,6 +1121,48 @@ when { context.input.path like "~/project/*" };
 ```text
 policy gives one @id to more than one rule: @id("project_read") is on rules 1, 2; a denial and a telemetry record name a rule by its @id, so give each rule its own @id
 ```
+
+### An annotation the box does not know
+
+The box reads `@id` and `@description` and no other annotation. A denial message written under
+another name would never reach the agent, so the load refuses the rule and names the annotation to
+write:
+
+```text
+@id("no_new_dependencies")
+@reason("New dependencies need review by the team.")
+forbid (principal, action == Box::Action::"fs:write", resource)
+when { context.input.path == "~/project/package.json" };
+```
+
+```text
+policy uses an unknown annotation: rule @id("no_new_dependencies") (rule 1) carries the unknown annotation `@reason` (did you mean `@description`?); Box reads only `@id` and `@description`; keep any other note as a `//` comment
+```
+
+The refusal suggests `@id` for `id` written in another case, such as `@ID`, and `@description` for
+every other name. A note that is not the denial message, such as `@owner("team-a")` or a bare
+`@reviewed`, belongs in a `//` comment: renamed to `@description` on a `forbid`, it becomes the text
+the agent reads on a denial.
+
+### An annotation written twice on one rule
+
+A rule carries one `@id` and one `@description`. A rule that writes either twice could keep only one
+of the two values, and the author would not learn which, so the load refuses the rule and lists both
+values:
+
+```text
+@id("no_secrets")
+@description("Secrets stay unread.")
+@description("Ask the team before you read a secret.")
+forbid (principal, action == Box::Action::"fs:read", resource);
+```
+
+```text
+policy repeats an annotation on one rule: rule @id("no_secrets") (rule 1) carries `@description` 2 times ("Secrets stay unread.", "Ask the team before you read a secret."); a rule carries `@id` and `@description` at most once each, so keep one
+```
+
+A rule with two `@id` values is named by its position alone, such as `rule 2`, because neither
+value is its name.
 
 ### A rule that names only the reserved action
 

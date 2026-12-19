@@ -774,9 +774,13 @@ fn show(name: &str, full: bool, format: OutputFormat, output: &mut dyn Write) ->
     if guided
         && (!preview.skipped.is_empty()
             || !preview.dropped.is_empty()
+            || preview.limits_dropped.is_some()
             || !preview.open_routes.is_empty())
     {
         section(output, "Access notes", color);
+    }
+    if let Some(line) = &preview.limits_dropped {
+        note(output, format!("ignored {line}"));
     }
     for (tool, why) in &preview.skipped {
         note(output, format!("skipped tool {tool}: {why}"));

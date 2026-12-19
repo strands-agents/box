@@ -66,7 +66,7 @@ fn attach_fixed(
     paired: bool,
 ) -> Option<ResponseRedactor> {
     crate::legs::attach_secret(inject, secret.as_str(), attachment);
-    paired.then(|| ResponseRedactor::new(secret))
+    paired.then(|| ResponseRedactor::new(secret, inject))
 }
 
 /// One resolved opaque binding: the secret, how it attaches, and the phantom standing in for it.
@@ -289,6 +289,16 @@ impl Vault {
             match route.kind() {
                 // A signed route carries a config block resolved at use, not a secret held here.
                 RouteKind::SignedAws { config, scope } => {
+                    if !route.destination().names_one_host() {
+                        vault.warn_at_open(&format!(
+                            "{} signs AWS requests for every host under it. Box refuses to sign \
+                             for an API Gateway or EC2 host it does not name, but each other AWS host \
+                             under it receives the signing headers, session token included. Name \
+                             each host to sign for, and let policy name the hosts the workload may \
+                             reach.",
+                            route.destination_display()
+                        ));
+                    }
                     vault
                         .signed_aws
                         .push((route.destination().clone(), (config.clone(), scope.clone())));
@@ -585,6 +595,12 @@ impl Vault {
         CAPTURED_WARNINGS.with(|warnings| warnings.borrow_mut().push(line.trim_end().to_string()));
     }
 
+    /// Whether this vault signs a request to `destination` rather than swapping a placeholder.
+    #[must_use]
+    pub fn signs(&self, destination: &Destination<'_>) -> bool {
+        Self::first_match(&self.signed_aws, destination).is_some()
+    }
+
     /// Return request edits, refusing rotating credentials that require [`Self::attach_with_redactor`].
     pub fn attach_for(&self, req: Outbound<'_>) -> Result<Option<Attachment>> {
         Ok(self.attach(req, false)?.map(|(attachment, _)| attachment))
@@ -610,8 +626,23 @@ impl Vault {
     ) -> Result<Option<(Attachment, Option<ResponseRedactor>)>> {
         // A signed AWS binding first: it is signed in-boundary and never phantom-swapped, because
         // nothing was minted to match.
-        if let Some((config, scope)) = Self::first_match(&self.signed_aws, &req.destination) {
-            return Ok(Some((self.sign_aws(config, scope.as_ref(), &req)?, None)));
+        if let Some((pattern, (config, scope))) = self
+            .signed_aws
+            .iter()
+            .find(|(pattern, _)| pattern.matches(&req.destination))
+        {
+            Self::refuse_customer_created_host(pattern, req.destination.host)?;
+            let (attachment, signed) = self.sign_aws(config, scope.as_ref(), &req, paired)?;
+            // A fixed secret bound to this destination can still be echoed back, so its scrubber
+            // runs after the one for the signing credentials.
+            let redactor = match (
+                signed,
+                paired.then(|| self.response_redactor(req.destination)),
+            ) {
+                (Some(signed), Some(Some(fixed))) => Some(signed.followed_by(fixed)),
+                (signed, _) => signed,
+            };
+            return Ok(Some((attachment, redactor)));
         }
         // A re-route composes two edits on one destination (one credential authority, so one control):
         // a strip-phantom binding removes the workload's placeholder, and a box-owned binding attaches
@@ -637,20 +668,24 @@ impl Vault {
 
     /// Scan for the fixed secret bound to this destination, if any.
     pub fn redact_leaks(&self, res: Inbound<'_>) -> Option<Redactions> {
-        Redactions::scan(&res, self.response_secret(&res.destination)?)
+        let (secret, inject) = self.response_secret(&res.destination)?;
+        Redactions::scan(&res, secret, inject)
     }
 
     /// Create a scrubber for a fixed secret, or use [`Self::attach_with_redactor`] for a rotating token.
     pub fn response_redactor(&self, destination: Destination<'_>) -> Option<ResponseRedactor> {
-        Some(ResponseRedactor::new(self.response_secret(&destination)?))
+        let (secret, inject) = self.response_secret(&destination)?;
+        Some(ResponseRedactor::new(secret, inject))
     }
 
-    fn response_secret(&self, destination: &Destination<'_>) -> Option<&Secret> {
+    /// Return the fixed secret bound to `destination` and the placement that puts it on the wire.
+    fn response_secret(&self, destination: &Destination<'_>) -> Option<(&Secret, &InjectMode)> {
         if let Some(owner) = Self::first_match(&self.box_owned, destination) {
-            return Some(&owner.secret);
+            return Some((&owner.secret, &owner.inject));
         }
-        match &self.resolve_opaque(destination).ok()??.secret {
-            BoundSecret::Fixed(secret) => Some(secret),
+        let binding = self.resolve_opaque(destination).ok()??;
+        match &binding.secret {
+            BoundSecret::Fixed(secret) => Some((secret, &binding.inject)),
             BoundSecret::Rotating(_) => None,
         }
     }
@@ -675,6 +710,21 @@ impl Vault {
                 path = dest.path,
             ))),
         }
+    }
+
+    /// Refuse to sign for a host anyone can create when a wildcard matched it rather than named it.
+    fn refuse_customer_created_host(pattern: &DestinationPattern, host: &str) -> Result<()> {
+        // Such a host, an API Gateway endpoint or a us-east-1 EC2 name, delivers the request's
+        // headers to a server its owner picks, which can sit outside AWS.
+        if pattern.names_one_host() || !crate::legs::is_customer_created_host(host) {
+            return Ok(());
+        }
+        Err(CredentialError::Credential(format!(
+            "refusing to sign for {host:?}: anyone can create a host like it, such as an API \
+             Gateway or EC2 host, and {pattern} matches it only by wildcard. To sign for it, replace \
+             the wildcard with the exact hosts to sign for, including this one.",
+            pattern = pattern.as_written(),
+        )))
     }
 
     /// The first binding in `table` whose pattern matches `dest`.
@@ -1074,6 +1124,68 @@ mod tests {
         );
     }
 
+    /// An AWS provider that returns one fixed session credential.
+    #[derive(Debug)]
+    struct SessionAwsProvider;
+
+    impl AwsCredentialProvider for SessionAwsProvider {
+        fn provide(&self, _profile: Option<&str>) -> Result<crate::AwsSessionCredentials> {
+            Ok(crate::AwsSessionCredentials {
+                access_key_id: "ASIASESSIONTEST".to_string(),
+                secret_access_key: "session-secret-test".to_string(),
+                session_token: Some("session-token-test".to_string()),
+                region: None,
+            })
+        }
+    }
+
+    /// A signed route takes precedence over a fixed secret bound to the same destination, and the
+    /// response is still scanned for both: the credentials it was signed with, then the fixed secret.
+    #[test]
+    fn a_signed_route_scrubber_also_scans_a_fixed_secret_on_its_destination() {
+        let host = "s3.us-west-2.amazonaws.com";
+        let vault = Vault::open_with_aws_provider(
+            VaultConfig::new(
+                backend_with(Box::new(FixedSource("fixed-secret-test"))),
+                "t",
+            )
+            .route(RouteSpec::signed_aws(
+                DestinationPattern::parse(host).unwrap(),
+                aws_config("prod"),
+            ))
+            .route(opaque_route(host)),
+            Arc::new(SessionAwsProvider),
+        )
+        .expect("both routes open")
+        .into_vault();
+
+        let (attachment, redactor) = vault
+            .attach_with_redactor(Outbound {
+                destination: dest(host, 443, "/"),
+                method: "GET",
+                url: "https://s3.us-west-2.amazonaws.com/",
+                query: "",
+                headers: &[],
+                body: b"",
+            })
+            .expect("the signed route attaches")
+            .expect("the destination is bound");
+        assert!(
+            attachment
+                .set_headers()
+                .any(|(name, _)| name.eq_ignore_ascii_case("x-amz-security-token")),
+            "the signed route, not the fixed secret, attaches"
+        );
+
+        let mut redactor = redactor
+            .expect("a signed attachment carries a scrubber")
+            .for_status(200)
+            .expect("the text forms are scanned in a success response");
+        let mut body = redactor.push(b"session-token-test fixed-secret-test ok");
+        body.extend(redactor.finish());
+        assert_eq!(body, b"[REDACTED] [REDACTED] ok");
+    }
+
     // --- audit ---------------------------------------------------------------
 
     /// A successful resolve emits exactly one record, carrying the redacted reference.
@@ -1372,6 +1484,89 @@ mod tests {
         assert_eq!(
             redactor.unwrap().redact_header("fixed-token").as_deref(),
             Some("[REDACTED]")
+        );
+    }
+
+    /// The `Authorization` value a `basic_auth` credsd token route sends for a rotating
+    /// `fake-user:fake-pass-0123` token, and the scrubber paired with that request.
+    fn basic_auth_token_exchange(name: &str) -> (String, ResponseRedactor) {
+        use base64::Engine;
+        let host = "first.example.com";
+        let socket = credsd_answering_once(
+            name,
+            token_reply(r#""2099-01-01T00:00:00Z""#)
+                .replace("ghp_vault_example", "fake-user:fake-pass-0123"),
+        );
+        let opened = Vault::open(
+            VaultConfig::new(Backend::local(), "t")
+                .credsd_socket(socket.clone())
+                .route(RouteSpec::opaque(
+                    DestinationPattern::parse(host).unwrap(),
+                    Locator::parse_uri("credsd://github").unwrap(),
+                    InjectMode::basic_auth(),
+                )),
+        )
+        .unwrap();
+        let placeholder = base64::engine::general_purpose::STANDARD
+            .encode(format!("fake-user:{}", opened.phantoms()[0].token()));
+        let vault = opened.into_vault();
+        // Panics unless the route holds a rotating token rather than a fixed secret.
+        let _ = rotating_token(&vault, host);
+        let headers = [("authorization".into(), format!("Basic {placeholder}"))];
+        let (attachment, redactor) = vault
+            .attach_with_redactor(token_request(&headers))
+            .unwrap()
+            .unwrap();
+        let _ = std::fs::remove_file(&socket);
+        let sent = attachment
+            .set_headers()
+            .next()
+            .unwrap()
+            .1
+            .as_str()
+            .to_owned();
+        (sent, redactor.unwrap())
+    }
+
+    /// What `redactor` leaves of `echo` in a response header and in a body split inside the echo.
+    fn scrubbed_echo(mut redactor: ResponseRedactor, echo: &str) -> [String; 2] {
+        let text = format!("echo {echo} end");
+        let header = redactor
+            .redact_header(&text)
+            .unwrap_or_else(|| text.clone());
+        let (first, second) = text.as_bytes().split_at("echo ".len() + echo.len() / 2);
+        let mut body = redactor.push(first);
+        body.extend(redactor.push(second));
+        body.extend(redactor.finish());
+        [String::from_utf8(body).unwrap(), header]
+    }
+
+    #[test]
+    fn a_basic_auth_token_route_redacts_an_echoed_pair() {
+        let (_, redactor) = basic_auth_token_exchange("basic-pair");
+        assert_eq!(
+            scrubbed_echo(redactor, "fake-user:fake-pass-0123"),
+            ["echo [REDACTED] end"; 2]
+        );
+    }
+
+    #[test]
+    fn a_basic_auth_token_route_redacts_an_echoed_password() {
+        let (_, redactor) = basic_auth_token_exchange("basic-password");
+        assert_eq!(
+            scrubbed_echo(redactor, "fake-pass-0123"),
+            ["echo [REDACTED] end"; 2]
+        );
+    }
+
+    /// The echoed value is the `Authorization` header exactly as `attach_secret` sent it.
+    #[test]
+    fn a_basic_auth_token_route_redacts_an_echoed_base64_value() {
+        let (sent, redactor) = basic_auth_token_exchange("basic-base64");
+        assert!(sent.starts_with("Basic "), "a Basic header is sent");
+        assert_eq!(
+            scrubbed_echo(redactor, &sent),
+            ["echo Basic [REDACTED] end"; 2]
         );
     }
 

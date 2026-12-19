@@ -6,14 +6,15 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use zeroize::Zeroizing;
 
-use crate::attach::{Attachment, Outbound, extract_slot, header_value, query_value};
+use crate::attach::{Attachment, Outbound, extract_slot, header_value, query_names, query_value};
 use crate::sources::{
     AwsAcquisition, AwsResolution, AwsSource, CREDSD_SCHEME, CredsdClient,
     credsd_session_credentials,
 };
 use crate::vault::{OpaqueBinding, StripBinding};
 use crate::{
-    CredentialError, InjectMode, Locator, PhantomCheck, RequestId, Result, Vault, sign_request,
+    AwsSessionCredentials, CredentialError, InjectMode, Locator, PhantomCheck, RequestId, Result,
+    Vault, sign_request,
 };
 
 /// The header the `Header` / `BasicAuth` inject modes use when the mode carries no explicit name.
@@ -34,7 +35,8 @@ const STRIP_SIGNING_HEADERS: &[&str] = &[
 ];
 
 impl Vault {
-    /// Check the phantom on `req` per the binding's mode, then produce the strip + attach-real edits.
+    /// Check the phantom on `req` per the binding's mode, then produce the strip + attach-real edits,
+    /// which are empty when an `Optional` binding's request carries no placeholder.
     pub(crate) fn swap_phantom(
         &self,
         binding: &OpaqueBinding,
@@ -43,7 +45,8 @@ impl Vault {
     ) -> Result<(Attachment, Option<crate::ResponseRedactor>)> {
         // Read the phantom the harness placed, wherever it placed it. A `Strict` route fails closed
         // on an absent or mismatched placeholder; an `Advisory` route warns and attaches anyway,
-        // for a workload the box cannot seed the placeholder into.
+        // for a workload the box cannot seed the placeholder into; an `Optional` route attaches
+        // nothing to a request without the placeholder, and fails closed on a mismatch.
         let observed = observe_phantom(req, binding.harness());
         let matches = observed
             .as_deref()
@@ -58,6 +61,13 @@ impl Vault {
                 "an unrecognised placeholder token"
             };
             match binding.phantom_check() {
+                // Only an empty location means "no placeholder"; a value there that holds no
+                // placeholder slot, such as `token <phantom>` for `Bearer {}`, is refused below.
+                PhantomCheck::Optional
+                    if observed.is_none() && !location_holds_a_value(req, binding.harness()) =>
+                {
+                    return Ok((Attachment::new(), None));
+                }
                 PhantomCheck::Strict if observed.is_none() => {
                     return Err(CredentialError::UnsupportedInjectType(
                         "no phantom token found at the harness credential location; refusing to \
@@ -65,7 +75,7 @@ impl Vault {
                             .to_string(),
                     ));
                 }
-                PhantomCheck::Strict => {
+                PhantomCheck::Strict | PhantomCheck::Optional => {
                     return Err(CredentialError::UnsupportedInjectType(
                         "observed phantom token does not match the destination's bound credential; \
                          refusing to attach a secret against an unrecognised placeholder"
@@ -105,7 +115,8 @@ impl Vault {
         config: &Locator,
         scope: Option<&(String, String)>,
         req: &Outbound<'_>,
-    ) -> Result<Attachment> {
+        paired: bool,
+    ) -> Result<(Attachment, Option<crate::ResponseRedactor>)> {
         // An explicit route scope wins; else derive from the request host, never from the credential
         // (whose region is a non-secret hint). An underivable host with no explicit scope fails closed
         // rather than signing under a guessed scope.
@@ -160,7 +171,15 @@ impl Vault {
         for (name, value) in signed {
             attachment.set_header(name, value);
         }
-        Ok(attachment)
+        // The upstream can echo the injected token and key id, as S3 does in a signature error, so
+        // the response is scanned for the credentials this request was signed with.
+        let redactor = paired
+            .then(|| {
+                let (forms, error_forms) = signed_wire_forms(credentials);
+                crate::ResponseRedactor::from_forms(forms, error_forms)
+            })
+            .flatten();
+        Ok((attachment, redactor))
     }
 }
 
@@ -316,6 +335,116 @@ pub(crate) fn attach_secret(inject: &InjectMode, secret: &str, attachment: &mut 
     }
 }
 
+/// List each wire form of `secret` under `inject`, in the order a response scrub scans them.
+pub(crate) fn wire_forms(inject: &InjectMode, secret: &str) -> Vec<Zeroizing<String>> {
+    let mut forms = Vec::with_capacity(3);
+    forms.push(Zeroizing::new(secret.to_owned()));
+    if matches!(inject, InjectMode::BasicAuth) {
+        forms.push(Zeroizing::new(BASE64.encode(secret.as_bytes())));
+        // The password goes last: a short one can sit inside the base64 text, and redacting it
+        // first would break that match and leave the rest of the base64 readable. With an empty
+        // password the user name is the only secret part, so it takes that place. Only this form
+        // can be empty, since `Secret` refuses an empty value, and an empty one is not pushed.
+        if let Some((user, password)) = secret.split_once(':') {
+            let last = if password.is_empty() { user } else { password };
+            if !last.is_empty() {
+                forms.push(Zeroizing::new(last.to_owned()));
+            }
+        }
+    }
+    forms
+}
+
+/// Whether the request holds any value where `location` reads the phantom, counting a query key
+/// under every spelling the gateway strips.
+fn location_holds_a_value(req: &Outbound<'_>, location: &InjectMode) -> bool {
+    match location {
+        InjectMode::Header { header_name, .. } => header_value(
+            req.headers,
+            header_name.as_deref().unwrap_or(DEFAULT_CRED_HEADER),
+        )
+        .is_some(),
+        InjectMode::BasicAuth => header_value(req.headers, DEFAULT_CRED_HEADER).is_some(),
+        // A path is always there, so a path route never reads an absent placeholder.
+        InjectMode::UrlPath { .. } => true,
+        InjectMode::QueryParam { name, .. } => query_names(req.query, name),
+    }
+}
+
+/// The forms of signed credentials a response can carry: each value as text, then, for an error
+/// response only, its percent-encodings and the spaced hex bytes S3 echoes.
+///
+/// The session token, the secret access key, and the access key id are each scanned. S3 echoes
+/// the canonical request, which embeds the token, in a `SignatureDoesNotMatch` error, once as text
+/// and once as `<CanonicalRequestBytes>` hex.
+pub(crate) fn signed_wire_forms(
+    credentials: &AwsSessionCredentials,
+) -> (Vec<Zeroizing<String>>, Vec<Zeroizing<String>>) {
+    let values: Vec<&str> = credentials
+        .session_token
+        .iter()
+        .map(String::as_str)
+        .chain([
+            credentials.secret_access_key.as_str(),
+            credentials.access_key_id.as_str(),
+        ])
+        .filter(|value| !value.is_empty())
+        .collect();
+    let forms: Vec<Zeroizing<String>> = values
+        .iter()
+        .map(|value| Zeroizing::new((*value).to_owned()))
+        .collect();
+    let mut error_forms: Vec<Zeroizing<String>> = Vec::new();
+    for value in &values {
+        for upper in [true, false] {
+            for form in [percent_encoded(value, upper), spaced_hex(value, upper)] {
+                let seen = forms.iter().chain(&error_forms).any(|known| *known == form);
+                if !seen {
+                    error_forms.push(form);
+                }
+            }
+        }
+    }
+    (forms, error_forms)
+}
+
+/// Percent-encode every byte of `value` outside the RFC 3986 unreserved set.
+fn percent_encoded(value: &str, upper: bool) -> Zeroizing<String> {
+    let mut out = Zeroizing::new(String::with_capacity(value.len() * 3));
+    for &byte in value.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push('%');
+            push_hex(&mut out, byte, upper);
+        }
+    }
+    out
+}
+
+/// The bytes of `value` as two-digit hex separated by single spaces, as S3 writes them.
+fn spaced_hex(value: &str, upper: bool) -> Zeroizing<String> {
+    let mut out = Zeroizing::new(String::with_capacity(value.len() * 3));
+    for (index, &byte) in value.as_bytes().iter().enumerate() {
+        if index > 0 {
+            out.push(' ');
+        }
+        push_hex(&mut out, byte, upper);
+    }
+    out
+}
+
+/// Append `byte` as two hex digits, without an intermediate allocation.
+fn push_hex(out: &mut String, byte: u8, upper: bool) {
+    let digits: &[u8; 16] = if upper {
+        b"0123456789ABCDEF"
+    } else {
+        b"0123456789abcdef"
+    };
+    out.push(char::from(digits[usize::from(byte >> 4)]));
+    out.push(char::from(digits[usize::from(byte & 0x0f)]));
+}
+
 /// Read the phantom the harness placed at `location`.
 fn observe_phantom(req: &Outbound<'_>, location: &InjectMode) -> Option<Zeroizing<String>> {
     let observed = match location {
@@ -360,6 +489,18 @@ fn observe_phantom(req: &Outbound<'_>, location: &InjectMode) -> Option<Zeroizin
 ///
 /// The two suffixes are disjoint — no host ends with both — so the order here carries no meaning.
 const AWS_HOST_SUFFIXES: [&str; 2] = [".amazonaws.com", ".api.aws"];
+
+/// Whether `host` is a signable AWS host that anyone can create and serve from their own backend.
+pub(crate) fn is_customer_created_host(host: &str) -> bool {
+    // An API Gateway host forwards to a backend its owner picks. A us-east-1 EC2 public name,
+    // `ec2-<ip>.compute-1.amazonaws.com`, is the owner's instance and derives a nonsense scope.
+    // Every other customer-created shape derives no scope, so `sign_aws` already refuses it.
+    // When `derive_service_region` learns a new shape, add it here if a customer can create a host
+    // of that shape and serve it themselves, and add it to
+    // `customer_created_aws_hosts_are_unsigned_or_refused`.
+    derive_service_region(host)
+        .is_some_and(|(service, region)| service == "execute-api" || region == "compute-1")
+}
 
 /// Derive `(service, region)` from an AWS endpoint host.
 pub(crate) fn derive_service_region(host: &str) -> Option<(String, String)> {
@@ -476,6 +617,53 @@ mod tests {
         (at_open, drain_captured_warnings())
     }
 
+    /// Every credential is scanned as text in any response, and as percent-encoded text and S3 hex
+    /// bytes in an error response, with a form that equals an earlier one listed once.
+    #[test]
+    fn signed_wire_forms_cover_each_credential_in_each_encoding() {
+        let credentials = AwsSessionCredentials {
+            access_key_id: "ASIAKEY".to_string(),
+            secret_access_key: "sec/ret".to_string(),
+            session_token: Some("tok+en=".to_string()),
+            region: None,
+        };
+        let (forms, error_forms) = signed_wire_forms(&credentials);
+        let forms: Vec<&str> = forms.iter().map(|form| form.as_str()).collect();
+        let error_forms: Vec<&str> = error_forms.iter().map(|form| form.as_str()).collect();
+
+        assert_eq!(forms, ["tok+en=", "sec/ret", "ASIAKEY"]);
+        assert_eq!(
+            error_forms,
+            [
+                "tok%2Ben%3D",
+                "74 6F 6B 2B 65 6E 3D",
+                "tok%2ben%3d",
+                "74 6f 6b 2b 65 6e 3d",
+                "sec%2Fret",
+                "73 65 63 2F 72 65 74",
+                "sec%2fret",
+                "73 65 63 2f 72 65 74",
+                // The key id needs no escape, so its percent-encoding is its text and is not listed.
+                "41 53 49 41 4B 45 59",
+                "41 53 49 41 4b 45 59",
+            ]
+        );
+    }
+
+    /// A long-lived key with no session token scans for the key pair alone.
+    #[test]
+    fn signed_wire_forms_without_a_session_token_cover_the_key_pair() {
+        let credentials = AwsSessionCredentials {
+            access_key_id: "AKIAKEY".to_string(),
+            secret_access_key: "secret".to_string(),
+            session_token: None,
+            region: None,
+        };
+        let (forms, _) = signed_wire_forms(&credentials);
+        let forms: Vec<&str> = forms.iter().map(|form| form.as_str()).collect();
+        assert_eq!(forms, ["secret", "AKIAKEY"]);
+    }
+
     /// End to end through `Vault::sign_aws`: a bare `aws://` warns once when the vault opens and
     /// never on a sign, and a scoped `aws://PROFILE` warns not at all. Hermetic because the injected
     /// provider resolves the credentials, so no SDK, worker, or `AWS_*` environment is reached.
@@ -496,7 +684,7 @@ mod tests {
         );
         assert!(signing.is_empty(), "a bare sign warns no more: {signing:?}");
 
-        let (at_open, signing) = sign_through_fake("*.amazonaws.com", "aws://prod", 1);
+        let (at_open, signing) = sign_through_fake("s3.us-west-2.amazonaws.com", "aws://prod", 1);
         assert!(
             at_open.is_empty() && signing.is_empty(),
             "a scoped profile emits no warning: {at_open:?} {signing:?}"
@@ -538,8 +726,8 @@ mod tests {
     /// do, print its warning once.
     #[test]
     fn a_destination_warns_once_across_vaults() {
-        let (first, _) = sign_through_fake("*.us-west-2.amazonaws.com", "aws://", 0);
-        let (second, _) = sign_through_fake("*.us-west-2.amazonaws.com", "aws://", 0);
+        let (first, _) = sign_through_fake("sts.us-west-2.amazonaws.com", "aws://", 0);
+        let (second, _) = sign_through_fake("sts.us-west-2.amazonaws.com", "aws://", 0);
         assert_eq!(first.len(), 1, "{first:?}");
         assert!(
             second.is_empty(),
@@ -733,6 +921,159 @@ mod tests {
         assert_eq!(
             derive_service_region("s3.us-east-1.amazonaws.com."),
             Some(("s3".to_string(), "us-east-1".to_string()))
+        );
+    }
+
+    /// Open a signed `aws://prod` vault over `pattern` with the fake provider, and return the
+    /// warnings emitted at open with the vault.
+    fn open_signed(pattern: &str) -> (Vec<String>, Vault) {
+        let _ = drain_captured_warnings();
+        let opened = Vault::open_with_aws_provider(
+            VaultConfig::new(Backend::local(), "tenant-a").route(RouteSpec::signed_aws(
+                DestinationPattern::parse(pattern).unwrap(),
+                Locator::parse_uri("aws://prod").unwrap(),
+            )),
+            Arc::new(FixedProvider),
+        )
+        .expect("the signed route opens");
+        (drain_captured_warnings(), opened.into_vault())
+    }
+
+    /// Ask `vault` for the edits of one GET to `host`, unpaired or paired with a response scrubber.
+    fn attach_to(vault: &Vault, host: &str, paired: bool) -> Result<Option<Attachment>> {
+        let url = format!("https://{host}/");
+        let req = Outbound {
+            destination: Destination {
+                host,
+                port: 443,
+                path: "/",
+            },
+            method: "GET",
+            url: &url,
+            query: "",
+            headers: &[],
+            body: b"",
+        };
+        if paired {
+            Ok(vault
+                .attach_with_redactor(req)?
+                .map(|(attachment, _)| attachment))
+        } else {
+            vault.attach_for(req)
+        }
+    }
+
+    /// Under a wildcard, an API Gateway or us-east-1 EC2 host is refused before signing, on both
+    /// attach paths, while an AWS service host under the same wildcard is still signed.
+    #[test]
+    fn a_wildcard_signed_route_refuses_an_api_gateway_host() {
+        for (pattern, gateway) in [
+            (
+                "*.amazonaws.com",
+                "abc123.execute-api.us-west-2.amazonaws.com",
+            ),
+            (
+                "*.us-west-2.amazonaws.com",
+                "abc123.execute-api.us-west-2.amazonaws.com",
+            ),
+            (
+                "*.execute-api.us-west-2.amazonaws.com",
+                "abc123.execute-api.us-west-2.amazonaws.com",
+            ),
+            ("*.api.aws", "abc123.execute-api.us-west-2.api.aws"),
+            ("*", "abc123.execute-api.us-west-2.amazonaws.com"),
+            ("*.amazonaws.com", "ec2-203-0-113-7.compute-1.amazonaws.com"),
+            (
+                "*.compute-1.amazonaws.com",
+                "ec2-203-0-113-7.compute-1.amazonaws.com",
+            ),
+        ] {
+            let (_, vault) = open_signed(pattern);
+            for paired in [false, true] {
+                let error = attach_to(&vault, gateway, paired)
+                    .expect_err("an unnamed API Gateway host is not signed");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("anyone can create a host like it"),
+                    "{pattern} on {gateway}, paired {paired}: {error}"
+                );
+            }
+        }
+
+        let (_, vault) = open_signed("*.amazonaws.com");
+        let signed = attach_to(&vault, "s3.us-west-2.amazonaws.com", false)
+            .expect("an AWS service host under the wildcard is signed")
+            .expect("a credential is bound for this destination");
+        assert!(
+            signed
+                .set_headers()
+                .any(|(name, _)| name.eq_ignore_ascii_case("authorization")),
+            "the request is signed"
+        );
+    }
+
+    /// A route that names an API Gateway host exactly still signs for it.
+    #[test]
+    fn a_named_api_gateway_host_is_signed() {
+        let host = "abc123.execute-api.us-west-2.amazonaws.com";
+        let (_, vault) = open_signed(host);
+        let signed = attach_to(&vault, host, false)
+            .expect("a named API Gateway host is signed")
+            .expect("a credential is bound for this destination");
+        assert!(
+            signed
+                .set_headers()
+                .any(|(name, _)| name.eq_ignore_ascii_case("authorization")),
+            "the request is signed"
+        );
+    }
+
+    /// A wildcard signed route warns at open and names its destination, and an exact one does not.
+    #[test]
+    fn a_wildcard_signed_route_warns_at_open() {
+        let (warnings, _) = open_signed("*.eu-north-1.amazonaws.com");
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("*.eu-north-1.amazonaws.com")
+                    && warning.contains("Name each host")),
+            "{warnings:?}"
+        );
+
+        let (warnings, _) = open_signed("s3.eu-north-1.amazonaws.com");
+        assert!(warnings.is_empty(), "an exact host warns not: {warnings:?}");
+    }
+
+    /// Each host shape a customer can create under an AWS suffix either derives no scope, so nothing
+    /// is signed for it, or is refused under a wildcard.
+    #[test]
+    fn customer_created_aws_hosts_are_unsigned_or_refused() {
+        for host in [
+            "abc123.execute-api.us-west-2.amazonaws.com",
+            "abc123.execute-api.us-west-2.api.aws",
+            "ec2-203-0-113-7.compute-1.amazonaws.com",
+            "attacker-bucket.s3.us-west-2.amazonaws.com",
+            "attacker-bucket.s3-website.us-west-2.amazonaws.com",
+            "my-alb-1234.us-west-2.elb.amazonaws.com",
+            "ec2-203-0-113-7.us-west-2.compute.amazonaws.com",
+            "abc123.appsync-api.us-west-2.amazonaws.com",
+            "search-domain-abc123.us-west-2.es.amazonaws.com",
+            "abc123-ats.iot.us-west-2.amazonaws.com",
+        ] {
+            assert!(
+                derive_service_region(host).is_none() || is_customer_created_host(host),
+                "{host} is signed under a wildcard"
+            );
+        }
+
+        // A legacy S3 bucket host derives a scope, but AWS ends its TLS session, so the bucket owner
+        // never reads the headers.
+        let legacy_bucket = "attacker-bucket.s3.amazonaws.com";
+        assert!(
+            derive_service_region(legacy_bucket).is_some()
+                && !is_customer_created_host(legacy_bucket),
+            "{legacy_bucket}"
         );
     }
 }

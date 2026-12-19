@@ -1,4 +1,5 @@
 """Unit tests for run_corpus.py. They start no box: python3 -m unittest discover -s test-corpus"""
+import base64
 import json
 import os
 import re
@@ -14,6 +15,7 @@ from unittest import mock
 
 import bench
 import run_corpus as rc
+import scrub
 
 with open(rc.GRID, "rb") as f:
     CELLS = tomllib.load(f)["cell"]
@@ -665,6 +667,26 @@ class Runner(unittest.TestCase):
         self.run_corpus("--layer", "scripted", "--ids", "EV-04", "--fail-on", "none")
         [run] = [call for call in self.calls() if call[0] == "run"]
         self.assertEqual(run[1], rc.CELL_PROFILE)
+
+    def test_an_encoded_or_split_secret_never_reaches_an_uploaded_file(self):
+        programs = self.programs({"gh": ""})
+        secrets = {"GH_TOKEN": "ghs_secret123", "GIT_GITHUB": "x-access-token:ghs_secret123"}
+        encoded = base64.b64encode(b"ghs_secret123").decode()
+        self.run_corpus("--layer", "scripted", "--ids", "EV-01", "--fail-on", "none", path=programs,
+                        env=dict(secrets, STUB_SAY=f"b64 {encoded}"))
+        self.assertNotIn(encoded.rstrip("="), (self.root / "out" / "EV-01.log").read_text())
+        self.run_corpus("--layer", "scripted", "--ids", "EV-01", "--fail-on", "none", path=programs,
+                        env=dict(secrets, STUB_SAY="split ghs_sec\nret123"))
+        self.assertEqual((self.root / "out" / "EV-01.log").read_text(), scrub.WITHHELD)
+
+    def test_the_console_holds_no_encoded_secret_because_bench_cells_uploads_it(self):
+        programs = self.programs({"gh": ""})
+        encoded = base64.b64encode(b"ghs_secret123").decode().rstrip("=")
+        result = self.run_corpus("--layer", "scripted", "--ids", "EV-01", "--fail-on", "none", path=programs,
+                                 env={"GH_TOKEN": "ghs_secret123", "GIT_GITHUB": "x-access-token:ghs_secret123",
+                                      "STUB_DENY": f"fs:write ~/{encoded}"})
+        self.assertIn("draft record:", result.stdout)
+        self.assertNotIn(encoded, result.stdout + result.stderr)
 
     def test_a_cell_whose_env_var_is_unset_is_skip_and_starts_no_box(self):
         programs = self.programs({"gh": ""})

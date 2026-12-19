@@ -15,7 +15,7 @@ use super::{BackendDial, SharedState, http1};
 use crate::audit::Decision as AuditDecision;
 use crate::audit::EgressDecision;
 use crate::boundary::{HeaderMap, InterceptedRequest, Target};
-use crate::client::http::{ResponseCompletion, ResponseProgress, Upstream};
+use crate::client::http::{RequestBody, ResponseCompletion, ResponseProgress, Upstream};
 use crate::effect::{ClaimedEffectPermit, EffectAttempt, McpFrame, McpListReply, McpSource};
 use crate::error::{ProxyError, Result};
 use crate::mcp::{
@@ -63,6 +63,7 @@ pub(crate) async fn forward_tls(
     }
     let target = std::mem::take(&mut parsed.target);
     let originally_empty_query = has_empty_query(&target);
+    let streamed = parsed.streamed.take();
     let req = intercepted_request(connect, &target, parsed);
 
     // The post-mutation binding re-check is TLS-only, so it rides in as a closure rather than as a
@@ -70,7 +71,7 @@ pub(crate) async fn forward_tls(
     run_l7_legs(
         connect,
         backend,
-        req,
+        (req, streamed),
         originally_empty_query,
         upstream,
         // The workload connection is the CONNECT/TLS tunnel, regardless of the backend scheme.
@@ -121,7 +122,7 @@ fn backend_host_header(dial: &BackendDial) -> String {
 async fn run_l7_legs(
     connect: &ConnectRequest,
     backend: Option<&BackendDial>,
-    mut req: InterceptedRequest,
+    (mut req, streamed): (InterceptedRequest, Option<http1::StreamedBody>),
     originally_empty_query: bool,
     upstream: Upstream<'_>,
     // Whether the WORKLOAD connection (agent→box) is TLS, read from the caller — a CONNECT tunnel
@@ -195,6 +196,8 @@ async fn run_l7_legs(
     };
     let websocket = handshake.is_some();
 
+    let body_bytes = |held: usize| streamed.as_ref().map_or(held, |streamed| streamed.len);
+
     // A secret rides only TLS: refuse on the same canonical target the credential match below sees.
     // The one exception is the reserved loopback name, when it is mapped to loopback, not
     // re-routed, and every matching route names it exactly: that plaintext leg never leaves the
@@ -211,7 +214,27 @@ async fn run_l7_legs(
         ));
     }
 
-    let response_checks = match state.controls.apply_exchange_request(&mut req) {
+    // A body over the read limit streams only when nothing before the upstream needs it whole: a
+    // credential (a SigV4 route hashes the payload), a backend re-route (which may sign it), and an
+    // MCP server (whose frame is classified) all read `req.body`, so each keeps the limit. A
+    // WebSocket handshake with a body never reaches here: the handshake check above refuses it.
+    if let Some(streamed) = &streamed
+        && let Some(reason) = unstreamable(
+            mcp,
+            backend.is_some(),
+            state.controls.matches_any(&req.target.as_destination()),
+        )
+    {
+        return Ok(WorkloadResponse::refusal(
+            400,
+            format!(
+                "request body length {} exceeds limit {} {reason}",
+                streamed.len, state.config.response_limits.max_body_bytes
+            )
+            .as_bytes(),
+        ));
+    }
+    let mut response_checks = match state.controls.apply_exchange_request(&mut req) {
         Ok(response_checks) => response_checks,
         Err(reason) => {
             return Ok(refuse(
@@ -335,10 +358,12 @@ async fn run_l7_legs(
             &fwd_target,
             &forwarded_body,
         ) {
-            Ok(mutations) => {
+            Ok((mutations, redactors)) => {
                 for mutation in mutations {
                     mutation.apply(&mut req.headers, &mut req.target);
                 }
+                // The backend can echo its signing credentials, so its response is scanned too.
+                response_checks.extend(redactors);
             }
             Err(reason) => {
                 return Ok(refuse(
@@ -369,7 +394,7 @@ async fn run_l7_legs(
         &method,
         &fwd_target,
         &req.headers,
-        forwarded_body.len(),
+        body_bytes(forwarded_body.len()),
         websocket,
     )?;
     let request_attempt = EffectAttempt::HttpRequest {
@@ -377,7 +402,7 @@ async fn run_l7_legs(
         port: connect.port,
         method: &method,
         path: &workload_path,
-        body_bytes: forwarded_body.len(),
+        body_bytes: body_bytes(forwarded_body.len()),
         intercepted,
         websocket,
         mcp: mcp_target.as_ref().map(|(server, target)| {
@@ -434,18 +459,13 @@ async fn run_l7_legs(
             request_permit.reply_observer(request_id.as_deref())
         });
     // The request permit follows the upstream exchange through its terminal response.
-    let forwarded_body = match forwarded_body {
-        Cow::Owned(body) => body,
-        Cow::Borrowed(_) => std::mem::take(&mut req.body),
+    let forwarded_body = match (streamed, forwarded_body) {
+        (Some(streamed), _) => RequestBody::Streamed(streamed),
+        (None, Cow::Owned(body)) => Zeroizing::new(body).into(),
+        (None, Cow::Borrowed(_)) => Zeroizing::new(std::mem::take(&mut req.body)).into(),
     };
     let (outcome, response) = upstream
-        .send(
-            state,
-            &method,
-            prepared_request,
-            Zeroizing::new(forwarded_body),
-            handshake,
-        )
+        .send(state, &method, prepared_request, forwarded_body, handshake)
         .await;
     let response = match response {
         Ok(response) => response,
@@ -466,7 +486,7 @@ async fn run_l7_legs(
     // line as the reason.
     head.headers.remove(crate::PROXY_ORIGIN_HEADER);
 
-    let controls = match response_checks.controls(&mut head.headers) {
+    let controls = match response_checks.controls(head.status, &mut head.headers) {
         Ok(controls) => controls,
         Err(_) => {
             return Ok(WorkloadResponse::refusal(
@@ -607,6 +627,11 @@ pub(crate) async fn forward_plain(
     let (upstream_host, upstream_tls) = plain_upstream_leg(backend, &connect.host, upgraded);
     let upstream = make_upstream(upstream, upstream_host, upstream_tls, state, completion)?;
     let originally_empty_query = has_empty_query(&origin_target);
+    let streamed = parsed.streamed;
+    let parsed = http1::ParsedRequest {
+        streamed: None,
+        ..parsed
+    };
     let mut req = intercepted_request(connect, &origin_target, parsed);
 
     // Bind the `Host` header to the URL authority the gateway judged. A plain-HTTP request carries its
@@ -621,7 +646,7 @@ pub(crate) async fn forward_plain(
     run_l7_legs(
         connect,
         backend,
-        req,
+        (req, streamed),
         originally_empty_query,
         upstream,
         // The workload connection is plain HTTP, regardless of the backend scheme.
@@ -665,6 +690,19 @@ fn plain_host_header(connect: &ConnectRequest, upgraded: bool) -> String {
         connect.host.clone()
     } else {
         format!("{}:{}", connect.host, connect.port)
+    }
+}
+
+/// Why a body over the read limit cannot stream to this destination, or `None` when it can.
+fn unstreamable(mcp: bool, backend: bool, credential: bool) -> Option<&'static str> {
+    if mcp {
+        Some("for an MCP server, whose frames the gateway reads whole")
+    } else if backend {
+        Some("for a re-routed destination, which may sign the body")
+    } else if credential {
+        Some("for a destination with a credential, which may sign the body")
+    } else {
+        None
     }
 }
 
@@ -742,6 +780,16 @@ impl WorkloadResponse {
             header_case: hyper::http::Extensions::new(),
             progress: None,
             relay: None,
+        }
+    }
+
+    /// The challenge that answers a caller without this box's proxy credentials.
+    pub(crate) fn proxy_authentication_required() -> Self {
+        let mut headers = HeaderMap::new();
+        headers.set("proxy-authenticate", r#"Basic realm="strands-box""#);
+        Self {
+            headers,
+            ..Self::bare(407)
         }
     }
 

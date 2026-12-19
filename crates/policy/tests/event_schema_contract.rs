@@ -324,14 +324,12 @@ fn every_public_producer_populates_the_reserved_fields_declared_by_its_schema() 
             }
             match signature.kind() {
                 "response" => true,
-                // These actions can fail before an effect. Shell exit errors and MCP server errors
-                // are completed responses, so those declared error kinds have no public producer.
+                // These actions can fail before an effect. Shell exit errors, MCP server errors,
+                // and failed connects are completed responses, so those declared error kinds have
+                // no public producer.
                 "error" => {
                     signature.action().starts_with("fs:")
-                        || matches!(
-                            signature.action(),
-                            "net:connect" | "http:request" | "websocket:connect"
-                        )
+                        || matches!(signature.action(), "http:request" | "websocket:connect")
                 }
                 other => panic!("new event kind {other} needs producer coverage"),
             }

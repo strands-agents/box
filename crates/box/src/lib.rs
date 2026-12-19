@@ -55,7 +55,8 @@ pub struct RunOptions<'a> {
     pub events: Option<RunEventSender>,
 }
 
-/// Run the existing Box command with a configuration.
+/// Run the existing Box command with a configuration; the run raises the soft open-file limit of
+/// the calling process as far as the system allows and does not put it back.
 pub fn run(config: PathBuf, workload: Vec<OsString>, options: RunOptions<'_>) -> ExitCode {
     if let Some(found) = options.box_id.as_deref()
         && !record::config::valid_box_identity(found)
@@ -115,6 +116,15 @@ impl std::fmt::Display for ReloadRefused {
 }
 
 impl std::error::Error for ReloadRefused {}
+
+pub use record::config::limits::{ResourceLimit, ResourceLimitRefusal};
+
+/// Check workload cap values as a configuration's `[limits]` reads them, on any platform, so a tool
+/// that writes the configuration can name its own key for a value Box would refuse. Each value is
+/// TOML text, such as `64`, `"8G"`, or `0.5`. Whether this host can enforce a cap is not checked.
+pub fn check_resource_limits(values: &[(ResourceLimit, &str)]) -> Result<(), ResourceLimitRefusal> {
+    record::config::limits::check_resource_limits(values)
+}
 
 /// Check the policy that a Box configuration selects, as a box checks it when it opens.
 pub fn check_policy(config: PathBuf) -> Result<PolicyCheck, CheckFailed> {
