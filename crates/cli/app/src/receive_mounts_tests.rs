@@ -2,18 +2,26 @@
 
 use super::*;
 
+/// The resolve context of `scene` on Linux.
+fn linux_context(scene: &Scene) -> Context {
+    Context {
+        workspace: scene.workspace(),
+        os: "linux",
+    }
+}
+
+/// Resolve and compile `text` in `scene` on Linux.
+fn compile_linux(scene: &Scene, text: &str) -> Result<(Resolved, Compiled), Error> {
+    scene.compile_using_in(
+        &profile(text),
+        &linux_context(scene),
+        &mut Fixed,
+        "/usr/bin:/bin",
+    )
+}
+
 fn linux(scene: &Scene, text: &str) -> (Resolved, Compiled) {
-    scene
-        .compile_using_in(
-            &profile(text),
-            &Context {
-                workspace: scene.workspace(),
-                os: "linux",
-            },
-            &mut Fixed,
-            "/usr/bin:/bin",
-        )
-        .expect("a Linux profile compiles")
+    compile_linux(scene, text).expect("a Linux profile compiles")
 }
 
 const PROCESSES: &str = r#"
@@ -135,10 +143,7 @@ fn incoming_mount_selections_refuse_non_list_and_non_string_values() {
                     &profile(&format!(
                         "{PROCESSES}\n[{recipient}.filesystem]\nreceive_mounts = {selection}\n"
                     )),
-                    &Context {
-                        workspace: scene.workspace(),
-                        os: "linux",
-                    },
+                    &linux_context(&scene),
                 )
                 .unwrap_err()
                 .to_string();
@@ -187,7 +192,7 @@ fn incoming_mounts_are_a_process_setting_and_need_no_experimental_switch() {
     );
 }
 
-fn receiving_agent(_scene: &Scene, selected: &Path) -> String {
+fn receiving_agent(selected: &Path) -> String {
     std::fs::create_dir_all(selected).unwrap();
     format!(
         "[agent]\ncommand = ['/usr/bin/true']\n[agent.filesystem]\nread = [{selected:?}]\nwrite = [{selected:?}]\nexec = [{selected:?}]\nreceive_mounts = [{selected:?}]\n"
@@ -195,24 +200,14 @@ fn receiving_agent(_scene: &Scene, selected: &Path) -> String {
 }
 
 fn linux_refusal(scene: &Scene, text: &str) -> Error {
-    scene
-        .compile_using_in(
-            &profile(text),
-            &Context {
-                workspace: scene.workspace(),
-                os: "linux",
-            },
-            &mut Fixed,
-            "/usr/bin:/bin",
-        )
-        .unwrap_err()
+    compile_linux(scene, text).unwrap_err()
 }
 
 #[test]
 fn an_exact_selected_exec_directory_accepts_native_read_write_execute_access() {
     let scene = Scene::new();
     let selected = scene.root.join("incoming");
-    let text = receiving_agent(&scene, &selected);
+    let text = receiving_agent(&selected);
     let (_, compiled) = linux(&scene, &text);
     let config = table(&compiled);
     for kind in ["read", "write", "exec", "receive_mounts"] {
@@ -230,8 +225,8 @@ fn an_exact_selected_exec_directory_accepts_native_read_write_execute_access() {
 fn a_tool_selection_does_not_exempt_an_agents_executable_directory() {
     let scene = Scene::new();
     let selected = scene.root.join("incoming");
-    let text = receiving_agent(&scene, &selected)
-        .replace(&format!("receive_mounts = [{selected:?}]\n"), "");
+    let text =
+        receiving_agent(&selected).replace(&format!("receive_mounts = [{selected:?}]\n"), "");
     let text = format!(
         "{text}\n[tool.reader]\ncommand = ['/usr/bin/true']\nfilesystem.receive_mounts = [{selected:?}]\n"
     );
@@ -249,7 +244,7 @@ fn another_process_can_write_selected_data_but_cannot_make_ordinary_exec_writabl
     std::fs::create_dir(&ordinary).unwrap();
     let text = format!(
         "{}\n[tool.reader]\ncommand = ['/usr/bin/true']\nfilesystem.read = [{selected:?}]\nfilesystem.write = [{selected:?}]\n",
-        receiving_agent(&scene, &selected)
+        receiving_agent(&selected)
     );
     linux(&scene, &text);
     let text = text
@@ -270,7 +265,7 @@ fn another_process_can_write_selected_data_but_cannot_make_ordinary_exec_writabl
 fn incoming_selection_keeps_configured_commands_arguments_and_path_protected() {
     let scene = Scene::new();
     let selected = scene.root.join("incoming");
-    let text = receiving_agent(&scene, &selected);
+    let text = receiving_agent(&selected);
     let program = selected.join("program");
     std::fs::write(&program, "script").unwrap();
     let cases = [
@@ -301,7 +296,7 @@ fn an_exec_ancestor_of_a_selection_has_an_actionable_refusal() {
     let scene = Scene::new();
     let parent = scene.root.join("data");
     let selected = parent.join("incoming");
-    let text = receiving_agent(&scene, &selected);
+    let text = receiving_agent(&selected);
     let covering = text
         .replace(
             &format!("read = [{selected:?}]"),
@@ -331,7 +326,7 @@ fn an_exec_ancestor_of_a_selection_has_an_actionable_refusal() {
 fn incoming_selection_does_not_exempt_box_state_from_write_protection() {
     let scene = Scene::new();
     let selected = scene.home().join(".strands/box");
-    let text = receiving_agent(&scene, &selected);
+    let text = receiving_agent(&selected);
     assert!(matches!(
         linux_refusal(&scene, &text),
         Error::WriteOverProtected { .. }

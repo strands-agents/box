@@ -81,30 +81,47 @@ const SIGNING_PLACEHOLDERS: [(&str, &str); 2] = [
     ),
 ];
 
-/// The bindings that share one vault: every binding provisioned under one variable, every binding of
-/// one credential that the workload holds no placeholder for, or one binding that provisions none.
+/// The bindings that share one vault: every binding provisioned under a variable that another of
+/// them names, every binding of one credential that the workload holds no placeholder for, or one
+/// binding that provisions none.
 fn credential_groups(bindings: &[EgressRoute]) -> Vec<Vec<&EgressRoute>> {
+    // Routes share a vault when they name one placeholder variable, or one credential that the
+    // workload holds no placeholder for, so the box reads that credential once.
+    let shares = |binding: &EgressRoute, member: &EgressRoute| {
+        if binding.provisioned_names().is_empty() && member.provisioned_names().is_empty() {
+            binding
+                .credential_without_placeholder()
+                .is_some_and(|locator| member.credential_without_placeholder() == Some(locator))
+        } else {
+            binding
+                .provisioned_names()
+                .iter()
+                .any(|name| member.provisioned_names().contains(name))
+        }
+    };
     let mut groups: Vec<Vec<&EgressRoute>> = Vec::new();
     for binding in bindings {
-        // Routes share a vault when they name one placeholder variable, or one credential that the
-        // workload holds no placeholder for, so the box reads that credential once.
-        let shared = groups.iter_mut().find(|group| {
-            match (binding.provisioned_name(), group[0].provisioned_name()) {
-                (Some(name), Some(other)) => name == other,
-                (None, None) => binding
-                    .credential_without_placeholder()
-                    .is_some_and(|locator| {
-                        group[0].credential_without_placeholder() == Some(locator)
-                    }),
-                _ => false,
-            }
-        });
-        match shared {
-            Some(group) => group.push(binding),
-            None => groups.push(vec![binding]),
-        }
+        // A binding can join two groups through two of its names, which merges them.
+        let (joined, rest): (Vec<_>, Vec<_>) = groups
+            .into_iter()
+            .partition(|group| group.iter().any(|member| shares(binding, member)));
+        let mut merged: Vec<&EgressRoute> = joined.into_iter().flatten().collect();
+        merged.push(binding);
+        groups = rest;
+        groups.push(merged);
     }
     groups
+}
+
+/// Each variable the routes of one group provision, once, in the order they name them.
+fn group_names<'a>(group: &[&'a EgressRoute]) -> Vec<&'a str> {
+    let mut names: Vec<&str> = Vec::new();
+    for name in group.iter().flat_map(|route| route.provisioned_names()) {
+        if !names.contains(&name.as_str()) {
+            names.push(name);
+        }
+    }
+    names
 }
 
 /// Open one vault over a group of routes that share one credential authority, failing closed if any
@@ -148,11 +165,13 @@ fn backend_capabilities(
         let opened = open_vault("strands-box-backend", first.host(), routes, backend)?;
         // A strip-phantom destination secret mints one phantom, provisioned to the workload under the
         // destination secret's variable name. The box-owned token and a signed `aws://` auth mint none.
-        let provisioned_name = routes.iter().find_map(EgressRoute::provisioned_name);
+        let provisioned_name = routes
+            .iter()
+            .find_map(|route| route.provisioned_names().first());
         for phantom in opened.phantoms() {
             if let Some(name) = provisioned_name {
                 workload_environment.push(ProvisionedVariable {
-                    name: name.to_string(),
+                    name: name.clone(),
                     value: phantom.token().to_string(),
                 });
             }
@@ -212,16 +231,19 @@ fn workspace(bindings: &[EgressRoute], backend: &Backend) -> Result<Projection, 
         let opened = open_vault("strands-box", &hosts, group.iter().copied(), backend)?;
 
         // A signed binding mints no phantom (nothing is placed for the proxy to
-        // match); the routes of one variable share exactly one.
-        match (binding.provisioned_name(), opened.phantoms()) {
-            (Some(name), [phantom, rest @ ..])
+        // match); the routes of one variable share exactly one, placed under each of its names.
+        let names = group_names(&group);
+        match (names.first(), opened.phantoms()) {
+            (Some(_), [phantom, rest @ ..])
                 if rest.len() + 1 == group.len()
                     && rest.iter().all(|other| other.token() == phantom.token()) =>
             {
-                workload_environment.push(ProvisionedVariable {
-                    name: name.to_string(),
-                    value: phantom.token().to_string(),
-                });
+                for name in &names {
+                    workload_environment.push(ProvisionedVariable {
+                        name: name.to_string(),
+                        value: phantom.token().to_string(),
+                    });
+                }
             }
             // A signed route mints nothing to place. It does need the process to believe it holds
             // credentials, which `SIGNING_PLACEHOLDERS` supplies, once per signed route. `signs()` is
@@ -308,6 +330,78 @@ mod tests {
         let groups = credential_groups(&routes);
         let sizes: Vec<usize> = groups.iter().map(Vec::len).collect();
         assert_eq!(sizes, [2, 1], "one vault for each credential");
+    }
+
+    /// **One credential under two names places its one phantom in each**, and two credentials of
+    /// one route open two vaults on its one destination.
+    #[test]
+    fn each_name_of_a_credential_holds_its_phantom_and_each_credential_has_a_vault() {
+        // SAFETY: the variables are namespaced to this test, so no other test reads or writes them.
+        unsafe {
+            std::env::set_var("STRANDS_BOX_TWO_NAMES_FOR_TESTS", "sk-two-names");
+            std::env::set_var("STRANDS_BOX_SECOND_FOR_TESTS", "sk-second");
+        }
+        let entry = target(
+            r#"
+            destinations = ["api.datadoghq.com"]
+            [credential.api_key]
+            ref = "env://STRANDS_BOX_TWO_NAMES_FOR_TESTS"
+            env = ["STRANDS_BOX_TWO_NAMES_FOR_TESTS", "STRANDS_BOX_ALIAS_FOR_TESTS"]
+            header = "DD-API-KEY"
+            [credential.app_key]
+            ref = "env://STRANDS_BOX_SECOND_FOR_TESTS"
+            header = "DD-APPLICATION-KEY"
+            "#,
+        );
+        let projection = workspace(
+            &entry.to_bindings().expect("bindings build"),
+            &Backend::local(),
+        )
+        .expect("the locators resolve");
+        let value = |name: &str| {
+            projection
+                .workload_environment
+                .iter()
+                .find(|variable| variable.name == name)
+                .map(|variable| variable.value.clone())
+                .unwrap_or_else(|| panic!("{name} holds a placeholder"))
+        };
+        let first = value("STRANDS_BOX_TWO_NAMES_FOR_TESTS");
+        assert_eq!(value("STRANDS_BOX_ALIAS_FOR_TESTS"), first);
+        assert_ne!(value("STRANDS_BOX_SECOND_FOR_TESTS"), first);
+        assert_eq!(projection.workload_environment.len(), 3);
+        let [(one, a), (two, b)] = projection.capabilities.as_slice() else {
+            panic!("one capability per credential");
+        };
+        assert_eq!(one, two, "both credentials govern the one destination");
+        assert!(!Arc::ptr_eq(a, b), "each credential has its own vault");
+    }
+
+    /// Routes whose name lists overlap form one group, so they share one phantom and one vault, and
+    /// a route that shares a later name with each of two groups merges them.
+    #[test]
+    fn routes_whose_names_overlap_form_one_group() {
+        let route = |host: &str, names: &str| {
+            target(&format!(
+                "destinations = [\"{host}\"]\nsecret.ref = \"op://Vault/merge/token\"\n\
+                 secret.env = [{names}]\n"
+            ))
+            .to_bindings()
+            .expect("bindings build")
+        };
+        let mut routes = route("a.example.com", "\"MERGE_A\"");
+        routes.extend(route("b.example.com", "\"MERGE_B\""));
+        let sizes: Vec<usize> = credential_groups(&routes).iter().map(Vec::len).collect();
+        assert_eq!(sizes, [1, 1], "routes with no name in common stay apart");
+        // The bridging route's first name is its own, so only its later names join the groups.
+        routes.extend(route(
+            "c.example.com",
+            "\"MERGE_C\", \"MERGE_A\", \"MERGE_B\"",
+        ));
+        let groups = credential_groups(&routes);
+        let sizes: Vec<usize> = groups.iter().map(Vec::len).collect();
+        assert_eq!(sizes, [3], "the bridging route merges both groups");
+        assert_eq!(group_names(&groups[0]), ["MERGE_A", "MERGE_B", "MERGE_C"]);
     }
 
     /// A resolved binding mints exactly one phantom, and both copies agree.
@@ -748,10 +842,7 @@ mod tests {
         let record = Record {
             enforcement: Default::default(),
             version: crate::record::config::RECORD_VERSION,
-            experimental_features: crate::record::config::ExperimentalFeatures {
-                secret_sources: true,
-                ..Default::default()
-            },
+            experimental_features: Default::default(),
             file_attributes: false,
             gateway: Default::default(),
             limits: Default::default(),
@@ -787,8 +878,8 @@ mod tests {
             telemetry: BTreeMap::new(),
             secret_source: entries(&program.table("op", std::path::Path::new("/bin/sh"))),
         };
-        let checked = SecretSources::check_for_tests(&record, std::io::sink())
-            .expect("the program is checked");
+        let checked =
+            SecretSources::check(&record, &[], std::io::sink()).expect("the program is checked");
         // A clone that a later step kept shares the one set of sources.
         let kept = checked.backend().clone();
         let (_, telemetry) = checked.fetch_telemetry(std::io::sink());

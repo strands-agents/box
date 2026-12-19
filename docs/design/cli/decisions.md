@@ -17,6 +17,7 @@ pull request that changes what an entry says fixes that entry.
   - [The command is `box`](#the-command-is-box)
   - [The macOS `box` shares Box Core's identifier and signing setup](#box-signs-through-box-core)
   - [`box` supports macOS and Linux](#box-supports-macos-only)
+  - [A profile's caps are left out on macOS, with a warning](#a-profiles-caps-are-left-out-on-macos-with-a-warning)
   - [Packs and profiles are their own crate](#packs-and-profiles-are-their-own-crate)
 - **Profiles and packs**
   - [A profile and its packs make an agent run in a box as it runs on the host, and never extend it](#a-pack-makes-an-agent-run-and-never-extends-it)
@@ -205,6 +206,27 @@ Core on Linux refuses a deny of an absent path, so on Linux `box run` creates an
 run would read what the box wrote there.
 
 **Cost.** A Linux run leaves an empty `.box` folder in each workspace.
+
+<a id="a-profiles-caps-are-left-out-on-macos-with-a-warning"></a>
+### A profile's caps are left out on macOS, with a warning
+
+A profile's `[limits] workload.*` caps go to Box Core's `[limits]` keys on Linux. On macOS `box`
+leaves them out of `box.toml`, so the run starts uncapped, and `box run` prints
+`box: warning: ignored [limits] ...` while `box profile show` lists the same line under Access
+notes and as `limits_ignored` in its JSON. This differs from Box Core, which refuses a cap it
+cannot enforce ([One cgroup caps the box's whole workload](../decisions.md#one-cgroup-caps-the-whole-workload)).
+The difference is the file: a `box.toml` is written for one host, while one profile is shared
+across a team's Macs and Linux hosts, and a refusal would make every capped profile fail on macOS.
+A host that a cap can't be enforced on, such as an undelegated Linux session or a container,
+still refuses with `B0123`, because there the operator expects the cap and Box Core can say what
+to fix.
+
+**Rejected.** Refusing on macOS, as Box Core does: a team would then need a separate profile for
+macOS, and no macOS setting could make the cap hold. A per-profile switch to choose between the
+two: it adds a key for a case the warning already names.
+
+**Cost.** On macOS nothing caps the agent's processes, memory, or CPU, and the only sign is the
+warning. An operator who relies on a cap must run the profile on Linux.
 
 <a id="packs-and-profiles-are-their-own-crate"></a>
 ### Packs and profiles are their own crate

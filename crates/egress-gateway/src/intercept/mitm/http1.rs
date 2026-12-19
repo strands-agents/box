@@ -18,6 +18,27 @@ pub(crate) struct ParsedRequest {
     pub(crate) headers: HeaderMap,
     /// The request body (materialized, bounded by the read limit).
     pub(super) body: Vec<u8>,
+    /// A `Content-Length` body over the read limit, left unread for the gateway to stream; `body`
+    /// is then empty.
+    pub(super) streamed: Option<StreamedBody>,
+}
+
+/// A request body the gateway forwards without holding it: its declared length and its unread
+/// frames.
+pub(crate) struct StreamedBody {
+    /// The `Content-Length` the workload declared, which hyper enforces as it reads.
+    pub(crate) len: usize,
+    /// The unread body.
+    pub(crate) body: http_body_util::combinators::BoxBody<hyper::body::Bytes, std::io::Error>,
+}
+
+impl std::fmt::Debug for StreamedBody {
+    /// The length, never the payload.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamedBody")
+            .field("len", &self.len)
+            .finish()
+    }
 }
 
 /// The checked status and headers of an upstream response.
@@ -235,10 +256,12 @@ fn validate_transfer_coding_version(
     Ok(())
 }
 
-/// Read one request from its raw `head`, which the box judges, and hyper's decoded `body`.
+/// Read one request from its raw `head`, which the box judges, and hyper's decoded `body`. A
+/// `Content-Length` body over `max_body` is left unread in [`ParsedRequest::streamed`]; a chunked
+/// body over it is refused, because its length is unknown until it ends.
 pub(crate) async fn read_request<B>(head: &[u8], body: B, max_body: usize) -> Result<ParsedRequest>
 where
-    B: hyper::body::Body<Data = hyper::body::Bytes>,
+    B: hyper::body::Body<Data = hyper::body::Bytes> + Send + Sync + 'static,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     let mut header_storage = [httparse::EMPTY_HEADER; 64];
@@ -261,6 +284,22 @@ where
     let mut headers = header_map_from(req.headers);
     let framing = explicit_body_framing(&headers)?;
     validate_transfer_coding_version(req.version, framing)?;
+    if let Some(BodyFraming::ContentLength(len)) = framing
+        && len > max_body
+    {
+        strip_hop_by_hop_headers(&mut headers)?;
+        headers.set("Content-Length", len.to_string());
+        let body = body
+            .map_err(|error| std::io::Error::other(error.into()))
+            .boxed();
+        return Ok(ParsedRequest {
+            method,
+            target,
+            headers,
+            body: Vec::new(),
+            streamed: Some(StreamedBody { len, body }),
+        });
+    }
     // RFC 7230 §3.3.3 rule 6: no framing means no body.
     let body = collect(body, max_body).await.map_err(|error| match error {
         ProxyError::ResponseLimit(_) => {
@@ -277,6 +316,7 @@ where
         target,
         headers,
         body,
+        streamed: None,
     })
 }
 

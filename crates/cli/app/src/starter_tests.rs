@@ -242,6 +242,16 @@ fn with_header(name: &str, text: &str) -> String {
     toml::to_string(&table).expect("a starter text")
 }
 
+/// The lookup with the packs `box` ships and the operator's packs in `operator`.
+fn shipped_lookup(operator: PathBuf) -> Lookup {
+    Lookup {
+        vendored: Some(crate::resources::source_tree().join("packs")),
+        operator,
+        collections: Vec::new(),
+        version: crate::VERSION,
+    }
+}
+
 fn refused(fixture: &Fixture, starter: &str, reason: &str) {
     fixture.agent(starter);
     let error = fixture.parse().expect_err("a refused starter");
@@ -1214,12 +1224,7 @@ fn a_profile_without_a_starter_asks_and_records_each_input_with_a_warning() {
 #[test]
 fn the_claude_and_codex_starters_ask_how_the_box_signs_in_to_bedrock() {
     let directory = tempfile::tempdir().expect("a temporary directory");
-    let lookup = Lookup {
-        vendored: Some(crate::resources::source_tree().join("packs")),
-        operator: directory.path().join(".strands/box/packs"),
-        collections: Vec::new(),
-        version: crate::VERSION,
-    };
+    let lookup = shipped_lookup(directory.path().join(".strands/box/packs"));
     let path = directory
         .path()
         .join(".strands/box/profiles/mine/profile.toml");
@@ -1263,12 +1268,7 @@ fn the_claude_and_codex_starters_ask_how_the_box_signs_in_to_bedrock() {
 #[test]
 fn the_kiro_starter_asks_for_the_sign_in_and_mcp_import_and_adds_no_pack() {
     let directory = tempfile::tempdir().expect("a temporary directory");
-    let lookup = Lookup {
-        vendored: Some(crate::resources::source_tree().join("packs")),
-        operator: directory.path().join(".strands/box/packs"),
-        collections: Vec::new(),
-        version: crate::VERSION,
-    };
+    let lookup = shipped_lookup(directory.path().join(".strands/box/packs"));
     let starter = Starter::load("@box/kiro", &lookup).expect("the Kiro starter");
     assert_eq!(starter.label, "Kiro CLI");
     assert!(starter.questions.is_empty());
@@ -1278,12 +1278,7 @@ fn the_kiro_starter_asks_for_the_sign_in_and_mcp_import_and_adds_no_pack() {
 #[test]
 fn each_shipped_starter_that_imports_mcp_servers_asks_for_it_off_by_default_and_with_a_warning() {
     let directory = tempfile::tempdir().expect("a temporary directory");
-    let lookup = Lookup {
-        vendored: Some(crate::resources::source_tree().join("packs")),
-        operator: directory.path().join(".strands/box/packs"),
-        collections: Vec::new(),
-        version: crate::VERSION,
-    };
+    let lookup = shipped_lookup(directory.path().join(".strands/box/packs"));
     let path = directory
         .path()
         .join(".strands/box/profiles/mine/profile.toml");
@@ -1403,12 +1398,7 @@ fn a_starter_needs_its_own_name_a_label_and_packs() {
 #[test]
 fn each_path_through_each_shipped_starter_writes_a_profile_that_resolves() {
     let host = crate::FakeHost::new();
-    let lookup = Lookup {
-        vendored: Some(crate::resources::source_tree().join("packs")),
-        operator: host.home().join(".strands/box/packs"),
-        collections: Vec::new(),
-        version: crate::VERSION,
-    };
+    let lookup = shipped_lookup(host.home().join(".strands/box/packs"));
     let menu = Menu::load(&lookup).expect("the shipped menu");
     assert!(!menu.starters.is_empty());
     for pack in &menu.starters {
@@ -1805,6 +1795,14 @@ fn a_starter_refuses_a_source_or_detect_that_it_cannot_read() {
             "file = \"settings.json\", kind = \"json\", key = [\"permissions\"",
         ),
         "is not absolute and does not start with `~/`",
+    );
+    refused(
+        &fixture,
+        &DETECTING.replace(
+            "file = \"~/.agent/settings.json\", kind = \"json\", key = [\"permissions\"",
+            "file = \"~//etc/settings.json\", kind = \"json\", key = [\"permissions\"",
+        ),
+        "has a second `/` after `~`",
     );
 }
 
@@ -2706,12 +2704,7 @@ fn your_config_cannot_set_the_default_tools() {
 
 #[test]
 fn every_shipped_default_tool_is_a_shipped_tool_pack() {
-    let lookup = Lookup {
-        vendored: Some(crate::resources::source_tree().join("packs")),
-        operator: PathBuf::new(),
-        collections: Vec::new(),
-        version: crate::VERSION,
-    };
+    let lookup = shipped_lookup(PathBuf::new());
     let defaults = default_tools(&lookup).expect("the shipped defaults resolve");
     assert!(!defaults.is_empty());
 }

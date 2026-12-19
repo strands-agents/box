@@ -39,7 +39,7 @@ const SHELL_MAX_PIPELINE: usize = 16;
 /// posture when the box has no intercept CA.
 #[derive(Clone)]
 pub(crate) struct EgressRouting {
-    /// The gateway's proxy URL, `http://127.0.0.1:{port}` on the box's TCP loopback transport.
+    /// The gateway's proxy URL on the box's TCP loopback transport, with this run's caller token.
     pub(crate) proxy_target: String,
     /// The gateway's intercept CA certificate, read from the opened Box identity.
     pub(crate) ca_pem: Arc<Vec<u8>>,
@@ -497,6 +497,13 @@ struct SpawnDirectoryPermit {
 }
 
 impl EffectPermit for SpawnDirectoryPermit {
+    fn record_opened(&mut self) -> io::Result<()> {
+        self.inner
+            .as_mut()
+            .expect("the checked spawn owns its policy permit")
+            .record_opened()
+    }
+
     fn spawn_working_directory(&self) -> Option<&Path> {
         Some(&self.working_directory)
     }
@@ -750,6 +757,10 @@ mod tests {
     }
 
     impl EffectPermit for RecordingPermit {
+        fn record_opened(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+
         fn record_outcome<'future>(
             self: Box<Self>,
             outcome: EffectOutcome,

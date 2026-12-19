@@ -178,7 +178,8 @@ the decision and the check. Strands Shell detects any namespace change; Python d
 link substituted into the path. A cap on attempts uses `::request` because it includes denied
 attempts.
 
-Each recorded request carries a nonempty `requestId`, and its existing response or error carries the same value.
+Each recorded request carries a nonempty `requestId`, and each response or error recorded for it carries the same value.
+A request can record more than one response: a Shell write to a file records `descriptor_issued` when it opens and how it ended when it closes.
 Box allocates the identifier from the next durable log offset while holding the engine lock.
 Offsets distinguish identical concurrent attempts and continue across reopening and pruning.
 The public interface returns an opaque request token with the verdict and requires that token when recording an outcome.
@@ -186,7 +187,7 @@ A token belongs to the opened engine. Reload preserves it; a separately opened e
 
 One gateway exchange can contain separate HTTP and MCP requests, each with its own identifier.
 A filesystem rename also has separate checks for its source, source contents, destination removal, and destination mutation.
-Each recorded outcome uses its own check's token. A check that records no outcome remains request-only.
+Each recorded outcome uses its own check's token, and every outcome of one check uses that check's token. A check that records no outcome remains request-only.
 Existing events without identifiers remain unchanged; their other facts and recovered monitor state remain available.
 Those events cannot satisfy a predicate that requires `requestId`, because the missing association cannot be reconstructed.
 
@@ -345,14 +346,18 @@ MCP tool's action or the actions of two servers, whether or not it reads the inp
 of mixed types, so the rule would stay pending until discovery finishes and then be dropped, and its
 other arms would go unenforced. It also
 refuses a temporal predicate on `mcp:call::error` or a per-tool `::error`, because an MCP call records only
-`::response`, and one on `net:connect::error`, because a connect records only `::response`.
+`::response`, and one on `net:connect::error`, because a connect records only `::response`. It also
+refuses a rule that carries an annotation other than `@id` or `@description`, because Box reads no
+other: a denial message written as `@reason` would load and never reach the agent. It also refuses
+a rule that carries `@id` or `@description` twice, because lowering keeps only the last value: the
+rule would be named, or would deny, with a value its author did not choose.
 
 The `run` verb validates the policy before it writes any box state. A box with no local MCP server
 validates against the complete action schema. Passing this check confirms the policy text;
 opening or recovering saved history can still prevent startup.
 
 A box with a local MCP server can finish the check only after the server reports its tools. Up
-front, `run` checks syntax, macro expansion, provider use, MCP and connect `::error` predicates, and the action
+front, `run` checks syntax, macro expansion, provider use, annotations, MCP and connect `::error` predicates, and the action
 family of each rule that reads `context.input`. The per-tool actions don't exist until a server
 reports its tools, so `run` stages each server's schema as it arrives and validates the whole policy
 once more when every server has reported. Until then a tool call for that server is denied without

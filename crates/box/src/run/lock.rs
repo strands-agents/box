@@ -123,6 +123,9 @@ pub(crate) struct BoxLive {
 
 impl BoxLive {
     /// Publish this process as the box's owner.
+    ///
+    /// Not synced to disk: it describes this run only, no start reads it, and the next start
+    /// withdraws whatever a crashed run left.
     pub(crate) fn publish(root: &BoxRoot, proxy_port: u16) -> Result<(), BoxError> {
         let record = Self {
             version: LIVE_VERSION,
@@ -131,7 +134,7 @@ impl BoxLive {
         };
         let text = serde_json::to_string_pretty(&record)
             .map_err(|source| DaemonError::LiveParse { source })?;
-        root.write_private_file(&root.live_record(), &text, 0o600)
+        root.write_this_run_file(&root.live_record(), &text, 0o600)
     }
 
     /// Read the record, or `None` when there is none this build accepts.
@@ -145,5 +148,25 @@ impl BoxLive {
     /// Remove the record. A missing file is success, because the point is that none remains.
     pub(crate) fn withdraw(root: &BoxRoot) {
         let _ = root.remove_file(&root.live_record());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_live_record_is_published_without_a_disk_sync() {
+        let operator_home = tempfile::tempdir().expect("an operator home");
+        let root = crate::record::layout::testing::box_root(operator_home.path(), "codex");
+
+        let before = crate::record::layout::syncs_on_this_thread();
+        BoxLive::publish(&root, 4242).expect("the live record is published");
+        assert_eq!(crate::record::layout::syncs_on_this_thread() - before, 0);
+        let live = BoxLive::read(&root).expect("the live record reads back");
+        assert_eq!(
+            (live.owner_pid, live.proxy_port),
+            (std::process::id(), 4242)
+        );
     }
 }

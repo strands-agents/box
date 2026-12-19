@@ -20,13 +20,14 @@ use dogwood_local_engine::{
     PolicyToken, Verb, Write,
 };
 
-use crate::check::{Finding, Refused, RuleRef, annotated_id};
+use crate::check::{Finding, Refused, RuleRef, annotated_id, annotations};
 use crate::error::{PolicyError, PolicyStagingError};
 use crate::outcome::Delivery;
 use crate::request::{ActionRequest, Principal, Request, RequestId};
 use crate::schema::{
-    AGENT_TYPE, ActionIdentity, ActionSchema, GovernedBox, RESOURCE_TYPE, SCHEMA_SRC,
-    UNUSED_RESOURCE_ID, action, action_schema, attr, composed_action_schema, mcp_tool_action,
+    AGENT_TYPE, ActionIdentity, ActionSchema, FIXED_ACTION_TYPE, GovernedBox, RESOURCE_TYPE,
+    SCHEMA_SRC, UNUSED_RESOURCE_ID, action, action_schema, attr, composed_action_schema,
+    mcp_tool_action,
 };
 use crate::spelling::{Operator, PolicyWarning};
 use crate::{Decision, DenyReason, Outcome, PolicyAttribution, RuleId};
@@ -1058,7 +1059,11 @@ pub(crate) fn expand_policy_source(source: &str) -> Result<Vec<ExpandedPolicy>, 
     let service = service_schema()?;
     let parsed = dogwood_language::ParsedPolicySet::parse(source, &service)
         .map_err(|error| parse_refused(source, &error, true))?;
+    // Lowering keeps only the last value of a repeated annotation, and the refusals below name
+    // a rule by its first `@id`, so this pass runs first.
+    refuse_repeated_annotations(&parsed, &[])?;
     refuse_providers(&parsed, &[])?;
+    refuse_unknown_annotations(&parsed, &[])?;
     refuse_unrecorded_mcp_errors(&parsed, &[])?;
     refuse_unrecorded_connect_errors(&parsed, &[])?;
     refuse_unknown_mcp_replies(&parsed, &[])?;
@@ -1109,13 +1114,7 @@ pub(crate) fn validate_staged_source(source: &str) -> Result<(), PolicyError> {
 /// action outside a history clause. An `unless` condition arrives as a negated `when`, which is
 /// how Cedar states it.
 pub(crate) fn rule_conditions(expanded: &str) -> Vec<serde_json::Value> {
-    let Ok(policy_schema) = action_schema(&[])
-        .and_then(|schema| {
-            PolicySchema::from_cedarschema_str(&schema.source)
-                .map_err(|error| PolicyError::Schema(format!("dogwood action schema: {error}")))
-        })
-        .map_err(drop)
-    else {
+    let Ok(policy_schema) = PolicySchema::from_cedarschema_str(SCHEMA_SRC) else {
         return Vec::new();
     };
     let Ok(service) = service_schema() else {
@@ -1126,7 +1125,7 @@ pub(crate) fn rule_conditions(expanded: &str) -> Vec<serde_json::Value> {
     else {
         return Vec::new();
     };
-    let Ok(lowered) = parsed.lower(&policy_schema) else {
+    let Ok(lowered) = lower(&parsed, &policy_schema) else {
         return Vec::new();
     };
     lowered
@@ -1148,22 +1147,32 @@ pub(crate) fn rule_conditions(expanded: &str) -> Vec<serde_json::Value> {
 /// lower still has its action list judged, because the list needs only the head, and a rule whose
 /// head cannot be read is refused.
 pub(crate) fn refuse_input_reads_before_discovery(expanded: &[String]) -> Result<(), Refused> {
-    let policy_schema = PolicySchema::from_cedarschema_str(&action_schema(&[])?.source)
+    let policy_schema = PolicySchema::from_cedarschema_str(SCHEMA_SRC)
         .map_err(|error| PolicyError::Schema(format!("dogwood action schema: {error}")))?;
     let service = service_schema()?;
-    let lower = |text: &str| {
+    let lower_alone = |text: &str| {
         dogwood_language::ParsedPolicySet::parse(text, &service)
-            .ok()?
-            .lower(&policy_schema)
             .ok()
+            .and_then(|parsed| lower(&parsed, &policy_schema).ok())
     };
+    let together = LoweredTogether::of(expanded, &service, &policy_schema);
     for (ordinal, rule) in expanded.iter().enumerate() {
+        if let Some((together, policies)) = together
+            .as_ref()
+            .and_then(|together| Some((together, together.policies.get(&ordinal)?)))
+        {
+            let rule_of = |cedar_policy_id: &str| {
+                rule_ref(&together.lowered, cedar_policy_id, &together.positions)
+            };
+            refuse_before_discovery(policies, &rule_of)?;
+            continue;
+        }
         let positions = [ordinal];
-        let Some(lowered) = lower(&without_temporal(rule)) else {
+        let Some(lowered) = lower_alone(&without_temporal(rule)) else {
             // A rule whose head cannot be read is refused, not skipped: its action list could
             // hide a mixed list that would otherwise load and be dropped.
             let head = rule_head(rule)
-                .and_then(|head| lower(&head))
+                .and_then(|head| lower_alone(&head))
                 .ok_or_else(|| {
                     PolicyError::Schema(format!(
                         "rule {} cannot be inspected at load: its action list could not be read",
@@ -1175,11 +1184,114 @@ pub(crate) fn refuse_input_reads_before_discovery(expanded: &[String]) -> Result
             continue;
         };
         let rule_of = |cedar_policy_id: &str| rule_ref(&lowered, cedar_policy_id, &positions);
-        crate::spelling::refuse_removed_address_attribute(lowered.as_cedar(), &rule_of)?;
-        crate::spelling::refuse_input_across_families(lowered.as_cedar(), &rule_of)?;
-        crate::spelling::refuse_mixed_action_namespaces(lowered.as_cedar(), &rule_of)?;
+        refuse_before_discovery(lowered.as_cedar(), &rule_of)?;
     }
     Ok(())
+}
+
+/// Run every refusal one lowered rule faces before discovery, so a shared and a lone lowering
+/// cannot drift apart.
+fn refuse_before_discovery(
+    policies: &cedar_policy::PolicySet,
+    rule_of: &dyn Fn(&str) -> Option<RuleRef>,
+) -> Result<(), Refused> {
+    crate::spelling::refuse_removed_address_attribute(policies, rule_of)?;
+    crate::spelling::refuse_input_across_families(policies, rule_of)?;
+    crate::spelling::refuse_mixed_action_namespaces(policies, rule_of)
+}
+
+/// The single-rule statements of a bundle that name only Box actions, lowered against one
+/// derivation of the action schema instead of one each.
+struct LoweredTogether {
+    lowered: LoweredPolicySet,
+    /// The authored position of each rule in `lowered`, by its index there.
+    positions: Vec<usize>,
+    /// Each rule's own Cedar policies by authored position, in the order its lowering gives them.
+    policies: BTreeMap<usize, cedar_policy::PolicySet>,
+}
+
+impl LoweredTogether {
+    /// Lower the qualifying rules together, or `None` so the caller lowers each rule alone.
+    fn of(
+        expanded: &[String],
+        service: &ServiceSchema,
+        policy_schema: &PolicySchema,
+    ) -> Option<Self> {
+        let parsed: Vec<(usize, dogwood_language::ParsedPolicySet)> = expanded
+            .iter()
+            .enumerate()
+            .filter_map(|(ordinal, rule)| {
+                let parsed =
+                    dogwood_language::ParsedPolicySet::parse(&without_temporal(rule), service)
+                        .ok()?;
+                let mut policies = parsed.policies();
+                let only = policies.next()?;
+                if policies.next().is_some() || !names_only_box_actions(&only.scope()) {
+                    return None;
+                }
+                drop(policies);
+                Some((ordinal, parsed))
+            })
+            .collect();
+        if parsed.is_empty() {
+            return None;
+        }
+        let entries = parsed
+            .iter()
+            .map(|(ordinal, parsed)| Some((parsed, format!("rule{ordinal}").parse().ok()?)))
+            .collect::<Option<Vec<_>>>()?;
+        let lowered = lower_many(&entries, policy_schema).ok()?;
+        let positions: Vec<usize> = parsed.iter().map(|(ordinal, _)| *ordinal).collect();
+        let mut policies: BTreeMap<usize, cedar_policy::PolicySet> = BTreeMap::new();
+        for policy in lowered.as_cedar().policies() {
+            let rule = lowered.rule_ref(policy.id().as_ref())?;
+            policies
+                .entry(*positions.get(rule.rule_index)?)
+                .or_default()
+                .add(policy.clone())
+                .ok()?;
+        }
+        Some(Self {
+            lowered,
+            positions,
+            policies,
+        })
+    }
+}
+
+/// Whether a rule's action scope names only `Box::Action` actions, so it lowers before any tool
+/// schema stages.
+fn names_only_box_actions(scope: &dogwood_language::PolicyScope) -> bool {
+    let is_box =
+        |action: &cedar_policy::EntityUid| action.type_name().to_string() == FIXED_ACTION_TYPE;
+    match scope.action() {
+        dogwood_language::ActionConstraint::Any => true,
+        dogwood_language::ActionConstraint::Eq(action) => is_box(action),
+        dogwood_language::ActionConstraint::In(actions) => actions.iter().all(is_box),
+    }
+}
+
+/// Lower `parsed` against `policy_schema`, which Dogwood parses again on each call.
+fn lower(
+    parsed: &dogwood_language::ParsedPolicySet,
+    policy_schema: &PolicySchema,
+) -> Result<LoweredPolicySet, dogwood_language::Error> {
+    #[cfg(test)]
+    crate::schema::schema_parses::count_lowering();
+    parsed.lower(policy_schema)
+}
+
+/// Lower each of `entries` against one derivation of `policy_schema`.
+fn lower_many(
+    entries: &[(
+        &dogwood_language::ParsedPolicySet,
+        dogwood_language::Distincter,
+    )],
+    policy_schema: &PolicySchema,
+) -> Result<LoweredPolicySet, dogwood_language::Error> {
+    #[cfg(test)]
+    crate::schema::schema_parses::count_lowering();
+    dogwood_language::lower_many(entries, policy_schema)
 }
 
 /// A rule cut after its head, `forbid(principal, action, resource)`, with its annotations kept and
@@ -1410,7 +1522,11 @@ pub(crate) fn check_against(
     let service = service_schema()?;
     let parsed = dogwood_language::ParsedPolicySet::parse(source, &service)
         .map_err(|error| parse_refused(source, &error, authored))?;
+    // Lowering keeps only the last value of a repeated annotation, and the refusals below name
+    // a rule by its first `@id`, so this pass runs first.
+    refuse_repeated_annotations(&parsed, positions)?;
     refuse_providers(&parsed, positions)?;
+    refuse_unknown_annotations(&parsed, positions)?;
     refuse_unrecorded_mcp_errors(&parsed, positions)?;
     refuse_unrecorded_connect_errors(&parsed, positions)?;
     refuse_unknown_mcp_replies(&parsed, positions)?;
@@ -1418,8 +1534,7 @@ pub(crate) fn check_against(
         .policies()
         .map(|policy| policy.expanded_source())
         .collect::<Vec<_>>();
-    let lowered: LoweredPolicySet = parsed
-        .lower(&policy_schema)
+    let lowered: LoweredPolicySet = lower(&parsed, &policy_schema)
         .map_err(|error| PolicyError::Schema(format!("dogwood lower: {error}")))?;
     refuse_shared_rule_ids(&lowered, positions)?;
     refuse_reserved_action_rules(&lowered, positions)?;
@@ -1542,6 +1657,126 @@ fn refuse_providers(
     Err(Refused::new(
         PolicyError::Parse(text.to_string()),
         vec![Finding::new(text).with_rules(rules)],
+    ))
+}
+
+/// What the refusal of a repeated annotation tells its author to do.
+const ONE_OF_EACH: &str = "a rule carries `@id` and `@description` at most once each, so keep one";
+
+/// Refuse a bundle in which a rule carries `@id` or `@description` more than once.
+fn refuse_repeated_annotations(
+    parsed: &dogwood_language::ParsedPolicySet,
+    positions: &[usize],
+) -> Result<(), Refused> {
+    let mut reasons = Vec::new();
+    let mut findings = Vec::new();
+    for policy in parsed.policies() {
+        let index = authored_index(positions, policy.index());
+        let source = policy.expanded_source();
+        let annotations = annotations(&source);
+        let values = |key: &str| -> Vec<String> {
+            annotations
+                .iter()
+                .filter(|(name, _)| name == key)
+                .map(|(_, value)| format!("{:?}", value.as_deref().unwrap_or_default()))
+                .collect()
+        };
+        let ids = values("id");
+        let id_repeated = ids.len() > 1;
+        // A repeated `@id` has no one value to name the rule by.
+        let id = if id_repeated {
+            None
+        } else {
+            annotated_id(&source)
+        };
+        let position = index.saturating_add(1);
+        let rule = if id_repeated {
+            format!("rule {position}")
+        } else {
+            format!(
+                "{} (rule {position})",
+                parsed_rule_name(&source, id.as_deref())
+            )
+        };
+        let repeated: Vec<String> = [("id", ids), ("description", values("description"))]
+            .into_iter()
+            .filter(|(_, values)| values.len() > 1)
+            .map(|(key, values)| format!("`@{key}` {} times ({})", values.len(), values.join(", ")))
+            .collect();
+        if repeated.is_empty() {
+            continue;
+        }
+        let reason = format!("{rule} carries {}", repeated.join(" and "));
+        findings.push(
+            Finding::new(reason.clone())
+                .with_help(Some(ONE_OF_EACH.to_string()))
+                .with_rules(vec![RuleRef::new(index, id)]),
+        );
+        reasons.push(reason);
+    }
+    if findings.is_empty() {
+        return Ok(());
+    }
+    Err(Refused::new(
+        PolicyError::RepeatedAnnotation(format!("{}; {ONE_OF_EACH}", reasons.join("; "))),
+        findings,
+    ))
+}
+
+/// What the refusal of an unknown annotation tells its author to do with any other note.
+const KNOWN_ANNOTATIONS: &str =
+    "Box reads only `@id` and `@description`; keep any other note as a `//` comment";
+
+/// Refuse a bundle in which a rule carries an annotation other than `@id` or `@description`.
+fn refuse_unknown_annotations(
+    parsed: &dogwood_language::ParsedPolicySet,
+    positions: &[usize],
+) -> Result<(), Refused> {
+    let mut reasons = Vec::new();
+    let mut findings = Vec::new();
+    for policy in parsed.policies() {
+        let index = authored_index(positions, policy.index());
+        let source = policy.expanded_source();
+        let id = annotated_id(&source);
+        let rule = format!(
+            "{} (rule {})",
+            parsed_rule_name(&source, id.as_deref()),
+            index.saturating_add(1)
+        );
+        let annotations = annotations(&source);
+        let names = annotations.iter().map(|(name, _)| name.as_str());
+        let mut unknown: Vec<String> = Vec::new();
+        for name in names.filter(|name| !matches!(*name, "id" | "description")) {
+            // `@id` names the rule and `@description` holds its text, so only `id` in another
+            // case is taken for `@id`.
+            let known = if name.eq_ignore_ascii_case("id") {
+                "id"
+            } else {
+                "description"
+            };
+            unknown.push(format!("`@{name}` (did you mean `@{known}`?)"));
+            findings.push(
+                Finding::new(format!("{rule} carries the unknown annotation `@{name}`"))
+                    .with_help(Some(format!(
+                        "did you mean `@{known}`? {KNOWN_ANNOTATIONS}"
+                    )))
+                    .with_rules(vec![RuleRef::new(index, id.clone())]),
+            );
+        }
+        if !unknown.is_empty() {
+            let plural = if unknown.len() > 1 { "s" } else { "" };
+            reasons.push(format!(
+                "{rule} carries the unknown annotation{plural} {}",
+                unknown.join(" and ")
+            ));
+        }
+    }
+    if findings.is_empty() {
+        return Ok(());
+    }
+    Err(Refused::new(
+        PolicyError::UnknownAnnotation(format!("{}; {KNOWN_ANNOTATIONS}", reasons.join("; "))),
+        findings,
     ))
 }
 
@@ -4691,5 +4926,140 @@ mod rule_heads {
             error.into_error(),
             PolicyError::MixedActionNamespaces(_)
         ));
+    }
+}
+
+#[cfg(test)]
+mod shared_lowering {
+    use super::*;
+    use crate::schema::schema_parses;
+
+    const ACROSS: &str = r#"@id("across") forbid(principal, action in [Box::Action::"fs:read", Box::Action::"net:connect"], resource) when { context.input has host };"#;
+    const REMOVED_IP: &str = r#"@id("metadata") forbid(principal, action == Box::Action::"net:connect", resource) when { context.input has ip && context.input.ip like "169.254.*" };"#;
+
+    fn refusal(rules: &[&str]) -> Refused {
+        let expanded: Vec<String> = rules.iter().map(|rule| (*rule).to_string()).collect();
+        refuse_input_reads_before_discovery(&expanded).expect_err("the bundle is refused")
+    }
+
+    fn position(refused: &Refused) -> usize {
+        refused.findings[0].rules()[0].position()
+    }
+
+    #[test]
+    fn the_first_refusal_in_authored_order_wins_when_rules_lower_together() {
+        let refused = refusal(&[ACROSS, REMOVED_IP]);
+        assert_eq!(position(&refused), 1);
+        assert!(
+            matches!(refused.error, PolicyError::InputAcrossFamilies(_)),
+            "{}",
+            refused.error
+        );
+
+        let refused = refusal(&[REMOVED_IP, ACROSS]);
+        assert_eq!(position(&refused), 1);
+        assert!(
+            refused
+                .error
+                .to_string()
+                .contains("rule @id(\"metadata\") reads context.input.ip"),
+            "{}",
+            refused.error
+        );
+    }
+
+    #[test]
+    fn a_rule_left_out_of_the_shared_lowering_keeps_the_positions_of_the_rest() {
+        let waits_for_a_tool = r#"forbid(principal, action == svc::Action::"deploy", resource);"#;
+        let refused = refusal(&[waits_for_a_tool, ACROSS]);
+        assert_eq!(position(&refused), 2);
+        assert!(matches!(refused.error, PolicyError::InputAcrossFamilies(_)));
+    }
+
+    #[test]
+    fn a_rule_left_out_of_the_shared_lowering_keeps_its_own_refusal() {
+        let mixed = r#"@id("mixed") forbid(principal, action in [Box::Action::"fs:read", svc::Action::"deploy"], resource);"#;
+        let clean =
+            r#"@id("clean") permit(principal, action == Box::Action::"fs:read", resource);"#;
+        let refused = refusal(&[mixed, clean]);
+        assert_eq!(position(&refused), 1);
+        assert!(
+            matches!(refused.error, PolicyError::MixedActionNamespaces(_)),
+            "{}",
+            refused.error
+        );
+    }
+
+    #[test]
+    fn authored_order_wins_across_the_shared_and_lone_lowerings() {
+        let mixed = r#"@id("mixed") forbid(principal, action in [Box::Action::"fs:read", svc::Action::"deploy"], resource);"#;
+        let refused = refusal(&[mixed, ACROSS]);
+        assert_eq!(position(&refused), 1);
+        assert!(
+            matches!(refused.error, PolicyError::MixedActionNamespaces(_)),
+            "{}",
+            refused.error
+        );
+        let refused = refusal(&[ACROSS, mixed]);
+        assert_eq!(position(&refused), 1);
+        assert!(
+            matches!(refused.error, PolicyError::InputAcrossFamilies(_)),
+            "{}",
+            refused.error
+        );
+    }
+
+    #[test]
+    fn a_rule_that_does_not_lower_still_lets_a_later_refusal_through() {
+        let does_not_lower = r#"@id("r") forbid(principal, action == Box::Action::"fs:read", resource) when { context.input.x.unsupported() };"#;
+        let refused = refusal(&[does_not_lower, REMOVED_IP]);
+        assert_eq!(position(&refused), 2);
+        assert!(
+            refused
+                .error
+                .to_string()
+                .contains("rule @id(\"metadata\") reads context.input.ip"),
+            "{}",
+            refused.error
+        );
+    }
+
+    /// Reading one rule's conditions lowers it once and builds no Cedar schema.
+    #[test]
+    fn reading_rule_conditions_builds_no_cedar_schema() {
+        schema_parses::take();
+        let conditions = rule_conditions(
+            r#"forbid(principal, action == Box::Action::"fs:read", resource) when { context.input.path == "/x" };"#,
+        );
+        assert!(!conditions.is_empty());
+        assert_eq!(schema_parses::take(), (0, 1));
+    }
+
+    /// One staged open of a bundle that names only Box actions parses the composed schema twice
+    /// and lowers twice, whatever its rule count.
+    #[test]
+    fn one_open_parses_the_action_schema_a_fixed_number_of_times() {
+        for rules in [1, 8] {
+            let source = (0..rules)
+                .map(|index| {
+                    format!(
+                        r#"@id("r{index}") permit(principal, action == Box::Action::"fs:read", resource);"#
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let history = tempfile::tempdir().expect("history directory");
+            schema_parses::take();
+            crate::PolicyEngine::open_staged(
+                &Operator::unanchored(),
+                vec![crate::Policy {
+                    origin: "policy.dw".into(),
+                    text: source,
+                }],
+                &history.path().join("dogwood.redb"),
+            )
+            .expect("the bundle opens");
+            assert_eq!(schema_parses::take(), (2, 2), "{rules} rules");
+        }
     }
 }

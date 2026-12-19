@@ -112,7 +112,7 @@ On Linux, the box closes a path only when it exists as the box starts, and it pr
 
 The paths that a plugin names here, such as `~/.config/op`, stay on your machine too. A `[[storage.files]]` row whose `source` is one of them, lies in one, or holds one, such as `~/.config`, stops the run, even through a link. `box` leaves out an MCP server of your agent whose program or interpreter lies in one of them, and drops a server's CA file setting that names a file there.
 
-Each entry of `paths` is a string that names one path: `${{ home }}/...`, `~/...`, or a full path. It takes no other placeholder, and no `when` or `optional`. A plugin holds no `[filesystem]` table, because it grants nothing. The box's shell and Python follow your policy, not this list, so a policy rule that permits a read of one of these paths lets the agent read it through them. Box's [What Box protects](../user/config.md#what-box-protects) shows the rule to write.
+Each entry of `paths` is a string that names one path: `${{ home }}/...`, `~/...`, or a full path. `box` refuses an entry that starts with `~//`, because it names no path under your home; write one `/` after `~`. It takes no other placeholder, and no `when` or `optional`. A plugin holds no `[filesystem]` table, because it grants nothing. The box's shell and Python follow your policy, not this list, so a policy rule that permits a read of one of these paths lets the agent read it through them. Box's [What Box protects](../user/config.md#what-box-protects) shows the rule to write.
 
 ## A message from Box Core
 
@@ -141,8 +141,6 @@ A plugin names a program that runs on your machine, outside the box, with your o
 - A pack, or a second plugin, can't declare an input of a plugin, so it can't choose which program the plugin runs. Your profile sets a plugin's input in `[options]`.
 - A plugin reads no `${{ root }}` or `${{ tool.<name>.root }}`, the folder of a program that a pack finds.
 - Only your profile names a reference in a plugin's scheme. A pack that writes one stops the run, so a pack can't choose which item of your vault the box reads. To read a pack's key from your vault, set it on the pack's route in your profile ([Use a plugin](plugins.md#use-a-plugin)).
-
-Secret sources are experimental in Box Core. `box` turns them on for each run whose profile uses one, or names a `secret.env` on a route or an MCP server.
 
 ### A profile file that runs by its path
 

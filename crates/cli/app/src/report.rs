@@ -127,14 +127,14 @@ enum CredentialSource<'a> {
 /// reads from a source of `declared`.
 fn credential_steps(routes: &[Route], declared: &BTreeMap<String, Option<String>>) -> Vec<String> {
     let mut sources: Vec<CredentialSource> = Vec::new();
-    for route in routes {
-        let Some(credential) = route
-            .secret
-            .as_deref()
-            .and_then(|reference| Credential::from_reference(reference, declared))
-        else {
-            continue;
-        };
+    let credentials = routes.iter().flat_map(|route| {
+        route
+            .secrets
+            .iter()
+            .filter_map(|reference| Credential::from_reference(reference, declared))
+            .map(move |credential| (route, credential))
+    });
+    for (route, credential) in credentials {
         match credential {
             Credential::Environment(name) => {
                 let hosts = route.destinations.iter().map(String::as_str);

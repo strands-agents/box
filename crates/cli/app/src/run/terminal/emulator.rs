@@ -31,6 +31,16 @@ struct Size {
     columns: u16,
 }
 
+impl Size {
+    /// The given size raised to the smallest grid the terminal supports.
+    fn new(rows: u16, columns: u16) -> Self {
+        Self {
+            rows: rows.max(1),
+            columns: columns.max(MIN_COLUMNS as u16),
+        }
+    }
+}
+
 impl Dimensions for Size {
     fn total_lines(&self) -> usize {
         usize::from(self.rows)
@@ -63,10 +73,7 @@ impl EventListener for Events {
 
 impl Emulator {
     pub(super) fn new(rows: u16, columns: u16) -> Self {
-        let size = Size {
-            rows: rows.max(1),
-            columns: columns.max(MIN_COLUMNS as u16),
-        };
+        let size = Size::new(rows, columns);
         let (sender, events) = mpsc::channel();
         let config = Config {
             kitty_keyboard: false,
@@ -111,10 +118,7 @@ impl Emulator {
 
     pub(super) fn resize(&mut self, rows: u16, columns: u16) {
         self.full_redraw = true;
-        self.size = Size {
-            rows: rows.max(1),
-            columns: columns.max(MIN_COLUMNS as u16),
-        };
+        self.size = Size::new(rows, columns);
         self.terminal.resize(self.size);
     }
 
@@ -124,19 +128,16 @@ impl Emulator {
             let reply = match event {
                 Event::PtyWrite(reply) => reply,
                 Event::ClipboardStore(clipboard, text) => {
-                    if text
+                    if !text
                         .chars()
                         .any(|c| c.is_control() && !matches!(c, '\t' | '\n'))
                     {
-                        continue;
+                        copy_to_clipboard(output, clipboard, &text);
                     }
-                    copy_to_clipboard(output, clipboard, &text);
                     continue;
                 }
                 Event::ColorRequest(index, format) => {
-                    if let Some(color) = self.terminal.renderable_content().colors[index] {
-                        format(color)
-                    } else {
+                    let Some(color) = self.terminal.renderable_content().colors[index] else {
                         let query = match index {
                             0..=255 => format!("\x1b]4;{index};?\x07"),
                             256..=258 => format!("\x1b]{};?\x07", index - 246),
@@ -144,7 +145,8 @@ impl Emulator {
                         };
                         output.extend_from_slice(query.as_bytes());
                         continue;
-                    }
+                    };
+                    format(color)
                 }
                 Event::TextAreaSizeRequest(format) => format(WindowSize {
                     num_lines: self.size.rows,
@@ -252,10 +254,11 @@ impl Emulator {
                 selection.include_all();
             }
         }
-        click
-            .release
-            .then(|| self.terminal.selection_to_string())
-            .flatten()
+        if !click.release {
+            return None;
+        }
+        self.terminal
+            .selection_to_string()
             .filter(|text| !text.is_empty())
     }
 
@@ -497,20 +500,16 @@ impl Style {
                 write!(output, "\x1b[{code}m")?;
             }
         }
-        let underline = if self.flags.contains(Flags::UNDERCURL) {
-            Some("4:3")
-        } else if self.flags.contains(Flags::DOTTED_UNDERLINE) {
-            Some("4:4")
-        } else if self.flags.contains(Flags::DASHED_UNDERLINE) {
-            Some("4:5")
-        } else if self.flags.contains(Flags::DOUBLE_UNDERLINE) {
-            Some("4:2")
-        } else if self.flags.contains(Flags::UNDERLINE) {
-            Some("4")
-        } else {
-            None
-        };
-        if let Some(code) = underline {
+        let underline = [
+            (Flags::UNDERCURL, "4:3"),
+            (Flags::DOTTED_UNDERLINE, "4:4"),
+            (Flags::DASHED_UNDERLINE, "4:5"),
+            (Flags::DOUBLE_UNDERLINE, "4:2"),
+            (Flags::UNDERLINE, "4"),
+        ]
+        .into_iter()
+        .find(|&(flag, _)| self.flags.contains(flag));
+        if let Some((_, code)) = underline {
             write!(output, "\x1b[{code}m")?;
         }
         if let Some(color) = self.underline {

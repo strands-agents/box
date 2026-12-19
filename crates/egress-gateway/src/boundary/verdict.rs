@@ -104,43 +104,10 @@ fn strip_query_param(query: &str, name: &str) -> String {
                 return false;
             }
             let key = pair.split_once('=').map_or(*pair, |(key, _)| key);
-            decode_query_key(key) != name
+            credentials::decode_query_key(key) != name
         })
         .collect::<Vec<_>>()
         .join("&")
-}
-
-/// Decode one query-string key: `+` becomes a space and `%XX` becomes its byte, case-insensitively.
-fn decode_query_key(key: &str) -> String {
-    let bytes = key.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b'%' if i + 2 < bytes.len() => {
-                match (hex_value(bytes[i + 1]), hex_value(bytes[i + 2])) {
-                    (Some(high), Some(low)) => {
-                        out.push((high << 4) | low);
-                        i += 3;
-                    }
-                    // Not a valid escape; keep the '%' verbatim.
-                    _ => {
-                        out.push(bytes[i]);
-                        i += 1;
-                    }
-                }
-            }
-            byte => {
-                out.push(byte);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// The value of one hex digit, upper or lower case; `None` for any other byte.

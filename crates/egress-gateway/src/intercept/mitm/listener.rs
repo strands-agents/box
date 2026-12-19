@@ -9,7 +9,7 @@ use crate::audit::RequestId;
 
 use super::BackendDial;
 use super::SharedState;
-use super::connect::ConnectRequest;
+use super::connect::{ConnectRequest, Invited};
 use super::l7::{self, WorkloadResponse};
 use super::resolve::PinnedDestination;
 use crate::audit::Decision as AuditDecision;
@@ -185,6 +185,8 @@ pub(crate) fn open_governed_upstream(
     state: &SharedState,
     connect: &ConnectRequest,
     correlation: &RequestId,
+    // Every dial comes through here, so a path that dials with no caller check does not compile.
+    _invited: Invited,
 ) -> std::result::Result<(TcpStream, Option<BackendDial>), OpenUpstreamError> {
     // Policy decides the host before it is resolved, so a denied destination sends no DNS query: a
     // workload cannot carry data out in the labels of a name the gateway looks up and then refuses.
@@ -398,7 +400,7 @@ fn open_upstream(
 }
 
 /// Emit the connection decision for `connect`: no method, and the all-paths `/`.
-fn emit_connect_decision(
+pub(crate) fn emit_connect_decision(
     state: &SharedState,
     connect: &ConnectRequest,
     decision: AuditDecision,
@@ -624,6 +626,20 @@ mod tests {
             self.accepted.load(Ordering::SeqCst)
         }
 
+        /// The accept count once it reaches `want`, or after five seconds. `connect` can return
+        /// before the kernel queues the connection for `accept`, as macOS loopback does, so one
+        /// sweep can miss a connection that has already been made.
+        fn accepted_reaching(&self, want: usize) -> usize {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let counted = self.accepted();
+                if counted >= want || std::time::Instant::now() >= deadline {
+                    return counted;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+
         fn assert_healthy(&self) {
             let error = self.accept_error.lock().unwrap().clone();
             if let Some(error) = error {
@@ -631,18 +647,23 @@ mod tests {
             }
         }
 
-        /// Independent endpoint control: the host itself reaches this recorder and is counted.
+        /// Independent endpoint control: the host itself reaches this recorder and is counted. A
+        /// connection made just before, such as `confirm_closed`'s, can be queued after `before`
+        /// is read, so the count must rise rather than equal `before + 1`. The settling sweep
+        /// leaves no connection made before this call to inflate a caller's next snapshot.
         fn assert_live(&self) {
             let before = self.accepted();
             drop(
                 TcpStream::connect_timeout(&self.addr, std::time::Duration::from_secs(2))
                     .expect("the host reaches the recorder"),
             );
-            assert_eq!(
-                self.accepted(),
-                before + 1,
-                "the recorder counts a direct connection"
+            let counted = self.accepted_reaching(before + 1);
+            assert!(
+                counted > before,
+                "the recorder counts a direct connection: {counted} after {before}"
             );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            self.accepted();
         }
     }
 
@@ -708,6 +729,12 @@ mod tests {
         }
     }
 
+    /// The proof of `shared`'s own caller check, which expects no token, for a test that dials
+    /// directly.
+    fn invited(shared: &SharedState) -> Invited {
+        crate::intercept::mitm::connect::check_caller(shared, None).expect("no token is expected")
+    }
+
     /// A resolver answer of two addresses, one the authority permits and one it refuses, against
     /// live recorders at both: the refused address is never dialed whatever its position, and a
     /// refusal aborts the connect rather than falling through to the permitted one.
@@ -756,7 +783,10 @@ mod tests {
             .expect("the permitted address connects");
         assert_eq!(upstream.peer_addr().unwrap(), SocketAddr::new(a, port));
         assert_eq!(policy.seen(), vec![(SocketAddr::new(a, port), true)]);
-        assert_eq!(permitted.accepted(), permitted_before + 1);
+        assert_eq!(
+            permitted.accepted_reaching(permitted_before + 1),
+            permitted_before + 1
+        );
         assert_eq!(refused.accepted(), refused_before);
         drop(upstream);
     }
@@ -887,7 +917,7 @@ mod tests {
             vec![(dead, true), (SocketAddr::new(b, port), true)]
         );
         assert_eq!(
-            refused.accepted(),
+            refused.accepted_reaching(refused_before + 1),
             refused_before + 1,
             "the recorder at the second answer is live"
         );
@@ -1018,10 +1048,14 @@ mod tests {
         let shared = state_with_backends(policy.clone(), vec![(pattern, dial)]);
 
         let correlation = RequestId::new("test");
-        let (upstream, backend_leg) =
-            open_governed_upstream(&shared, &connect_to("api.github.com", 443), &correlation)
-                .ok()
-                .expect("the backend address connects");
+        let (upstream, backend_leg) = open_governed_upstream(
+            &shared,
+            &connect_to("api.github.com", 443),
+            &correlation,
+            invited(&shared),
+        )
+        .ok()
+        .expect("the backend address connects");
 
         // The dial landed on the backend recorder, not the original destination.
         assert_eq!(
@@ -1029,7 +1063,7 @@ mod tests {
             SocketAddr::new(backend_ip, backend_port)
         );
         assert_eq!(
-            backend.accepted(),
+            backend.accepted_reaching(before + 1),
             before + 1,
             "the backend was dialled once"
         );
@@ -1073,6 +1107,7 @@ mod tests {
             &shared,
             &connect_to("api.github.com", 443),
             &RequestId::new("t"),
+            invited(&shared),
         );
         assert!(
             matches!(result, Err(OpenUpstreamError::Denied(_))),
@@ -1106,6 +1141,7 @@ mod tests {
             &shared,
             &connect_to("api.github.com", 443),
             &RequestId::new("t"),
+            invited(&shared),
         );
         assert!(
             matches!(result, Err(OpenUpstreamError::Failed)),
@@ -1152,6 +1188,7 @@ mod tests {
             &shared,
             &connect_to("no-such-host.invalid", 443),
             &RequestId::new("t"),
+            invited(&shared),
         );
 
         assert!(
@@ -1201,6 +1238,7 @@ mod tests {
             &shared,
             &connect_to("api.github.com", 8443),
             &RequestId::new("t"),
+            invited(&shared),
         );
         assert!(
             matches!(result, Err(OpenUpstreamError::Denied(_))),
@@ -1236,6 +1274,7 @@ mod tests {
                 &shared,
                 &connect_to("api.github.com", 443),
                 &RequestId::new("t"),
+                invited(&shared),
             );
             assert!(
                 matches!(result, Err(OpenUpstreamError::Denied(_))),
@@ -1266,10 +1305,14 @@ mod tests {
         let shared = state(policy);
         let correlation = RequestId::new("test");
         // A literal-IP destination resolves to itself, so no DNS and no network.
-        let (upstream, backend_leg) =
-            open_governed_upstream(&shared, &connect_to(&ip.to_string(), port), &correlation)
-                .ok()
-                .expect("the destination connects directly");
+        let (upstream, backend_leg) = open_governed_upstream(
+            &shared,
+            &connect_to(&ip.to_string(), port),
+            &correlation,
+            invited(&shared),
+        )
+        .ok()
+        .expect("the destination connects directly");
         assert!(backend_leg.is_none(), "no backend means no re-route leg");
         drop(upstream);
     }
