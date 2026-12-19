@@ -1147,11 +1147,8 @@ fn an_empty_policy_denies_every_effect() {
         "from pathlib import Path\nPath({:?}).read_text()\n",
         file.to_str().expect("utf-8 path")
     );
-    // A syntactically valid policy that permits nothing.
-    let ran = run_governed(
-        "forbid(principal, action, resource) when { false };",
-        &source,
-    );
+    // A policy with no rules at all.
+    let ran = run_governed("", &source);
 
     assert_eq!(
         ran.raised(),
