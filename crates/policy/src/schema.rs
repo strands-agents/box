@@ -13,7 +13,7 @@ use crate::error::PolicyError;
 use crate::request::{DEFAULT_PRINCIPAL_ID, FsOperation, Request};
 
 const BOX_NAMESPACE: &str = "Box";
-const FIXED_ACTION_TYPE: &str = "Box::Action";
+pub(crate) const FIXED_ACTION_TYPE: &str = "Box::Action";
 
 /// The shipped Cedar schema source — the fixed action vocabulary. Embedded at
 /// build time so the crate carries its own schema with no filesystem dependency.
@@ -46,6 +46,8 @@ pub(crate) fn composed_action_schema(
         let base = source.trim_end();
         source = format!("{base}\n{fragment}");
     }
+    #[cfg(test)]
+    schema_parses::count_cedar();
     let (cedar, warnings) = Schema::from_cedarschema_str(&source)
         .map_err(|error| PolicyError::Schema(error.to_string()))?;
     let warnings = warnings
@@ -70,6 +72,33 @@ pub(crate) fn composed_action_schema(
         tool_actions,
         tool_inputs,
     })
+}
+
+/// Counts, on the calling thread, each composed Cedar schema and each Dogwood lowering, for the
+/// tests that pin how often one open does either.
+#[cfg(test)]
+pub(crate) mod schema_parses {
+    use std::cell::Cell;
+
+    thread_local! {
+        static CEDAR: Cell<usize> = const { Cell::new(0) };
+        static LOWERINGS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Count one parse of a composed schema into a Cedar `Schema`.
+    pub(crate) fn count_cedar() {
+        CEDAR.set(CEDAR.get() + 1);
+    }
+
+    /// Count one Dogwood lowering, which parses the action schema text it lowers against.
+    pub(crate) fn count_lowering() {
+        LOWERINGS.set(LOWERINGS.get() + 1);
+    }
+
+    /// The Cedar parses and the lowerings counted since the last call, as `(cedar, lowerings)`.
+    pub(crate) fn take() -> (usize, usize) {
+        (CEDAR.replace(0), LOWERINGS.replace(0))
+    }
 }
 
 /// The sole Cedar principal type.
