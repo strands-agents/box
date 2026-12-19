@@ -1516,15 +1516,12 @@ fn a_run_of_a_profile_that_exists_refuses_a_config_toml_that_does_not_parse() {
         "not toml [",
     )
     .expect("config");
-    for flag in [None, Some(true), Some(false)] {
-        let error = host
-            .launcher()
-            .banner(flag)
-            .prepare("claude", &host.project(), None)
-            .map(|_| ())
-            .expect_err("a bad config.toml stops the run");
-        assert!(matches!(error, Error::Config { .. }), "{flag:?}: {error}");
-    }
+    let error = host
+        .launcher()
+        .prepare("claude", &host.project(), None)
+        .map(|_| ())
+        .expect_err("a bad config.toml stops the run");
+    assert!(matches!(error, Error::Config { .. }), "{error}");
 }
 
 #[cfg(target_os = "macos")]

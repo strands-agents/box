@@ -42,19 +42,17 @@ Set up the model's sign-in in the same shell first, such as your AWS credentials
 `box profile create` told you which when you made the profile.
 
 ```text
-box run [<profile>] [--box-id <box ID>] [--banner | --no-banner] [-- <agent arguments>...]
+box run [<profile>] [--box-id <box ID>] [-- <agent arguments>...]
 ```
 
 | Flag | What it does |
 | --- | --- |
 | `<profile>` | The profile to run: a name, or the path of a profile file, such as `../box/profile.toml` ([Run a profile file](#run-a-profile-file)). Leave it out at a terminal to pick one. If you have no profile with that name but `box` has a starter for it, such as `claude`, `box` makes the profile first. |
 | `--box-id <box ID>` | Run in an earlier run's box, so rules that count over time keep counting ([Run in the same box again](#run-in-the-same-box-again)). |
-| `--no-banner` | Give the agent the whole terminal, without the [activity banner](#the-activity-banner). |
-| `--banner` | Show the banner, even when the profile or `~/.strands/box/config.toml` turns it off. |
 | `-- <agent arguments>` | Pass the rest of the line to the agent. `box run claude -- --continue` continues Claude Code's last conversation. |
 
-Once the terminal session starts, with or without the banner, `box` shows recent Box errors on exit,
-then a short summary of the run:
+Once the terminal session starts, `box` shows recent Box errors on exit, then a short summary of
+the run:
 
 ```text
 box: run b-5b8e3d70c92f14ab ended
@@ -90,30 +88,32 @@ The `box:` lines before these are notes about something the run leaves out, such
 `box: skipped tool pnpm (@box/pnpm): pnpm is not on PATH`. [`box profile show`](#box-profile-show)
 prints the same notes, with `!`, before you run.
 
-### The activity banner
+### The activity view
 
-While the agent runs, a one-line banner below it shows the profile, your project, and what the
-box just allowed or denied. A new denial stays highlighted for five seconds.
+The agent has the whole terminal, and `box` passes what it draws to your terminal unchanged, so its
+tab title, notifications, clipboard, and graphics work as they do outside a box. Press **Ctrl+]** to
+open the activity view over the agent: your profile and policy files across the top, and below them
+what the box allowed or denied, across the full width and in as many rows as your terminal has. Press **Ctrl+]** again, **Esc**, or
+**q** to go back to the agent, which is as you left it. What the agent printed meanwhile appears
+then. An agent that prints a lot while the view is open waits until you go back to it.
+
+While the view is open, your keys go to `box`, not to the agent:
 
 | Press | To |
 | --- | --- |
-| **Ctrl+]** | Open or close the banner's full view, with the latest denials and operations. |
-| **Ctrl+Alt+R** | Apply a policy edit you just saved, without restarting the agent. The banner says **UPDATE READY** when one is waiting. |
-| **Ctrl+\\** | Turn policy off or on, without restarting the agent. [What a box does not protect](limitations.md#before-turning-permission-prompts-off) says what policy off still limits. |
+| **Tab** | Switch the table between every decision, which it shows first, the top denials, and the latest denials. |
+| **Up**, **Down**, **Page Up**, **Page Down**, **Home**, **End** | Move through the table. The mouse wheel does too. |
+| **Ctrl+Alt+R** | Apply a policy edit you just saved, without restarting the agent. The view says **UPDATE READY** when one is waiting. |
+| **Ctrl+\\** | Turn policy off or on, without restarting the agent. Policy stays off after you go back to the agent, until you turn it on in the view. [What a box does not protect](limitations.md#before-turning-permission-prompts-off) says what policy off still limits. |
 
-Click **Config File** or **Policy File** in the banner to copy that file's path. An edit to a
+Click **Config File** or **Policy File** in the view to copy that file's path. An edit to a
 folder or a program the agent can use takes effect on the next run.
 
-The full view's table shortens long reasons and shows only the latest rows. Its bottom edge shows
-the [`box runs history`](#box-runs-history) command for this run, which lists every decision in
-full, even while the run goes on. Click the command to copy it, and run it in another terminal.
-When `BOX_HOME` moves the box home, the command starts with `BOX_HOME=<path>`, so it works in a
+The table shortens long reasons and keeps the latest 1,000 decisions. Its bottom edge shows the
+[`box runs history`](#box-runs-history) command for this run, which lists every decision in full,
+even while the run goes on. Click the command to copy it, and run it in another terminal. When
+`BOX_HOME` moves the box home, the command starts with `BOX_HOME=<path>`, so it works in a
 terminal that doesn't set it.
-
-The banner's display doesn't pass through clipboard reads or terminal graphics, so turn it off for
-an agent that needs them: add `--no-banner` for one run, set
-[`[banner] enabled = false`](profiles-reference.md#what-a-profile-holds) in a profile for its
-runs, or set it in [`config.toml`](config.md#banner) for every profile.
 
 ### Run a profile file
 

@@ -45,7 +45,6 @@ enum Command {
     /// Start an agent with a profile in the current folder.
     #[command(after_help = format!("Examples:
   box run claude                        Start the claude profile here
-  box run claude --no-banner            Run without the activity banner
   box run                               Choose a profile, or create one
   box run claude -- --continue          Pass arguments to the agent
   box run claude --box-id <BOX_ID>      Keep a saved run's policy history
@@ -59,12 +58,6 @@ Tip: Create a new profile with {}.", styled(true, Report::ACCENT, "box profile c
         /// Without this, start with fresh history. Does not resume an agent conversation.
         #[arg(long, value_name = "BOX_ID")]
         box_id: Option<String>,
-        /// Show the activity banner, even when the profile or `~/.strands/box/config.toml` turns it off.
-        #[arg(long, overrides_with = "no_banner")]
-        banner: bool,
-        /// Use the full terminal without the banner.
-        #[arg(long, overrides_with = "banner")]
-        no_banner: bool,
         /// Arguments for the agent, after `--`.
         #[arg(last = true)]
         args: Vec<OsString>,
@@ -488,14 +481,11 @@ fn main() -> ExitCode {
             profile,
             box_id,
             args,
-            banner,
-            no_banner,
         } => {
-            let banner = flag(banner, no_banner);
             return finish(
                 profile
                     .map_or_else(|| choose_profile(box_id.as_deref(), context), Ok)
-                    .and_then(|profile| run(&profile, box_id.as_deref(), &args, banner)),
+                    .and_then(|profile| run(&profile, box_id.as_deref(), &args)),
                 context,
             );
         }
@@ -537,7 +527,7 @@ fn main() -> ExitCode {
     };
     match result {
         Ok(Some(name)) => finish(
-            run(&name, None, &[], None),
+            run(&name, None, &[]),
             command.find_subcommand_mut("run").expect("run command"),
         ),
         result => finish(result.map(|_| ExitCode::SUCCESS), context),
@@ -900,28 +890,9 @@ fn show(name: &str, full: bool, format: OutputFormat, output: &mut dyn Write) ->
     Ok(())
 }
 
-/// What a pair of `--<name>` and `--no-<name>` flags sets: `None` when neither is given.
-fn flag(on: bool, off: bool) -> Option<bool> {
-    match (on, off) {
-        (true, _) => Some(true),
-        (_, true) => Some(false),
-        _ => None,
-    }
-}
-
-/// The launcher of `box run`, with the banner choice of its flags.
-fn run_launcher(banner: Option<bool>) -> Launcher {
-    Launcher::from_host().banner(banner)
-}
-
-fn run(
-    name: &str,
-    box_id: Option<&str>,
-    args: &[OsString],
-    banner: Option<bool>,
-) -> Result<ExitCode, Error> {
+fn run(name: &str, box_id: Option<&str>, args: &[OsString]) -> Result<ExitCode, Error> {
     let started = Instant::now();
-    let launcher = run_launcher(banner);
+    let launcher = Launcher::from_host();
     let (launch, session) = prepare_run(
         name,
         box_id,

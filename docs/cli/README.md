@@ -13,7 +13,7 @@ shows how to set it up, run it, and change what the agent can reach.
 - [Pick the agent's policy](starters.md#pick-the-agents-policy), or
   [write custom rules](policies.md#write-custom-rules)
 - [Give your team one standard setup](starters.md#build-a-team-starter)
-- See what the box denied: [in the banner](cli.md#the-activity-banner) while it runs, or
+- See what the box denied: [in the activity view](cli.md#the-activity-view) while it runs, or
   [with `box runs history`](cli.md#box-runs-history) afterward
 - [Fix an error](troubleshooting.md)
 - [Find out what a box doesn't protect you from](limitations.md)
@@ -54,7 +54,7 @@ shows how to set it up, run it, and change what the agent can reach.
 - [Plugin reference](plugins-reference.md): every key a plugin can hold, and the rules for plugins.
 - [Starter reference](starters-reference.md): every key a starter and a policy starter can hold.
 - [Box config reference](config.md): the `config.toml` tables that set the starter and policy
-  menus, and the banner, for every profile.
+  menus for every profile.
 - [Policy reference](policies-reference.md): how `box` joins a run's policy, and each rule it
   writes.
 - [Usage telemetry](../../CLI_TELEMETRY.md): what `box` sends about your runs, and how to turn it off.

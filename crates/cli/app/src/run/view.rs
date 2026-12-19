@@ -7,11 +7,11 @@ use ratatui::backend::Backend;
 use ratatui::buffer::{Buffer, CellWidth};
 use ratatui::layout::{Constraint, Rect};
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::Line;
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Cell, Paragraph, Row, Table, Widget};
 use ratatui_termion::TermionBackend;
 
-use super::banner::{BANNER_ROWS, Banner, Heading, display_width, fit};
+use super::banner::{Banner, Heading, display_width, fit};
 use super::history::{ActivityEntry, ActivityView};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -32,6 +32,10 @@ pub(super) struct Panel {
     pub(super) buffer: Buffer,
     pub(super) heading: Option<(u16, Heading)>,
     pub(super) files: Vec<(Rect, String)>,
+    /// The first table row shown, counted from the newest, after clamping to the rows there are.
+    pub(super) scroll: usize,
+    /// How many table rows fit.
+    pub(super) page: usize,
 }
 
 impl Panel {
@@ -55,18 +59,19 @@ impl Panel {
             buffer,
             heading: None,
             files: Vec::new(),
+            scroll: 0,
+            page: 0,
         }
     }
 
-    fn status(&mut self, banner: &Banner, minimized: bool) {
+    fn status(&mut self, banner: &Banner, rows: &str) {
         let width = self.buffer.area.width;
         if width == 0 {
             return;
         }
         let row = self.buffer.area.height - 1;
-        let activity_start =
-            (!minimized).then(|| usize::from(section_areas(self.buffer.area)[1].x));
-        let heading = banner.heading(usize::from(width), activity_start, minimized);
+        let activity_start = Some(usize::from(activity_column(width)));
+        let heading = banner.heading(usize::from(width), activity_start, rows);
         let policy_restored =
             heading.policy_notice && banner.policy.enabled && !banner.policy.failed;
         let policy_reloaded = policy_restored && (banner.policy.reloaded || banner.policy.pending);
@@ -121,38 +126,72 @@ impl Panel {
         }
     }
 
+    /// The config and policy files side by side in one row, each a copy target for its path.
     fn file_paths(&mut self, banner: &Banner, area: Rect) {
-        let mut lines = Vec::new();
-        for (label, display, path) in [
+        let half = area.width / 2;
+        for (index, (label, display, path)) in [
             ("Config File", &banner.box_label, &banner.box_file),
             ("Policy File", &banner.policy_label, &banner.policy_file),
-        ] {
-            if !lines.is_empty() {
-                lines.push(Line::default());
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let column = Rect::new(
+                area.x + half * index as u16,
+                area.y,
+                if index == 0 {
+                    half.saturating_sub(2)
+                } else {
+                    area.width - half
+                },
+                area.height.min(1),
+            );
+            if column.width < 4 {
+                continue;
             }
             let (label, color) = if recently_copied(banner, path) {
                 ("Copied path", ACCENT)
             } else {
                 (label, TEXT)
             };
-            lines.push(Line::styled(
-                label,
-                Style::default().fg(color).add_modifier(Modifier::BOLD),
-            ));
-            let display = tail(display, usize::from(area.width));
+            // A narrow column keeps the path and drops its label.
+            let label = if column.width < display_width(label) as u16 + 9 {
+                ""
+            } else {
+                label
+            };
+            let label_width = if label.is_empty() {
+                0
+            } else {
+                display_width(label) as u16 + 1
+            };
+            let display = tail(
+                display,
+                usize::from(column.width.saturating_sub(label_width)),
+            );
             let target = Rect::new(
-                area.x,
-                area.y + lines.len() as u16,
+                column.x + label_width,
+                column.y,
                 display_width(&display) as u16,
                 1,
             )
-            .intersection(area);
+            .intersection(column);
             if !target.is_empty() {
                 self.files.push((target, path.clone()));
             }
-            lines.push(Line::styled(display, Style::default().fg(MUTED)));
+            Paragraph::new(Line::from(vec![
+                Span::styled(
+                    if label.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{label} ")
+                    },
+                    Style::default().fg(color).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(display, Style::default().fg(MUTED)),
+            ]))
+            .render(column, &mut self.buffer);
         }
-        Paragraph::new(lines).render(area, &mut self.buffer);
     }
 
     /// Put the `box runs history` command for the current view in the bottom border, at the
@@ -185,7 +224,7 @@ impl Panel {
         let row = self.buffer.area.height - 2;
         // Line the label up with the activity table's left edge, which is what it lists, and
         // move it left only as far as it needs to fit.
-        let table = section_areas(self.buffer.area)[1].x.saturating_sub(1);
+        let table = section_areas(self.buffer.area)[1].x;
         let start = table.min(self.buffer.area.width - 2 - display_width(&text) as u16);
         let command_start = start + display_width(&label) as u16;
         // The same quiet color as the file paths and the table's column names.
@@ -215,7 +254,7 @@ impl Panel {
             for range in [
                 &heading.policy,
                 &heading.reload,
-                &heading.minimize,
+                &heading.close,
                 &heading.activity,
             ] {
                 if range.contains(&column) {
@@ -261,18 +300,29 @@ impl Panel {
 }
 
 impl Banner {
-    pub(super) fn view(&self, width: usize, minimized: bool) -> Panel {
-        let mut panel = Panel::new(width, if minimized { 1 } else { BANNER_ROWS });
-        panel.status(self, minimized);
-        if minimized {
-            return panel;
-        }
+    /// The activity view at `width` by `height`, with its table starting `scroll` rows below the
+    /// newest.
+    pub(super) fn view(&self, width: usize, height: u16, scroll: usize) -> Panel {
+        let mut panel = Panel::new(width, height);
         let [policy, activity] = sections(&mut panel.buffer);
         let entries = self.entries();
+        panel.page = usize::from(activity.height.saturating_sub(1));
+        panel.scroll = scroll.min(entries.len().saturating_sub(panel.page));
+        let rows = if entries.len() > panel.page && panel.page > 0 {
+            format!(
+                " • rows {}–{} of {}",
+                panel.scroll + 1,
+                (panel.scroll + panel.page).min(entries.len()),
+                entries.len()
+            )
+        } else {
+            String::new()
+        };
+        panel.status(self, &rows);
         panel.file_paths(self, policy);
         panel.history(self);
         activity_table(
-            &entries,
+            &entries[panel.scroll..],
             self.activity,
             self.recent_denial().map(|operation| operation.id),
             activity,
@@ -282,7 +332,7 @@ impl Banner {
     }
 }
 
-/// Whether `target` is what the banner copied within the last two seconds.
+/// Whether `target` is what the view copied within the last two seconds.
 fn recently_copied(banner: &Banner, target: &str) -> bool {
     banner
         .copied
@@ -295,40 +345,38 @@ fn span_area(range: &Range<usize>, row: u16) -> Rect {
     Rect::new(range.start as u16, row, range.len() as u16, 1)
 }
 
+/// Draw the rule between the files row and the activity table, and return both areas.
 fn sections(buffer: &mut Buffer) -> [Rect; 2] {
-    let [policy, activity] = section_areas(buffer.area);
-    let divider = policy.right().saturating_add(1);
-    if divider < buffer.area.right().saturating_sub(1) {
-        for y in policy.y..policy.bottom() {
-            buffer[(divider, y)].set_symbol("│").set_fg(BORDER);
+    let [files, activity] = section_areas(buffer.area);
+    if !files.is_empty() && !activity.is_empty() {
+        let y = files.bottom();
+        let right = buffer.area.right() - 1;
+        buffer[(0, y)].set_symbol("├").set_fg(BORDER);
+        for x in 1..right {
+            buffer[(x, y)].set_symbol("─").set_fg(BORDER);
         }
+        buffer[(right, y)].set_symbol("┤").set_fg(BORDER);
     }
-    [policy, activity]
+    [files, activity]
 }
 
+/// Where the status line puts the activity label: a third of the way across, after the name.
+fn activity_column(width: u16) -> u16 {
+    let body = width.saturating_sub(2);
+    let sidebar = (body / 3).max(18).min(body.saturating_sub(1));
+    (sidebar + 3).min(body + 1)
+}
+
+/// The files row at the top of the box, and the full-width activity table below its rule.
 fn section_areas(area: Rect) -> [Rect; 2] {
-    let body = Rect::new(
-        u16::from(area.width > 0),
-        u16::from(area.height > 0),
-        area.width.saturating_sub(2),
-        area.height.saturating_sub(3),
-    );
-    let sidebar = (body.width / 3).max(18).min(body.width.saturating_sub(1));
-    let divider = body.x + sidebar;
-    let policy = Rect::new(
-        body.x + u16::from(sidebar > 0),
-        body.y,
-        sidebar.saturating_sub(2),
-        body.height,
-    );
-    let start = (divider + 2).min(body.right());
-    let activity = Rect::new(
-        start,
-        body.y,
-        body.right().saturating_sub(start + 1),
-        body.height,
-    );
-    [policy, activity]
+    // The box's borders take the first and last columns, its top row, and the two rows
+    // above the status line.
+    let x = u16::from(area.width > 0) + u16::from(area.width > 2);
+    let width = area.width.saturating_sub(4);
+    let body = area.height.saturating_sub(3);
+    let files = Rect::new(x, 1, width, body.min(1));
+    let activity = Rect::new(x, 3.min(1 + body), width, body.saturating_sub(2));
+    [files, activity]
 }
 
 fn activity_table(
@@ -360,8 +408,18 @@ fn activity_table(
             + usize::from(show_reason)
             + usize::from(prefix_width > 0));
     let flexible = available.saturating_sub(prefix_width + operation_width + result_width + gaps);
+    // The reason column is as wide as the longest reason shown, up to half the room, so a
+    // target keeps the rest.
+    let longest_reason = entries
+        .iter()
+        .take(usize::from(area.height.saturating_sub(1)))
+        .filter(|entry| !entry.operation.permitted)
+        .map(|entry| display_width(&entry.operation.reason))
+        .max()
+        .unwrap_or(0)
+        .max("REASON".len());
     let reason_width = if show_reason {
-        flexible.div_ceil(2).min(36)
+        flexible.div_ceil(2).min(longest_reason)
     } else {
         0
     };
@@ -477,12 +535,16 @@ mod tests {
 
     use crate::run::banner::PolicyStatus;
 
+    /// The height of a short activity view.
+    const ROWS: u16 = 8;
+
     fn sample(count: usize) -> Banner {
         let mut banner = Banner::new(
             "claude",
             "/home/.strands/box/r/example/box.toml",
             "/home/.strands/box/r/example/policy.dw",
         );
+        banner.activity = ActivityView::TopDenials;
         for index in 0..count {
             banner.record(
                 false,
@@ -511,8 +573,7 @@ mod tests {
         let policy = "/home/operator/a long folder/界/profiles/claude/policy.dw";
         let banner = Banner::new("claude", config, policy);
         for width in [20, 79, 120, 240] {
-            assert!(banner.view(width, true).files.is_empty());
-            let mut panel = banner.view(width, false);
+            let mut panel = banner.view(width, ROWS, 0);
             assert_eq!(panel.files.len(), 2);
             for ((area, path), expected) in panel.files.clone().into_iter().zip([config, policy]) {
                 assert_eq!(path, expected);
@@ -532,7 +593,7 @@ mod tests {
             }
         }
         for width in 0..5 {
-            assert!(banner.view(width, false).files.is_empty());
+            assert!(banner.view(width, ROWS, 0).files.is_empty());
         }
     }
 
@@ -541,20 +602,19 @@ mod tests {
         let config = "/profiles/claude/profile.toml";
         let policy = "/profiles/claude/policy.dw";
         let mut banner = Banner::new("claude", config, policy);
-        for width in [20, 79, 120, 240] {
+        for width in [79, 120, 240] {
             banner.copied = None;
-            let original = banner.view(width, false);
+            let original = banner.view(width, ROWS, 0);
             for copied in [config, policy] {
                 for age in [0, 1, 2, 3] {
                     banner.copied =
                         Some((copied.into(), Instant::now() - Duration::from_secs(age)));
-                    let panel = banner.view(width, false);
+                    let panel = banner.view(width, ROWS, 0);
                     assert_eq!(panel.files, original.files);
-                    assert!(!text(&banner.view(width, true)).contains("Copied path"));
                     for color in [true, false] {
                         let mut bytes = Vec::new();
-                        panel.write(&mut bytes, 1, BANNER_ROWS, color).unwrap();
-                        let mut terminal = vt100::Parser::new(BANNER_ROWS, width as u16, 0);
+                        panel.write(&mut bytes, 1, ROWS, color).unwrap();
+                        let mut terminal = vt100::Parser::new(ROWS, width as u16, 0);
                         terminal.process(&bytes);
                         for ((area, path), label) in
                             panel.files.iter().zip(["Config File", "Policy File"])
@@ -562,16 +622,21 @@ mod tests {
                             let row = terminal
                                 .screen()
                                 .rows(0, width as u16)
-                                .nth(usize::from(area.y - 1))
+                                .nth(usize::from(area.y))
                                 .unwrap();
                             let (expected, expected_color) = if path == copied && age < 2 {
                                 ("Copied path", ACCENT)
                             } else {
                                 (label, TEXT)
                             };
-                            assert!(row.contains(expected), "{row:?}: expected {expected}");
-                            assert_eq!(row.contains("Copied path"), path == copied && age < 2);
-                            assert_eq!(panel.buffer[(area.x, area.y - 1)].fg, expected_color);
+                            let start = area.x - display_width(expected) as u16 - 1;
+                            let shown: String = row
+                                .chars()
+                                .skip(usize::from(start))
+                                .take(usize::from(area.x - start))
+                                .collect();
+                            assert_eq!(shown.trim_end(), expected, "{row:?}");
+                            assert_eq!(panel.buffer[(start, area.y)].fg, expected_color);
                         }
                     }
                 }
@@ -589,8 +654,8 @@ mod tests {
         assert!(!cleaned.chars().any(char::is_control));
         assert!(cleaned.contains("\\u{1b}[2J\\n\\u{202e}"));
         for width in [0, 1, 2, 12, 24, 40, 80, 120, 200] {
-            for minimized in [false, true] {
-                let panel = banner.view(width, minimized);
+            for rows in [1, 2, ROWS, 24] {
+                let panel = banner.view(width, rows, 0);
                 assert!(!text(&panel).replace('\n', "").chars().any(char::is_control));
                 for available in 0..25 {
                     let mut bytes = Vec::new();
@@ -604,10 +669,10 @@ mod tests {
     fn writer_preserves_agent_output_and_clears_banner_rows() {
         let mut banner = sample(0);
         banner.record(false, "fs:read", "界界/document", Some("refused"), "secret");
-        let panel = banner.view(79, false);
+        let panel = banner.view(79, ROWS, 0);
         for color in [true, false] {
             let mut bytes = b"PROMPT> \x1b7\x1b[5;1Hstale\x1b[13;80HX\x1b8\x1b[4m".to_vec();
-            panel.write(&mut bytes, 5, BANNER_ROWS + 1, color).unwrap();
+            panel.write(&mut bytes, 5, ROWS + 1, color).unwrap();
             let mut terminal = vt100::Parser::new(24, 80, 0);
             terminal.process(&bytes);
             let screen = terminal.screen();
@@ -621,7 +686,7 @@ mod tests {
     #[test]
     fn policy_notice_precedes_profile_with_padding_and_confirmed_state_colors() {
         let mut banner = sample(1);
-        let before = text(&banner.view(200, true));
+        let before = text(&banner.view(200, ROWS, 0));
         for (enabled, failed, message, background) in [
             (true, false, "POLICY ON", POLICY_ON_BADGE),
             (false, false, "POLICY OFF", POLICY_OFF_BADGE),
@@ -634,8 +699,8 @@ mod tests {
                 changed_at: Some(Instant::now()),
                 ..PolicyStatus::default()
             };
-            for minimized in [true, false] {
-                let panel = banner.view(200, minimized);
+            for rows in [ROWS, 30] {
+                let panel = banner.view(200, rows, 0);
                 let row = panel.buffer.area.height - 1;
                 let footer_color = match (enabled, failed) {
                     (false, _) => POLICY_OFF,
@@ -660,7 +725,7 @@ mod tests {
                     panel.buffer[(0, row)].symbol(),
                     if enabled { "●" } else { "○" }
                 );
-                assert_eq!(panel.heading.as_ref().unwrap().1.minimize.end, 199);
+                assert_eq!(panel.heading.as_ref().unwrap().1.close.end, 199);
                 assert_eq!(
                     panel.buffer[(0, row)].fg,
                     if enabled && failed {
@@ -673,12 +738,12 @@ mod tests {
         }
         banner.policy.enabled = true;
         banner.policy.changed_at = Some(Instant::now() - Duration::from_secs(4));
-        assert!(text(&banner.view(200, true)).contains("POLICY ON"));
+        assert!(text(&banner.view(200, ROWS, 0)).contains("POLICY ON"));
         banner.policy.changed_at = Some(Instant::now() - Duration::from_secs(6));
-        let panel = banner.view(200, true);
+        let panel = banner.view(200, ROWS, 0);
         assert_eq!(text(&panel), before);
-        assert_eq!(panel.buffer[(0, 0)].fg, Color::Indexed(29));
-        assert_eq!(panel.buffer[(199, 0)].bg, Color::Reset);
+        assert_eq!(panel.buffer[(0, ROWS - 1)].fg, Color::Indexed(29));
+        assert_eq!(panel.buffer[(199, ROWS - 1)].bg, Color::Reset);
     }
 
     #[test]
@@ -687,9 +752,9 @@ mod tests {
         banner.policy.pending = true;
         for seconds in [0, 6] {
             banner.policy.changed_at = Some(Instant::now() - Duration::from_secs(seconds));
-            for minimized in [true, false] {
+            for rows in [ROWS, 30] {
                 for width in [60, 120] {
-                    let panel = banner.view(width, minimized);
+                    let panel = banner.view(width, rows, 0);
                     let (row, heading) = panel.heading.as_ref().unwrap();
                     let notice = seconds == 0;
                     assert_eq!(heading.line.contains("UPDATE READY"), notice);
@@ -713,17 +778,17 @@ mod tests {
             }
         }
         banner.policy.enabled = false;
-        let panel = banner.view(120, true);
+        let panel = banner.view(120, ROWS, 0);
         assert!(text(&panel).contains("POLICY OFF (update ready)"));
         assert!(panel.heading.unwrap().1.reload.is_empty());
-        assert_eq!(panel.buffer[(0, 0)].bg, POLICY_OFF);
+        assert_eq!(panel.buffer[(0, ROWS - 1)].bg, POLICY_OFF);
     }
 
     #[test]
     fn policy_notice_clips_before_activity_and_controls() {
         let mut banner = Banner::new("claude-bedrock-8e099ce7", "/run/box.toml", "/run/policy.dw");
         let layouts = [36, 50, 60, 79, 160]
-            .map(|width| (width, banner.view(width, false).heading.unwrap().1));
+            .map(|width| (width, banner.view(width, ROWS, 0).heading.unwrap().1));
         banner.policy.changed_at = Some(Instant::now());
         for (enabled, failed, message) in [
             (true, false, "POLICY ON"),
@@ -733,26 +798,18 @@ mod tests {
         ] {
             banner.policy.enabled = enabled;
             banner.policy.failed = failed;
-            for minimized in [true, false] {
-                let rendered = text(&banner.view(160, minimized));
-                assert!(rendered.contains(&format!("box •  {message} ")));
-                assert!(rendered.contains(r"Ctrl+\ policy on/off"));
-                let narrow = text(&banner.view(79, minimized));
-                assert!(narrow.contains(if enabled { "POLICY ON" } else { "POLICY OFF" }));
-                assert!(narrow.contains(r"Ctrl+\"));
-                if minimized {
-                    assert!(rendered.contains("claude-bedrock-8e099ce7"));
-                    assert!(narrow.contains(&format!("box •  {message} ")));
-                    assert!(narrow.contains("0 operations denied") || narrow.contains("0 denied"));
-                } else {
-                    assert!(narrow.contains("Top Denials"));
-                }
-            }
+            let rendered = text(&banner.view(160, ROWS, 0));
+            assert!(rendered.contains(&format!("box •  {message} ")));
+            assert!(rendered.contains(r"Ctrl+\ policy on/off"));
+            let narrow = text(&banner.view(79, ROWS, 0));
+            assert!(narrow.contains(if enabled { "POLICY ON" } else { "POLICY OFF" }));
+            assert!(narrow.contains(r"Ctrl+\"));
+            assert!(narrow.contains("All Operations"), "{narrow}");
             for (width, before) in &layouts {
-                let after = banner.view(*width, false).heading.unwrap().1;
+                let after = banner.view(*width, ROWS, 0).heading.unwrap().1;
                 assert_eq!(
-                    (&after.activity, &after.policy, &after.minimize),
-                    (&before.activity, &before.policy, &before.minimize),
+                    (&after.activity, &after.policy, &after.close),
+                    (&before.activity, &before.policy, &before.close),
                     "{width}: {}",
                     after.line
                 );
@@ -764,22 +821,22 @@ mod tests {
             }
         }
         for width in [0, 1, 2, 12, 24, 40, 80, 120] {
-            let panel = banner.view(width, false);
+            let panel = banner.view(width, ROWS, 0);
             if let Some((row, heading)) = &panel.heading {
                 if !heading.activity.is_empty() {
                     assert!(heading.message.end + 2 <= heading.activity.start);
                 }
                 if !heading.policy.is_empty() {
                     assert!(heading.message.end < heading.policy.start);
-                    assert!(heading.policy.end < heading.minimize.start);
-                    assert!(heading.minimize.end <= width);
+                    assert!(heading.policy.end < heading.close.start);
+                    assert!(heading.close.end <= width);
                 }
                 assert_eq!(panel.buffer[(0, *row)].fg, TEXT);
             }
         }
         banner.policy.enabled = true;
         banner.policy.changed_at = Some(Instant::now() - Duration::from_secs(6));
-        assert!(text(&banner.view(79, false)).contains("Top Denials"));
+        assert!(text(&banner.view(79, ROWS, 0)).contains("All Operations"));
     }
 
     #[test]
@@ -788,8 +845,8 @@ mod tests {
         banner.policy.changed_at = Some(Instant::now() - Duration::from_secs(6));
         for (enabled, dot) in [(true, "●"), (false, "○")] {
             banner.policy.enabled = enabled;
-            for minimized in [true, false] {
-                let panel = banner.view(79, minimized);
+            for rows in [ROWS, 30] {
+                let panel = banner.view(79, rows, 0);
                 let rows = panel.buffer.area.height;
                 assert_eq!(
                     panel.buffer[(78, rows - 1)].bg,
@@ -820,8 +877,8 @@ mod tests {
         let mut banner = sample(10_000);
         banner.activity = ActivityView::LatestDenials;
         for width in [79, 120, 200] {
-            for minimized in [true, false] {
-                let mut panel = banner.view(width, minimized);
+            for rows in [ROWS, 30] {
+                let mut panel = banner.view(width, rows, 0);
                 let (row, heading) = panel.heading.as_ref().unwrap();
                 let control: String = heading
                     .policy
@@ -830,8 +887,8 @@ mod tests {
                     .collect();
                 assert_eq!(control, r"Ctrl+\ policy on/off");
                 assert!(heading.policy.start > width / 2);
-                assert!(heading.policy.end < heading.minimize.start);
-                assert_eq!(heading.minimize.end, width - 1);
+                assert!(heading.policy.end < heading.close.start);
+                assert_eq!(heading.close.end, width - 1);
                 let (row, policy) = (*row, heading.policy.clone());
                 for column in [policy.start, policy.end - 1] {
                     panel.hover(Some((column, row)));
@@ -851,11 +908,31 @@ mod tests {
     #[test]
     fn capped_counts_show_their_window_when_it_fits() {
         let banner = sample(1001);
-        let compact = banner.view(90, false);
+        let compact = banner.view(90, ROWS, 0);
         assert!(text(&compact).contains("1001 denied"));
-        let wide = banner.view(200, false);
+        let wide = banner.view(200, ROWS, 0);
         let rendered = text(&wide);
         assert!(rendered.contains("Latest 1000 of 1001"));
+    }
+
+    #[test]
+    fn short_reasons_leave_the_rest_of_the_row_to_the_target() {
+        let target = format!(
+            "/home/operator/.strands/box/storage/claude/{}/tmp/x",
+            "a".repeat(30)
+        );
+        let mut banner = Banner::new("claude", "/p/profile.toml", "/p/policy.dw");
+        banner.record(
+            false,
+            "fs:read",
+            "/p/.env",
+            Some("no permit matched"),
+            "rule",
+        );
+        banner.record(true, "fs:write", &target, None, "rule");
+        let rendered = text(&banner.view(150, ROWS, 0));
+        assert!(rendered.contains(&target), "{rendered}");
+        assert!(rendered.contains("no permit matched"), "{rendered}");
     }
 
     #[test]
@@ -869,17 +946,17 @@ mod tests {
             "model_request",
         );
         banner.activity = ActivityView::AllOperations;
-        let panel = banner.view(120, false);
+        let panel = banner.view(120, ROWS, 0);
         let rendered = text(&panel);
         let rows: Vec<_> = rendered.lines().collect();
-        let reason = rows[1].find("REASON").unwrap();
-        let decision = rows[1].find("DECISION").unwrap();
-        assert!(rows[2].contains("approved.example"));
-        assert_eq!(rows[2][decision..].split_whitespace().next(), Some("ALLOW"));
-        assert!(rows[2][reason..decision].trim().is_empty());
-        assert!(rows[3].contains("host-0.example"));
-        assert_eq!(rows[3][decision..].split_whitespace().next(), Some("DENY"));
-        assert_eq!(rows[3][reason..decision].trim(), "no permit matched");
+        let reason = rows[3].find("REASON").unwrap();
+        let decision = rows[3].find("DECISION").unwrap();
+        assert!(rows[4].contains("approved.example"));
+        assert_eq!(rows[4][decision..].split_whitespace().next(), Some("ALLOW"));
+        assert!(rows[4][reason..decision].trim().is_empty());
+        assert!(rows[5].contains("host-0.example"));
+        assert_eq!(rows[5][decision..].split_whitespace().next(), Some("DENY"));
+        assert_eq!(rows[5][reason..decision].trim(), "no permit matched");
     }
 
     #[test]
@@ -892,7 +969,7 @@ mod tests {
         let border = |panel: &Panel| {
             text(panel)
                 .lines()
-                .nth(usize::from(BANNER_ROWS) - 2)
+                .nth(usize::from(ROWS) - 2)
                 .unwrap()
                 .to_string()
         };
@@ -905,19 +982,19 @@ mod tests {
             (ActivityView::AllOperations, "box runs history b-0123"),
         ] {
             banner.activity = view;
-            let panel = banner.view(120, false);
+            let panel = banner.view(120, ROWS, 0);
             let row = border(&panel);
             assert!(row.starts_with('╰') && row.ends_with("─╯"), "{row}");
             assert!(row.contains(&format!("─ Full list: {command} ─")), "{row}");
             let table = section_areas(panel.buffer.area)[1].x;
             let label = row.chars().position(|c| c == 'F').unwrap() as u16;
-            assert_eq!(label, table, "{row}");
+            assert_eq!(label, table + 1, "{row}");
             let (area, _) = panel.files.last().unwrap();
             assert_eq!(panel.buffer[(area.x, area.y)].fg, MUTED);
             assert!(panel.buffer[(area.x, area.y)].modifier.is_empty());
             let (area, target) = panel.files.last().unwrap();
             assert_eq!(target, command);
-            assert_eq!(area.y, BANNER_ROWS - 2);
+            assert_eq!(area.y, ROWS - 2);
             assert_eq!(usize::from(area.width), command.len());
             let shown: String = (area.x..area.right())
                 .map(|x| panel.buffer[(x, area.y)].symbol())
@@ -927,16 +1004,57 @@ mod tests {
 
         banner.activity = ActivityView::TopDenials;
         banner.copied = Some(("box runs history b-0123 --deny".into(), Instant::now()));
-        assert!(border(&banner.view(120, false)).contains(" Copied: box runs history"));
+        assert!(border(&banner.view(120, ROWS, 0)).contains(" Copied: box runs history"));
         banner.copied = None;
 
-        let narrow = banner.view(36, false);
+        let narrow = banner.view(36, ROWS, 0);
         assert!(border(&narrow).contains(" box runs history b-0123 --deny ─╯"));
         assert!(!border(&narrow).contains("Full list"));
-        let tiny = banner.view(30, false);
+        let tiny = banner.view(30, ROWS, 0);
         assert!(!text(&tiny).contains("box runs history"));
         assert_eq!(tiny.files.len(), 2);
-        assert!(banner.view(120, true).files.is_empty());
-        assert!(!text(&banner.view(120, true)).contains("box runs history"));
+    }
+
+    #[test]
+    fn a_taller_view_lists_more_decisions_and_scrolls_through_the_rest() {
+        let mut banner = sample(100);
+        banner.activity = ActivityView::LatestDenials;
+        let short = banner.view(200, ROWS, 0);
+        let tall = banner.view(200, 40, 0);
+        let listed = |panel: &Panel| text(panel).matches(".example").count();
+        assert_eq!(listed(&short), short.page);
+        assert_eq!(listed(&tall), tall.page);
+        assert!(tall.page > short.page * 5, "{} rows", tall.page);
+        assert!(text(&tall).contains(&format!("rows 1–{} of 100", tall.page)));
+        assert!(text(&tall).contains("host-99.example"));
+
+        let scrolled = banner.view(200, 40, 10);
+        assert_eq!(scrolled.scroll, 10);
+        assert!(!text(&scrolled).contains("host-99.example"));
+        assert!(text(&scrolled).contains("host-89.example"));
+        assert!(text(&scrolled).contains(&format!("rows 11–{} of 100", 10 + tall.page)));
+
+        let oldest = banner.view(200, 40, usize::MAX);
+        assert_eq!(oldest.scroll, 100 - oldest.page);
+        assert!(text(&oldest).contains("host-0.example"));
+        assert!(text(&oldest).contains("of 100"));
+
+        let few = sample(3).view(200, 40, 7);
+        assert_eq!(few.scroll, 0);
+        assert!(!text(&few).contains("rows "));
+    }
+
+    #[test]
+    fn the_view_offers_ctrl_bracket_to_close_it() {
+        let panel = sample(0).view(120, 30, 0);
+        let (row, heading) = panel.heading.as_ref().unwrap();
+        assert_eq!(*row, 29);
+        assert!(heading.line.ends_with(" Ctrl+] close "), "{}", heading.line);
+        let control: String = heading
+            .close
+            .clone()
+            .map(|column| panel.buffer[(column as u16, *row)].symbol())
+            .collect();
+        assert_eq!(control, "Ctrl+] close");
     }
 }

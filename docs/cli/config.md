@@ -14,22 +14,17 @@ add = ["acme-claude"]
 [policy-starters]
 add = ["team"]
 default = "team"
-
-[banner]
-enabled = false
 ```
 
 | Table | What it sets |
 | --- | --- |
 | [`[starters]`](#starters) | Which starters `box profile create` offers. |
 | [`[policy-starters]`](#policy-starters) | Which policies `box profile create` offers, and the one that Enter picks. |
-| [`[banner]`](#banner) | Whether runs show the activity banner. |
 
-The file holds only these three tables, and `box` refuses any other key. `box run` checks the
-whole file, even for a profile that already exists, and `box profile create` checks `[starters]`
-and `[policy-starters]`. So a mistake in a menu stops both, and a mistake in `[banner]` stops the
-next run. Without the file, the menus hold what ships with Box and what your collections add, and
-the banner is on.
+The file holds only these two tables, and `box` refuses any other key. `box run` checks the
+whole file, even for a profile that already exists, and so does `box profile create`. So a mistake
+in a menu stops both. Without the file, the menus hold what ships with Box and what your
+collections add.
 
 ## `collection.toml`
 
@@ -107,14 +102,3 @@ else the shipped `@box/<name>`. A policy from a collection always takes its full
 `@acme/team`. `box` uses no policy that isn't in the menu, even when `--policy` or a starter's
 `policy` names it. [Set the policy menu](starters.md#set-the-policy-menu) shows how to offer a
 policy of your own.
-
-## `[banner]`
-
-Whether runs show the [activity banner](cli.md#the-activity-banner).
-
-| Key | What it does |
-| --- | --- |
-| `enabled` | `false` turns the banner off for every profile, and `true` turns it on. |
-
-A profile's own [`[banner] enabled`](profiles-reference.md#what-a-profile-holds) wins over this
-one, and `--banner` or `--no-banner` on [`box run`](cli.md#box-run) wins over both.

@@ -43,7 +43,7 @@ both. Two of your own packs that each extend `@box/claude` also stop with an err
 extends the other. To use both, write a third pack that extends the two, and name it instead.
 
 A pack holds none of the profile's keys: no `packs`, `policies`, `[options]`, `agent-args`,
-`file-attributes`, `[limits]`, `[banner]`, `[project]`, `[profile]`, or `[experimental-features]`, and no
+`file-attributes`, `[limits]`, `[project]`, `[profile]`, or `[experimental-features]`, and no
 `native-filesystem-policy` for any process. It also holds none of the keys that `box run` sets. A
 tool table that a pack writes with a `command` and no `program` still needs a `shell:spawn` permit
 in a file that the profile's `policies` lists (see [Tools](profiles-reference.md#tools)).

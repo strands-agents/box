@@ -238,10 +238,10 @@ directory. It keeps reused runs and any run where Core has written state, includ
 that exits with a nonzero status.
 
 Once `box` calls `strands_box::run()`, Box Core runs in the `box` process. It owns the signals. The
-CLI reference describes [terminal behavior](../../cli/cli.md#the-activity-banner) and
+CLI reference describes [terminal behavior](../../cli/cli.md#the-activity-view) and
 [exit status](../../cli/cli.md#exit-status).
 
-With the activity banner on, `box` first reads the box's `records.jsonl` with the reader
+At a terminal, `box` first reads the box's `records.jsonl` with the reader
 `box runs history` uses, and the run starts after that read. A rerun of a box (`--box-id`) so opens
 with the counts history lists, and none of those decisions shows as a new denial. Box Core has not
 started yet and `box` holds the box's lock, so the read holds every earlier run and nothing of this
@@ -254,13 +254,13 @@ Without native filesystem policy, we estimate that a day of agent work records h
 thousand decisions, so a reused box rarely gets near that. With native filesystem policy, one `npm
 install` can record tens of thousands, and a workload that exports large spans grows the file too.
 Two later optimizations would cut the cost. Skipping the log lines, which repeat each decision and
-which the banner does not read, before they are parsed halves it. Storing the banner's counts in the
+which the activity view does not read, before they are parsed halves it. Storing the view's counts in the
 run folder when a run ends removes the read.
 
 `box` then passes
 `RunOptions::policy_decisions`, the sending half of a channel from `strands_box::policy_decisions`.
-Box Core puts each policy decision on it as the decision is made, so the banner reads this run's
-decisions in memory and does not poll `records.jsonl`. Box Core never waits for the banner: when the
+Box Core puts each policy decision on it as the decision is made, so the activity view reads this run's
+decisions in memory and does not poll `records.jsonl`. Box Core never waits for the view: when the
 channel is full, it drops the decision from the channel and counts it.
 
 ## What `box profile show` runs
@@ -321,48 +321,7 @@ with `Error::PolicyCheck`.
 | Environment | The environment of `box run`. Box Core reads a credential such as `env://AWS_BEARER_TOKEN_BEDROCK` from it. The agent gets only its `[agent] env`, and Box Core adds the variables it owns. |
 | Files | `box.toml` and `policy.dw` in the run directory. |
 
-With the banner, `box run` sets `TERM=xterm-256color` and `COLORTERM=truecolor` in `[agent.env]`.
-Profile previews and runs without the banner use the profile's values.
-
-### Whether a run shows the banner
-
-`box run` decides the display once, after it loads the profile and before it resolves the packs.
-The first of these that is set wins, and the banner is on when none is set:
-
-1. `--banner` or `--no-banner`. Clap's `overrides_with` makes the last of the two win, so an
-   alias or a wrapper script that adds one flag can be overridden on the command line.
-2. `[banner] enabled` in `profile.toml`.
-3. `[banner] enabled` in `~/.strands/box/config.toml`.
-
-The banner shows only when all three standard streams are terminals, so `enabled = true` does not
-force it into a piped run. This is why the choice is on or off, and not a three-value
-`--banner=auto|always|never` as with `--color`: `always` cannot be honored.
-
-The flag is a `--banner` and `--no-banner` pair, as in git and cargo, and not `--banner=<bool>`.
-No other flag of `box` takes `true` or `false` as a value, and `--help` shows each of the pair as
-its own line.
-
-Both files hold the same `[banner]` table with the same keys, so a profile overrides the
-operator's file key by key, with no rename. The table names the thing it sets, not the command
-that reads it (`[run]`) or a category (`[display]`, `[settings]`), so a later banner key has one
-home and an unrelated `box run` setting does not join it. `enabled` is its only key.
-
-The profile holds `[banner]`, though it changes no grant or rule
-([decisions](decisions.md#box-run-takes-no-option-values)), because the display reaches
-`box.toml`: the banner sets the agent's `TERM` and `COLORTERM`. A pack holds no `[banner]`, as it
-holds no `agent-args`: the display is the operator's choice. `[banner]` is a language key, so it is
-removed before the merge and never reaches `box.toml`. `Profile::parse` checks it, so a bad value
-fails at load with the line, before the run directory exists. The operator's file is read on every
-run, whole: `Launcher::display_for` loads the starters menu, checks `[policy-starters]` with
-`PolicyMenu::check_config`, and reads `[banner]`, so any error in the file stops the run with the
-path of the file, as it stops `box profile create`. A malformed settings file never runs quietly.
-The check reads only `config.toml`, never a policy folder that it lists.
-
-The policy refresh compiles with the display that the run started with. A `[banner]` edit during a
-run then leaves `box.toml` unchanged, so it does not block a policy update, and it takes effect on
-the next run.
-
-This is the `box.toml` that `box run claude` writes with the banner in `~/src/my-app` for the profile above
+This is the `box.toml` that `box run claude` writes in `~/src/my-app` for the profile above
 (shortened: the `[tool.*]` tables and the telemetry variables are left out, and paths are under
 `/Users/me`):
 
@@ -381,11 +340,9 @@ AWS_REGION = "us-east-1"
 CLAUDE_CODE_TMPDIR = "/Users/me/.strands/box/storage/claude/default/agent/tmp"
 CLAUDE_CODE_USE_BEDROCK = "1"
 CLAUDE_CONFIG_DIR = "/Users/me/.strands/box/storage/claude/default/agent/config"
-COLORTERM = "truecolor"
 DISABLE_AUTOUPDATER = "1"
 IS_SANDBOX = "1"
 PATH = "/usr/bin:/bin"
-TERM = "xterm-256color"
 TMPDIR = "/Users/me/.strands/box/storage/claude/default/agent/tmp"
 
 [agent.filesystem]

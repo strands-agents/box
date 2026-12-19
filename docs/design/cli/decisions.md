@@ -78,7 +78,6 @@ pull request that changes what an entry says fixes that entry.
   - [Smoke telemetry follows the caller's installation identity](#smoke-telemetry-follows-the-callers-identity)
   - [Telemetry sends from a thread in the CLI](#telemetry-sends-from-a-thread-in-the-cli)
   - [The telemetry choice lives with the installation ID](#the-telemetry-choice-lives-with-the-installation-id)
-  - [A banner failure keeps the agent running](#banner-failure-keeps-the-agent-running)
   - [Policy off turns off what the operator adds, and keeps each forbid `box` writes for every box or to protect itself](#policy-off-keeps-the-forbids-box-writes)
   - [A run's grants and rules are what the profile says, so `box run` sets no input](#box-run-takes-no-option-values)
   - [The workspace is the current directory, and `[project] access` decides the grants `box` adds there](#the-workspace-is-the-current-directory)
@@ -113,7 +112,7 @@ pull request that changes what an entry says fixes that entry.
 
 `box` reaches Box Core only through the `strands-box` library: `strands_box::check_policy()`,
 `strands_box::run()`, `strands_box::reload()`, `strands_box::policy_decisions()` for the activity
-banner, and, for a detected MCP server,
+view, and, for a detected MCP server,
 `strands_box::INTERPRETER_ALIASES`,
 `strands_box::check_read_grant()`, and `strands_box::reserved_env()`. `box` keeps no copy of Box
 Core's interpreter aliases, read-grant refusal lists, or reserved environment names
@@ -1345,8 +1344,8 @@ name. Box Core still refuses a socket path that exceeds its platform limit
 
 When the run's files are written, `box run` calls `strands_box::run()`. Box Core then owns the workload, the
 signals, and the exit status. At a terminal, `box` supplies a PTY through `RunOptions::terminal` and
-starts its relay through `on_ready`. Without the banner, the relay forwards terminal bytes unchanged.
-Both displays capture startup stderr before the agent starts. Redirected runs inherit the streams.
+starts its relay through `on_ready`. The relay forwards terminal bytes unchanged, and draws the
+activity view only while the operator opens it. It captures startup stderr before the agent starts. Redirected runs inherit the streams.
 
 **Rejected.** Start Box Core as a child and wait: `box` must then forward each signal and the exit
 status.
@@ -1429,24 +1428,6 @@ homes. An environment variable alone gives no lasting choice. A generic name suc
 
 **Cost.** Turning telemetry off writes the metadata file, though it creates no ID.
 
-<a id="banner-failure-keeps-the-agent-running"></a>
-### A banner failure keeps the agent running
-
-`box` updates the banner separately from handling the agent's input and output. A drawing
-error gets one retry after 100 ms, with the same activity history.
-A successful update allows a later error to be retried. Two consecutive errors hide the banner
-and give the agent the full terminal. Typing, output, and shutdown never wait for a banner update.
-
-**Rejected.** Update the banner while handling agent input and output: a slow or failed update
-could interrupt the agent. Restart the agent without a banner: Box Core allows only one attempt
-to start a run in each `box` process.
-
-**Cost.** A crash or a failure to start the banner disables it for the rest of the run.
-A stuck update can leave the banner frozen. `box` shows recent errors after it restores the
-terminal. Temporary output delays do not stop the agent.
-Final output waits are limited so a blocked terminal cannot hold up normal shutdown indefinitely.
-A disconnected terminal still stops the run.
-
 <a id="policy-off-keeps-the-forbids-box-writes"></a>
 ### Policy off turns off what the operator adds, and keeps each forbid `box` writes for every box or to protect itself
 
@@ -1454,7 +1435,7 @@ Policy off installs one permit for every operation and each forbid that `box` wr
 or to protect itself, such as those on the box home, the folders `box` is installed in, the
 profile, and `.box`, so the Shell and Monty cannot plant rules for a later run. Everything the
 operator adds turns off: rule files, and the forbids of a profile's `[filesystem] deny` and
-`deny_write`. Policy off works only while the banner shows it.
+`deny_write`.
 
 **Rejected.** One permit in place of the whole policy: the Shell could then append to the
 profile's rule files. Keeping what the operator adds, such as the `deny_write` forbids that let
@@ -1471,14 +1452,12 @@ folder, including a program a later run runs. The agent's sandbox still holds bo
 [flags](../../cli/cli.md#box-run) changes a grant or a rule. An
 operator's value lives only in the profile's `[options]`, where `box profile create --option`
 writes it. `--box-id` picks only the box: `name`, `box_dir`, `${{ box }}`, the records path, and
-so the history that `when temporal` rules read. When `box` shows its banner, it sets the agent's
-`TERM` and `COLORTERM`.
+so the history that `when temporal` rules read.
 
 **Rejected.** `box run --option name=value` for one run: tried first, and two runs of one profile
 could then get different grants or rules with no record in the profile.
 
-**Cost.** To try another value, the operator edits the profile or creates a second one. With the
-banner, a `TERM` or `COLORTERM` that the profile sets does not reach the agent.
+**Cost.** To try another value, the operator edits the profile or creates a second one.
 
 <a id="the-workspace-is-the-current-directory"></a>
 ### The workspace is the current directory, and `[project] access` decides the grants `box` adds there

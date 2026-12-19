@@ -39,7 +39,7 @@ and MCP call. So what the box allows is what the agent does. Keep that small:
   program in the box can use each route.
 - Leave MCP import and hook import off unless the work needs them.
 
-With the activity banner on, **Ctrl+\\** turns off what you add to the policy until you press it
+In the [activity view](cli.md#the-activity-view), **Ctrl+\\** turns off what you add to the policy until you press it
 again: the rules in your policy files, and the shell and Python limits of your profile's
 `[filesystem] deny` and `deny_write`. Then the box allows every operation except what `box` forbids
 for every box, such as changes to the box home, your profile, and `.box`

@@ -8,9 +8,9 @@ pub(super) const HISTORY_LIMIT: usize = 1000;
 
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub(super) enum ActivityView {
-    #[default]
     TopDenials,
     LatestDenials,
+    #[default]
     AllOperations,
 }
 
