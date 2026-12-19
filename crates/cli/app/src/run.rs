@@ -48,27 +48,6 @@ mod startup;
 mod terminal;
 mod view;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Display {
-    Direct,
-    Banner,
-}
-
-/// The banner when all standard streams are terminals and the first of `flag`, `profile`, and
-/// `user` that is set enables it, or none is set.
-fn display(
-    terminal: bool,
-    flag: Option<bool>,
-    profile: Option<bool>,
-    user: Option<bool>,
-) -> Display {
-    if terminal && flag.or(profile).or(user).unwrap_or(true) {
-        Display::Banner
-    } else {
-        Display::Direct
-    }
-}
-
 pub(crate) const RUNS: &str = "r";
 
 /// How many new names a run tries before it stops.
@@ -323,7 +302,6 @@ pub(crate) struct CompiledRun {
 }
 
 pub(crate) struct RunSettings<'a> {
-    pub(crate) display: Display,
     pub(crate) observations: Option<&'a mut Observations>,
     /// `box`'s resources directory, which a run protects because later runs read it.
     pub(crate) resources: Option<&'a Path>,
@@ -397,12 +375,6 @@ pub(crate) fn compile_run(
             .resolve_layers(&layers, &packs_at, &mut sources, &inputs)?;
     if let Some(observations) = settings.observations {
         observations.resolved_packs(&layers, &launchers, &resolved.servers);
-    }
-    if matches!(settings.display, Display::Banner) {
-        resolved.agent.env.extend([
-            ("TERM".into(), "xterm-256color".into()),
-            ("COLORTERM".into(), "truecolor".into()),
-        ]);
     }
     let hooks = import_hooks(&mut resolved, &host.home);
     let declared = plugin::sources(&layers)
@@ -493,9 +465,6 @@ pub struct Launcher {
     /// The installed package directory of the running `box`.
     install: Option<PathBuf>,
     scratch: PathBuf,
-    display: Display,
-    banner: Option<bool>,
-    terminal: bool,
 }
 
 /// One compiled run, ready to hand to the engine.
@@ -526,7 +495,6 @@ pub struct Launch {
     hooks: Vec<String>,
     project: Option<String>,
     mcp_names: Vec<String>,
-    display: Display,
     policy: policy::ProfilePolicy,
     _claim: Arc<RunClaim>,
 }
@@ -621,40 +589,15 @@ impl Launcher {
             },
             install: install_root(),
             scratch: std::env::temp_dir(),
-            display: Display::Direct,
-            banner: None,
-            terminal: false,
         }
     }
 
-    /// Show the banner when all standard streams are terminals, as `flag` says, or else as
-    /// `[banner] enabled` in the profile or in `~/.strands/box/config.toml` says. It is on when none
-    /// of them sets it.
-    pub fn banner(mut self, flag: Option<bool>) -> Self {
-        self.banner = flag;
-        self.terminal = terminal::attached();
-        self
-    }
-
-    /// The banner choice of the flags, or `None` when no flag sets it.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn banner_flag(&self) -> Option<bool> {
-        self.banner
-    }
-
-    #[cfg(test)]
-    pub(crate) fn at_terminal(mut self) -> Self {
-        self.terminal = true;
-        self
-    }
-
-    /// The display of a run of `profile`, after the whole of `~/.strands/box/config.toml` is checked.
-    fn display_for(&self, profile: &Profile) -> Result<Display, Error> {
+    /// Check the whole of `~/.strands/box/config.toml` before a run.
+    fn check_config(&self) -> Result<(), Error> {
         let lookup = lookup(&self.host)?;
         Menu::load(&lookup)?;
         crate::policy_starter::PolicyMenu::check_config(&lookup)?;
-        let user = crate::starter::banner_enabled(&lookup)?;
-        Ok(display(self.terminal, self.banner, profile.banner(), user))
+        Ok(())
     }
 
     /// Protect no resources directory, for a host whose home is a stand-in: Box Core's policy
@@ -1144,10 +1087,8 @@ impl Launcher {
             }
         })?;
         let name = name.as_str();
-        let launcher = Self {
-            display: self.display_for(&profile)?,
-            ..self.clone()
-        };
+        self.check_config()?;
+        let launcher = self.clone();
         let starting = startup::Startup::start("Resolving profile and tools");
         let phase = |label: &str| {
             if let Some(starting) = &starting {
@@ -1183,7 +1124,6 @@ impl Launcher {
                 &extra,
                 &process_env,
                 RunSettings {
-                    display: launcher.display,
                     observations: observations.as_deref_mut(),
                     resources: launcher.resources.as_deref(),
                     install: launcher.install.as_deref(),
@@ -1312,7 +1252,6 @@ impl Launcher {
                 hooks,
                 project,
                 mcp_names: resolved.mcp.keys().cloned().collect(),
-                display: launcher.display,
                 policy: refresh,
                 _claim: Arc::new(RunClaim(claim)),
             })
@@ -1874,7 +1813,6 @@ impl Launcher {
             &extra,
             &process_env,
             RunSettings {
-                display: Display::Direct,
                 observations: None,
                 resources: self.resources.as_deref(),
                 install: self.install.as_deref(),
@@ -2862,27 +2800,7 @@ mod tests {
     }
 
     #[test]
-    fn the_flag_then_the_profile_then_the_operator_decide_the_banner() {
-        use Display::{Banner, Direct};
-        for (flag, profile, user, expected) in [
-            (None, None, None, Banner),
-            (None, None, Some(false), Direct),
-            (None, Some(true), Some(false), Banner),
-            (None, Some(false), Some(true), Direct),
-            (Some(true), Some(false), Some(false), Banner),
-            (Some(false), Some(true), Some(true), Direct),
-        ] {
-            assert_eq!(
-                display(true, flag, profile, user),
-                expected,
-                "{flag:?} {profile:?} {user:?}"
-            );
-            assert_eq!(display(false, flag, profile, user), Direct);
-        }
-    }
-
-    #[test]
-    fn banner_configuration_advertises_its_terminal_without_changing_policy() {
+    fn a_run_keeps_the_terminal_variables_the_profile_sets() {
         let root = tempfile::tempdir().unwrap();
         let home = root.path().canonicalize().unwrap().join("home");
         let workspace = home.join("project");
@@ -2916,43 +2834,35 @@ mod tests {
             crate::VERSION,
         )
         .unwrap();
-        let make = |display| {
-            compile_run(
-                Loaded {
-                    profile: &profile,
-                    name: "test",
-                    policy: None,
-                    trusted: &[],
-                    by_path: false,
-                },
-                &host,
-                &workspace,
-                &instance,
-                &[],
-                &|_| None,
-                RunSettings {
-                    display,
-                    observations: None,
-                    resources: None,
-                    install: None,
-                },
-            )
-            .unwrap()
-            .compiled
-        };
-        let direct = make(Display::Direct);
-        let banner = make(Display::Banner);
-        let mut direct_config: toml::Value = toml::from_str(&direct.box_toml).unwrap();
-        let banner_config: toml::Value = toml::from_str(&banner.box_toml).unwrap();
-        for (key, direct, banner) in [
-            ("TERM", "xterm-ghostty", "xterm-256color"),
-            ("COLORTERM", "host-color", "truecolor"),
+        let compiled = compile_run(
+            Loaded {
+                profile: &profile,
+                name: "test",
+                policy: None,
+                trusted: &[],
+                by_path: false,
+            },
+            &host,
+            &workspace,
+            &instance,
+            &[],
+            &|_| None,
+            RunSettings {
+                observations: None,
+                resources: None,
+                install: None,
+            },
+        )
+        .unwrap()
+        .compiled;
+        let config: toml::Value = toml::from_str(&compiled.box_toml).unwrap();
+        for (key, value) in [
+            ("TERM", "xterm-ghostty"),
+            ("COLORTERM", "host-color"),
+            ("KEEP", "profile-value"),
         ] {
-            assert_eq!(direct_config["agent"]["env"][key].as_str(), Some(direct));
-            direct_config["agent"]["env"][key] = banner.into();
+            assert_eq!(config["agent"]["env"][key].as_str(), Some(value), "{key}");
         }
-        assert_eq!(direct_config, banner_config);
-        assert_eq!(direct.policy, banner.policy);
     }
 
     /// A preview with one distinct row in each list, and `box_toml` as its `box.toml`.

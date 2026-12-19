@@ -46,7 +46,7 @@ Paths below are relative to `docs/cli/` unless stated otherwise.
 | Commands, flags, `BOX_*`, exit status | `cli.md` |
 | Installation and installer variables | `install.md` |
 | Files under `~/.strands/box` | `files.md` |
-| `config.toml` and banner precedence | `config.md` |
+| `config.toml` | `config.md` |
 | Starter and policy-starter keys | `starters-reference.md` |
 | Policy assembly and generated rule IDs | `policies-reference.md` |
 | Tasks and concepts | The matching `profiles.md`, `packs.md`, `plugins.md`, `starters.md`, `policies.md`, or `how-box-works.md` |

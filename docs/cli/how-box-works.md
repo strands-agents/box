@@ -35,14 +35,14 @@ grants. So a file rule in your policy decides the shell's own commands, and not 
 programs or the agent's file tools open
 ([Where file rules apply](file-rules.md)).
 A sandbox refusal fails with an error such as `operation not permitted`.
-It isn't a policy decision, so the activity banner and the run history don't show it.
+It isn't a policy decision, so the activity view and the run history don't show it.
 
 The policy check runs outside the model, so nothing the agent reads or decides can change the
 answer, and the agent can't change its own policy. When a rule denies something, Box gives the
 agent the rule's reason, so it can stop or ask you instead of retrying.
 
-While the agent runs, the [activity banner](cli.md#the-activity-banner) below it shows what the box
-allows and denies. Afterward, [`box runs history`](cli.md#box-runs-history) lists every decision.
+While the agent runs, **Ctrl+]** opens the [activity view](cli.md#the-activity-view), which shows
+what the box allows and denies. Afterward, [`box runs history`](cli.md#box-runs-history) lists every decision.
 
 ## Profiles
 
@@ -93,7 +93,7 @@ written in [Dogwood](https://github.com/dogwood-policy/dogwood). You don't have 
 hand: [`box help agent`](cli.md#box-help-agent) gives a coding agent outside the box a guide that it
 follows to write them for you.
 
-An edit to a rule can take effect while the agent keeps running: the banner shows that an update is
+An edit to a rule can take effect while the agent keeps running: the activity view shows that an update is
 ready, and one keypress applies it.
 
 ## Credentials

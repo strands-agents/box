@@ -81,10 +81,10 @@ pub(crate) const MCP_REFRESH_NOTE: &str =
   tool or inputs no longer match, or the retry fails, stop and report the server and error.";
 
 /// What each agent pack tells its agent about when a change takes effect.
-pub(crate) const RESTART_NOTE: &str = "With the box banner on, a change to a policy
-file takes effect in this session: the banner says UPDATE READY, and the user presses Ctrl+Alt+R.
-Without the banner, and for a change to the profile's startup settings (its packs, tools, folders,
-or egress routes), the user starts a new run.
+pub(crate) const RESTART_NOTE: &str = "A change to a policy file takes
+effect in this session: the user presses Ctrl+] to open the box's activity view, which says UPDATE
+READY, and then presses Ctrl+Alt+R. A change to the profile's startup settings (its packs, tools,
+folders, or egress routes) needs a new run.
 ";
 
 /// Assert that `path` is `<storage>/tool/<tool>/<dir>` in the profile's storage, which names no
