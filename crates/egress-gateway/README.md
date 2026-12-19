@@ -287,6 +287,8 @@ body; a chunked body over it is refused. Catalog pages retain the existing captu
 The request outcome is recorded when the upstream response completes, fails, or reaches its deadline.
 After a workload disconnect or a response refusal, the connection discards the remaining upstream
 body under the same deadline and connection limit before recording the request outcome.
+`shutdown()` interrupts the upstream socket once the response head has arrived, so a body that never
+ends fails at once; a request still awaiting its head keeps the deadline.
 A received status is retained even if the body fails. HTTP MCP calls use this same timing; their
 recorded outcome does not prove tool success. A framing error or unsupported trailer closes the
 response, which may already have delivered a processed prefix.

@@ -294,7 +294,10 @@ One absolute upstream deadline covers request transmission and response receipt,
 300 seconds. Chunks do not reset it. A later timeout or framing error closes the unfinished response,
 so the workload can receive a processed prefix followed by an error. Box records the request outcome
 when the upstream response completes, fails, or is abandoned, and records delivery completion
-separately.
+separately. Gateway shutdown closes the upstream connection of an exchange whose response head has
+arrived, so a body that never ends, such as an event stream, fails at shutdown instead of at the
+deadline. An exchange still waiting for its head keeps its connection until the head or the
+deadline, because a later policy rule can read the status that the head brings.
 
 ### Re-routing to a backend
 

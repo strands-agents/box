@@ -98,7 +98,8 @@ fn make_upstream<'a>(
     } else {
         None
     };
-    Ok(Upstream::new(socket, server_name, state, completion))
+    Upstream::new(socket, server_name, state, completion)
+        .map_err(|e| ProxyError::Io(format!("upstream socket: {e}")))
 }
 
 /// The `Host` authority a re-routed request presents to the backend: `host`, or `host:port` when the

@@ -93,7 +93,8 @@ impl MitmHandle {
         vars
     }
 
-    /// Stop admission, interrupt client sockets, and wake the listener; `Drop` joins its workers.
+    /// Stop admission, interrupt client sockets and each upstream that has replied, and wake the
+    /// listener; `Drop` joins its workers.
     pub fn shutdown(&self) {
         if !self.connections.shutdown() {
             return; // already shutting down

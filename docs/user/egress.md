@@ -710,10 +710,11 @@ The later telemetry drain has a separate ten-second timeout and runs after Box r
 the signal handlers saved before these stages.
 
 Without forced termination, Box waits for active upstream exchanges and other work that
-produces policy records to finish before its final history flush. An unfinished response can keep cleanup waiting until the remaining part
-of the 300-second exchange deadline expires. That deadline limits the upstream exchange,
-not the whole shutdown: policy callbacks, history writes, and other shutdown work have no
-shared completion deadline.
+produces policy records to finish before its final history flush. Box ends a response that is
+still arriving, such as an event stream the agent left open, and records its outcome. A request
+that has no response yet can keep cleanup waiting until the remaining part of the 300-second
+exchange deadline expires. That deadline limits the upstream exchange, not the whole shutdown:
+policy callbacks, history writes, and other shutdown work have no shared completion deadline.
 
 ## See also
 
