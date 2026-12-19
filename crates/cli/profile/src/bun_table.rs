@@ -265,7 +265,9 @@ fn records(program: &[u8], graph: Range<usize>) -> Result<Vec<Record<'_>>, Strin
         ));
     }
     table
-        .chunks_exact(RECORD)
+        .as_chunks::<RECORD>()
+        .0
+        .iter()
         .enumerate()
         .map(|(index, record)| {
             let outside = || format!("record {index} points outside the graph");
