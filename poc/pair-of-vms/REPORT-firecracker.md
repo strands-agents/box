@@ -99,10 +99,10 @@ took 11 µs.
 
 | | |
 |---|---|
-| Firecracker | ferdingler/firecracker `box` at `541c43a17` ("fs: add a vhost-user-fs (virtio-fs) device"): the fork's `8dd225d31` plus the device. The musl release build, from `tools/devtool build --release`, runs with its default seccomp filter, and without `--no-seccomp`. `FC=<gnu build> FC_ARGS=--no-seccomp` runs the gnu build |
+| Firecracker | ferdingler/firecracker `box` at `6ad82e3c5` ("fs: add a vhost-user-fs (virtio-fs) device"): the fork's `8dd225d31` plus the device. The tables below were first measured on an earlier build of the device, `541c43a17`; [the rerun](#rerun-on-6ad82e3c5) repeats them on `6ad82e3c5`. The musl release build, from `tools/devtool build --release`, runs with its default seccomp filter, and without `--no-seccomp`. `FC=<gnu build> FC_ARGS=--no-seccomp` runs the gnu build |
 | The device | `PUT /fs/{fs_id}` or the `fs-devices` config key, as before. Before boot, it refuses a backend that does not offer `VIRTIO_F_VERSION_1` or the vhost-user `CONFIG` and `MQ` protocol features, or whose 40-byte config has a bad tag or 0 or more than 8 request queues. The whole check is bounded at 5 s. It offers the guest only `VERSION_1`: no notification queue and no DAX window. After boot, a lost backend is logged, counted in `backend_lost`, and sets `DEVICE_NEEDS_RESET`. Snapshots, in-place reset and hotplug are refused |
 | `vufs-relay` | Unchanged. It already offered what the device requires: `VERSION_1`, `CONFIG` and `MQ`, and the 40-byte config, with the tag `boxfs` and 1 request queue |
-| Box | This branch after merging `main` at `664b64b6`, built on the host with its trampoline and socket-alias helpers. `fc-images.sh` installs them in the trusted image (`BOX_BUILD`). The trampoline must match the Box build: an older one refuses a newer Box's flags, and the workload never starts |
+| Box | This branch after merging `main` (at `664b64b6`, then `cd6c1c6e` for the rerun), built on the host with its trampoline and socket-alias helpers. `fc-images.sh` installs them in the trusted image (`BOX_BUILD`). The trampoline must match the Box build: an older one refuses a newer Box's flags, and the workload never starts |
 | Scripts | `fc-pair-run.sh` and `fc-dead-run.sh` take `PAIR_DIR`, `HANDOFF` and `FC_IMAGES`, so runs on a shared host do not share sockets or images. The trusted VM's `policy-init.sh` now reads the gateway port from a proxy URL that carries the run's caller credentials, which `main` added |
 
 ### Results on the fork's device
@@ -135,6 +135,33 @@ boxfs round trips are 2–10% slower than on the prototype device. That differen
 seccomp filter or the musl build. The gnu build without seccomp, run right after, was no faster:
 874–1,382 µs at TTL 1 s. Two other test suites were building on the host during these runs,
 and Box itself changed with the merge of `main`. Neither was isolated.
+
+### Rerun on `6ad82e3c5`
+
+`6ad82e3c5` is the same device plus fixes for gaps its specification named. The connect now counts
+against the 5 s configuration bound. Configuration raises the backend socket's send buffer to at
+least 128 KiB, and refuses the device if `net.core.wmem_max` will not allow it; the host allows
+4 MiB. A device activates at most once, and Nitro enclave VMs refuse fs devices. Box was rebuilt
+after merging `main` at `cd6c1c6e`. The relay and scripts are unchanged.
+
+Nothing regressed:
+
+| Check | `6ad82e3c5` |
+|---|---|
+| `boxfs.sh` (TTL 1 s, planted secrets) | Every line matches, in 5 of 5 runs |
+| `coherence.sh` (TTL 1 s) | Same as before: only the directory rename is stale, and right after 1.2 s |
+| `boxfs-hostile.py` | 40/40; 3,000 random frames ended 0 sessions |
+| No relay listening at boot | Refused before boot: "Failed to connect to UDS" |
+| `reset-mark`, snapshot create, `PUT /fs/x` after boot | All refused, as before. `reset-mark` now names the first fs device it meets, `contract` |
+| Relay killed mid-run | The same hang. Firecracker logs the lost backend within 1 s; the guest's `timeout 15 cat` had not returned at the 120 s limit |
+| Repeated runs | 16 of 16 clean: 5 `boxfs.sh` and 11 `fc-lat.sh` runs, with no EIO and no short reply |
+
+| Latency, musl build with seccomp | `[ -e ]` (stat) | open, read, close | 64 MiB write / read |
+|---|---|---|---|
+| boxfs, TTL 1 s (8 runs) | 12–13 µs | 817–865 µs | 339–360 MB/s / 895 MB/s–1.0 GB/s |
+| boxfs, TTL 0 (3 runs) | 1,375–1,395 µs | 2,736–2,774 µs | 342–349 MB/s / 845–909 MB/s |
+
+These are within the `541c43a17` ranges.
 
 ## Findings
 
@@ -193,7 +220,7 @@ scripts, `agent-vm/` scripts and `policy-vm/` files to `~`, and `vufs-relay/` to
 ```sh
 # Firecracker with the device: the musl build has the default seccomp filter.
 git clone -b box https://github.com/ferdingler/firecracker ~/fc-box
-cd ~/fc-box && tools/devtool -y build --release
+cd ~/fc-box && git checkout 6ad82e3c5 && tools/devtool -y build --release
 
 # Guest kernel.
 cd ~/linux-6.1.195 && cp ~/fc-box/resources/guest_configs/microvm-kernel-ci-aarch64-6.1.config .config
