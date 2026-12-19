@@ -1289,9 +1289,49 @@ mod tests {
         let mut shared = state(AddressPolicy::permit_all());
         shared.config.mcp_servers = vec![("mcp.example.com".to_string(), "tools".to_string())];
         for host in ["mcp.example.com", "MCP.Example.com", "mcp.example.com."] {
-            assert_eq!(shared.mcp_server_for(host), Some("tools"), "{host:?}");
+            for path in ["/", "/mcp", "/anything/else"] {
+                assert_eq!(
+                    shared.mcp_server_for(host, path),
+                    Some("tools"),
+                    "{host:?} {path:?}"
+                );
+            }
         }
-        assert_eq!(shared.mcp_server_for("example.com"), None);
+        assert_eq!(shared.mcp_server_for("example.com", "/mcp"), None);
+    }
+
+    /// Two servers on one host are told apart by path prefix on a segment boundary, and a path that
+    /// neither claims is no MCP request.
+    #[test]
+    fn a_remote_mcp_server_with_a_path_claims_only_its_path() {
+        let mut shared = state(AddressPolicy::permit_all());
+        shared.config.mcp_servers = vec![
+            ("mcp.example.com/foo".to_string(), "foo".to_string()),
+            ("MCP.example.com/bar/".to_string(), "bar".to_string()),
+        ];
+        for (path, server) in [
+            ("/foo", Some("foo")),
+            ("/foo/", Some("foo")),
+            ("/foo/mcp", Some("foo")),
+            ("/foobar", None),
+            ("/fo", None),
+            ("/bar/", Some("bar")),
+            ("/bar/mcp", Some("bar")),
+            ("/bar", None),
+            ("/", None),
+            ("/baz/foo", None),
+        ] {
+            assert_eq!(
+                shared.mcp_server_for("mcp.example.com", path),
+                server,
+                "{path:?}"
+            );
+        }
+        assert_eq!(
+            shared.mcp_server_for("mcp.example.com.", "/foo"),
+            Some("foo")
+        );
+        assert_eq!(shared.mcp_server_for("other.example.com", "/foo"), None);
     }
 
     /// A destination with no backend returns no backend leg, so the upstream leg stays on the

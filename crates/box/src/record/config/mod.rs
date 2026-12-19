@@ -55,7 +55,7 @@ use crate::run::contain::boundary::RuntimeReach;
 #[cfg(test)]
 use self::egress::routes_for;
 use self::egress::{
-    BackendTarget, EgressEntry, EgressRoute, Protocol, host_of, routes_for_and_remote,
+    BackendTarget, EgressEntry, EgressRoute, Protocol, host_of, mcp_path_of, routes_for_and_remote,
     validate_egress, validate_egress_and_remote, validate_host_loopback_secrets,
 };
 #[cfg(test)]
@@ -1524,17 +1524,18 @@ impl Record {
         Ok(dials)
     }
 
-    /// The remote MCP servers this box declares, as `(host, name)` pairs — one per destination of
-    /// each `[mcp.<name>] type = "http"` entry. The gateway matches a connecting host against these
-    /// to decide whether to parse the frame and raise `mcp:call`; the name is the table key.
+    /// The remote MCP servers this box declares, as `(host and path prefix, name)` pairs — one per
+    /// destination of each `[mcp.<name>] type = "http"` entry. The gateway matches a request's host
+    /// and path against these to decide whether to parse the frame and raise `mcp:call`; the name is
+    /// the table key.
     pub(crate) fn mcp_servers(&self) -> Vec<(String, String)> {
         self.remote_mcp
             .iter()
             .flat_map(|(name, entry)| {
-                entry
-                    .destinations
-                    .iter()
-                    .map(move |destination| (host_of(destination).to_string(), name.clone()))
+                entry.destinations.iter().map(move |destination| {
+                    let route = format!("{}{}", host_of(destination), mcp_path_of(destination));
+                    (route, name.clone())
+                })
             })
             .collect()
     }
@@ -5267,8 +5268,8 @@ command = ["mcp-server-fetch"]
         assert_eq!(remote.protocol, Protocol::Mcp);
     }
 
-    /// `[egress.*]` and a remote `[mcp.*]` pointing at the SAME host are refused: the gateway routes a
-    /// remote MCP server by host alone, so a host that names one may name nothing else.
+    /// `[egress.*]` and a remote `[mcp.*]` pointing at the SAME host are refused: a host that names a
+    /// remote MCP server may name nothing else.
     #[test]
     fn c1_egress_and_mcp_on_the_same_host_are_refused() {
         let error = record_from_config(
@@ -5285,8 +5286,7 @@ command = ["mcp-server-fetch"]
     /// A SHARED NAME across `[egress.foo]` and `[mcp.foo]` on the SAME host must still be refused:
     /// the host-collision guard keys on `(origin, name)`, not `name`, so two distinct entries that
     /// happen to share a name do not look like one entry that named its own host twice. Distinct
-    /// PATHS do not save it — `mcp_server_for` routes by host alone, so the plain-HTTP path would be
-    /// misclassified as this server's `mcp:call`.
+    /// PATHS do not save it: a host that names a remote MCP server may name no plain-HTTP entry.
     #[test]
     fn c1_egress_and_mcp_same_name_same_host_distinct_paths_are_refused() {
         let error = record_from_config(
@@ -5313,6 +5313,43 @@ command = ["mcp-server-fetch"]
             error.to_string().contains("name nothing else"),
             "the refusal must name the host-collision rule: {error}"
         );
+    }
+
+    /// Two `[mcp.*]` tables on one host with disjoint paths are two servers: each destination
+    /// reaches the gateway with its path, under its own table's name.
+    #[test]
+    fn two_remote_mcp_tables_on_one_host_with_disjoint_paths_load_as_two_servers() {
+        let record = record_from_config(
+            "[mcp.foo]\ntype = \"http\"\ndestinations = [\"myserver.com/foo\"]\n\
+             [mcp.bar]\ntype = \"http\"\ndestinations = [\"myserver.com:8443/bar\"]\n",
+        )
+        .expect("two servers on disjoint paths of one host load");
+        let mut servers = record.mcp_servers();
+        servers.sort();
+        assert_eq!(
+            servers,
+            vec![
+                ("myserver.com/bar".to_string(), "bar".to_string()),
+                ("myserver.com/foo".to_string(), "foo".to_string()),
+            ]
+        );
+
+        // A host-only destination keeps reaching the gateway as the host alone.
+        let record = record_from_config(
+            "[mcp.one]\ntype = \"http\"\ndestinations = [\"one.example.com\"]\n",
+        )
+        .expect("a host-only server loads");
+        assert_eq!(
+            record.mcp_servers(),
+            vec![("one.example.com".to_string(), "one".to_string())]
+        );
+
+        let error = record_from_config(
+            "[mcp.foo]\ntype = \"http\"\ndestinations = [\"myserver.com\"]\n\
+             [mcp.bar]\ntype = \"http\"\ndestinations = [\"myserver.com/bar\"]\n",
+        )
+        .expect_err("a host-only server overlaps every path of its host");
+        assert!(error.to_string().contains("overlapping paths"), "{error}");
     }
 
     /// Regression guard for the egress/remote-MCP field split. A remote MCP server declared ONLY in

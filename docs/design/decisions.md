@@ -649,12 +649,16 @@ stated.
 `run` starts no MCP process for discovery. A declared MCP open starts its live child at that moment,
 and the MCP client initializes the child through the broker. Box then reads the replies to the MCP
 client's own `tools/list`, through the broker for a stdio server and through the gateway for an http
-server, into one tool catalog per server. Box sends no `tools/list` of its own. A list is captured
+server, into one tool catalog per stdio server and one per address and MCP session of an http
+server. Box sends no `tools/list` of its own. A list is captured
 only when its first request names no cursor and each later request names the cursor that the
 previous page returned on the same connection. Box holds the reply to the last page until it stages
 the schema. The client therefore cannot see a tool before Box enforces its rules. A list that does
 not change the catalog commits nothing. A list that changes it replaces it, and a refused list keeps
-a stdio server's accepted catalog. A tool whose schema doesn't generate, or doesn't compose with the
+a stdio server's accepted catalog. The catalogs of one http server must declare each shared tool
+alike, because the policy gives each tool action one signature. A committed list that declares a
+tool another way therefore drops the server's other catalogs that disagree with it, and their
+sources must list again. Two servers that declare one tool differently need two tables. A tool whose schema doesn't generate, or doesn't compose with the
 Box schema, on its own is left out of the catalog with a warning, so its calls are refused and the
 server's other tools stay usable. Refusing the whole server was rejected, because one tool that the
 operator can't change cost every tool on it. We replaced discovery that made Box page the server
@@ -1185,7 +1189,9 @@ entity types. Tool arguments stay typed under `context.input`. Staging refuses a
 declarations reach outside its own namespace, and refuses any fragment that claims `Box`, which is
 reserved for the built-in schema. Two different server names can normalize to the same namespace, so
 loading `box.toml`, generation, and composition refuse the collision. The authored server name and
-its namespace can differ in punctuation.
+its namespace can differ in punctuation. Every address and session of an http server shares its
+namespace, so each tool action has one signature. Two `[mcp.<name>]` tables on one host, told apart
+by disjoint path prefixes, are two servers with two namespaces.
 
 <a id="generated-argument-types-are-lowered-so-a-rule-compares-plain-values"></a>
 ### Generated argument types are lowered, so a rule compares plain values
@@ -2487,8 +2493,9 @@ adds no allow authority.
 The gateway captures the catalog from the workload's own `tools/list` response, and the box's tool
 catalogs stage the per-tool schema in memory, as they do for a stdio server. Nothing is written to
 disk, and the runtime never reads the offline `policy generate-schema` output, which stays an
-authoring aid. Pages accumulate per `Mcp-Session-Id`, and a request that carries no session id
-continues only the cursor chain it names. A catalog parse failure is terminal. A broken remote
+authoring aid. Pages accumulate per address and `Mcp-Session-Id`, and a request that carries no
+session id continues only the cursor chain it names. The staged schema covers every tool the
+server's retained catalogs list, and those catalogs agree on each tool's declaration. A catalog parse failure is terminal. A broken remote
 server therefore produces an error instead of hanging the box.
 
 <a id="a-pending-authority-bootstraps-a-handshake-and-never-an-act"></a>

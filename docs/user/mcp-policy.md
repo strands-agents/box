@@ -15,9 +15,14 @@ writes its rules in `policy.dw`.
 ### Scope of remote-server rules
 
 For an `http` server, Box applies MCP rules when the request's host matches an explicit hostname
-or IP address in that server's `destinations` list in `box.toml`. Box does not discover other hostnames or IP
+or IP address in that server's `destinations` list in `box.toml`, and its path falls under that
+entry's path prefix when the entry has one. Box does not discover other hostnames or IP
 addresses for the same application. A request to an unmatched destination is subject to
 `net:connect` and `http:request`, without that server's `mcp:call` or per-tool rules.
+
+A path prefix narrows the match. With `destinations = ["mcp.example.com/foo"]`, a request to
+`mcp.example.com/other` gets no MCP rules. If the server answers MCP there too, and HTTP policy
+permits that path, a forbidden tool can run through it.
 
 For example, declaring `localhost` does not make a request to `127.0.0.1` use the same MCP
 rules. If both addresses reach your server and network and HTTP policy allow both, a tool
@@ -27,6 +32,7 @@ To require the server's tool restrictions on every permitted route to that appli
 
 - List each intended hostname or IP address explicitly in the same server's `destinations`.
 - Restrict network and HTTP access to those destinations and the ports and paths the task needs.
+  When a destination names a path prefix, permit `http:request` to that host only under the prefix.
   Check other permits too; adding a narrow permit does not remove access from a broader one.
 - Check whether any other allowed destination can reach that application. Restrict that route
   if you cannot apply the required MCP rules to it.
@@ -132,8 +138,8 @@ proxy URL from the server: see
 [clients that ignore the proxy credentials](egress.md#clients-that-ignore-the-proxy-credentials).
 
 For an `http` server, use a URL whose hostname or IP address appears in that server's `destinations`
-in `box.toml`. An unmatched host does not select that server's MCP rules, even if it reaches the
-same application. The URL must also satisfy network and HTTP policy.
+in `box.toml`, and whose path falls under that entry's path prefix when it has one. An unmatched
+host or path does not select that server's MCP rules, even if it reaches the same application. The URL must also satisfy network and HTTP policy.
 
 ## Step 3. Find the tool and argument names
 

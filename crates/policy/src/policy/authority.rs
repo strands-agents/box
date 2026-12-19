@@ -1637,10 +1637,20 @@ permit(principal, action == Box::Action::"mcp:call", resource) when { context.in
         fragment: &Arc<str>,
         arguments: &serde_json::Value,
     ) -> Decision {
+        refine_on(authority, "alpha", "read", fragment, arguments)
+    }
+
+    fn refine_on(
+        authority: &Authority,
+        server: &str,
+        tool: &str,
+        fragment: &Arc<str>,
+        arguments: &serde_json::Value,
+    ) -> Decision {
         let request = Request::McpCall {
-            server: "alpha",
+            server,
             method: "tools/call",
-            tool: Some("read"),
+            tool: Some(tool),
             prompt: None,
             uri: None,
             arguments: Some(arguments),
@@ -1650,11 +1660,33 @@ permit(principal, action == Box::Action::"mcp:call", resource) when { context.in
                 &governed(),
                 &Principal::agent(),
                 &request,
-                &crate::schema::ActionIdentity::mcp_tool("alpha", "read"),
-                "alpha",
+                &crate::schema::ActionIdentity::mcp_tool(server, tool),
+                server,
                 fragment,
             )
             .0
+    }
+
+    /// The schema of `server` listing each `(tool, field)`, where `field` is a required string.
+    fn generated_tools(server: &str, tools: &[(&str, &str)]) -> String {
+        let tools: Vec<serde_json::Value> = tools
+            .iter()
+            .map(|(tool, field)| {
+                serde_json::json!({
+                    "name": tool,
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {*field: {"type": "string"}},
+                        "required": [field]
+                    }
+                })
+            })
+            .collect();
+        crate::generate_mcp_schema(
+            server,
+            &serde_json::json!({"result": {"tools": tools}}).to_string(),
+        )
+        .expect("the MCP schema generates")
     }
 
     fn accept_schema(authority: &Authority, server: &str, fragment: &str) {
@@ -1667,31 +1699,41 @@ permit(principal, action == Box::Action::"mcp:call", resource) when { context.in
     }
 
     #[test]
-    fn a_tool_call_selects_its_own_source_schema() {
+    fn a_tool_call_is_typed_by_its_own_servers_schema() {
+        // Two remote servers on one host, split by path, each declare `read` their own way.
         let history = tempfile::tempdir().expect("history directory");
         let authority = Authority::open_staged(
             &Operator::unanchored(),
-            staged_source(),
+            source(
+                r#"permit(principal, action == alpha::Action::"read", resource);
+permit(principal, action == beta::Action::"read", resource);
+permit(principal, action == Box::Action::"mcp:call", resource);"#,
+            ),
             &history.path().join("history.redb"),
         )
         .expect("the staged authority opens");
-        let first: Arc<str> = generated("alpha", "read", "value").into();
-        let second: Arc<str> = generated("alpha", "read", "label").into();
-        accept_schema(&authority, "alpha", &first);
-        accept_schema(&authority, "alpha", &second);
-        let first_arguments = serde_json::json!({"value": "first"});
-        let second_arguments = serde_json::json!({"label": "second"});
+        let alpha: Arc<str> = generated("alpha", "read", "value").into();
+        let beta: Arc<str> = generated("beta", "read", "label").into();
+        accept_schema(&authority, "alpha", &alpha);
+        accept_schema(&authority, "beta", &beta);
+        let alpha_arguments = serde_json::json!({"value": "first"});
+        let beta_arguments = serde_json::json!({"label": "second"});
 
-        assert!(refine_with_schema(&authority, &first, &first_arguments).is_allow());
-        assert!(refine_with_schema(&authority, &second, &second_arguments).is_allow());
-        assert!(matches!(
-            refine_with_schema(&authority, &first, &second_arguments),
-            Decision::Deny {
-                reason: DenyReason::InternalFault,
-                ..
-            }
-        ));
-        assert!(refine_with_schema(&authority, &first, &first_arguments).is_allow());
+        assert!(refine_on(&authority, "alpha", "read", &alpha, &alpha_arguments).is_allow());
+        assert!(refine_on(&authority, "beta", "read", &beta, &beta_arguments).is_allow());
+        for (server, fragment, arguments) in [
+            ("alpha", &alpha, &beta_arguments),
+            ("beta", &beta, &alpha_arguments),
+        ] {
+            assert!(matches!(
+                refine_on(&authority, server, "read", fragment, arguments),
+                Decision::Deny {
+                    reason: DenyReason::InternalFault,
+                    ..
+                }
+            ));
+        }
+        assert!(refine_on(&authority, "alpha", "read", &alpha, &alpha_arguments).is_allow());
     }
 
     #[test]
@@ -1732,6 +1774,7 @@ permit(principal, action == Box::Action::"mcp:call", resource) when { context.in
 
     #[test]
     fn cached_source_views_are_revalidated_after_policy_reload() {
+        // Two sources of one server that agree on `read`; only the current one lists `write`.
         let history = tempfile::tempdir().expect("history directory");
         let authority = Authority::open_staged(
             &Operator::unanchored(),
@@ -1739,30 +1782,37 @@ permit(principal, action == Box::Action::"mcp:call", resource) when { context.in
             &history.path().join("history.redb"),
         )
         .expect("the staged authority opens");
-        let label: Arc<str> = generated("alpha", "read", "label").into();
-        let value: Arc<str> = generated("alpha", "read", "value").into();
-        accept_schema(&authority, "alpha", &label);
-        accept_schema(&authority, "alpha", &value);
+        let older: Arc<str> = generated("alpha", "read", "value").into();
+        let current: Arc<str> =
+            generated_tools("alpha", &[("read", "value"), ("write", "label")]).into();
+        accept_schema(&authority, "alpha", &older);
+        accept_schema(&authority, "alpha", &current);
         assert!(
-            refine_with_schema(&authority, &label, &serde_json::json!({"label": "blocked"}))
+            refine_with_schema(&authority, &older, &serde_json::json!({"value": "blocked"}))
                 .is_allow()
         );
         assert!(
-            refine_with_schema(&authority, &value, &serde_json::json!({"value": "blocked"}))
-                .is_allow()
+            refine_with_schema(
+                &authority,
+                &current,
+                &serde_json::json!({"value": "blocked"})
+            )
+            .is_allow()
         );
 
         let mut policies = staged_source();
         policies.extend(source(
             r#"forbid(principal, action == alpha::Action::"read", resource)
-when { context.input.value == "blocked" };"#,
+when { context.input.value == "blocked" };
+forbid(principal, action == alpha::Action::"write", resource)
+when { context.input.label == "blocked" };"#,
         ));
         authority
             .reload(&policies)
-            .expect("the typed forbid reloads");
+            .expect("the typed forbids reload");
         assert!(
             matches!(
-                refine_with_schema(&authority, &label, &serde_json::json!({"label": "blocked"})),
+                refine_with_schema(&authority, &older, &serde_json::json!({"value": "allowed"})),
                 Decision::Deny {
                     reason: DenyReason::InternalFault,
                     ..
@@ -1772,7 +1822,11 @@ when { context.input.value == "blocked" };"#,
         );
         assert!(
             matches!(
-                refine_with_schema(&authority, &value, &serde_json::json!({"value": "blocked"})),
+                refine_with_schema(
+                    &authority,
+                    &current,
+                    &serde_json::json!({"value": "blocked"})
+                ),
                 Decision::Deny {
                     reason: DenyReason::Forbidden,
                     ..
@@ -1781,8 +1835,12 @@ when { context.input.value == "blocked" };"#,
             "the reloaded forbid must use the selected source's arguments"
         );
         assert!(
-            refine_with_schema(&authority, &value, &serde_json::json!({"value": "allowed"}))
-                .is_allow()
+            refine_with_schema(
+                &authority,
+                &current,
+                &serde_json::json!({"value": "allowed"})
+            )
+            .is_allow()
         );
     }
 
@@ -1821,19 +1879,31 @@ when temporal { formerly within 1h ( alpha::Action::"read"::request{ input.value
 
     #[test]
     fn cached_source_views_follow_the_ready_subset_when_another_server_stages() {
+        // Two sources of `alpha` that agree on `read`; only the current one lists `write`, which
+        // beta's pending temporal rule reads.
         let history = tempfile::tempdir().expect("history directory");
         let authority = Authority::open_staged(
             &Operator::unanchored(),
-            source_with_pending_beta(),
+            source(
+                r#"
+permit(principal, action == Box::Action::"mcp:call", resource)
+when { context.input.server == "alpha" || context.input.server == "beta" };
+permit(principal, action == alpha::Action::"read", resource);
+permit(principal, action == beta::Action::"read", resource);
+forbid(principal, action == beta::Action::"read", resource)
+when temporal { formerly within 1h ( alpha::Action::"write"::request{ input.label: "past" } ) };
+"#,
+            ),
             &history.path().join("history.redb"),
         )
         .expect("the staged authority opens");
-        let label: Arc<str> = generated("alpha", "read", "label").into();
-        let value: Arc<str> = generated("alpha", "read", "value").into();
-        accept_schema(&authority, "alpha", &label);
-        accept_schema(&authority, "alpha", &value);
+        let older: Arc<str> = generated("alpha", "read", "value").into();
+        let current: Arc<str> =
+            generated_tools("alpha", &[("read", "value"), ("write", "label")]).into();
+        accept_schema(&authority, "alpha", &older);
+        accept_schema(&authority, "alpha", &current);
         assert!(
-            refine_with_schema(&authority, &label, &serde_json::json!({"label": "ready"}))
+            refine_with_schema(&authority, &older, &serde_json::json!({"value": "ready"}))
                 .is_allow(),
             "a source must validate against the served subset while beta is pending"
         );
@@ -1848,7 +1918,7 @@ when temporal { formerly within 1h ( alpha::Action::"read"::request{ input.value
         accept_schema(&authority, "beta", &generated("beta", "read", "value"));
         assert!(
             matches!(
-                refine_with_schema(&authority, &label, &serde_json::json!({"label": "ready"})),
+                refine_with_schema(&authority, &older, &serde_json::json!({"value": "ready"})),
                 Decision::Deny {
                     reason: DenyReason::InternalFault,
                     ..
@@ -1857,8 +1927,14 @@ when temporal { formerly within 1h ( alpha::Action::"read"::request{ input.value
             "the newly installed temporal rule must invalidate the older source view"
         );
         assert!(
-            refine_with_schema(&authority, &value, &serde_json::json!({"value": "past"}))
-                .is_allow()
+            refine_on(
+                &authority,
+                "alpha",
+                "write",
+                &current,
+                &serde_json::json!({"label": "past"})
+            )
+            .is_allow()
         );
         assert!(
             matches!(

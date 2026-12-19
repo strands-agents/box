@@ -2983,3 +2983,67 @@ fn a_reply_the_server_holds_open_finishes_once_its_answer_arrives() {
     );
     drop(sender);
 }
+
+/// Two remote MCP servers on one host are told apart by the canonical request path, and a path
+/// that neither claims carries no MCP frame.
+#[test]
+fn remote_mcp_servers_on_one_host_are_identified_by_canonical_path() {
+    struct Servers {
+        effects: RecordingInterceptor,
+        seen: Mutex<Vec<(String, Option<String>)>>,
+    }
+
+    impl EffectInterceptor for Servers {
+        fn intercept(&self, attempt: &EffectAttempt<'_>) -> io::Result<Box<dyn EffectPermit>> {
+            if let EffectAttempt::HttpRequest { path, mcp, .. } = attempt {
+                self.seen.lock().unwrap().push((
+                    (*path).to_string(),
+                    mcp.as_ref().map(|frame| frame.server().to_string()),
+                ));
+            }
+            self.effects.intercept(attempt)
+        }
+    }
+
+    let host = "split-mcp.test";
+    let upstream = TlsUpstream::start(host);
+    let servers = Arc::new(Servers {
+        effects: RecordingInterceptor::allowing(Arc::new(Mutex::new(Vec::new()))),
+        seen: Mutex::new(Vec::new()),
+    });
+    let handle = MitmInterceptor::start(
+        MitmConfig {
+            mcp_servers: vec![
+                (format!("{host}/foo"), "foo".to_string()),
+                (format!("{host}/bar"), "bar".to_string()),
+            ],
+            ..config_for(host, &upstream)
+        },
+        no_injection(),
+        Arc::clone(&servers) as Arc<dyn EffectInterceptor>,
+    )
+    .unwrap();
+    let call = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{}}}"#;
+    let cases = [
+        ("/foo", "/foo", Some("foo")),
+        ("/foo/mcp", "/foo/mcp", Some("foo")),
+        ("/bar/mcp", "/bar/mcp", Some("bar")),
+        ("/foobar/mcp", "/foobar/mcp", None),
+        ("/mcp", "/mcp", None),
+        // The gateway matches the path it judges and forwards, after canonicalization.
+        ("/x/../foo/mcp", "/foo/mcp", Some("foo")),
+        ("/%62ar/mcp", "/bar/mcp", Some("bar")),
+    ];
+    for (sent, _, _) in cases {
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, upstream.port());
+        client.set_read_timeout(Duration::from_secs(3));
+        client.send_request("POST", sent, &[], call);
+        assert_eq!(client.read_status(), 200, "{sent}");
+    }
+    let seen = servers.seen.lock().unwrap().clone();
+    let expected: Vec<(String, Option<String>)> = cases
+        .iter()
+        .map(|(_, path, server)| (path.to_string(), server.map(str::to_string)))
+        .collect();
+    assert_eq!(seen, expected);
+}

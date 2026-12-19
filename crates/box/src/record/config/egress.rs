@@ -314,11 +314,11 @@ fn validate_pairs(
     // Each pattern remembers the entry it came from, so an overlap names both by the name the
     // operator keyed them under rather than quoting two patterns back at them.
     let mut patterns: Vec<(&str, String, DestinationPattern)> = Vec::new();
-    // Which entry owns each host, and its protocol. The gateway matches a remote MCP server by host
-    // alone, so a host that names an MCP server may name nothing else; a collision is refused here
-    // rather than mislabelled there. Keyed by the normalized host so a case- or IP-form-only
-    // difference collides here as it does at run time.
-    let mut hosts: BTreeMap<String, (Origin, &str, Protocol, bool)> = BTreeMap::new();
+    // The entries that name each host, with each one's protocol, backend, and MCP path prefix. A
+    // collision the gateway would misroute is refused here rather than mislabelled there. Keyed by
+    // the normalized host so a case- or IP-form-only difference collides here as it does at run time.
+    #[allow(clippy::type_complexity)]
+    let mut hosts: BTreeMap<String, Vec<(Origin, &str, Protocol, bool, &str)>> = BTreeMap::new();
     // Which entry first placed a placeholder in each variable, with its reference and the phantom
     // prefix it asked for. Every route that names one variable shares one phantom, and one variable
     // holds one secret.
@@ -429,26 +429,41 @@ fn validate_pairs(
             }
         }
         for destination in &entry.destinations {
-            // A host that names an MCP server may name nothing else, because `mcp_server_for` is
-            // port-blind: a second MCP server or a plain-HTTP target on the same host would have its
-            // traffic classified as this server's. Two non-MCP entries on one host are left to the
-            // overlap check below, which is the credential-authority rule.
+            // The gateway identifies a remote MCP server by host and path prefix, on any port, and a
+            // backend re-route by host alone on any port. So on one host, two MCP servers need
+            // disjoint paths, an MCP server may share its host with no other kind of entry, and a
+            // host that re-routes may name no other entry. Two non-MCP entries on one host are left
+            // to the overlap check below, which is the credential-authority rule.
             let host = normalized_host(host_of(destination));
+            let path = mcp_path_of(destination);
             let has_backend = !entry.backends.is_empty();
-            if let Some((earlier_origin, earlier, earlier_protocol, earlier_has_backend)) =
-                hosts.insert(host.clone(), (origin, name, entry.protocol, has_backend))
-                && (earlier_origin, earlier) != (origin, name)
+            let claims = hosts.entry(host.clone()).or_default();
+            for &(earlier_origin, earlier, earlier_protocol, earlier_has_backend, earlier_path) in
+                claims.iter()
             {
-                // An MCP server or a backend re-route is matched by host alone (port-blind) at run
-                // time, so a host that names either may name nothing else; a second entry on any port
-                // would otherwise load and then be misrouted or refused on every request.
-                if entry.protocol == Protocol::Mcp || earlier_protocol == Protocol::Mcp {
+                if (earlier_origin, earlier) == (origin, name) {
+                    continue;
+                }
+                if entry.protocol == Protocol::Mcp && earlier_protocol == Protocol::Mcp {
+                    if mcp_paths_overlap(path, earlier_path) {
+                        return Err(ConfigError::Credential {
+                            host: host.clone(),
+                            reason: format!(
+                                "`{name}` and `{earlier}` both name host {host:?} on overlapping \
+                                 paths {:?} and {:?}; the gateway identifies a remote MCP server \
+                                 by host and path prefix, so two servers on one host need paths \
+                                 where neither is a prefix of the other",
+                                display_path(path),
+                                display_path(earlier_path),
+                            ),
+                        });
+                    }
+                } else if entry.protocol == Protocol::Mcp || earlier_protocol == Protocol::Mcp {
                     return Err(ConfigError::Credential {
                         host: host.clone(),
                         reason: format!(
-                            "`{name}` and `{earlier}` both name host {host:?}; the gateway routes a \
-                             remote MCP server by host alone, so a host that names an MCP server may \
-                             name nothing else"
+                            "`{name}` and `{earlier}` both name host {host:?}; a host that names a \
+                             remote MCP server may name nothing else"
                         ),
                     });
                 }
@@ -463,6 +478,7 @@ fn validate_pairs(
                     });
                 }
             }
+            claims.push((origin, name, entry.protocol, has_backend, path));
             let pattern = entry.pattern(destination)?;
             if let Some((earlier, host, _)) = patterns
                 .iter()
@@ -1415,6 +1431,28 @@ impl EgressEntry {
                  remote MCP server by its exact host, so name each host",
             );
         }
+        if self.protocol == Protocol::Mcp && mcp_path_of(destination).starts_with("/*") {
+            return refuse(
+                "a remote MCP server destination path may not be a `/*` suffix pattern: the \
+                 gateway identifies a remote MCP server by host and path prefix, so name the \
+                 prefix",
+            );
+        }
+        // The gateway matches the canonical path it forwards: no query or fragment, unreserved
+        // escapes decoded, and dot segments removed. A prefix that spelling can never take would
+        // load and then leave every request to the server without MCP policy.
+        if self.protocol == Protocol::Mcp {
+            let path = mcp_path_of(destination);
+            if path.contains(['?', '#', '%'])
+                || path.split('/').any(|segment| matches!(segment, "." | ".."))
+            {
+                return refuse(&format!(
+                    "a remote MCP server destination path {path:?} is not in the canonical form \
+                     the gateway matches a request against: write it with no `?`, `#`, `%` \
+                     escape, or `.` or `..` segment"
+                ));
+            }
+        }
 
         // Port 0 survives `DestinationPattern::parse`, which only range-checks the u16. Nothing
         // listens there, so a destination naming it declares a secret for a request that cannot
@@ -2209,6 +2247,34 @@ pub(crate) fn host_of(destination: &str) -> &str {
             .rsplit_once(':')
             .map_or(authority, |(host, _)| host)
     }
+}
+
+/// The path prefix of a destination: everything from the first `/` after its authority, or empty.
+///
+/// With [`host_of`], this is what the gateway matches a request against to identify a remote MCP
+/// server, so the write and the match paths cannot derive a path two ways and drift.
+pub(crate) fn mcp_path_of(destination: &str) -> &str {
+    let after_scheme = destination
+        .split_once("://")
+        .map_or(destination, |(_, rest)| rest);
+    after_scheme.find('/').map_or("", |at| &after_scheme[at..])
+}
+
+/// Whether some request path falls under both MCP path prefixes, by the segment-boundary rule of
+/// the [destination patterns](DestinationPattern) the gateway matches a request path with.
+fn mcp_paths_overlap(left: &str, right: &str) -> bool {
+    let pattern = |path: &str| DestinationPattern::parse(&format!("*{path}"));
+    match (pattern(left), pattern(right)) {
+        (Ok(left), Ok(right)) => left.overlaps(&right),
+        // A path no pattern parses claims nothing the other could share; the entry's own check
+        // refuses it.
+        _ => false,
+    }
+}
+
+/// A path prefix as a refusal names it: empty means every path.
+fn display_path(path: &str) -> &str {
+    if path.is_empty() { "/" } else { path }
 }
 
 /// `destination` with the trailing dots of its host removed, as `egress_gateway::normalize_host`
@@ -3026,11 +3092,11 @@ mod tests {
         assert!(empty.to_string().contains("empty"), "{empty}");
     }
 
-    /// Two remote MCP servers on one host are refused, even on distinct ports.
+    /// Two remote MCP servers on one host with no path are refused, even on distinct ports.
     ///
-    /// The gateway matches a server by host alone, so a second entry on the same host would tag its
-    /// traffic with the first's `context.input.server`. The overlap check above misses this, because
-    /// two distinct explicit ports do not overlap.
+    /// The gateway matches a server by host and path on any port, so a second entry on the same host
+    /// would tag its traffic with the first's `context.input.server`. The overlap check above misses
+    /// this, because two distinct explicit ports do not overlap.
     #[test]
     fn two_mcp_servers_on_one_host_are_refused() {
         let error = load(
@@ -3046,8 +3112,8 @@ mod tests {
         )
         .expect_err("two mcp servers on one host must be refused");
         assert!(
-            error.to_string().contains("name nothing else"),
-            "the refusal must name the one-host-one-server rule: {error}"
+            error.to_string().contains("overlapping paths"),
+            "the refusal must name the overlapping-path rule: {error}"
         );
 
         // Differing only in host case is the same collision at run time, because `same_host` is
@@ -3088,6 +3154,114 @@ mod tests {
             "#,
         )
         .expect("two servers on distinct hosts are unambiguous");
+    }
+
+    /// Two remote MCP servers on one host load when their path prefixes are disjoint, on a
+    /// segment boundary, and are refused when one prefix covers the other.
+    #[test]
+    fn two_mcp_servers_on_one_host_need_disjoint_paths() {
+        let pair = |a: &str, b: &str| {
+            load(&format!(
+                "[egress.a]\nprotocol = \"mcp\"\ndestinations = [{a:?}]\n\
+                 [egress.b]\nprotocol = \"mcp\"\ndestinations = [{b:?}]\n"
+            ))
+        };
+        for (a, b) in [
+            ("mcp.example.com/foo", "mcp.example.com/bar"),
+            ("mcp.example.com/foo", "mcp.example.com/foobar"),
+            ("mcp.example.com:443/foo", "MCP.example.com:8443/bar/"),
+            ("mcp.example.com/v1/foo", "mcp.example.com/v1/bar"),
+        ] {
+            pair(a, b).unwrap_or_else(|error| panic!("{a} and {b} are disjoint: {error}"));
+        }
+        for (a, b, why) in [
+            (
+                "mcp.example.com",
+                "mcp.example.com/foo",
+                "host-only claims every path",
+            ),
+            (
+                "mcp.example.com/foo",
+                "mcp.example.com",
+                "host-only claims every path",
+            ),
+            (
+                "mcp.example.com/foo",
+                "mcp.example.com/foo/bar",
+                "a nested path",
+            ),
+            (
+                "mcp.example.com/foo/",
+                "mcp.example.com/foo",
+                "a trailing slash",
+            ),
+            (
+                "mcp.example.com/foo",
+                "mcp.example.com.:8443/foo",
+                "one path, two ports",
+            ),
+        ] {
+            let error = pair(a, b)
+                .err()
+                .unwrap_or_else(|| panic!("{why}: {a} and {b} must be refused"))
+                .to_string();
+            assert!(
+                error.contains("overlapping paths") && error.contains("`b` and `a`"),
+                "{why}: {error}"
+            );
+        }
+        // One server may name nested paths of its own host; that is one server, not two.
+        load(
+            "[egress.a]\nprotocol = \"mcp\"\n\
+             destinations = [\"mcp.example.com:443/foo\", \"mcp.example.com:8443/foo/bar\"]\n",
+        )
+        .expect("one server may nest its own paths");
+    }
+
+    /// A remote MCP server destination path is a prefix; the `/*` suffix form is refused.
+    #[test]
+    fn a_remote_mcp_suffix_path_is_refused() {
+        let error =
+            load("[egress.a]\nprotocol = \"mcp\"\ndestinations = [\"mcp.example.com/*/mcp\"]\n")
+                .expect_err("a suffix path names no prefix")
+                .to_string();
+        assert!(error.contains("`/*` suffix pattern"), "{error}");
+    }
+
+    /// A remote MCP path prefix that the gateway's canonical path can never start with is refused,
+    /// because MCP policy would then never apply to the server.
+    #[test]
+    fn a_remote_mcp_path_that_is_not_canonical_is_refused() {
+        for destination in [
+            "mcp.example.com/mcp?x=1",
+            "mcp.example.com/mcp#top",
+            "mcp.example.com/%6Dcp",
+            "mcp.example.com/a/../mcp",
+            "mcp.example.com/./mcp",
+            "mcp.example.com/mcp/..",
+        ] {
+            let error = load(&format!(
+                "[egress.a]\nprotocol = \"mcp\"\ndestinations = [{destination:?}]\n"
+            ))
+            .expect_err(destination)
+            .to_string();
+            assert!(
+                error.contains("not in the canonical form"),
+                "{destination}: {error}"
+            );
+        }
+        load("[egress.a]\nprotocol = \"mcp\"\ndestinations = [\"mcp.example.com/v1.2/mcp\"]\n")
+            .expect("a dot inside a segment is canonical");
+    }
+
+    #[test]
+    fn mcp_path_of_keeps_the_path_after_the_authority() {
+        assert_eq!(mcp_path_of("mcp.example.com"), "");
+        assert_eq!(mcp_path_of("mcp.example.com:8931"), "");
+        assert_eq!(mcp_path_of("mcp.example.com/foo"), "/foo");
+        assert_eq!(mcp_path_of("mcp.example.com:8931/foo/"), "/foo/");
+        assert_eq!(mcp_path_of("[2001:db8::1]:8931/mcp"), "/mcp");
+        assert_eq!(mcp_path_of("https://mcp.example.com/mcp"), "/mcp");
     }
 
     /// A host that names an MCP server may name nothing else — not a plain-HTTP target either.

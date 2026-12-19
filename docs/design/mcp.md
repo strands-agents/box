@@ -46,7 +46,10 @@ executable in the server's sandbox. The alias name also supplies policy's `progr
 
 ## Remote-server destination matching
 
-Remote MCP checks require a matching configured host; see the
+Remote MCP checks require a matching configured host, and a path under the configured path prefix
+when the destination names one. Two `[mcp.<name>]` tables on one host are two servers when their path
+prefixes are disjoint; the loader refuses a pair whose prefixes overlap, so each request belongs to
+at most one server. See the
 [security model](security.md#remote-mcp-tool-restrictions) for their scope and the operator's responsibility for other routes.
 
 ## Policy levels
@@ -372,8 +375,12 @@ records, so policies that use entity tag operations on these arguments fail vali
 During staging, Box adds the schema to the policy engine and validates the policy against it.
 The engine then loads and enforces the rule above. A later list that changes the
 tools replaces that source's accepted list, and an unchanged list commits nothing. For HTTP,
-a source consists of the request address and MCP session. Each call uses that source's generated
-schema. Box selects a validated request schema and checks the call under the same policy lock.
+a source consists of the request address and MCP session. A call may name only a tool its source
+lists, and every source of one server declares each shared tool alike, so each call uses the
+server's one generated schema. A list that declares a tool another way drops the server's sources
+that disagree with it. See [separate HTTP catalog
+sources](mcp-discovery.md#separate-http-catalog-sources). Box selects a validated request schema and
+checks the call under the same policy lock.
 Selecting another unchanged catalog does not reinstall the policy or write a schema record.
 All sources share one policy history. Box writes no separate schema file, so each run learns the tools again. To read a server's action names and argument types before
 writing a rule, run `strands-box policy generate-schema`, which does the same generation offline.

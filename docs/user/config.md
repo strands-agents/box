@@ -1685,7 +1685,7 @@ read = ["~/.local/share/uv/tools/mcp-server-fetch", "~/.local/share/uv/python"]
 | `native-filesystem-policy` | boolean | For `stdio`: override the global experimental filesystem policy setting. Remote `http` entries refuse this field. See [workload selection](native-filesystem-policy.md#select-workloads). |
 | `file-watching` | boolean | For `stdio`: `false` by default. Permit macOS FSEvents with the [limitations](#file-watching). Linux ignores this setting. Remote `http` entries refuse this field. |
 | `mach` | table | For `stdio`: empty by default. The macOS Mach services the server may register and look up. See [Mach services](#mach-services). Linux ignores this setting. Remote `http` entries refuse this field. |
-| `destinations` | string array | For `http`: the hosts the server answers on. |
+| `destinations` | string array | For `http`: the hosts the server answers on, each optionally with the path prefix it answers under. Two servers on one host need path prefixes where neither covers the other. See [remote destination matching](mcp.md#remote-destination-matching). |
 | `secret.ref` | string | For `http`: the credential the gateway attaches on the way out. |
 | `secret.type` | string | For `http`, with a `credsd://` reference: `aws` or `token`, as on [`[egress.<name>]`](#egressname). |
 | `secret.env` | string or string array | For `http`: the variable, or the list of variables, that holds the placeholder in the workload. Required with a reference in a [declared scheme](#secret-sourcescheme). |

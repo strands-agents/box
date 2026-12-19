@@ -54,13 +54,15 @@ flowchart LR
 ```
 
 The policy engine installs one fragment for each configured server. A catalog change combines
-these fragments, validates the policy against them, and commits the result. HTTP catalogs retain
-separate fragments for each address and MCP session. Before a tool call, Box selects a cached
-request schema from that source and evaluates the call while holding the same authority lock.
-A cache miss validates the source against the currently served rules. Selecting a request schema
-leaves the installed policy and schema unchanged, so source switches add no durable schema records.
-Actual catalog and policy commits invalidate these cached validations and run one at a time.
-All calls use the same policy engine and temporal history.
+these fragments, validates the policy against them, and commits the result. An HTTP server keeps a
+separate catalog for each address and MCP session, but its fragment is one: the policy gives each
+tool action one signature, so every catalog of one server must declare each tool alike. Before a
+tool call, Box selects a cached request schema built from the server's committed fragment and
+evaluates the call while holding the same authority lock. A cache miss validates the fragment
+against the currently served rules. Selecting a request schema leaves the installed policy and
+schema unchanged, so source switches add no durable schema records. Actual catalog and policy
+commits invalidate these cached validations and run one at a time. All calls use the same policy
+engine and temporal history.
 Each server commits when its list is complete:
 
 | Commit | When | What it adds | Engine readiness |
@@ -159,12 +161,8 @@ Other sources keep their accepted tools.
 
 ### Separate HTTP catalog sources
 
-*Calls to `/alpha` and `/beta` use separate catalogs and argument schemas. Both paths use one
-policy engine and one shared history. The same separation applies when session identifiers differ.*
-
-![Two separate groups show catalogs and calls for the /alpha and /beta addresses. Each catalog supplies only its own call path with an argument schema. Both call paths join one policy engine, which records schema and policy changes in one shared history.](images/catalog-source-isolation.png)
-
-[Editable diagram](images/catalog-source-isolation.drawio).
+An HTTP server keeps one catalog for each source: each address and MCP session that lists its
+tools. A call from a source may name only a tool that source's catalog lists.
 
 A source identifies the connected scheme, host, and port; the HTTP method and forwarded path and
 query; and the request's `Mcp-Session-Id`, when present. The gateway computes an opaque endpoint
@@ -172,7 +170,7 @@ digest after credential edits. The source metadata contains that digest rather t
 path and query. Existing request fields still carry the original path.
 Session identifiers and endpoint digests are omitted from the source type's debug output.
 
-A catalog can validate calls only to its own source. Pagination stays within that source and follows
+A catalog admits calls only from its own source. Pagination stays within that source and follows
 the expected cursor. JSON and server-sent event responses must contain one matching response with
 `jsonrpc = "2.0"`; repeated JSON keys and conflicting responses are refused. Box neither guesses
 a catalog URL nor changes the operator's `destinations` entries.
@@ -184,10 +182,29 @@ evicted source are refused until that source lists its tools again. A pending ca
 own reply schema, and eviction does not reset policy history. Failed first lists do not retain
 source slots. A list that cannot fit after remote cache reclamation is refused.
 
-Each call uses a validated request schema from its source's accepted catalog. Switching between
-unchanged catalogs does not reinstall the policy or write schema changes to history. Box
-invalidates cached request schemas when accepted catalogs or policy state change. All sources
-continue to use one policy engine and one shared history.
+The catalogs of one server agree on every tool they share: the same `inputSchema` or
+`parameters`, `outputSchema`, and tool-level `$defs`, and the same definition for each list-level
+`$defs` name they share. Sources may list different
+tools. The fragment Box commits for the server covers the union of the tools its retained catalogs
+list, so every retained catalog matches the one signature of each tool action. When a source's
+complete list declares a shared tool another way, the list becomes current if it commits. Box then
+drops every other retained catalog of the server that disagrees with it, and calls from those
+sources are refused with the hint to list tools again. Box drops a server's catalogs this way at
+most 16 times in one run. After that, Box refuses a list that would drop another catalog, and the
+catalogs it holds stay. A catalog that a failed relist or eviction already removed is not a drop,
+so this bounds drops, not declaration changes. Switching between unchanged catalogs does not reinstall the policy or write
+schema changes to history. All sources continue to use one policy engine and one shared history.
+
+Two servers that declare one tool differently, on one host, need two `[mcp.<name>]` tables with
+disjoint path prefixes. Each table is its own server, with its own catalogs, its own fragment, and
+its own namespace.
+
+*Two `[mcp.<name>]` tables declared at `/alpha` and `/beta` of one host are two servers, with
+separate catalogs and argument schemas. Both use one policy engine and one shared history.*
+
+![Two separate groups show catalogs and calls for the /alpha and /beta addresses. Each catalog supplies only its own call path with an argument schema. Both call paths join one policy engine, which records schema and policy changes in one shared history.](images/catalog-source-isolation.png)
+
+[Editable diagram](images/catalog-source-isolation.drawio).
 
 HTTP source isolation does not establish that a server describes its own behavior truthfully.
 Headers other than `Mcp-Session-Id` do not distinguish sources at the same address.
@@ -293,12 +310,15 @@ server's rules are already committed, so no request waits on the missing server.
 
 A harness can list a server again when it reconnects, opens a second window, or receives
 `notifications/tools/list_changed`. On a stdio server each connection is its own server process, and
-its list reaches that process. For HTTP, the comparison and replacement below apply only to the
-catalog for the list's address and MCP session.
+its list reaches that process. For HTTP, the comparison and replacement below apply to the
+catalog for the list's address and MCP session. A list that declares a shared tool another way also
+drops the server's other disagreeing catalogs; see [separate HTTP catalog
+sources](#separate-http-catalog-sources).
 
-Box compares the new list's fingerprint with the accepted one. The fingerprint is each tool's name
-and `inputSchema`, sorted by name, and the list's `$defs`. A description, a title, or tool order
-doesn't change it.
+Box compares the new list's fingerprint with the accepted one. The fingerprint is each tool's name,
+`inputSchema` or `parameters`, `outputSchema`, and own `$defs`, sorted by name, and the list's
+`$defs`. A description, a title, or
+tool order doesn't change it.
 
 | The new list | stdio server | http server |
 |---|---|---|
@@ -309,7 +329,8 @@ doesn't change it.
 While a changed list commits, only tools named in both lists pass the catalog check. A catalog can
 change 16 times in one run for each stdio server, or 16 times while an HTTP source remains cached.
 After that, its accepted tools stay, and stderr names the configured server. Evicting an HTTP
-source removes its change counter; a fresh list starts a new retained catalog.
+source removes its change counter; a fresh list starts a new retained catalog. The count of
+catalogs one HTTP server drops for another declaration is separate, and lasts the whole run.
 
 ## Pages, limits, and failures
 
@@ -325,6 +346,7 @@ doesn't continue that source's chain, still reaches the harness, but Box doesn't
 | Discovery data in one run | 32 MiB, checked best-effort | The list that goes over it fails |
 | Unfinished lists for one server | 4 | A new list replaces the oldest unfinished one |
 | Catalog changes | 16 per stdio server per run; 16 per retained HTTP source | The accepted tools stay |
+| Catalogs dropped for another tool declaration | 16 per HTTP server per run | The new list is refused; the retained catalogs stay |
 | Cached HTTP sources per configured server | 64 at a time | A new list replaces an older source; the evicted source must list again |
 | Time for a stdio server to answer a captured list | 30 seconds | The server fails |
 
