@@ -42,14 +42,23 @@ default = "dark"
 
 # Kiro unpacks node, bun, and its agent server, then runs them. In storage the box cannot run them
 # (docs/design/cli/decisions.md#a-run-cannot-write-what-a-later-run-trusts), so Kiro reads them from a
-# folder on the host that the box cannot write. The operator fills it on the host:
+# folder on the host that the box cannot write. On Linux, that is the folder where kiro-cli on the
+# host unpacks its runtime on its first run, and again after each update, so the box finds the
+# current runtime with no step of its own. The box reads only this subfolder, not the sign-in
+# beside it (docs/design/cli/decisions.md#a-pack-reads-an-agents-unpacked-runtime-from-the-host).
+# On macOS, the operator fills ~/.kiro-runtime on the host, after `kiro-cli login`:
 # KIRO_RUNTIME_DIR=~/.kiro-runtime kiro-cli --v3 chat --list-sessions
-# Not in ~/.kiro: the box grants no part of the agent's own folder
-# (docs/design/cli/decisions.md#an-agent-gets-a-private-configuration-folder).
 [inputs.kiro.runtime]
-description = "The folder that holds Kiro CLI's unpacked runtime. The box reads it and cannot change it, so fill it on your machine first, and again after each Kiro update."
+description = "The folder that holds Kiro CLI's unpacked runtime. The box reads it and cannot change it. On Linux, kiro-cli fills it on its first run on your machine."
 from = "env:KIRO_RUNTIME_DIR"
-default = "${{ home }}/.kiro-runtime"
+default = { linux = "${{ inputs.kiro.data }}/kiro-cli/runtime", macos = "${{ home }}/.kiro-runtime" }
+
+# On Linux, Kiro CLI keeps its data, the runtime and the sign-in, under XDG_DATA_HOME when it is
+# set, as the XDG base directory spec says, and under ~/.local/share otherwise.
+[inputs.kiro.data]
+description = "The folder that holds Kiro CLI's data folder on Linux: XDG_DATA_HOME, or ~/.local/share."
+from = "env:XDG_DATA_HOME"
+default = "${{ home }}/.local/share"
 
 # A folder copy cannot drop keys, so each agent's file comes in whole, with its `hooks` and
 # `mcpServers`. [[storage.hooks]] and [[mcp-servers]] take one file and refuse a folder, and Kiro
@@ -218,6 +227,15 @@ value = true
 key = ["chat.disableTrustAllConfirmation"]
 value = true
 
+# Kiro warns when it runs as user 0, and a Linux box always makes the agent user 0 inside it:
+# - A normal user on Linux: user 0 inside is the operator outside, so the warning is false.
+# - Box started as root: the agent is real root over the folders it is granted; the warning is lost.
+# - macOS: the agent keeps the operator's user, so Kiro warns only if Box runs as root.
+[[storage.files.set]]
+key = ["app.warnOnElevatedPrivileges"]
+value = false
+when = "linux"
+
 [[storage.files]]
 source = "${{ home }}/.kiro/settings/cli.json"
 target = "home/.kiro/settings/cli.json"
@@ -233,6 +251,15 @@ value = true
 [[storage.files.set]]
 key = ["chat.disableTrustAllConfirmation"]
 value = true
+
+# Kiro warns when it runs as user 0, and a Linux box always makes the agent user 0 inside it:
+# - A normal user on Linux: user 0 inside is the operator outside, so the warning is false.
+# - Box started as root: the agent is real root over the folders it is granted; the warning is lost.
+# - macOS: the agent keeps the operator's user, so Kiro warns only if Box runs as root.
+[[storage.files.set]]
+key = ["app.warnOnElevatedPrivileges"]
+value = false
+when = "linux"
 
 # Kiro runs each command through SHELL, and the box's bash sends it through the policy.
 # KIRO_NO_AUTO_UPDATE: an update in the box cannot replace the host's kiro-cli.
@@ -255,7 +282,11 @@ BOX_PROFILE = "${{ profile }}"
 [filesystem]
 read = [
     "${{ inputs.kiro.path }}",
-    "${{ inputs.kiro.runtime }}",
+    # Without the folder, Box Core refuses the grant with only its path, and with it empty or out
+    # of date, Kiro unpacks into storage, where the box cannot run it. So the message says how to
+    # fill it.
+    { path = "${{ inputs.kiro.runtime }}", when = "linux", missing = "Kiro CLI unpacks its runtime into this folder on your machine, and the box only reads it. Run `kiro-cli` once on your machine to fill it, with KIRO_RUNTIME_DIR set to this folder if you chose another one." },
+    { path = "${{ inputs.kiro.runtime }}", when = "macos", missing = "Kiro CLI unpacks its runtime into this folder, and the box only reads it, so fill it on your machine first: sign in with `kiro-cli login`, then run `kiro-cli --v3 chat --list-sessions` with KIRO_RUNTIME_DIR set to this folder. Do it again after each Kiro CLI update." },
     # The runtime's node loads libstdc++.so.6 from the system's library folders: /usr/lib on Debian
     # and Ubuntu, /usr/lib64 on Amazon Linux, Fedora, and RHEL. An exec grant on node alone would
     # bring in only its own libraries, but a file inside the runtime's exec grant is refused. So the
@@ -266,6 +297,14 @@ read = [
     { path = "/usr/lib64", optional = true, when = "linux" },
 ]
 exec = ["${{ inputs.kiro.path }}", "${{ inputs.kiro.runtime }}"]
+# Kiro CLI keeps its sign-in beside the runtime. The read grant is only the runtime, and these
+# make a runtime that holds the sign-in stop the run: SQLite removes and makes again its -wal and
+# -shm files, which a running deny does not follow, so the sign-in is safe only outside the grant.
+deny = [
+    { path = "${{ inputs.kiro.data }}/kiro-cli/data.sqlite3", optional = true, when = "linux" },
+    { path = "${{ inputs.kiro.data }}/kiro-cli/data.sqlite3-wal", optional = true, when = "linux" },
+    { path = "${{ inputs.kiro.data }}/kiro-cli/data.sqlite3-shm", optional = true, when = "linux" },
+]
 
 # Kiro's service, us-east-1 only: Kiro's other regions are not tested. With login, the sign-in
 # service and Kiro's two hosts get no credential, and Kiro keeps its login token in the box's
