@@ -126,9 +126,8 @@ impl Panel {
         }
     }
 
-    /// The config and policy files side by side in one row, each a copy target for its path.
+    /// The config and policy files, one to a row, each a copy target for its path.
     fn file_paths(&mut self, banner: &Banner, area: Rect) {
-        let half = area.width / 2;
         for (index, (label, display, path)) in [
             ("Config File", &banner.box_label, &banner.box_file),
             ("Policy File", &banner.policy_label, &banner.policy_file),
@@ -136,17 +135,8 @@ impl Panel {
         .into_iter()
         .enumerate()
         {
-            let column = Rect::new(
-                area.x + half * index as u16,
-                area.y,
-                if index == 0 {
-                    half.saturating_sub(2)
-                } else {
-                    area.width - half
-                },
-                area.height.min(1),
-            );
-            if column.width < 4 {
+            let column = Rect::new(area.x, area.y + index as u16, area.width, 1);
+            if column.width < 4 || index as u16 >= area.height {
                 continue;
             }
             let (label, color) = if recently_copied(banner, path) {
@@ -345,7 +335,7 @@ fn span_area(range: &Range<usize>, row: u16) -> Rect {
     Rect::new(range.start as u16, row, range.len() as u16, 1)
 }
 
-/// Draw the rule between the files row and the activity table, and return both areas.
+/// Draw the rule between the file rows and the activity table, and return both areas.
 fn sections(buffer: &mut Buffer) -> [Rect; 2] {
     let [files, activity] = section_areas(buffer.area);
     if !files.is_empty() && !activity.is_empty() {
@@ -367,15 +357,15 @@ fn activity_column(width: u16) -> u16 {
     (sidebar + 3).min(body + 1)
 }
 
-/// The files row at the top of the box, and the full-width activity table below its rule.
+/// The two file rows at the top of the box, and the full-width activity table below their rule.
 fn section_areas(area: Rect) -> [Rect; 2] {
     // The box's borders take the first and last columns, its top row, and the two rows
     // above the status line.
     let x = u16::from(area.width > 0) + u16::from(area.width > 2);
     let width = area.width.saturating_sub(4);
     let body = area.height.saturating_sub(3);
-    let files = Rect::new(x, 1, width, body.min(1));
-    let activity = Rect::new(x, 3.min(1 + body), width, body.saturating_sub(2));
+    let files = Rect::new(x, 1, width, body.min(2));
+    let activity = Rect::new(x, 4.min(1 + body), width, body.saturating_sub(3));
     [files, activity]
 }
 
@@ -930,7 +920,7 @@ mod tests {
             "rule",
         );
         banner.record(true, "fs:write", &target, None, "rule");
-        let rendered = text(&banner.view(150, ROWS, 0));
+        let rendered = text(&banner.view(150, ROWS + 1, 0));
         assert!(rendered.contains(&target), "{rendered}");
         assert!(rendered.contains("no permit matched"), "{rendered}");
     }
@@ -946,17 +936,17 @@ mod tests {
             "model_request",
         );
         banner.activity = ActivityView::AllOperations;
-        let panel = banner.view(120, ROWS, 0);
+        let panel = banner.view(120, ROWS + 1, 0);
         let rendered = text(&panel);
         let rows: Vec<_> = rendered.lines().collect();
-        let reason = rows[3].find("REASON").unwrap();
-        let decision = rows[3].find("DECISION").unwrap();
-        assert!(rows[4].contains("approved.example"));
-        assert_eq!(rows[4][decision..].split_whitespace().next(), Some("ALLOW"));
-        assert!(rows[4][reason..decision].trim().is_empty());
-        assert!(rows[5].contains("host-0.example"));
-        assert_eq!(rows[5][decision..].split_whitespace().next(), Some("DENY"));
-        assert_eq!(rows[5][reason..decision].trim(), "no permit matched");
+        let reason = rows[4].find("REASON").unwrap();
+        let decision = rows[4].find("DECISION").unwrap();
+        assert!(rows[5].contains("approved.example"));
+        assert_eq!(rows[5][decision..].split_whitespace().next(), Some("ALLOW"));
+        assert!(rows[5][reason..decision].trim().is_empty());
+        assert!(rows[6].contains("host-0.example"));
+        assert_eq!(rows[6][decision..].split_whitespace().next(), Some("DENY"));
+        assert_eq!(rows[6][reason..decision].trim(), "no permit matched");
     }
 
     #[test]
