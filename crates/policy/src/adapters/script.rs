@@ -180,6 +180,10 @@ impl<'p> ScriptPolicyInterceptor<'p> {
 
             // --- enumeration ---
             OsFunctionCall::Iterdir(p) => fs(p.as_str(), FsOperation::Enumerate),
+            // `os.scandir`, `os.walk`, and `glob` read a bounded subtree in one call, returning
+            // each entry's kind and metadata. One decision on the root cannot bound the
+            // descendants it discloses, so the scan is refused, like `Mkdir { parents: true }`.
+            OsFunctionCall::Scan(_) => None,
 
             // --- content writes ---
             //
@@ -189,11 +193,16 @@ impl<'p> ScriptPolicyInterceptor<'p> {
             OsFunctionCall::WriteBytes(a) => fs(a.path.as_str(), FsOperation::WriteContent),
             OsFunctionCall::AppendText(a) => fs(a.path.as_str(), FsOperation::WriteContent),
             OsFunctionCall::AppendBytes(a) => fs(a.path.as_str(), FsOperation::WriteContent),
+            // A binary file handle's write at its cursor changes content in place.
+            OsFunctionCall::WriteBytesAt(a) => fs(a.path.as_str(), FsOperation::WriteContent),
 
             // `open()` is judged by its mode, and a read-write mode grants both
             // capabilities, so it is admitted as the write it is: authorizing it as a
             // read would disclose a mutation under a read-only permit.
             OsFunctionCall::Open(a) => fs(a.path.as_str(), open_effect(a.mode)),
+            // Exclusive creation carries host permission bits that `write_content` does not
+            // name, and no caller of this adapter performs it, so it is refused.
+            OsFunctionCall::CreateExclusive(_) => None,
 
             // --- namespace mutation ---
             //
@@ -248,6 +257,15 @@ impl<'p> ScriptPolicyInterceptor<'p> {
             // a script that needs a value should be given it as a `MontyRun` input.
             // Pinned by `an_environment_read_is_refused_while_the_schema_cannot_name_it`.
             OsFunctionCall::Getenv(_) | OsFunctionCall::GetEnviron => None,
+
+            // --- host modules ---
+            //
+            // A module, its stubs, or a host callable's type hints, served from a host search
+            // path. The vocabulary names no module resource, so each is refused; a host that
+            // serves no modules answers with `OsFunctionCall::no_handler_result` instead.
+            OsFunctionCall::Import(_)
+            | OsFunctionCall::ImportStubs(_)
+            | OsFunctionCall::GetTypeHints(_) => None,
 
             // --- not governed ---
             OsFunctionCall::DateToday
@@ -619,6 +637,89 @@ mod tests {
             events[4..].iter().all(|event| id(event) != id(&events[0])),
             "the source mutation remains request-only"
         );
+    }
+
+    /// A policy that permits every Box action, so only the adapter can refuse.
+    fn permit_all(directory: &Path) -> PolicyEngine {
+        PolicyEngine::open(
+            vec![Policy {
+                origin: PathBuf::from("permit-all.dw"),
+                text: "permit(principal, action, resource);".to_string(),
+            }],
+            &directory.join("dogwood.redb"),
+        )
+        .expect("policy opens")
+    }
+
+    /// A binary handle's positional write is judged as a content write on its path.
+    #[test]
+    fn a_positional_write_is_admitted_only_as_a_write() {
+        let history = tempfile::tempdir().expect("history directory");
+        let policy = PolicyEngine::open(sources(), &history.path().join("dogwood.redb"))
+            .expect("policy opens");
+        let call = OsFunctionCall::WriteBytesAt(monty_types::WriteBytesAtArgs {
+            path: MontyPath::new("/work/out.bin".to_string()),
+            offset: 2,
+            data: b"XY".to_vec(),
+        });
+
+        let permit = interceptor(&policy)
+            .admit(&call)
+            .expect("an fs:write permit admits it");
+        assert_eq!(permit.path(), Some(Path::new("/work/out.bin")));
+        permit.record(FsResult::Completed).expect("history records");
+
+        let read_only = tempfile::tempdir().expect("history directory");
+        let policy = PolicyEngine::open(
+            vec![Policy {
+                origin: PathBuf::from("read-only.dw"),
+                text: r#"permit(principal, action == Box::Action::"fs:read", resource);"#
+                    .to_string(),
+            }],
+            &read_only.path().join("dogwood.redb"),
+        )
+        .expect("policy opens");
+        assert!(
+            matches!(
+                interceptor(&policy).admit(&call),
+                Err(ScriptRefusal::Denied(_))
+            ),
+            "a read permit does not admit a write"
+        );
+    }
+
+    /// Calls the vocabulary cannot bound are refused even when every action is permitted.
+    #[test]
+    fn a_subtree_scan_exclusive_create_and_host_module_are_refused() {
+        let history = tempfile::tempdir().expect("history directory");
+        let policy = permit_all(history.path());
+        let calls = [
+            OsFunctionCall::Scan(monty_types::ScanArgs::listing(
+                MontyPath::new("/work".to_string()),
+                None,
+                false,
+            )),
+            OsFunctionCall::CreateExclusive(monty_types::CreateExclusiveCallArgs {
+                path: MontyPath::new("/work/new".to_string()),
+                mode: "w".parse().expect("the mode parses"),
+                permissions: 0o600,
+            }),
+            OsFunctionCall::Import(monty_types::ImportArgs::new("requests")),
+            OsFunctionCall::ImportStubs(vec!["requests".to_string()]),
+            OsFunctionCall::GetTypeHints(monty_types::TypeHintsTarget::Function(
+                "fetch".to_string(),
+            )),
+        ];
+        for call in calls {
+            assert!(
+                matches!(
+                    interceptor(&policy).admit(&call),
+                    Err(ScriptRefusal::Unsupported(_))
+                ),
+                "{} must be refused",
+                call.name()
+            );
+        }
     }
 
     /// A rename that another rule refuses at the source's read still leaves the source's

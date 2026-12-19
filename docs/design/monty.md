@@ -11,7 +11,7 @@ reaches the network through one function, `fetch()`.
 | Is reached by | The `python3` or `python` alias, or a `python` command typed in Strands Shell. |
 | Decides | `fs:read`, `fs:write`, `fs:delete`, or `fs:move` for each file operation. It raises no other action. |
 | Reaches the network through | `fetch()`, which sends each request to the egress gateway. The gateway decides `net:connect` and `http:request`. |
-| Refuses | Environment reads, `Path.resolve()`, `Path.absolute()`, `mkdir(parents=True)`, and every module Monty doesn't implement, whatever the policy says. |
+| Refuses | Environment reads, `Path.resolve()`, `Path.absolute()`, `mkdir(parents=True)`, directory scans, and every module Monty doesn't implement, whatever the policy says. |
 
 The box's trusted process runs outside the agent's sandbox. It holds the policy engine, the broker,
 which accepts the agent's requests to Box's interpreters, and the egress gateway, which checks and
@@ -156,6 +156,11 @@ Box refuses the following calls regardless of policy:
 - `mkdir(parents=True)` raises a `PermissionError`, because one decision on the last directory can't
   bound the directories it would create above it. A script creates each level with its own
   `mkdir()`.
+- `os.scandir()`, `os.walk()`, `Path.walk()`, `Path.glob()`, and `Path.rglob()` raise a
+  `RuntimeError`. Each asks the host for a whole subtree in one call, and one decision on its root
+  can't bound the entries below it. The error isn't an `OSError`, because a walk or glob absorbs an
+  `OSError` and the script would read the refusal as an empty directory. A script lists each
+  directory with `os.listdir()` or `Path.iterdir()`.
 
 ## Time and randomness
 

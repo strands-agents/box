@@ -427,6 +427,72 @@ mod tests {
         );
     }
 
+    /// Binary handle writes reach the file, including an overwrite at a sought cursor.
+    #[tokio::test]
+    async fn binary_handle_writes_land_in_the_file() {
+        let (root, reach) = fixture();
+        let outcome = run_script_in(
+            "with open('o.bin', 'wb') as f:\n    f.write(b'abcdef')\n    f.seek(2)\n    f.write(b'XY')\n\
+             print(open('o.bin', 'rb').read())\n",
+            &permissive(),
+            &reach,
+        )
+        .await;
+
+        assert_eq!(outcome.status, 0, "stderr={}", outcome.stderr);
+        assert_eq!(outcome.stdout, "b'abXYef'\n");
+        let written = root
+            .path()
+            .canonicalize()
+            .expect("the root resolves")
+            .join("home/o.bin");
+        assert_eq!(std::fs::read(written).expect("the file exists"), b"abXYef");
+    }
+
+    /// Every module the user docs list imports, and one this box does not bundle raises a
+    /// catchable `ModuleNotFoundError`.
+    #[tokio::test]
+    async fn the_bundled_modules_import_and_another_raises_module_not_found() {
+        let outcome = run_script(
+            "import annotationlib, asyncio, base64, binascii, bisect, collections, colorsys, copy\n\
+             import csv, dataclasses, datetime, decimal, fnmatch, functools, hashlib, itertools\n\
+             import json, keyword, math, os, os.path, pathlib, posixpath, random, re, stat\n\
+             import statistics, sys, time, tomllib, typing, unicodedata\n\
+             try:\n    import not_a_bundled_module\nexcept ModuleNotFoundError:\n    print('missing')\n",
+            &permissive(),
+        )
+        .await;
+
+        assert_eq!(outcome.status, 0, "stderr={}", outcome.stderr);
+        assert_eq!(outcome.stdout, "missing\n");
+    }
+
+    /// Every subtree scan raises a `RuntimeError`: a refusal that a walk or glob absorbed would
+    /// read as an empty directory.
+    #[tokio::test]
+    async fn a_subtree_scan_raises_rather_than_reading_as_empty() {
+        let script = r"
+import os
+from pathlib import Path
+open('present.txt', 'w').write('x')
+for name, scan in [
+    ('scandir', lambda: list(os.scandir('.'))),
+    ('walk', lambda: list(os.walk('.'))),
+    ('path-walk', lambda: list(Path('.').walk())),
+    ('glob', lambda: list(Path('.').glob('*'))),
+    ('rglob', lambda: list(Path('.').rglob('*'))),
+]:
+    try:
+        print(name, scan())
+    except RuntimeError:
+        print(name)
+";
+        let outcome = run_script(script, &permissive()).await;
+
+        assert_eq!(outcome.status, 0, "stderr={}", outcome.stderr);
+        assert_eq!(outcome.stdout, "scandir\nwalk\npath-walk\nglob\nrglob\n");
+    }
+
     /// The raised `NameError` is a real Python exception the script can catch: a `try`/`except`
     /// around an undefined name resumes and the run completes at status `0`.
     #[tokio::test]

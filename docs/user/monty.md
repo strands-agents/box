@@ -51,9 +51,10 @@ wrote 18
 
 ## Python support
 
-A script imports `asyncio`, `base64`, `binascii`, `collections`, `copy`, `dataclasses`, `datetime`,
-`functools`, `itertools`, `json`, `math`, `os`, `pathlib`, `random`, `re`, `sys`, `time`, `typing`,
-and `unicodedata`. Any other module, including `subprocess`, `socket`, `urllib`, and every package
+A script imports `annotationlib`, `asyncio`, `base64`, `binascii`, `bisect`, `collections`,
+`colorsys`, `copy`, `csv`, `dataclasses`, `datetime`, `decimal`, `fnmatch`, `functools`, `hashlib`,
+`itertools`, `json`, `keyword`, `math`, `os`, `os.path`, `pathlib`, `posixpath`, `random`, `re`,
+`stat`, `statistics`, `sys`, `time`, `tomllib`, `typing`, and `unicodedata`. Any other module, including `subprocess`, `socket`, `urllib`, and every package
 from PyPI, raises `ModuleNotFoundError`.
 
 A name that Monty does not define, such as `input()`, `memoryview()`, or `__import__()`, raises
@@ -113,6 +114,7 @@ These raise an error whatever the policy says:
 | `Path.resolve()`, `Path.absolute()` | `RuntimeError: Path.resolve: not supported by this box's Python (Monty)` | The path as written |
 | `os.getenv()`, `os.environ` | `RuntimeError: 'os.getenv' is not supported in this environment` | A value in the script's source |
 | `Path.mkdir(parents=True)` | `PermissionError` | One `mkdir()` for each level |
+| `os.scandir()`, `os.walk()`, `Path.walk()`, `Path.glob()`, `Path.rglob()` | `RuntimeError: os.scandir, os.walk, Path.walk, Path.glob, and Path.rglob: not supported by this box's Python (Monty)` | `os.listdir()` or `Path.iterdir()` for each directory |
 | A path outside the hosted filesystem roots | `PermissionError: <path>: outside this box's home and every declared bind` | A path under one of the hosted filesystem roots |
 | A path that is a symbolic link, or has one in it | `PermissionError: <path>: resolves to a different path, so it is not the identity policy judged` | The path of the file the link points to |
 | The box directory, or the `box.toml` and `policy.dw` this run loaded | `PermissionError: <path>: resolves into trusted Box state, which no policy may open`, or `resolves to an authority source that this run loaded` | A path outside the box directory |
