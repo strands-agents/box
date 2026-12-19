@@ -94,6 +94,8 @@ struct LockedRun {
     policy: PolicyOpening,
     /// What the control-plane records of `policy` name.
     policy_identity: telemetry::PolicyIdentity,
+    /// Each `[locations]` name and its roots as policy matches them.
+    locations: crate::record::config::locations::LocationRoots,
     /// The program each tool grammar of the record decides, including a left-out tool's.
     grammar_programs: std::collections::BTreeSet<String>,
     sources: Vec<AuthoritySource>,
@@ -415,6 +417,31 @@ fn write_bare_name_disclosures(
     Ok(())
 }
 
+/// One line for each `[locations]` name and its roots as written, the text a rule matches.
+fn write_location_disclosures(
+    locations: &crate::record::config::locations::LocationRoots,
+    mut output: impl std::io::Write,
+) -> std::io::Result<()> {
+    for (name, roots) in locations {
+        let roots: Vec<String> = roots
+            .iter()
+            .map(|root| {
+                root.to_string_lossy()
+                    .chars()
+                    .flat_map(char::escape_default)
+                    .collect()
+            })
+            .collect();
+        ::diagnostics::diag!(
+            into output,
+            B0217,
+            "[locations] {name}: {}  (a name for policy rules; grants no access)",
+            roots.join(", ")
+        )?;
+    }
+    Ok(())
+}
+
 /// Run one contained agent from one locked configuration snapshot.
 pub(crate) async fn execute(
     config: &Path,
@@ -726,6 +753,8 @@ async fn hosted(
         }
     })?;
     boundary.disclose();
+    write_location_disclosures(&locked.locations, ::diagnostics::stderr().lock())
+        .map_err(|source| ConfigError::Disclosure { source })?;
     // The record waits for the trampoline's `exec` to succeed, so a containment or `exec` failure
     // after the spawn writes none.
     let name = locked.root.name().to_string();
@@ -837,7 +866,7 @@ fn prepare_contract(
     })?;
     // Before the record is stored, so no refusal sits between the record and the history of a
     // first run.
-    let operator = crate::record::config::policy_operator()?;
+    let (operator, locations) = crate::record::config::policy_operator(&record.locations)?;
     let sources: Vec<Policy> = request.policy.iter().cloned().collect();
     let policy_identity = telemetry::PolicyIdentity::of(&sources);
     let inputs = PolicyInputs {
@@ -877,6 +906,7 @@ fn prepare_contract(
         trailing: trailing_arguments(argv)?,
         policy,
         policy_identity,
+        locations,
         grammar_programs,
         sources: request.sources,
         owned,
@@ -961,6 +991,7 @@ mod tests {
             monty: true,
             gateway: Default::default(),
             limits: Default::default(),
+            locations: Default::default(),
             box_id: "box-0123456789abcdef".to_string(),
             box_dir: PathBuf::from("/var/lib/boxes/probe"),
             name: "probe".to_string(),
@@ -1496,6 +1527,35 @@ mod tests {
             String::from_utf8(output).expect("the announcement is UTF-8"),
             "strands-box: note[B0202]: [tool.aws-suite]: exposes ~/.aws/\\u{1b}[2J\\u{202e} (read)\n"
         );
+    }
+
+    #[test]
+    fn startup_discloses_each_location_root_as_written() {
+        let locations = BTreeMap::from([
+            (
+                "project".to_string(),
+                vec![PathBuf::from("~/src/app"), PathBuf::from("/srv/shared")],
+            ),
+            ("home".to_string(), vec![PathBuf::from("~")]),
+            ("odd".to_string(), vec![PathBuf::from("/srv/\u{1b}[2J")]),
+        ]);
+        let mut output = Vec::new();
+
+        write_location_disclosures(&locations, &mut output).expect("the disclosure writes");
+
+        assert_eq!(
+            String::from_utf8(output).expect("the disclosure is UTF-8"),
+            "strands-box: note[B0217]: [locations] home: ~  (a name for policy rules; grants no access)\n\
+             strands-box: note[B0217]: [locations] odd: /srv/\\u{1b}[2J  (a name for policy rules; grants no access)\n\
+             strands-box: note[B0217]: [locations] project: ~/src/app, /srv/shared  (a name for policy rules; grants no access)\n"
+        );
+    }
+
+    #[test]
+    fn startup_discloses_nothing_for_a_box_without_locations() {
+        let mut output = Vec::new();
+        write_location_disclosures(&BTreeMap::new(), &mut output).expect("the disclosure writes");
+        assert!(output.is_empty());
     }
 
     #[cfg(all(target_os = "linux", feature = "native-filesystem-policy"))]

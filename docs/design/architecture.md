@@ -331,6 +331,9 @@ interpreters are part of the code the operator must trust.
    whole-directory read, write, and execution contract. The line states that future mounts keep
    the trusted publisher's options. Local servers also get this disclosure before the agent starts
    and again when the server starts.
+   After the agent's grants, Box prints one line for each `[locations]` name and the directories
+   that a filesystem rule matches it on, because the policy text names a location and not its
+   directories.
 
    On Linux, `interpreter aliases for configured access` lists preserved interpreter spellings
    before the runtime-minimum section. Each line maps a spelling to a file the process's existing
