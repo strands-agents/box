@@ -19,7 +19,8 @@ and the branch name use `vmfs` paths and `VMFS_*` variables.
 | The broker, part 2: real DNS from the trusted VM, tunnels named by SNI or `Host`, the gateway serving TLS, plaintext HTTP/1 or raw bytes in a tunnel (HTTP or TLS never raw, even late or after a server's greeting), trust stores for GnuTLS/NSS and Java, `getpeername`, tools as their own uid | `exec-helper/src/netbroker.rs`, `exec-helper/src/main.rs` (`--tool-uid`), `crates/egress-gateway/src/proxy/server.rs` (`serve_tunnel`) on this branch, `policy-vm/policy-init.sh` (vsock 1030), `agent-vm/image-init.sh`, `workload/net-matrix.sh`, `workload/net/` |
 | Test suites | `host/boxfs-hostile.py` (raw FUSE frames), `agent-vm/boxfs.sh`, `agent-vm/coherence.sh`, `workload/` (`wl-sandbox.sh` with `exec-helper/src/bin/sandbox-probe.rs` for the sandbox) |
 | The libkrun vhost-user-fs check | `vhost-user-fs/` |
-| Findings | `REPORT.md` (the pair of VMs), `REPORT-boxfs.md`, `REPORT-boxfs-workload.md`, `REPORT-boxfs-macos.md`, `REPORT-vhost-user-fs.md`, `REPORT-exec-helper.md`, `REPORT-oci-image.md`, `REPORT-agent-sandbox.md`, `REPORT-egress-broker.md`, `REPORT-egress-broker-2.md` |
+| Both VMs on Firecracker (Marc Brooker's fork with in-place reset): a vhost-user-fs device, a host relay into boxfs, and a vsock bridge | `firecracker-vhost-user-fs.patch` (against the fork's `8dd225d31`), `vufs-relay/`, `host/fc-*.sh`, `host/fc-vsock-bridge.py`, `agent-vm/fc-*.sh`, `policy-vm/box-fc.toml` |
+| Findings | `REPORT.md` (the pair of VMs), `REPORT-boxfs.md`, `REPORT-boxfs-workload.md`, `REPORT-boxfs-macos.md`, `REPORT-vhost-user-fs.md`, `REPORT-exec-helper.md`, `REPORT-oci-image.md`, `REPORT-agent-sandbox.md`, `REPORT-egress-broker.md`, `REPORT-egress-broker-2.md`, `REPORT-firecracker.md` |
 | Step-through diagram | `fs-path.html` |
 
 Notes:

@@ -1,0 +1,20 @@
+# PROTOTYPE (Firecracker, file path only): box.toml without [egress.model]. The trusted VM has no
+# NIC yet, and the model secret (aws://) is resolved at startup from IMDS, which it cannot reach.
+name = "pair"
+box_dir = "/home/box/pair/state"
+policy = "policy.dw"
+
+[agent]
+command = ["/bin/bash", "/poc/stub.sh"]
+workspace = "/home/box/work"
+
+[agent.env]
+PATH = "/usr/bin:/bin"
+AWS_REGION = "us-west-2"
+
+[agent.filesystem]
+read_file = ["/poc/stub.sh"]
+exec = ["/usr/bin/sleep"]
+read = ["/handoff", "/home/box/work"]
+write = ["/handoff", "/home/box/work"]
+

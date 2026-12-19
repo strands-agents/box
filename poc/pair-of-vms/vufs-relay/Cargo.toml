@@ -1,0 +1,19 @@
+# PROTOTYPE: a host-side vhost-user-fs backend that forwards each FUSE request, unparsed, to boxfs.
+[package]
+name = "vufs-relay"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+vhost-user-backend = "0.24"
+vhost = { version = "0.18", features = ["vhost-user-backend"] }
+virtio-queue = "0.18"
+vm-memory = { version = "0.18", features = ["backend-mmap", "backend-atomic"] }
+vmm-sys-util = "0.15"
+virtio-bindings = "0.2"
+
+[profile.release]
+debug = 1

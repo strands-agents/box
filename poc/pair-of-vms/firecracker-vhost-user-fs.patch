@@ -1,0 +1,603 @@
+diff --git a/src/vmm/src/builder.rs b/src/vmm/src/builder.rs
+index 183214067..8270f8353 100644
+--- a/src/vmm/src/builder.rs
++++ b/src/vmm/src/builder.rs
+@@ -306,6 +306,18 @@ pub fn build_microvm_for_boot(
+         pmem_devices,
+         event_manager,
+     )?;
++    // PROTOTYPE: vhost-user-fs devices.
++    for fs in vm_resources.fs.devices.iter() {
++        let id = fs.lock().expect("Poisoned lock").id.clone();
++        device_manager.attach_boot_virtio_device(
++            &vm,
++            id,
++            fs.clone(),
++            &mut boot_cmdline,
++            event_manager,
++            true,
++        )?;
++    }
+ 
+     if let Some(unix_vsock) = vm_resources.vsock.get() {
+         attach_unixsock_vsock_device(
+diff --git a/src/vmm/src/device_manager/pci_mngr.rs b/src/vmm/src/device_manager/pci_mngr.rs
+index 812a25a2e..90445119a 100644
+--- a/src/vmm/src/device_manager/pci_mngr.rs
++++ b/src/vmm/src/device_manager/pci_mngr.rs
+@@ -760,6 +760,10 @@ impl<'a> Persist<'a> for PciDevices {
+                         transport_state,
+                     })
+                 }
++                // PROTOTYPE: vhost-user-fs is not snapshotted; its state lives in the backend.
++                VirtioDeviceType::Fs => {
++                    warn!("vhost-user-fs devices are not saved in a snapshot");
++                }
+             }
+         }
+ 
+diff --git a/src/vmm/src/device_manager/persist.rs b/src/vmm/src/device_manager/persist.rs
+index a44d47b61..42696d7c1 100644
+--- a/src/vmm/src/device_manager/persist.rs
++++ b/src/vmm/src/device_manager/persist.rs
+@@ -438,6 +438,10 @@ impl<'a> Persist<'a> for MMIOVirtioDevices {
+                         transport_state,
+                     });
+                 }
++                // PROTOTYPE: vhost-user-fs is not snapshotted; its state lives in the backend.
++                VirtioDeviceType::Fs => {
++                    crate::logger::warn!("vhost-user-fs devices are not saved in a snapshot");
++                }
+             };
+ 
+             Ok(())
+diff --git a/src/vmm/src/devices/virtio/device.rs b/src/vmm/src/devices/virtio/device.rs
+index 5eac018d5..2a7995ca7 100644
+--- a/src/vmm/src/devices/virtio/device.rs
++++ b/src/vmm/src/devices/virtio/device.rs
+@@ -70,6 +70,7 @@ pub enum VirtioDeviceType {
+     Vsock = virtio_ids::VIRTIO_ID_VSOCK as u8,
+     Mem = virtio_ids::VIRTIO_ID_MEM as u8,
+     Pmem = virtio_ids::VIRTIO_ID_PMEM as u8,
++    Fs = virtio_ids::VIRTIO_ID_FS as u8,
+ }
+ 
+ /// Unique identifier for a virtio device: its type and string ID.
+diff --git a/src/vmm/src/devices/virtio/fs/device.rs b/src/vmm/src/devices/virtio/fs/device.rs
+new file mode 100644
+index 000000000..c94709fed
+--- /dev/null
++++ b/src/vmm/src/devices/virtio/fs/device.rs
+@@ -0,0 +1,230 @@
++// Copyright 2026 Amazon.com, Inc. or its affiliates. All Rights Reserved.
++// SPDX-License-Identifier: Apache-2.0
++
++//! PROTOTYPE: the vhost-user-fs device. Modelled on the vhost-user-blk device.
++
++use std::ops::Deref;
++use std::sync::Arc;
++
++use vhost::vhost_user::Frontend;
++use vhost::vhost_user::message::*;
++use vmm_sys_util::eventfd::EventFd;
++
++use super::{FS_CONFIG_SPACE_SIZE, QUEUE_SIZE, VhostUserFsError};
++use crate::devices::virtio::ActivateError;
++use crate::devices::virtio::device::{ActiveState, DeviceState, VirtioDevice, VirtioDeviceType};
++use crate::devices::virtio::generated::virtio_config::VIRTIO_F_VERSION_1;
++use crate::devices::virtio::queue::{Queue, QueueConfig};
++use crate::devices::virtio::transport::VirtioInterrupt;
++use crate::devices::virtio::vhost_user::{VhostUserHandleBackend, VhostUserHandleImpl};
++use crate::logger::log_dev_preview_warning;
++use crate::vmm_config::fs::FsDeviceConfig;
++use crate::vstate::memory::GuestMemoryMmap;
++use crate::{MutEventSubscriber, impl_device_type};
++
++/// The most request queues this frontend offers; one more queue is the high-priority queue.
++pub const MAX_REQUEST_QUEUES: u16 = 8;
++
++const AVAILABLE_FEATURES: u64 =
++    (1 << VIRTIO_F_VERSION_1) | VhostUserVirtioFeatures::PROTOCOL_FEATURES.bits();
++
++pub type VhostUserFs = VhostUserFsImpl<Frontend>;
++
++/// vhost-user-fs device.
++pub struct VhostUserFsImpl<T: VhostUserHandleBackend> {
++    pub avail_features: u64,
++    pub acked_features: u64,
++    pub config_space: Vec<u8>,
++    pub activate_evt: EventFd,
++
++    pub queues: Vec<Queue>,
++    pub queue_evts: Vec<EventFd>,
++    pub device_state: DeviceState,
++
++    pub id: String,
++    pub vu_handle: VhostUserHandleImpl<T>,
++    pub vu_acked_protocol_features: u64,
++}
++
++impl<T: VhostUserHandleBackend> std::fmt::Debug for VhostUserFsImpl<T> {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.debug_struct("VhostUserFsImpl")
++            .field("id", &self.id)
++            .field("avail_features", &self.avail_features)
++            .field("acked_features", &self.acked_features)
++            .field("queues", &self.queues.len())
++            .field("device_state", &self.device_state)
++            .field("vu_handle", &self.vu_handle)
++            .finish()
++    }
++}
++
++impl<T: VhostUserHandleBackend> VhostUserFsImpl<T> {
++    /// Connect to the backend, negotiate features, read the config space, and size the queues
++    /// from the backend's `num_request_queues`.
++    pub fn new(config: &FsDeviceConfig) -> Result<Self, VhostUserFsError> {
++        log_dev_preview_warning("vhost-user-fs device", Option::None);
++        let max_queues = u64::from(MAX_REQUEST_QUEUES) + 1;
++        let mut vu_handle = VhostUserHandleImpl::<T>::new(&config.socket, max_queues)
++            .map_err(VhostUserFsError::VhostUser)?;
++        let (backend_acked_features, acked_protocol_features) = vu_handle
++            .negotiate_features(
++                AVAILABLE_FEATURES,
++                VhostUserProtocolFeatures::CONFIG | VhostUserProtocolFeatures::MQ,
++            )
++            .map_err(VhostUserFsError::VhostUser)?;
++        if acked_protocol_features & VhostUserProtocolFeatures::CONFIG.bits() == 0 {
++            return Err(VhostUserFsError::NoConfig);
++        }
++        let buffer = [0u8; FS_CONFIG_SPACE_SIZE as usize];
++        let (_, config_space) = vu_handle
++            .vu
++            .get_config(0, FS_CONFIG_SPACE_SIZE, VhostUserConfigFlags::WRITABLE, &buffer)
++            .map_err(VhostUserFsError::Vhost)?;
++        let request_queues = config_space
++            .get(36..40)
++            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
++            .unwrap_or(0);
++        if request_queues == 0 || request_queues > u32::from(MAX_REQUEST_QUEUES) {
++            return Err(VhostUserFsError::RequestQueues(
++                request_queues,
++                MAX_REQUEST_QUEUES,
++            ));
++        }
++        let num_queues = request_queues as usize + 1;
++        let queues = (0..num_queues).map(|_| Queue::new(QUEUE_SIZE)).collect();
++        let queue_evts = (0..num_queues)
++            .map(|_| EventFd::new(libc::EFD_NONBLOCK).map_err(VhostUserFsError::EventFd))
++            .collect::<Result<Vec<_>, _>>()?;
++        let activate_evt = EventFd::new(libc::EFD_NONBLOCK).map_err(VhostUserFsError::EventFd)?;
++        Ok(Self {
++            avail_features: backend_acked_features,
++            acked_features: backend_acked_features
++                & VhostUserVirtioFeatures::PROTOCOL_FEATURES.bits(),
++            config_space,
++            activate_evt,
++            queues,
++            queue_evts,
++            device_state: DeviceState::Inactive,
++            id: config.fs_id.clone(),
++            vu_handle,
++            vu_acked_protocol_features: acked_protocol_features,
++        })
++    }
++
++    /// The config this device was built from.
++    pub fn config(&self) -> FsDeviceConfig {
++        FsDeviceConfig {
++            fs_id: self.id.clone(),
++            socket: self.vu_handle.socket_path.clone(),
++        }
++    }
++}
++
++impl<T: VhostUserHandleBackend + Send + 'static> VirtioDevice for VhostUserFsImpl<T>
++where
++    VhostUserFsImpl<T>: MutEventSubscriber,
++{
++    impl_device_type!(VirtioDeviceType::Fs);
++
++    fn id(&self) -> &str {
++        &self.id
++    }
++
++    fn avail_features(&self) -> u64 {
++        self.avail_features
++    }
++
++    fn acked_features(&self) -> u64 {
++        self.acked_features
++    }
++
++    fn set_acked_features(&mut self, acked_features: u64) {
++        self.acked_features = acked_features;
++    }
++
++    fn num_queues(&self) -> usize {
++        self.queues.len()
++    }
++
++    fn queue_config(&self, index: usize) -> Option<&QueueConfig> {
++        self.queues.get(index).map(|queue| &queue.config)
++    }
++
++    fn queue_config_mut(&mut self, index: usize) -> Option<&mut QueueConfig> {
++        self.queues.get_mut(index).map(|queue| &mut queue.config)
++    }
++
++    fn queue_event(&self, index: usize) -> Option<&EventFd> {
++        self.queue_evts.get(index)
++    }
++
++    fn interrupt_trigger(&self) -> &dyn VirtioInterrupt {
++        self.device_state
++            .active_state()
++            .expect("Device is not initialized")
++            .interrupt
++            .deref()
++    }
++
++    fn config_as_bytes(&self) -> &[u8] {
++        self.config_space.as_slice()
++    }
++
++    fn write_config(&mut self, _offset: u64, _data: &[u8]) {
++        // The virtio-fs config space is read-only to the driver.
++    }
++
++    fn activate(
++        &mut self,
++        mem: GuestMemoryMmap,
++        interrupt: Arc<dyn VirtioInterrupt>,
++    ) -> Result<(), ActivateError> {
++        assert!(!self.is_activated());
++
++        // The driver initializes only the queues it uses; hand the backend those, by their real
++        // index (the high-priority queue is 0, request queues follow).
++        let mut ready = Vec::new();
++        for (i, q) in self.queues.iter_mut().enumerate() {
++            if q.config.ready {
++                q.initialize(&mem)
++                    .map_err(ActivateError::QueueMemoryError)?;
++                ready.push(i);
++            }
++        }
++        let queues: Vec<(usize, &Queue, &EventFd)> = ready
++            .iter()
++            .map(|&i| (i, &self.queues[i], &self.queue_evts[i]))
++            .collect();
++
++        self.vu_handle
++            .set_features(self.acked_features)
++            .and_then(|()| self.vu_handle.setup_backend(&mem, &queues, interrupt.clone()))
++            .map_err(ActivateError::VhostUser)?;
++        self.device_state = DeviceState::Activated(ActiveState { mem, interrupt });
++        Ok(())
++    }
++
++    fn is_activated(&self) -> bool {
++        self.device_state.is_activated()
++    }
++
++    fn deactivate(&mut self) {
++        self.device_state = DeviceState::Inactive;
++    }
++
++    fn _reset(&mut self) -> bool {
++        // As for vhost-user-blk: the backend keeps the guest memory and keeps serving.
++        false
++    }
++
++    fn reset_queues(&mut self) {
++        self.queues.iter_mut().for_each(Queue::reset);
++    }
++
++    fn commit_dirty(&self) {
++        for queue in &self.queues {
++            queue.commit_dirty();
++        }
++    }
++}
+diff --git a/src/vmm/src/devices/virtio/fs/event_handler.rs b/src/vmm/src/devices/virtio/fs/event_handler.rs
+new file mode 100644
+index 000000000..26352dedf
+--- /dev/null
++++ b/src/vmm/src/devices/virtio/fs/event_handler.rs
+@@ -0,0 +1,23 @@
++// Copyright 2026 Amazon.com, Inc. or its affiliates. All Rights Reserved.
++// SPDX-License-Identifier: Apache-2.0
++use event_manager::{EventOps, Events, MutEventSubscriber};
++use vmm_sys_util::epoll::EventSet;
++
++use super::VhostUserFs;
++use crate::logger::error;
++
++impl MutEventSubscriber for VhostUserFs {
++    fn process(&mut self, event: Events, ops: &mut EventOps) {
++        // The backend serves the queues; the only event is activation, consumed once.
++        let _ = self.activate_evt.read();
++        if let Err(err) = ops.remove(event) {
++            error!("vhost-user-fs: failed to unregister the activate event: {}", err);
++        }
++    }
++
++    fn init(&mut self, ops: &mut EventOps) {
++        if let Err(err) = ops.add(Events::new(&self.activate_evt, EventSet::IN)) {
++            error!("vhost-user-fs: failed to register the activate event: {}", err);
++        }
++    }
++}
+diff --git a/src/vmm/src/devices/virtio/fs/mod.rs b/src/vmm/src/devices/virtio/fs/mod.rs
+new file mode 100644
+index 000000000..f0cd41abd
+--- /dev/null
++++ b/src/vmm/src/devices/virtio/fs/mod.rs
+@@ -0,0 +1,33 @@
++// Copyright 2026 Amazon.com, Inc. or its affiliates. All Rights Reserved.
++// SPDX-License-Identifier: Apache-2.0
++
++//! PROTOTYPE: a vhost-user-fs frontend. Firecracker attaches a virtio-fs device (virtio ID 26)
++//! and hands its queues and guest memory to an external vhost-user-fs backend, which owns the
++//! config space (the mount tag and the number of request queues).
++
++pub mod device;
++pub mod event_handler;
++
++pub use self::device::{VhostUserFs, VhostUserFsImpl};
++use crate::devices::virtio::vhost_user::VhostUserError;
++
++/// The size of each queue Firecracker offers the guest.
++pub const QUEUE_SIZE: u16 = 1024;
++
++/// The virtio-fs config space: a 36-byte tag and a `u32` number of request queues.
++pub const FS_CONFIG_SPACE_SIZE: u32 = 40;
++
++/// vhost-user-fs device error.
++#[derive(Debug, thiserror::Error, displaydoc::Display)]
++pub enum VhostUserFsError {
++    /// Vhost-user error: {0}
++    VhostUser(VhostUserError),
++    /// Vhost error: {0}
++    Vhost(vhost::Error),
++    /// The backend did not negotiate VHOST_USER_PROTOCOL_F_CONFIG, so there is no mount tag
++    NoConfig,
++    /// The backend asks for {0} request queues; this frontend serves 1 to {1}
++    RequestQueues(u32, u16),
++    /// Error opening eventfd: {0}
++    EventFd(std::io::Error),
++}
+diff --git a/src/vmm/src/devices/virtio/mod.rs b/src/vmm/src/devices/virtio/mod.rs
+index ea9bb71e2..bd649bb1c 100644
+--- a/src/vmm/src/devices/virtio/mod.rs
++++ b/src/vmm/src/devices/virtio/mod.rs
+@@ -15,6 +15,7 @@ use crate::devices::virtio::net::TapError;
+ pub mod balloon;
+ pub mod block;
+ pub mod device;
++pub mod fs;
+ pub mod generated;
+ mod iov_deque;
+ pub mod iovec;
+diff --git a/src/vmm/src/devices/virtio/transport/mmio.rs b/src/vmm/src/devices/virtio/transport/mmio.rs
+index 4706357b7..3d397908b 100644
+--- a/src/vmm/src/devices/virtio/transport/mmio.rs
++++ b/src/vmm/src/devices/virtio/transport/mmio.rs
+@@ -286,6 +286,10 @@ impl BusDevice for MmioTransport {
+                     }
+                     0x70 => self.device_status,
+                     0xfc => self.config_generation,
++                    // PROTOTYPE: shared memory regions (virtio 1.2, 4.2.2). Firecracker has
++                    // none, which the spec says is a length of all ones; the 0 an unknown read
++                    // gives makes the virtio-fs driver try to map an empty DAX window and fail.
++                    0xb0..=0xbc => 0xffff_ffff,
+                     _ => {
+                         warn!("unknown virtio mmio register read: {:#x}", offset);
+                         return;
+@@ -349,6 +353,8 @@ impl BusDevice for MmioTransport {
+                     0x94 => self.update_queue_field(|q| hi(&mut q.avail_ring_address, v)),
+                     0xa0 => self.update_queue_field(|q| lo(&mut q.used_ring_address, v)),
+                     0xa4 => self.update_queue_field(|q| hi(&mut q.used_ring_address, v)),
++                    // PROTOTYPE: SHMSel; there are no shared memory regions to select.
++                    0xac => {}
+                     _ => {
+                         warn!("unknown virtio mmio register write: {:#x}", offset);
+                     }
+diff --git a/src/vmm/src/lib.rs b/src/vmm/src/lib.rs
+index dc4427755..d122a4b4a 100644
+--- a/src/vmm/src/lib.rs
++++ b/src/vmm/src/lib.rs
+@@ -380,6 +380,7 @@ impl Vmm {
+         let mut net = Vec::new();
+         let mut net_with_mmds = Vec::new();
+         let mut pmem = Vec::new();
++        let mut fs_devices = Vec::new();
+         let mut balloon = None;
+         let mut vsock = None;
+         let mut entropy = None;
+@@ -432,6 +433,14 @@ impl Vmm {
+                         memory_hotplug = Some(MemoryHotplugConfig::from(m));
+                     }
+                 }
++                VirtioDeviceType::Fs => {
++                    if let Some(f) = device
++                        .as_any()
++                        .downcast_ref::<crate::devices::virtio::fs::VhostUserFs>()
++                    {
++                        fs_devices.push(f.config());
++                    }
++                }
+             });
+ 
+         if let Some(pci_devices) = self.device_manager.pci_devices() {
+@@ -466,6 +475,7 @@ impl Vmm {
+             vsock,
+             entropy,
+             pmem_devices: pmem,
++            fs_devices,
+             // serial_config is marked serde(skip) so that it doesnt end up in snapshots
+             serial_config: None,
+             memory_hotplug,
+diff --git a/src/vmm/src/resources.rs b/src/vmm/src/resources.rs
+index 18339db50..0dd287c79 100644
+--- a/src/vmm/src/resources.rs
++++ b/src/vmm/src/resources.rs
+@@ -27,6 +27,7 @@ use crate::vmm_config::device_passthrough::{
+ use crate::vmm_config::drive::*;
+ use crate::vmm_config::enclave::EnclaveConfig;
+ use crate::vmm_config::entropy::*;
++use crate::vmm_config::fs::{FsBuilder, FsConfigError, FsDeviceConfig};
+ use crate::vmm_config::instance_info::InstanceInfo;
+ use crate::vmm_config::machine_config::{MachineConfig, MachineConfigError, MachineConfigUpdate};
+ use crate::vmm_config::memory_hotplug::{MemoryHotplugConfig, MemoryHotplugConfigError};
+@@ -71,6 +72,8 @@ pub enum ResourcesError {
+     EntropyConfig(#[from] EntropyDeviceError),
+     /// Pmem device error: {0}
+     PmemConfig(#[from] PmemConfigError),
++    /// vhost-user-fs device error: {0}
++    FsConfig(#[from] FsConfigError),
+     /// Memory hotplug config error: {0}
+     MemoryHotplugConfig(#[from] MemoryHotplugConfigError),
+     /// Device passthrough config error: {0}
+@@ -114,6 +117,9 @@ pub struct VmmConfig {
+     pub entropy: Option<EntropyDeviceConfig>,
+     #[serde(default, rename = "pmem")]
+     pub pmem_devices: Vec<PmemConfig>,
++    /// PROTOTYPE: vhost-user-fs devices.
++    #[serde(default)]
++    pub fs_devices: Vec<FsDeviceConfig>,
+     #[serde(skip)]
+     pub serial_config: Option<SerialConfig>,
+     pub memory_hotplug: Option<MemoryHotplugConfig>,
+@@ -144,6 +150,8 @@ pub struct VmResources {
+     pub entropy: EntropyDeviceBuilder,
+     /// The pmem device configs.
+     pub pmem: PmemBuilder,
++    /// PROTOTYPE: the vhost-user-fs devices.
++    pub fs: FsBuilder,
+     /// The memory hotplug configuration.
+     pub memory_hotplug: Option<MemoryHotplugConfig>,
+     /// The optional Mmds data store.
+@@ -277,6 +285,10 @@ impl VmResources {
+             resources.build_pmem_device(pmem_config)?;
+         }
+ 
++        for fs_config in vmm_config.fs_devices.into_iter() {
++            resources.fs.insert(fs_config)?;
++        }
++
+         if let Some(serial_cfg) = vmm_config.serial_config {
+             resources.serial_out_path = serial_cfg.serial_out_path;
+             resources.serial_rate_limiter_cfg = serial_cfg.rate_limiter;
+@@ -620,10 +632,12 @@ impl VmResources {
+         {
+             return true;
+         }
+-        self.block
+-            .devices
+-            .iter()
+-            .any(|b| b.lock().expect("Poisoned lock").is_vhost_user())
++        !self.fs.devices.is_empty()
++            || self
++                .block
++                .devices
++                .iter()
++                .any(|b| b.lock().expect("Poisoned lock").is_vhost_user())
+     }
+ 
+     /// Total size in bytes of guest memory: the given DRAM regions plus the virtio-mem
+@@ -728,6 +742,7 @@ impl From<&VmResources> for VmmConfig {
+             vsock: resources.vsock.config(),
+             entropy: resources.entropy.config(),
+             pmem_devices: resources.pmem.configs.clone(),
++            fs_devices: resources.fs.configs(),
+             // serial_config is marked serde(skip) so that it doesnt end up in snapshots.
+             serial_config: None,
+             memory_hotplug: resources.memory_hotplug.clone(),
+@@ -855,6 +870,7 @@ mod tests {
+             mmds_size_limit: HTTP_MAX_PAYLOAD_SIZE,
+             entropy: Default::default(),
+             pmem: Default::default(),
++            fs: Default::default(),
+             pci_enabled: false,
+             serial_out_path: None,
+             serial_rate_limiter_cfg: None,
+diff --git a/src/vmm/src/vmm_config/fs.rs b/src/vmm/src/vmm_config/fs.rs
+new file mode 100644
+index 000000000..5d8a6d1a3
+--- /dev/null
++++ b/src/vmm/src/vmm_config/fs.rs
+@@ -0,0 +1,60 @@
++// Copyright 2026 Amazon.com, Inc. or its affiliates. All Rights Reserved.
++// SPDX-License-Identifier: Apache-2.0
++
++//! PROTOTYPE: configuration of vhost-user-fs devices (`fs-devices` in the config file).
++
++use std::sync::{Arc, Mutex};
++
++use serde::{Deserialize, Serialize};
++
++use crate::devices::virtio::fs::{VhostUserFs, VhostUserFsError};
++
++/// One vhost-user-fs device: an id, and the backend's vhost-user socket.
++#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
++#[serde(deny_unknown_fields)]
++pub struct FsDeviceConfig {
++    /// Unique identifier of the device.
++    pub fs_id: String,
++    /// Path of the backend's vhost-user socket. The backend supplies the mount tag.
++    pub socket: String,
++}
++
++/// Errors configuring a vhost-user-fs device.
++#[derive(Debug, thiserror::Error, displaydoc::Display)]
++pub enum FsConfigError {
++    /// A vhost-user-fs device with id {0} already exists
++    DuplicateId(String),
++    /// Cannot create the vhost-user-fs device: {0}
++    CreateDevice(#[from] VhostUserFsError),
++}
++
++/// The vhost-user-fs devices, connected to their backends when configured.
++#[derive(Debug, Default)]
++pub struct FsBuilder {
++    /// The devices, in configuration order.
++    pub devices: Vec<Arc<Mutex<VhostUserFs>>>,
++}
++
++impl FsBuilder {
++    /// Connect to the backend and add the device.
++    pub fn insert(&mut self, config: FsDeviceConfig) -> Result<(), FsConfigError> {
++        if self
++            .devices
++            .iter()
++            .any(|d| d.lock().expect("Poisoned lock").id == config.fs_id)
++        {
++            return Err(FsConfigError::DuplicateId(config.fs_id));
++        }
++        let device = VhostUserFs::new(&config)?;
++        self.devices.push(Arc::new(Mutex::new(device)));
++        Ok(())
++    }
++
++    /// The configs of the devices.
++    pub fn configs(&self) -> Vec<FsDeviceConfig> {
++        self.devices
++            .iter()
++            .map(|d| d.lock().expect("Poisoned lock").config())
++            .collect()
++    }
++}
+diff --git a/src/vmm/src/vmm_config/mod.rs b/src/vmm/src/vmm_config/mod.rs
+index 2ddccc8d4..0dab41c88 100644
+--- a/src/vmm/src/vmm_config/mod.rs
++++ b/src/vmm/src/vmm_config/mod.rs
+@@ -21,6 +21,8 @@ pub mod drive;
+ pub mod enclave;
+ /// Wrapper for configuring the entropy device attached to the microVM.
+ pub mod entropy;
++/// PROTOTYPE: wrapper for configuring vhost-user-fs devices.
++pub mod fs;
+ /// Wrapper over the microVM general information attached to the microVM.
+ pub mod instance_info;
+ /// Wrapper for configuring the memory and CPU of the microVM.
