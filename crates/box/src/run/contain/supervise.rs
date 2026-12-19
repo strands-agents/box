@@ -444,7 +444,7 @@ pub(crate) struct Contained {
     /// The box's hold on `[::1]` at each of the agent's `loopback_ports`, for exactly the workload's
     /// lifetime.
     #[cfg(target_os = "macos")]
-    _loopback: Vec<LoopbackHold>,
+    loopback: Vec<LoopbackHold>,
 
     /// This box's trusted half. It outlives the workload it decides for: dropping it unbinds the
     /// broker socket, joins the gateway's thread, withdraws the live record, and releases the box
@@ -511,7 +511,7 @@ impl Contained {
             _relays: Vec::new(),
             _ingress: Vec::new(),
             #[cfg(target_os = "macos")]
-            _loopback: Vec::new(),
+            loopback: Vec::new(),
             hosted,
             diagnostics: None,
         })
@@ -741,7 +741,7 @@ impl Contained {
             _relays: relays,
             _ingress: ingress,
             #[cfg(target_os = "macos")]
-            _loopback: loopback,
+            loopback,
             hosted,
             #[cfg(unix)]
             diagnostics,
@@ -770,6 +770,15 @@ impl Contained {
         if matches!(completion, Completion::Hosted(_)) {
             let _ = self.group.stop().await;
         }
+        // No grace on macOS for a box with its own ports: the agent shares the host's loopback, so a
+        // client that outlives its server would call whichever program took the port.
+        #[cfg(target_os = "macos")]
+        let termination_result = if self.loopback.is_empty() {
+            self.group.release().await
+        } else {
+            self.group.terminate()
+        };
+        #[cfg(not(target_os = "macos"))]
         let termination_result = self.group.release().await;
         // A piped run never claimed the terminal, so there is nothing to give back.
         let terminal_result = match self.terminal.as_mut() {

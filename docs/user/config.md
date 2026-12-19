@@ -854,6 +854,8 @@ loopback_ports = [50123]
 - On macOS the box refuses to start when another process listens on the port at `127.0.0.1` or
   `[::1]`. Then the box listens on `[::1]:<port>` itself until the run ends and closes each caller
   there, so the agent's connections to `localhost:<port>` reach no other program over IPv6.
+- On macOS, when the agent's command exits, the box kills each process that it left at once. On the
+  shared loopback, a client that outlived its server would call whichever program took the port.
 - A local process of any user can connect to the agent's server on `127.0.0.1:<port>`, as with any
   loopback port, so the server needs its own password.
 - A port of 0, a port named twice, and a port that an `[[agent.ingress]]` entry uses are refused.
