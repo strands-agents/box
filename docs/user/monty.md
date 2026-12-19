@@ -97,9 +97,17 @@ and a path under the operator's home starts with `~/`.
 | `Path.write_text()`, `Path.write_bytes()`, and `open()` in a mode that writes or appends | `fs:write` | `write_content` |
 | `os.stat()`, `Path.exists()`, `Path.is_file()`, `Path.is_dir()`, `Path.is_symlink()` | `fs:read` | `read_metadata` |
 | `os.listdir()`, `Path.iterdir()` | `fs:read` | `enumerate` |
+| `os.scandir()`, `os.walk()`, `Path.walk()`, `Path.glob()`, `Path.rglob()` | `fs:read` | `enumerate` for each directory Box lists, and `read_metadata` for each entry |
 | `Path.mkdir()` | `fs:write` | `create_dir` |
 | `Path.unlink()`, `Path.rmdir()` | `fs:delete` | `remove_file`, `remove_dir` |
 | `Path.rename(destination)` | `fs:read` on the source, `fs:move` on each path, and `fs:delete` on a destination that exists | `read_content`, `rename`, and `remove_file` or `remove_dir` |
+
+Box walks a scan or glob one directory at a time, the way Strands Shell's `find` walks a tree, so
+a rule about a path inside the tree applies to it. A directory that policy refuses to list appears
+empty. An entry that Box refuses to describe is left out with no error. That includes an entry that
+policy refuses and a symbolic link. A refused root raises the refusal, as `os.listdir()` does:
+`os.scandir()` raises it, `os.walk()` passes it to `onerror`, and a glob yields nothing. One script
+examines at most 10,000 entries across all its scans, then raises `RuntimeError`.
 
 Each read or write on a handle from `open()` is decided again. `os.stat()` returns the real size
 and file type, with `st_uid` and `st_gid` set to `0` and `st_nlink` set to `1`.
@@ -114,7 +122,6 @@ These raise an error whatever the policy says:
 | `Path.resolve()`, `Path.absolute()` | `RuntimeError: Path.resolve: not supported by this box's Python (Monty)` | The path as written |
 | `os.getenv()`, `os.environ` | `RuntimeError: 'os.getenv' is not supported in this environment` | A value in the script's source |
 | `Path.mkdir(parents=True)` | `PermissionError` | One `mkdir()` for each level |
-| `os.scandir()`, `os.walk()`, `Path.walk()`, `Path.glob()`, `Path.rglob()` | `RuntimeError: os.scandir, os.walk, Path.walk, Path.glob, and Path.rglob: not supported by this box's Python (Monty)` | `os.listdir()` or `Path.iterdir()` for each directory |
 | A path outside the hosted filesystem roots | `PermissionError: <path>: outside this box's home and every declared bind` | A path under one of the hosted filesystem roots |
 | A path that is a symbolic link, or has one in it | `PermissionError: <path>: resolves to a different path, so it is not the identity policy judged` | The path of the file the link points to |
 | The box directory, or the `box.toml` and `policy.dw` this run loaded | `PermissionError: <path>: resolves into trusted Box state, which no policy may open`, or `resolves to an authority source that this run loaded` | A path outside the box directory |

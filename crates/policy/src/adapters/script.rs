@@ -181,8 +181,9 @@ impl<'p> ScriptPolicyInterceptor<'p> {
             // --- enumeration ---
             OsFunctionCall::Iterdir(p) => fs(p.as_str(), FsOperation::Enumerate),
             // `os.scandir`, `os.walk`, and `glob` read a bounded subtree in one call, returning
-            // each entry's kind and metadata. One decision on the root cannot bound the
-            // descendants it discloses, so the scan is refused, like `Mkdir { parents: true }`.
+            // each entry's kind. One decision on the root cannot bound the descendants it
+            // discloses, so the scan is refused here. A host serves it by admitting each listing
+            // as an `Iterdir` and each entry as a `Stat`, as Shell `find` does.
             OsFunctionCall::Scan(_) => None,
 
             // --- content writes ---

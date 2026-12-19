@@ -18,6 +18,8 @@ use crate::run::telemetry::{DecisionRecorder, EffectiveDecision, ObservationCapt
 pub(super) struct MontyPep<'p> {
     pub(super) policy: ScriptPolicyInterceptor<'p>,
     pub(super) recorder: Arc<DecisionRecorder>,
+    /// Scan entries this script may still examine, across all of its scans.
+    pub(super) scan_budget: std::sync::atomic::AtomicUsize,
 }
 
 impl<'p> MontyPep<'p> {
@@ -54,10 +56,6 @@ impl<'p> MontyPep<'p> {
 }
 
 /// Admit one suspension, perform it if permitted, and report the outcome.
-/// The refusal of a subtree scan, which names the Python calls that make one.
-const SCAN_UNSUPPORTED: &str = "os.scandir, os.walk, Path.walk, Path.glob, and Path.rglob: \
-                                not supported by this box's Python (Monty)";
-
 pub(super) fn admit_and_perform(
     interceptor: &MontyPep<'_>,
     mut call: OsFunctionCall,
@@ -69,14 +67,10 @@ pub(super) fn admit_and_perform(
         .map(str::to_string)
         .unwrap_or_else(|| call.name().to_string());
 
-    // A subtree scan is refused before admission, which refuses it too, as a `RuntimeError`: walks
-    // and globs absorb an `OSError` such as `PermissionError` and yield nothing, so a script would
-    // read a refused scan as an empty directory.
-    if matches!(call, OsFunctionCall::Scan(_)) {
-        return Err(MontyException::new(
-            ExcType::RuntimeError,
-            Some(SCAN_UNSUPPORTED.to_string()),
-        ));
+    // One decision on a scan's root cannot bound the subtree it returns, so the box walks the tree
+    // itself and admits each listing and each entry as the script's own `listdir` and `stat` would be.
+    if let OsFunctionCall::Scan(args) = &call {
+        return super::scan::serve(interceptor, args, reach);
     }
 
     // A rename authorizes two endpoints, so keep both authored spellings before rooting — each
@@ -868,7 +862,7 @@ mod tests {
     use std::path::PathBuf;
 
     use monty_types::{
-        GetenvArgs, MkdirCallArgs, PathBytesDataArgs, PathStringDataArgs, RenameCallArgs, ScanArgs,
+        GetenvArgs, MkdirCallArgs, PathBytesDataArgs, PathStringDataArgs, RenameCallArgs,
         WriteBytesAtArgs,
     };
     use policy::{Decision, DecisionObserver, GovernedBox, Policy, PolicyEngine, Principal};
@@ -1026,6 +1020,7 @@ mod tests {
                 GovernedBox::assigned("codex"),
             ),
             recorder: Arc::clone(&recorder),
+            scan_budget: super::super::scan::MAX_SCAN_ENTRIES.into(),
         };
 
         let refusal = admit_and_perform(
@@ -1331,6 +1326,7 @@ mod tests {
                 GovernedBox::assigned("codex"),
             ),
             recorder: DecisionRecorder::discarding(),
+            scan_budget: super::super::scan::MAX_SCAN_ENTRIES.into(),
         }
     }
 
@@ -1345,6 +1341,7 @@ mod tests {
                     GovernedBox::assigned("codex"),
                 ),
                 recorder: Arc::clone(&recorder),
+                scan_budget: super::super::scan::MAX_SCAN_ENTRIES.into(),
             },
             recorder,
         )
@@ -1653,28 +1650,6 @@ mod tests {
             std::fs::read(&trust).expect("the file is readable"),
             b"trusted"
         );
-    }
-
-    /// A subtree scan (`os.walk`, `os.scandir`, `glob`) is refused even under a permissive policy,
-    /// as a `RuntimeError`, which a walk or glob does not absorb.
-    #[test]
-    fn a_subtree_scan_is_refused() {
-        let (root, reach) = fixture();
-        std::fs::create_dir(home(&root).join("d")).expect("a dir");
-        let policy = permissive();
-
-        let refusal = admit_and_perform(
-            &interceptor(&policy),
-            OsFunctionCall::Scan(ScanArgs::listing(
-                MontyPath::new("d".to_string()),
-                None,
-                false,
-            )),
-            &reach,
-        )
-        .expect_err("one decision cannot bound a subtree");
-
-        assert_eq!(refusal.exc_type(), ExcType::RuntimeError);
     }
 
     /// `open(p, "a")` appends and does not truncate.
