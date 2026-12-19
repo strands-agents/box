@@ -75,6 +75,9 @@ Box also imports `model`, `model_verbosity`, `model_reasoning_effort`, `personal
 your Codex folder's `config.toml`, and keeps each up to date: a value you change on your machine
 replaces the box's, and a value you change only in the box stays until you change it on your
 machine.
+The first run after you update `box` has no record of these values yet. On that run, your
+machine's value replaces each one that differs in the box, and `box` prints a line for each.
+To keep a box value, set it again in the box.
 Trust saved for a repository root comes in when you run Box from that root.
 If neither has a model set,
 Codex uses its own default. Other settings, except `mcp_servers`, and your sessions stay outside
