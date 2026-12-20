@@ -3716,37 +3716,98 @@ mod tests {
         );
     }
 
+    /// The catalog's window of remembered declaration digests.
+    const REMEMBERED_DECLARATIONS_FOR_TESTS: usize = 4096;
+
+    /// A catalog of 100 tools, `t0` to `t99`, each of whose inputs also names the optional
+    /// property `v{version}`, so each version declares every tool differently.
+    fn many_tool_catalog(version: usize) -> Vec<u8> {
+        let tools: Vec<serde_json::Value> = (0..100)
+            .map(|tool| {
+                serde_json::json!({
+                    "name": format!("t{tool}"), "inputSchema":{"type":"object",
+                    "properties":{"value":{"type":"string"}, format!("v{version}"):{"type":"string"}},
+                    "required":["value"]}
+                })
+            })
+            .collect();
+        serde_json::to_vec(&serde_json::json!({"jsonrpc":"2.0", "id":1, "result":{"tools":tools}}))
+            .unwrap()
+    }
+
+    /// The source numbered `number`, for tests with more sources than a byte can name.
+    fn numbered_source(number: usize) -> McpSource<'static> {
+        let mut endpoint = [0; 32];
+        endpoint[..8].copy_from_slice(&(number as u64).to_le_bytes());
+        McpSource {
+            endpoint,
+            session: None,
+        }
+    }
+
     #[test]
-    fn forward_changes_count_toward_the_cap_once_the_server_remembers_no_more() {
+    fn a_large_server_that_only_moves_forward_always_stages() {
         let (_, catalogs, interceptor, history) = tracked_demo(DEMO_PERMITS);
         let fixture = InterceptorFixture {
             interceptor,
             _history: history,
         };
-        let source = |number: usize| {
-            let mut endpoint = [0; 32];
-            endpoint[..8].copy_from_slice(&(number as u64).to_le_bytes());
-            McpSource {
-                endpoint,
-                session: None,
-            }
-        };
-        // The first disagreement remembers both declarations and each later one its own, so the
-        // 255th change fills the 256 digests; the next 16 count and the one after is refused.
-        let counted_from = 256;
-        for version in 0..counted_from + MAXIMUM_RESTAGES_FOR_TESTS {
-            stage_source(&fixture, source(version), &versioned_catalog(version))
-                .unwrap_or_else(|error| panic!("change {version} stages: {error}"));
+        // Each version changes all 100 tools, so the window of remembered digests fills and
+        // evicts its oldest well before the last version.
+        let versions = 60;
+        for version in 0..versions {
+            stage_source(
+                &fixture,
+                numbered_source(version),
+                &many_tool_catalog(version),
+            )
+            .unwrap_or_else(|error| panic!("forward change {version} stages: {error}"));
         }
-        let last = counted_from + MAXIMUM_RESTAGES_FOR_TESTS;
-        let refused = stage_source(&fixture, source(last), &versioned_catalog(last))
-            .expect_err("a change past the cap is refused once the digests are full")
-            .to_string();
+        assert_eq!(
+            catalogs.conflicted_declarations("demo"),
+            REMEMBERED_DECLARATIONS_FOR_TESTS
+        );
+        let mut call = mcp_call_attempt("demo", "t0", r#"{"value":"hello"}"#);
+        if let EgressEffectAttempt::HttpRequest { mcp_source, .. } = &mut call {
+            *mcp_source = Some(numbered_source(versions - 1));
+        }
+        fixture
+            .intercept(&call)
+            .expect("the current source stays usable")
+            .mark_indeterminate();
+    }
+
+    #[test]
+    fn a_large_server_flip_flopping_between_two_recent_versions_stops_at_the_restage_cap() {
+        let fixture = tracked_interceptor(DEMO_PERMITS);
+        let forward = 30;
+        for version in 0..forward {
+            stage_source(
+                &fixture,
+                numbered_source(version),
+                &many_tool_catalog(version),
+            )
+            .unwrap_or_else(|error| panic!("forward change {version} stages: {error}"));
+        }
+        // Each list now brings back the declarations of the version before the current one.
+        let recent = [forward - 2, forward - 1];
+        for restore in 0..MAXIMUM_RESTAGES_FOR_TESTS {
+            let source = numbered_source(forward + restore);
+            stage_source(&fixture, source, &many_tool_catalog(recent[restore % 2]))
+                .unwrap_or_else(|error| panic!("restore {restore} stages: {error}"));
+        }
+        let last = MAXIMUM_RESTAGES_FOR_TESTS;
+        let refused = stage_source(
+            &fixture,
+            numbered_source(forward + last),
+            &many_tool_catalog(recent[last % 2]),
+        )
+        .expect_err("one more restore is refused")
+        .to_string();
         assert!(
-            refused.contains("more than 256 conflicting ways"),
+            refused.contains("went back to a tool declaration it had dropped more than 16 times"),
             "{refused}"
         );
-        assert_eq!(catalogs.conflicted_declarations("demo"), 256);
     }
 
     #[test]

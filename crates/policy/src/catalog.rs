@@ -35,10 +35,15 @@ const MAXIMUM_RESTAGES: usize = 16;
 
 /// The most tool or definition declarations one remote server remembers from its disagreements.
 ///
-/// Once full, every further disagreement counts against [`MAXIMUM_RESTAGES`], so one server drops
-/// catalogs at most this many times plus [`MAXIMUM_RESTAGES`] in one run.
+/// The memory is a window: once full, each new digest evicts the oldest. A list that brings back a
+/// remembered declaration counts against [`MAXIMUM_RESTAGES`], so switching among versions the
+/// window holds drops catalogs at most that many times per server in one run. A list that only
+/// declares tools anew never counts, so a server that moves forward is never refused, and the
+/// count of such drops has no bound: each costs the server one complete list within the list
+/// limits, and writes one schema change to history. A server that cycles through more versions
+/// than the window holds is counted as moving forward.
 #[cfg(feature = "egress-adapter")]
-const MAXIMUM_CONFLICTED_DECLARATIONS: usize = 256;
+const MAXIMUM_REMEMBERED_DECLARATIONS: usize = 4096;
 
 /// The kind of MCP server a catalog belongs to.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -221,7 +226,7 @@ struct Catalogs {
     staged_remote: BTreeMap<String, Arc<str>>,
     /// The digests of each remote server's declarations on either side of a disagreement.
     #[cfg(feature = "egress-adapter")]
-    conflicted: BTreeMap<String, BTreeSet<u64>>,
+    conflicted: BTreeMap<String, RememberedDeclarations>,
     /// The per-run key of those digests, so a workload cannot choose a colliding declaration.
     #[cfg(feature = "egress-adapter")]
     declaration_digests: std::collections::hash_map::RandomState,
@@ -241,6 +246,33 @@ struct AcceptedCatalog {
     tools: BTreeSet<String>,
     identity: Value,
     bytes: usize,
+}
+
+/// The declaration digests one remote server remembers, oldest first, at most
+/// [`MAXIMUM_REMEMBERED_DECLARATIONS`].
+#[cfg(feature = "egress-adapter")]
+#[derive(Default)]
+struct RememberedDeclarations {
+    order: std::collections::VecDeque<u64>,
+    digests: BTreeSet<u64>,
+}
+
+#[cfg(feature = "egress-adapter")]
+impl RememberedDeclarations {
+    /// Remember `digest` as the newest, evicting the oldest past the window.
+    fn remember(&mut self, digest: u64) {
+        if self.digests.insert(digest) {
+            self.order.push_back(digest);
+        } else if let Some(at) = self.order.iter().position(|held| *held == digest) {
+            self.order.remove(at);
+            self.order.push_back(digest);
+        }
+        while self.order.len() > MAXIMUM_REMEMBERED_DECLARATIONS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.digests.remove(&oldest);
+            }
+        }
+    }
 }
 
 /// How one remote list stands against the other retained catalogs of its server.
@@ -780,7 +812,7 @@ impl ToolCatalogs {
         let restores = inner
             .conflicted
             .get(&key.server)
-            .is_some_and(|conflicted| !conflicted.is_disjoint(&own_conflicts));
+            .is_some_and(|conflicted| !conflicted.digests.is_disjoint(&own_conflicts));
         conflicts.extend(own_conflicts);
         RemoteUnion {
             disagreeing,
@@ -981,15 +1013,9 @@ impl ToolCatalogs {
         #[cfg(feature = "egress-adapter")]
         let union = if key.source.is_some() {
             let mut inner = self.lock();
-            let mut union = Self::remote_union_locked(&inner, &key, &catalog.identity);
-            // A new declaration always stages. Only a list that brings back a declaration the
-            // server dropped, or a disagreement once the server remembers no more, counts.
-            let remembers_no_more = inner
-                .conflicted
-                .get(server)
-                .is_some_and(|conflicted| conflicted.len() >= MAXIMUM_CONFLICTED_DECLARATIONS);
-            let restores = union.restores;
-            union.restores |= remembers_no_more;
+            let union = Self::remote_union_locked(&inner, &key, &catalog.identity);
+            // A new declaration always stages. Only a list that brings back a remembered
+            // declaration the server dropped counts.
             if !union.disagreeing.is_empty()
                 && union.restores
                 && inner
@@ -997,18 +1023,10 @@ impl ToolCatalogs {
                     .get(&CatalogKey::declared(server))
                     .is_some_and(|declared| declared.restages >= MAXIMUM_RESTAGES)
             {
-                let reason = if restores {
-                    format!(
-                        "MCP server {server:?} went back to a tool declaration it had dropped \
-                         more than {MAXIMUM_RESTAGES} times, so its accepted catalogs stay"
-                    )
-                } else {
-                    format!(
-                        "MCP server {server:?} declared its tools in more than \
-                         {MAXIMUM_CONFLICTED_DECLARATIONS} conflicting ways, so its accepted \
-                         catalogs stay"
-                    )
-                };
+                let reason = format!(
+                    "MCP server {server:?} went back to a tool declaration it had dropped more \
+                     than {MAXIMUM_RESTAGES} times, so its accepted catalogs stay"
+                );
                 if let Some(entry) = inner.servers.get_mut(&key)
                     && entry.accepted.is_some()
                 {
@@ -1146,10 +1164,7 @@ impl ToolCatalogs {
                         }
                         let conflicted = inner.conflicted.entry(server.clone()).or_default();
                         for conflict in union.conflicts {
-                            if conflicted.len() >= MAXIMUM_CONFLICTED_DECLARATIONS {
-                                break;
-                            }
-                            conflicted.insert(conflict);
+                            conflicted.remember(conflict);
                         }
                         if union.restores
                             && let Some(declared) =
@@ -1344,7 +1359,10 @@ impl ToolCatalogs {
     /// How many declaration digests the remote `server` remembers.
     #[cfg(all(test, feature = "egress-adapter"))]
     pub(crate) fn conflicted_declarations(&self, server: &str) -> usize {
-        self.lock().conflicted.get(server).map_or(0, BTreeSet::len)
+        self.lock()
+            .conflicted
+            .get(server)
+            .map_or(0, |conflicted| conflicted.order.len())
     }
 
     /// The schema last staged for the remote `server`.

@@ -659,7 +659,7 @@ a stdio server's accepted catalog. The catalogs of one http server must declare 
 alike, because the policy gives each tool action one signature. A committed list that declares a
 tool another way therefore drops the server's other catalogs that disagree with it, and their
 sources must list again. A list whose disagreeing declarations are new always commits; a list that
-brings back a dropped declaration counts against a per-run cap, so two versions that take turns
+brings back a recently dropped declaration counts against a per-run cap, so two versions that take turns
 cannot rewrite the schema without bound. Two servers that declare one tool differently need two tables. A tool whose schema doesn't generate, or doesn't compose with the
 Box schema, on its own is left out of the catalog with a warning, so its calls are refused and the
 server's other tools stay usable. Refusing the whole server was rejected, because one tool that the

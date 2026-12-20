@@ -190,14 +190,16 @@ list, so every retained catalog matches the one signature of each tool action. W
 complete list declares a shared tool another way, the list becomes current if it commits. Box then
 drops every other retained catalog of the server that disagrees with it, and calls from those
 sources are refused with the hint to list tools again. A list whose disagreeing declarations are
-new always commits, so a server that keeps moving forward keeps working. Box keeps a digest of each
-declaration on either side of a disagreement, at most 256 per server, under a per-run random key so
-a workload cannot pick a colliding one. A list that would drop a catalog and declares a tool or a
-definition as a dropped catalog did counts as a restore. Box restores at most 16 times per server
-in one run; after that it refuses such a list, and the catalogs it holds stay. Once the digests are
-full, every list that would drop a catalog counts, so one server drops catalogs at most 272 times
-in one run, and each drop writes one schema change to history. A catalog that a failed relist or
-eviction already removed is not a drop. Switching between unchanged catalogs does not reinstall the policy or write
+new always commits, so a server that keeps moving forward is never refused, whatever its tool count.
+Box keeps a digest of each tool or definition declaration on either side of a disagreement, under a
+per-run random key so a workload cannot pick a colliding one. The digests form a window of the last
+4,096 per server; a new one evicts the oldest. A list that would drop a catalog and declares a tool
+or a definition as a remembered dropped declaration counts as a restore. Box restores at most 16
+times per server in one run; after that it refuses such a list, and the catalogs it holds stay. So
+switching among versions inside the window drops catalogs at most 16 times. Forward drops have no
+count bound: each needs one complete list within the list limits, and writes one schema change to
+history. A server that cycles through more versions than the window holds counts as moving
+forward. A catalog that a failed relist or eviction already removed is not a drop. Switching between unchanged catalogs does not reinstall the policy or write
 schema changes to history. All sources continue to use one policy engine and one shared history.
 
 Two servers that declare one tool differently, on one host, need two `[mcp.<name>]` tables with
@@ -352,7 +354,7 @@ doesn't continue that source's chain, still reaches the harness, but Box doesn't
 | Unfinished lists for one server | 4 | A new list replaces the oldest unfinished one |
 | Catalog changes | 16 per stdio server per run; 16 per retained HTTP source | The accepted tools stay |
 | Catalogs dropped to restore a dropped declaration | 16 per HTTP server per run | The new list is refused; the retained catalogs stay |
-| Declarations remembered from disagreements | 256 per HTTP server per run | Every later disagreement counts as a restore |
+| Declarations remembered from disagreements | The last 4,096 per HTTP server | The oldest is forgotten, and bringing it back counts as a new declaration |
 | Cached HTTP sources per configured server | 64 at a time | A new list replaces an older source; the evicted source must list again |
 | Time for a stdio server to answer a captured list | 30 seconds | The server fails |
 

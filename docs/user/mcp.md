@@ -384,8 +384,10 @@ refuses calls from those addresses and sessions until they list tools again. A l
 describes a tool in a new way always becomes current, so a server can keep changing its tools.
 Box takes back a way it dropped at most 16 times for each server in one run, as when two versions
 of a server take turns. After that, Box refuses each list that would bring one back and drop
-another list, and keeps the lists it has. Box remembers 256 ways for each server; once it has,
-every list that would drop another one counts toward the 16.
+another list, and keeps the lists it has. Box remembers the last 4,096 ways one server described
+a single tool when its lists disagreed, and forgets the oldest first. A 100-tool server that
+changes every tool in each version is remembered for about its last 40 versions; going back to
+an older version counts as a new way.
 
 To run two servers that describe one tool in different ways on one host, declare each as its own
 `[mcp.<name>]` table with its own path prefix. Each table is its own server, so its tools get their
@@ -576,9 +578,7 @@ any reply already pending for that source.
 
 If stderr says that the server `went back to a tool declaration it had dropped more than 16
 times`, two or more versions of the server keep replacing each other's lists, as when old and new
-deployments run behind one address. If it says the server `declared its tools in more than 256
-conflicting ways`, the server changed how it describes its tools 256 times in this run and then
-16 more. Either way, Box keeps the lists it has and refuses the new one. Calls from
+deployments run behind one address. Box keeps the lists it has and refuses the new one. Calls from
 that address and session are refused until a list there describes each tool as the server's other
 lists do.
 
