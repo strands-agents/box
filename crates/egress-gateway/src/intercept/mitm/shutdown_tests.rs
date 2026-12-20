@@ -105,7 +105,7 @@ impl Gateway {
             (BoundTransport::Unix(path.clone()), worker, Some(path))
         } else {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let port = listener.local_addr().unwrap().port();
+            let address = listener.local_addr().unwrap();
             let worker = thread::spawn(move || {
                 let incoming = listener.incoming().inspect(|connection| {
                     if connection.is_ok() {
@@ -114,7 +114,7 @@ impl Gateway {
                 });
                 accept_loop(incoming, state, worker_connections, false);
             });
-            (BoundTransport::Tcp(port), worker, None)
+            (BoundTransport::Tcp(address), worker, None)
         };
         Self {
             handle: Some(MitmHandle::new(

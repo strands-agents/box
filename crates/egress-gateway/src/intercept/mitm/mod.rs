@@ -379,7 +379,7 @@ impl MitmInterceptor {
                         listener::accept_loop(listener.incoming(), state, connections, false)
                     })
                 };
-                (BoundTransport::Tcp(address.port()), accept_thread)
+                (BoundTransport::Tcp(address), accept_thread)
             }
             Bound::Unix(listener, path) => {
                 let accept_thread = {

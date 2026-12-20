@@ -1,5 +1,6 @@
 //! [`MitmHandle`] — the supervisor's control surface for a running adapter.
 
+use std::net::{Ipv4Addr, SocketAddr};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -10,8 +11,8 @@ use super::listener::Connections;
 
 /// Which transport the adapter actually bound.
 pub(super) enum BoundTransport {
-    /// A TCP listener on `127.0.0.1:<port>` (the default mode).
-    Tcp(u16),
+    /// A TCP listener at the address it bound (the default mode).
+    Tcp(SocketAddr),
     /// A single AF_UNIX listener at this filesystem path (the pin mode).
     Unix(PathBuf),
 }
@@ -50,10 +51,10 @@ impl MitmHandle {
         self.host_roots.as_ref()
     }
 
-    /// The localhost port the proxy is listening on, if it bound a `TcpListener`.
+    /// The port the proxy is listening on, if it bound a `TcpListener`.
     pub fn port(&self) -> Option<u16> {
         match self.transport {
-            BoundTransport::Tcp(port) => Some(port),
+            BoundTransport::Tcp(address) => Some(address.port()),
             BoundTransport::Unix(_) => None,
         }
     }
@@ -76,8 +77,8 @@ impl MitmHandle {
     /// credentials in the proxy URLs: the code that sets `expected_token` writes its own.
     pub fn env_vars(&self) -> Vec<(String, String)> {
         let mut vars = match &self.transport {
-            BoundTransport::Tcp(port) => {
-                let proxy = format!("http://127.0.0.1:{port}");
+            BoundTransport::Tcp(address) => {
+                let proxy = format!("http://{}", local_dial(*address));
                 vec![
                     ("HTTP_PROXY".to_string(), proxy.clone()),
                     ("HTTPS_PROXY".to_string(), proxy.clone()),
@@ -100,14 +101,24 @@ impl MitmHandle {
         }
         // Keep the wakeup connection open until the accept thread exits.
         let connection = match &self.transport {
-            BoundTransport::Tcp(port) => {
-                std::net::TcpStream::connect(("127.0.0.1", *port)).map(OwnedFd::from)
+            BoundTransport::Tcp(address) => {
+                std::net::TcpStream::connect(local_dial(*address)).map(OwnedFd::from)
             }
             BoundTransport::Unix(path) => UnixStream::connect(path).map(OwnedFd::from),
         };
         if let Ok(connection) = connection {
             let _ = self.shutdown_connection.set(connection);
         }
+    }
+}
+
+/// The address a local client dials to reach a TCP listener bound at `bound`.
+fn local_dial(bound: SocketAddr) -> SocketAddr {
+    // An unspecified bind is dialed at the IPv4 loopback, which a dual-stack listener also accepts.
+    if bound.ip().is_unspecified() {
+        SocketAddr::from((Ipv4Addr::LOCALHOST, bound.port()))
+    } else {
+        bound
     }
 }
 
@@ -124,6 +135,7 @@ impl Drop for MitmHandle {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::net::{IpAddr, Ipv6Addr};
     use std::os::unix::net::UnixListener;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -131,6 +143,9 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::capability::CapabilitySet;
+    use crate::effect::{EffectAttempt, EffectInterceptor, EffectPermit};
+    use crate::intercept::mitm::{MitmConfig, MitmInterceptor};
 
     /// A short, unique AF_UNIX socket path under the temp dir. Kept short deliberately: `sun_path` is
     /// capped (~104 bytes on macOS, 108 on Linux), so a long tempdir base plus a long filename would
@@ -171,10 +186,11 @@ mod tests {
         (handle, path)
     }
 
-    /// A TCP-transport handle whose accept thread mirrors the same stop-poll shape.
-    fn tcp_handle() -> MitmHandle {
+    /// A TCP-transport handle, recorded as bound at `ip`, whose accept thread on `127.0.0.1`
+    /// mirrors the same stop-poll shape.
+    fn tcp_handle(ip: IpAddr) -> MitmHandle {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
+        let address = SocketAddr::new(ip, listener.local_addr().unwrap().port());
         let connections = Arc::new(Connections::new(1));
         let accept_thread = {
             let connections = connections.clone();
@@ -188,7 +204,7 @@ mod tests {
             })
         };
         MitmHandle::new(
-            BoundTransport::Tcp(port),
+            BoundTransport::Tcp(address),
             None,
             connections,
             accept_thread,
@@ -199,7 +215,7 @@ mod tests {
     /// `port()`/`unix_socket_path()` each report the transport actually bound.
     #[test]
     fn accessors_report_per_transport() {
-        let tcp = tcp_handle();
+        let tcp = tcp_handle(Ipv4Addr::LOCALHOST.into());
         assert!(tcp.port().is_some_and(|p| p > 0), "TCP reports its port");
         assert!(tcp.unix_socket_path().is_none(), "TCP has no socket path");
 
@@ -215,7 +231,7 @@ mod tests {
     /// `env_vars()` still emits the four proxy vars on the TCP path…
     #[test]
     fn env_vars_emit_proxy_vars_under_tcp() {
-        let handle = tcp_handle();
+        let handle = tcp_handle(Ipv4Addr::LOCALHOST.into());
         let env: HashMap<_, _> = handle.env_vars().into_iter().collect();
         for k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
             assert!(env.contains_key(k), "TCP mode must emit {k}");
@@ -247,6 +263,80 @@ mod tests {
         assert!(
             rx.recv_timeout(Duration::from_secs(5)).is_ok(),
             "MitmHandle::drop() must not hang under the AF_UNIX-only pin (a regression)"
+        );
+    }
+
+    struct Refuse;
+
+    impl EffectInterceptor for Refuse {
+        fn intercept(&self, _: &EffectAttempt<'_>) -> std::io::Result<Box<dyn EffectPermit>> {
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        }
+    }
+
+    /// A gateway bound to a second loopback address names that address in its proxy URLs and
+    /// wakes its own listener on drop. Required setup: `::1` or `127.0.0.2`.
+    #[test]
+    fn a_gateway_bound_off_127_0_0_1_names_and_wakes_its_own_address() {
+        let mut errors = Vec::new();
+        let (handle, ip) = [
+            IpAddr::from(Ipv6Addr::LOCALHOST),
+            Ipv4Addr::new(127, 0, 0, 2).into(),
+        ]
+        .into_iter()
+        .find_map(|ip| {
+            let config = MitmConfig {
+                bind_addr: SocketAddr::new(ip, 0),
+                ..MitmConfig::default()
+            };
+            match MitmInterceptor::start(config, CapabilitySet::default(), Arc::new(Refuse)) {
+                Ok(handle) => Some((handle, ip)),
+                Err(error) => {
+                    errors.push(format!("{ip}: {error}"));
+                    None
+                }
+            }
+        })
+        .unwrap_or_else(|| panic!("required setup: no second loopback address: {errors:?}"));
+        let bound = SocketAddr::new(ip, handle.port().unwrap());
+        let proxy = handle
+            .env_vars()
+            .into_iter()
+            .find(|(name, _)| name == "HTTPS_PROXY")
+            .map(|(_, url)| url);
+        assert_drop_returns(handle, &format!("a listener on {bound}"));
+        assert_eq!(proxy, Some(format!("http://{bound}")));
+    }
+
+    /// An unspecified bind of either family is named and woken at `127.0.0.1`.
+    #[test]
+    fn an_unspecified_bind_is_named_and_woken_at_the_ipv4_loopback() {
+        for ip in [
+            IpAddr::from(Ipv4Addr::UNSPECIFIED),
+            Ipv6Addr::UNSPECIFIED.into(),
+        ] {
+            let handle = tcp_handle(ip);
+            let port = handle.port().unwrap();
+            let env: HashMap<_, _> = handle.env_vars().into_iter().collect();
+            assert_drop_returns(handle, &format!("a listener bound at {ip}"));
+            assert_eq!(
+                env["HTTPS_PROXY"],
+                format!("http://127.0.0.1:{port}"),
+                "bound at {ip}"
+            );
+        }
+    }
+
+    /// Drop `handle` on its own thread, and fail if `Drop` has not returned within five seconds.
+    fn assert_drop_returns(handle: MitmHandle, listener: &str) {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            drop(handle);
+            let _ = tx.send(());
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "MitmHandle::drop() must wake {listener}"
         );
     }
 }

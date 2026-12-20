@@ -314,13 +314,14 @@ exactly. The gateway refuses, before policy, any dial to its own TCP listening a
 `env_vars()`, `upstream_host_roots()`, and `shutdown()`. `upstream_host_roots()` returns a
 `#[non_exhaustive]` `HostRoots`, with the roots added from the host, the certificates skipped, and
 the errors the store reported, when the gateway read the host's trust.
-`env_vars()` returns the four `HTTP_PROXY`/`HTTPS_PROXY` spellings on the TCP
-transport and no proxy variable on AF_UNIX. It adds `SSL_CERT_FILE` on both
-transports when a CA directory is configured. It adds no credentials to those
-URLs, so the code that sets `expected_token` writes them itself. `Drop` shuts the adapter down and
-joins the accept thread. A successful wakeup connection stays open until the
-accept thread exits. A failed wakeup connection or an exhausted connection limit
-can still block shutdown.
+`env_vars()` returns the four `HTTP_PROXY`/`HTTPS_PROXY` spellings on the TCP transport and no proxy
+variable on AF_UNIX. Each URL names the address that the listener bound, or `127.0.0.1` for an
+unspecified address, which a dual-stack listener also accepts. It adds `SSL_CERT_FILE` on both
+transports when a CA directory is configured. It adds no credentials to those URLs, so the code that
+sets `expected_token` writes them itself. `Drop` shuts the adapter down and joins the accept thread.
+On the TCP transport, shutdown wakes that thread by dialing the address that those URLs name. A
+successful wakeup connection stays open until the accept thread exits. A failed wakeup connection or
+an exhausted connection limit can still block shutdown.
 
 ## Errors
 
