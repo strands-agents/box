@@ -273,8 +273,8 @@ pub struct MitmInterceptor;
 
 impl MitmInterceptor {
     /// Start the adapter: validate the credential injection against the adapter's max visibility,
-    /// build the ephemeral CA and upstream trust bundle, bind `127.0.0.1:0`, spawn the accept loop,
-    /// and return a [`MitmHandle`].
+    /// build the ephemeral CA and upstream trust bundle, bind `bind_addr` or `unix_socket_path`,
+    /// spawn the accept loop, and return a [`MitmHandle`].
     pub fn start(
         config: MitmConfig,
         credentials: CapabilitySet,
@@ -317,7 +317,7 @@ impl MitmInterceptor {
         // Bind exactly one transport, before the state, so the state holds the address it must
         // never dial. `unix_socket_path: Some(path)` binds ONLY an AF_UNIX socket — no
         // `TcpListener` is created in that mode — since a workload contained by the seccomp pin
-        // cannot reach a TCP port at all. `None` (the default) binds `127.0.0.1:0`.
+        // cannot reach a TCP port at all. `None` (the default) binds `bind_addr`.
         let bound = match &config.unix_socket_path {
             None => {
                 let listener = std::net::TcpListener::bind(config.bind_addr)

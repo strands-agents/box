@@ -262,8 +262,8 @@ fn start() -> egress_gateway::Result<MitmHandle> {
 | `backends` | `Vec<(DestinationPattern, BackendDial)>` | empty |
 | `upgrade_http` | `Vec<String>` | empty |
 
-`unix_socket_path` selects the transport. `None` binds a localhost `TcpListener`
-at `bind_addr`; `Some(path)` binds only a `UnixListener`, at mode `0600`, and
+`unix_socket_path` selects the transport. `None` binds a `TcpListener` at
+`bind_addr`; `Some(path)` binds only a `UnixListener`, at mode `0600`, and
 never a TCP port. Every admitted connection is terminated and inspected, so TLS
 interception is not selective. The adapter is thread-per-connection, and
 `max_connections` bounds the thread count. `upstream_host_roots` adds the host's trusted roots,
