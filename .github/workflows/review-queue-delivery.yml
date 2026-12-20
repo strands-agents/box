@@ -35,7 +35,7 @@ jobs:
         shell: bash
         run: python3 scripts/collect_review_queue.py "$RUNNER_TEMP/review-queue.json"
       - name: Assume the report delivery role
-        uses: aws-actions/configure-aws-credentials@cabfdba3510de1431bac9dba27511d97497fc100 # v5
+        uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5
         with:
           role-to-assume: ${{ secrets.role }}
           aws-region: us-west-2
