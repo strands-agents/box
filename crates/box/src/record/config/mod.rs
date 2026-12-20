@@ -55,8 +55,9 @@ use crate::run::contain::boundary::RuntimeReach;
 #[cfg(test)]
 use self::egress::routes_for;
 use self::egress::{
-    BackendTarget, EgressEntry, EgressRoute, Protocol, host_of, mcp_path_of, routes_for_and_remote,
-    validate_egress, validate_egress_and_remote, validate_host_loopback_secrets,
+    BackendTarget, EgressEntry, EgressRoute, Protocol, host_of, mcp_route_of,
+    routes_for_and_remote, validate_egress, validate_egress_and_remote,
+    validate_host_loopback_secrets,
 };
 #[cfg(test)]
 use self::env::{LOADER_HOOK_PREFIXES, LOADER_HOOKS};
@@ -1532,10 +1533,10 @@ impl Record {
         self.remote_mcp
             .iter()
             .flat_map(|(name, entry)| {
-                entry.destinations.iter().map(move |destination| {
-                    let route = format!("{}{}", host_of(destination), mcp_path_of(destination));
-                    (route, name.clone())
-                })
+                entry
+                    .destinations
+                    .iter()
+                    .map(move |destination| (mcp_route_of(destination), name.clone()))
             })
             .collect()
     }
@@ -5312,6 +5313,47 @@ command = ["mcp-server-fetch"]
         assert!(
             error.to_string().contains("name nothing else"),
             "the refusal must name the host-collision rule: {error}"
+        );
+    }
+
+    /// A remote MCP route is the destination's host, without scheme, port, or brackets, then its
+    /// path.
+    #[test]
+    fn remote_mcp_routes_drop_the_scheme_port_and_ipv6_brackets() {
+        // The gateway's `split_mcp_route` and the policy adapter's `route_host` read routes of
+        // this shape; their tests hold the same table.
+        for (destination, route) in [
+            ("mcp.example.com:8931/mcp", "mcp.example.com/mcp"),
+            ("mcp.example.com:8931/a/mcp", "mcp.example.com/a/mcp"),
+            ("[2001:db8::2]:8931", "2001:db8::2"),
+            ("[2001:db8::3]:8931/mcp", "2001:db8::3/mcp"),
+            ("https://mcp.example.com/mcp", "mcp.example.com/mcp"),
+            ("https://[2001:db8::4]/mcp", "2001:db8::4/mcp"),
+        ] {
+            assert_eq!(mcp_route_of(destination), route, "{destination}");
+        }
+        // Today the loader refuses every IPv6 and scheme-prefixed destination, so only the first
+        // shape reaches the gateway.
+        for destination in [
+            "[2001:db8::1]",
+            "[2001:db8::2]:8931",
+            "[2001:db8::3]:8931/mcp",
+            "https://mcp.example.com/mcp",
+            "https://[2001:db8::4]/mcp",
+            "2001:db8::5",
+        ] {
+            record_from_config(&format!(
+                "[mcp.a]\ntype = \"http\"\ndestinations = [{destination:?}]\n"
+            ))
+            .expect_err(destination);
+        }
+        let record = record_from_config(
+            "[mcp.a]\ntype = \"http\"\ndestinations = [\"mcp.example.com:8931/mcp\"]\n",
+        )
+        .expect("a host, port, and path load");
+        assert_eq!(
+            record.mcp_servers(),
+            [("mcp.example.com/mcp".to_string(), "a".to_string())]
         );
     }
 

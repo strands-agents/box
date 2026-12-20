@@ -189,10 +189,15 @@ tools. The fragment Box commits for the server covers the union of the tools its
 list, so every retained catalog matches the one signature of each tool action. When a source's
 complete list declares a shared tool another way, the list becomes current if it commits. Box then
 drops every other retained catalog of the server that disagrees with it, and calls from those
-sources are refused with the hint to list tools again. Box drops a server's catalogs this way at
-most 16 times in one run. After that, Box refuses a list that would drop another catalog, and the
-catalogs it holds stay. A catalog that a failed relist or eviction already removed is not a drop,
-so this bounds drops, not declaration changes. Switching between unchanged catalogs does not reinstall the policy or write
+sources are refused with the hint to list tools again. A list whose disagreeing declarations are
+new always commits, so a server that keeps moving forward keeps working. Box keeps a digest of each
+declaration on either side of a disagreement, at most 256 per server, under a per-run random key so
+a workload cannot pick a colliding one. A list that would drop a catalog and declares a tool or a
+definition as a dropped catalog did counts as a restore. Box restores at most 16 times per server
+in one run; after that it refuses such a list, and the catalogs it holds stay. Once the digests are
+full, every list that would drop a catalog counts, so one server drops catalogs at most 272 times
+in one run, and each drop writes one schema change to history. A catalog that a failed relist or
+eviction already removed is not a drop. Switching between unchanged catalogs does not reinstall the policy or write
 schema changes to history. All sources continue to use one policy engine and one shared history.
 
 Two servers that declare one tool differently, on one host, need two `[mcp.<name>]` tables with
@@ -330,7 +335,7 @@ While a changed list commits, only tools named in both lists pass the catalog ch
 change 16 times in one run for each stdio server, or 16 times while an HTTP source remains cached.
 After that, its accepted tools stay, and stderr names the configured server. Evicting an HTTP
 source removes its change counter; a fresh list starts a new retained catalog. The count of
-catalogs one HTTP server drops for another declaration is separate, and lasts the whole run.
+restores for one HTTP server is separate, and lasts the whole run.
 
 ## Pages, limits, and failures
 
@@ -346,7 +351,8 @@ doesn't continue that source's chain, still reaches the harness, but Box doesn't
 | Discovery data in one run | 32 MiB, checked best-effort | The list that goes over it fails |
 | Unfinished lists for one server | 4 | A new list replaces the oldest unfinished one |
 | Catalog changes | 16 per stdio server per run; 16 per retained HTTP source | The accepted tools stay |
-| Catalogs dropped for another tool declaration | 16 per HTTP server per run | The new list is refused; the retained catalogs stay |
+| Catalogs dropped to restore a dropped declaration | 16 per HTTP server per run | The new list is refused; the retained catalogs stay |
+| Declarations remembered from disagreements | 256 per HTTP server per run | Every later disagreement counts as a restore |
 | Cached HTTP sources per configured server | 64 at a time | A new list replaces an older source; the evicted source must list again |
 | Time for a stdio server to answer a captured list | 30 seconds | The server fails |
 

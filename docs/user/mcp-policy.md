@@ -20,9 +20,11 @@ entry's path prefix when the entry has one. Box does not discover other hostname
 addresses for the same application. A request to an unmatched destination is subject to
 `net:connect` and `http:request`, without that server's `mcp:call` or per-tool rules.
 
-A path prefix narrows the match. With `destinations = ["mcp.example.com/foo"]`, a request to
-`mcp.example.com/other` gets no MCP rules. If the server answers MCP there too, and HTTP policy
-permits that path, a forbidden tool can run through it.
+A path prefix narrows the match. With `destinations = ["mcp.example.com/foo"]`, no server claims
+`mcp.example.com/other`. Box refuses a request there whose body could be JSON-RPC, such as
+`tools/call`, and a WebSocket handshake, because no server's rules would decide it. Other requests
+to that path, such as an OAuth `/.well-known/` lookup, get only network and HTTP policy. See
+[remote destination matching](mcp.md#remote-destination-matching) for which bodies Box refuses.
 
 For example, declaring `localhost` does not make a request to `127.0.0.1` use the same MCP
 rules. If both addresses reach your server and network and HTTP policy allow both, a tool
@@ -139,7 +141,9 @@ proxy URL from the server: see
 
 For an `http` server, use a URL whose hostname or IP address appears in that server's `destinations`
 in `box.toml`, and whose path falls under that entry's path prefix when it has one. An unmatched
-host or path does not select that server's MCP rules, even if it reaches the same application. The URL must also satisfy network and HTTP policy.
+host does not select that server's MCP rules, even if it reaches the same application, and Box
+refuses an MCP request to a path of the host that no server claims. The URL must also satisfy
+network and HTTP policy.
 
 ## Step 3. Find the tool and argument names
 

@@ -29,8 +29,16 @@ const MAXIMUM_RETAINED_BYTES: usize = 32 * 1024 * 1024;
 /// The most unfinished lists one server can have at once.
 const MAXIMUM_CONCURRENT_LISTS: usize = 4;
 
-/// The most times an accepted catalog can change while its source remains retained.
+/// The most times an accepted catalog can change while its source remains retained, and the most
+/// times one remote server can drop catalogs for a declaration it has dropped before.
 const MAXIMUM_RESTAGES: usize = 16;
+
+/// The most tool or definition declarations one remote server remembers from its disagreements.
+///
+/// Once full, every further disagreement counts against [`MAXIMUM_RESTAGES`], so one server drops
+/// catalogs at most this many times plus [`MAXIMUM_RESTAGES`] in one run.
+#[cfg(feature = "egress-adapter")]
+const MAXIMUM_CONFLICTED_DECLARATIONS: usize = 256;
 
 /// The kind of MCP server a catalog belongs to.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -211,6 +219,12 @@ struct Catalogs {
     /// The schema last staged for each remote server, which types a call from any of its sources.
     #[cfg(feature = "egress-adapter")]
     staged_remote: BTreeMap<String, Arc<str>>,
+    /// The digests of each remote server's declarations on either side of a disagreement.
+    #[cfg(feature = "egress-adapter")]
+    conflicted: BTreeMap<String, BTreeSet<u64>>,
+    /// The per-run key of those digests, so a workload cannot choose a colliding declaration.
+    #[cfg(feature = "egress-adapter")]
+    declaration_digests: std::collections::hash_map::RandomState,
 }
 
 struct ServerEntry {
@@ -235,6 +249,10 @@ struct AcceptedCatalog {
 struct RemoteUnion {
     /// The retained catalogs that declare a tool or a definition differently.
     disagreeing: Vec<CatalogKey>,
+    /// The digests of the declarations on both sides of each disagreement.
+    conflicts: BTreeSet<u64>,
+    /// Whether this list declares a tool or a definition as a catalog the server dropped did.
+    restores: bool,
     /// The list and every agreeing catalog together, when they name a tool or a definition the
     /// list does not; `None` stages the list alone.
     merged: Option<Value>,
@@ -406,6 +424,10 @@ impl ToolCatalogs {
                 next_use: 0,
                 #[cfg(feature = "egress-adapter")]
                 staged_remote: BTreeMap::new(),
+                #[cfg(feature = "egress-adapter")]
+                conflicted: BTreeMap::new(),
+                #[cfg(feature = "egress-adapter")]
+                declaration_digests: std::collections::hash_map::RandomState::new(),
             }),
             staging: Mutex::new(()),
             omitted: Mutex::new(BTreeMap::new()),
@@ -690,11 +712,21 @@ impl ToolCatalogs {
         fn definitions(identity: &Value) -> serde_json::Map<String, Value> {
             identity["$defs"].as_object().cloned().unwrap_or_default()
         }
+        let digest = |kind: &str, name: &str, declaration: &Value| {
+            use std::hash::{BuildHasher as _, Hash as _, Hasher as _};
+            let mut hasher = inner.declaration_digests.build_hasher();
+            kind.hash(&mut hasher);
+            name.hash(&mut hasher);
+            hash_value(declaration, &mut hasher);
+            hasher.finish()
+        };
         let own_tools = tools(identity);
         let own_definitions = definitions(identity);
         let mut union_tools = own_tools.clone();
         let mut union_definitions = own_definitions.clone();
         let mut disagreeing = Vec::new();
+        let mut conflicts = BTreeSet::new();
+        let mut own_conflicts = BTreeSet::new();
         for (other, entry) in &inner.servers {
             if other.source.is_none() || other.server != key.server || other == key {
                 continue;
@@ -704,14 +736,25 @@ impl ToolCatalogs {
             };
             let other_tools = tools(&accepted.identity);
             let other_definitions = definitions(&accepted.identity);
-            let agrees = other_tools
-                .iter()
-                .all(|(name, tool)| own_tools.get(name).is_none_or(|own| own == tool))
-                && other_definitions.iter().all(|(name, definition)| {
-                    own_definitions
-                        .get(name)
-                        .is_none_or(|own| own == definition)
-                });
+            let mut agrees = true;
+            for (name, tool) in &other_tools {
+                if let Some(own) = own_tools.get(name)
+                    && own != tool
+                {
+                    agrees = false;
+                    own_conflicts.insert(digest("tool", name, own));
+                    conflicts.insert(digest("tool", name, tool));
+                }
+            }
+            for (name, definition) in &other_definitions {
+                if let Some(own) = own_definitions.get(name)
+                    && own != definition
+                {
+                    agrees = false;
+                    own_conflicts.insert(digest("$defs", name, own));
+                    conflicts.insert(digest("$defs", name, definition));
+                }
+            }
             if !agrees {
                 disagreeing.push(other.clone());
                 continue;
@@ -734,8 +777,15 @@ impl ToolCatalogs {
             }
             serde_json::json!({ "result": result })
         });
+        let restores = inner
+            .conflicted
+            .get(&key.server)
+            .is_some_and(|conflicted| !conflicted.is_disjoint(&own_conflicts));
+        conflicts.extend(own_conflicts);
         RemoteUnion {
             disagreeing,
+            conflicts,
+            restores,
             merged,
         }
     }
@@ -931,17 +981,34 @@ impl ToolCatalogs {
         #[cfg(feature = "egress-adapter")]
         let union = if key.source.is_some() {
             let mut inner = self.lock();
-            let union = Self::remote_union_locked(&inner, &key, &catalog.identity);
+            let mut union = Self::remote_union_locked(&inner, &key, &catalog.identity);
+            // A new declaration always stages. Only a list that brings back a declaration the
+            // server dropped, or a disagreement once the server remembers no more, counts.
+            let remembers_no_more = inner
+                .conflicted
+                .get(server)
+                .is_some_and(|conflicted| conflicted.len() >= MAXIMUM_CONFLICTED_DECLARATIONS);
+            let restores = union.restores;
+            union.restores |= remembers_no_more;
             if !union.disagreeing.is_empty()
+                && union.restores
                 && inner
                     .servers
                     .get(&CatalogKey::declared(server))
                     .is_some_and(|declared| declared.restages >= MAXIMUM_RESTAGES)
             {
-                let reason = format!(
-                    "MCP server {server:?} changed how it declares a tool more than \
-                     {MAXIMUM_RESTAGES} times, so its accepted catalogs stay"
-                );
+                let reason = if restores {
+                    format!(
+                        "MCP server {server:?} went back to a tool declaration it had dropped \
+                         more than {MAXIMUM_RESTAGES} times, so its accepted catalogs stay"
+                    )
+                } else {
+                    format!(
+                        "MCP server {server:?} declared its tools in more than \
+                         {MAXIMUM_CONFLICTED_DECLARATIONS} conflicting ways, so its accepted \
+                         catalogs stay"
+                    )
+                };
                 if let Some(entry) = inner.servers.get_mut(&key)
                     && entry.accepted.is_some()
                 {
@@ -1077,7 +1144,16 @@ impl ToolCatalogs {
                         for disagreeing in &union.disagreeing {
                             Self::remove_remote_source_locked(&mut inner, disagreeing);
                         }
-                        if let Some(declared) = inner.servers.get_mut(&CatalogKey::declared(server))
+                        let conflicted = inner.conflicted.entry(server.clone()).or_default();
+                        for conflict in union.conflicts {
+                            if conflicted.len() >= MAXIMUM_CONFLICTED_DECLARATIONS {
+                                break;
+                            }
+                            conflicted.insert(conflict);
+                        }
+                        if union.restores
+                            && let Some(declared) =
+                                inner.servers.get_mut(&CatalogKey::declared(server))
                         {
                             declared.restages += 1;
                         }
@@ -1265,6 +1341,18 @@ impl ToolCatalogs {
         }
     }
 
+    /// How many declaration digests the remote `server` remembers.
+    #[cfg(all(test, feature = "egress-adapter"))]
+    pub(crate) fn conflicted_declarations(&self, server: &str) -> usize {
+        self.lock().conflicted.get(server).map_or(0, BTreeSet::len)
+    }
+
+    /// The schema last staged for the remote `server`.
+    #[cfg(all(test, feature = "egress-adapter"))]
+    pub(crate) fn staged_remote_schema(&self, server: &str) -> Option<Arc<str>> {
+        self.lock().staged_remote.get(server).cloned()
+    }
+
     fn lock(&self) -> MutexGuard<'_, Catalogs> {
         self.inner
             .lock()
@@ -1277,6 +1365,33 @@ impl fmt::Debug for ToolCatalogs {
         formatter
             .debug_struct("ToolCatalogs")
             .finish_non_exhaustive()
+    }
+}
+
+/// Feed `value` to `hasher` with object keys in order, so equal JSON digests alike.
+#[cfg(feature = "egress-adapter")]
+fn hash_value(value: &Value, hasher: &mut impl std::hash::Hasher) {
+    use std::hash::Hash as _;
+    match value {
+        Value::Null => 0u8.hash(hasher),
+        Value::Bool(value) => (1u8, value).hash(hasher),
+        Value::Number(value) => (2u8, value.to_string()).hash(hasher),
+        Value::String(value) => (3u8, value).hash(hasher),
+        Value::Array(values) => {
+            (4u8, values.len()).hash(hasher);
+            for value in values {
+                hash_value(value, hasher);
+            }
+        }
+        Value::Object(map) => {
+            (5u8, map.len()).hash(hasher);
+            let mut entries: Vec<_> = map.iter().collect();
+            entries.sort_by(|left, right| left.0.cmp(right.0));
+            for (key, value) in entries {
+                key.hash(hasher);
+                hash_value(value, hasher);
+            }
+        }
     }
 }
 

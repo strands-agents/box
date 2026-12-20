@@ -49,7 +49,9 @@ executable in the server's sandbox. The alias name also supplies policy's `progr
 Remote MCP checks require a matching configured host, and a path under the configured path prefix
 when the destination names one. Two `[mcp.<name>]` tables on one host are two servers when their path
 prefixes are disjoint; the loader refuses a pair whose prefixes overlap, so each request belongs to
-at most one server. See the
+at most one server. On a host that names a server, the gateway refuses a request to a path no
+server claims when its body could be JSON-RPC, a WebSocket handshake there, and a body over the
+read limit there, because no server's policy would decide it. See the
 [security model](security.md#remote-mcp-tool-restrictions) for their scope and the operator's responsibility for other routes.
 
 ## Policy levels

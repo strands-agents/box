@@ -1431,10 +1431,10 @@ impl EgressEntry {
                  remote MCP server by its exact host, so name each host",
             );
         }
-        if self.protocol == Protocol::Mcp && mcp_path_of(destination).starts_with("/*") {
+        if self.protocol == Protocol::Mcp && mcp_path_of(destination).contains('*') {
             return refuse(
-                "a remote MCP server destination path may not be a `/*` suffix pattern: the \
-                 gateway identifies a remote MCP server by host and path prefix, so name the \
+                "a remote MCP server destination path may not contain `*`: the gateway \
+                 identifies a remote MCP server by host and an exact path prefix, so name the \
                  prefix",
             );
         }
@@ -2258,6 +2258,12 @@ pub(crate) fn mcp_path_of(destination: &str) -> &str {
         .split_once("://")
         .map_or(destination, |(_, rest)| rest);
     after_scheme.find('/').map_or("", |at| &after_scheme[at..])
+}
+
+/// The route the gateway matches a remote MCP server by: the destination's host, unbracketed and
+/// with no scheme or port, followed by its path prefix.
+pub(crate) fn mcp_route_of(destination: &str) -> String {
+    format!("{}{}", host_of(destination), mcp_path_of(destination))
 }
 
 /// Whether some request path falls under both MCP path prefixes, by the segment-boundary rule of
@@ -3218,14 +3224,20 @@ mod tests {
         .expect("one server may nest its own paths");
     }
 
-    /// A remote MCP server destination path is a prefix; the `/*` suffix form is refused.
+    /// A remote MCP server destination path is an exact prefix, so any `*` in it is refused.
     #[test]
     fn a_remote_mcp_suffix_path_is_refused() {
-        let error =
-            load("[egress.a]\nprotocol = \"mcp\"\ndestinations = [\"mcp.example.com/*/mcp\"]\n")
-                .expect_err("a suffix path names no prefix")
-                .to_string();
-        assert!(error.contains("`/*` suffix pattern"), "{error}");
+        for destination in ["mcp.example.com/*/mcp", "mcp.example.com/foo/*"] {
+            let error = load(&format!(
+                "[egress.a]\nprotocol = \"mcp\"\ndestinations = [{destination:?}]\n"
+            ))
+            .expect_err(destination)
+            .to_string();
+            assert!(
+                error.contains("may not contain `*`"),
+                "{destination}: {error}"
+            );
+        }
     }
 
     /// A remote MCP path prefix that the gateway's canonical path can never start with is refused,

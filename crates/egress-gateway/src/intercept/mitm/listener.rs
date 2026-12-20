@@ -417,6 +417,7 @@ mod shutdown_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::intercept::mitm::{McpRoute, split_mcp_route};
     use std::sync::atomic::AtomicBool;
 
     fn idle_socket() -> SocketShutdown {
@@ -1309,21 +1310,21 @@ mod tests {
             ("mcp.example.com/foo".to_string(), "foo".to_string()),
             ("MCP.example.com/bar/".to_string(), "bar".to_string()),
         ];
-        for (path, server) in [
-            ("/foo", Some("foo")),
-            ("/foo/", Some("foo")),
-            ("/foo/mcp", Some("foo")),
-            ("/foobar", None),
-            ("/fo", None),
-            ("/bar/", Some("bar")),
-            ("/bar/mcp", Some("bar")),
-            ("/bar", None),
-            ("/", None),
-            ("/baz/foo", None),
+        for (path, route) in [
+            ("/foo", McpRoute::Server("foo")),
+            ("/foo/", McpRoute::Server("foo")),
+            ("/foo/mcp", McpRoute::Server("foo")),
+            ("/foobar", McpRoute::Unclaimed),
+            ("/fo", McpRoute::Unclaimed),
+            ("/bar/", McpRoute::Server("bar")),
+            ("/bar/mcp", McpRoute::Server("bar")),
+            ("/bar", McpRoute::Unclaimed),
+            ("/", McpRoute::Unclaimed),
+            ("/baz/foo", McpRoute::Unclaimed),
         ] {
             assert_eq!(
-                shared.mcp_server_for("mcp.example.com", path),
-                server,
+                shared.mcp_route_for("mcp.example.com", path),
+                route,
                 "{path:?}"
             );
         }
@@ -1331,7 +1332,43 @@ mod tests {
             shared.mcp_server_for("mcp.example.com.", "/foo"),
             Some("foo")
         );
-        assert_eq!(shared.mcp_server_for("other.example.com", "/foo"), None);
+        assert_eq!(
+            shared.mcp_route_for("other.example.com", "/foo"),
+            McpRoute::NotMcp
+        );
+    }
+
+    /// The routes Box writes for a scheme-prefixed or IPv6 destination split as Box's
+    /// `mcp_route_of` and the policy adapter's `route_host` read them; their tests hold this table.
+    #[test]
+    fn a_remote_mcp_route_splits_at_its_first_slash_like_box_writes_it() {
+        for (route, host, prefix) in [
+            ("mcp.example.com/mcp", "mcp.example.com", "/mcp"),
+            ("mcp.example.com/a/mcp", "mcp.example.com", "/a/mcp"),
+            ("2001:db8::2", "2001:db8::2", ""),
+            ("2001:db8::3/mcp", "2001:db8::3", "/mcp"),
+            ("2001:db8::4/mcp", "2001:db8::4", "/mcp"),
+        ] {
+            assert_eq!(split_mcp_route(route), (host, prefix), "{route}");
+        }
+        let mut shared = state(AddressPolicy::permit_all());
+        shared.config.mcp_servers = vec![
+            ("2001:db8::2".to_string(), "two".to_string()),
+            ("2001:db8::3/mcp".to_string(), "three".to_string()),
+        ];
+        // A CONNECT to `[2001:db8::3]:443` names the host without brackets.
+        assert_eq!(
+            shared.mcp_route_for("2001:db8::3", "/mcp/x"),
+            McpRoute::Server("three")
+        );
+        assert_eq!(
+            shared.mcp_route_for("2001:db8:0::3", "/other"),
+            McpRoute::Unclaimed
+        );
+        assert_eq!(
+            shared.mcp_route_for("2001:db8::2", "/anything"),
+            McpRoute::Server("two")
+        );
     }
 
     /// A destination with no backend returns no backend leg, so the upstream leg stays on the

@@ -11,7 +11,7 @@ use crate::audit::RequestId;
 
 use super::body::ResponseBody;
 use super::connect::{ConnectRequest, parse_authority, same_host};
-use super::{BackendDial, SharedState, http1};
+use super::{BackendDial, McpRoute, SharedState, http1};
 use crate::audit::Decision as AuditDecision;
 use crate::audit::EgressDecision;
 use crate::boundary::{HeaderMap, InterceptedRequest, Target};
@@ -149,9 +149,16 @@ async fn run_l7_legs(
             return Ok(deny(state, connect, request, &reason, correlation, refusal));
         }
     };
-    // The remote MCP server this request goes to, by host and canonical path.
-    let mcp_server = state.mcp_server_for(&connect.host, &req.target.path);
+    // The remote MCP server this request goes to, by host and canonical path. On a host that names
+    // a server, a path no server claims still has its frame read whole and classified, so an MCP
+    // act there is refused rather than forwarded with no server's policy deciding it.
+    let mcp_route = state.mcp_route_for(&connect.host, &req.target.path);
+    let mcp_server = match mcp_route {
+        McpRoute::Server(server) => Some(server),
+        McpRoute::Unclaimed | McpRoute::NotMcp => None,
+    };
     let mcp = mcp_server.is_some();
+    let mcp_host = mcp_route != McpRoute::NotMcp;
     let correlation = if mcp {
         correlation.with_mcp(&req.body)
     } else {
@@ -191,6 +198,13 @@ async fn run_l7_legs(
                 refusal,
             ));
         }
+        Handshake::WebSocket(_) if mcp_host => {
+            let refusal = WorkloadResponse::refusal(403, b"WebSocket refused for an MCP server");
+            return Ok(refuse(
+                "websocket: handshake to a host that names a remote MCP server",
+                refusal,
+            ));
+        }
         Handshake::WebSocket(upgrade) => Some(upgrade),
     };
     let websocket = handshake.is_some();
@@ -219,7 +233,7 @@ async fn run_l7_legs(
     // WebSocket handshake with a body never reaches here: the handshake check above refuses it.
     if let Some(streamed) = &streamed
         && let Some(reason) = unstreamable(
-            mcp,
+            mcp_route,
             backend.is_some(),
             state.controls.matches_any(&req.target.as_destination()),
         )
@@ -295,6 +309,23 @@ async fn run_l7_legs(
                     WorkloadResponse::refusal(403, b"MCP frame refused"),
                 ));
             }
+        },
+        None if mcp_host => match McpTarget::of_http_request(&req.body) {
+            Ok(Some(_)) => {
+                return Ok(refuse(
+                    "MCP frame refused: no remote MCP server claims this path on its host",
+                    WorkloadResponse::refusal(403, b"MCP frame refused"),
+                ));
+            }
+            Err(_) if could_be_json_rpc(&req.headers, &req.body) => {
+                return Ok(refuse(
+                    "MCP frame refused: no remote MCP server claims this path on its host, and \
+                     the box cannot classify the frame",
+                    WorkloadResponse::refusal(403, b"MCP frame refused"),
+                ));
+            }
+            // A body that is no MCP frame, or a protocol-floor frame, stays a plain request.
+            Ok(None) | Err(_) => None,
         },
         None => None,
     };
@@ -657,10 +688,42 @@ fn plain_host_header(connect: &ConnectRequest, upgraded: bool) -> String {
     }
 }
 
+/// Whether a body the MCP classifier refuses could still be JSON-RPC to a lenient server.
+///
+/// Only a body the gateway can read as plain UTF-8 text with no `Content-Encoding` passes, and
+/// only when it does not start like JSON, or parses as a JSON object that names no JSON-RPC
+/// member. So a form or an OAuth client registration passes, and a UTF-16 or compressed frame, a
+/// JSON array, or `{"id":5}` is refused.
+fn could_be_json_rpc(headers: &HeaderMap, body: &[u8]) -> bool {
+    let encoded = headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("content-encoding")
+            && !value.trim().eq_ignore_ascii_case("identity")
+    });
+    let Ok(text) = std::str::from_utf8(body) else {
+        return true;
+    };
+    if encoded || text.contains('\0') {
+        return true;
+    }
+    if !text.trim_start().starts_with(['{', '[', '\u{feff}']) {
+        return false;
+    }
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(serde_json::Value::Object(object)) => {
+            ["jsonrpc", "method", "id", "params", "result", "error"]
+                .iter()
+                .any(|member| object.contains_key(*member))
+        }
+        Ok(_) | Err(_) => true,
+    }
+}
+
 /// Why a body over the read limit cannot stream to this destination, or `None` when it can.
-fn unstreamable(mcp: bool, backend: bool, credential: bool) -> Option<&'static str> {
-    if mcp {
+fn unstreamable(mcp: McpRoute<'_>, backend: bool, credential: bool) -> Option<&'static str> {
+    if let McpRoute::Server(_) = mcp {
         Some("for an MCP server, whose frames the gateway reads whole")
+    } else if mcp == McpRoute::Unclaimed {
+        Some("for a host that names a remote MCP server, whose frames the gateway reads whole")
     } else if backend {
         Some("for a re-routed destination, which may sign the body")
     } else if credential {

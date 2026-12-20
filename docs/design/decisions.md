@@ -658,7 +658,9 @@ not change the catalog commits nothing. A list that changes it replaces it, and 
 a stdio server's accepted catalog. The catalogs of one http server must declare each shared tool
 alike, because the policy gives each tool action one signature. A committed list that declares a
 tool another way therefore drops the server's other catalogs that disagree with it, and their
-sources must list again. Two servers that declare one tool differently need two tables. A tool whose schema doesn't generate, or doesn't compose with the
+sources must list again. A list whose disagreeing declarations are new always commits; a list that
+brings back a dropped declaration counts against a per-run cap, so two versions that take turns
+cannot rewrite the schema without bound. Two servers that declare one tool differently need two tables. A tool whose schema doesn't generate, or doesn't compose with the
 Box schema, on its own is left out of the catalog with a warning, so its calls are refused and the
 server's other tools stay usable. Refusing the whole server was rejected, because one tool that the
 operator can't change cost every tool on it. We replaced discovery that made Box page the server
@@ -1191,7 +1193,9 @@ reserved for the built-in schema. Two different server names can normalize to th
 loading `box.toml`, generation, and composition refuse the collision. The authored server name and
 its namespace can differ in punctuation. Every address and session of an http server shares its
 namespace, so each tool action has one signature. Two `[mcp.<name>]` tables on one host, told apart
-by disjoint path prefixes, are two servers with two namespaces.
+by disjoint path prefixes, are two servers with two namespaces. On such a host the gateway refuses
+a request to a path no table claims when its body could be JSON-RPC, and a WebSocket handshake or a
+body over the read limit there, because no namespace's rules would decide it.
 
 <a id="generated-argument-types-are-lowered-so-a-rule-compares-plain-values"></a>
 ### Generated argument types are lowered, so a rule compares plain values
