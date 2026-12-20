@@ -21,8 +21,11 @@ use monty_types::{
 use super::effects::{MontyPep, admit_and_perform};
 use crate::run::broker::reach::Reach;
 
-/// Most scan entries one script examines across all its scans, so scans cannot flood history.
+/// Most decisions one script's scans make in total, so scans cannot flood history.
 pub(super) const MAX_SCAN_ENTRIES: usize = 10_000;
+
+/// Most entries one scan's selector visits, bounding work over listings already admitted.
+const MAX_SCAN_VISITS: usize = 100_000;
 
 /// Most bytes of glob state one scan may hold, bounding a pathological pattern.
 const MAX_SCAN_STATE_BYTES: usize = 64 * 1024 * 1024;
@@ -38,6 +41,7 @@ pub(super) fn serve(
         reach,
         root: args.path.as_str(),
         bytes: 0,
+        visits: 0,
         root_failure: None,
     };
     let reply = collect_scan(args, &mut source)?;
@@ -62,6 +66,7 @@ struct GovernedTree<'s, 'p> {
     /// The root as the script spelled it, so each step is spelled as a `listdir` of it would be.
     root: &'s str,
     bytes: usize,
+    visits: usize,
     /// Why the root could not be described or listed, when it could not.
     root_failure: Option<MontyException>,
 }
@@ -77,6 +82,28 @@ impl GovernedTree<'_, '_> {
         }
     }
 
+    /// Spend one unit of the script's scan budget, or fail the scan once it is spent.
+    ///
+    /// **Charged before the decision it pays for**, so a script's scans make at most
+    /// `MAX_SCAN_ENTRIES` decisions however many scans it runs or entries a directory holds.
+    fn charge_decision(&self) -> Result<(), MontyException> {
+        let spent = self.interceptor.scan_budget.fetch_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |left| left.checked_sub(1),
+        );
+        // Not an `OSError`, so a walk or glob raises it rather than reading a partial tree.
+        spent.map(drop).map_err(|_| {
+            MontyException::new(
+                ExcType::RuntimeError,
+                Some(format!(
+                    "script exceeded its limit of {MAX_SCAN_ENTRIES} scan decisions; list each \
+                     directory instead"
+                )),
+            )
+        })
+    }
+
     /// Admit and perform one call, remembering why the root failed when it names the root.
     ///
     /// A refusal always counts; a performed call that failed counts only when `failed_counts`, so
@@ -86,31 +113,38 @@ impl GovernedTree<'_, '_> {
         relative: &str,
         call: OsFunctionCall,
         failed_counts: bool,
-    ) -> Option<MontyObject> {
+    ) -> Result<Option<MontyObject>, MontyException> {
+        self.charge_decision()?;
         let failure = match admit_and_perform(self.interceptor, call, self.reach) {
-            Ok(ExtFunctionResult::Return(value)) => return Some(value),
+            Ok(ExtFunctionResult::Return(value)) => return Ok(Some(value)),
             Ok(ExtFunctionResult::Error(error)) if failed_counts => error,
-            Ok(_) => return None,
+            Ok(_) => return Ok(None),
             Err(refusal) => refusal,
         };
         if relative.is_empty() && self.root_failure.is_none() {
             self.root_failure = Some(failure);
         }
-        None
+        Ok(None)
     }
 
     /// Describe one path through an `os.stat`, as Shell `find` describes each path it visits.
-    fn describe(&mut self, relative: &str) -> Option<EntryInfo> {
+    fn describe(&mut self, relative: &str) -> Result<Option<EntryInfo>, MontyException> {
         let spelled = MontyPath::new(self.spelled(relative));
-        let stat = self.step(relative, OsFunctionCall::Stat(spelled), false)?;
-        let mode = stat.as_ref().items()?.first()?.as_int()?;
-        let kind = libc::mode_t::try_from(mode).ok()? & libc::S_IFMT;
-        Some(EntryInfo {
+        let Some(stat) = self.step(relative, OsFunctionCall::Stat(spelled), false)? else {
+            return Ok(None);
+        };
+        let kind = stat
+            .as_ref()
+            .items()
+            .and_then(|fields| fields.first()?.as_int())
+            .and_then(|mode| libc::mode_t::try_from(mode).ok())
+            .map(|mode| mode & libc::S_IFMT);
+        Ok(kind.map(|kind| EntryInfo {
             is_dir: kind == libc::S_IFDIR,
             is_file: kind == libc::S_IFREG,
             // The floor admits no symbolic link, so a described entry is never one.
             is_symlink: kind == libc::S_IFLNK,
-        })
+        }))
     }
 }
 
@@ -119,7 +153,7 @@ impl ScanSource for GovernedTree<'_, '_> {
 
     fn list(&mut self, dir: &str) -> Result<Option<Listing>, MontyException> {
         let spelled = MontyPath::new(self.spelled(dir));
-        let Some(names) = self.step(dir, OsFunctionCall::Iterdir(spelled), true) else {
+        let Some(names) = self.step(dir, OsFunctionCall::Iterdir(spelled), true)? else {
             return Ok(None);
         };
         let names: Vec<String> = names
@@ -129,7 +163,6 @@ impl ScanSource for GovernedTree<'_, '_> {
             .iter()
             .filter_map(|name| name.as_str().map(str::to_string))
             .collect();
-        // Upstream charges each listed entry through `visit`, so this loop does not.
         let mut entries = Vec::with_capacity(names.len());
         for name in names {
             let relative = if dir.is_empty() {
@@ -138,7 +171,7 @@ impl ScanSource for GovernedTree<'_, '_> {
                 format!("{dir}/{name}")
             };
             // An entry the box may not describe is left out, as a listing omits nothing else.
-            if let Some(info) = self.describe(&relative) {
+            if let Some(info) = self.describe(&relative)? {
                 entries.push((name, info));
             }
         }
@@ -146,22 +179,17 @@ impl ScanSource for GovernedTree<'_, '_> {
     }
 
     fn lookup(&mut self, path: &str) -> Result<Option<EntryInfo>, MontyException> {
-        Ok(self.describe(path))
+        self.describe(path)
     }
 
+    /// Bounds the selector's work over listings already admitted; decisions are charged in `step`.
     fn visit(&mut self) -> Result<(), MontyException> {
-        let spent = self.interceptor.scan_budget.fetch_update(
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-            |left| left.checked_sub(1),
-        );
-        if spent.is_err() {
-            // Not an `OSError`, so a walk or glob raises it rather than reading a partial tree.
+        self.visits += 1;
+        if self.visits > MAX_SCAN_VISITS {
             return Err(MontyException::new(
                 ExcType::RuntimeError,
                 Some(format!(
-                    "script exceeded its limit of {MAX_SCAN_ENTRIES} scan entries; list each \
-                     directory instead"
+                    "scan exceeded its limit of {MAX_SCAN_VISITS} entries visited"
                 )),
             ));
         }
@@ -336,10 +364,10 @@ mod tests {
 
     /// The documented limit is the one the box enforces.
     #[test]
-    fn the_scan_budget_is_the_documented_ten_thousand_entries() {
+    fn the_scan_budget_is_the_documented_ten_thousand_decisions() {
         assert_eq!(MAX_SCAN_ENTRIES, 10_000);
         let page = include_str!("../../../../../../docs/user/monty.md");
-        assert!(page.contains("at most 10,000 entries across all its scans"));
+        assert!(page.contains("10,000 scan decisions in total"));
     }
 
     /// A root the script may not list fails the scan with the refusal, as `os.listdir` would.
@@ -367,17 +395,39 @@ mod tests {
         assert_eq!(refusal.exc_type(), ExcType::FileNotFoundError);
     }
 
-    /// A scan spends one unit of the script's budget per entry, and stops when it runs out with
-    /// an error a walk does not absorb.
+    /// **The budget bounds decisions, not visits**: a scan stops before the decision that would
+    /// overspend it, and a scan on a spent budget makes no decision at all.
     #[test]
-    fn a_scan_spends_one_unit_per_entry_and_stops_when_the_budget_runs_out() {
+    fn a_scan_makes_no_decision_beyond_the_scripts_budget() {
         let (root, reach) = fixture();
         tree(&home(&root));
+        let policy = permissive();
+        let args = ScanArgs::listing(MontyPath::new("d".to_string()), None, false);
 
-        walk(&permissive(), &reach, 5).expect("five entries fit a budget of five");
-        let refusal = walk(&permissive(), &reach, 4).expect_err("five entries exceed four");
+        // The tree takes nine decisions: see the per-step test.
+        let full = interceptor(&policy);
+        full.scan_budget.store(9, Ordering::Relaxed);
+        serve(&full, &args, &reach).expect("nine decisions fit a budget of nine");
+        assert_eq!(full.recorder.recorded().len(), 9);
 
+        let short = interceptor(&policy);
+        short.scan_budget.store(4, Ordering::Relaxed);
+        let refusal = serve(&short, &args, &reach).expect_err("nine decisions exceed four");
         assert_eq!(refusal.exc_type(), ExcType::RuntimeError);
+        assert_eq!(
+            short.recorder.recorded().len(),
+            4,
+            "the cap bounds decisions"
+        );
+
+        for _ in 0..3 {
+            serve(&short, &args, &reach).expect_err("the budget is spent");
+        }
+        assert_eq!(
+            short.recorder.recorded().len(),
+            4,
+            "a spent budget makes no more decisions"
+        );
     }
 
     /// The budget is the script's, so a second scan spends what the first one left.
@@ -387,10 +437,10 @@ mod tests {
         tree(&home(&root));
         let policy = permissive();
         let interceptor = interceptor(&policy);
-        interceptor.scan_budget.store(9, Ordering::Relaxed);
+        interceptor.scan_budget.store(17, Ordering::Relaxed);
         let args = ScanArgs::listing(MontyPath::new("d".to_string()), None, false);
 
-        serve(&interceptor, &args, &reach).expect("the first scan fits");
+        serve(&interceptor, &args, &reach).expect("the first scan's nine decisions fit");
         let refusal = serve(&interceptor, &args, &reach).expect_err("the second does not");
 
         assert_eq!(refusal.exc_type(), ExcType::RuntimeError);

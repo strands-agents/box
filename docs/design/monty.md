@@ -152,9 +152,10 @@ whole subtree in one call. One decision on the root couldn't bound the entries b
 Strands Shell's `find` does: each directory it lists takes an `enumerate` decision, and each entry
 it describes takes a `read_metadata` decision, through the same floor and history as `os.listdir()`
 and `os.stat()`. A refused listing reads as an empty directory, and an entry Box refuses to
-describe, including every symbolic link, is left out, as Shell `find` skips both. One script
-examines at most 10,000 scan entries across all its scans. Each entry costs up to two decisions, so
-scans add at most about 20,000 decisions to the script's 10,000 suspensions.
+describe, including every symbolic link, is left out, as Shell `find` skips both. Box charges
+each decision to the script's budget of 10,000 scan decisions before it makes the decision, so
+however many scans a script runs and however many entries a directory holds, scans add at most
+10,000 decisions to the script's 10,000 suspensions.
 
 Box refuses the following calls regardless of policy:
 

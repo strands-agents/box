@@ -106,8 +106,9 @@ Box walks a scan or glob one directory at a time, the way Strands Shell's `find`
 a rule about a path inside the tree applies to it. A directory that policy refuses to list appears
 empty. An entry that Box refuses to describe is left out with no error. That includes an entry that
 policy refuses and a symbolic link. A refused root raises the refusal, as `os.listdir()` does:
-`os.scandir()` raises it, `os.walk()` passes it to `onerror`, and a glob yields nothing. One script
-examines at most 10,000 entries across all its scans, then raises `RuntimeError`.
+`os.scandir()` raises it, `os.walk()` passes it to `onerror`, and a glob yields nothing. Each
+listed directory and each described entry is one decision, and one script's scans make at most
+10,000 scan decisions in total. The scan that would make one more raises `RuntimeError`.
 
 Each read or write on a handle from `open()` is decided again. `os.stat()` returns the real size
 and file type, with `st_uid` and `st_gid` set to `0` and `st_nlink` set to `1`.
