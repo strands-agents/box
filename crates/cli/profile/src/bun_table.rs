@@ -70,10 +70,11 @@ const MH_MAGIC_64: u32 = 0xfeed_facf;
 /// The identification bytes of a 64-bit little-endian ELF file.
 const ELF64_LE: &[u8] = b"\x7fELF\x02\x01";
 
-/// The native libraries that the Bun table of `program` packs, named for a box whose user ID is
-/// `user`, or why the table is not one that this reader knows.
+/// The native libraries that the Bun table of `program` packs and the program's loader can load,
+/// named for a box whose user ID is `user`, or why the table is not one that this reader knows.
 pub fn native_libraries(program: &[u8], system: System, user: u32) -> Result<Vec<Library>, String> {
     let (section, machine) = section(program, system)?;
+    let program_c_library = c_library(program);
     let library = system.library_extension();
     let suffix = format!(".{library}");
     let mut libraries = Vec::new();
@@ -85,6 +86,14 @@ pub fn native_libraries(program: &[u8], system: System, user: u32) -> Result<Vec
         };
         let bytes = &program[record.contents.clone()];
         if !is_library(bytes, system, machine) {
+            continue;
+        }
+        // Bun maps a library into its own process, whose loader never loads one built for the
+        // other C library: OpenCode packs a musl copy of its terminal library beside the glibc one.
+        if program_c_library
+            .zip(c_library(bytes))
+            .is_some_and(|(program, library)| program != library)
+        {
             continue;
         }
         libraries.push(Library {
@@ -315,6 +324,71 @@ fn is_library(bytes: &[u8], system: System, machine: u32) -> bool {
     }
 }
 
+/// The C library that a Linux program or library links, by the name its loader looks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CLibrary {
+    /// glibc's `libc.so.6`.
+    Glibc,
+    /// musl's `libc.so`, or `libc.musl-<cpu>.so.1` in an Alpine build.
+    Musl,
+}
+
+/// The C library among the `DT_NEEDED` names of the 64-bit little-endian ELF `image`, or `None`
+/// for a Mach-O file, an image that names neither, or a dynamic section that the file lacks.
+fn c_library(image: &[u8]) -> Option<CLibrary> {
+    const PT_LOAD: u32 = 1;
+    const PT_DYNAMIC: u32 = 2;
+    const DT_NULL: u64 = 0;
+    const DT_NEEDED: u64 = 1;
+    const DT_STRTAB: u64 = 5;
+    if !image.starts_with(ELF64_LE) || u16_at(image, 0x36)? != 56 {
+        return None;
+    }
+    let table = usize::try_from(u64_at(image, 0x20)?).ok()?;
+    let headers = (0..usize::from(u16_at(image, 0x38)?))
+        .map(|index| image.get(table.checked_add(index * 56)?..)?.get(..56))
+        .collect::<Option<Vec<_>>>()?;
+    let field = |bytes: &[u8], at| usize::try_from(u64_at(bytes, at)?).ok();
+    let dynamic = headers
+        .iter()
+        .find(|header| u32_at(header, 0) == Some(PT_DYNAMIC))?;
+    let entries = image
+        .get(field(dynamic, 8)?..)?
+        .get(..field(dynamic, 32)?)?;
+    let mut needed = Vec::new();
+    let mut strings_address = None;
+    for entry in entries.as_chunks::<16>().0 {
+        let entry = entry.as_slice();
+        match u64_at(entry, 0)? {
+            DT_NULL => break,
+            DT_NEEDED => needed.push(field(entry, 8)?),
+            DT_STRTAB => strings_address = Some(field(entry, 8)?),
+            _ => {}
+        }
+    }
+    // DT_STRTAB is an address: the load segment that maps it gives its place in the file.
+    let strings_address = strings_address?;
+    let strings = headers
+        .iter()
+        .filter(|header| u32_at(header, 0) == Some(PT_LOAD))
+        .find_map(|load| {
+            let into = strings_address.checked_sub(field(load, 16)?)?;
+            (into < field(load, 32)?).then(|| field(load, 8)?.checked_add(into))?
+        })?;
+    needed.into_iter().find_map(|name| {
+        let name = image
+            .get(strings.checked_add(name)?..)?
+            .split(|byte| *byte == 0)
+            .next()?;
+        match name {
+            b"libc.so.6" => Some(CLibrary::Glibc),
+            b"libc.so" => Some(CLibrary::Musl),
+            _ if name.starts_with(b"libc.musl-") => Some(CLibrary::Musl),
+            _ => None,
+        }
+    })
+}
+
 /// The `N` bytes at `at` of `bytes`, when `bytes` holds them.
 fn bytes_at<const N: usize>(bytes: &[u8], at: usize) -> Option<[u8; N]> {
     bytes.get(at..at.checked_add(N)?)?.try_into().ok()
@@ -411,6 +485,59 @@ pub mod fixture {
         let mut bytes = header(system, false);
         bytes.extend_from_slice(body);
         bytes
+    }
+
+    /// A Linux library for the fixtures' CPU that links each of `needed`, whose bytes after its
+    /// header are `body`.
+    pub fn linked_library(needed: &[&str], body: &[u8]) -> Vec<u8> {
+        let mut bytes = header(System::Linux, false);
+        bytes.resize(64, 0);
+        bytes.extend_from_slice(body);
+        link(&mut bytes, needed);
+        bytes
+    }
+
+    /// A Linux program that links each of `needed` and whose Bun table packs `files`.
+    pub fn linked_program(needed: &[&str], files: &[(&str, u8, &[u8])]) -> Vec<u8> {
+        let mut bytes = elf(&graph(files));
+        link(&mut bytes, needed);
+        bytes
+    }
+
+    /// Append to the ELF file `bytes` a string table, a dynamic section that names each of
+    /// `needed`, and two program headers, a load segment of the whole file at address 0 and the
+    /// dynamic segment, and point the file's header at them.
+    fn link(bytes: &mut Vec<u8>, needed: &[&str]) {
+        let strings = bytes.len();
+        bytes.push(0);
+        let mut names = Vec::new();
+        for name in needed {
+            names.push(bytes.len() - strings);
+            bytes.extend_from_slice(name.as_bytes());
+            bytes.push(0);
+        }
+        let dynamic = bytes.len();
+        let entry = |tag: u64, value: usize| [tag, value as u64].map(u64::to_le_bytes).concat();
+        for name in names {
+            bytes.extend(entry(1, name));
+        }
+        bytes.extend(entry(5, strings));
+        bytes.extend(entry(0, 0));
+        let dynamic_size = bytes.len() - dynamic;
+        let headers = bytes.len();
+        let segment = |kind: u32, offset: usize, size: usize| {
+            let mut header = [kind, 0].map(u32::to_le_bytes).concat();
+            header.extend(
+                [offset, offset, offset, size, size, 8]
+                    .map(|value| (value as u64).to_le_bytes())
+                    .concat(),
+            );
+            header
+        };
+        bytes.extend(segment(1, 0, headers + 2 * 56));
+        bytes.extend(segment(2, dynamic, dynamic_size));
+        bytes[0x20..0x28].copy_from_slice(&(headers as u64).to_le_bytes());
+        bytes[0x36..0x3a].copy_from_slice(&[56_u16, 2].map(u16::to_le_bytes).concat());
     }
 
     /// A program of `system`'s format whose Bun table packs `files`, each as its name, its
@@ -538,7 +665,8 @@ mod tests {
         user: u32,
         /// The sha256 of their listing of every record, in `listing`'s format.
         listing: &'static str,
-        /// Each native library that they copied: its name, where its bytes start, and its length.
+        /// Each native library that they copied and the program's loader can load: its name, where
+        /// its bytes start, and its length.
         libraries: &'static [(&'static str, usize, usize)],
     }
 
@@ -564,7 +692,6 @@ mod tests {
             listing: "767bba1c2398315b55856d37ce11140c99429eb047aeb1305f682675ce91109b",
             libraries: &[
                 (".bun-0-30e2ad7edfdd324b.node", 242_107_492, 19_381_096),
-                (".bun-0-a3676e94dbd7d750.so", 262_211_506, 541_400),
                 (".bun-0-b33b961d4ee18dbd.node", 224_579_162, 457_680),
                 (".bun-0-c8e322a0565857a6.so", 261_666_513, 544_992),
                 (".bun-0-ccf6474c05643054.so", 228_255_138, 9_451_704),
@@ -739,6 +866,44 @@ mod tests {
             ],
         );
         assert_eq!(native_libraries(&program, System::Linux, 0), Ok(Vec::new()));
+    }
+
+    /// **A packed library built for the other C library is not copied**, and one that names no C
+    /// library is, for a glibc program and for a musl one.
+    #[test]
+    fn a_packed_library_for_the_other_c_library_is_not_copied() {
+        let glibc = fixture::linked_library(&["libm.so.6", "libc.so.6"], b"glibc");
+        let musl = fixture::linked_library(&["libc.so"], b"musl");
+        let no_c_library = fixture::linked_library(&[], b"no C library");
+        for (program_c_library, kept) in [("libc.so.6", &glibc), ("libc.musl-aarch64.so.1", &musl)]
+        {
+            let program = fixture::linked_program(
+                &["libstdc++.so.6", program_c_library],
+                &[
+                    ("/$bunfs/root/librust_pty-z67bvqqc.so", LOADER_FILE, &glibc),
+                    (
+                        "/$bunfs/root/librust_pty_musl-y7vvr9vw.so",
+                        LOADER_FILE,
+                        &musl,
+                    ),
+                    (
+                        "/$bunfs/root/libfff_c-y4r1jqmq.so",
+                        LOADER_FILE,
+                        &no_c_library,
+                    ),
+                ],
+            );
+            let names: Vec<String> = native_libraries(&program, System::Linux, 0)
+                .expect("a table the reader knows")
+                .into_iter()
+                .map(|library| library.name)
+                .collect();
+            let mut expected = [kept, &no_c_library]
+                .map(|bytes| format!(".bun-0-{:x}.so", wyhash(0, bytes)))
+                .to_vec();
+            expected.sort();
+            assert_eq!(names, expected, "{program_c_library}");
+        }
     }
 
     #[test]

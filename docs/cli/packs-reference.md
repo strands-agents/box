@@ -209,8 +209,9 @@ runtime = "bun"
 ```
 
 `runtime` is `"bun"`, for a program that `bun build --compile` made, such as OpenCode. Before the
-run, `box` reads the table of files inside the program file, and copies each native library to
-`~/.strands/box/code/<sha256 of the program file>/` under the name that Bun looks for. It points
+run, `box` reads the table of files inside the program file, and copies each native library that
+the program can load to `~/.strands/box/code/<sha256 of the program file>/` under the name that
+Bun looks for. On Linux, `box` leaves out a library built for the other C library, glibc or musl. It points
 `BUN_TMPDIR` at that folder, and the agent can read the folder and load the copies, but not write
 there. Bun finds each copy and writes nothing. `box` runs no part of the program to do this, and
 it copies only libraries, not other files that the program packs, such as helper programs.
