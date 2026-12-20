@@ -118,7 +118,7 @@ agent or your terminal already uses **Ctrl+]**.
 | `activity-view` | The key that opens and closes the view, such as `"ctrl+g"`. The default is `"ctrl+]"`. |
 
 Write the key as `ctrl+`, `alt+`, or `ctrl+alt+`, then one key. With `ctrl`, the key is a letter or
-one of `@ [ \ ] ^ _`. With `alt` alone, it is a lowercase letter or a digit. Case doesn't matter in
+`]`. With `alt` alone, it is a lowercase letter or a digit. Case doesn't matter in
 the modifiers, so `Ctrl+G` works too.
 
 `box` refuses a key that a shell or a terminal needs: **Ctrl+C**, **Ctrl+D**, **Ctrl+Z**,

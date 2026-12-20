@@ -263,6 +263,21 @@ Box Core puts each policy decision on it as the decision is made, so the activit
 decisions in memory and does not poll `records.jsonl`. Box Core never waits for the view: when the
 channel is full, it drops the decision from the channel and counts it.
 
+While the activity view is open, `box` holds the agent's output and writes it after the view
+closes. It holds at most 16 MiB (`HELD_LIMIT`), then stops reading the agent's terminal until the
+view closes. It never drops held output: terminal output is a stream of cursor moves, mode changes,
+and erases that each assume the earlier ones ran, so a gap leaves the screen and the terminal's
+modes wrong until the agent happens to redraw everything. When `box` stops reading, an agent that
+writes to its terminal synchronously waits in that write. Claude Code does not: it runs on Bun,
+which queues the write, so it keeps working and its output waits in its own memory.
+
+Claude Code v2.1.353 at a 150x40 terminal wrote about 4 bytes a second idle, 30 KB for six tool
+calls with long output (it folds tool output), and 2.5 to 2.8 KB a second while streaming a long
+answer. At the streaming rate, 1 MiB takes about six minutes and 16 MiB about 100 minutes of
+nonstop streaming. With a 64 KiB limit, a 3,000-word answer that started under the open view
+finished while it stayed open for three minutes, and the whole answer reached the terminal within
+two seconds of closing it.
+
 ## What `box profile show` runs
 
 `box profile show <name>` runs

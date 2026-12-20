@@ -118,12 +118,14 @@ impl Key {
             ));
         }
         let control = if ctrl {
+            // `@`, `^`, and `_` have Ctrl forms too, but they are shifted keys: a keyboard
+            // protocol reports them as their unshifted key plus Shift, which depends on the layout.
             let byte = match character {
-                'a'..='z' | '@' | '[' | '\\' | ']' | '^' | '_' => character as u8 & 0x1f,
+                'a'..='z' | '[' | '\\' | ']' => character as u8 & 0x1f,
                 _ => {
                     return Err(format!(
-                        "`{text}` has no Ctrl form a terminal sends; with `ctrl`, use a letter or \
-                         one of `@ [ \\ ] ^ _`"
+                        "`{text}` has no Ctrl form `box` can tell apart; with `ctrl`, use a \
+                         letter or `]`"
                     ));
                 }
             };
@@ -190,7 +192,7 @@ mod tests {
             ("Ctrl+G", b"\x07", 103, 5, "Ctrl+G"),
             ("alt+v", b"\x1bv", 118, 3, "Alt+V"),
             ("ctrl+alt+k", b"\x1b\x0b", 107, 7, "Ctrl+Alt+K"),
-            (" alt+ctrl+_ ", b"\x1b\x1f", 95, 7, "Ctrl+Alt+_"),
+            (" alt+ctrl+] ", b"\x1b\x1d", 93, 7, "Ctrl+Alt+]"),
         ] {
             let key = Key::parse(text).unwrap();
             assert_eq!(
@@ -221,6 +223,9 @@ mod tests {
             ("shift+g", "the modifier `shift`"),
             ("ctrl+ctrl+g", "the modifier `ctrl`"),
             ("ctrl+1", "no Ctrl form"),
+            ("ctrl+_", "no Ctrl form"),
+            ("ctrl+^", "no Ctrl form"),
+            ("ctrl+@", "no Ctrl form"),
             ("alt+[", "no Alt form"),
             ("ctrl+gg", "one key"),
             ("ctrl+", "one key"),

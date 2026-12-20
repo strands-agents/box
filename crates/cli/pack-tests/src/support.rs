@@ -82,8 +82,8 @@ pub(crate) const MCP_REFRESH_NOTE: &str =
 
 /// What each agent pack tells its agent about when a change takes effect.
 pub(crate) const RESTART_NOTE: &str = "A change to a policy file takes
-effect in this session: the user presses Ctrl+] to open the box's activity view, which says UPDATE
-READY, and then presses Ctrl+Alt+R. A change to the profile's startup settings (its packs, tools,
+effect in this session: the user opens the box's activity view with its key (Ctrl+] unless they
+set another in `~/.strands/box/config.toml`), which says UPDATE READY, and then presses Ctrl+Alt+R. A change to the profile's startup settings (its packs, tools,
 folders, or egress routes) needs a new run.
 ";
 

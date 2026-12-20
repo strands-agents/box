@@ -56,7 +56,8 @@ exception.
   Say that the box probably refused it, and name the path, program, or host.
 - Do not work around a refusal: do not copy files to other places, reach a refused file with
   another tool, try other hosts, or turn off checks. Stop and ask the user.
-- The user can see each refusal in the box's activity view: they press Ctrl+] to open it.
+- The user can see each refusal in the box's activity view: they open it with its key, which is
+  Ctrl+] unless they set another in `~/.strands/box/config.toml`.
 
 ## Your shell
 
@@ -67,8 +68,8 @@ empty result, try a simpler, portable form and name files by explicit paths.
 
 You cannot change the policy. The box refuses writes to the user's box files. Tell the user the
 exact change, as a snippet for their `profile.toml`. A change to a policy file takes
-effect in this session: the user presses Ctrl+] to open the box's activity view, which says UPDATE
-READY, and then presses Ctrl+Alt+R. A change to the profile's startup settings (its packs, tools,
+effect in this session: the user opens the box's activity view with its key (Ctrl+] unless they
+set another in `~/.strands/box/config.toml`), which says UPDATE READY, and then presses Ctrl+Alt+R. A change to the profile's startup settings (its packs, tools,
 folders, or egress routes) needs a new run.
 
 - Reach one more host:

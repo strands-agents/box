@@ -34,8 +34,9 @@ const DECISION_CAPACITY: usize = 8 * 1024;
 const DECISIONS_PER_FRAME: usize = 8 * 1024;
 /// How long the activity view waits for the agent to finish a synchronized update before it opens.
 const SYNCHRONIZED_WAIT: Duration = Duration::from_millis(250);
-/// The agent output the open activity view holds before `box` stops reading the agent.
-const HELD_LIMIT: usize = 4 * 1024 * 1024;
+/// The agent output the open activity view holds before `box` stops reading the agent, which a
+/// streaming Claude Code fills in about 100 minutes (docs/design/cli/profiles.md#start-box-core).
+const HELD_LIMIT: usize = 16 * 1024 * 1024;
 /// How long a one-row resize lasts, which makes a full-screen agent redraw after the view.
 const REDRAW_NUDGE: Duration = Duration::from_millis(50);
 
@@ -534,12 +535,6 @@ fn relay(
             }
         }
         if let Some(policy) = policy {
-            if std::mem::take(&mut input.toggle_policy) {
-                policy.toggle()?;
-            }
-            if std::mem::take(&mut input.reload_policy) {
-                policy.reload()?;
-            }
             for (status, error) in policy.changes.try_iter() {
                 policy_status = status;
                 if let Some(error) = error {
@@ -567,6 +562,20 @@ fn relay(
             view = Some(open_view(terminal, &mut output));
             input.open = true;
             dirty = true;
+        }
+        // A policy key acts only once the view shows its result. A key pressed while the view
+        // waits to open stays pending, and one left when the open is cancelled is dropped.
+        if view.is_none() && opening.is_none() {
+            input.toggle_policy = false;
+            input.reload_policy = false;
+        }
+        if let Some(policy) = policy.filter(|_| view.is_some()) {
+            if std::mem::take(&mut input.toggle_policy) {
+                policy.toggle()?;
+            }
+            if std::mem::take(&mut input.reload_policy) {
+                policy.reload()?;
+            }
         }
         if let Some(BannerWorker { requests, .. }) = &worker {
             let _ = requests.try_send(request(
@@ -1748,6 +1757,42 @@ mod tests {
         );
         session.type_keys(b"q");
         session.wait(|screen| screen.contents().contains("after"));
+        session.finish();
+    }
+
+    #[test]
+    fn a_policy_key_waits_until_the_view_shows_it() {
+        let mut session = Session::start(drawing("ACTIVITY VIEW"));
+        session.child.write_all(b"\x1b]2;unfinished").unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        session.type_keys(b"\x1d\x1c");
+        assert!(
+            session
+                .installs
+                .recv_timeout(Duration::from_millis(300))
+                .is_err(),
+            "policy changed with no view on screen"
+        );
+        session.child.write_all(b"\x07").unwrap();
+        session.wait(|screen| screen.contents().contains("ACTIVITY VIEW"));
+        let off = session
+            .installs
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        assert!(off.contains("policy_off"), "{off}");
+        session.type_keys(b"\x1d");
+        session.wait(|screen| !screen.alternate_screen());
+        session.child.write_all(b"\x1b]2;unfinished").unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        session.type_keys(b"\x1d\x1c\x1d");
+        session.child.write_all(b"\x07").unwrap();
+        assert!(
+            session
+                .installs
+                .recv_timeout(Duration::from_millis(300))
+                .is_err(),
+            "a policy key from a cancelled open still acted"
+        );
         session.finish();
     }
 

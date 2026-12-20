@@ -108,6 +108,18 @@ If you don't trust the work, clone the project into a new folder and run `box ru
 instead. When you've read the changes (step 1 first), bring back the ones you want as a patch:
 run `git diff > ~/agent.patch` in the clone, and `git apply ~/agent.patch` in your project.
 
+## The agent writes to your terminal
+
+`box` passes what the agent draws to your terminal unchanged, so the agent can use anything your
+terminal does with that output. It can set the tab title, send a notification, show a link whose
+text differs from where it goes, and put text on your clipboard (OSC 52). What it puts on the
+clipboard can hold a command, so read a copied command before you paste it into a shell.
+
+Your terminal decides whether a program can also read your clipboard this way. Many terminals
+refuse or ask first, and some allow it once you turn it on. Keep that setting off, or set it to ask,
+when you run an agent: a clipboard read sends what you last copied, such as a password, to the
+agent.
+
 ## File times on macOS
 
 On macOS, the agent and its tools can set file times in the folders they write, so `touch`,
