@@ -659,7 +659,7 @@ optional. `$${{` produces literal `${{`. Table keys never contain placeholders.
 | `storage.<dir>` | A directory declared in `[storage] directories`; in a tool table, the tool's own storage directory of that name comes first |
 | `inputs.<name>` | An input's resolved value |
 | `root`, `root.parent`, repeated `.parent` | Folder of the real executable, or its ancestors. In a tool pack it refers to that tool; inside `[agent]` it refers to the agent program. No other step is supported. |
-| `tool.<name>.root`, with `.parent` steps | The same executable folder for a named tool |
+| `tool.<name>.root`, with `.parent` steps | The same executable folder for a named tool; when the host lacks the program or the box can't run it, the run stops with the reason |
 | `cache` | In a tool table, `${{ workspace }}/.cache/<tool>`; for an MCP launcher it is a separate cache in profile storage |
 | `macos.developer_dir`, `macos.toolchain`, `macos.sdk_root` | Selected Apple developer directory, compiler directory, and SDK. Use only under `when = "macos"`. Discovery failure skips the tool that needs them. |
 

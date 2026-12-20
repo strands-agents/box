@@ -98,6 +98,55 @@ fn a_pi_run_loads_the_box_shell_with_this_runs_box_and_keeps_only_the_listed_set
     );
 }
 
+/// **A pi that is missing, or that the box can't run, is a step that says why**: `box profile create`
+/// saves the profile and lists the step, and a run stops with it.
+#[test]
+fn a_pi_that_the_box_cannot_run_is_a_step_that_says_why() {
+    let host = pi_host();
+    let bin = host.brew().join("bin");
+    let reports = |why: &str| {
+        let step = format!(
+            "`agent.command.2`: `tool.pi.root` names the folder of pi (@box/pi), and box skips that \
+             tool: {why}"
+        );
+        let created = host
+            .profile()
+            .name("again")
+            .with("pi")
+            .with("bedrock")
+            .create()
+            .expect("a profile");
+        for (report, after) in [
+            (created.summary(false), " `box run` looks again"),
+            (created.guided_summary(false), ""),
+        ] {
+            let words = report.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(words.contains(&format!("{step}{after}")), "{report}");
+        }
+        let error = host
+            .launcher()
+            .prepare("pi", &host.project(), None)
+            .expect_err("a run without pi")
+            .to_string();
+        assert!(error.contains(&step), "{error}");
+    };
+    let shell = format!(
+        "it runs {}, which is the command of no tool table",
+        strands_box_cli_profile::fixtures::shell()
+    );
+    // a version manager's shim, as nodenv installs it
+    std::fs::remove_file(bin.join("node")).expect("no node");
+    script(&bin.join("node"), "exec nodenv exec node");
+    reports(&format!(
+        "it runs node, and node was skipped, because {shell}."
+    ));
+    std::fs::remove_file(bin.join("pi")).expect("no pi");
+    reports("pi is not on PATH. Install pi.");
+    // as pi's own installer leaves it
+    script(&bin.join("pi"), "exec node cli.js");
+    reports(&format!("{shell}."));
+}
+
 #[test]
 fn mcp_import_declares_pis_servers_and_keeps_their_keys_out_of_its_mcp_json() {
     let host = FakeHost::new();

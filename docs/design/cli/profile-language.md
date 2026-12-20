@@ -273,7 +273,9 @@ exception: the load binds it to the folder of each file before the merge, so a `
 - `root` is the folder of the real file that `[agent] command` element 0 names, and in a tool pack
   `box` rewrites it to `tool.<name>.root` ([Root steps](#root-steps), [Tool packs](#tool-packs)).
   `tool.<name>.root` exists only for a tool whose program the host has
-  ([Resolution](#resolution)).
+  ([Resolution](#resolution)). A value that names the folder of a tool that `tool::prepare`
+  skipped stops the run as a program that the host lacks does, with the reason, so
+  `box profile create` keeps the profile.
 - `storage.<dir>` in a tool table names the tool's own directory first
   ([Tool storage](#tool-storage)).
 - `cache` exists only in a tool table. It is `<workspace>/.cache/<name>` for a tool of the agent,
