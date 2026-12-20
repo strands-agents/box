@@ -92,5 +92,5 @@ request edits, never a credential accessor or an authorization. Keep backend pro
 ## Verification beyond the root gates
 
 Run rustdoc with warnings denied and private items documented; public-only docs miss dangling links
-when a facade shrinks. Build and test consumers: gateway, Box, telemetry, and containment (the last
-uses credentials only as a dev dependency). Use fake providers for tests, never host credentials.
+when a facade shrinks. Build and test consumers: gateway, Box, and telemetry. Use fake providers
+for tests, never host credentials.

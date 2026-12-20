@@ -5062,7 +5062,6 @@ dependencies = [
  "serde_json",
  "strands-box-cli",
  "strands-box-cli-profile",
- "tempfile",
  "toml",
 ]
 
@@ -5110,7 +5109,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.0",
- "strands-box-credentials",
  "strands-box-diagnostics",
  "strands-box-egress-gateway",
  "strands-box-ingress",
@@ -5158,7 +5156,6 @@ dependencies = [
  "ring",
  "rustls",
  "rustls-native-certs",
- "rustls-pki-types",
  "serde",
  "serde_json",
  "strands-box-credentials",
@@ -5197,7 +5194,6 @@ dependencies = [
  "monty-types",
  "rcgen",
  "rustls",
- "rustls-pki-types",
  "serde",
  "serde_json",
  "strands-box-diagnostics",

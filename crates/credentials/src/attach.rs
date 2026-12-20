@@ -440,12 +440,6 @@ mod tests {
         );
     }
 
-    // `scan_refuses_an_empty_secret` was deleted with the guard it pinned. It asserted that an
-    // empty secret disables a route's leak-back scan — locally correct, but it made C1's compounding
-    // half a *tested guarantee* rather than a signal that an empty secret should never have reached a
-    // binding. `scan` now takes a `Secret`, so the case it covered cannot be constructed
-    // (docs/design/decisions.md#an-unusable-secret-value-is-unrepresentable).
-
     /// Every occurrence is redacted, not only the first.
     #[test]
     fn scan_redacts_every_occurrence() {

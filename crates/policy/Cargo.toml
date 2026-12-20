@@ -79,7 +79,6 @@ tempfile = "3"
 strands-box-egress-gateway = { path = "../egress-gateway" }
 # The test harness's TLS upstream and permissive client are built from these directly.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-rustls-pki-types = "1"
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 # The shell parser fuzz tests: a random engine under `cargo test`, and libFuzzer in the long
 # run that docs/dev/fuzzing.md gives. The lock holds 0.13.4: a later bolero needs a derive crate that pins
