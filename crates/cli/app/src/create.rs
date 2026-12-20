@@ -1037,7 +1037,22 @@ impl NewProfile {
         let declared = crate::plugin::sources(&layers).into_iter().collect();
         let egress = match profile.resolve(None, &lookup, &mut sources, &inputs) {
             Ok(resolved) => {
-                sources.discovery.agent = resolved.agent.command.first().map(PathBuf::from);
+                // A program that holds no `[code]` table, such as a launcher script, is a step
+                // before the first run, as a missing program is; `box run` reports the rest.
+                match crate::run::agent_code_folder(
+                    &resolved,
+                    &profiles.path(&name),
+                    &workspace,
+                    &storage,
+                    &self.settings.host,
+                ) {
+                    Err(Error::NotOnHost { reason, .. }) => {
+                        sources.discovery.missing_agent = Some(reason);
+                    }
+                    _ => {
+                        sources.discovery.agent = resolved.agent.command.first().map(PathBuf::from)
+                    }
+                }
                 sources.discovery.tools = resolved.tools;
                 resolved.egress
             }

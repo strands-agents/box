@@ -221,7 +221,9 @@ it copies only libraries, not other files that the program packs, such as helper
 - the program, as written or as its real file, lies in the workspace, storage, or the box home;
 - the agent's environment sets `BUN_TMPDIR`;
 - the program's table is not one that `box` reads. `box` reads the table that Bun 1.4 writes, and
-  a later Bun can change it;
+  a later Bun can change it. A launcher script or a shim has no table, so the refusal names the
+  input that chose the program, such as `opencode.path`, and `box profile create` lists it as a
+  step;
 - the code folder holds files that `box` did not write for that program (see
   [The code folder doesn't hold what box wrote](troubleshooting.md#the-code-folder-doesnt-hold-what-box-wrote)).
 

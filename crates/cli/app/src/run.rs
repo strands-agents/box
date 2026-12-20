@@ -407,38 +407,14 @@ pub(crate) fn compile_run(
         ]);
     }
     let hooks = import_hooks(&mut resolved, &host.home);
-    let code = match resolved.code {
-        Some(runtime) => {
-            let refused = |reason: String| Error::Profile {
-                path: source.profile.path.clone(),
-                line: None,
-                reason,
-            };
-            let spelling = resolved
-                .agent
-                .command
-                .first()
-                .map(PathBuf::from)
-                .unwrap_or_default();
-            let program = strands_box_cli_profile::code_program(
-                &spelling,
-                workspace,
-                &storage,
-                &host.home,
-                &host.box_home,
-            )
-            .map_err(refused)?;
-            let code = strands_box_cli_profile::code_folder::CodeFolder::for_program(
-                runtime,
-                &program,
-                &host.home,
-                &host.box_home,
-            )?;
-            code.grant(&mut resolved).map_err(refused)?;
-            Some(code)
-        }
-        None => None,
-    };
+    let code = agent_code_folder(&resolved, &source.profile.path, workspace, &storage, host)?;
+    if let Some(code) = &code {
+        code.grant(&mut resolved).map_err(|reason| Error::Profile {
+            path: source.profile.path.clone(),
+            line: None,
+            reason,
+        })?;
+    }
     let declared = plugin::sources(&layers)
         .into_iter()
         .map(|(scheme, plugin)| {
@@ -485,6 +461,56 @@ pub(crate) fn compile_run(
         sources: declared,
         code,
     })
+}
+
+/// The agent's code folder for a pack's `[code]`, read from the agent's program without writing
+/// it, or, when that program holds no table that the runtime writes, a host absence that also
+/// names the input that chose the program.
+pub(crate) fn agent_code_folder(
+    resolved: &Resolved,
+    profile: &Path,
+    workspace: &Path,
+    storage: &Path,
+    host: &Host,
+) -> Result<Option<strands_box_cli_profile::code_folder::CodeFolder>, Error> {
+    let Some(runtime) = resolved.code else {
+        return Ok(None);
+    };
+    let spelling = resolved.agent.command.first().cloned().unwrap_or_default();
+    let program = strands_box_cli_profile::code_program(
+        Path::new(&spelling),
+        workspace,
+        storage,
+        &host.home,
+        &host.box_home,
+    )
+    .map_err(|reason| Error::Profile {
+        path: profile.to_path_buf(),
+        line: None,
+        reason,
+    })?;
+    match strands_box_cli_profile::code_folder::CodeFolder::for_program(
+        runtime,
+        &program,
+        &host.home,
+        &host.box_home,
+    ) {
+        Ok(code) => Ok(Some(code)),
+        Err(error @ Error::CodeTable { .. }) => {
+            let set = match resolved.inputs.iter().find(|input| input.value == spelling) {
+                Some(input) => format!(
+                    "set `{}` in your profile's `[options]` to the program it starts",
+                    input.name
+                ),
+                None => "name the program it starts in the agent's command".to_string(),
+            };
+            Err(Error::NotOnHost {
+                path: profile.to_path_buf(),
+                reason: format!("{error}. If the program is a launcher script or a shim, {set}"),
+            })
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Import each `[[storage.hooks]]` row's hooks, and record each script they run, which the
