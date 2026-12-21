@@ -1433,26 +1433,16 @@ fn refuse_a_held_workload_port(port: u16) -> Result<(), BoxError> {
     Ok(())
 }
 
-/// The box's own listener on `[::1]` at one of the agent's `loopback_ports`, which closes each
-/// caller at once and stops listening when dropped.
-///
-/// On macOS the agent's grant on `localhost:<port>` also reaches `[::1]:<port>`, and a fetch of
-/// `http://localhost:<port>/` tries `[::1]` first. While the box listens there, no other program
-/// can, so the agent's own server on `127.0.0.1` is the only listener the agent reaches.
+/// The box's socket on `[::1]` at one of the agent's `loopback_ports`, bound and never listening,
+/// so that no other program listens there until it drops.
 #[cfg(any(target_os = "macos", test))]
 pub(crate) struct LoopbackHold {
-    accepting: tokio::task::JoinHandle<()>,
-}
-
-#[cfg(any(target_os = "macos", test))]
-impl Drop for LoopbackHold {
-    fn drop(&mut self) {
-        self.accepting.abort();
-    }
+    /// `None` on a host with no `::1`, where no program can listen either.
+    _bound: Option<tokio::net::TcpSocket>,
 }
 
 /// Refuse the run when another process listens on the agent's loopback `port` at `127.0.0.1` or
-/// `[::1]`, then listen on `[::1]:<port>` for the rest of the run.
+/// `[::1]`, then hold `[::1]:<port>` for the rest of the run.
 #[cfg(any(target_os = "macos", test))]
 fn hold_a_loopback_port(port: u16) -> Result<LoopbackHold, BoxError> {
     let refuse = |reason: String| -> BoxError {
@@ -1472,35 +1462,23 @@ fn hold_a_loopback_port(port: u16) -> Result<LoopbackHold, BoxError> {
             )));
         }
     }
-    let listener = match std::net::TcpListener::bind(v6) {
-        Ok(listener) => listener,
-        // No `::1` on this host: no program can listen there either.
-        Err(error) if error.kind() == std::io::ErrorKind::AddrNotAvailable => {
-            return Ok(LoopbackHold {
-                accepting: tokio::spawn(async {}),
-            });
-        }
-        Err(error) => {
-            return Err(refuse(format!(
-                "holding {v6} for the agent's own port {port}: {error}; another process may \
-                 hold it"
-            )));
-        }
+    let not_held = |error: std::io::Error| {
+        refuse(format!(
+            "holding {v6} for the agent's own port {port}: {error}; another process may hold it"
+        ))
     };
-    let listener = listener
-        .set_nonblocking(true)
-        .and_then(|()| tokio::net::TcpListener::from_std(listener))
-        .map_err(|error| refuse(format!("holding {v6} for the agent's own port: {error}")))?;
-    let accepting = tokio::spawn(async move {
-        loop {
-            match listener.accept().await {
-                // Closed at once: the caller reads end of file and sends nothing anywhere.
-                Ok((caller, _)) => drop(caller),
-                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
-            }
+    // Never listening: a listener would take each caller of `localhost:<port>` that tries `[::1]`
+    // first; macOS answers such a caller with nothing, and its client goes on to `127.0.0.1`.
+    let socket = tokio::net::TcpSocket::new_v6().map_err(not_held)?;
+    match socket.bind(v6) {
+        Ok(()) => Ok(LoopbackHold {
+            _bound: Some(socket),
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::AddrNotAvailable => {
+            Ok(LoopbackHold { _bound: None })
         }
-    });
-    Ok(LoopbackHold { accepting })
+        Err(error) => Err(not_held(error)),
+    }
 }
 
 /// What the tests of the agent's loopback ports share.
@@ -1548,13 +1526,12 @@ mod tests {
         assert_eq!(connection_limit_for(1_048_576), INGRESS_CONNECTION_CEILING);
     }
 
-    /// **The box holds `[::1]` at the agent's loopback port, so no other program can listen there
-    /// while the run lasts**, and a caller there reads end of file at once. On macOS the agent's
-    /// `localhost:<port>` grant also reaches `[::1]:<port>`, where Bun's fetch of
-    /// `http://localhost:<port>/` goes first. Dropping the hold, as the run's end does, frees it.
+    /// **The box holds `[::1]` at the agent's loopback port without listening, so no other program
+    /// listens there while the run lasts, and no caller there reaches a listener**: a client of
+    /// `localhost:<port>` that tries `[::1]` first goes on to `127.0.0.1`. Dropping the hold, as the
+    /// run's end does, frees it.
     #[tokio::test]
     async fn a_loopback_port_is_held_on_ipv6_until_the_hold_drops() {
-        use std::io::Read as _;
         let Some((port, _ipv4, ipv6)) = testing::a_port_bound_on_both_loopbacks() else {
             return;
         };
@@ -1568,18 +1545,11 @@ mod tests {
             Err(std::io::ErrorKind::AddrInUse),
             "another program listens on {v6} beside the box's hold"
         );
-        let mut caller = std::net::TcpStream::connect(v6).expect("the hold accepts a caller");
-        caller
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("a read timeout");
-        let mut byte = [0_u8; 1];
-        let read = tokio::task::spawn_blocking(move || caller.read(&mut byte))
-            .await
-            .expect("the read ends");
-        assert_eq!(read.expect("the hold closes the caller"), 0);
+        // Linux refuses the caller; macOS gives it no answer.
+        let caller = std::net::TcpStream::connect_timeout(&v6, Duration::from_millis(200));
+        assert!(caller.is_err(), "a caller of {v6} reached a listener");
 
         drop(hold);
-        tokio::time::sleep(Duration::from_millis(100)).await;
         std::net::TcpListener::bind(v6).expect("the run's end frees the port");
     }
 

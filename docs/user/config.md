@@ -852,8 +852,13 @@ loopback_ports = [50123]
 - On macOS the agent shares the Mac's loopback. Each port becomes a connect grant and a listen grant
   for the agent alone; no tool and no MCP server gets it.
 - On macOS the box refuses to start when another process listens on the port at `127.0.0.1` or
-  `[::1]`. Then the box listens on `[::1]:<port>` itself until the run ends and closes each caller
-  there, so the agent's connections to `localhost:<port>` reach no other program over IPv6.
+  `[::1]`. Then the box binds `[::1]:<port>` itself, without listening, until the run ends, so the
+  agent's connections to `localhost:<port>` reach no other program over IPv6. A server of the
+  agent's that binds `localhost` or `[::1]` fails; bind `127.0.0.1`.
+- macOS gives a connection to `[::1]:<port>` no answer, so a client of `localhost:<port>` that tries
+  `[::1]` first waits for its own fallback to `127.0.0.1`. On macOS 26 curl waited 0.2 seconds and
+  Node's `fetch` 0.6 seconds. A client with no fallback timer, such as Python's `urllib`, waited 8
+  seconds for the attempt to time out. Call `127.0.0.1:<port>` to skip the wait.
 - On macOS, when the agent's command exits, the box kills each process that it left at once. On the
   shared loopback, a client that outlived its server would call whichever program took the port.
 - A local process of any user can connect to the agent's server on `127.0.0.1:<port>`, as with any
