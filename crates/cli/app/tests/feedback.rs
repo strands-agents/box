@@ -612,6 +612,26 @@ fn an_answer_from_the_service_with_a_line_break_stays_on_one_line() {
 }
 
 #[test]
+fn a_problem_with_a_line_break_stays_on_one_line() {
+    let home = Home::with(&["fine"]);
+    let mut draft = home.read(1);
+    draft["problem"] = "unknown field `x\nforged`".into();
+    std::fs::write(home.draft(1), draft.to_string()).unwrap();
+    let (ok, said, error) = home.run(&["show", "1"]);
+    assert!(ok, "{error}");
+    assert!(
+        !said.lines().any(|line| line.starts_with("forged")),
+        "{said}"
+    );
+    let (ok, _, error) = home.send("1", Some("http://127.0.0.1:9/box/feedback"), "y\n");
+    assert!(!ok, "{error}");
+    assert!(
+        !error.lines().any(|line| line.starts_with("forged")),
+        "{error}"
+    );
+}
+
+#[test]
 fn send_refuses_without_a_terminal_an_address_or_a_safe_address() {
     let home = Home::with(&["first"]);
     let (ok, _, error) = output(

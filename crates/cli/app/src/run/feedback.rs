@@ -44,10 +44,10 @@ struct Body {
     text: String,
 }
 
-/// Why a draft cannot be sent as it is, without the characters a report may not hold.
+/// Why a draft cannot be sent as it is, for one line of the terminal: [`line`] of at most 200 characters.
 fn problem(draft: &Value) -> Option<String> {
     draft.get("problem")?.as_str()?;
-    Some(plain(draft, "problem", 200))
+    Some(line(draft, "problem", 200))
 }
 
 /// Drop the characters a report may not hold from every text value of `table`. A draft and a
