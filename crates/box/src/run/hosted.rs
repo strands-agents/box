@@ -3348,6 +3348,59 @@ while :; do :; done"#
         );
     }
 
+    /// **When the leader of a box with a loopback port exits, the box kills what it left at once**:
+    /// the descendant never gets the `SIGTERM` that a box without one sends first, because on the
+    /// shared loopback a client that outlived its server would call whichever program took the port.
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_box_with_a_loopback_port_kills_what_the_leader_left_at_once() {
+        // The descendant notes a `SIGTERM` in `<pid file>.term`, and names itself once its trap is set.
+        let mut workload = supervised_workload(
+            r#"/bin/sh -c 'trap "echo > \"$0.term\"; exit 0" TERM; printf "%s %s" "$PPID" "$$" > "$0"; while :; do sleep 1; done' "$1" & while [ ! -s "$1" ]; do sleep 0.01; done"#,
+            2,
+        )
+        .await;
+        let Some((port, _ipv4, ipv6)) =
+            crate::run::contain::supervise::testing::a_port_bound_on_both_loopbacks()
+        else {
+            return;
+        };
+        drop(ipv6);
+        workload
+            .contained
+            .testing_hold_loopback_port(port)
+            .expect("the agent's own port is held");
+        let terminated = workload
+            ._operator
+            .path()
+            .join("scratch")
+            .canonicalize()
+            .expect("the scratch tree")
+            .join("workload.pids.term");
+        let pids = workload.pids.clone();
+
+        let code = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            workload.contained.wait(),
+        )
+        .await
+        .expect("the run ends once the leader has exited")
+        .expect("the run reports the leader's status");
+
+        assert_eq!(
+            format!("{code:?}"),
+            format!("{:?}", std::process::ExitCode::SUCCESS)
+        );
+        assert!(
+            processes_exit(&pids).await,
+            "the descendant must be gone once the run has returned: {pids:?}"
+        );
+        assert!(
+            !terminated.exists(),
+            "the descendant got SIGTERM before it was killed"
+        );
+    }
+
     /// Raise `signal` at this process once the workload exists and before `wait` is called, and
     /// report the run's outcome with the group's pids. A listener is registered first, so the
     /// process never sees the default action. Each signal can be raised once per process: the box

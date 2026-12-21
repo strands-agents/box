@@ -517,6 +517,14 @@ impl Contained {
         })
     }
 
+    /// Give this test's workload a hold on the loopback port `port`, as a box with `loopback_ports`
+    /// holds it.
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn testing_hold_loopback_port(&mut self, port: u16) -> Result<(), BoxError> {
+        self.loopback.push(hold_a_loopback_port(port)?);
+        Ok(())
+    }
+
     /// The one spawn body. `stdio` supplies stdin and stdout; stderr is always inherited.
     #[allow(clippy::too_many_arguments)]
     async fn spawn_with(
