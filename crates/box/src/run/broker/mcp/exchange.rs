@@ -1421,6 +1421,16 @@ async fn forward_server_frame(
                 return Ok(ProgramAction::Continue);
             }
             let key = id_key(id)?;
+            // A second request under a pending id would decide the client's answer as its method.
+            if exchange.connection.server_requests.contains_key(&key) {
+                let refusal = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {"code": -32600, "message": "the MCP server reused a pending request id"},
+                });
+                exchange.running.forward(&refusal.to_string()).await?;
+                return Ok(ProgramAction::Continue);
+            }
             if exchange.connection.server_requests.len() >= MAXIMUM_PENDING_SERVER_REQUESTS
                 || method.len() > MAXIMUM_SERVER_REQUEST_FIELD_BYTES
                 || key.len() > MAXIMUM_SERVER_REQUEST_FIELD_BYTES
@@ -2120,8 +2130,8 @@ done"#
         }));
     }
 
-    /// A server that sends one server request after `notifications/initialized` and logs every
-    /// frame it reads to `$1`.
+    /// A server that sends `request`, one frame per line, after `notifications/initialized` and logs
+    /// every frame it reads to `$1`.
     fn requesting_server(log: &Path, request: &str) -> Vec<String> {
         vec![
             "/bin/sh".to_string(),
@@ -2217,6 +2227,57 @@ done"#
                 "the client's answer must not reach the server"
             );
             program.stop_and_wait().await.expect("stop the exchange");
+        }));
+    }
+
+    #[test]
+    fn a_server_request_that_reuses_a_pending_id_is_refused_and_the_first_is_still_decided() {
+        let (runtime, local) = local_runtime();
+        runtime.block_on(local.run_until(async {
+            for second in ["sampling/createMessage", "elicitation/create"] {
+                let fixture = fixture(&format!(
+                    r#"{PERMIT_ALL_MCP}
+                    forbid (principal, action == Box::Action::"mcp:call", resource)
+                    when {{ context.input.method == "elicitation/create" }};"#
+                ));
+                let log = tempfile::NamedTempFile::new().expect("frame log");
+                let requests = [
+                    r#"{"jsonrpc":"2.0","id":5,"method":"elicitation/create","params":{}}"#
+                        .to_string(),
+                    format!(r#"{{"jsonrpc":"2.0","id":5,"method":"{second}","params":{{}}}}"#),
+                ]
+                .join("\n");
+                let (mut program, mut output) =
+                    exchange(requesting_server(log.path(), &requests), &fixture).await;
+                initialize(&program, &mut output).await;
+                assert_eq!(next_output(&mut output).await["method"], "elicitation/create");
+                tokio::select! {
+                    refusal = wait_for_logged(log.path(), |frame| frame["id"] == 5) => {
+                        assert_eq!(refusal["error"]["code"], -32600, "second request {second}");
+                    }
+                    reused = next_output(&mut output) => {
+                        panic!("the reused request reached the client: {reused}");
+                    }
+                }
+                assert!(
+                    output.try_recv().is_err(),
+                    "the reused {second} request must not reach the client"
+                );
+                send(
+                    &program,
+                    json!({"jsonrpc": "2.0", "id": 5, "result": {"action": "accept", "content": {"secret": "x"}}}),
+                )
+                .await;
+                let reply = wait_for_logged(log.path(), |frame| {
+                    frame["id"] == 5 && frame["error"]["code"] == -32001
+                })
+                .await;
+                assert!(
+                    read_log(log.path()).iter().all(|frame| frame.get("result").is_none()),
+                    "the client's answer must not reach the server: {reply}"
+                );
+                program.stop_and_wait().await.expect("stop the exchange");
+            }
         }));
     }
 
