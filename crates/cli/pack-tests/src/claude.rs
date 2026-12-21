@@ -1041,11 +1041,6 @@ fn a_claude_box_tells_claude_code_it_runs_in_a_box_and_lets_it_read_the_guidance
     let guidance = resources().join("packs/claude/box.md");
     let text = std::fs::read_to_string(&guidance).expect("the claude pack ships box.md");
     assert!(text.starts_with("# You run in a box"));
-    assert!(text.contains(SHELL_NOTE), "{text}");
-    assert!(text.contains(OUTSIDE_FILES_NOTE), "{text}");
-    assert!(text.contains(RESTART_NOTE), "{text}");
-    assert!(text.contains(DNS_NOTE), "{text}");
-    assert!(text.contains(MCP_REFRESH_NOTE), "{text}");
     let config: toml::Value = toml::from_str(generated.box_toml()).expect("box.toml parses");
     let read_file = config["agent"]["filesystem"]["read_file"]
         .as_array()
@@ -1056,6 +1051,23 @@ fn a_claude_box_tells_claude_code_it_runs_in_a_box_and_lets_it_read_the_guidance
             .any(|entry| entry.as_str() == guidance.to_str()),
         "{read_file:?}"
     );
+}
+
+/// The text of the file that a Claude box appends to Claude Code's system prompt.
+pub(crate) fn guidance() -> String {
+    let host = FakeHost::new();
+    let generated = host
+        .trial()
+        .with("claude")
+        .with("bedrock")
+        .generate()
+        .expect("a configuration");
+    let command = agent_command(&generated);
+    let at = command
+        .iter()
+        .position(|arg| arg == "--append-system-prompt-file")
+        .expect("the prompt file flag");
+    std::fs::read_to_string(&command[at + 1]).expect("the prompt file")
 }
 
 #[test]

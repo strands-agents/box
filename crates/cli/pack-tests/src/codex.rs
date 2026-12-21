@@ -799,17 +799,10 @@ fn a_codex_box_tells_codex_it_runs_in_a_box_and_where_its_profile_is() {
         .expect("developer_instructions in the command");
     assert_eq!(command[at - 1], "-c");
     assert_eq!(command.last().map(String::as_str), Some("--verbose"));
-    let value = command[at].trim_start_matches("developer_instructions=");
-    let parsed: toml::Table = toml::from_str(&format!("x = {value}")).expect("a TOML value");
-    let guidance = parsed["x"].as_str().expect("a string");
+    let guidance = developer_instructions(&command[at]);
     let profile = profiles_root(&host.home().join(".strands/box")).join("codex");
     let profile = profile.display();
     assert!(guidance.starts_with("# You run in a box\n"), "{guidance}");
-    assert!(guidance.contains(SHELL_NOTE), "{guidance}");
-    assert!(guidance.contains(OUTSIDE_FILES_NOTE), "{guidance}");
-    assert!(guidance.contains(RESTART_NOTE), "{guidance}");
-    assert!(guidance.contains(DNS_NOTE), "{guidance}");
-    assert!(guidance.contains(MCP_REFRESH_NOTE), "{guidance}");
     assert!(
         guidance.contains("`AWS_BEARER_TOKEN_BEDROCK`"),
         "{guidance}"
@@ -820,6 +813,24 @@ fn a_codex_box_tells_codex_it_runs_in_a_box_and_where_its_profile_is() {
         )),
         "{guidance}"
     );
+}
+
+/// The text that a Codex box gives Codex in its `developer_instructions`.
+pub(crate) fn guidance() -> String {
+    let host = FakeHost::new();
+    let command = agent_command(&codex(&host).generate().expect("a configuration"));
+    let arg = command
+        .iter()
+        .find(|arg| arg.starts_with("developer_instructions="))
+        .expect("developer_instructions in the command");
+    developer_instructions(arg)
+}
+
+/// The string of the `developer_instructions=<TOML string>` override `arg`.
+fn developer_instructions(arg: &str) -> String {
+    let value = arg.trim_start_matches("developer_instructions=");
+    let parsed: toml::Table = toml::from_str(&format!("x = {value}")).expect("a TOML value");
+    parsed["x"].as_str().expect("a string").to_string()
 }
 
 fn codex(host: &FakeHost) -> Trial {

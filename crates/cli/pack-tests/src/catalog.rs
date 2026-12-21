@@ -10,6 +10,19 @@ const SOURCE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
 /// The list group of each pack kind that has one; a `support` pack picks its own group.
 const KIND_GROUPS: [(&str, &str); 2] = [("agent", "Agents"), ("tool", "Tools")];
 
+/// An agent pack module's `guidance()`, which returns the text that a run gives the agent.
+type GuidanceFn = fn() -> String;
+
+/// A row of `AGENT_GUIDANCE` for each module, so that a row cannot pair a name with another module.
+macro_rules! agent_guidance {
+    ($($module:ident),+) => {
+        &[$((stringify!($module), crate::$module::guidance as GuidanceFn)),+]
+    };
+}
+
+/// Each agent pack's test module, by name, with its `guidance()`.
+const AGENT_GUIDANCE: &[(&str, GuidanceFn)] = agent_guidance![claude, codex, kiro, pi];
+
 /// The two README sections that the generic pointers in `docs/cli/` name, and the word of each.
 const POINTED_SECTIONS: [(&str, &str); 2] = [
     ("Limitations", "limitation"),
@@ -107,21 +120,13 @@ fn the_plugin_list_links_each_shipped_plugin_readme() {
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
-// docs/cli/limitations.md: "read the pack's README, which says how its agent asks". support.rs: the
-// notes "each agent pack gives its agent, word for word"; each agent gets them its own way, so only
-// the pack's own module can check what reaches the agent.
+// docs/cli/limitations.md: "read the pack's README, which says how its agent asks". decisions.md,
+// an agent pack tells its agent about the box: "Each pack keeps its own text", and "The pack tests
+// fail when one text differs".
 #[test]
-fn each_agent_pack_has_a_readme_and_a_test_module_that_checks_each_shared_note() {
-    let support =
-        std::fs::read_to_string(Path::new(SOURCE).join("support.rs")).expect("support.rs");
-    let notes: Vec<&str> = support
-        .lines()
-        .filter_map(|line| line.strip_prefix("pub(crate) const ")?.split_once(':'))
-        .map(|(name, _)| name)
-        .filter(|name| name.ends_with("_NOTE"))
-        .collect();
-    assert!(!notes.is_empty(), "support.rs declares no shared note");
+fn each_agent_pack_has_a_readme_and_gives_its_agent_each_shared_note() {
     let mut problems = Vec::new();
+    let mut agents = BTreeSet::new();
     for (name, folder) in shipped("packs", "pack.toml") {
         if pack_kind(&folder) != "agent" {
             continue;
@@ -131,41 +136,35 @@ fn each_agent_pack_has_a_readme_and_a_test_module_that_checks_each_shared_note()
                 "resources/packs/{name}: an agent pack with no README.md"
             ));
         }
-        let module = Path::new(SOURCE).join(format!("{}.rs", name.replace('-', "_")));
-        let Ok(tests) = std::fs::read_to_string(&module) else {
+        let module = name.replace('-', "_");
+        if !AGENT_GUIDANCE.iter().any(|(listed, _)| *listed == module) {
             problems.push(format!(
-                "{}: no test module for the agent pack @box/{name}",
-                shown(&module)
+                "crates/cli/pack-tests/src/catalog.rs: AGENT_GUIDANCE does not list `{module}`, \
+                 whose `guidance()` returns what the agent pack @box/{name} gives its agent"
+            ));
+        }
+        agents.insert(module);
+    }
+    for (module, guidance) in AGENT_GUIDANCE {
+        if !agents.contains(*module) {
+            problems.push(format!(
+                "crates/cli/pack-tests/src/catalog.rs: AGENT_GUIDANCE lists `{module}`, which \
+                 names no shipped agent pack"
             ));
             continue;
-        };
-        let names = code_names(&tests);
-        for note in &notes {
-            if !names.contains(note) {
-                problems.push(format!("{}: checks no {note}", shown(&module)));
+        }
+        let text = guidance();
+        for note in SHARED_NOTES {
+            if !text.contains(note) {
+                problems.push(format!(
+                    "crates/cli/pack-tests/src/{module}.rs: `guidance()` lacks the shared note \
+                     that starts {:?}",
+                    note.lines().next().unwrap_or_default()
+                ));
             }
         }
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
-}
-
-// No agent pack's module names a note in a comment or a literal, so only this test fails when the
-// rule reads one.
-#[test]
-fn the_note_rule_skips_comments_and_string_and_character_literals() {
-    let code = r##"
-let checked = guidance.contains(SHELL_NOTE); // A_NOTE
-/* B_NOTE /* nested */ C_NOTE */
-let quoted = "D_NOTE \" E_NOTE";
-let raw = r#"F_NOTE "G_NOTE" "#;
-let quotes = ('"', '\"', TICK_NOTE);
-fn kept<'a>(text: &str) -> bool { text.contains(DNS_NOTE) } fn other<'b>() {}
-"##;
-    let notes: Vec<&str> = code_names(code)
-        .into_iter()
-        .filter(|name| name.ends_with("_NOTE"))
-        .collect();
-    assert_eq!(notes, ["DNS_NOTE", "SHELL_NOTE", "TICK_NOTE"]);
 }
 
 // crates/cli/AGENTS.md, Pack READMEs: exact headings, so the generic pointers in docs/cli/ work.
@@ -377,80 +376,6 @@ fn entries(section: &str, problems: &mut Vec<String>) -> Vec<Entry> {
         }
     }
     entries
-}
-
-// --- the names in a test module ---
-
-/// Each name in the Rust source `code`, outside comments and string and character literals.
-fn code_names(code: &str) -> BTreeSet<&str> {
-    let mut names = BTreeSet::new();
-    let mut rest = code;
-    while let Some(first) = rest.chars().next() {
-        let skipped = if rest.starts_with("//") {
-            rest.find('\n').unwrap_or(rest.len())
-        } else if rest.starts_with("/*") {
-            // block comments nest
-            let mut depth = 0;
-            let mut at = 0;
-            while let Some(next) = rest[at..].chars().next() {
-                if rest[at..].starts_with("/*") {
-                    depth += 1;
-                    at += 2;
-                } else if rest[at..].starts_with("*/") {
-                    depth -= 1;
-                    at += 2;
-                    if depth == 0 {
-                        break;
-                    }
-                } else {
-                    at += next.len_utf8();
-                }
-            }
-            at
-        } else if first == '"' {
-            let mut escaped = false;
-            rest.char_indices()
-                .skip(1)
-                .find(|&(_, c)| {
-                    let closes = c == '"' && !escaped;
-                    escaped = c == '\\' && !escaped;
-                    closes
-                })
-                .map_or(rest.len(), |(at, _)| at + 1)
-        } else if first == '\'' {
-            let mut chars = rest.chars().skip(1);
-            match (chars.next(), chars.next()) {
-                (Some('\\'), _) => rest
-                    .get(3..)
-                    .and_then(|tail| tail.find('\''))
-                    .map_or(rest.len(), |end| 3 + end + 1),
-                (Some(c), Some('\'')) => 1 + c.len_utf8() + 1,
-                // a lifetime or a loop label
-                _ => 1,
-            }
-        } else if first.is_alphabetic() || first == '_' {
-            let name = &rest[..rest
-                .find(|c: char| !(c.is_alphanumeric() || c == '_'))
-                .unwrap_or(rest.len())];
-            let after = &rest[name.len()..];
-            let hashes = after.len() - after.trim_start_matches('#').len();
-            if ["r", "br", "cr"].contains(&name) && after[hashes..].starts_with('"') {
-                let close = format!("\"{}", &after[..hashes]);
-                let body = &after[hashes + 1..];
-                let end = body
-                    .find(&close)
-                    .map_or(body.len(), |end| end + close.len());
-                rest.len() - body.len() + end
-            } else {
-                names.insert(name);
-                name.len()
-            }
-        } else {
-            first.len_utf8()
-        };
-        rest = &rest[skipped..];
-    }
-    names
 }
 
 // --- the headings of a README ---

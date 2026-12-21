@@ -236,11 +236,6 @@ fn a_kiro_run_puts_the_box_guidance_beside_the_hosts_steering() {
         guidance.starts_with("---\ninclusion: always\n---\n\n# You run in a box\n"),
         "{guidance}"
     );
-    assert!(guidance.contains(SHELL_NOTE), "{guidance}");
-    assert!(guidance.contains(OUTSIDE_FILES_NOTE), "{guidance}");
-    assert!(guidance.contains(RESTART_NOTE), "{guidance}");
-    assert!(guidance.contains(DNS_NOTE), "{guidance}");
-    assert!(guidance.contains(MCP_REFRESH_NOTE), "{guidance}");
     for line in [
         "`echo \"$BOX_PROFILE\"`",
         "## Programs you install",
@@ -252,6 +247,22 @@ fn a_kiro_run_puts_the_box_guidance_beside_the_hosts_steering() {
         std::fs::read_to_string(copy.join("host/style.md")).expect("the host's steering"),
         "Use short names.\n"
     );
+}
+
+/// The steering file that a Kiro run writes in the box's Kiro home.
+pub(crate) fn guidance() -> String {
+    let host = kiro_host();
+    host.profile()
+        .with("kiro")
+        .create()
+        .expect("a profile")
+        .write(false)
+        .expect("a write");
+    host.launcher()
+        .prepare("kiro", &host.project(), None)
+        .expect("a launch");
+    std::fs::read_to_string(kiro_agent_storage(&host).join("steering/box.md"))
+        .expect("the guidance")
 }
 
 /// A host with one installed legacy power, `probe-power`, that names an MCP server.

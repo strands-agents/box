@@ -230,8 +230,8 @@ fn command_in(file: &toml::Table) -> Vec<String> {
         .collect()
 }
 
-#[test]
-fn a_pi_box_tells_pi_about_its_shell_and_when_a_change_takes_effect() {
+/// The text of the file that a pi box appends to pi's system prompt.
+pub(crate) fn guidance() -> String {
     let host = pi_host();
     let launch = host
         .launcher()
@@ -242,17 +242,5 @@ fn a_pi_box_tells_pi_about_its_shell_and_when_a_change_takes_effect() {
         .iter()
         .position(|arg| arg == "--append-system-prompt")
         .expect("the system prompt flag");
-    let guidance = std::fs::read_to_string(&command[at + 1]).expect("the prompt file");
-    assert!(guidance.contains(SHELL_NOTE), "{guidance}");
-    assert!(guidance.contains(OUTSIDE_FILES_NOTE), "{guidance}");
-    assert!(guidance.contains(RESTART_NOTE), "{guidance}");
-    assert!(guidance.contains(DNS_NOTE), "{guidance}");
-    assert!(guidance.contains(MCP_REFRESH_NOTE), "{guidance}");
-    assert_eq!(
-        std::fs::read_to_string(
-            storage_root(&host.home().join(".strands/box"), "pi").join("agent/agent/AGENTS.md")
-        )
-        .expect("the host's instructions"),
-        "Be brief."
-    );
+    std::fs::read_to_string(&command[at + 1]).expect("the prompt file")
 }

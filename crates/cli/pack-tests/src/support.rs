@@ -52,21 +52,30 @@ pub(crate) fn dashed(workspace: &Path) -> String {
     strands_box_cli_profile::lang::dashed(&resolved(workspace).to_string_lossy())
 }
 
+/// The notes that each agent pack gives its agent, word for word, which `catalog` checks.
+pub(crate) const SHARED_NOTES: [&str; 5] = [
+    SHELL_NOTE,
+    OUTSIDE_FILES_NOTE,
+    DNS_NOTE,
+    MCP_REFRESH_NOTE,
+    RESTART_NOTE,
+];
+
 /// The shell note that each agent pack gives its agent, word for word.
-pub(crate) const SHELL_NOTE: &str = "## Your shell
+const SHELL_NOTE: &str = "## Your shell
 
 Your shell runs under a policy and is not a full bash. When a shell command gives an unexpected or
 empty result, try a simpler, portable form and name files by explicit paths.
 ";
 
 /// What each agent pack tells its agent about a file tool on a path outside the project.
-pub(crate) const OUTSIDE_FILES_NOTE: &str =
+const OUTSIDE_FILES_NOTE: &str =
     "Before you use a file tool on a path outside the project, other than your own settings folder
 and `$TMPDIR`, use the shell first, so that the box's policy decides and records it.
 ";
 
 /// The fact that each agent pack gives its agent about name lookups in the box.
-pub(crate) const DNS_NOTE: &str =
+const DNS_NOTE: &str =
     "The box has no DNS. A lookup of a network host fails, with an error such as `ENOTFOUND`,
 `EAI_AGAIN`, or `Could not resolve host`, so the failure is not a DNS fault. Programs reach network
 hosts through the box's proxy. On macOS, a tool that the profile lets connect directly is the
@@ -74,14 +83,14 @@ exception.
 ";
 
 /// How each agent pack handles a remote tool call refused for a missing list.
-pub(crate) const MCP_REFRESH_NOTE: &str =
+const MCP_REFRESH_NOTE: &str =
     "- If Box asks you to refresh a remote tool list, use `tools/list` at the same address with the
   current session ID, if present. Fetch one complete list, up to 256 pages. If the tool is listed
   and your inputs match its definition, retry the call once. If you cannot finish the list, the
   tool or inputs no longer match, or the retry fails, stop and report the server and error.";
 
 /// What each agent pack tells its agent about when a change takes effect.
-pub(crate) const RESTART_NOTE: &str = "With the box banner on, a change to a policy
+const RESTART_NOTE: &str = "With the box banner on, a change to a policy
 file takes effect in this session: the banner says UPDATE READY, and the user presses Ctrl+Alt+R.
 Without the banner, and for a change to the profile's startup settings (its packs, tools, folders,
 or egress routes), the user starts a new run.
