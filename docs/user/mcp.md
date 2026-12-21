@@ -490,7 +490,7 @@ The harness gets these errors when it starts a server, and the box keeps running
 
 An ordinary fallback reports the program's own exit status. If no ordinary executable exists on
 the agent's visible `PATH`, the alias reports status 127. A missing grant can make a program
-invisible on Linux, so this status does not prove the program is absent from the surrounding OS.
+invisible on Linux and macOS, so this status does not prove the program is absent from the surrounding OS.
 If a visible program is refused execution, the alias reports status 126.
 A script also needs its interpreter to be visible and executable; a missing interpreter can
 produce status 127 even when the script itself is visible. Scripts need a `#!` line: Box does not

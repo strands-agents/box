@@ -45,7 +45,8 @@ install succeeds. It fails with `command not found` or `no tool runs`.
 
 ## When the box refuses
 
-A refusal looks like an ordinary error: `Permission denied`, `Operation not permitted`, a program
+A refusal looks like an ordinary error: `Permission denied`, `Operation not permitted`, `No such
+file or directory` for a file that exists, a program
 that does not start, or a connection that fails or returns 403.
 
 The box has no DNS. A lookup of a network host fails, with an error such as `ENOTFOUND`,

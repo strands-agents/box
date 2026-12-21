@@ -47,8 +47,9 @@ for your project:
 
 The next run picks up the change. Each of these also refuses the shell, so a `forbid` rule beside
 it adds nothing, but it does no harm either. Run `box profile show --full claude` to see the path in
-the `deny` list of the agent and each tool. When the agent's tools try the path, they get an error
-such as `operation not permitted`, and on Linux a denied file reads as empty.
+the `deny` list of the agent and each tool. When the agent's tools try the path, they get an error:
+on macOS `No such file or directory`, whether the path exists or not, and on Linux a denied file
+reads as empty.
 
 On Linux, a path in `deny` must exist when the run starts. For a profile you use in projects
 without the file, write the entry as `{ path = "${{ workspace }}/.env", optional = true }`.
