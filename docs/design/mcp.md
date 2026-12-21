@@ -541,7 +541,9 @@ For a stdio server, the broker runs the same checks without the first, checks th
 `mcp:call`, and refuses with an MCP error. A legacy stdio server's own requests, such as `roots/list`, reach
 the harness, and the harness's reply is decided as `mcp:call` on the method of the request it answers, except a
 reply to `ping`, which crosses with no decision. A server request that reuses the ID of a request the harness
-has not answered gets an MCP error and does not reach the harness. See [the client's reply to a server's own request is
+has not answered gets an MCP error and does not reach the harness. So does a server request whose ID is a number
+other than an integer of at most 2^53 - 1 in magnitude, which a harness that reads numbers as doubles can take
+for another ID, as it takes `5.0` for `5`. See [the client's reply to a server's own request is
 decided](decisions.md#a-client-reply-to-a-server-request-is-decided). For each refusal message and its cause, see
 [troubleshooting](../user/mcp-policy.md#troubleshooting).
 
