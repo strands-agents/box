@@ -15,7 +15,6 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::Sleep;
-use tokio_rustls::TlsAcceptor;
 
 use crate::audit::{Decision as AuditDecision, RequestId};
 use crate::client::http::{ResponseCompletion, ResponseProgress, ResponseState};
@@ -230,14 +229,16 @@ async fn intercept_tls(tunnel: Tunnel, state: &SharedState) -> Result<()> {
         .upgrade
         .await
         .map_err(|e| ProxyError::Io(format!("CONNECT upgrade: {e}")))?;
-    let client = match TlsAcceptor::from(Arc::new(server_config))
-        .accept(TokioIo::new(raw))
-        .await
-    {
+    let client = match handshake_note::accept(TokioIo::new(raw), Arc::new(server_config)).await {
         Ok(client) => client,
-        Err(error) => {
+        Err((stage, error)) => {
             let (host, failure) = (&tunnel.connect.host, handshake_note::Failure::of(&error));
-            if state.noted_handshakes.first(host, failure) {
+            // A shutdown closes every client socket, so the handshake it ends is not the
+            // workload's doing.
+            if failure.worth_noting(stage)
+                && !state.connections.is_stopped()
+                && state.noted_handshakes.first(host, failure)
+            {
                 // A stderr that cannot be written loses the note, as for every message.
                 let _ = handshake_note::write_note(
                     &mut diagnostics::stderr(),

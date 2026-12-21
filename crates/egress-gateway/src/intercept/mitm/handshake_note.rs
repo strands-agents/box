@@ -3,12 +3,43 @@
 
 use std::collections::HashSet;
 use std::io::{self, Write};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-use rustls::AlertDescription;
+use rustls::server::Acceptor;
+use rustls::{AlertDescription, ServerConfig};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio_rustls::LazyConfigAcceptor;
+use tokio_rustls::server::TlsStream;
 
 /// The most notes one gateway writes, so a workload that dials many hosts cannot grow the set.
 const NOTE_LIMIT: usize = 64;
+
+/// How far a workload's handshake with the gateway got before it failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stage {
+    /// The gateway had not yet read the client's ClientHello, so the client saw no certificate.
+    BeforeClientHello,
+    /// The gateway had read the ClientHello and answered with its certificate.
+    AfterClientHello,
+}
+
+/// Accept a workload's TLS on `io` with `config`, reading its ClientHello first so a failure says
+/// how far the handshake got.
+pub(crate) async fn accept<IO>(
+    io: IO,
+    config: Arc<ServerConfig>,
+) -> Result<TlsStream<IO>, (Stage, io::Error)>
+where
+    IO: AsyncRead + AsyncWrite + Unpin,
+{
+    let start = LazyConfigAcceptor::new(Acceptor::default(), io)
+        .await
+        .map_err(|error| (Stage::BeforeClientHello, error))?;
+    start
+        .into_stream(config)
+        .await
+        .map_err(|error| (Stage::AfterClientHello, error))
+}
 
 /// How a workload's handshake with the gateway failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +85,12 @@ impl Failure {
             }
             _ => Self::Other,
         }
+    }
+
+    /// Whether a failure at `stage` says something about the program, rather than a client that
+    /// gave up before it saw the certificate.
+    pub(crate) fn worth_noting(self, stage: Stage) -> bool {
+        !(self == Self::ClosedEarly && stage == Stage::BeforeClientHello)
     }
 
     /// The kind and alert, as a key that a set of noted failures can hold.
@@ -154,33 +191,29 @@ pub(crate) fn write_note(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use rustls::pki_types::ServerName;
     use rustls::{ClientConfig, RootCertStore};
     use tokio::io::{AsyncWriteExt, DuplexStream, duplex};
-    use tokio_rustls::{TlsAcceptor, TlsConnector};
+    use tokio_rustls::TlsConnector;
 
     use super::*;
     use crate::intercept::mitm::ca::EphemeralCa;
     use crate::intercept::mitm::tls;
 
-    /// The gateway's side of one handshake, accepted as `intercept_tls` accepts it, against a
-    /// workload that `client` drives.
-    async fn accept_against<F, Fut>(client: F) -> io::Error
+    /// The gateway's side of one handshake, through the `accept` that `intercept_tls` uses,
+    /// against a workload that `client` drives.
+    async fn accept_against<F, Fut>(client: F) -> (Stage, io::Error)
     where
         F: FnOnce(DuplexStream) -> Fut,
         Fut: std::future::Future<Output = ()>,
     {
         let ca = EphemeralCa::generate(None, None).unwrap();
-        let server = TlsAcceptor::from(Arc::new(
-            tls::server_config_for_host(&ca, "example.com").unwrap(),
-        ));
+        let config = Arc::new(tls::server_config_for_host(&ca, "example.com").unwrap());
         let (gateway, workload) = duplex(64 * 1024);
-        let (accepted, ()) = tokio::join!(server.accept(gateway), client(workload));
+        let (accepted, ()) = tokio::join!(accept(gateway, config), client(workload));
         match accepted {
             Ok(_) => panic!("the handshake succeeded"),
-            Err(error) => error,
+            Err(failed) => failed,
         }
     }
 
@@ -206,55 +239,164 @@ mod tests {
     /// gateway's real handshake error. hf-xet and rustup fail this way on macOS.
     #[test]
     fn a_client_that_does_not_trust_the_box_ca_is_read_as_refusing_its_certificate() {
-        let error = run(accept_against(untrusting_client));
+        let (stage, error) = run(accept_against(untrusting_client));
+        let failure = Failure::of(&error);
         assert_eq!(
-            Failure::of(&error),
-            Failure::RefusedCertificate(AlertDescription::UnknownCA),
+            (stage, failure),
+            (
+                Stage::AfterClientHello,
+                Failure::RefusedCertificate(AlertDescription::UnknownCA)
+            ),
             "{error}"
         );
+        assert!(failure.worth_noting(stage));
     }
 
     /// Plain HTTP sent into the tunnel is read as not TLS, so the note does not blame the CA.
     #[test]
     fn plain_http_in_the_tunnel_is_read_as_not_tls() {
-        let error = run(accept_against(|mut workload| async move {
+        let (stage, error) = run(accept_against(|mut workload| async move {
             let _ = workload.write_all(b"GET / HTTP/1.1\r\n\r\n").await;
             let _ = workload.shutdown().await;
         }));
-        assert_eq!(Failure::of(&error), Failure::NotTls, "{error}");
+        let failure = Failure::of(&error);
+        assert_eq!(failure, Failure::NotTls, "{error}");
+        assert!(failure.worth_noting(stage));
     }
 
-    /// A client that hangs up before sending anything is read as closing early, which is how some
-    /// clients that distrust a certificate fail.
+    /// A client that hangs up before its ClientHello, such as one that cancels right after the
+    /// CONNECT's `200`, never saw the certificate, so it is not noted as distrusting it.
     #[test]
-    fn a_client_that_hangs_up_is_read_as_closing_early() {
-        let error = run(accept_against(|workload| async move { drop(workload) }));
-        assert_eq!(Failure::of(&error), Failure::ClosedEarly, "{error}");
+    fn a_client_that_hangs_up_before_its_client_hello_is_not_noted() {
+        let (stage, error) = run(accept_against(|workload| async move { drop(workload) }));
+        let failure = Failure::of(&error);
+        assert_eq!(
+            (stage, failure),
+            (Stage::BeforeClientHello, Failure::ClosedEarly),
+            "{error}"
+        );
+        assert!(!failure.worth_noting(stage));
     }
 
-    /// A fatal alert record with `code`, as a client sends it to end a handshake.
-    fn alert_record(code: u8) -> [u8; 7] {
-        [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, code]
+    /// A client that hangs up after its ClientHello saw the certificate, so it is noted as
+    /// closing early, which is how some clients that distrust a certificate fail.
+    #[test]
+    fn a_client_that_hangs_up_after_its_client_hello_is_noted_as_closing_early() {
+        let (stage, error) = run(accept_against(|mut workload| async move {
+            let config = ClientConfig::builder()
+                .with_root_certificates(RootCertStore::empty())
+                .with_no_client_auth();
+            let name = ServerName::try_from("example.com").unwrap();
+            let mut client = rustls::ClientConnection::new(Arc::new(config), name).unwrap();
+            let mut hello = Vec::new();
+            client.write_tls(&mut hello).unwrap();
+            let _ = workload.write_all(&hello).await;
+            // Read the server's reply, then hang up without answering it.
+            let mut reply = [0; 1];
+            let _ = tokio::io::AsyncReadExt::read(&mut workload, &mut reply).await;
+        }));
+        let failure = Failure::of(&error);
+        assert_eq!(
+            (stage, failure),
+            (Stage::AfterClientHello, Failure::ClosedEarly),
+            "{error}"
+        );
+        assert!(failure.worth_noting(stage));
+    }
+
+    /// A certificate verifier that refuses every certificate with `CertificateError`, so the
+    /// client sends rustls's alert for that error after it sees the gateway's certificate.
+    #[derive(Debug)]
+    struct Refuses(
+        rustls::CertificateError,
+        Arc<rustls::crypto::CryptoProvider>,
+    );
+
+    impl rustls::client::danger::ServerCertVerifier for Refuses {
+        fn verify_server_cert(
+            &self,
+            _: &rustls::pki_types::CertificateDer<'_>,
+            _: &[rustls::pki_types::CertificateDer<'_>],
+            _: &ServerName<'_>,
+            _: &[u8],
+            _: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            Err(rustls::Error::InvalidCertificate(self.0.clone()))
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &rustls::pki_types::CertificateDer<'_>,
+            dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls12_signature(
+                message,
+                cert,
+                dss,
+                &self.1.signature_verification_algorithms,
+            )
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &rustls::pki_types::CertificateDer<'_>,
+            dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls13_signature(
+                message,
+                cert,
+                dss,
+                &self.1.signature_verification_algorithms,
+            )
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            self.1.signature_verification_algorithms.supported_schemes()
+        }
+    }
+
+    /// The gateway's failure against a client that refuses its certificate with `error`.
+    fn refused_with(error: rustls::CertificateError) -> (Stage, io::Error) {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = ClientConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(Refuses(error, provider)))
+            .with_no_client_auth();
+        run(accept_against(|workload| async move {
+            let name = ServerName::try_from("example.com").unwrap();
+            let _ = TlsConnector::from(Arc::new(config))
+                .connect(name, workload)
+                .await;
+        }))
     }
 
     /// Each alert a client sends about the certificate is read as a refusal, not only
     /// `unknown_ca`: Go's crypto/tls, for one, refuses an unknown issuer with `bad_certificate`.
     #[test]
     fn every_certificate_alert_from_the_client_is_read_as_refusing_its_certificate() {
-        for alert in [
-            AlertDescription::UnknownCA,
-            AlertDescription::BadCertificate,
-            AlertDescription::CertificateUnknown,
-            AlertDescription::UnsupportedCertificate,
-            AlertDescription::CertificateExpired,
-            AlertDescription::CertificateRevoked,
+        use rustls::CertificateError as Refusal;
+        for (refusal, alert) in [
+            (Refusal::UnknownIssuer, AlertDescription::UnknownCA),
+            (Refusal::NotValidForName, AlertDescription::BadCertificate),
+            (
+                Refusal::Other(rustls::OtherError(Arc::new(io::Error::other("no")))),
+                AlertDescription::CertificateUnknown,
+            ),
+            (
+                Refusal::InvalidPurpose,
+                AlertDescription::UnsupportedCertificate,
+            ),
+            (Refusal::Expired, AlertDescription::CertificateExpired),
+            (Refusal::Revoked, AlertDescription::CertificateRevoked),
         ] {
-            let error = run(accept_against(|mut workload| async move {
-                let _ = workload.write_all(&alert_record(u8::from(alert))).await;
-            }));
+            let (stage, error) = refused_with(refusal);
             assert_eq!(
-                Failure::of(&error),
-                Failure::RefusedCertificate(alert),
+                (stage, Failure::of(&error)),
+                (Stage::AfterClientHello, Failure::RefusedCertificate(alert)),
                 "{error}"
             );
         }
@@ -264,14 +406,10 @@ mod tests {
     /// a version or cipher mismatch rather than the CA.
     #[test]
     fn a_non_certificate_alert_is_read_as_a_handshake_alert() {
-        let error = run(accept_against(|mut workload| async move {
-            let _ = workload
-                .write_all(&alert_record(u8::from(AlertDescription::ProtocolVersion)))
-                .await;
-        }));
+        let (_, error) = refused_with(rustls::CertificateError::BadSignature);
         assert_eq!(
             Failure::of(&error),
-            Failure::Alert(AlertDescription::ProtocolVersion),
+            Failure::Alert(AlertDescription::DecryptError),
             "{error}"
         );
     }

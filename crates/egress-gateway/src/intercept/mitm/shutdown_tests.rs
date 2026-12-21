@@ -72,6 +72,7 @@ impl Gateway {
                 .unwrap()
                 .0,
         );
+        let connections = Arc::new(Connections::new(max));
         let state = Arc::new(SharedState {
             controls: CapabilitySet::default(),
             config,
@@ -86,9 +87,9 @@ impl Gateway {
             reply_copies: Arc::new(body::CopyBudget::for_limit(1024)),
             listening: None,
             noted_handshakes: Default::default(),
+            connections: connections.clone(),
         });
         let shared = state.clone();
-        let connections = Arc::new(Connections::new(max));
         let worker_connections = connections.clone();
         let (arrived, accepted) = mpsc::channel();
         let (transport, worker, unix_path) = if unix {
@@ -329,6 +330,66 @@ fn a_workload_that_refuses_the_box_certificate_is_noted_once_for_its_host() {
         }
     }
     assert_eq!(gateway.state.noted_handshakes.len(), 1);
+}
+
+/// A client that hangs up right after the CONNECT's `200`, before any TLS, is not noted, because
+/// it never saw the box's certificate.
+#[test]
+fn a_client_that_cancels_after_its_connect_is_not_noted() {
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = upstream.local_addr().unwrap().port();
+    let gateway = Gateway::start(false, 1, Arc::new(Allow));
+    let mut client = gateway.connect();
+    write!(
+        client,
+        "CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+    )
+    .unwrap();
+    assert!(
+        read_head(client.as_mut()).starts_with(b"HTTP/1.1 200"),
+        "CONNECT was not admitted"
+    );
+    let _origin = upstream.accept().unwrap();
+    drop(client);
+    gateway.wait_registered(0);
+    assert_eq!(gateway.state.noted_handshakes.len(), 0);
+}
+
+/// A handshake that the gateway's own shutdown ends, after it answered the ClientHello, is not
+/// noted, because the client did nothing wrong and the note would point at a CA problem.
+#[test]
+fn a_handshake_that_the_gateway_stops_is_not_noted() {
+    for unix in [false, true] {
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = upstream.local_addr().unwrap().port();
+        let mut gateway = Gateway::start(unix, 1, Arc::new(Allow));
+        let mut client = gateway.connect();
+        write!(
+            client,
+            "CONNECT 127.0.0.1:{port} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+        )
+        .unwrap();
+        assert!(
+            read_head(client.as_mut()).starts_with(b"HTTP/1.1 200"),
+            "CONNECT was not admitted"
+        );
+        let _origin = upstream.accept().unwrap();
+        let mut hello = Vec::new();
+        rustls::ClientConnection::new(
+            gateway.client_config.clone(),
+            rustls::pki_types::ServerName::try_from("127.0.0.1").unwrap(),
+        )
+        .unwrap()
+        .write_tls(&mut hello)
+        .unwrap();
+        client.write_all(&hello).unwrap();
+        // The gateway's reply shows it read the ClientHello and is mid-handshake.
+        let mut reply = [0; 1];
+        client.read_exact(&mut reply).unwrap();
+        gateway.wait_registered(1);
+        gateway.stop();
+        assert_eq!(gateway.state.noted_handshakes.len(), 0, "{unix:?}");
+    }
 }
 
 struct OutcomeBarrier {

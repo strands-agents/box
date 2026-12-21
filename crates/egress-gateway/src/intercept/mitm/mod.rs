@@ -178,6 +178,8 @@ pub(crate) struct SharedState {
     pub(crate) listening: Option<SocketAddr>,
     /// The hosts and kinds of workload handshake failure already named on stderr.
     pub(crate) noted_handshakes: handshake_note::NotedFailures,
+    /// The live connections, whose shutdown ends a handshake through no fault of the workload.
+    pub(crate) connections: Arc<listener::Connections>,
 }
 
 impl SharedState {
@@ -354,6 +356,7 @@ impl MitmInterceptor {
             }
         };
 
+        let connections = Arc::new(listener::Connections::new(config.max_connections));
         let state = Arc::new(SharedState {
             controls,
             config: config.clone(),
@@ -369,9 +372,8 @@ impl MitmInterceptor {
                 Bound::Unix(..) => None,
             },
             noted_handshakes: handshake_note::NotedFailures::default(),
+            connections: connections.clone(),
         });
-
-        let connections = Arc::new(listener::Connections::new(config.max_connections));
 
         // Each arm records the transport it bound so the handle never guesses.
         let (transport, accept_thread) = match bound {
