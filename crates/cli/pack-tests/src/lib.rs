@@ -1,10 +1,12 @@
-//! Tests of the packs that `box` ships. Each module tests one pack in `resources/packs`.
+//! Tests of the packs that `box` ships: a module named for a pack tests that pack, and `catalog`
+//! checks all of them.
 #![cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 
 mod support;
 
 mod bedrock;
 mod cargo;
+mod catalog;
 mod claude;
 mod claude_subscription;
 mod codex;
