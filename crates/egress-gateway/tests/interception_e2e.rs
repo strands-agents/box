@@ -2343,6 +2343,80 @@ fn an_optional_cookie_credential_removes_set_cookie_only_when_the_request_carrie
     );
 }
 
+/// A re-route whose backend signs with `aws://` adds its scrubbers after the request leg, and
+/// they carry no `Cookie` flag: the backend's `Set-Cookie` reaches the workload.
+#[test]
+fn a_signed_backend_reroute_keeps_set_cookie() {
+    let _env = harness::AwsEnvGuard::set(
+        "AKIDEXAMPLE",
+        "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+        None,
+    );
+    let backend_host = "gw.gateway.bedrock-agentcore.us-east-1.amazonaws.com";
+    let upstream = TlsUpstream::start_with_response(backend_host, NEW_SET_COOKIE_RESPONSE);
+    let port = upstream.port();
+    let original = "api.cookie.test";
+
+    let aws_auth = Locator::structured(
+        [("source".to_string(), "aws".to_string())]
+            .into_iter()
+            .collect(),
+    )
+    .unwrap();
+    let store = Arc::new(
+        Vault::open(
+            VaultConfig::new(Backend::local(), "tenant").route(
+                RouteSpec::signed_aws(pat(backend_host, port), aws_auth)
+                    .aws_scope("bedrock-agentcore", "us-east-1"),
+            ),
+        )
+        .unwrap()
+        .into_vault(),
+    );
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(original, port), store)]);
+    let config = MitmConfig {
+        upstream_ca_pems: vec![upstream.ca_pem()],
+        dns_overrides: vec![(backend_host.to_string(), "127.0.0.1".parse().unwrap())],
+        backends: vec![(
+            pat(original, port),
+            BackendDial {
+                host: backend_host.to_string(),
+                port,
+                tls: true,
+                path_prefix: String::new(),
+            },
+        )],
+        ..MitmConfig::default()
+    };
+    let emitter = Box::new(RECORDS.with(Clone::clone));
+    let handle = MitmInterceptor::start_with(
+        config,
+        controls,
+        FixedPolicy::allowing(&[original]),
+        emitter,
+        None,
+    )
+    .unwrap();
+
+    let mut client = WorkloadClient::connect(proxy_port(&handle), original, port);
+    client.send_request("GET", "/v1/x", &[], b"");
+    let response = client.read_response();
+
+    let signature = upstream.last_request().header("authorization");
+    assert!(
+        signature
+            .as_deref()
+            .is_some_and(|value| value.starts_with("AWS4-HMAC-SHA256 ")),
+        "the backend leg was signed: {signature:?}"
+    );
+    assert!(response.starts_with("HTTP/1.1 200"), "{response:?}");
+    assert_eq!(
+        harness::header_value(&response, "set-cookie"),
+        Some("session=session-new-4567; Path=/"),
+        "{response:?}"
+    );
+}
+
 /// An upstream reply that echoes two overlapping secrets in one header value: the first ends with
 /// the text the second starts with.
 const OVERLAPPING_HEADER_ECHO_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nX-Echo: echo fake-key-abc123-fake-app end\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
