@@ -16,6 +16,7 @@
 //! | [`filesystem`] | the translation of a `ProcessSpec`'s eight lists into containment cells |
 //! | [`gateway`] | `[gateway]`: the hosts whose plain HTTP the egress gateway upgrades to HTTPS |
 //! | [`grammar`] | `[tool.<name>.grammar]`: the tool grammars a box installs |
+//! | [`http_body`] | `[http-body.<label>]`: the request-body fields `http:request` reads |
 //! | [`ingress`] | `[[agent.ingress]]`: where callers reach the agent |
 //! | [`limits`] | `[limits.shell]`: the execution timeout of one Shell submission |
 //! | `env` | which environment names a process may set, and which Core owns |
@@ -32,6 +33,7 @@ pub(crate) mod env;
 pub(crate) mod filesystem;
 pub(crate) mod gateway;
 pub(crate) mod grammar;
+pub(crate) mod http_body;
 pub(crate) mod ingress;
 pub(crate) mod limits;
 pub(crate) mod mcp;
@@ -415,6 +417,7 @@ pub(crate) struct RunContract {
     workspace: PathBuf,
     file: ConfigFile,
     grammars: ToolGrammars,
+    http_body: policy::HttpBodyFields,
 }
 
 impl RunContract {
@@ -430,6 +433,7 @@ impl RunContract {
         let (source, text) = AuthoritySource::read(path, "configuration")?;
         let file = ConfigFile::parse(&text, source.path())?;
         let grammars = grammar::tool_grammars(&file.tool)?;
+        let http_body = http_body::declarations(&file.http_body)?;
         let box_directory = file.box_dir.clone();
         if !box_directory.is_absolute() {
             return Err(ConfigError::Contract {
@@ -472,6 +476,7 @@ impl RunContract {
             workspace,
             file,
             grammars,
+            http_body,
         })
     }
 
@@ -562,6 +567,7 @@ impl RunContract {
             mcp_servers.is_empty() && http_mcp.is_empty(),
             &policy_operator()?,
             &self.grammars,
+            &self.http_body,
         )?;
         if let Some(source) = &policy_source
             && crate::record::layout::lies_within(source.path(), root.root())
@@ -635,6 +641,7 @@ impl RunContract {
                         .map_or(Enforcement::Enforce, |key| key.enforcement),
                     egress::holds_secret_type(&egress, &remote_mcp),
                     holds_multi_credential_keys(&egress, &remote_mcp),
+                    !self.file.http_body.is_empty(),
                 ),
                 experimental_features: self.file.experimental_features.in_record(
                     holds_secret_source_keys(&self.file.secret_source, &egress, &remote_mcp),
@@ -660,9 +667,11 @@ impl RunContract {
                 mcp: mcp_servers,
                 contained_mcp,
                 telemetry,
+                http_body: self.file.http_body.clone(),
             },
             policy,
             grammars: self.grammars,
+            http_body: self.http_body,
             sources,
         })
     }
@@ -678,6 +687,9 @@ pub(crate) struct ConfigureRequest {
 
     /// The tool grammars the record's `[tool.<name>.grammar]` tables hold, checked.
     pub(crate) grammars: ToolGrammars,
+
+    /// The request-body fields the record's `[http-body.<label>]` tables declare, checked.
+    pub(crate) http_body: policy::HttpBodyFields,
 
     /// The loaded source identities that the interpreters protect from mutation.
     pub(crate) sources: Vec<AuthoritySource>,
@@ -787,6 +799,14 @@ pub(crate) struct Record {
     /// stands for.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) telemetry: BTreeMap<String, telemetry::TelemetryEntry>,
+
+    /// The request-body fields `http:request` reads, as `[http-body.<label>]` declared them.
+    #[serde(
+        default,
+        rename = "http-body",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub(crate) http_body: BTreeMap<String, http_body::HttpBodyEntry>,
 }
 
 /// The ordinary record format; native enforcement uses version 22. Version 28 adds `backends` to an
@@ -878,6 +898,9 @@ const RESOURCE_LIMITS_RECORD_VERSION: u32 = 45;
 /// `secret.env` list, or `required`, so an older build refuses the box rather than attaching one
 /// credential under one variable.
 const MULTI_CREDENTIAL_RECORD_VERSION: u32 = 46;
+/// The record version of a record that holds an `[http-body.<label>]` table, so an older build
+/// refuses the box rather than resuming it with its body conditions unread.
+const HTTP_BODY_RECORD_VERSION: u32 = 47;
 
 /// Experimental mechanisms require explicit operator selection.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -889,6 +912,8 @@ pub(crate) struct ExperimentalFeatures {
     pub(crate) tool_grammars: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) ingress: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) http_body_conditions: bool,
     /// The former switch of `[secret-source.<scheme>]`, which a configuration or a stored record
     /// can still hold.
     #[serde(default, skip_serializing_if = "FormerSwitch::is_absent")]
@@ -928,6 +953,7 @@ impl ExperimentalFeatures {
         !self.native_filesystem_policy
             && !self.tool_grammars
             && !self.ingress
+            && !self.http_body_conditions
             && self.secret_sources.is_absent()
     }
 
@@ -977,9 +1003,12 @@ fn record_version<'a>(
     enforcement: Enforcement,
     secret_type: bool,
     multi_credential: bool,
+    http_body: bool,
 ) -> u32 {
     let ingress = agent.is_some_and(|agent| !agent.ingress.is_empty());
-    if multi_credential {
+    if http_body {
+        HTTP_BODY_RECORD_VERSION
+    } else if multi_credential {
         MULTI_CREDENTIAL_RECORD_VERSION
     } else if limits.has_resource_limits() {
         RESOURCE_LIMITS_RECORD_VERSION
@@ -1352,6 +1381,7 @@ impl Record {
             MACH_RECORD_VERSION,
             RESOURCE_LIMITS_RECORD_VERSION,
             MULTI_CREDENTIAL_RECORD_VERSION,
+            HTTP_BODY_RECORD_VERSION,
         ]
         .contains(&stamped.version)
         {
@@ -1399,6 +1429,7 @@ impl Record {
             record.enforcement,
             egress::holds_secret_type(&record.egress, &record.remote_mcp),
             holds_multi_credential_keys(&record.egress, &record.remote_mcp),
+            !record.http_body.is_empty(),
         );
         if record.version != expected {
             return Err(ConfigError::RecordVersion {
@@ -1411,6 +1442,10 @@ impl Record {
         record.limits.validate_platform()?;
         record.validate_processes()?;
         record.declared_sources()?;
+        http_body::validate(
+            &record.http_body,
+            record.experimental_features.http_body_conditions,
+        )?;
         Ok(record)
     }
 
@@ -1472,6 +1507,13 @@ impl Record {
             self.declares_stdio_mcp(),
             &self.secret_source,
         )
+    }
+
+    /// The route of each stored `[http-body.<label>]` table, for the egress gateway.
+    pub(crate) fn http_body_routes(
+        &self,
+    ) -> Result<Vec<egress_gateway::HttpBodyRoute>, ConfigError> {
+        http_body::routes(&self.http_body)
     }
 
     /// Whether this record declares a stdio MCP server.
@@ -1598,14 +1640,24 @@ fn identity_digits(digits: &str) -> bool {
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
-/// The policy that the configuration at `path` selects, read as `run` reads it, whether `run`
-/// validates it completely, and the tool grammars it validates against.
-pub(crate) fn read_checked_policy(
-    path: &Path,
-) -> Result<(Option<Policy>, bool, ToolGrammars), BoxError> {
+/// What a policy check reads from one configuration.
+pub(crate) struct CheckedPolicy {
+    /// The policy the configuration selects, read as `run` reads it.
+    pub(crate) policy: Option<Policy>,
+    /// Whether `run` validates it completely.
+    pub(crate) complete: bool,
+    /// The tool grammars it validates against.
+    pub(crate) grammars: ToolGrammars,
+    /// The request-body fields `http:request` reads.
+    pub(crate) http_body: policy::HttpBodyFields,
+}
+
+/// The policy that the configuration at `path` selects, with what `run` validates it against.
+pub(crate) fn read_checked_policy(path: &Path) -> Result<CheckedPolicy, BoxError> {
     let (source, text) = AuthoritySource::read(path, "configuration")?;
     let file = ConfigFile::parse(&text, source.path())?;
     let grammars = grammar::tool_grammars(&file.tool)?;
+    let http_body = http_body::declarations(&file.http_body)?;
     let (mcp_servers, http_mcp) = crate::record::config::mcp::partition(&file.mcp)?;
     let policy = match file.policy_path(source.path()) {
         Some(policy_path) => {
@@ -1617,11 +1669,12 @@ pub(crate) fn read_checked_policy(
         }
         None => None,
     };
-    Ok((
+    Ok(CheckedPolicy {
         policy,
-        mcp_servers.is_empty() && http_mcp.is_empty(),
+        complete: mcp_servers.is_empty() && http_mcp.is_empty(),
         grammars,
-    ))
+        http_body,
+    })
 }
 
 /// The operator a policy loads for, anchored at the operator's own home.
@@ -1636,6 +1689,7 @@ fn read_authored_policy(
     validate_complete_schema: bool,
     operator: &policy::Operator,
     grammars: &ToolGrammars,
+    http_body: &policy::HttpBodyFields,
 ) -> Result<(Option<Policy>, Option<AuthoritySource>), BoxError> {
     let Some(path) = path else {
         return Ok((None, None));
@@ -1646,7 +1700,12 @@ fn read_authored_policy(
         text,
     };
     let validation = if validate_complete_schema {
-        PolicyEngine::validate_with_grammars(operator, std::slice::from_ref(&source), grammars)
+        PolicyEngine::validate_with_declarations(
+            operator,
+            std::slice::from_ref(&source),
+            grammars,
+            http_body,
+        )
     } else {
         PolicyEngine::validate_staged(std::slice::from_ref(&source))
     };
@@ -1900,6 +1959,10 @@ struct ConfigFile {
     /// Where this box's decision records and its agent's own spans go.
     #[serde(default)]
     telemetry: BTreeMap<String, telemetry::TelemetryEntry>,
+
+    /// The request-body fields `http:request` reads, behind `http-body-conditions`.
+    #[serde(default, rename = "http-body")]
+    http_body: BTreeMap<String, http_body::HttpBodyEntry>,
 }
 
 impl ConfigFile {
@@ -2033,6 +2096,10 @@ impl ConfigFile {
             agent_ingress(self.agent.as_ref()),
         )?;
         validate_egress(&self.egress, &self.declared_sources()?)?;
+        http_body::validate(
+            &self.http_body,
+            self.experimental_features.http_body_conditions,
+        )?;
         Ok(())
     }
 
@@ -2116,6 +2183,7 @@ mod tests {
                             Enforcement::Enforce,
                             false,
                             false,
+                            false,
                         ),
                         expected_version
                     );
@@ -2173,6 +2241,7 @@ mod tests {
                 &stored.telemetry,
                 false,
                 Enforcement::Enforce,
+                false,
                 false,
                 false,
             ),
@@ -2391,6 +2460,7 @@ mod tests {
     /// A stored record with the given agent and egress entries, and nothing else.
     fn record(agent: Option<ProcessSpec>, egress: BTreeMap<String, EgressEntry>) -> Record {
         Record {
+            http_body: Default::default(),
             enforcement: Default::default(),
             version: RECORD_VERSION,
             experimental_features: Default::default(),
@@ -2714,6 +2784,7 @@ native-filesystem-policy = false
                                     &BTreeMap::new(),
                                     false,
                                     Enforcement::Enforce,
+                                    false,
                                     false,
                                     false,
                                 ),
@@ -3861,6 +3932,7 @@ env = {}
                 Enforcement::Enforce,
                 false,
                 false,
+                false,
             )
         };
         assert_eq!(version(true), TOOL_CALLS_RECORD_VERSION);
@@ -3870,7 +3942,7 @@ env = {}
     /// A foreign version refuses, and the refusal names BOTH versions.
     #[test]
     fn a_record_from_another_format_is_refused() {
-        for found in [RECORD_VERSION - 1, MULTI_CREDENTIAL_RECORD_VERSION + 1] {
+        for found in [RECORD_VERSION - 1, HTTP_BODY_RECORD_VERSION + 1] {
             let text = format!("version = {found}\n");
 
             let error = parsed_record(&text).expect_err("a foreign version must be refused");
@@ -6373,5 +6445,169 @@ command = ["mcp-server-fetch"]
              OP_SERVICE_ACCOUNT_TOKEN is a credential of the secret source `op` (its \
              `pass-secret-env` names it), so no env:// or secret:// reference can read it"
         );
+    }
+
+    /// The `[http-body.<label>]` table that the body tests declare.
+    const HTTP_BODY: &str = "[http-body.search]\ndestinations = [\"api.example.com/v1/\"]\n\
+         methods = [\"POST\"]\nfields.space = { pointer = \"/filter/space\", type = \"string\" }\n";
+
+    /// **An `[http-body.<label>]` table needs record version 47**, so an older build refuses the
+    /// box rather than resuming it with its body conditions unread. A record with no table stores
+    /// what an earlier build stored.
+    #[test]
+    fn an_http_body_table_stores_its_own_record_version() {
+        let old = pinned_record("[experimental-features]\nhttp-body-conditions = true\n");
+        assert_eq!(old.version, RECORD_VERSION);
+        let stored = pinned_record(&format!(
+            "[experimental-features]\nhttp-body-conditions = true\n{HTTP_BODY}"
+        ));
+        assert_eq!(stored.version, HTTP_BODY_RECORD_VERSION);
+        assert_eq!(HTTP_BODY_RECORD_VERSION, 47);
+        let text = stored.to_toml().unwrap();
+        assert_eq!(
+            Record::parse(&text, Path::new("record.toml"))
+                .expect("this build reads its own record"),
+            stored
+        );
+        let mut forged = stored.clone();
+        forged.version = MULTI_CREDENTIAL_RECORD_VERSION;
+        assert!(matches!(
+            Record::parse(&forged.to_toml().unwrap(), Path::new("record.toml")),
+            Err(ConfigError::RecordVersion {
+                expected: HTTP_BODY_RECORD_VERSION,
+                ..
+            })
+        ));
+        let mut switched_off = stored.clone();
+        switched_off.experimental_features.http_body_conditions = false;
+        let error = Record::parse(&switched_off.to_toml().unwrap(), Path::new("record.toml"))
+            .expect_err("a stored table needs the stored switch")
+            .to_string();
+        assert!(
+            error.contains("`[http-body.search]` is experimental"),
+            "{error}"
+        );
+    }
+
+    /// **An `[http-body.<label>]` table loads only behind `http-body-conditions`**, as a tool
+    /// grammar loads only behind `tool-grammars`.
+    #[test]
+    fn an_http_body_table_needs_the_http_body_conditions_switch() {
+        for features in [
+            "",
+            "[experimental-features]\nhttp-body-conditions = false\n",
+        ] {
+            let text = format!(
+                "name = \"codex\"\nbox_dir = \"/var/lib/boxes/codex\"\n{features}{HTTP_BODY}"
+            );
+            let Err(error) = ConfigFile::parse(&text, Path::new("box.toml")) else {
+                panic!("the table needs the switch");
+            };
+            let error = error.to_string();
+            assert!(
+                error.contains(
+                    "`[http-body.search]` is experimental: set `http-body-conditions = true` in \
+                     `[experimental-features]` to load it"
+                ),
+                "{error}"
+            );
+        }
+    }
+
+    /// **Checking a policy, validating it when a run configures, and opening the engine all read
+    /// the declared fields**, so each accepts a rule on a declared field and refuses one on an
+    /// undeclared field.
+    #[test]
+    fn policy_check_configure_and_open_agree_on_the_declared_body_fields() {
+        let rule = |condition: &str| {
+            format!(
+                "permit (principal, action == Box::Action::\"http:request\", resource)\n\
+                 when {{ context.input has body && {condition} }};\n"
+            )
+        };
+        for (policy, loads) in [
+            (
+                rule("context.input.body has space && context.input.body.space == \"X\""),
+                true,
+            ),
+            (rule("context.input.body.team == \"X\""), false),
+        ] {
+            let directory = tempfile::tempdir().expect("configuration directory");
+            crate::test_support::with_operator_home(directory.path(), || {
+                let workspace = directory.path().join("workspace");
+                let box_directory = directory.path().join("box");
+                std::fs::create_dir(&workspace).unwrap();
+                std::fs::create_dir(&box_directory).unwrap();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    std::fs::set_permissions(
+                        &box_directory,
+                        std::fs::Permissions::from_mode(0o700),
+                    )
+                    .unwrap();
+                }
+                std::fs::write(directory.path().join("policy.dw"), &policy).unwrap();
+                let config = directory.path().join("box.toml");
+                std::fs::write(
+                    &config,
+                    format!(
+                        "name = \"codex\"\nbox_dir = {:?}\npolicy = \"policy.dw\"\n\
+                         [experimental-features]\nhttp-body-conditions = true\n{HTTP_BODY}",
+                        box_directory.display().to_string()
+                    ),
+                )
+                .unwrap();
+                let checked = crate::check_policy(config.clone()).expect("the check runs");
+                assert_eq!(checked.errors().is_empty(), loads, "check: {policy}");
+                let mut root = crate::record::layout::BoxRoot::open_directory(&box_directory)
+                    .expect("box directory opens");
+                root.settle_identity(None).expect("identity settles");
+                let request = RunContract::read(&config, &workspace)
+                    .expect("run contract loads")
+                    .into_request(&root);
+                assert_eq!(request.is_ok(), loads, "configure: {policy}");
+                let sources = vec![Policy {
+                    origin: directory.path().join("policy.dw"),
+                    text: policy.clone(),
+                }];
+                // A run opens over the declarations its contract read; a refused contract never
+                // opens, so the engine is opened over the declarations the check read instead.
+                let opened = match request {
+                    Ok(request) => {
+                        root.initialize_first_use(&request.record)
+                            .expect("first use completes");
+                        crate::run::hosted::HostedBox::prepare_policy(
+                            &root,
+                            &policy_operator().unwrap(),
+                            sources,
+                            ToolGrammars::default(),
+                            &request.http_body,
+                            Enforcement::Enforce,
+                        )
+                        .is_ok()
+                    }
+                    Err(_) => {
+                        let path = directory.path().join("dogwood.redb");
+                        PolicyEngine::open_staged_file_with_declarations(
+                            &policy_operator().unwrap(),
+                            sources,
+                            ToolGrammars::default(),
+                            &read_checked_policy(&config).unwrap().http_body,
+                            std::fs::File::options()
+                                .read(true)
+                                .write(true)
+                                .create(true)
+                                .truncate(false)
+                                .open(&path)
+                                .unwrap(),
+                            path,
+                        )
+                        .is_ok()
+                    }
+                };
+                assert_eq!(opened, loads, "open: {policy}");
+            });
+        }
     }
 }

@@ -18,7 +18,7 @@ enforcement point.
 
 ## Public Interface
 
-A standalone build of this package exports **65 names with `--all-features`, and 58 by default.**
+A standalone build of this package exports **68 names with `--all-features`, and 61 by default.**
 Every build exports the two history timer types. Box enables the three adapter features,
 which add seven names.
 
@@ -46,6 +46,7 @@ which add seven names.
 | `event_schema_source` | The embedded Dogwood event schema text. |
 | `DecisionObserver` | A synchronous sink for each policy verdict. |
 | `ToolGrammar`, `ToolGrammars`, `ToolGrammarError` | One checked tool grammar from its `box.toml` table, the set a box installs with no two that share a name or a program, the action schema with their actions, and why one is refused. |
+| `HttpBodyFields`, `HttpBodyType`, `HttpBodyFieldsError` | The request-body fields a box declares for `http:request`, each with one type, which `validate_with_declarations`, `check_with_declarations`, and `open_staged_file_with_declarations` compose into the action schema as `context.input.body`, and why a declaration is refused. |
 | `GrammarBindings`, `BindingRefusal` | The engine's tool grammars bound to each tool's opened program file and called name, which `PolicyEngine::bound_by` installs for the engine's life, and why declaring a tool or installing bindings from another engine is refused. |
 | `EgressPolicyInterceptor` and `ReplyReader` (`egress-adapter`), `ShellPolicyInterceptor` (`shell-adapter`), `ScriptPolicyInterceptor`, `ScriptPermit`, `ScriptRefusal`, and `RenameDestination` (`script-adapter`) | One adapter per enforcement point, each behind its own feature. `ReplyReader` reads one remote `tools/call` reply body, plain JSON or Server-Sent Events, as it grows, and finds the JSON-RPC reply to its request. |
 | `HistoryFlusher`, `HistoryFlushSnapshot` | Own one timer and observe its completed flush calls. |
@@ -243,7 +244,10 @@ above.
 | `InternalFault` | Request construction or policy evaluation failed. |
 
 `RuleId::as_str` returns the determining rule identifier. Default denials use
-`RuleId::DEFAULT_DENY`.
+`RuleId::DEFAULT_DENY`. A recorded `http:request` whose declared body the gateway could not read is
+denied `Forbidden` with `RuleId::HTTP_BODY_REFUSED` when the rules permit it or match nothing; an
+authored `forbid` keeps its own rule. Log-only mode flips that denial like any other recorded one.
+A rule that reads or guards a body field the declarations don't name is refused at load.
 
 `context.input.ip4` and `context.input.ip6` are the pinned address after resolution, each as a
 string, and both are absent before resolution. `ip4` is the dotted quad, present for an IPv4

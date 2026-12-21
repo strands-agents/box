@@ -148,6 +148,9 @@ pub enum EffectAttempt<'a> {
         mcp_source: Option<McpSource<'a>>,
         /// Whether this is a WebSocket handshake, which `websocket:connect` decides.
         websocket: bool,
+        /// The declared body fields, or why the body was refused, when the request matches an
+        /// [`HttpBodyRoute`](crate::HttpBodyRoute); `None` otherwise.
+        body: Option<crate::HttpBody<'a>>,
     },
     /// Returning one serialized, governed HTTP response to the workload.
     ResponseRelease {

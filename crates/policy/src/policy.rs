@@ -11,8 +11,8 @@ use crate::dogwood::{DogwoodEngine, check_and_expand, validate_staged_source};
 use crate::request::ActionRequest;
 use crate::schema::GovernedBox;
 use crate::{
-    Decision, GrammarBindings, Operator, Outcome, PolicyError, PolicyStagingError, PolicyWarning,
-    Principal, Request, RequestId, ToolGrammars,
+    Decision, GrammarBindings, HttpBodyFields, Operator, Outcome, PolicyError, PolicyStagingError,
+    PolicyWarning, Principal, Request, RequestId, ToolGrammars,
 };
 use authority::Authority;
 
@@ -199,12 +199,37 @@ impl PolicyEngine {
         history: File,
         label: PathBuf,
     ) -> Result<Self, PolicyStagingError> {
+        Self::open_staged_file_with_declarations(
+            operator,
+            sources,
+            grammars,
+            &HttpBodyFields::default(),
+            history,
+            label,
+        )
+    }
+
+    /// Open as [`open_staged_file_with_grammars`](Self::open_staged_file_with_grammars) does, with
+    /// `http:request` also reading the declared `body` fields.
+    pub fn open_staged_file_with_declarations(
+        operator: &Operator,
+        sources: Vec<Policy>,
+        grammars: ToolGrammars,
+        http_body: &HttpBodyFields,
+        history: File,
+        label: PathBuf,
+    ) -> Result<Self, PolicyStagingError> {
         let effective = EffectivePolicy {
             engine: ENGINE_ID,
             policy_id: effective_policy_id(&sources),
         };
-        let authority =
-            Authority::open_staged_file(operator, sources, grammars.schemas(), history, label)?;
+        let authority = Authority::open_staged_file(
+            operator,
+            sources,
+            http_body.with_grammars(&grammars),
+            history,
+            label,
+        )?;
         Ok(Self::assemble(authority, grammars, effective))
     }
 
@@ -372,9 +397,20 @@ impl PolicyEngine {
         sources: &[Policy],
         grammars: &ToolGrammars,
     ) -> Result<(), PolicyError> {
+        Self::validate_with_declarations(operator, sources, grammars, &HttpBodyFields::default())
+    }
+
+    /// Strict-validate candidate sources against the schema of each tool grammar in `grammars`, with
+    /// `http:request` also reading the declared `body` fields.
+    pub fn validate_with_declarations(
+        operator: &Operator,
+        sources: &[Policy],
+        grammars: &ToolGrammars,
+        http_body: &HttpBodyFields,
+    ) -> Result<(), PolicyError> {
         crate::dogwood::validate_with_schemas(
             &authored(sources),
-            &grammars.schemas(),
+            &http_body.with_grammars(grammars),
             &[],
             operator,
         )
@@ -403,6 +439,25 @@ impl PolicyEngine {
         complete: bool,
         grammars: &ToolGrammars,
     ) -> PolicyCheck {
+        Self::check_with_declarations(
+            operator,
+            sources,
+            complete,
+            grammars,
+            &HttpBodyFields::default(),
+        )
+    }
+
+    /// Return every finding in `sources`, as the opener with `grammars` and `http_body` would load
+    /// them.
+    pub fn check_with_declarations(
+        operator: &Operator,
+        sources: &[Policy],
+        complete: bool,
+        grammars: &ToolGrammars,
+        http_body: &HttpBodyFields,
+    ) -> PolicyCheck {
+        let schemas = http_body.with_grammars(grammars);
         let text = authored(sources);
         let warning = |warning: PolicyWarning| Finding::new(warning.to_string());
         let placed = |findings: Vec<Finding>| {
@@ -418,7 +473,7 @@ impl PolicyEngine {
                 .collect::<Vec<_>>()
         };
         if complete {
-            return match check_and_expand(&text, &grammars.schemas(), &[], operator, true, &[]) {
+            return match check_and_expand(&text, &schemas, &[], operator, true, &[]) {
                 Ok((_, _, warnings)) => PolicyCheck::new(
                     Vec::new(),
                     warnings.into_iter().map(warning).collect(),
@@ -427,7 +482,7 @@ impl PolicyEngine {
                 Err(refused) => PolicyCheck::new(placed(refused.findings), Vec::new(), Vec::new()),
             };
         }
-        match authority::check_staged(operator, sources, grammars.schemas()) {
+        match authority::check_staged(operator, sources, schemas) {
             Ok((warnings, unchecked)) => PolicyCheck::new(
                 Vec::new(),
                 warnings.into_iter().map(warning).collect(),
@@ -507,6 +562,24 @@ impl PolicyEngine {
         request: &Request<'_>,
     ) -> Result<RequestId, Decision> {
         let (decision, request_id) = self.decide(governed, principal, request);
+        match decision {
+            Decision::Allow { .. } => request_id.ok_or_else(Decision::internal_fault),
+            denied => Err(denied),
+        }
+    }
+
+    /// Admit an `http:request` to a declared body route with what its body carries, or return the
+    /// refusal; a refused body is recorded and denied as a `forbid`.
+    #[cfg(feature = "egress-adapter")]
+    pub(crate) fn admit_with_body(
+        &self,
+        governed: &GovernedBox,
+        principal: &Principal,
+        request: &Request<'_>,
+        body: &crate::http_body::HttpBodyInput,
+    ) -> Result<RequestId, Decision> {
+        let (decision, request_id) =
+            self.decide_request(governed, principal, ActionRequest::HttpBody(request, body));
         match decision {
             Decision::Allow { .. } => request_id.ok_or_else(Decision::internal_fault),
             denied => Err(denied),

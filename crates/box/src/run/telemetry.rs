@@ -1958,6 +1958,7 @@ mod tests {
             .mark_indeterminate();
         interceptor
             .intercept(&EgressEffectAttempt::HttpRequest {
+                body: None,
                 host: "api.example.com",
                 port: 443,
                 method: "GET",
@@ -2049,6 +2050,7 @@ mod tests {
         // A `GET` matches no permit, so the same destination is refused on the request leg.
         let refusal = interceptor
             .intercept(&EgressEffectAttempt::HttpRequest {
+                body: None,
                 host: "api.example.com",
                 port: 443,
                 method: "GET",
@@ -2072,6 +2074,7 @@ mod tests {
         });
         let handshake = interceptor
             .intercept(&EgressEffectAttempt::HttpRequest {
+                body: None,
                 host: "api.example.com",
                 port: 443,
                 method: "GET",
@@ -2161,6 +2164,7 @@ mod tests {
 
         interceptor
             .intercept(&EgressEffectAttempt::HttpRequest {
+                body: None,
                 host: "api.example.com",
                 port: 443,
                 method: "DELETE",
@@ -2229,6 +2233,7 @@ forbid(principal, action == Box::Action::"websocket:connect", resource);"#
 
         interceptor
             .intercept(&EgressEffectAttempt::HttpRequest {
+                body: None,
                 host: "api.example.com",
                 port: 443,
                 method: "GET",
@@ -2328,6 +2333,7 @@ forbid(principal, action == Box::Action::"websocket:connect", resource);"#
         // Intercepted: one request to `first.example`. Emitted: a different exchange every way it
         // can differ — another host, another leg, and the same host on another port and path.
         let held = |method, path| EgressEffectAttempt::HttpRequest {
+            body: None,
             host: "first.example",
             port: 443,
             method,
@@ -2870,6 +2876,7 @@ forbid(principal, action == Box::Action::"websocket:connect", resource);"#
         arguments: &'static str,
     ) -> EgressEffectAttempt<'static> {
         EgressEffectAttempt::HttpRequest {
+            body: None,
             host: "mcp-fixture.demo",
             port: 8931,
             method: "POST",

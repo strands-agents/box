@@ -8,6 +8,7 @@
 const DIAGNOSTIC_SOURCE: diagnostics::Source = diagnostics::Source::StrandsBox;
 
 mod audit;
+mod body_fields;
 mod boundary;
 mod capability;
 #[cfg(feature = "tls-intercept")]
@@ -23,6 +24,10 @@ mod seams;
 mod transport;
 
 pub use audit::{Decision as AuditDecision, EgressDecision, RequestId};
+pub use body_fields::{
+    HttpBody, HttpBodyField, HttpBodyFieldSpec, HttpBodyKind, HttpBodyRefusal, HttpBodyRoute,
+    HttpBodyValue,
+};
 pub use boundary::{
     HeaderMap, InterceptedRequest, InterceptedResponse, Mutation, MutationTarget, Target,
 };

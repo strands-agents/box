@@ -551,6 +551,7 @@ impl Authority {
                     Readiness::Ready => {}
                 }
                 let (decision, request_id) = live.engine.decide(governed, principal, request);
+                let decision = refused_body_denied(request, decision);
                 (
                     decision
                         .unenforced_when(self.lets_denials_through(&live), request_id.is_some()),
@@ -831,6 +832,22 @@ impl Authority {
                 .expect("live authority is not yet poisoned");
             panic!("simulated live-authority panic");
         }));
+    }
+}
+
+/// A request whose declared body the gateway refused, denied as a `forbid` when the rules
+/// permitted it or matched nothing; an authored `forbid` and a fault keep their own denial.
+fn refused_body_denied(request: ActionRequest<'_>, decision: Decision) -> Decision {
+    let ActionRequest::HttpBody(_, crate::http_body::HttpBodyInput::Refused(_)) = request else {
+        return decision;
+    };
+    match decision {
+        Decision::Allow { .. }
+        | Decision::Deny {
+            reason: crate::DenyReason::NoMatch,
+            ..
+        } => Decision::http_body_refused(),
+        other => other,
     }
 }
 

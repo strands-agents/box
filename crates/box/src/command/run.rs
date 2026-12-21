@@ -30,6 +30,7 @@ struct PolicyInputs {
     operator: policy::Operator,
     sources: Vec<Policy>,
     grammars: ToolGrammars,
+    http_body: policy::HttpBodyFields,
     enforcement: crate::record::config::Enforcement,
 }
 
@@ -41,6 +42,7 @@ impl PolicyInputs {
             &self.operator,
             self.sources,
             self.grammars,
+            &self.http_body,
             self.enforcement,
         )
     }
@@ -844,6 +846,7 @@ fn prepare_contract(
         operator,
         sources,
         grammars: request.grammars.clone(),
+        http_body: request.http_body.clone(),
         enforcement: record.enforcement,
     };
     // `hosted` records the outcome of the opening once the collector is open.
@@ -954,6 +957,7 @@ mod tests {
 
     fn record_with(agent: Option<ProcessSpec>, tools: BTreeMap<String, ProcessSpec>) -> Record {
         Record {
+            http_body: Default::default(),
             enforcement: Default::default(),
             version: RECORD_VERSION,
             experimental_features: Default::default(),
@@ -1005,6 +1009,7 @@ mod tests {
             policy: None,
             record,
             grammars: Default::default(),
+            http_body: Default::default(),
             sources: Vec::new(),
         };
         (home, root, request)

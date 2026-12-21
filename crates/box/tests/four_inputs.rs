@@ -201,6 +201,7 @@ fn the_config_record_carries_only_the_four_inputs() {
             "experimental_features",
             "file_attributes",
             "gateway",
+            "http_body",
             "limits",
             "mcp",
             "monty",
@@ -210,9 +211,10 @@ fn the_config_record_carries_only_the_four_inputs() {
             "telemetry",
             "tool"
         ],
-        "the fourteen config keys include execution limits, explicit experimental enforcement selection, \
+        "the fifteen config keys include execution limits, explicit experimental enforcement selection, \
          `file-attributes`, which widens only the workload's own write grants, `[gateway]`, \
-         whose upgraded requests policy still decides, `monty`, which selects what a bare \
+         whose upgraded requests policy still decides, `[http-body]`, which names body fields \
+         a rule reads and permits no request, `monty`, which selects what a bare \
          `python3` runs and grants nothing, and `[secret-source]`, which names where a \
          credential comes from and permits no request. \
          Unknown keys must remain errors; any further input requires a deliberate contract change."

@@ -11,6 +11,8 @@ impl RuleId {
     pub const DEFAULT_DENY: &'static str = "<default-deny>";
     /// Synthetic identifier used while the complete policy bundle is pending.
     pub const POLICY_PENDING: &'static str = "<policy-pending>";
+    /// Synthetic identifier of the denial of a request whose declared body the gateway refused.
+    pub const HTTP_BODY_REFUSED: &'static str = "<http-body-refused>";
 
     /// A determining rule as the engine names it.
     pub(crate) fn from_engine(value: String) -> Self {
@@ -23,6 +25,10 @@ impl RuleId {
 
     pub(crate) fn policy_pending() -> Self {
         Self(Self::POLICY_PENDING.to_string())
+    }
+
+    pub(crate) fn http_body_refused() -> Self {
+        Self(Self::HTTP_BODY_REFUSED.to_string())
     }
 
     /// Return the policy identifier.
@@ -218,6 +224,17 @@ impl Decision {
         Self::Deny {
             reason: DenyReason::InternalFault,
             rule: RuleId::default_deny(),
+            attribution: Vec::new(),
+            resource: String::new(),
+        }
+    }
+
+    /// The `forbid`-kind denial of a request whose declared body was refused, which log-only mode
+    /// lets through like any other recorded policy denial.
+    pub(crate) fn http_body_refused() -> Self {
+        Self::Deny {
+            reason: DenyReason::Forbidden,
+            rule: RuleId::http_body_refused(),
             attribution: Vec::new(),
             resource: String::new(),
         }

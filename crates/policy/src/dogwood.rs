@@ -736,6 +736,14 @@ impl DogwoodEngine {
                 &request_schema.cedar,
             )
             .map(|_| ()),
+            ActionRequest::HttpBody(request, body) => crate::schema::to_cedar_request_with_body(
+                principal,
+                request,
+                body_fields(body),
+                &identity,
+                &request_schema.cedar,
+            )
+            .map(|_| ()),
         };
         if let Err(error) = gate {
             diagnostics::diag!(P0202, "{error}; denying");
@@ -762,6 +770,21 @@ impl DogwoodEngine {
                         identity.event_builder(KIND_REQUEST),
                         entity_json_value(request.input()),
                     ),
+                    (ActionRequest::HttpBody(request, body), _) => {
+                        let mut fields = request_fields(request);
+                        if let Some(body) = body_fields(body) {
+                            fields.push((
+                                attr::BODY,
+                                crate::http_body::HttpBodyInput::history_record(body),
+                            ));
+                        }
+                        with_fields(
+                            identity.event_builder(KIND_REQUEST),
+                            governed,
+                            principal,
+                            fields,
+                        )
+                    }
                 },
                 &RequestId::new(&self.request_scope, offset),
             )
@@ -1543,6 +1566,11 @@ pub(crate) fn check_against(
     crate::spelling::refuse_removed_address_attribute(lowered.as_cedar(), &rule_of)?;
     crate::spelling::refuse_input_across_families(lowered.as_cedar(), &rule_of)?;
     crate::spelling::refuse_mixed_action_namespaces(lowered.as_cedar(), &rule_of)?;
+    crate::spelling::refuse_undeclared_body_fields(
+        lowered.as_cedar(),
+        &rule_of,
+        &effective_schema.source,
+    )?;
     let cap_warnings = crate::cap::judge(&parsed, &lowered, positions)?;
 
     // Strict schema validation, and it is load-bearing: `lower` alone accepts a
@@ -2479,6 +2507,16 @@ fn request_event(
         return with_input(builder, json_value(arguments));
     }
     with_fields(builder, governed, principal, request_fields(request))
+}
+
+/// The declared body values a request carries, or `None` for a refused body, which records none.
+fn body_fields(
+    body: &crate::http_body::HttpBodyInput,
+) -> Option<&[(String, crate::http_body::HttpBodyValue)]> {
+    match body {
+        crate::http_body::HttpBodyInput::Fields(fields) => Some(fields),
+        crate::http_body::HttpBodyInput::Refused(_) => None,
+    }
 }
 
 /// Set the principal/resource and write `input` to both bags, for a request whose context is a raw

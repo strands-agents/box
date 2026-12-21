@@ -104,6 +104,10 @@ pub struct MitmConfig {
     /// Matched as a whole host, without regard to case or a trailing dot. Empty means no upgrade, and
     /// every existing caller keeps today's behavior unchanged.
     pub upgrade_http: Vec<String>,
+    /// The routes whose JSON request bodies the gateway reads whole and hands to policy as declared
+    /// fields. A body on a matching route that cannot be read reaches policy as a refusal, which
+    /// policy denies. Empty means no body is read, and every existing caller keeps today's behavior.
+    pub http_body_routes: Vec<crate::HttpBodyRoute>,
 }
 
 /// Where a re-routed destination dials, and how the upstream leg speaks to it.
@@ -149,6 +153,7 @@ impl Default for MitmConfig {
             mcp_servers: Vec::new(),
             backends: Vec::new(),
             upgrade_http: Vec::new(),
+            http_body_routes: Vec::new(),
         }
     }
 }

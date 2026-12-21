@@ -15,7 +15,7 @@ operators inspecting egress decisions.
 
 ## Public Interface
 
-The crate root is the complete public API — 38 names, 32 unconditional and 6
+The crate root is the complete public API — 45 names, 39 unconditional and 6
 behind the `tls-intercept` feature:
 
 | Area | Items |
@@ -25,6 +25,7 @@ behind the `tls-intercept` feature:
 | Credential mutators | `CapabilitySet`, `CredentialCapability` |
 | Host spelling | `is_bindable_host`, `normalize_host` |
 | Effect lifecycle | `EffectAttempt`, `EffectInterceptor`, `EffectOutcome`, `EffectPermit`, `McpFrame`, `McpListReply`, `McpSource`, `ReplyObserver` |
+| Request-body fields | `HttpBody`, `HttpBodyField`, `HttpBodyFieldSpec`, `HttpBodyKind`, `HttpBodyRefusal`, `HttpBodyRoute`, `HttpBodyValue` |
 | Remote MCP | `McpTarget`, `McpTargetIdentity`, `canonicalize_mcp_frame`, `mcp_denial_response`, `refuse_duplicate_mcp_keys` |
 | Audit seam | `Emitter`, `StubEmitter` |
 | Errors | `PROXY_ORIGIN_HEADER`, `PROXY_ORIGIN_VALUE`, `ProxyError`, `Result` |
@@ -65,13 +66,23 @@ kinds, and the proxy presents each one immediately before its effect:
 | Attempt | Fields | Reported when |
 |---|---|---|
 | `EffectAttempt::Connect` | `host`, `port`, `address`, `http_visibility` | before one upstream socket opens, once per pinned address |
-| `EffectAttempt::HttpRequest` | `host`, `port`, `method`, `path`, `body_bytes`, `intercepted`, `mcp`, `mcp_source`, `websocket` | after the request is serialized, before it is written |
+| `EffectAttempt::HttpRequest` | `host`, `port`, `method`, `path`, `body_bytes`, `intercepted`, `mcp`, `mcp_source`, `websocket`, `body` | after the request is serialized, before it is written |
 | `EffectAttempt::ResponseRelease` | `host`, `port`, `method`, `path`, `status` | after header controls and required catalog capture, before the workload receives bytes |
 
 HTTP routing fields carry no credential header or body content. `path` excludes the
 query string and is the path the workload sent, captured before any credential
 edit. `HttpRequest::body_bytes` is the complete request body length. Response release requires
 no upfront body length.
+
+`HttpRequest::body` is `None` unless an `HttpBodyRoute` in `MitmConfig::http_body_routes` matches the
+request's host, port, path, and method, and the request is not a WebSocket handshake. On a match it
+is `HttpBody::Fields`, the declared fields the JSON object body holds, or `HttpBody::Refused` with
+why the body can't be read: too large or streamed, a `Content-Encoding` other than `identity`, not a
+JSON object, a duplicate key, two keys in one object that differ only in case, or a field of the
+wrong type. The first matching route reads the
+body; Box refuses overlapping routes before it starts the gateway. A refusal names no body content,
+and `HttpBodyField`'s `Debug` omits its value. The gateway refuses nothing itself on a refused body:
+the interceptor decides, so a policy log-only mode can still let it through.
 
 For an MCP request, `HttpRequest::mcp_source` identifies the HTTP method, upstream scheme, host, port,
 and the forwarded path and query after credential edits and any backend prefix. Backend routing and
@@ -244,7 +255,7 @@ fn start() -> egress_gateway::Result<MitmHandle> {
 
 `EffectAttempt` is `#[non_exhaustive]`, so an implementation needs a wildcard arm.
 
-`MitmConfig` has thirteen fields:
+`MitmConfig` has fourteen fields:
 
 | Field | Type | Default |
 |---|---|---|
@@ -261,6 +272,7 @@ fn start() -> egress_gateway::Result<MitmHandle> {
 | `mcp_servers` | `Vec<(String, String)>` | empty |
 | `backends` | `Vec<(DestinationPattern, BackendDial)>` | empty |
 | `upgrade_http` | `Vec<String>` | empty |
+| `http_body_routes` | `Vec<HttpBodyRoute>` | empty |
 
 `unix_socket_path` selects the transport. `None` binds a localhost `TcpListener`
 at `bind_addr`; `Some(path)` binds only a `UnixListener`, at mode `0600`, and

@@ -2247,6 +2247,7 @@ mod tests {
                 }
             }
             let record = Record {
+                http_body: Default::default(),
                 enforcement: Default::default(),
                 version: RECORD_VERSION,
                 experimental_features: Default::default(),
