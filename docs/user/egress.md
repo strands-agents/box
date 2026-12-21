@@ -480,7 +480,9 @@ A program's HTTPS request reaches the gateway only after the program finishes a 
 it, trusting the certificate the gateway shows. When that handshake fails, the history holds the
 `net:connect` permit for the tunnel but no `http:request`, and the program may retry for minutes
 and look hung. The box then names the host and what the program did on stderr, once per host,
-kind of failure, and TLS alert in a run, for at most 64:
+kind of failure, and TLS alert in a run, for at most 64. A program that hangs up before it sends
+any TLS never saw the certificate, and a handshake that the box's own shutdown ends is not the
+program's doing, so neither gets a note:
 
 ```text
 strands-box: warning[B0504]: a program in the box refused the box's certificate (TLS alert UnknownCA) for cas-server.xethub.hf.co:443, so its HTTPS requests to that host fail before the gateway sees them
@@ -491,7 +493,7 @@ strands-box: warning[B0504]: a program in the box refused the box's certificate 
 | What the program did | Likely cause | What to do |
 |---|---|---|
 | Refused the box's certificate | It doesn't read `SSL_CERT_FILE` or the other CA settings. On macOS, some programs check certificates only against the system keychain. | Point it at the box's CA through the setting it does read, have it send plain `http://` as [below](#upgrade-plain-http-to-https), or switch it to a client that reads `SSL_CERT_FILE`. |
-| Closed the connection during the handshake | Some programs that distrust a certificate hang up without an alert. It may also have given up early. | As for a refused certificate. |
+| Closed the connection after the gateway showed its certificate | Some programs that distrust a certificate hang up without an alert. It may also have given up early. | As for a refused certificate. |
 | Sent something other than TLS | The gateway expects TLS inside every `CONNECT` tunnel, whatever the port, and the program sent a plain `http://` request through one. | Send plain `http://` as an ordinary proxy request rather than a `CONNECT`, or use `https://`. |
 | Ended the handshake with another alert | It accepts no TLS version or cipher suite the gateway offers. Some programs that distrust a certificate also end this way. | Update the program or its TLS library, or treat it as a refused certificate. |
 | Failed some other way | The note gives the error. | Read the error in the note. |
