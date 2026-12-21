@@ -235,7 +235,8 @@ glibc sends the IPv4 and IPv6 questions of one name lookup with it when the call
 `sendmmsg` sends what one `sendmsg` call for each message sends, on a socket the workload already has, under the same [network restrictions](#network-access).
 Every other sandbox refuses `sendmmsg`, because a private network namespace holds no name server to ask.
 The filter refuses `recvmmsg` in every sandbox, and glibc reads each answer with a separate call.
-The lookup was measured with glibc 2.34 on ARM64 only.
+The lookup in a sandbox was measured with glibc 2.34 on ARM64 only.
+On x86-64, a trace of glibc 2.43 shows the same calls: one `sendmmsg` for both questions and one `recvfrom` for each answer.
 
 The permit set includes `capset`, which each Chromium helper calls to drop its capabilities.
 `capset` cannot add a capability to the permitted set, which Box empties before the workload starts.
