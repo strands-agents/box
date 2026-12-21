@@ -285,10 +285,13 @@ when policy judges it.
 An experimental [`[http-body.<label>]`](../user/config.md#http-bodylabel) table names routes whose
 JSON request bodies policy reads. On a matching route the gateway reads the held body and gives
 policy each declared field's value, or the reason it can't read the body. A body over the table's
-`max_bytes`, including one that would otherwise stream, reaches policy as a refusal rather than
-streaming unread. The gateway refuses nothing on that reason itself: the policy authority turns it
-into a recorded denial, so log-only mode records the denial and lets the request through, as it does
-for any other recorded denial.
+`max_bytes` reaches policy as too large. So does a `Content-Length` body over the 16 MiB hold limit on
+a matching route that the gateway would otherwise stream: enforcing mode refuses it, and log-only
+mode forwards it unread, streamed as above. A route that a credential, a backend, or an MCP server
+also covers never streams, so the gateway refuses such a body before policy in either mode. The gateway refuses nothing on a reason itself: the
+policy authority turns it into a recorded denial, so log-only mode records the denial and lets the
+request through, as it does for any other recorded denial. A chunked body over the hold limit is
+refused before policy, as on any route.
 
 For an HTTP MCP `tools/call`, the gateway asks the server for an uncompressed reply, and copies the
 reply as it streams, after redaction, so policy history sees the bytes the workload saw. It hands the copy to the request's reply observer

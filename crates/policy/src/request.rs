@@ -335,8 +335,12 @@ pub(crate) enum ActionRequest<'a> {
     Grammar(&'a crate::grammar::GrammarRequest),
     /// An `http:request` to a declared body route, with what its body carries.
     #[cfg_attr(
-        not(feature = "egress-adapter"),
+        not(any(test, feature = "egress-adapter")),
         expect(dead_code, reason = "only the egress adapter carries a request body")
+    )]
+    #[cfg_attr(
+        all(test, not(feature = "egress-adapter")),
+        allow(dead_code, reason = "only the egress adapter builds one")
     )]
     HttpBody(&'a Request<'a>, &'a crate::http_body::HttpBodyInput),
 }

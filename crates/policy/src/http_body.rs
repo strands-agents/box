@@ -171,8 +171,15 @@ pub(crate) fn spliced_base<'a>(
 
 /// One declared field's value, as a request carries it to the engine.
 #[cfg_attr(
-    not(feature = "egress-adapter"),
+    not(any(test, feature = "egress-adapter")),
     expect(dead_code, reason = "only the egress adapter carries a request body")
+)]
+#[cfg_attr(
+    all(test, not(feature = "egress-adapter")),
+    allow(
+        dead_code,
+        reason = "a unit test builds only some of these without the egress adapter"
+    )
 )]
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum HttpBodyValue {
@@ -184,8 +191,15 @@ pub(crate) enum HttpBodyValue {
 
 /// What one `http:request` to a declared route carries about its body.
 #[cfg_attr(
-    not(feature = "egress-adapter"),
+    not(any(test, feature = "egress-adapter")),
     expect(dead_code, reason = "only the egress adapter carries a request body")
+)]
+#[cfg_attr(
+    all(test, not(feature = "egress-adapter")),
+    allow(
+        dead_code,
+        reason = "a unit test builds only some of these without the egress adapter"
+    )
 )]
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum HttpBodyInput {

@@ -429,6 +429,12 @@ when {
   fields whose values may stay there.
 - The gateway reads bodies only on the routes the table names. A request to another path carries no
   `body`, so this rule doesn't permit it.
+- Write the condition as a `permit` that requires the field, as this one does. A `forbid` on a bad
+  value is bypassed by a body that leaves the field out, by a method the table doesn't list, such as
+  a `GET` with a body, or by a path the table doesn't match. List every method that carries a body,
+  and add the backstop that
+  [a `forbid` on a body field can be bypassed](config.md#a-forbid-on-a-body-field-can-be-bypassed)
+  shows. The gateway compares values exactly, so `"Engineering"` doesn't match `"engineering"`.
 
 ### Bind a credential to one host and one method
 

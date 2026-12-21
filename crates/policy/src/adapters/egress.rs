@@ -220,6 +220,8 @@ impl EgressEffectInterceptor for EgressPolicyInterceptor {
         &self,
         effect: &EgressEffectAttempt<'_>,
     ) -> io::Result<Box<dyn EgressEffectPermit>> {
+        // The declared fields an admitted `http:request` carried, for its outcome to carry.
+        let mut http_body = None;
         let decision = match effect {
             // Name resolution records a request, and a response only when the lookup fails; each
             // address has its own connect attempt.
@@ -280,15 +282,26 @@ impl EgressEffectInterceptor for EgressPolicyInterceptor {
                 // declared body rides the same `http:request`; a refused one is the authority's
                 // recorded denial, never one this adapter makes.
                 let body = body.map(body_input);
+                http_body = body
+                    .clone()
+                    .filter(|body| matches!(body, HttpBodyInput::Fields(_)));
                 match &body {
                     None => authorize(&self.policy, &self.governed, &self.principal, &request),
                     Some(body) => self
                         .policy
                         .admit_with_body(&self.governed, &self.principal, &request, body)
                         .map_err(|decision| match body {
-                            HttpBodyInput::Refused(refusal) => {
+                            // The refusal's own denial already says why; an authored `forbid` does not.
+                            HttpBodyInput::Refused(refusal)
+                                if !matches!(
+                                    &decision,
+                                    crate::Decision::Deny { rule, .. }
+                                        if rule.as_str() == crate::RuleId::HTTP_BODY_REFUSED
+                                ) =>
+                            {
                                 format!("{decision} The request body was refused: {refusal}.")
                             }
+                            HttpBodyInput::Refused(_) => decision.to_string(),
                             HttpBodyInput::Fields(_) => decision.to_string(),
                         }),
                 }
@@ -317,6 +330,7 @@ impl EgressEffectInterceptor for EgressPolicyInterceptor {
                     mcp_request_id,
                     tool_response,
                     tool_leg: None,
+                    http_body,
                 }) as Box<dyn EgressEffectPermit>
             })
             .map_err(permission_denied)
@@ -546,6 +560,8 @@ struct LocalPolicyEffectPermit {
     tool_response: Option<PendingToolResponse>,
     /// The tool's leg, shared with the reply observer that took `tool_response`.
     tool_leg: Option<Arc<Mutex<ToolLeg>>>,
+    /// The declared fields the admitted `http:request` carried, which its outcome carries too.
+    http_body: Option<HttpBodyInput>,
 }
 
 /// What the request's outcome did with the coarse `mcp:call::response`.
@@ -857,21 +873,31 @@ impl LocalPolicyEffectPermit {
                 },
                 Some(delivery),
             ) => {
-                let http = self.policy.record(
-                    &self.governed,
-                    &self.principal,
-                    request_id,
-                    &Outcome::Http {
-                        host,
-                        port: *port,
-                        method,
-                        path,
-                        delivery,
-                        status: reply_status_of(outcome),
-                        intercepted: *intercepted,
-                        websocket: *websocket,
-                    },
-                );
+                let http_outcome = Outcome::Http {
+                    host,
+                    port: *port,
+                    method,
+                    path,
+                    delivery,
+                    status: reply_status_of(outcome),
+                    intercepted: *intercepted,
+                    websocket: *websocket,
+                };
+                let http = match &self.http_body {
+                    Some(body) => self.policy.record_with_body(
+                        &self.governed,
+                        &self.principal,
+                        request_id,
+                        &http_outcome,
+                        body,
+                    ),
+                    None => self.policy.record(
+                        &self.governed,
+                        &self.principal,
+                        request_id,
+                        &http_outcome,
+                    ),
+                };
                 // Record the `mcp:call::response` leg for a remote (http) MCP call, so temporal caps
                 // over `mcp:call::response` fire for http-transport servers too — the gateway twin of
                 // the stdio broker's `forward_server_frame` recording. Record for every

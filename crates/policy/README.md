@@ -246,7 +246,9 @@ above.
 `RuleId::as_str` returns the determining rule identifier. Default denials use
 `RuleId::DEFAULT_DENY`. A recorded `http:request` whose declared body the gateway could not read is
 denied `Forbidden` with `RuleId::HTTP_BODY_REFUSED` when the rules permit it or match nothing; an
-authored `forbid` keeps its own rule. Log-only mode flips that denial like any other recorded one.
+authored `forbid` keeps its own rule. The denial's one `PolicyAttribution` carries the refusal as
+its `description`, which names no body content. An admitted request's declared body is also carried
+on its `::response` or `::error`. Log-only mode flips that denial like any other recorded one.
 A rule that reads or guards a body field the declarations don't name is refused at load.
 
 `context.input.ip4` and `context.input.ip6` are the pinned address after resolution, each as a

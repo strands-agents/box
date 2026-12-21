@@ -671,6 +671,20 @@ impl PolicyEngine {
         decision
     }
 
+    /// Record one completed effect with the declared body its `http:request` carried.
+    #[cfg(feature = "egress-adapter")]
+    pub(crate) fn record_with_body(
+        &self,
+        governed: &GovernedBox,
+        principal: &Principal,
+        request_id: &RequestId,
+        outcome: &Outcome<'_>,
+        body: &crate::http_body::HttpBodyInput,
+    ) -> Result<(), PolicyError> {
+        self.authority
+            .record_with_body(governed, principal, request_id, outcome, body)
+    }
+
     /// Record one completed effect with its confirmed request identifier from this opened authority.
     pub fn record(
         &self,

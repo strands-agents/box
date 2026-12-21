@@ -817,9 +817,28 @@ impl DogwoodEngine {
         request_id: &RequestId,
         outcome: &Outcome<'_>,
     ) -> Result<(), PolicyError> {
+        self.observe_outcome_with_body(governed, principal, request_id, outcome, None)
+    }
+
+    /// Submit one completed effect as history, with the declared `body` its `http:request`
+    /// carried, so its `::response` or `::error` carries the same `input.body`.
+    pub(crate) fn observe_outcome_with_body(
+        &self,
+        governed: &GovernedBox,
+        principal: &Principal,
+        request_id: &RequestId,
+        outcome: &Outcome<'_>,
+        body: Option<&crate::http_body::HttpBodyInput>,
+    ) -> Result<(), PolicyError> {
         self.verify_request_id(request_id)?;
+        let body = match outcome {
+            Outcome::Http { .. } => body
+                .and_then(body_fields)
+                .map(crate::http_body::HttpBodyInput::history_record),
+            _ => None,
+        };
         self.record_outcome(with_request_id(
-            outcome_event(governed, principal, outcome),
+            outcome_event(governed, principal, outcome, body),
             request_id,
         ))
     }
@@ -2583,10 +2602,13 @@ fn outcome_event(
     governed: &GovernedBox,
     principal: &Principal,
     outcome: &Outcome<'_>,
+    body: Option<Value>,
 ) -> EventBuilder {
     let action = outcome_action_id(outcome);
     let builder = Event::builder_for(FIXED_ACTION_NAMESPACE, action, outcome_kind(outcome));
-    let builder = with_fields(builder, governed, principal, outcome_fields(outcome));
+    let mut fields = outcome_fields(outcome);
+    fields.extend(body.map(|body| (attr::BODY, body)));
+    let builder = with_fields(builder, governed, principal, fields);
     with_output_fields(builder, output_fields(outcome))
 }
 

@@ -77,8 +77,9 @@ no upfront body length.
 `HttpRequest::body` is `None` unless an `HttpBodyRoute` in `MitmConfig::http_body_routes` matches the
 request's host, port, path, and method, and the request is not a WebSocket handshake. On a match it
 is `HttpBody::Fields`, the declared fields the JSON object body holds, or `HttpBody::Refused` with
-why the body can't be read: too large or streamed, a `Content-Encoding` other than `identity`, not a
-JSON object, a duplicate key, two keys in one object that differ only in case, or a field of the
+why the body can't be read: too large or streamed, a `Content-Encoding` other than `identity`, a
+`Content-Type` that isn't UTF-8 `application/json` or `+json`, not a JSON object, a duplicate key, a
+key that case-folds onto a declared field's key in an object on that field's path, or a field of the
 wrong type. The first matching route reads the
 body; Box refuses overlapping routes before it starts the gateway. A refusal names no body content,
 and `HttpBodyField`'s `Debug` omits its value. The gateway refuses nothing itself on a refused body:

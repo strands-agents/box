@@ -80,6 +80,18 @@ fn route(host: &str, port: u16) -> HttpBodyRoute {
     .unwrap()
 }
 
+/// `headers` with `Content-Type: application/json` unless they name a Content-Type.
+fn with_json<'a>(headers: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
+    let mut headers = headers.to_vec();
+    if !headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+    {
+        headers.push(("Content-Type", "application/json"));
+    }
+    headers
+}
+
 /// One request a test sends: its method, path, headers, and body.
 type Sent<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)], &'a [u8]);
 
@@ -103,7 +115,7 @@ fn through_gateway(requests: &[Sent<'_>], max_read: Option<usize>) -> Vec<Seen> 
             .unwrap();
     for (method, path, headers, body) in requests {
         let mut client = WorkloadClient::connect(handle.port().unwrap(), host, upstream.port());
-        client.send_request(method, path, headers, body);
+        client.send_request(method, path, &with_json(headers), body);
         assert_eq!(client.read_status(), 200, "{method} {path}");
     }
     recorder.seen.lock().unwrap().clone()
@@ -198,7 +210,12 @@ fn a_websocket_handshake_on_a_matching_route_carries_no_body() {
             .unwrap();
 
     let mut client = WorkloadClient::connect(handle.port().unwrap(), host, upstream.port());
-    client.send_request("GET", "/v1/search", &[], br#"{"filter":{"space":"X"}}"#);
+    client.send_request(
+        "GET",
+        "/v1/search",
+        &with_json(&[]),
+        br#"{"filter":{"space":"X"}}"#,
+    );
     assert_eq!(client.read_status(), 200);
 
     let mut client = WorkloadClient::connect(handle.port().unwrap(), host, upstream.port());

@@ -166,6 +166,18 @@ fn tls_config(host: &str, upstream: &TlsUpstream) -> MitmConfig {
     }
 }
 
+/// `headers` with `Content-Type: application/json` unless they name a Content-Type.
+fn with_json<'a>(headers: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
+    let mut headers = headers.to_vec();
+    if !headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+    {
+        headers.push(("Content-Type", "application/json"));
+    }
+    headers
+}
+
 /// One request's headers.
 type Headers<'a> = &'a [(&'a str, &'a str)];
 
@@ -184,7 +196,7 @@ fn send_tls(
         .map(|(headers, body)| {
             let mut client =
                 WorkloadClient::connect(gateway.handle.port().unwrap(), host, upstream.port());
-            client.send_request("POST", "/v1/search", headers, body);
+            client.send_request("POST", "/v1/search", &with_json(headers), body);
             let response = client.read_response();
             let status = response[9..12].parse().unwrap();
             (status, response)
@@ -250,7 +262,17 @@ fn each_unreadable_body_is_a_recorded_forbid_that_fails_closed_when_enforced() {
         (
             &[],
             br#"{"filter":{"space":"X","Space":"secret-copy"}}"#,
-            "differ only in case",
+            "differs from a declared field's key only in case",
+        ),
+        (
+            &[],
+            "{\"filter\":{\"space\":\"X\",\"\u{17f}pace\":\"secret-copy\"}}".as_bytes(),
+            "differs from a declared field's key only in case",
+        ),
+        (
+            &[("Content-Type", "application/x-www-form-urlencoded")],
+            b"filter=secret-copy",
+            "Content-Type is not application/json",
         ),
         (&[], br#"{"filter":{"space":7}}"#, "`space` is not a string"),
         (
@@ -271,6 +293,11 @@ fn each_unreadable_body_is_a_recorded_forbid_that_fails_closed_when_enforced() {
         assert_eq!(*status, 403, "{response}");
         assert!(response.contains(RuleId::HTTP_BODY_REFUSED), "{response}");
         assert!(response.contains(reason), "{reason}: {response}");
+        assert_eq!(
+            response.matches("The request body was refused").count(),
+            1,
+            "the denial says why once: {response}"
+        );
         assert!(
             !response.contains("secret-copy"),
             "a refusal quotes no body content: {response}"
@@ -326,6 +353,15 @@ fn log_only_mode_records_a_refused_body_as_a_would_deny_and_forwards_it() {
         verdicts[0]
     );
     assert_eq!(
+        verdicts[0]
+            .attribution()
+            .iter()
+            .map(|policy| policy.description.as_deref())
+            .collect::<Vec<_>>(),
+        [Some("The request body was refused: the body is not JSON.")],
+        "the would-deny says why the body was refused"
+    );
+    assert_eq!(
         verdicts[1].would_deny(),
         Some(&DenyReason::NoMatch),
         "{:?}",
@@ -369,7 +405,7 @@ fn plain_status(proxy: u16, host: &str, port: u16, body: &[u8]) -> u16 {
         .write_all(
             format!(
                 "POST http://{host}:{port}/v1/search HTTP/1.1\r\nHost: {host}:{port}\r\n\
-                 Content-Length: {}\r\nConnection: close\r\n\r\n",
+                 Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
             )
             .as_bytes(),
@@ -626,6 +662,13 @@ when { context.input.path == "/v1/search" };"#,
     assert_eq!(responses[0].0, 403, "{}", responses[0].1);
     assert!(responses[0].1.contains("no_search"), "{}", responses[0].1);
     assert!(
+        responses[0]
+            .1
+            .contains("The request body was refused: the body is not JSON."),
+        "an authored forbid's denial still says why the body was refused: {}",
+        responses[0].1
+    );
+    assert!(
         matches!(
             &gateway.verdicts.http()[..],
             [Decision::Deny { reason: DenyReason::Forbidden, rule, .. }]
@@ -633,5 +676,116 @@ when { context.input.path == "/v1/search" };"#,
         ),
         "{:?}",
         gateway.verdicts.http()
+    );
+}
+
+/// A temporal rule on `http:request::response` reads the declared value the request carried.
+#[test]
+fn a_temporal_rule_on_a_response_reads_the_requests_declared_value() {
+    let host = "response.test";
+    let upstream = TlsUpstream::start(host);
+    let rules = r#"
+permit(principal, action == Box::Action::"http:request", resource);
+
+forbid(principal, action == Box::Action::"http:request", resource)
+when temporal {
+    formerly within 3600s (
+        Box::Action::"http:request"::response{ input.body.space: "Z" }
+    )
+};
+"#;
+    let gateway = gateway(rules, false, tls_config(host, &upstream));
+    let statuses: Vec<u16> = send_tls(
+        &gateway,
+        host,
+        &upstream,
+        &[
+            (&[], br#"{"filter":{"space":"Y"}}"#),
+            (&[], br#"{"filter":{"space":"Z"}}"#),
+            (&[], br#"{"filter":{"space":"Y"}}"#),
+        ],
+    )
+    .into_iter()
+    .map(|(status, _)| status)
+    .collect();
+    // The second request's response records `space: "Z"`, so the third is refused.
+    assert_eq!(statuses, [200, 200, 403]);
+}
+
+/// A `Content-Length` body over the gateway's hold limit on a matching route reaches policy as too
+/// large: enforcing mode refuses it, and log-only mode forwards it unread.
+#[test]
+fn a_streamed_body_on_a_matching_route_is_refused_when_enforced_and_forwarded_in_log_only() {
+    let large = vec![b' '; 4096];
+    for (log_only, status, forwarded) in [(false, 403, 0), (true, 200, 1)] {
+        let host = "stream.test";
+        let upstream = TlsUpstream::start(host);
+        let mut config = tls_config(host, &upstream);
+        config.response_limits.max_body_bytes = 2048;
+        let gateway = gateway(
+            r#"permit(principal, action == Box::Action::"http:request", resource);"#,
+            log_only,
+            config,
+        );
+        let responses = send_tls(&gateway, host, &upstream, &[(&[], &large)]);
+        assert_eq!(
+            responses[0].0, status,
+            "log-only {log_only}: {}",
+            responses[0].1
+        );
+        if !log_only {
+            assert!(
+                responses[0].1.contains("larger than 256 bytes"),
+                "{}",
+                responses[0].1
+            );
+        }
+        assert_eq!(upstream.request_count(), forwarded, "log-only {log_only}");
+    }
+}
+
+/// In log-only mode a would-denied request is forwarded, so its `::response` carries its declared
+/// body too, and a temporal rule on that response sees it.
+#[test]
+fn a_log_only_would_deny_records_its_body_on_its_response() {
+    let host = "logonly-response.test";
+    let upstream = TlsUpstream::start(host);
+    let rules = r#"
+permit(principal, action == Box::Action::"http:request", resource)
+when { context.input has body && context.input.body has space && context.input.body.space == "Y" };
+
+forbid(principal, action == Box::Action::"http:request", resource)
+when temporal {
+    formerly within 3600s (
+        Box::Action::"http:request"::response{ input.body.space: "Z" }
+    )
+};
+"#;
+    let gateway = gateway(rules, true, tls_config(host, &upstream));
+    let statuses: Vec<u16> = send_tls(
+        &gateway,
+        host,
+        &upstream,
+        &[
+            (&[], br#"{"filter":{"space":"Z"}}"#),
+            (&[], br#"{"filter":{"space":"Y"}}"#),
+        ],
+    )
+    .into_iter()
+    .map(|(status, _)| status)
+    .collect();
+    assert_eq!(statuses, [200, 200], "log-only forwards both");
+    let verdicts = gateway.verdicts.http();
+    assert_eq!(
+        verdicts[0].would_deny(),
+        Some(&DenyReason::NoMatch),
+        "{:?}",
+        verdicts[0]
+    );
+    assert_eq!(
+        verdicts[1].would_deny(),
+        Some(&DenyReason::Forbidden),
+        "the forwarded request's response recorded `space: \"Z\"`: {:?}",
+        verdicts[1]
     );
 }

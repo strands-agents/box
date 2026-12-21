@@ -99,7 +99,8 @@ pub struct PolicyAttribution {
     pub rule: RuleId,
     /// Authored `@id`, including an empty value when present.
     pub annotation_id: Option<String>,
-    /// Authored `@description`, including an empty value when present.
+    /// Authored `@description`, including an empty value when present, or Box's own reason on the
+    /// synthetic attribution of a `<http-body-refused>` denial.
     pub description: Option<String>,
 }
 
@@ -229,13 +230,20 @@ impl Decision {
         }
     }
 
-    /// The `forbid`-kind denial of a request whose declared body was refused, which log-only mode
-    /// lets through like any other recorded policy denial.
-    pub(crate) fn http_body_refused() -> Self {
+    /// The `forbid`-kind denial of a request whose declared body was refused for `refusal`, which
+    /// log-only mode lets through like any other recorded policy denial. The refusal, which names
+    /// no body content, is the determining policy's description, so the denial text, the decision
+    /// log, and a log-only would-deny each say why.
+    pub(crate) fn http_body_refused(refusal: &str) -> Self {
         Self::Deny {
             reason: DenyReason::Forbidden,
             rule: RuleId::http_body_refused(),
-            attribution: Vec::new(),
+            attribution: vec![PolicyAttribution {
+                token: RuleId::HTTP_BODY_REFUSED.to_string(),
+                rule: RuleId::http_body_refused(),
+                annotation_id: None,
+                description: Some(format!("The request body was refused: {refusal}.")),
+            }],
             resource: String::new(),
         }
     }

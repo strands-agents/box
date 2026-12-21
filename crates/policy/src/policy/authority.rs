@@ -551,12 +551,9 @@ impl Authority {
                     Readiness::Ready => {}
                 }
                 let (decision, request_id) = live.engine.decide(governed, principal, request);
-                let decision = refused_body_denied(request, decision);
-                (
-                    decision
-                        .unenforced_when(self.lets_denials_through(&live), request_id.is_some()),
-                    request_id,
-                )
+                let decision = refused_body_denied(request, decision)
+                    .unenforced_when(self.lets_denials_through(&live), request_id.is_some());
+                (decision, request_id)
             }
             Err(_) => (Decision::internal_fault(), None),
         }
@@ -605,6 +602,24 @@ impl Authority {
             .map_err(|_| PolicyError::Evaluation("policy authority lock poisoned".to_string()))?;
         live.engine
             .observe_outcome(governed, principal, request_id, outcome)
+    }
+
+    /// Records one outcome with the declared body its `http:request` carried.
+    #[cfg(feature = "egress-adapter")]
+    pub(super) fn record_with_body(
+        &self,
+        governed: &GovernedBox,
+        principal: &Principal,
+        request_id: &RequestId,
+        outcome: &Outcome<'_>,
+        body: &crate::http_body::HttpBodyInput,
+    ) -> Result<(), PolicyError> {
+        let live = self
+            .live
+            .lock()
+            .map_err(|_| PolicyError::Evaluation("policy authority lock poisoned".to_string()))?;
+        live.engine
+            .observe_outcome_with_body(governed, principal, request_id, outcome, Some(body))
     }
 
     /// Records the `::response` of one completed action whose `input` is a JSON record.
@@ -838,7 +853,8 @@ impl Authority {
 /// A request whose declared body the gateway refused, denied as a `forbid` when the rules
 /// permitted it or matched nothing; an authored `forbid` and a fault keep their own denial.
 fn refused_body_denied(request: ActionRequest<'_>, decision: Decision) -> Decision {
-    let ActionRequest::HttpBody(_, crate::http_body::HttpBodyInput::Refused(_)) = request else {
+    let ActionRequest::HttpBody(_, crate::http_body::HttpBodyInput::Refused(refusal)) = request
+    else {
         return decision;
     };
     match decision {
@@ -846,7 +862,7 @@ fn refused_body_denied(request: ActionRequest<'_>, decision: Decision) -> Decisi
         | Decision::Deny {
             reason: crate::DenyReason::NoMatch,
             ..
-        } => Decision::http_body_refused(),
+        } => Decision::http_body_refused(refusal),
         other => other,
     }
 }

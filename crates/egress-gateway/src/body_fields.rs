@@ -134,6 +134,9 @@ impl HttpBodyRoute {
         }) {
             return Err(HttpBodyRefusal::Encoded);
         }
+        if !is_json_content_type(headers) {
+            return Err(HttpBodyRefusal::ContentType);
+        }
         let document: Value = serde_json::from_slice(body).map_err(|_| HttpBodyRefusal::NotJson)?;
         if !document.is_object() {
             return Err(HttpBodyRefusal::NotObject);
@@ -141,7 +144,11 @@ impl HttpBodyRoute {
         if crate::mcp::refuse_duplicate_mcp_keys(body).is_err() {
             return Err(HttpBodyRefusal::DuplicateKey);
         }
-        if keys_differ_only_in_case(&document) {
+        if self
+            .fields
+            .iter()
+            .any(|spec| pointer_meets_a_folded_key(&document, &spec.pointer))
+        {
             return Err(HttpBodyRefusal::CaseFoldedKey);
         }
         let mut fields = Vec::with_capacity(self.fields.len());
@@ -229,9 +236,12 @@ pub enum HttpBodyRefusal<'a> {
     NotObject,
     /// One object in the body names a key twice.
     DuplicateKey,
-    /// One object in the body names two keys that differ only in case, which a server that
-    /// matches keys without regard to case can read as one.
+    /// An object a declared pointer walks through names another key that equals the pointer's
+    /// own key once both are case-folded, which a server that matches keys without regard to case
+    /// can read in its place.
     CaseFoldedKey,
+    /// The request's `Content-Type` is missing, is not JSON, or names a charset other than UTF-8.
+    ContentType,
     /// A declared field is present with another type, or is `null`.
     WrongType {
         /// The declared field name.
@@ -256,8 +266,12 @@ impl fmt::Display for HttpBodyRefusal<'_> {
                 "the body names one key twice in an object, so servers can disagree on its value",
             ),
             Self::CaseFoldedKey => formatter.write_str(
-                "the body names two keys in an object that differ only in case, so servers can \
-                 disagree on its value",
+                "the body names a key that differs from a declared field's key only in case, so \
+                 servers can disagree on its value",
+            ),
+            Self::ContentType => formatter.write_str(
+                "the request's Content-Type is not application/json or a +json type in UTF-8, so \
+                 servers can read the body another way",
             ),
             Self::WrongType { field, expected } => {
                 write!(formatter, "body field `{field}` is not {expected}")
@@ -266,17 +280,85 @@ impl fmt::Display for HttpBodyRefusal<'_> {
     }
 }
 
-/// Whether any object in `value` holds two keys that are equal once each is lowercased.
-fn keys_differ_only_in_case(value: &Value) -> bool {
-    match value {
-        Value::Object(object) => {
-            let mut seen = std::collections::BTreeSet::new();
-            object.keys().any(|key| !seen.insert(key.to_lowercase()))
-                || object.values().any(keys_differ_only_in_case)
+/// `key` case-folded: each character upper- then lowercased, twice, so `ſ` folds to `s`, the
+/// Kelvin sign to `k`, and `ß` and `ẞ` to `ss`, as servers that match keys without regard to case
+/// fold them. One pass leaves `ẞ` at `ß`; the second reaches the fixed point.
+fn folded(key: &str) -> String {
+    let once = |text: &str| -> String {
+        text.chars()
+            .flat_map(char::to_uppercase)
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    once(&once(key))
+}
+
+/// Whether an object that `pointer` walks through, the root included, names a key other than the
+/// pointer's own key there that folds to the same string.
+fn pointer_meets_a_folded_key(document: &Value, pointer: &str) -> bool {
+    let mut node = Some(document);
+    for token in pointer.split('/').skip(1) {
+        let token = token.replace("~1", "/").replace("~0", "~");
+        match node {
+            Some(Value::Object(object)) => {
+                let wanted = folded(&token);
+                if object
+                    .keys()
+                    .any(|key| *key != token && folded(key) == wanted)
+                {
+                    return true;
+                }
+                node = object.get(&token);
+            }
+            Some(Value::Array(items)) => {
+                node = token
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|index| items.get(index))
+            }
+            _ => return false,
         }
-        Value::Array(items) => items.iter().any(keys_differ_only_in_case),
-        _ => false,
     }
+    false
+}
+
+/// Whether `headers` carry one `Content-Type` that is `application/json` or a `+json` type, with
+/// no charset or a UTF-8 one.
+fn is_json_content_type(headers: &HeaderMap) -> bool {
+    let mut values = headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .map(|(_, value)| value);
+    let (Some(value), None) = (values.next(), values.next()) else {
+        return false;
+    };
+    let mut parts = value.split(';');
+    let media = parts.next().unwrap_or_default().trim().to_ascii_lowercase();
+    // RFC 9110 `token` characters only, so a `,` or a second `/` can't smuggle another media type
+    // past this check to a server that splits the value differently.
+    let token = |text: &str| {
+        !text.is_empty()
+            && text
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
+    };
+    let json = match media.split_once('/') {
+        Some((kind, subtype)) => {
+            token(kind)
+                && token(subtype)
+                && (media == "application/json"
+                    || subtype
+                        .strip_suffix("+json")
+                        .is_some_and(|prefix| !prefix.is_empty()))
+        }
+        None => false,
+    };
+    json && parts.all(|parameter| match parameter.split_once('=') {
+        Some((name, value)) if name.trim().eq_ignore_ascii_case("charset") => {
+            value.trim().trim_matches('"').eq_ignore_ascii_case("utf-8")
+        }
+        _ => true,
+    })
 }
 
 /// What an `HttpRequest` attempt to a declared route carries about its body.
@@ -330,9 +412,13 @@ mod tests {
         assert!(new(&["*.*.example.com"], &["POST"], 1).is_err());
     }
 
+    fn json() -> HeaderMap {
+        HeaderMap::from_pairs([("Content-Type".to_string(), "application/json".to_string())])
+    }
+
     fn read(route: &HttpBodyRoute, body: &str) -> Result<Vec<HttpBodyField>, String> {
         route
-            .read(&HeaderMap::new(), body.as_bytes(), false)
+            .read(&json(), body.as_bytes(), false)
             .map_err(|refusal| refusal.to_string())
     }
 
@@ -416,9 +502,8 @@ mod tests {
                 "the body names one key twice in an object, so servers can disagree on its value",
             ),
             (
-                r#"{"v":"a","n":[{"k":1,"K":"secret"}]}"#,
-                "the body names two keys in an object that differ only in case, so servers can \
-                 disagree on its value",
+                r#"{"v":"a","\u0076":"secret"}"#,
+                "the body names one key twice in an object, so servers can disagree on its value",
             ),
             (
                 r#"{"v":"01234567890123456789012345678901234567890123456789012345678901234567890123456789"}"#,
@@ -443,8 +528,10 @@ mod tests {
             ("identity", false),
             ("Identity", false),
         ] {
-            let headers =
-                HeaderMap::from_pairs([("Content-Encoding".to_string(), value.to_string())]);
+            let headers = HeaderMap::from_pairs([
+                ("Content-Type".to_string(), "application/json".to_string()),
+                ("Content-Encoding".to_string(), value.to_string()),
+            ]);
             assert_eq!(
                 route.read(&headers, br#"{"v":"a"}"#, false).is_err(),
                 refused,
@@ -462,5 +549,112 @@ mod tests {
         let printed = format!("{:?}", HttpBody::Fields(std::slice::from_ref(&field)));
         assert!(printed.contains("space"), "{printed}");
         assert!(!printed.contains("secret-space"), "{printed}");
+    }
+
+    #[test]
+    fn a_key_that_folds_onto_a_declared_key_on_its_path_is_refused_and_one_elsewhere_is_read() {
+        const FOLDED: &str = "the body names a key that differs from a declared field's key only \
+                              in case, so servers can disagree on its value";
+        let nested = route(&[("space", "/filter/space", HttpBodyKind::String)]);
+        for body in [
+            // `ſ` (U+017F) folds to `s`, as Go's encoding/json folds it.
+            r#"{"filter":{"space":"eng","ſpace":"fin"}}"#,
+            r#"{"filter":{"Space":"fin"}}"#,
+            // The root and each object on the path are judged.
+            r#"{"filter":{"space":"eng"},"Filter":{"space":"fin"}}"#,
+        ] {
+            assert_eq!(read(&nested, body).expect_err(body), FOLDED, "{body}");
+        }
+        // The Kelvin sign (U+212A) folds to `k`, and `ß` to `ss`.
+        let kelvin = route(&[("kind", "/kind", HttpBodyKind::String)]);
+        assert_eq!(
+            read(&kelvin, "{\"kind\":\"a\",\"\u{212a}ind\":\"b\"}").unwrap_err(),
+            FOLDED
+        );
+        let sharp = route(&[("street", "/straße", HttpBodyKind::String)]);
+        assert_eq!(
+            read(&sharp, r#"{"straße":"a","STRASSE":"b"}"#).unwrap_err(),
+            FOLDED
+        );
+        // `ẞ` (U+1E9E) lowercases to `ß`, which one pass of the fold leaves unfolded.
+        assert_eq!(
+            read(&sharp, r#"{"straße":"a","straẞe":"b"}"#).unwrap_err(),
+            FOLDED
+        );
+        // A pointer's `~1` and `~0` are unescaped before its key is compared, so a sibling of an
+        // escaped key is judged against the key the pointer reads.
+        let escaped = route(&[("ab", "/a~1b", HttpBodyKind::String)]);
+        assert_eq!(
+            read(&escaped, r#"{"a/b":"x","A/B":"y"}"#).unwrap_err(),
+            FOLDED
+        );
+        // A fold-equal pair off every declared path is free-form payload, and is read.
+        assert_eq!(
+            read(&nested, r#"{"filter":{"space":"eng"},"n":{"ID":1,"id":2}}"#)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_pointer_reads_a_key_through_its_tilde_escapes() {
+        let route = route(&[
+            ("slash", "/a~1b", HttpBodyKind::String),
+            ("tilde", "/c~0d", HttpBodyKind::String),
+        ]);
+        let fields = read(&route, r#"{"a/b":"x","c~d":"y"}"#).unwrap();
+        let values: Vec<_> = fields
+            .iter()
+            .map(|field| (field.name.as_str(), field.value.clone()))
+            .collect();
+        assert!(
+            values
+                == [
+                    ("slash", HttpBodyValue::String("x".to_string())),
+                    ("tilde", HttpBodyValue::String("y".to_string())),
+                ],
+            "each escaped pointer reads its own key"
+        );
+    }
+
+    #[test]
+    fn a_body_whose_content_type_is_not_utf8_json_is_refused() {
+        let route = route(&[("v", "/v", HttpBodyKind::String)]);
+        let typed = |values: &[&str]| {
+            HeaderMap::from_pairs(
+                values
+                    .iter()
+                    .map(|value| ("Content-Type".to_string(), (*value).to_string())),
+            )
+        };
+        for (values, refused) in [
+            (&[][..], true),
+            (&["application/x-www-form-urlencoded"][..], true),
+            (&["text/plain"][..], true),
+            (&["application/json; charset=latin1"][..], true),
+            (&["application/jsonx"][..], true),
+            (&["application/+json"][..], true),
+            (&["application/json", "application/json"][..], true),
+            (&["application/x-www-form-urlencoded,a/b+json"][..], true),
+            (&["multipart/form-data,x/y+json"][..], true),
+            (&["application/x-www-form-urlencoded/x+json"][..], true),
+            (&["/x+json"][..], true),
+            (&["application/vnd api+json"][..], true),
+            (&["application/json"][..], false),
+            (&["Application/JSON; charset=\"UTF-8\""][..], false),
+            (&["application/vnd.api+json; version=2"][..], false),
+        ] {
+            let result = route.read(&typed(values), br#"{"v":"a"}"#, false);
+            assert_eq!(
+                result.is_err(),
+                refused,
+                "{values:?}: {:?}",
+                result.as_ref().err().map(ToString::to_string)
+            );
+            if refused {
+                assert_eq!(result.unwrap_err(), HttpBodyRefusal::ContentType);
+            }
+        }
     }
 }

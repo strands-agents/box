@@ -138,7 +138,8 @@ three kinds of event:
 
 An `http:request::request` also carries `input.body`, the declared JSON body fields of an
 [`[http-body.<label>]`](../user/config.md#http-bodylabel) route, so their values stay in durable
-history. Its `::response` and `::error` carry no body.
+history. The egress permit of an admitted request holds its declared values and records them on its
+`::response` or `::error` too, so a denied request, which has no permit, leaves nothing behind.
 
 An MCP call records only `::response`, both as `mcp:call` and, for a `tools/call` a per-tool action
 decided, as that tool's action with the request's `input`, after

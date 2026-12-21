@@ -465,9 +465,14 @@ methods, and that it sees in plaintext: an intercepted HTTPS request or a plain 
 reads no WebSocket handshake, which [`websocket:connect`](policy/actions.md#websocketconnect)
 decides without a body, and no connection whose HTTP the gateway does not see.
 
-The gateway holds a matching body whole before policy decides it, so a large upload on a matching
-route is never streamed. Each declared field the body carries reaches policy with its value. A field
-whose pointer finds nothing is left out of `context.input.body`, so a `has` test of it is false.
+The gateway holds a matching body whole, up to 16 MiB, before policy decides it. A `Content-Length`
+body over that hold limit on a matching route reaches policy as too large: enforcing mode refuses
+it, and log-only mode forwards it unread. When a credential, a backend, or an MCP server also covers
+the destination, the gateway must read the body itself, so it refuses that body with a `400` before
+policy in either mode, as on any such route. A chunked body over the hold limit is refused the same
+way. Each declared field the body carries reaches policy with
+its value, compared exactly as the body spells it. A field whose pointer finds nothing is left out
+of `context.input.body`, so a `has` test of it is false.
 
 A body that the gateway can't read is a policy denial, not a parse error. The request is recorded,
 and the verdict names the rule `<http-body-refused>`, unless one of your `forbid` rules matched
@@ -475,16 +480,45 @@ the request, which the verdict then names. The workload gets a `403` whose messa
 the reason. These bodies are refused:
 
 - a `Content-Encoding` other than `identity`
+- a missing `Content-Type`, or one that is not `application/json` or a `+json` type such as
+  `application/vnd.api+json`, or that names a `charset` other than `utf-8`. A form-encoded body
+  could otherwise read one way to the gateway and another way to the server.
 - a body larger than `max_bytes`
 - a body that is not JSON, or JSON that is not an object
-- an object that names one key twice, or two keys that differ only in case, such as `space` and
-  `Space`, because some servers read those as one key
+- an object that names one key twice, even when an escape such as `\u0073` spells it
+- an object on a declared field's path that names another key equal to that field's key once both
+  are case-folded, such as `Space` or `ſpace` beside `space`, because some servers match keys
+  without regard to case. Such pairs elsewhere in the body are read.
 - a declared field of another type than its `type`, or `null`. A `long` is an integer that fits
   a signed 64-bit number, so `1.5` and `9223372036854775808` are refused. A `string_set` is an array
   whose every element is a string.
 
 In [log-only mode](policy.md#log-only-mode) each refusal is recorded as the denial it would have
-been, and the request goes ahead, like any other policy denial.
+been, and the request goes ahead, like any other policy denial. The recorded decision's
+description names the reason, such as `The request body was refused: the body is not JSON.`
+
+### A `forbid` on a body field can be bypassed
+
+A rule keyed on a body field sees only the requests the gateway reads, and only the fields they
+carry. A workload can avoid a `forbid` on a field in three ways: it can leave the field out, send
+the body with a method the table doesn't list, such as a `GET` with a body, or send it to a path
+the table's destinations don't match. So:
+
+- Write a `permit` that requires the field, as `context.input has body && context.input.body has
+  space && …` does, rather than a `forbid` that refuses a bad value.
+- List every method that carries a body to that endpoint in `methods`.
+- Add a backstop on that host that refuses a body the gateway did not read:
+
+  ```text
+  forbid (principal, action == Box::Action::"http:request", resource)
+  when {
+    context.input.host == "api.example.com" &&
+    context.input.body_bytes > 0 &&
+    !(context.input has body)
+  };
+  ```
+
+The gateway compares a value exactly: `"Engineering"` and `"engineering"` are two values.
 
 ### What is recorded
 
@@ -492,8 +526,8 @@ been, and the request goes ahead, like any other policy denial.
 `http:request::request` event, so a `when temporal` rule can read it, as
 [what a temporal rule observes](policy/actions.md#what-a-temporal-rule-observes) describes. Declare
 only fields whose values may stay in that history. The gateway records no other part of the body,
-and a refusal's reason quotes no body content. The `::response` event of the exchange carries no
-`body`.
+and a refusal's reason quotes no body content. The exchange's `::response` or `::error` event
+carries the same `body` as its `::request`.
 
 ### Refusals
 
