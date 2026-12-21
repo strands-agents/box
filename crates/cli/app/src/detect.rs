@@ -101,10 +101,10 @@ pub(crate) fn parse_sources(
             None => id.clone(),
             Some(_) => string(table, "label", &owner)?,
         };
-        let input = match table.get("input") {
-            None => None,
-            Some(_) => Some(string(table, "input", &owner)?),
-        };
+        let input = table
+            .get("input")
+            .map(|_| string(table, "input", &owner))
+            .transpose()?;
         let pack = match table.get("pack") {
             None => None,
             Some(_) if input.is_none() => return Err(format!("{owner} has `pack` but no `input`")),
@@ -236,18 +236,18 @@ pub(crate) fn parse_detect(
     known(table, "detect", &["source", "equals"])?;
     let at = format!("the `detect` of {owner}");
     let source = string(table, "source", &at)?;
-    if sources
-        .iter()
-        .any(|known| known.id == source && known.pack.is_some())
-    {
-        return Err(format!(
-            "{at} cannot detect a choice from pack-specific source {source:?}"
-        ));
-    }
-    if !sources.iter().any(|known| known.id == source) {
-        return Err(format!(
-            "{at} names the source {source:?}, which the starter does not have"
-        ));
+    match sources.iter().find(|known| known.id == source) {
+        None => {
+            return Err(format!(
+                "{at} names the source {source:?}, which the starter does not have"
+            ));
+        }
+        Some(known) if known.pack.is_some() => {
+            return Err(format!(
+                "{at} cannot detect a choice from pack-specific source {source:?}"
+            ));
+        }
+        Some(_) => {}
     }
     let equals = equals(
         table
@@ -259,21 +259,16 @@ pub(crate) fn parse_detect(
 }
 
 fn equals(value: &toml::Value, owner: &str) -> Result<Vec<String>, String> {
-    let items = match value {
-        toml::Value::String(text) => vec![text.clone()],
+    let items: Option<Vec<String>> = match value {
+        toml::Value::String(text) => Some(vec![text.clone()]),
         toml::Value::Array(items) => items
             .iter()
             .map(|item| item.as_str().map(str::to_string))
-            .collect::<Option<Vec<_>>>()
-            .ok_or_else(|| {
-                format!("the `equals` of {owner} is not a string or a list of strings")
-            })?,
-        _ => {
-            return Err(format!(
-                "the `equals` of {owner} is not a string or a list of strings"
-            ));
-        }
+            .collect(),
+        _ => None,
     };
+    let items = items
+        .ok_or_else(|| format!("the `equals` of {owner} is not a string or a list of strings"))?;
     if items.is_empty() {
         return Err(format!("the `equals` of {owner} is empty"));
     }
@@ -336,12 +331,11 @@ pub(crate) fn refusals(
     box_home: &Path,
     workspace: &Path,
 ) -> Refusals {
-    let mut table = toml::Value::Table(table.clone());
-    fill(&mut table, home, workspace);
-    unwrap_entries(&mut table);
-    let toml::Value::Table(table) = table else {
-        unreachable!("a table stays a table");
-    };
+    let mut table = table.clone();
+    for (_, item) in table.iter_mut() {
+        fill(item, home, workspace);
+        unwrap_entries(item);
+    }
     let holds_home = crate::host::within(
         &crate::host::resolved(home),
         &crate::host::resolved(workspace),
@@ -358,7 +352,7 @@ pub(crate) fn refusals(
         .map(|grant| (grant, "a write grant".to_string()));
     Refusals {
         home: home.to_path_buf(),
-        roots: fixed.into_iter().chain(grants).collect(),
+        roots: fixed.chain(grants).collect(),
         shipped: None,
         protected: Vec::new(),
     }
@@ -395,13 +389,12 @@ fn fill(value: &mut toml::Value, home: &Path, workspace: &Path) {
                     .map(|piece| match piece {
                         crate::lang::Piece::Text(text) => text,
                         crate::lang::Piece::Name(name) => {
-                            let filled = match name.split_once('.') {
-                                _ if name == "home" => Some(home.display().to_string()),
-                                _ if name == "workspace" => Some(workspace.display().to_string()),
-                                Some(("workspace", rest)) => {
+                            let filled = match name.as_str() {
+                                "home" => Some(home.display().to_string()),
+                                "workspace" => Some(workspace.display().to_string()),
+                                _ => name.strip_prefix("workspace.").and_then(|rest| {
                                     crate::lang::workspace_value(workspace, rest).ok()
-                                }
-                                _ => None,
+                                }),
                             };
                             filled.unwrap_or_else(|| format!("${{{{ {name} }}}}"))
                         }
@@ -485,24 +478,20 @@ pub(crate) fn read(source: &Source, host: &Host, refusals: &Refusals) -> Reading
                 else {
                     continue;
                 };
-                match found {
-                    Value::String(text) if text.is_empty() => {}
-                    Value::String(text) => {
-                        reading.value = Some((text.clone(), place_name));
-                        return reading;
+                let value = match found {
+                    Value::String(text) if text.is_empty() => continue,
+                    Value::String(text) => text.clone(),
+                    Value::Bool(flag) => flag.to_string(),
+                    Value::Number(number) => number.to_string(),
+                    _ => {
+                        reading.skipped.push(format!(
+                            "{place_name} is not a string, a number, or true or false"
+                        ));
+                        continue;
                     }
-                    Value::Bool(flag) => {
-                        reading.value = Some((flag.to_string(), place_name));
-                        return reading;
-                    }
-                    Value::Number(number) => {
-                        reading.value = Some((number.to_string(), place_name));
-                        return reading;
-                    }
-                    _ => reading.skipped.push(format!(
-                        "{place_name} is not a string, a number, or true or false"
-                    )),
-                }
+                };
+                reading.value = Some((value, place_name));
+                return reading;
             }
         }
     }

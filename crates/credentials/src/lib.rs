@@ -20,7 +20,7 @@ mod rotating;
 mod sources;
 mod vault;
 
-pub use attach::{Attachment, Inbound, Outbound, Redactions};
+pub use attach::{Attachment, Inbound, Outbound, Redactions, decode_query_key};
 pub use backend::Backend;
 pub use config::VaultConfig;
 pub use error::{CredentialError, Result};

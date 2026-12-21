@@ -250,6 +250,9 @@ pub const DECLARATION_KEYS: &[&str] = &[
 /// The words of a search refusal that list the candidates the search passed over.
 pub const PASSED_OVER: &str = "; passed over ";
 
+/// The words of a refusal of a filesystem entry with `missing` whose path is not on this host.
+pub const NOT_THERE: &str = ", which is not there. ";
+
 /// Where a `program` input finds its program: the file name, and the folders it lies in.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Search {
@@ -971,9 +974,19 @@ fn check_pack_additions(table: &toml::Table) -> Result<(), Refusal> {
 /// The longest Shell timeout a profile sets, one year in seconds.
 const LONGEST_SHELL_TIMEOUT: i64 = 365 * 24 * 60 * 60;
 
+/// The workload caps a profile's `[limits.workload]` sets, by the profile's key, with the Box Core
+/// key each one becomes.
+pub(crate) const WORKLOAD_LIMITS: [(&str, strands_box::ResourceLimit); 4] = [
+    ("processes", strands_box::ResourceLimit::Processes),
+    ("memory", strands_box::ResourceLimit::Memory),
+    ("memory-soft", strands_box::ResourceLimit::MemorySoft),
+    ("cpu", strands_box::ResourceLimit::Cpu),
+];
+
 /// Refuse a `[limits]` table that holds a key other than `shell.timeout`, set to whole seconds from
 /// one second to one year or to `false`, `shell.max_input` and `shell.max_output`, set to a number
-/// of bytes or to `0` for no limit, or `shell.max_stdin`, set to a positive number of bytes.
+/// of bytes or to `0` for no limit, `shell.max_stdin`, set to a positive number of bytes, or a
+/// `workload` cap that Box Core's own check refuses.
 fn check_limits(table: &toml::Table) -> Result<(), Refusal> {
     let Some(limits) = table.get(LIMITS) else {
         return Ok(());
@@ -982,16 +995,18 @@ fn check_limits(table: &toml::Table) -> Result<(), Refusal> {
         Refusal::at(
             format!(
                 "`[{LIMITS}]` holds only `shell.timeout`, `shell.max_input`, `shell.max_stdin`, \
-                 and `shell.max_output`"
+                 `shell.max_output`, `workload.processes`, `workload.memory`, \
+                 `workload.memory-soft`, and `workload.cpu`"
             ),
             at,
         )
     };
-    let shell = match limits {
-        toml::Value::Table(limits) => limits.get("shell"),
+    let (shell, workload) = match limits {
+        toml::Value::Table(limits) => (limits.get("shell"), limits.get("workload")),
         _ => return Err(shape(&[LIMITS])),
     };
-    refuse_unknown_keys(table, &[LIMITS], &["shell"])?;
+    refuse_unknown_keys(table, &[LIMITS], &["shell", "workload"])?;
+    check_workload_limits(table, workload, &shape)?;
     match shell {
         None | Some(toml::Value::Table(_)) => {}
         Some(_) => return Err(shape(&[LIMITS, "shell"])),
@@ -1042,6 +1057,60 @@ fn check_limits(table: &toml::Table) -> Result<(), Refusal> {
                  it cannot be turned off"
             ),
             &[LIMITS, "shell", "max_stdin"],
+        )),
+    }
+}
+
+/// Refuse a `[limits.workload]` that holds a key other than the four caps, or a value that Box Core's
+/// own check refuses, named by the profile's key.
+fn check_workload_limits(
+    table: &toml::Table,
+    workload: Option<&toml::Value>,
+    shape: &dyn Fn(&[&str]) -> Refusal,
+) -> Result<(), Refusal> {
+    let workload = match workload {
+        None => return Ok(()),
+        Some(toml::Value::Table(workload)) => workload,
+        Some(_) => return Err(shape(&[LIMITS, "workload"])),
+    };
+    refuse_unknown_keys(
+        table,
+        &[LIMITS, "workload"],
+        &WORKLOAD_LIMITS.map(|(key, _)| key),
+    )?;
+    let values: Vec<(strands_box::ResourceLimit, String)> = WORKLOAD_LIMITS
+        .iter()
+        .filter_map(|(key, limit)| workload.get(*key).map(|value| (*limit, value.to_string())))
+        .collect();
+    let values: Vec<_> = values
+        .iter()
+        .map(|(limit, value)| (*limit, value.as_str()))
+        .collect();
+    let key_of = |wanted: strands_box::ResourceLimit| {
+        WORKLOAD_LIMITS
+            .iter()
+            .find(|(_, limit)| *limit == wanted)
+            .map_or("", |(key, _)| *key)
+    };
+    match strands_box::check_resource_limits(&values) {
+        Ok(()) => Ok(()),
+        Err(strands_box::ResourceLimitRefusal::Invalid(limit)) => {
+            let key = key_of(limit);
+            Err(Refusal::at(
+                format!("`{LIMITS}.workload.{key}` must be {}", limit.requirement()),
+                &[LIMITS, "workload", key],
+            ))
+        }
+        Err(strands_box::ResourceLimitRefusal::SoftWithoutMemory) => Err(Refusal::at(
+            format!(
+                "`{LIMITS}.workload.memory-soft` is a share of `{LIMITS}.workload.memory`; set \
+                 `workload.memory`, or remove `workload.memory-soft`"
+            ),
+            &[LIMITS, "workload", "memory-soft"],
+        )),
+        Err(refusal) => Err(Refusal::at(
+            format!("Box Core refuses the caps in `{LIMITS}.workload`: {refusal}"),
+            &[LIMITS, "workload"],
         )),
     }
 }
@@ -1994,7 +2063,8 @@ fn check_programs(table: &toml::Table) -> Result<(), String> {
     }
 }
 
-/// Refuse a `when` on the `secret` of an `[egress.<name>]` route.
+/// Refuse a `when` on the `secret`, the credential table, or a `credential.<id>` of an
+/// `[egress.<name>]` route.
 fn check_secrets(table: &toml::Table) -> Result<(), String> {
     let routes = table
         .get("egress")
@@ -2012,6 +2082,23 @@ fn check_secrets(table: &toml::Table) -> Result<(), String> {
                 "`[egress.{name}] secret` takes no `when`, because the route without it opens \
                  its hosts with no credential"
             ));
+        }
+        let table = route.get("credential");
+        if table.is_some_and(|table| table.get("when").is_some()) {
+            return Err(format!(
+                "`[egress.{name}] credential` takes no `when`, because the route without it opens \
+                 its hosts with no credential; a credential's id is not `when` either, which a \
+                 profile reads as a condition"
+            ));
+        }
+        let credentials = table.and_then(toml::Value::as_table).into_iter().flatten();
+        for (id, credential) in credentials {
+            if credential.get("when").is_some() {
+                return Err(format!(
+                    "`[egress.{name}] credential.{id}` takes no `when`, because the route \
+                     without it sends its request with one credential fewer"
+                ));
+            }
         }
     }
     Ok(())
@@ -2124,6 +2211,8 @@ pub struct Declaration {
     descriptions: Vec<String>,
     warnings: Vec<String>,
     defaults: Vec<(String, String)>,
+    /// Each pack's `default = { linux, macos }` table, by OS name, picked by the host's OS.
+    os_defaults: Vec<(String, BTreeMap<String, String>)>,
     froms: Vec<(String, HostSource)>,
     patterns: Vec<String>,
     values: Vec<Vec<String>>,
@@ -2145,11 +2234,24 @@ impl Declaration {
     /// The `default` that applies when no option sets the input: the one default that every pack
     /// that gives one agrees on.
     pub fn default_value(&self) -> Option<&str> {
-        let (_, first) = self.defaults.first()?;
-        self.defaults
+        let defaults = self.defaults_on(std::env::consts::OS);
+        let (_, first) = defaults.first()?;
+        defaults
             .iter()
             .all(|(_, value)| value == first)
-            .then_some(first.as_str())
+            .then_some(*first)
+    }
+
+    /// Each pack's default on `os`: its string, or its `default` table's value for `os`.
+    fn defaults_on(&self, os: &str) -> Vec<(&str, &str)> {
+        let plain = self
+            .defaults
+            .iter()
+            .map(|(pack, value)| (pack.as_str(), value.as_str()));
+        let per_os = self.os_defaults.iter().filter_map(|(pack, values)| {
+            values.get(os).map(|value| (pack.as_str(), value.as_str()))
+        });
+        plain.chain(per_os).collect()
     }
 
     /// Whether a `pattern` or `values` bounds the input.
@@ -2545,8 +2647,12 @@ pub(crate) fn collect_declarations(
     let table = section
         .as_table()
         .ok_or_else(|| format!("`inputs.{}` is not a table", at.join(".")))?;
-    let declares =
-        |key: &str, item: &toml::Value| DECLARATION_KEYS.contains(&key) && !item.is_table();
+    // A `default` table gives one value per OS, so it declares as a string does. A table that
+    // holds a declaration key or another table is instead an input named `default`.
+    let declares = |key: &str, item: &toml::Value| match item.as_table() {
+        None => DECLARATION_KEYS.contains(&key),
+        Some(inner) => key == "default" && is_per_os_default(inner),
+    };
     if table.iter().any(|(key, item)| declares(key, item)) {
         if let Some(key) = table
             .iter()
@@ -2625,13 +2731,18 @@ fn declare(
             "`{owner} type = {kind:?}`; use string, bool, or program"
         ));
     }
+    let mut os_default = None;
     let default = match table.get("default") {
         None => None,
         Some(toml::Value::String(text)) => Some(text.clone()),
         Some(toml::Value::Boolean(flag)) => Some(flag.to_string()),
+        Some(toml::Value::Table(per_os)) => {
+            os_default = Some(per_os_default(per_os, &owner)?);
+            None
+        }
         Some(_) => {
             return Err(format!(
-                "`{owner} default` is not a string or true or false"
+                "`{owner} default` is not a string, true or false, or a `{{ linux, macos }}` table"
             ));
         }
     };
@@ -2677,7 +2788,7 @@ fn declare(
             "`{owner}`: `program` and `search` are only for `type = \"program\"`"
         ));
     }
-    if search.is_some() && default.is_some() {
+    if search.is_some() && (default.is_some() || os_default.is_some()) {
         return Err(format!(
             "`{owner}` holds `program` and `default`; a program input is found by `search` or \
              given by `default`"
@@ -2713,6 +2824,9 @@ fn declare(
         .defaults
         .extend(default.map(|value| (pack.to_string(), value)));
     entry
+        .os_defaults
+        .extend(os_default.map(|values| (pack.to_string(), values)));
+    entry
         .froms
         .extend(from.map(|from| (pack.to_string(), HostSource { from, key })));
     entry.patterns.extend(pattern);
@@ -2721,6 +2835,38 @@ fn declare(
         .searches
         .extend(search.map(|search| (pack.to_string(), search)));
     Ok(())
+}
+
+/// The values of a `default = { linux = "...", macos = "..." }` table by OS, for an input whose
+/// usual place differs by OS, such as a program's data folder. The run picks the host's OS.
+/// Whether a `default` table gives a value per OS rather than declaring an input named `default`:
+/// it holds no declaration key and no table.
+fn is_per_os_default(table: &toml::Table) -> bool {
+    table
+        .iter()
+        .all(|(key, value)| !DECLARATION_KEYS.contains(&key.as_str()) && !value.is_table())
+}
+
+fn per_os_default(per_os: &toml::Table, owner: &str) -> Result<BTreeMap<String, String>, String> {
+    if let Some(key) = per_os
+        .keys()
+        .find(|key| !matches!(key.as_str(), "linux" | "macos"))
+    {
+        return Err(format!(
+            "`{owner} default` holds `{key}`; a default table holds only linux and macos"
+        ));
+    }
+    let mut values = BTreeMap::new();
+    for os in ["linux", "macos"] {
+        let Some(toml::Value::String(text)) = per_os.get(os) else {
+            return Err(format!(
+                "`{owner} default` table needs a string for `{os}`; it holds a value for each of \
+                 linux and macos"
+            ));
+        };
+        values.insert(os.to_string(), text.clone());
+    }
+    Ok(values)
 }
 
 /// The `program` and `search` of an input declaration, with `search` as `PATH` when absent.
@@ -3336,28 +3482,36 @@ fn refuse_route_merge(
             ));
         }
         owners.routes.insert(name.clone(), pack.to_string());
-        let variable = unwrapped(route)
-            .get("secret")
-            .map(unwrapped)
-            .and_then(|secret| secret.get("ref"))
-            .map(unwrapped)
-            .and_then(toml::Value::as_str)
-            .and_then(|reference| reference.strip_prefix("env://"));
-        let Some(variable) = variable else {
-            continue;
-        };
-        match owners.variables.get(variable) {
-            Some((first, route)) if first != pack => {
-                return Err(format!(
-                    "`[egress.{name}]` in {pack} reads env://{variable}, which `[egress.{route}]` \
+        let route_table = unwrapped(route);
+        let credentials = route_table.get("secret").into_iter().chain(
+            route_table
+                .get("credential")
+                .map(unwrapped)
+                .and_then(toml::Value::as_table)
+                .into_iter()
+                .flat_map(toml::Table::values),
+        );
+        let variables = credentials.filter_map(|credential| {
+            unwrapped(credential)
+                .get("ref")
+                .map(unwrapped)
+                .and_then(toml::Value::as_str)
+                .and_then(|reference| reference.strip_prefix("env://"))
+        });
+        for variable in variables {
+            match owners.variables.get(variable) {
+                Some((first, route)) if first != pack => {
+                    return Err(format!(
+                        "`[egress.{name}]` in {pack} reads env://{variable}, which `[egress.{route}]` \
                      in {first} reads, and two packs cannot read one key"
-                ));
-            }
-            Some(_) => {}
-            None => {
-                owners
-                    .variables
-                    .insert(variable.to_string(), (pack.to_string(), name.clone()));
+                    ));
+                }
+                Some(_) => {}
+                None => {
+                    owners
+                        .variables
+                        .insert(variable.to_string(), (pack.to_string(), name.clone()));
+                }
             }
         }
     }
@@ -4132,6 +4286,13 @@ struct Resolver<'a, S> {
     skipped: BTreeMap<PathBuf, (PathBuf, String)>,
     /// Each filesystem entry that the walk kept: its key, its text, and its path as written.
     entries: Vec<(String, String, PathBuf)>,
+    /// The process and list of the filesystem list that the walk is in.
+    list: Option<(String, String)>,
+    /// Each read, write, or exec entry the walk kept: its process, list, key, and path.
+    grants: Vec<(String, String, String, PathBuf)>,
+    /// Each optional `deny` or `deny_write` entry whose `when` holds: its process, list, key, and
+    /// path.
+    optional_denies: Vec<(String, String, String, PathBuf)>,
 }
 
 /// The character that stands for a pack's literal `*` in a path until it is matched.
@@ -4254,6 +4415,9 @@ pub(crate) fn expand(
         agent_root: None,
         skipped: BTreeMap::new(),
         entries: Vec::new(),
+        list: None,
+        grants: Vec::new(),
+        optional_denies: Vec::new(),
     };
     let mut table = resolver.fill(table).map_err(|reason| Unresolved {
         reason,
@@ -4584,6 +4748,9 @@ const HOOK_KEYS: &[&str] = &[
     "disable-key",
 ];
 
+/// The filesystem lists that refuse a path.
+const DENY_LISTS: &[&str] = &["deny", "deny_write"];
+
 /// The filesystem lists Box Core reads.
 const FILESYSTEM_LISTS: &[&str] = &[
     "read",
@@ -4607,9 +4774,58 @@ impl<S: Sources> Resolver<'_, S> {
             unreachable!("a table stays a table");
         };
         self.refuse_under_grants(&table)?;
+        self.refuse_optional_denies_under_grants()?;
         self.refuse_planted_links(&table)?;
         self.refuse_node_agent(&table)?;
         Ok(table)
+    }
+
+    /// Record `path`, kept at `at`, when the list the walk is in reads, writes, or runs.
+    fn record_grant(&mut self, at: &str, path: &Path) {
+        if let Some((process, list)) = &self.list
+            && !DENY_LISTS.contains(&list.as_str())
+        {
+            self.grants.push((
+                process.clone(),
+                list.clone(),
+                at.to_string(),
+                path.to_path_buf(),
+            ));
+        }
+    }
+
+    /// Refuse an optional `deny` or `deny_write` path inside a grant of the same process when it is
+    /// absent, as Box drops it, and on Linux also when it is there, as Box Core there denies only
+    /// the file at the path when the box starts and an optional path can be made again.
+    fn refuse_optional_denies_under_grants(&self) -> Result<(), String> {
+        for (process, list, at, path) in &self.optional_denies {
+            if self.inputs.os != "linux" && std::fs::metadata(path).is_ok() {
+                continue;
+            }
+            let reached = |grant_list: &str| match list.as_str() {
+                "deny_write" => matches!(grant_list, "write" | "write_file"),
+                _ => !matches!(grant_list, "list" | "metadata"),
+            };
+            let real = resolved(path);
+            let covering = self
+                .grants
+                .iter()
+                .find(|(grant_process, grant_list, _, grant)| {
+                    (process.is_empty() || grant_process == process)
+                        && reached(grant_list)
+                        && (path.starts_with(grant) || real.starts_with(resolved(grant)))
+                });
+            if let Some((_, _, grant_at, grant)) = covering {
+                return Err(format!(
+                    "`{at}` = {} is optional, so it can be absent or made again during the run, \
+                     which a deny does not follow, and `{grant_at}` = {} holds it; name a folder \
+                     for `{grant_at}` that does not hold it",
+                    path.display(),
+                    grant.display()
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Refuse a filesystem entry that resolves through a link inside a place a box can write: the
@@ -5838,16 +6054,31 @@ impl<S: Sources> Resolver<'_, S> {
                 }
                 let tool = (resolved && !deny).then(|| at[1].clone());
                 let read_file = at.last().is_some_and(|list| list == "read_file");
+                let process = if at[0] == PROFILE_FILESYSTEM {
+                    String::new()
+                } else {
+                    at[..at.len() - 2].join(".")
+                };
+                self.list = Some((process, at[at.len() - 1].clone()));
                 let mut kept = Vec::new();
                 for (index, item) in items.iter().enumerate() {
                     let at = format!("{here}[{index}]");
-                    for path in self.entry(item, &at, tool.as_deref(), read_file)? {
+                    let paths = self.entry(item, &at, tool.as_deref(), read_file);
+                    let paths = match paths {
+                        Ok(paths) => paths,
+                        Err(reason) => {
+                            self.list = None;
+                            return Err(reason);
+                        }
+                    };
+                    for path in paths {
                         let path = toml::Value::String(path);
                         if !kept.contains(&path) {
                             kept.push(path);
                         }
                     }
                 }
+                self.list = None;
                 if read_file {
                     let targets: Vec<_> = kept
                         .iter()
@@ -6029,12 +6260,12 @@ impl<S: Sources> Resolver<'_, S> {
         tool: Option<&str>,
         read_file: bool,
     ) -> Result<Vec<String>, String> {
-        let (raw, optional, when) = match item {
-            toml::Value::String(text) => (text.clone(), false, None),
+        let (raw, optional, when, missing) = match item {
+            toml::Value::String(text) => (text.clone(), false, None, None),
             toml::Value::Table(table) => {
                 if let Some(key) = table
                     .keys()
-                    .find(|key| !matches!(key.as_str(), "path" | "optional" | "when"))
+                    .find(|key| !matches!(key.as_str(), "path" | "optional" | "when" | "missing"))
                 {
                     return Err(format!("`{at}` holds the unknown key `{key}`"));
                 }
@@ -6045,8 +6276,20 @@ impl<S: Sources> Resolver<'_, S> {
                     Some(toml::Value::Boolean(flag)) => *flag,
                     Some(_) => return Err(format!("`{at} optional` is not true or false")),
                 };
+                let missing = string_field(table, "missing", at)?;
+                if optional && missing.is_some() {
+                    return Err(format!(
+                        "`{at}` holds both `optional` and `missing`; an optional entry is never missing"
+                    ));
+                }
+                if missing.is_some() && path.contains('*') {
+                    return Err(format!(
+                        "`{at}` holds `missing` and a `*` path; `missing` names one path that is \
+                         not there"
+                    ));
+                }
                 let when = table.get("when").cloned();
-                (path, optional, when)
+                (path, optional, when, missing)
             }
             _ => return Err(format!("`{at}` is not a path or an entry table")),
         };
@@ -6060,10 +6303,33 @@ impl<S: Sources> Resolver<'_, S> {
         self.globbing = false;
         let path = path?;
         let expanded = crate::host::expand_home(self.inputs.home, Path::new(&path));
+        if let Some(missing) = missing
+            && std::fs::metadata(&expanded).is_err()
+        {
+            // The host lacks it, as a program that is not installed: `box profile create` keeps
+            // the profile and lists the step, and a run stops.
+            self.absent = true;
+            return Err(format!(
+                "`{at}` names {}{NOT_THERE}{missing}",
+                expanded.display()
+            ));
+        }
         let Some(tool) = tool else {
+            if optional
+                && let Some((process, list)) = &self.list
+                && DENY_LISTS.contains(&list.as_str())
+            {
+                self.optional_denies.push((
+                    process.clone(),
+                    list.clone(),
+                    at.to_string(),
+                    expanded.clone(),
+                ));
+            }
             if optional && std::fs::metadata(&expanded).is_err() {
                 return Ok(Vec::new());
             }
+            self.record_grant(at, &expanded);
             self.entries
                 .push((at.to_string(), path.clone(), expanded.clone()));
             if std::fs::symlink_metadata(&expanded).is_err() {
@@ -6082,6 +6348,9 @@ impl<S: Sources> Resolver<'_, S> {
                 .push((tool.to_string(), path.replace(WILDCARD, "*")));
         }
         let path = path.replace(WILDCARD, "*");
+        for found in &matches {
+            self.record_grant(at, found);
+        }
         self.entries.extend(
             matches
                 .iter()
@@ -6606,7 +6875,7 @@ impl<S: Sources> Resolver<'_, S> {
             return Err(disagree(name, "search list", &declaration.searches));
         }
         if let Some((_, search)) = declaration.searches.first() {
-            if let Some((pack, _)) = declaration.defaults.first() {
+            if let Some((pack, _)) = declaration.defaults_on(self.inputs.os).first() {
                 return Err(format!(
                     "`inputs.{name}` has a `search` in {} and a `default` in {pack}; set `{name}` \
                      in your profile's `[options]`",
@@ -6616,10 +6885,15 @@ impl<S: Sources> Resolver<'_, S> {
             let (value, written) = self.find(name, search)?;
             return Ok((value, "search".to_string(), written));
         }
-        if distinct(&declaration.defaults) > 1 {
-            return Err(disagree(name, "default", &declaration.defaults));
+        let defaults: Vec<(String, String)> = declaration
+            .defaults_on(self.inputs.os)
+            .into_iter()
+            .map(|(pack, value)| (pack.to_string(), value.to_string()))
+            .collect();
+        if distinct(&defaults) > 1 {
+            return Err(disagree(name, "default", &defaults));
         }
-        let Some((_, default)) = declaration.defaults.first().cloned() else {
+        let Some((_, default)) = defaults.first().cloned() else {
             let why = unread.map(|why| format!(": {why}")).unwrap_or_default();
             return Err(format!(
                 "`inputs.{name}` has no value{why}; set `{name}` in your profile's `[options]`"
@@ -7292,7 +7566,10 @@ mod tests {
             ("from = \"setup\"", "use env:<NAME>"),
             ("from = \"file:/etc/hosts\"", "use env:<NAME>"),
             ("pattern = \"(\"", "`[inputs.x] pattern` is invalid"),
-            ("default = 1", "is not a string or true or false"),
+            (
+                "default = 1",
+                "is not a string, true or false, or a `{ linux, macos }` table",
+            ),
             ("values = [1]", "is not a list of strings"),
             (
                 "pattern = \"${{ home }}\"",
@@ -7315,6 +7592,77 @@ mod tests {
             let reason =
                 declare(&mut BTreeMap::new(), "x", "@box/a", &declaration(text)).expect_err(text);
             assert!(reason.contains(why), "{text}: {reason}");
+        }
+    }
+
+    /// **A `default` table gives the value for the OS `box` runs on**, so a pack can default to a
+    /// folder whose usual place differs by OS, and a table that leaves out an OS or names another
+    /// key is refused instead of leaving that OS with no value.
+    #[test]
+    fn a_default_table_gives_the_value_for_this_os_and_needs_both() {
+        let mut declarations = BTreeMap::new();
+        let mut found = Vec::new();
+        collect_declarations(
+            &toml::Value::Table(declaration(
+                "[folder]\ndefault = { linux = \"/on/linux\", macos = \"/on/macos\" }",
+            )),
+            &mut Vec::new(),
+            &mut found,
+        )
+        .expect("a default table declares the input");
+        let [(name, table)] = &found[..] else {
+            panic!("one input, not {found:?}");
+        };
+        declare(&mut declarations, name, "@box/a", table).expect("a declaration");
+        let expected = if cfg!(target_os = "linux") {
+            "/on/linux"
+        } else {
+            "/on/macos"
+        };
+        assert_eq!(declarations[name].default_value(), Some(expected));
+        for (text, why) in [
+            ("default = { linux = \"/a\" }", "needs a string for `macos`"),
+            (
+                "default = { linux = \"/a\", macos = true }",
+                "needs a string for `macos`",
+            ),
+            (
+                "default = { linux = \"/a\", macos = \"/b\", windows = \"/c\" }",
+                "holds `windows`; a default table holds only linux and macos",
+            ),
+        ] {
+            let reason =
+                declare(&mut BTreeMap::new(), "x", "@box/a", &declaration(text)).expect_err(text);
+            assert!(reason.contains(why), "{text}: {reason}");
+        }
+    }
+
+    /// An input named `default` under another, such as `[inputs.team.default]`, loaded before
+    /// the per-OS default, so it must still declare `team.default` rather than read as a
+    /// `{ linux, macos }` table for `team`.
+    #[test]
+    fn an_input_named_default_still_declares_itself_and_not_a_per_os_default() {
+        for text in [
+            "[team.default]\ndefault = \"safe\"",
+            "[team.default.linux]\ndefault = \"safe\"",
+        ] {
+            let mut found = Vec::new();
+            collect_declarations(
+                &toml::Value::Table(declaration(text)),
+                &mut Vec::new(),
+                &mut found,
+            )
+            .expect(text);
+            let names: Vec<&str> = found.iter().map(|(name, _)| name.as_str()).collect();
+            let expected = if text.contains(".linux") {
+                "team.default.linux"
+            } else {
+                "team.default"
+            };
+            assert_eq!(names, [expected], "{text}");
+            let mut declarations = BTreeMap::new();
+            declare(&mut declarations, &found[0].0, "@box/a", &found[0].1).expect(text);
+            assert_eq!(declarations[expected].default_value(), Some("safe"));
         }
     }
 

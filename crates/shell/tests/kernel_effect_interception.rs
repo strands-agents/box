@@ -1705,3 +1705,75 @@ fn touch_presents_a_time_change_and_a_denial_keeps_the_times() {
         listed.stdout
     );
 }
+
+/// A host folder canonicalizes through its mount, so a successful `rm -r` records no failed effect.
+#[test]
+fn a_host_folder_canonicalizes_through_its_mount() {
+    let host = tempfile::tempdir().expect("host bind");
+    std::fs::create_dir(host.path().join("dir")).expect("host folder");
+    std::fs::write(host.path().join("dir/file"), "x").expect("host file");
+    let (recorder, _) = Recorder::allowing_everything();
+    let outcomes = Arc::clone(&recorder.outcomes);
+    let mut shell = support::builder()
+        .bind_direct(host.path().to_str().expect("UTF-8 host bind"), "/workspace")
+        .effect_interceptor(recorder)
+        .build()
+        .expect("shell builds");
+    shell.proc.cwd = std::path::PathBuf::from("/workspace");
+
+    let removed = run(shell.run("rm -r dir"));
+    assert_eq!((removed.status, removed.stderr.as_str()), (0, ""));
+    assert!(!host.path().join("dir").exists());
+    let failed: Vec<_> = outcomes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, result)| matches!(result, EffectResult::Failed(_)))
+        .cloned()
+        .collect();
+    assert_eq!(failed, []);
+}
+
+/// A host script named by its path is a spawn of that script, never its `#!` interpreter run in the
+/// Shell, so the script runs in its own sandbox. The folder is bound at its own path, as Box binds.
+#[test]
+fn a_host_script_named_by_its_path_is_a_spawn_of_the_script() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let host = tempfile::tempdir().expect("host bind");
+    let host_root = host.path().canonicalize().expect("canonical host bind");
+    let script = host_root.join("run.sh");
+    std::fs::write(&script, "#!/bin/sh\necho IN-SHELL\n").expect("host script");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let spawned = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&spawned);
+    let spawner: box_shell::HostSpawner = Arc::new(move |spawn: box_shell::HostSpawn| {
+        seen.lock().unwrap().push((spawn.program, spawn.args));
+        Box::pin(async {
+            Ok(box_shell::HostSpawnOutcome {
+                status: 0,
+                stdout: b"SPAWNED\n".to_vec(),
+                stderr: Vec::new(),
+            })
+        })
+    });
+    let (recorder, _) = Recorder::allowing_everything();
+    let mut shell = support::builder()
+        .bind_direct(
+            host_root.to_str().expect("UTF-8 host bind"),
+            host_root.to_str().expect("UTF-8 host bind"),
+        )
+        .effect_interceptor(recorder)
+        .host_spawner(spawner)
+        .build()
+        .expect("shell builds");
+    shell.proc.cwd = host_root.clone();
+
+    let out = run(shell.run("./run.sh a"));
+    assert_eq!(
+        (out.status, out.stdout.as_str()),
+        (0, "SPAWNED\n"),
+        "{}",
+        out.stderr
+    );
+    assert_eq!(*spawned.lock().unwrap(), [(script, vec!["a".to_string()])]);
+}

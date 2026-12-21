@@ -70,15 +70,12 @@ fn stash_uses_the_default_roots_of_stash_when_the_host_names_none() {
 fn an_npm_stash_reads_its_global_node_modules() {
     let host = FakeHost::new();
     let package = host.brew().join("lib/node_modules/@strands-agents/stash");
-    strands_box_cli_profile::fixtures::write(
+    write(
         &package.join("package.json"),
         r#"{"name":"@strands-agents/stash"}"#,
     );
-    strands_box_cli_profile::fixtures::write(
-        &package.join("bin/stash.js"),
-        "#!/usr/bin/env node\n",
-    );
-    strands_box_cli_profile::fixtures::executable(&package.join("bin/stash.js"));
+    write(&package.join("bin/stash.js"), "#!/usr/bin/env node\n");
+    executable(&package.join("bin/stash.js"));
     strands_box_cli_profile::fixtures::link(
         "../lib/node_modules/@strands-agents/stash/bin/stash.js",
         &host.brew().join("bin/stash"),

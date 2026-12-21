@@ -6,7 +6,8 @@
 //! | Type | Is |
 //! |---|---|
 //! | [`EgressEntry`] | one `[[egress]]` table, as the operator writes it |
-//! | [`EgressSecret`] | its `secret.*` sub-table |
+//! | [`EgressSecret`] | its `secret.*` sub-table, or one `credential.<id>` table |
+//! | [`EnvNames`] | the variables that hold one credential's placeholder |
 //! | [`EgressRoute`] | one destination of that entry, resolved |
 
 use credentials::{DestinationPattern, InjectMode, Locator, PhantomCheck, RouteSpec};
@@ -118,10 +119,7 @@ fn credsd_credentials_of<'a>(
     entries: impl IntoIterator<Item = &'a EgressEntry>,
 ) -> CredsdCredentials<'a> {
     let mut credentials = CredsdCredentials::default();
-    for entry in entries {
-        let Some(secret) = &entry.secret else {
-            continue;
-        };
+    for (_, secret) in entries.into_iter().flat_map(EgressEntry::credentials) {
         let (list, credential) = match secret.deliverable() {
             Some((SecretScheme::Credsd, credential)) => (&mut credentials.signed, credential),
             Some((SecretScheme::CredsdToken, credential)) => (&mut credentials.tokens, credential),
@@ -154,11 +152,16 @@ pub(crate) fn untyped_credsd_routes(
 ) -> Vec<(String, String)> {
     union_pairs(egress, remote_mcp)
         .into_iter()
-        .filter_map(|(origin, name, entry)| {
-            let secret = entry.secret.as_ref()?;
-            (secret.kind.is_none()
-                && matches!(secret.deliverable(), Some((SecretScheme::Credsd, _))))
-            .then(|| (origin.table(name), secret.reference.clone()))
+        .flat_map(|(origin, name, entry)| {
+            entry.credentials().filter_map(move |(key, secret)| {
+                let table = match key.as_str() {
+                    "secret" => origin.table(name),
+                    _ => format!("{} {key}", origin.table(name)),
+                };
+                (secret.kind.is_none()
+                    && matches!(secret.deliverable(), Some((SecretScheme::Credsd, _))))
+                .then(|| (table, secret.reference.clone()))
+            })
         })
         .collect()
 }
@@ -236,7 +239,7 @@ pub(super) fn validate_host_loopback_secrets(
         })
         .collect();
     for (origin, name, entry) in union_pairs(egress, remote_mcp) {
-        if entry.secret.is_none() || !entry.backends.is_empty() {
+        if entry.credentials().next().is_none() || !entry.backends.is_empty() {
             continue;
         }
         for destination in &entry.destinations {
@@ -327,9 +330,8 @@ fn validate_pairs(
             // A signed secret beside a backend is no signed route, and its own refusal names it.
             entry.backends.is_empty()
                 && entry
-                    .secret
-                    .as_ref()
-                    .is_some_and(EgressEntry::signs_in_boundary)
+                    .credentials()
+                    .any(|(_, secret)| EgressEntry::signs_in_boundary(secret))
         })
         .map(|&(origin, name, _)| origin.table(name));
     for &(origin, name, entry) in entries {
@@ -339,63 +341,69 @@ fn validate_pairs(
             validate_against_sources(secret, label, sources)?;
         }
         entry.validate()?;
-        if let Some(secret) = &entry.secret
-            && let Some((scheme, variable)) = secret.placeholder_variable()
-        {
-            // Box strips the own placeholder of a re-routed entry, and the workload keeps the
-            // placeholder of the signed route, so that entry does not compete for the variable.
-            if entry.backends.is_empty()
-                && let Some(signed) = &signed
-                && SIGNING_PLACEHOLDER_VARIABLES.contains(&variable)
-            {
-                return Err(ConfigError::Credential {
-                    host: label.to_string(),
-                    reason: format!(
-                        "`{}` holds a placeholder in the variable {variable}, and the signed \
-                         route `{signed}` fills that variable with a signing placeholder; one \
-                         placeholder variable holds one secret, so give `{}` another variable",
-                        origin.table(name),
-                        origin.table(name),
-                    ),
-                });
-            }
-            let prefix = secret
-                .phantom_prefix
-                .as_deref()
-                .unwrap_or(DEFAULT_PHANTOM_PREFIX);
-            if let Some(&(earlier_origin, earlier, earlier_reference, earlier_prefix)) =
-                variables.get(variable)
-            {
-                if earlier_reference != secret.reference.as_str() {
+        for (_, secret) in entry.credentials() {
+            let Some((scheme, names)) = secret.placeholder_variables() else {
+                continue;
+            };
+            for variable in names {
+                // Box strips the own placeholder of a re-routed entry, and the workload keeps the
+                // placeholder of the signed route, so that entry does not compete for the variable.
+                if entry.backends.is_empty()
+                    && let Some(signed) = &signed
+                    && SIGNING_PLACEHOLDER_VARIABLES.contains(&variable)
+                {
                     return Err(ConfigError::Credential {
                         host: label.to_string(),
                         reason: format!(
-                            "`{}` and `{}` both hold a placeholder in the variable {variable}, \
-                             and they name different secrets; one placeholder variable holds one \
-                             secret, so give one of them another variable",
+                            "`{}` holds a placeholder in the variable {variable}, and the signed \
+                                 route `{signed}` fills that variable with a signing placeholder; one \
+                                 placeholder variable holds one secret, so give `{}` another variable",
                             origin.table(name),
-                            earlier_origin.table(earlier),
+                            origin.table(name),
                         ),
                     });
                 }
-                if earlier_prefix != prefix {
-                    let both = match scheme {
-                        SecretScheme::Env => format!("name env://{variable}"),
-                        _ => format!("hold a placeholder in the variable {variable}"),
-                    };
-                    return Err(ConfigError::Credential {
-                        host: label.to_string(),
-                        reason: format!(
-                            "`{name}` and `{earlier}` both {both} with a different \
-                             phantom_prefix; every route that names one variable shares one \
-                             phantom, so set the same phantom_prefix on both"
-                        ),
-                    });
+                let prefix = secret
+                    .phantom_prefix
+                    .as_deref()
+                    .unwrap_or(DEFAULT_PHANTOM_PREFIX);
+                if let Some(&(earlier_origin, earlier, earlier_reference, earlier_prefix)) =
+                    variables.get(variable)
+                {
+                    if earlier_reference != secret.reference.as_str() {
+                        return Err(ConfigError::Credential {
+                            host: label.to_string(),
+                            reason: format!(
+                                "`{}` and `{}` both hold a placeholder in the variable {variable}, \
+                                     and they name different secrets; one placeholder variable holds one \
+                                     secret, so give one of them another variable",
+                                origin.table(name),
+                                earlier_origin.table(earlier),
+                            ),
+                        });
+                    }
+                    if earlier_prefix != prefix {
+                        let both = match scheme {
+                            SecretScheme::Env => format!("name env://{variable}"),
+                            _ => format!("hold a placeholder in the variable {variable}"),
+                        };
+                        return Err(ConfigError::Credential {
+                            host: label.to_string(),
+                            reason: format!(
+                                "`{name}` and `{earlier}` both {both} with a different \
+                                     phantom_prefix; every route that names one variable shares one \
+                                     phantom, so set the same phantom_prefix on both"
+                            ),
+                        });
+                    }
                 }
+                variables.entry(variable).or_insert((
+                    origin,
+                    name,
+                    secret.reference.as_str(),
+                    prefix,
+                ));
             }
-            variables
-                .entry(variable)
-                .or_insert((origin, name, secret.reference.as_str(), prefix));
         }
         // A remote MCP server's name is its `context.input.server`, which a rule reads to gate its
         // tool calls. It must be present and nameable: empty leaves it nameless, and a control
@@ -565,8 +573,9 @@ pub(crate) struct EgressRoute {
     /// The pointer to the host-side secret.
     locator: Locator,
 
-    /// The environment variable a phantom is provisioned under.
-    provisioned_name: Option<String>,
+    /// The environment variables a phantom is provisioned under, empty for a route that places
+    /// none.
+    provisioned_names: Vec<String>,
 
     /// Where the credential is attached.
     placement: Placement,
@@ -621,8 +630,14 @@ impl EgressRoute {
         &self.host
     }
 
+    pub(crate) fn provisioned_names(&self) -> &[String] {
+        &self.provisioned_names
+    }
+
+    /// The first variable this route provisions, for a test that names one.
+    #[cfg(test)]
     pub(crate) fn provisioned_name(&self) -> Option<&str> {
-        self.provisioned_name.as_deref()
+        self.provisioned_names.first().map(String::as_str)
     }
 
     /// Whether this route signs in the boundary — an `aws://` or `credsd://` credential, which has no
@@ -638,8 +653,10 @@ impl EgressRoute {
     /// Its phantom is minted and placed nowhere, and the routes that name one credential share one
     /// vault, so the box reads the credential once.
     pub(crate) fn credential_without_placeholder(&self) -> Option<&Locator> {
-        (matches!(self.mode, RouteMode::Opaque) && self.provisioned_name.is_none() && !self.signs())
-            .then_some(&self.locator)
+        (matches!(self.mode, RouteMode::Opaque)
+            && self.provisioned_names.is_empty()
+            && !self.signs())
+        .then_some(&self.locator)
     }
 
     #[cfg(test)]
@@ -756,6 +773,10 @@ pub(crate) struct EgressEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) secret: Option<EgressSecret>,
 
+    /// Each credential of a route that attaches several, keyed by its id. Exclusive with `secret`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) credential: BTreeMap<String, EgressSecret>,
+
     /// The backends this destination re-routes to. At most one at launch; an empty list means no
     /// re-route.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -869,10 +890,10 @@ pub(crate) struct EgressSecret {
     #[serde(rename = "ref")]
     pub(crate) reference: String,
 
-    /// The workload variable that holds the placeholder: required with a declared scheme, and
-    /// equal to `NAME` with `env://NAME`.
+    /// The workload variables that hold the placeholder: required with a declared scheme, and
+    /// naming `NAME` with `env://NAME`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) env: Option<String>,
+    pub(crate) env: Option<EnvNames>,
 
     /// The header to attach it under. Defaults to `Authorization`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -914,6 +935,58 @@ pub(crate) struct EgressSecret {
     /// scope) and refused everywhere else, so Box never guesses a vendor's host shape.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) aws: Option<AwsScope>,
+
+    /// Whether a request that carries no placeholder for this credential is refused (`true`, the
+    /// default) or forwarded without it (`false`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) required: Option<bool>,
+}
+
+/// The workload variables that hold one credential's placeholder, kept as written: one name, or a
+/// list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub(crate) enum EnvNames {
+    /// One variable, as `env = "NAME"`.
+    One(String),
+    /// Several variables, as `env = ["NAME", "OTHER"]`.
+    Many(Vec<String>),
+}
+
+impl EnvNames {
+    /// Each variable, in the order written.
+    pub(crate) fn names(&self) -> &[String] {
+        match self {
+            Self::One(name) => std::slice::from_ref(name),
+            Self::Many(names) => names,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for EnvNames {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = EnvNames;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a variable name or a list of variable names")
+            }
+            fn visit_str<E: serde::de::Error>(self, name: &str) -> Result<EnvNames, E> {
+                Ok(EnvNames::One(name.to_string()))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<EnvNames, A::Error> {
+                let mut names = Vec::new();
+                while let Some(name) = seq.next_element::<String>()? {
+                    names.push(name);
+                }
+                Ok(EnvNames::Many(names))
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
 }
 
 /// The explicit SigV4 `(service, region)` an `aws://` backend `auth` signs under.
@@ -953,16 +1026,37 @@ impl EgressSecret {
         })
     }
 
-    /// The workload variable that holds this secret's placeholder, with the scheme that places
-    /// it: `NAME` for `env://NAME`, and `secret.env` for a declared scheme.
-    fn placeholder_variable(&self) -> Option<(SecretScheme, &str)> {
+    /// The variables of `secret.env`, in the order written; empty when the key is absent.
+    fn env_names(&self) -> &[String] {
+        self.env.as_ref().map_or(&[], EnvNames::names)
+    }
+
+    /// The workload variables that hold this secret's placeholder, with the scheme that places
+    /// them: `env` or else `NAME` for `env://NAME`, and `env` for a declared scheme.
+    fn placeholder_variables(&self) -> Option<(SecretScheme, Vec<&str>)> {
+        let names = || {
+            self.env_names()
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+        };
         match self.deliverable()? {
-            (SecretScheme::Env, name) => Some((SecretScheme::Env, name)),
-            (scheme @ (SecretScheme::Declared | SecretScheme::CredsdToken), _) => {
-                Some((scheme, self.env.as_deref()?))
+            (SecretScheme::Env, name) if self.env.is_none() => {
+                Some((SecretScheme::Env, vec![name]))
+            }
+            (SecretScheme::Env, _) => Some((SecretScheme::Env, names())),
+            (scheme @ (SecretScheme::Declared | SecretScheme::CredsdToken), _)
+                if self.env.is_some() =>
+            {
+                Some((scheme, names()))
             }
             _ => None,
         }
+    }
+
+    /// Whether this secret uses a key that only `MULTI_CREDENTIAL_RECORD_VERSION` reads.
+    fn holds_multi_credential_keys(&self) -> bool {
+        matches!(self.env, Some(EnvNames::Many(_))) || self.required.is_some()
     }
 
     /// Whether the workload presents a placeholder for this secret.
@@ -979,21 +1073,79 @@ impl EgressSecret {
     /// The placeholder-check mode this secret selects. `validate` already refused every spelling but
     /// `phantom`/`always`/absent, so an absent or unknown value defaults to the fail-closed mode.
     fn phantom_check(&self) -> PhantomCheck {
-        match self.inject.as_deref() {
-            Some(INJECT_ALWAYS) => PhantomCheck::Advisory,
+        match (self.inject.as_deref(), self.required) {
+            (Some(INJECT_ALWAYS), _) => PhantomCheck::Advisory,
+            (_, Some(false)) => PhantomCheck::Optional,
             _ => PhantomCheck::Strict,
         }
     }
 }
 
+/// Where one credential lands on a request, so two credentials of one route can be told apart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Place {
+    /// A header, by its lowercase name. Basic auth lands in `authorization`.
+    Header(String),
+    /// A query parameter, by its name.
+    Query(String),
+    /// A signature, which writes `authorization` and the `x-amz-*` headers.
+    Signature,
+}
+
+impl Place {
+    fn of(secret: &EgressSecret) -> Self {
+        match EgressEntry::placement(secret) {
+            Placement::Header { name, .. } => Self::Header(name.to_ascii_lowercase()),
+            Placement::BasicAuth => Self::Header(DEFAULT_HEADER.to_ascii_lowercase()),
+            Placement::QueryParam { name } => Self::Query(name),
+            Placement::SignedInBoundary => Self::Signature,
+        }
+    }
+
+    /// Whether a signature writes this place, so a credential there would be overwritten.
+    fn signature_writes(&self) -> bool {
+        matches!(self, Self::Header(name) if name == "authorization" || name.starts_with("x-amz-"))
+    }
+
+    fn describe(&self) -> String {
+        match self {
+            Self::Header(name) => format!("header {name:?}"),
+            Self::Query(name) => format!("query parameter {name:?}"),
+            Self::Signature => "an AWS signature".to_string(),
+        }
+    }
+}
+
 impl EgressEntry {
+    /// Each credential this entry attaches to its own destinations, with the key that names it:
+    /// `secret`, or `credential.<id>`.
+    pub(crate) fn credentials(&self) -> impl Iterator<Item = (String, &EgressSecret)> {
+        self.secret
+            .iter()
+            .map(|secret| ("secret".to_string(), secret))
+            .chain(
+                self.credential
+                    .iter()
+                    .map(|(id, secret)| (format!("credential.{id}"), secret)),
+            )
+    }
+
     /// Each secret this entry names: its own, and the `auth` of each backend.
     fn secrets(&self) -> impl Iterator<Item = &EgressSecret> {
-        self.secret.iter().chain(
+        self.credentials().map(|(_, secret)| secret).chain(
             self.backends
                 .iter()
                 .filter_map(|backend| backend.auth.as_ref()),
         )
+    }
+
+    /// Whether this entry uses a key that only `MULTI_CREDENTIAL_RECORD_VERSION` reads: a
+    /// `credential` table, a `secret.env` list, or `required`.
+    pub(super) fn holds_multi_credential_keys(&self) -> bool {
+        !self.credential.is_empty()
+            || self
+                .secrets()
+                .any(EgressSecret::holds_multi_credential_keys)
     }
 
     /// Whether a secret of this entry carries the `env` key.
@@ -1039,17 +1191,17 @@ impl EgressEntry {
             for destination in &self.destinations {
                 // Name-only: the strip route provisions a placeholder under this variable and strips
                 // it, so the box never reads the real value and must not require it to be set.
-                let provisioned_name = match secret.deliverable() {
+                let provisioned_names = match secret.deliverable() {
                     Some((SecretScheme::Env, name)) => {
-                        Some(checked_provisioned_name_without_value(destination, name)?)
+                        vec![checked_provisioned_name_without_value(destination, name)?]
                     }
-                    _ => None,
+                    _ => Vec::new(),
                 };
                 routes.push(EgressRoute {
                     destination: self.pattern(destination)?,
                     host: destination.clone(),
                     locator: locator.clone(),
-                    provisioned_name,
+                    provisioned_names,
                     placement: Self::placement(secret),
                     phantom: secret.phantom_check(),
                     phantom_prefix: secret.phantom_prefix.clone(),
@@ -1084,7 +1236,7 @@ impl EgressEntry {
                     destination: self.pattern(&backend_destination(&target))?,
                     host: target.host.clone(),
                     locator,
-                    provisioned_name: None,
+                    provisioned_names: Vec::new(),
                     placement: Placement::SignedInBoundary,
                     phantom: PhantomCheck::Strict,
                     phantom_prefix: None,
@@ -1100,7 +1252,7 @@ impl EgressEntry {
                         destination: self.pattern(destination)?,
                         host: destination.clone(),
                         locator: locator.clone(),
-                        provisioned_name: None,
+                        provisioned_names: Vec::new(),
                         placement: Self::placement(auth),
                         phantom: PhantomCheck::Strict,
                         phantom_prefix: None,
@@ -1169,7 +1321,8 @@ impl EgressEntry {
         }
     }
 
-    /// Translate into the box's validated binding vocabulary, one binding per destination.
+    /// Translate into the box's validated binding vocabulary, one binding per credential and
+    /// destination.
     ///
     /// An entry with no secret (a remote MCP target that needs none) contributes no binding.
     pub(crate) fn to_bindings(&self) -> Result<Vec<EgressRoute>, BoxError> {
@@ -1179,39 +1332,45 @@ impl EgressEntry {
         if !self.backends.is_empty() {
             return Ok(Vec::new());
         }
-        let Some(secret) = &self.secret else {
-            return Ok(Vec::new());
-        };
-        let locator =
-            Locator::parse_uri(&secret.reference).map_err(|source| ConfigError::Locator {
-                locator: secret.reference.clone(),
-                source,
-            })?;
-        let mode = RouteMode::Opaque;
-        let mut bindings = Vec::with_capacity(self.destinations.len());
-        for destination in &self.destinations {
-            // An `env://` secret and a secret in a declared scheme each have a name to provision a
-            // phantom under. A signed scheme resolves host-side, with nothing placed under a name.
-            // The operator sets the variable of an `env://` secret, and need not set the one that
-            // a declared scheme names, because a host program reads that secret.
-            let provisioned_name = match secret.placeholder_variable() {
-                Some((SecretScheme::Env, name)) => {
-                    Some(checked_provisioned_name(destination, name)?)
-                }
-                Some((_, name)) => Some(checked_provisioned_name_without_value(destination, name)?),
-                None => None,
-            };
-            bindings.push(EgressRoute {
-                destination: self.pattern(destination)?,
-                host: destination.clone(),
-                locator: locator.clone(),
-                provisioned_name,
-                placement: Self::placement(secret),
-                phantom: secret.phantom_check(),
-                phantom_prefix: secret.phantom_prefix.clone(),
-                mode,
-                aws_scope: None,
-            });
+        let mut bindings = Vec::new();
+        for (_, secret) in self.credentials() {
+            let locator =
+                Locator::parse_uri(&secret.reference).map_err(|source| ConfigError::Locator {
+                    locator: secret.reference.clone(),
+                    source,
+                })?;
+            for destination in &self.destinations {
+                // An `env://` secret and a secret in a declared scheme each have names to provision a
+                // phantom under. A signed scheme resolves host-side, with nothing placed under a name.
+                // The operator sets the variable that an `env://` secret reads, and need not set any
+                // other: a host program reads a declared secret, and every other name only holds the
+                // placeholder.
+                let provisioned_names = match secret.placeholder_variables() {
+                    Some((scheme, names)) => names
+                        .into_iter()
+                        .map(|name| match secret.deliverable() {
+                            Some((SecretScheme::Env, read))
+                                if scheme == SecretScheme::Env && read == name =>
+                            {
+                                checked_provisioned_name(destination, name)
+                            }
+                            _ => checked_provisioned_name_without_value(destination, name),
+                        })
+                        .collect::<Result<Vec<_>, _>>()?,
+                    None => Vec::new(),
+                };
+                bindings.push(EgressRoute {
+                    destination: self.pattern(destination)?,
+                    host: destination.clone(),
+                    locator: locator.clone(),
+                    provisioned_names,
+                    placement: Self::placement(secret),
+                    phantom: secret.phantom_check(),
+                    phantom_prefix: secret.phantom_prefix.clone(),
+                    mode: RouteMode::Opaque,
+                    aws_scope: None,
+                });
+            }
         }
         Ok(bindings)
     }
@@ -1390,10 +1549,12 @@ impl EgressEntry {
                 // The backend credential is the box's own, and the workload presents no placeholder
                 // for it, so there is no phantom to tune. `inject` and `phantom_prefix` are refused.
                 // (An `aws://` auth already takes no placement keys; this covers the other schemes.)
-                if auth.inject.is_some() || auth.phantom_prefix.is_some() {
+                if auth.inject.is_some() || auth.phantom_prefix.is_some() || auth.required.is_some()
+                {
                     return refuse(
-                        "a backend auth takes no inject or phantom_prefix: the credential is the \
-                         box's own, and the workload presents no placeholder to check or seed",
+                        "a backend auth takes no inject, phantom_prefix, or required: the \
+                         credential is the box's own, and the workload presents no placeholder to \
+                         check or seed",
                     );
                 }
                 if auth.env.is_some() {
@@ -1450,9 +1611,32 @@ impl EgressEntry {
                      never injected); remove secret.inject",
                 );
             }
+            // The strip route provisions one placeholder and is never checked for one, so a list of
+            // variables or `required` describes nothing it does.
+            if let Some(secret) = &self.secret
+                && secret.holds_multi_credential_keys()
+            {
+                return refuse(
+                    "a destination secret beside a backend holds its placeholder in the one \
+                     variable that env:// names and is stripped from every request, so it takes \
+                     no secret.env list and no secret.required",
+                );
+            }
+            if !self.credential.is_empty() {
+                return refuse(
+                    "a destination with a backend takes no credential table: the re-routed request \
+                     presents the backend's own auth, so give the destination one secret",
+                );
+            }
+        }
+        if !self.credential.is_empty() && self.secret.is_some() {
+            return refuse(
+                "an entry uses either secret.* or credential.<id>, never both: secret.* is the short \
+                 form of a route with one credential, so move secret.* into a credential table",
+            );
         }
 
-        let Some(secret) = &self.secret else {
+        if self.credentials().next().is_none() {
             // No secret. A bare `http` entry with no backend declares only a destination, which
             // policy already decides. A backend is the exception: it states where the destination
             // re-routes, so a secretless `http` entry with a backend is complete.
@@ -1464,55 +1648,194 @@ impl EgressEntry {
                 );
             }
             return Ok(());
-        };
+        }
+        for (key, secret) in self.credentials() {
+            validate_credential(&key, secret, &label).map_err(|error| match error {
+                ConfigError::Credential { host, reason } if key != "secret" => {
+                    ConfigError::Credential {
+                        host,
+                        reason: format!("{key}: {reason}"),
+                    }
+                }
+                other => other,
+            })?;
+        }
+        self.validate_credential_places(&label)
+    }
 
-        // `aws.service`/`aws.region` scope an `aws://` backend `auth` only; a destination secret
-        // derives its own scope from its (standard AWS) host, so it never carries them.
-        if secret.aws.is_some() {
-            return refuse("aws.service and aws.region are only valid for an aws:// backend auth");
-        }
-        validate_secret(secret, &label)?;
-        // The variable that holds the placeholder. A declared scheme names no variable of its
-        // own, an `env://` reference names one already, and a signed secret places no placeholder
-        // that the operator can name.
-        match (secret.deliverable(), secret.env.as_deref()) {
-            (Some((SecretScheme::Declared, _)), None) => refuse(&format!(
-                "a reference in the {}:// scheme needs secret.env: it names the variable that \
-                 holds the placeholder in the workload, as in secret.env = \"GH_TOKEN\"",
-                secret.routed_scheme()?
-            )),
-            (Some((SecretScheme::Env, name)), Some(variable)) if variable != name => {
-                refuse(&format!(
-                    "secret.env {variable:?} does not match env://{name}: an env:// reference \
-                     holds its placeholder in the variable that it names, so remove secret.env \
-                     or write {name:?}"
-                ))
+    /// Refuse two credentials of this entry that would attach at one place or hold one variable,
+    /// and a credential that a signature would overwrite.
+    fn validate_credential_places(&self, label: &str) -> Result<(), ConfigError> {
+        let refuse = |reason: String| {
+            Err(ConfigError::Credential {
+                host: label.to_string(),
+                reason,
+            })
+        };
+        let mut places: Vec<(String, Place)> = Vec::new();
+        let mut variables: BTreeMap<&str, String> = BTreeMap::new();
+        let mut references: BTreeMap<&str, String> = BTreeMap::new();
+        for (key, secret) in self.credentials() {
+            if let Some(other) = references.insert(secret.reference.as_str(), key.clone()) {
+                return refuse(format!(
+                    "{other} and {key} both name {}; a route attaches each secret once",
+                    secret.reference
+                ));
             }
-            (Some((SecretScheme::CredsdToken, _)), None)
-                if secret.inject.as_deref() != Some(INJECT_ALWAYS) =>
+            let place = Place::of(secret);
+            // Two signers are refused below with their own reason.
+            if let Some((other, _)) = places
+                .iter()
+                .find(|(_, existing)| *existing == place && place != Place::Signature)
             {
-                refuse(
-                    "a credsd:// token route with no secret.env leaves the workload no \
-                     placeholder to present, so the box would refuse each request: set \
-                     secret.inject = \"always\" to attach the token to every request to the \
-                     destinations, or name the placeholder variable with secret.env",
-                )
+                return refuse(format!(
+                    "{other} and {key} both attach at {}; the credentials of one route use \
+                     different places",
+                    place.describe()
+                ));
             }
-            (Some((SecretScheme::Aws | SecretScheme::Credsd, _)), Some(_)) => {
-                let token_hint = if secret.kind.is_none()
-                    && matches!(secret.deliverable(), Some((SecretScheme::Credsd, _)))
-                {
-                    "; set secret.type = \"token\" if credsd serves a token under this name"
-                } else {
-                    ""
-                };
-                refuse(&format!(
-                    "a signed AWS secret (aws:// or a credsd:// source) takes no secret.env: the \
-                     box places the signing placeholders under the AWS variable names{token_hint}"
-                ))
+            for name in secret
+                .placeholder_variables()
+                .map(|(_, names)| names)
+                .unwrap_or_default()
+            {
+                if let Some(other) = variables.insert(name, key.clone()) {
+                    return refuse(format!(
+                        "{other} and {key} both hold a placeholder in the variable {name}; one \
+                         variable holds the placeholder of one credential"
+                    ));
+                }
             }
-            _ => Ok(()),
+            places.push((key, place));
         }
+        let mut signers = places
+            .iter()
+            .filter(|(_, place)| *place == Place::Signature)
+            .map(|(key, _)| key);
+        if let Some(signer) = signers.next() {
+            if let Some(other) = signers.next() {
+                return refuse(format!(
+                    "{signer} and {other} both sign the request; a route signs with at most one \
+                     AWS credential"
+                ));
+            }
+            if let Some((key, place)) = places.iter().find(|(_, place)| place.signature_writes()) {
+                return refuse(format!(
+                    "{key} attaches at {}, which the AWS signature of {signer} writes; attach it \
+                     under another header",
+                    place.describe()
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Reject one credential of an entry: its `secret.*` table, or one `credential.<id>` table. `key`
+/// names it, and `label` is the destination a refusal names.
+fn validate_credential(key: &str, secret: &EgressSecret, label: &str) -> Result<(), ConfigError> {
+    let refuse = |reason: &str| {
+        Err(ConfigError::Credential {
+            host: label.to_string(),
+            reason: reason.to_string(),
+        })
+    };
+    if let Some(id) = key.strip_prefix("credential.") {
+        if id.is_empty() {
+            return refuse("a credential needs an id, as in [egress.<name>.credential.api_key]");
+        }
+        // No '.', so `credential.<id>.ref` names one key in a refusal or a telemetry subject.
+        if let Some(bad) = id
+            .chars()
+            .find(|c| !(c.is_ascii_alphanumeric() || *c == '_' || *c == '-'))
+        {
+            return refuse(&format!(
+                "a credential id may hold only letters, digits, '_', and '-'; {id:?} contains \
+                 {bad:?}"
+            ));
+        }
+    }
+    // `aws.service`/`aws.region` scope an `aws://` backend `auth` only; a destination secret
+    // derives its own scope from its (standard AWS) host, so it never carries them.
+    if secret.aws.is_some() {
+        return refuse("aws.service and aws.region are only valid for an aws:// backend auth");
+    }
+    validate_secret(secret, label)?;
+    if let Some(EnvNames::Many(names)) = &secret.env {
+        if names.is_empty() {
+            return refuse("env is an empty list; name each variable that holds the placeholder");
+        }
+        if let Some(repeated) = names
+            .iter()
+            .enumerate()
+            .find_map(|(at, name)| names[..at].contains(name).then_some(name))
+        {
+            return refuse(&format!("env names the variable {repeated} twice"));
+        }
+    }
+    if let Some(required) = secret.required {
+        if !secret.mints_a_phantom() {
+            return refuse(
+                "required tells the gateway what to do when the placeholder is absent, so it \
+                 belongs only with a credential the workload holds a placeholder for; a signed \
+                 route (aws:// or credsd://) signs every request",
+            );
+        }
+        if secret.inject.as_deref() == Some(INJECT_ALWAYS) {
+            return refuse(&format!(
+                "required = {required} has no effect beside inject = \"always\", which attaches \
+                 the credential to every request; remove one of them"
+            ));
+        }
+    }
+    // The variable that holds the placeholder. A declared scheme names no variable of its
+    // own, an `env://` reference names one already, and a signed secret places no placeholder
+    // that the operator can name.
+    match (secret.deliverable(), secret.env.as_ref()) {
+        (Some((SecretScheme::Declared, _)), None) => refuse(&format!(
+            "a reference in the {}:// scheme needs {key}.env: it names the variable that \
+             holds the placeholder in the workload, as in {key}.env = \"GH_TOKEN\"",
+            secret.routed_scheme()?
+        )),
+        (Some((SecretScheme::Env, name)), Some(EnvNames::One(variable))) if variable != name => {
+            refuse(&format!(
+                "{key}.env {variable:?} does not match env://{name}: an env:// reference \
+                 holds its placeholder in the variable that it names, so remove {key}.env \
+                 or write {name:?}"
+            ))
+        }
+        (Some((SecretScheme::Env, name)), Some(EnvNames::Many(names)))
+            if !names.iter().any(|variable| variable == name) =>
+        {
+            refuse(&format!(
+                "{key}.env {names:?} does not name env://{name}: an env:// reference holds its \
+                 placeholder in the variable that it names, so add {name:?} to the list"
+            ))
+        }
+        (Some((SecretScheme::CredsdToken, _)), None)
+            if secret.inject.as_deref() != Some(INJECT_ALWAYS) =>
+        {
+            refuse(&format!(
+                "a credsd:// token route with no {key}.env leaves the workload no \
+                 placeholder to present, so the box would refuse each request: set \
+                 {key}.inject = \"always\" to attach the token to every request to the \
+                 destinations, or name the placeholder variable with {key}.env"
+            ))
+        }
+        (Some((SecretScheme::Aws | SecretScheme::Credsd, _)), Some(_)) => {
+            let token_hint = if secret.kind.is_none()
+                && matches!(secret.deliverable(), Some((SecretScheme::Credsd, _)))
+            {
+                format!("; set {key}.type = \"token\" if credsd serves a token under this name")
+            } else {
+                String::new()
+            };
+            refuse(&format!(
+                "a signed AWS secret (aws:// or a credsd:// source) takes no {key}.env: the \
+                 box places the signing placeholders under the AWS variable names{token_hint}"
+            ))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -1992,6 +2315,297 @@ mod tests {
                 crate::record::config::env::checked_provisioned_name("api.test", &name).ok()
             })
             .expect("the test process has a valid credential variable")
+    }
+
+    /// A two-credential route on `api.datadoghq.com` whose second credential carries `extra`.
+    fn datadog(variable: &str, extra: &str) -> String {
+        format!(
+            "[egress.datadog]\ndestinations = [\"api.datadoghq.com\"]\n\
+             [egress.datadog.credential.api_key]\nref = \"env://{variable}\"\nheader = \"DD-API-KEY\"\n\
+             [egress.datadog.credential.app_key]\nref = \"env://{variable}\"\nenv = [\"{variable}\"]\n\
+             {extra}"
+        )
+    }
+
+    /// **A credential table opens one route per credential and destination**, each at its own
+    /// place and with its own check, and one credential provisions every name in its `env` list.
+    #[test]
+    fn a_credential_table_builds_one_route_per_credential() {
+        let variable = present_variable();
+        let entries = load_with(
+            &format!(
+                "[egress.datadog]\ndestinations = [\"api.datadoghq.com\", \"api.us5.datadoghq.com\"]\n\
+                 [egress.datadog.credential.api_key]\nref = \"env://{variable}\"\nheader = \"DD-API-KEY\"\n\
+                 [egress.datadog.credential.app_key]\nref = \"op://Vault/dd/app\"\n\
+                 env = [\"DD_APP_KEY\", \"DATADOG_APP_KEY\"]\nheader = \"DD-APPLICATION-KEY\"\n\
+                 required = false\n"
+            ),
+            &declared(),
+        )
+        .expect("a route with two credentials loads");
+        let routes = super::routes_for(&entries, &declared()).expect("the routes build");
+        let shape: Vec<(String, Vec<String>, Placement, PhantomCheck)> = routes
+            .iter()
+            .map(|route| {
+                (
+                    route.host().to_string(),
+                    route.provisioned_names().to_vec(),
+                    route.placement.clone(),
+                    route.phantom(),
+                )
+            })
+            .collect();
+        let header = |name: &str| Placement::Header {
+            name: name.to_string(),
+            prefix: String::new(),
+        };
+        let app = vec!["DD_APP_KEY".to_string(), "DATADOG_APP_KEY".to_string()];
+        assert_eq!(
+            shape,
+            [
+                (
+                    "api.datadoghq.com".to_string(),
+                    vec![variable.clone()],
+                    header("DD-API-KEY"),
+                    PhantomCheck::Strict
+                ),
+                (
+                    "api.us5.datadoghq.com".to_string(),
+                    vec![variable.clone()],
+                    header("DD-API-KEY"),
+                    PhantomCheck::Strict
+                ),
+                (
+                    "api.datadoghq.com".to_string(),
+                    app.clone(),
+                    header("DD-APPLICATION-KEY"),
+                    PhantomCheck::Optional
+                ),
+                (
+                    "api.us5.datadoghq.com".to_string(),
+                    app,
+                    header("DD-APPLICATION-KEY"),
+                    PhantomCheck::Optional
+                ),
+            ]
+        );
+    }
+
+    /// **An `env` list names the variable an `env://` reference reads, and each other name only
+    /// holds the placeholder**, so the operator need not set it.
+    #[test]
+    fn an_env_list_reads_only_the_variable_that_env_names() {
+        let variable = present_variable();
+        let entries = load(&format!(
+            "[egress.anthropic]\ndestinations = [\"api.anthropic.com\"]\n\
+             secret.ref = \"env://{variable}\"\n\
+             secret.env = [\"{variable}\", \"STRANDS_BOX_UNSET_ALIAS_FOR_TESTS\"]\n"
+        ))
+        .expect("an env list loads");
+        let routes = routes_for(&entries).expect("the unset alias needs no value");
+        assert_eq!(
+            routes[0].provisioned_names(),
+            [variable, "STRANDS_BOX_UNSET_ALIAS_FOR_TESTS".to_string()]
+        );
+    }
+
+    /// **The load-time rules of a route with several credentials refuse at configure**, each
+    /// naming what to change.
+    #[test]
+    fn the_rules_of_several_credentials_refuse_at_configure() {
+        let variable = present_variable();
+        let route =
+            |body: &str| format!("[egress.r]\ndestinations = [\"api.example.com\"]\n{body}");
+        let credential = |id: &str, body: &str| {
+            format!("[egress.r.credential.{id}]\nref = \"env://{variable}\"\n{body}")
+        };
+        // A declared-scheme reference needs no env name of its own, so these rows reach the rule
+        // they name instead of the env-name check.
+        let sourced = |id: &str, body: &str| {
+            format!("[egress.r.credential.{id}]\nref = \"op://Vault/{id}/token\"\n{body}")
+        };
+        let cases = [
+            (
+                route(&format!(
+                    "secret.ref = \"env://{variable}\"\n{}",
+                    credential("a", "header = \"x-a\"\n")
+                )),
+                "either secret.* or credential.<id>",
+            ),
+            (
+                route(&format!(
+                    "{}{}",
+                    sourced("a", "env = [\"A\"]\nheader = \"X-Key\"\n"),
+                    sourced("b", "env = [\"B\"]\nheader = \"x-key\"\n")
+                )),
+                "credential.a and credential.b both attach at header \"x-key\"",
+            ),
+            (
+                route(&format!(
+                    "{}{}",
+                    sourced("a", "env = [\"A\"]\nplacement = \"basic_auth\"\n"),
+                    sourced("b", "env = [\"B\"]\n")
+                )),
+                "both attach at header \"authorization\"",
+            ),
+            (
+                route(&format!(
+                    "{}{}",
+                    sourced("a", "env = [\"A\", \"SHARED\"]\nheader = \"x-a\"\n"),
+                    sourced("b", "env = [\"B\", \"SHARED\"]\nheader = \"x-b\"\n")
+                )),
+                "both hold a placeholder in the variable SHARED",
+            ),
+            (
+                route(
+                    "[egress.r.credential.a]\nref = \"aws://default\"\n\
+                     [egress.r.credential.b]\nref = \"aws://other\"\n",
+                ),
+                "both sign the request",
+            ),
+            (
+                route(&format!(
+                    "[egress.r.credential.sign]\nref = \"aws://default\"\n{}",
+                    credential("key", "header = \"X-Amz-Date\"\n")
+                )),
+                "which the AWS signature of credential.sign writes",
+            ),
+            (
+                route(&format!(
+                    "[egress.r.credential.sign]\nref = \"aws://default\"\n{}",
+                    credential("key", "")
+                )),
+                "which the AWS signature of credential.sign writes",
+            ),
+            (
+                route(&format!(
+                    "{}{}",
+                    sourced("a", "env = [\"A\"]\nheader = \"x-a\"\n"),
+                    "[egress.r.credential.b]\nref = \"op://Vault/a/token\"\nenv = [\"B\"]\n\
+                     header = \"x-b\"\n"
+                )),
+                "credential.a and credential.b both name op://Vault/a/token",
+            ),
+            (
+                route(&credential("a", "env = []\n")),
+                "credential.a: env is an empty list",
+            ),
+            (
+                route(&credential(
+                    "a",
+                    &format!("env = [\"{variable}\", \"{variable}\"]\n"),
+                )),
+                "twice",
+            ),
+            (
+                route(&credential("a", "env = [\"OTHER\"]\n")),
+                "does not name env://",
+            ),
+            (
+                route("[egress.r.credential.a]\nref = \"aws://default\"\nrequired = false\n"),
+                "required tells the gateway",
+            ),
+            (
+                route(&credential("a", "inject = \"always\"\nrequired = false\n")),
+                "no effect beside inject = \"always\"",
+            ),
+            (
+                route(&credential("\"bad id\"", "")),
+                "a credential id may hold only",
+            ),
+            (
+                route(&credential("\"app.key\"", "")),
+                "\"app.key\" contains '.'",
+            ),
+            (
+                "[egress.r]\ndestinations = [\"api.example.com\"]\n\
+                 [egress.r.credential.a]\nref = \"env://STRANDS_BOX_UNSET_FOR_TESTS\"\n\
+                 [[egress.r.backends]]\nurl = \"https://gateway.example.com\"\n"
+                    .to_string(),
+                "takes no credential table",
+            ),
+            (
+                format!(
+                    "[egress.r]\ndestinations = [\"api.example.com\"]\n\
+                     [[egress.r.backends]]\nurl = \"https://gateway.example.com\"\n\
+                     auth.ref = \"env://{variable}\"\nauth.required = true\n"
+                ),
+                "a backend auth takes no inject, phantom_prefix, or required",
+            ),
+        ];
+        for (text, expected) in cases {
+            let refusal = load_with(&text, &declared()).expect_err(&text).to_string();
+            assert!(refusal.contains(expected), "{text}\n{refusal}");
+        }
+    }
+
+    /// **A variable holds one credential's placeholder across the whole box**, so a name in one
+    /// route's list may not hold another route's secret.
+    #[test]
+    fn a_variable_in_two_routes_lists_holds_one_secret() {
+        let variable = present_variable();
+        let text = format!(
+            "[egress.a]\ndestinations = [\"api.a.com\"]\nsecret.ref = \"env://{variable}\"\n\
+             secret.env = [\"{variable}\", \"SHARED\"]\n\
+             [egress.b]\ndestinations = [\"api.b.com\"]\nsecret.ref = \"op://Vault/b/token\"\n\
+             secret.env = [\"B\", \"SHARED\"]\n"
+        );
+        let refusal = declared_refusal(&text);
+        assert!(
+            refusal.contains("both hold a placeholder in the variable SHARED")
+                && refusal.contains("different secrets"),
+            "{refusal}"
+        );
+        // The same secret under one shared name is one credential, as it is with one name.
+        load(&datadog(&variable, "header = \"x-app\"\n"))
+            .expect_err("two credentials share a name");
+        load(&format!(
+            "[egress.a]\ndestinations = [\"api.a.com\"]\nsecret.ref = \"env://{variable}\"\n\
+             [egress.b]\ndestinations = [\"api.b.com\"]\nsecret.ref = \"env://{variable}\"\n\
+             secret.env = [\"{variable}\", \"ALIAS\"]\n"
+        ))
+        .expect("one secret may hold its placeholder in several routes");
+    }
+
+    /// **A reserved or invalid name in an `env` list is refused**, as for `secret.env` today.
+    #[test]
+    fn a_reserved_name_in_an_env_list_is_refused() {
+        let variable = present_variable();
+        for name in ["HTTPS_PROXY", "1BAD"] {
+            let entries = load(&format!(
+                "[egress.a]\ndestinations = [\"api.a.com\"]\nsecret.ref = \"env://{variable}\"\n\
+                 secret.env = [\"{variable}\", \"{name}\"]\n"
+            ))
+            .expect("the name is judged when the routes build");
+            let refusal = routes_for(&entries).err().expect(name).to_string();
+            assert!(
+                refusal.contains("invalid or reserved variable"),
+                "{refusal}"
+            );
+        }
+    }
+
+    /// **A record keeps each key as written**, so an old-format route stores what `main` stores
+    /// and a list stays a list.
+    #[test]
+    fn a_route_serializes_its_env_as_written() {
+        let variable = present_variable();
+        let one = load_with(
+            "[egress.a]\ndestinations = [\"api.a.com\"]\nsecret.ref = \"op://V/a/t\"\nsecret.env = \"A\"\n",
+            &declared(),
+        )
+        .expect("a declared secret loads");
+        let text = toml::to_string(&one).expect("serializes");
+        assert!(text.contains("env = \"A\""), "{text}");
+        assert!(!one["a"].holds_multi_credential_keys());
+        let many = load(&format!(
+            "[egress.a]\ndestinations = [\"api.a.com\"]\nsecret.ref = \"env://{variable}\"\n\
+             secret.env = [\"{variable}\"]\n"
+        ))
+        .expect("a list loads");
+        let text = toml::to_string(&many).expect("serializes");
+        assert!(text.contains(&format!("env = [\"{variable}\"]")), "{text}");
+        assert!(many["a"].holds_multi_credential_keys());
     }
 
     #[test]
@@ -3147,11 +3761,13 @@ mod tests {
         let remote = BTreeMap::from([(
             "tools".to_string(),
             EgressEntry {
+                credential: Default::default(),
                 destinations: vec!["mcp.test".to_string()],
                 protocol: Protocol::Mcp,
                 secret: Some(EgressSecret {
+                    required: None,
                     reference: format!("env://{variable}"),
-                    env: Some(variable.clone()),
+                    env: Some(EnvNames::One(variable.clone())),
                     header: None,
                     prefix: None,
                     placement: None,
@@ -3354,8 +3970,9 @@ mod tests {
     #[test]
     fn one_placeholder_variable_across_egress_and_remote_mcp_is_refused() {
         let secret = |item: &str| EgressSecret {
+            required: None,
             reference: format!("op://Personal/{item}/token"),
-            env: Some("TOKEN".to_string()),
+            env: Some(EnvNames::One("TOKEN".to_string())),
             header: None,
             prefix: None,
             placement: None,
@@ -3366,6 +3983,7 @@ mod tests {
             aws: None,
         };
         let entry = |host: &str, protocol: Protocol, item: &str| EgressEntry {
+            credential: Default::default(),
             destinations: vec![host.to_string()],
             protocol,
             secret: Some(secret(item)),
@@ -3560,9 +4178,11 @@ mod tests {
             let remote = BTreeMap::from([(
                 "tools".to_string(),
                 EgressEntry {
+                    credential: Default::default(),
                     destinations: vec!["mcp.test".to_string()],
                     protocol: Protocol::Mcp,
                     secret: Some(EgressSecret {
+                        required: None,
                         reference: format!("env://{name}"),
                         env: None,
                         header: None,
@@ -4958,7 +5578,9 @@ mod tests {
             ))
             .expect_err(&format!("a backend auth refuses {key}"));
             assert!(
-                error.to_string().contains("no inject or phantom_prefix"),
+                error
+                    .to_string()
+                    .contains("no inject, phantom_prefix, or required"),
                 "the refusal names the rule for {key}: {error}"
             );
         }

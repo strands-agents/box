@@ -359,16 +359,13 @@ impl EgressPolicyInterceptor {
 /// The one catalog response whose identifier matches the intercepted list request.
 fn tools_list_json(body: &str, request_id: &str) -> Option<serde_json::Value> {
     let expected: serde_json::Value = serde_json::from_str(request_id).ok()?;
+    let body = body.strip_prefix('\u{feff}').unwrap_or(body);
     if body.trim_start().starts_with('{') {
         return tools_list_event(body, &expected).ok().flatten();
     }
     let mut data = String::new();
     let mut response = None;
-    let stream = body
-        .strip_prefix('\u{feff}')
-        .unwrap_or(body)
-        .replace("\r\n", "\n")
-        .replace('\r', "\n");
+    let stream = body.replace("\r\n", "\n").replace('\r', "\n");
     for line in stream.split_terminator('\n') {
         if let Some(rest) = line.strip_prefix("data:") {
             if !data.is_empty() {
@@ -1668,6 +1665,18 @@ mod tests {
                 .is_err(),
             "the per-tool forbid is armed after staging the SSE catalog"
         );
+    }
+
+    /// A plain JSON catalog led by a byte-order mark stages like the same catalog without one.
+    #[test]
+    fn staging_a_plain_json_catalog_after_a_byte_order_mark_succeeds() {
+        for lead in ["\u{feff}", "\u{feff} \n"] {
+            let (_policy, catalogs, interceptor, _history) = tracked_demo(DEMO_PERMITS);
+            interceptor
+                .stage_mcp_catalog("demo", root_reply(format!("{lead}{DEMO_TOOLS}").as_bytes()))
+                .expect("a BOM-led JSON catalog stages");
+            assert_eq!(catalogs.state("demo"), Some(crate::ServerDiscovery::Ready));
+        }
     }
 
     /// A `tools/list` page carrying a `nextCursor` accumulates but does not stage — the catalog is
@@ -3880,6 +3889,10 @@ mod tests {
             assert_eq!(tools_list_json(&stream, "1"), Some(expected.clone()));
             assert_eq!(
                 tools_list_json(&format!("\u{feff}{stream}"), "1"),
+                Some(expected.clone())
+            );
+            assert_eq!(
+                tools_list_json(&format!("\u{feff}data: {body}{newline}{newline}"), "1"),
                 Some(expected.clone())
             );
         }

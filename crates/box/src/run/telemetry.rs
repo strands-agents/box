@@ -23,21 +23,68 @@ pub(crate) use telemetry::Collector;
 /// Re-exported on the same terms, because this module shadows the crate's own name.
 pub(crate) use telemetry::{ControlOperation, ControlRecord};
 
-/// Which policy a control record names, by file name rather than by path.
-pub(crate) fn policy_subject(sources: &[policy::Policy]) -> String {
-    if sources.is_empty() {
-        return "<no authored policy>".to_string();
+/// The policy sources a control record names: each one's file name, and the digest of its text.
+#[derive(Debug, Clone)]
+pub(crate) struct PolicyIdentity {
+    subject: String,
+    digest: Option<String>,
+}
+
+impl PolicyIdentity {
+    /// Name `sources` by file name rather than by path, with the SHA-256 of each text in order.
+    pub(crate) fn of(sources: &[policy::Policy]) -> Self {
+        if sources.is_empty() {
+            return Self {
+                subject: "<no authored policy>".to_string(),
+                digest: None,
+            };
+        }
+        let subject = sources
+            .iter()
+            .map(|source| {
+                source.origin.file_name().map_or_else(
+                    || source.origin.to_string_lossy().into_owned(),
+                    |name| name.to_string_lossy().into_owned(),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let digest = sources
+            .iter()
+            .map(|source| sha256(&source.text))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Self {
+            subject,
+            digest: Some(digest),
+        }
     }
-    sources
+
+    /// The `policy_installed` record for these sources, stating how their verdicts apply.
+    pub(crate) fn installed(&self, enforcement: &'static str) -> ControlRecord {
+        let record = ControlRecord::completed(ControlOperation::PolicyInstalled, &self.subject)
+            .enforcing(enforcement);
+        match &self.digest {
+            Some(digest) => record.digested(digest),
+            None => record,
+        }
+    }
+
+    /// The `policy_refused` record for these sources, stating `reason`.
+    pub(crate) fn refused(&self, reason: &str) -> ControlRecord {
+        ControlRecord::refused(ControlOperation::PolicyRefused, &self.subject, reason)
+    }
+}
+
+/// `text`'s SHA-256 as `sha256:` and lowercase hex, which `sha256sum` prints for the same bytes.
+fn sha256(text: &str) -> String {
+    use sha2::{Digest as _, Sha256};
+
+    let hex = Sha256::digest(text.as_bytes())
         .iter()
-        .map(|source| {
-            source.origin.file_name().map_or_else(
-                || source.origin.to_string_lossy().into_owned(),
-                |name| name.to_string_lossy().into_owned(),
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    format!("sha256:{hex}")
 }
 
 /// The effective decision that one policy enforcement point applies.
@@ -1289,6 +1336,42 @@ mod tests {
     use policy::{EgressPolicyInterceptor, GovernedBox, Policy, PolicyEngine, Principal};
     use std::path::PathBuf;
     use std::sync::Mutex;
+
+    /// **Each installed source is named with the SHA-256 of its exact text**, in the order the
+    /// subject names the sources, so a reader can check a copy of a policy with `sha256sum`.
+    #[test]
+    fn a_policy_identity_names_each_sources_digest_in_order() {
+        let source = |origin: &str, text: &str| Policy {
+            origin: PathBuf::from(origin),
+            text: text.to_string(),
+        };
+        let sources = [
+            source("/box/policy.dw", "permit(principal, action, resource);"),
+            source("/box/team.dw", ""),
+        ];
+        let identity = PolicyIdentity::of(&sources);
+        assert_eq!(identity.subject, "policy.dw, team.dw");
+        assert_eq!(
+            identity.digest.as_deref(),
+            Some(
+                "sha256:bacfa3fab8b34a87fbe68d2b949b8fb62bc093942a84fd9a08543f15a0b63ee2, \
+                 sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+            )
+        );
+        let edited = [source(
+            "/box/policy.dw",
+            "permit(principal, action, resource); ",
+        )];
+        assert_ne!(
+            PolicyIdentity::of(&edited).digest,
+            PolicyIdentity::of(&sources[..1]).digest,
+            "one byte more is another digest"
+        );
+
+        let none = PolicyIdentity::of(&[]);
+        assert_eq!(none.subject, "<no authored policy>");
+        assert_eq!(none.digest, None);
+    }
 
     /// A remote catalog that leaves a tool out is reported by the box, which takes the left-out
     /// tools from the catalogs as it stages the list.

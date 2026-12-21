@@ -32,15 +32,15 @@ const MAX_PAGES: usize = 100;
 
 /// List a remote MCP server's tools over Streamable HTTP.
 ///
-/// `auth` is an optional `(header, value)` attached to every request — resolved by the caller from
-/// the server's `[egress.<name>].secret`. Returns the aggregated response shaped as
+/// `auth` is each `(header, value)` attached to every request, resolved by the caller from the
+/// server's credentials. Returns the aggregated response shaped as
 /// `{"result":{"tools":[...]}}`.
-pub(crate) async fn list_tools(url: &str, auth: Option<(String, String)>) -> io::Result<Value> {
+pub(crate) async fn list_tools(url: &str, auth: Vec<(String, String)>) -> io::Result<Value> {
     let client = reqwest::Client::builder()
         .timeout(DISCOVERY_TIMEOUT)
         .build()
         .map_err(other)?;
-    let auth = auth.as_ref();
+    let auth = auth.as_slice();
 
     let init = post(
         &client,
@@ -128,7 +128,7 @@ async fn post(
     client: &reqwest::Client,
     url: &str,
     version: &str,
-    auth: Option<&(String, String)>,
+    auth: &[(String, String)],
     session: Option<&str>,
     body: &Value,
 ) -> io::Result<reqwest::Response> {
@@ -141,7 +141,7 @@ async fn post(
     if let Some(session) = session {
         request = request.header(SESSION_HEADER, session);
     }
-    if let Some((name, value)) = auth {
+    for (name, value) in auth {
         let name = HeaderName::from_bytes(name.as_bytes()).map_err(other)?;
         let value = HeaderValue::from_str(value).map_err(other)?;
         request = request.header(name, value);

@@ -11,7 +11,9 @@ use crate::host::{
 };
 use crate::lang::Storage;
 use crate::mcp::Servers;
-use crate::profile::{PROJECT_CONFIGURATION, Process, ProjectAccess, RECORDS, Resolved};
+use crate::profile::{
+    Filesystem, PROJECT_CONFIGURATION, Process, ProjectAccess, RECORDS, Resolved,
+};
 use crate::render::{Rules, SIGNAL_GROUPS, any_of, literal, pattern_below};
 
 /// The names and directories of one run.
@@ -60,6 +62,46 @@ pub struct Compiled {
     /// Each entry of the operator's `PATH` that is not a full path, which `box` drops from each
     /// stdio server that inherits that `PATH`, as the end of its `dropped` line.
     pub path_dropped: Vec<String>,
+    /// The `[limits.workload]` caps that `box` leaves out of a run off Linux, where Box can't
+    /// enforce them, as the end of an `ignored` line.
+    pub limits_dropped: Option<String>,
+}
+
+/// Drop each `read_file` and `write_file` of `lists` that its own `read` or `write` covers.
+fn drop_covered_files(lists: &mut Filesystem, home: &Path, resolve: &impl Fn(&str) -> PathBuf) {
+    drop_files_in_folders(&mut lists.read_file, &lists.read, home, resolve);
+    drop_files_in_folders(&mut lists.write_file, &lists.write, home, resolve);
+}
+
+/// The profile's limits as Box Core reads them, with each `[limits.workload]` cap under its Box Core
+/// key on Linux. Box Core refuses the caps on any other OS, so there they drop, and the second
+/// value names them for an `ignored` line.
+fn engine_limits(mut limits: toml::Table, linux: bool) -> (toml::Table, Option<String>) {
+    let Some(toml::Value::Table(workload)) = limits.remove("workload") else {
+        return (with_default_shell_timeout(limits), None);
+    };
+    let caps = || {
+        crate::lang::WORKLOAD_LIMITS
+            .iter()
+            .filter_map(|(key, limit)| workload.get(*key).map(|value| (*key, *limit, value)))
+    };
+    let dropped = if linux {
+        for (_, limit, value) in caps() {
+            limits.insert(limit.key().into(), value.clone());
+        }
+        None
+    } else {
+        let keys: Vec<String> = caps()
+            .map(|(key, _, _)| format!("workload.{key}"))
+            .collect();
+        (!keys.is_empty()).then(|| {
+            format!(
+                "[limits] {}: only Linux caps a box's processes, memory, and CPU",
+                keys.join(", ")
+            )
+        })
+    };
+    (with_default_shell_timeout(limits), dropped)
 }
 
 /// The profile's limits with `shell.timeout = false` (no Shell timeout) when the profile leaves it out.
@@ -164,18 +206,7 @@ pub fn compile(run: &Run<'_>) -> Result<Compiled, Error> {
             fresh
         });
     }
-    drop_files_in_folders(
-        &mut filesystem.read_file,
-        &filesystem.read,
-        run.home,
-        &resolve,
-    );
-    drop_files_in_folders(
-        &mut filesystem.write_file,
-        &filesystem.write,
-        run.home,
-        &resolve,
-    );
+    drop_covered_files(filesystem, run.home, &resolve);
     let writes: Vec<PathBuf> = filesystem
         .write
         .iter()
@@ -193,9 +224,7 @@ pub fn compile(run: &Run<'_>) -> Result<Compiled, Error> {
         add(&mut process.filesystem.deny, &deny);
     }
     for (name, tool) in &mut profile.tool {
-        let lists = &mut tool.filesystem;
-        drop_files_in_folders(&mut lists.read_file, &lists.read, run.home, &resolve);
-        drop_files_in_folders(&mut lists.write_file, &lists.write, run.home, &resolve);
+        drop_covered_files(&mut tool.filesystem, run.home, &resolve);
         refuse_file_protections(
             &format!("[tool.{name}.filesystem] deny_write"),
             &tool.filesystem.deny_write,
@@ -384,12 +413,6 @@ pub fn compile(run: &Run<'_>) -> Result<Compiled, Error> {
     if !profile.agent.ingress.is_empty() {
         experimental_features.insert("ingress".into(), true.into());
     }
-    if !profile.secret_source.is_empty()
-        || names_secret_env(&egress)
-        || names_secret_env(&profile.mcp)
-    {
-        experimental_features.insert("secret-sources".into(), true.into());
-    }
     let mut upgrade_http: Vec<toml::Value> = Vec::new();
     for host in profile
         .tools
@@ -405,12 +428,13 @@ pub fn compile(run: &Run<'_>) -> Result<Compiled, Error> {
     if !upgrade_http.is_empty() {
         gateway.insert("upgrade_http".into(), toml::Value::Array(upgrade_http));
     }
+    let (limits, limits_dropped) = engine_limits(profile.limits, cfg!(target_os = "linux"));
     let config = EngineConfig {
         name: &run.instance.name,
         box_dir: utf8(&run.instance.box_directory)?,
         policy: "policy.dw",
         file_attributes: profile.file_attributes.unwrap_or(!run.root),
-        limits: with_default_shell_timeout(profile.limits),
+        limits,
         agent: profile.agent,
         tool: profile.tool,
         egress,
@@ -460,6 +484,7 @@ pub fn compile(run: &Run<'_>) -> Result<Compiled, Error> {
         storage: profile.storage.clone(),
         unstarted,
         path_dropped,
+        limits_dropped,
     })
 }
 
@@ -1210,7 +1235,7 @@ fn with_flag_values(mut command: Vec<String>) -> Vec<String> {
 /// a path under the home, and each other such element or value as the path that it names from
 /// the folder that Box Core starts the program in. A path with a `..` step is there once more
 /// without it, because the reach check cannot follow that step through a folder that is absent.
-fn completed_paths(command: &[String], references: &[(String, String)]) -> Vec<(String, String)> {
+fn completed_paths(command: &[&str], references: &[(String, String)]) -> Vec<(String, String)> {
     let mut found = Vec::new();
     for element in command
         .iter()
@@ -1271,10 +1296,7 @@ fn without_parent_steps(path: &str) -> String {
 fn completed_by(profile: &Resolved, scheme: &str, source: &toml::Value) -> Vec<(String, String)> {
     let references =
         crate::plugin::reference_names(&profile.egress, &profile.mcp, &profile.telemetry);
-    let command: Vec<String> = strings_in(source.get("command"))
-        .into_iter()
-        .map(str::to_string)
-        .collect();
+    let command = strings_in(source.get("command"));
     completed_paths(&command, references.get(scheme).map_or(&[], Vec::as_slice))
 }
 
@@ -1647,17 +1669,6 @@ fn writable_root(path: &Path, profile: &Resolved, run: &Run<'_>) -> Option<&'sta
     .map(|(_, what)| what)
 }
 
-/// Whether a route or an MCP server of `entries` names its placeholder variable in `secret.env`,
-/// which Box Core reads only with the `secret-sources` switch.
-fn names_secret_env(entries: &toml::Table) -> bool {
-    entries.values().any(|entry| {
-        entry
-            .get("secret")
-            .and_then(|secret| secret.get("env"))
-            .is_some()
-    })
-}
-
 /// The permits that `access` gives on the project `workspace`, and the project configuration
 /// forbids.
 fn project_rules(workspace: &str, access: ProjectAccess) -> Rules {
@@ -1869,6 +1880,36 @@ fn installation_sources(profile: &Resolved) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workload_caps_become_box_core_keys_on_linux_and_an_ignored_line_elsewhere() {
+        let limits: toml::Table = "workload.processes = 64\nworkload.memory-soft = \"50%\"\n\
+                                   workload.memory = \"1G\"\n"
+            .parse()
+            .expect("TOML");
+        let (linux, dropped) = engine_limits(limits.clone(), true);
+        assert_eq!(
+            linux,
+            "processes = 64\nmemory = \"1G\"\nmemory_soft = \"50%\"\nshell.timeout = false\n"
+                .parse::<toml::Table>()
+                .expect("TOML")
+        );
+        assert_eq!(dropped, None);
+        let (macos, dropped) = engine_limits(limits, false);
+        assert_eq!(
+            macos,
+            "shell.timeout = false\n"
+                .parse::<toml::Table>()
+                .expect("TOML")
+        );
+        assert_eq!(
+            dropped.as_deref(),
+            Some(
+                "[limits] workload.processes, workload.memory, workload.memory-soft: only Linux \
+                 caps a box's processes, memory, and CPU"
+            )
+        );
+    }
 
     #[test]
     fn a_source_interpreter_through_env_is_found_on_box_cores_search_path() {
