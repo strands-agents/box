@@ -844,7 +844,7 @@ box: no relay carries callers to it, and policy decides no connection to it.
 ```toml
 [agent]
 command = ["opencode"]
-loopback_ports = [50123]
+loopback_ports = [30123]
 ```
 
 - On Linux the agent's network namespace holds its own loopback, so every port already works this
@@ -859,8 +859,11 @@ loopback_ports = [50123]
   `[::1]` first waits for its own fallback to `127.0.0.1`. On macOS 26 curl waited 0.2 seconds and
   Node's `fetch` 0.6 seconds. A client with no fallback timer, such as Python's `urllib`, waited 8
   seconds for the attempt to time out. Call `127.0.0.1:<port>` to skip the wait.
-- On macOS, when the agent's command exits, the box kills each process that it left at once. On the
-  shared loopback, a client that outlived its server would call whichever program took the port.
+- On macOS, when the agent's command exits, the box kills each process that it left in the box's
+  process group at once. On the shared loopback, a client that outlived its server would call
+  whichever program took the port.
+- A program that the agent starts in a session of its own, as `setsid` does, leaves the box's
+  process group on macOS, so the box does not kill it at the end, and it outlives the run.
 - A local process of any user can connect to the agent's server on `127.0.0.1:<port>`, as with any
   loopback port, so the server needs its own password.
 - A port of 0, a port named twice, and a port that an `[[agent.ingress]]` entry uses are refused.
@@ -870,7 +873,7 @@ loopback_ports = [50123]
 At startup on macOS the box prints each port:
 
 ```text
-strands-box: note[B0706]: [agent] the agent's own port 50123 is on 127.0.0.1; box holds [::1]:50123 until the run ends, and no relay reaches either
+strands-box: note[B0706]: [agent] the agent's own port 30123 is on 127.0.0.1; box holds [::1]:30123 until the run ends, and no relay reaches either
 ```
 
 ## `[agent.filesystem]` and `[tool.<name>.filesystem]`
