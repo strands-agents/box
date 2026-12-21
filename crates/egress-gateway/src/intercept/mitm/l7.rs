@@ -15,8 +15,8 @@ use super::{BackendDial, SharedState, http1};
 use crate::audit::Decision as AuditDecision;
 use crate::audit::EgressDecision;
 use crate::boundary::{HeaderMap, InterceptedRequest, Target};
-use crate::client::http::{ResponseCompletion, ResponseProgress, Upstream};
-use crate::effect::{ClaimedEffectPermit, EffectAttempt, McpFrame, McpListReply};
+use crate::client::http::{RequestBody, ResponseCompletion, ResponseProgress, Upstream};
+use crate::effect::{ClaimedEffectPermit, EffectAttempt, McpFrame, McpListReply, McpSource};
 use crate::error::{ProxyError, Result};
 use crate::mcp::{
     McpTarget, McpTargetIdentity, canonicalize_mcp_frame, mcp_denial_response, normalize_path,
@@ -59,6 +59,7 @@ pub(crate) async fn forward_tls(
     }
     let target = std::mem::take(&mut parsed.target);
     let originally_empty_query = has_empty_query(&target);
+    let streamed = parsed.streamed.take();
     let req = intercepted_request(connect, &target, parsed);
 
     // The post-mutation binding re-check is TLS-only, so it rides in as a closure rather than as a
@@ -66,11 +67,12 @@ pub(crate) async fn forward_tls(
     run_l7_legs(
         connect,
         backend,
-        req,
+        (req, streamed),
         originally_empty_query,
         upstream,
         // The workload connection is the CONNECT/TLS tunnel, regardless of the backend scheme.
         true,
+        upstream_tls,
         state,
         correlation,
         handshake,
@@ -116,7 +118,7 @@ fn backend_host_header(dial: &BackendDial) -> String {
 async fn run_l7_legs(
     connect: &ConnectRequest,
     backend: Option<&BackendDial>,
-    mut req: InterceptedRequest,
+    (mut req, streamed): (InterceptedRequest, Option<http1::StreamedBody>),
     originally_empty_query: bool,
     upstream: Upstream<'_>,
     // Whether the WORKLOAD connection (agent→box) is TLS, read from the caller — a CONNECT tunnel
@@ -124,6 +126,7 @@ async fn run_l7_legs(
     // leg's transport: with a re-route the box→backend leg may differ in scheme, so the plaintext
     // floor and the judged transport must read the workload side instead.
     intercepted: bool,
+    upstream_tls: bool,
     state: &SharedState,
     correlation: RequestId,
     handshake: Handshake<websocket::Upgrade>,
@@ -189,6 +192,8 @@ async fn run_l7_legs(
     };
     let websocket = handshake.is_some();
 
+    let body_bytes = |held: usize| streamed.as_ref().map_or(held, |streamed| streamed.len);
+
     // A secret rides only TLS: refuse on the same canonical target the credential match below sees.
     // The one exception is the reserved loopback name, when it is mapped to loopback, not
     // re-routed, and every matching route names it exactly: that plaintext leg never leaves the
@@ -205,7 +210,27 @@ async fn run_l7_legs(
         ));
     }
 
-    let response_checks = match state.controls.apply_exchange_request(&mut req) {
+    // A body over the read limit streams only when nothing before the upstream needs it whole: a
+    // credential (a SigV4 route hashes the payload), a backend re-route (which may sign it), and an
+    // MCP server (whose frame is classified) all read `req.body`, so each keeps the limit. A
+    // WebSocket handshake with a body never reaches here: the handshake check above refuses it.
+    if let Some(streamed) = &streamed
+        && let Some(reason) = unstreamable(
+            mcp,
+            backend.is_some(),
+            state.controls.matches_any(&req.target.as_destination()),
+        )
+    {
+        return Ok(WorkloadResponse::refusal(
+            400,
+            format!(
+                "request body length {} exceeds limit {} {reason}",
+                streamed.len, state.config.response_limits.max_body_bytes
+            )
+            .as_bytes(),
+        ));
+    }
+    let mut response_checks = match state.controls.apply_exchange_request(&mut req) {
         Ok(response_checks) => response_checks,
         Err(reason) => {
             return Ok(refuse(
@@ -278,6 +303,23 @@ async fn run_l7_legs(
         req.headers.set("Accept-Encoding", "identity");
     }
 
+    let list_request = if mcp_target
+        .as_ref()
+        .is_some_and(|(_, target)| target.method() == "tools/list")
+    {
+        match parse_list_request(&req.body) {
+            Ok(request) => Some(request),
+            Err(reason) => {
+                return Ok(refuse(
+                    reason,
+                    WorkloadResponse::refusal(403, b"MCP frame refused"),
+                ));
+            }
+        }
+    } else {
+        None
+    };
+
     // The serialized request carries the credential the request leg just attached, so the buffer is
     // wiped on drop. This is the last copy on the byte path before the transport takes it (which is
     // not `Zeroize`-aware, a known residual).
@@ -312,10 +354,12 @@ async fn run_l7_legs(
             &fwd_target,
             &forwarded_body,
         ) {
-            Ok(mutations) => {
+            Ok((mutations, redactors)) => {
                 for mutation in mutations {
                     mutation.apply(&mut req.headers, &mut req.target);
                 }
+                // The backend can echo its signing credentials, so its response is scanned too.
+                response_checks.extend(redactors);
             }
             Err(reason) => {
                 return Ok(refuse(
@@ -325,11 +369,28 @@ async fn run_l7_legs(
             }
         }
     }
+    let mcp_source = if mcp_target.is_some() {
+        let session = match mcp_request_session(&req.headers) {
+            Ok(session) => session,
+            Err(reason) => {
+                return Ok(refuse(
+                    reason,
+                    WorkloadResponse::refusal(403, b"MCP frame refused"),
+                ));
+            }
+        };
+        Some(McpSource {
+            endpoint: mcp_endpoint(connect, backend, &method, &fwd_target, upstream_tls),
+            session,
+        })
+    } else {
+        None
+    };
     let prepared_request = http1::write_request(
         &method,
         &fwd_target,
         &req.headers,
-        forwarded_body.len(),
+        body_bytes(forwarded_body.len()),
         websocket,
     )?;
     let request_attempt = EffectAttempt::HttpRequest {
@@ -337,7 +398,7 @@ async fn run_l7_legs(
         port: connect.port,
         method: &method,
         path: &workload_path,
-        body_bytes: forwarded_body.len(),
+        body_bytes: body_bytes(forwarded_body.len()),
         intercepted,
         websocket,
         mcp: mcp_target.as_ref().map(|(server, target)| {
@@ -362,6 +423,7 @@ async fn run_l7_legs(
                 },
             }
         }),
+        mcp_source,
     };
     let mut request_permit = match claim_effect(state, &request_attempt) {
         Ok(permit) => permit,
@@ -393,22 +455,13 @@ async fn run_l7_legs(
             request_permit.reply_observer(request_id.as_deref())
         });
     // The request permit follows the upstream exchange through its terminal response.
-    let cursor = mcp_target
-        .as_ref()
-        .filter(|(_, target)| target.method() == "tools/list")
-        .and_then(|_| list_cursor(&req.body));
-    let forwarded_body = match forwarded_body {
-        Cow::Owned(body) => body,
-        Cow::Borrowed(_) => std::mem::take(&mut req.body),
+    let forwarded_body = match (streamed, forwarded_body) {
+        (Some(streamed), _) => RequestBody::Streamed(streamed),
+        (None, Cow::Owned(body)) => Zeroizing::new(body).into(),
+        (None, Cow::Borrowed(_)) => Zeroizing::new(std::mem::take(&mut req.body)).into(),
     };
     let (outcome, response) = upstream
-        .send(
-            state,
-            &method,
-            prepared_request,
-            Zeroizing::new(forwarded_body),
-            handshake,
-        )
+        .send(state, &method, prepared_request, forwarded_body, handshake)
         .await;
     let response = match response {
         Ok(response) => response,
@@ -429,7 +482,7 @@ async fn run_l7_legs(
     // line as the reason.
     head.headers.remove(crate::PROXY_ORIGIN_HEADER);
 
-    let controls = match response_checks.controls(&mut head.headers) {
+    let controls = match response_checks.controls(head.status, &mut head.headers) {
         Ok(controls) => controls,
         Err(_) => {
             return Ok(WorkloadResponse::refusal(
@@ -463,15 +516,18 @@ async fn run_l7_legs(
     // the response catalog into the authority so the server's per-tool actions reach runtime
     // (docs/design/decisions.md#remote-tool-schemas-are-discovered-at-runtime-in-memory).
     // Best-effort: a staging failure warns and the catalog still returns.
-    if let Some((server, target)) = &mcp_target
-        && target.method() == "tools/list"
+    if let Some((server, _)) = &mcp_target
+        && let Some(source) = mcp_source
+        && let Some(request) = &list_request
     {
         let captured = http1::collect(body, state.config.response_limits.max_body_bytes).await?;
         if let Err(error) = state.effect_interceptor.stage_mcp_catalog(
             server,
             McpListReply {
-                session: req.headers.get("mcp-session-id"),
-                cursor: cursor.as_deref(),
+                endpoint: source.endpoint,
+                request_id: &request.id,
+                session: source.session,
+                cursor: request.cursor.as_deref(),
                 body: &captured,
             },
         ) {
@@ -532,6 +588,11 @@ pub(crate) async fn forward_plain(
     let (upstream_host, upstream_tls) = plain_upstream_leg(backend, &connect.host, upgraded);
     let upstream = make_upstream(upstream, upstream_host, upstream_tls, state, completion)?;
     let originally_empty_query = has_empty_query(&origin_target);
+    let streamed = parsed.streamed;
+    let parsed = http1::ParsedRequest {
+        streamed: None,
+        ..parsed
+    };
     let mut req = intercepted_request(connect, &origin_target, parsed);
 
     // Bind the `Host` header to the URL authority the gateway judged. A plain-HTTP request carries its
@@ -546,11 +607,12 @@ pub(crate) async fn forward_plain(
     run_l7_legs(
         connect,
         backend,
-        req,
+        (req, streamed),
         originally_empty_query,
         upstream,
         // The workload connection is plain HTTP, regardless of the backend scheme.
         false,
+        upstream_tls,
         state,
         correlation,
         Handshake::None,
@@ -589,6 +651,19 @@ fn plain_host_header(connect: &ConnectRequest, upgraded: bool) -> String {
         connect.host.clone()
     } else {
         format!("{}:{}", connect.host, connect.port)
+    }
+}
+
+/// Why a body over the read limit cannot stream to this destination, or `None` when it can.
+fn unstreamable(mcp: bool, backend: bool, credential: bool) -> Option<&'static str> {
+    if mcp {
+        Some("for an MCP server, whose frames the gateway reads whole")
+    } else if backend {
+        Some("for a re-routed destination, which may sign the body")
+    } else if credential {
+        Some("for a destination with a credential, which may sign the body")
+    } else {
+        None
     }
 }
 
@@ -666,6 +741,16 @@ impl WorkloadResponse {
             header_case: hyper::http::Extensions::new(),
             progress: None,
             relay: None,
+        }
+    }
+
+    /// The challenge that answers a caller without this box's proxy credentials.
+    pub(crate) fn proxy_authentication_required() -> Self {
+        let mut headers = HeaderMap::new();
+        headers.set("proxy-authenticate", r#"Basic realm="strands-box""#);
+        Self {
+            headers,
+            ..Self::bare(407)
         }
     }
 
@@ -763,6 +848,82 @@ fn canonicalize_request_path(path: &str) -> std::result::Result<String, String> 
     })
 }
 
+struct ListRequest {
+    id: String,
+    cursor: Option<String>,
+}
+
+fn parse_list_request(body: &[u8]) -> std::result::Result<ListRequest, &'static str> {
+    let request: serde_json::Value =
+        serde_json::from_slice(body).map_err(|_| "MCP tools/list request is invalid JSON")?;
+    let object = request
+        .as_object()
+        .ok_or("MCP tools/list request must be an object")?;
+    if object.get("jsonrpc").and_then(serde_json::Value::as_str) != Some("2.0") {
+        return Err("MCP tools/list request must name JSON-RPC version 2.0");
+    }
+    let id = object
+        .get("id")
+        .filter(|id| id.is_string() || id.is_i64() || id.is_u64())
+        .ok_or("MCP tools/list request must carry a string or integer identifier")?
+        .to_string();
+    let cursor = match object.get("params") {
+        None => None,
+        Some(serde_json::Value::Object(params)) => match params.get("cursor") {
+            None => None,
+            Some(serde_json::Value::String(cursor)) => Some(cursor.clone()),
+            Some(_) => return Err("MCP tools/list cursor must be a string"),
+        },
+        Some(_) => return Err("MCP tools/list params must be an object"),
+    };
+    Ok(ListRequest { id, cursor })
+}
+
+fn mcp_request_session(headers: &HeaderMap) -> std::result::Result<Option<&str>, &'static str> {
+    let mut values = headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("mcp-session-id"))
+        .map(|(_, value)| value);
+    let session = values.next();
+    if values.next().is_some() {
+        return Err("MCP request must carry at most one session identifier");
+    }
+    if session.is_some_and(|value| {
+        value.is_empty() || !value.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+    }) {
+        return Err("MCP session identifier must contain visible ASCII characters");
+    }
+    Ok(session)
+}
+
+fn mcp_endpoint(
+    connect: &ConnectRequest,
+    backend: Option<&BackendDial>,
+    method: &str,
+    forwarded_target: &str,
+    upstream_tls: bool,
+) -> [u8; 32] {
+    let (host, port) = backend.map_or((connect.host.as_str(), connect.port), |dial| {
+        (dial.host.as_str(), dial.port)
+    });
+    let mut context = ring::digest::Context::new(&ring::digest::SHA256);
+    context.update(b"strands-box/mcp-endpoint/v1");
+    context.update(&[u8::from(upstream_tls)]);
+    context.update(&port.to_be_bytes());
+    for value in [
+        method.as_bytes(),
+        host.as_bytes(),
+        forwarded_target.as_bytes(),
+    ] {
+        context.update(&(value.len() as u64).to_be_bytes());
+        context.update(value);
+    }
+    let digest = context.finish();
+    let mut endpoint = [0; 32];
+    endpoint.copy_from_slice(digest.as_ref());
+    endpoint
+}
+
 /// Why a canonical path could resolve outside a backend path prefix, or `None` when it cannot.
 fn escapes_backend_prefix(path: &str) -> Option<&'static str> {
     if path.contains(';') {
@@ -808,16 +969,6 @@ fn escapes_backend_prefix(path: &str) -> Option<&'static str> {
         }
     }
     None
-}
-
-/// The `params.cursor` a `tools/list` request names.
-fn list_cursor(body: &[u8]) -> Option<String> {
-    let request: serde_json::Value = serde_json::from_slice(body).ok()?;
-    request
-        .get("params")?
-        .get("cursor")?
-        .as_str()
-        .map(str::to_string)
 }
 
 pub(crate) fn judged_path(target: &str) -> String {
@@ -916,6 +1067,97 @@ fn validate_request_binding(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalog_endpoint_identity_separates_scheme_authority_path_and_query() {
+        let connection = connect("tools.example", 443);
+        let target = "/mcp?tenant=one";
+        let identity = mcp_endpoint(&connection, None, "POST", target, true);
+        assert_eq!(
+            identity,
+            mcp_endpoint(&connection, None, "POST", target, true)
+        );
+        assert_ne!(
+            identity,
+            mcp_endpoint(&connection, None, "POST", target, false)
+        );
+        assert_ne!(
+            identity,
+            mcp_endpoint(&connection, None, "GET", target, true)
+        );
+        assert_ne!(
+            identity,
+            mcp_endpoint(&connect("other.example", 443), None, "POST", target, true)
+        );
+        assert_ne!(
+            identity,
+            mcp_endpoint(&connect("tools.example", 8443), None, "POST", target, true)
+        );
+        for other in ["/other?tenant=one", "/mcp?tenant=two", "/mc?ptenant=one"] {
+            assert_ne!(
+                identity,
+                mcp_endpoint(&connection, None, "POST", other, true)
+            );
+        }
+        assert_ne!(
+            mcp_endpoint(&connection, None, "POST", "/mcp", true),
+            mcp_endpoint(&connection, None, "POST", "/mcp?", true)
+        );
+    }
+
+    #[test]
+    fn list_requests_retain_identifier_type_and_cursor() {
+        for (id, expected) in [
+            (serde_json::json!(1), "1"),
+            (serde_json::json!("1"), "\"1\""),
+        ] {
+            let body = serde_json::json!({"jsonrpc":"2.0", "id":id, "method":"tools/list", "params":{"cursor":"next"}});
+            let request = parse_list_request(&serde_json::to_vec(&body).unwrap()).unwrap();
+            assert_eq!(request.id, expected);
+            assert_eq!(request.cursor.as_deref(), Some("next"));
+        }
+        let request =
+            parse_list_request(br#"{"jsonrpc":"2.0","id":7,"method":"tools/list"}"#).unwrap();
+        assert!(request.cursor.is_none());
+    }
+
+    #[test]
+    fn malformed_list_requests_cannot_become_catalog_discovery() {
+        for body in [
+            serde_json::json!({"id":1,"method":"tools/list"}),
+            serde_json::json!({"jsonrpc":"1.0","id":1,"method":"tools/list"}),
+            serde_json::json!({"jsonrpc":"2.0","method":"tools/list"}),
+            serde_json::json!({"jsonrpc":"2.0","id":null,"method":"tools/list"}),
+            serde_json::json!({"jsonrpc":"2.0","id":true,"method":"tools/list"}),
+            serde_json::json!({"jsonrpc":"2.0","id":[],"method":"tools/list"}),
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":null}),
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"cursor":null}}),
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"cursor":1}}),
+        ] {
+            assert!(
+                parse_list_request(&serde_json::to_vec(&body).unwrap()).is_err(),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn mcp_session_identity_refuses_ambiguous_or_invalid_headers() {
+        assert_eq!(mcp_request_session(&HeaderMap::new()).unwrap(), None);
+        let valid =
+            HeaderMap::from_pairs([("Mcp-Session-Id".to_string(), "opaque-value".to_string())]);
+        assert_eq!(mcp_request_session(&valid).unwrap(), Some("opaque-value"));
+        for value in ["", "with space", "with\tcontrol", "café"] {
+            let headers =
+                HeaderMap::from_pairs([("Mcp-Session-Id".to_string(), value.to_string())]);
+            assert!(mcp_request_session(&headers).is_err());
+        }
+        let duplicate = HeaderMap::from_pairs([
+            ("Mcp-Session-Id".to_string(), "first".to_string()),
+            ("mcp-session-id".to_string(), "second".to_string()),
+        ]);
+        assert!(mcp_request_session(&duplicate).is_err());
+    }
 
     /// An upgraded request speaks TLS to its own host; a backend still decides the leg.
     #[test]

@@ -56,6 +56,7 @@ pub(crate) fn resolve(
 ) -> Result<Resolved, Error> {
     let credentials = Credentials::of(&merged.table, &merged.sources);
     let additions = merged.mcp_packs.clone();
+    let grant_sources = merged.mcp_grant_sources.clone();
     let (mut resolved, mcp_sources) = resolve_tools(merged, sources, inputs, path, &credentials)?;
     let programs: Vec<(String, String)> = resolved
         .processes()
@@ -110,6 +111,7 @@ pub(crate) fn resolve(
             project,
             profile: path,
             additions: &additions,
+            grant_sources: &grant_sources,
             refusals: &resolved.storage.refusals,
             egress: &resolved.egress,
             programs: &programs,
@@ -310,6 +312,7 @@ fn resolve_tools(
         hidden_tools,
         grammars,
         mcp_packs: _,
+        mcp_grant_sources: _,
         sources: owners,
     } = merged;
     refuse_hidden_dependencies(&table, &hidden_tools).map_err(invalid)?;
@@ -483,7 +486,7 @@ pub(crate) fn drop_dependencies(table: &mut toml::Table, names: &[String]) {
 /// the box, and the host paths that a secret source protects, which no storage row brings in.
 #[derive(Debug, Clone, Default)]
 pub struct Credentials {
-    /// Each variable that an `env://` reference reads or a `secret.env` names.
+    /// Each variable that an `env://` reference reads or the `env` of a credential names.
     routed: Vec<String>,
     /// Each `pass-secret-env` entry of a secret source, with the source that passes it.
     passed: Vec<(String, String)>,
@@ -621,7 +624,8 @@ impl Credentials {
 
 /// Every variable that a credential names: the variable an `env://NAME` reference in `value` reads,
 /// or the `secret://NAME` alias of a telemetry reference, after its white space as Box Core reads a
-/// telemetry reference, and the placeholder variable that a `secret.env` names.
+/// telemetry reference, and each placeholder variable that a `secret.env` or a
+/// `credential.<id>.env` names, as one name or a list.
 pub fn credential_variables(value: &toml::Value, found: &mut Vec<String>) {
     match value {
         toml::Value::String(text) => {
@@ -639,14 +643,16 @@ pub fn credential_variables(value: &toml::Value, found: &mut Vec<String>) {
             }
         }
         toml::Value::Table(table) => {
-            if let Some(name) = table
-                .get("secret")
-                .map(lang::unwrapped)
-                .and_then(|secret| secret.get("env"))
-                .map(lang::unwrapped)
-                .and_then(toml::Value::as_str)
-            {
-                found.push(name.to_string());
+            let credentials = table.get("secret").into_iter().chain(
+                table
+                    .get("credential")
+                    .map(lang::unwrapped)
+                    .and_then(toml::Value::as_table)
+                    .into_iter()
+                    .flat_map(toml::Table::values),
+            );
+            for credential in credentials {
+                found.extend(env_names(lang::unwrapped(credential)).map(str::to_string));
             }
             for (_, item) in table {
                 credential_variables(item, found);
@@ -654,4 +660,16 @@ pub fn credential_variables(value: &toml::Value, found: &mut Vec<String>) {
         }
         _ => {}
     }
+}
+
+/// Each variable that the `env` of one credential names, written as one name or a list.
+pub(crate) fn env_names(credential: &toml::Value) -> impl Iterator<Item = &str> {
+    let env = credential.get("env").map(lang::unwrapped);
+    env.and_then(toml::Value::as_str).into_iter().chain(
+        env.and_then(toml::Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(lang::unwrapped)
+            .filter_map(toml::Value::as_str),
+    )
 }

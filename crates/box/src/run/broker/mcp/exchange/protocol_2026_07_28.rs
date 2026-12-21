@@ -41,7 +41,8 @@ pub(super) async fn handle_request(
             return Ok(ProgramAction::Continue);
         }
     };
-    let (key, id) = require_request_id(request)?;
+    let (key, id) =
+        require_request_id(request).map_err(|refusal| refuse_frame(exchange, refusal))?;
     if exchange.connection.in_flight.contains(&key) {
         return refuse_reused_id(exchange, Some(&id)).await;
     }
@@ -224,9 +225,12 @@ pub(super) fn cancel_request(request: &Value, exchange: &mut Exchange<'_>) -> io
         return Ok(());
     }
     let Some(id) = request["params"].get("requestId") else {
-        return Err(invalid_data("MCP cancellation needs a requestId"));
+        return Err(refuse_frame(
+            exchange,
+            invalid_data("MCP cancellation needs a requestId"),
+        ));
     };
-    let key = id_key(id)?;
+    let key = id_key(id).map_err(|refusal| refuse_frame(exchange, refusal))?;
     if exchange.connection.modern_requests.contains_key(&key)
         && !exchange.connection.cancelled.contains_key(&key)
     {
@@ -234,16 +238,18 @@ pub(super) fn cancel_request(request: &Value, exchange: &mut Exchange<'_>) -> io
             record_response_leg(exchange, call, CallEnd::Ended(policy::McpReply::Cancelled))?;
         }
         if exchange.connection.cancelled.len() >= protocol_2026_07_28::MAXIMUM_CANCELLED {
-            return Err(invalid_data(
-                "too many retained cancelled MCP requests; reconnect",
+            return Err(refuse_frame(
+                exchange,
+                invalid_data("too many retained cancelled MCP requests; reconnect"),
             ));
         }
         let bytes = key.capacity() + retained_request_bytes(exchange.connection, &key);
         if exchange.connection.cancelled.values().sum::<usize>() + bytes
             > protocol_2026_07_28::MAXIMUM_CANCELLED_BYTES
         {
-            return Err(invalid_data(
-                "too much retained cancelled MCP request data; reconnect",
+            return Err(refuse_frame(
+                exchange,
+                invalid_data("too much retained cancelled MCP request data; reconnect"),
             ));
         }
         if exchange.connection.lists.remove(&key).is_some() {

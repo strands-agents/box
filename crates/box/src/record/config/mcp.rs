@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{BoxError, ConfigError};
 use crate::record::config::egress::{EgressBackend, EgressSecret};
-use crate::record::config::process::{ContainedMcp, Filesystem, NetworkConfig, ProcessSpec};
+use crate::record::config::process::{
+    ContainedMcp, Filesystem, MachTable, NetworkConfig, ProcessSpec,
+};
 
 /// One `[mcp.<name>]` entry, as the operator writes it. The `type` field selects the transport:
 /// a `stdio` server is a child process started behind the broker; an `http` server is a remote
@@ -52,6 +54,9 @@ pub(crate) enum McpEntry {
         /// How the server reaches the network, from `[mcp.<name>.network]`.
         #[serde(default, skip_serializing_if = "NetworkConfig::is_default")]
         network: NetworkConfig,
+        /// The macOS Mach services the server may register and look up, from `[mcp.<name>.mach]`.
+        #[serde(default, skip_serializing_if = "MachTable::is_empty")]
+        mach: MachTable,
     },
     /// A remote MCP server reached over HTTP. `destinations` are its egress hosts; `secret` is the
     /// optional credential the gateway attaches; `backends` re-routes its requests to an
@@ -63,6 +68,9 @@ pub(crate) enum McpEntry {
         /// The credential to attach, if the entry names one.
         #[serde(default)]
         secret: Option<EgressSecret>,
+        /// Each credential of a server that attaches several, keyed by its id.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        credential: BTreeMap<String, EgressSecret>,
         /// The backends this server re-routes to. At most one at launch; an empty list means the box
         /// dials the server's own host. Reuses the egress backend shape, validation, and gateway path.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -80,6 +88,8 @@ pub(crate) struct HttpMcp {
     pub(crate) destinations: Vec<String>,
     /// The credential to attach, if the entry names one.
     pub(crate) secret: Option<EgressSecret>,
+    /// Each credential of a server that attaches several, keyed by its id.
+    pub(crate) credential: BTreeMap<String, EgressSecret>,
     /// The backends this server re-routes to, carried to the egress fan-out unchanged.
     pub(crate) backends: Vec<EgressBackend>,
 }
@@ -149,6 +159,7 @@ pub(crate) fn contained_specs(
                 env,
                 filesystem,
                 network,
+                mach,
                 ..
             } => Some((
                 name.clone(),
@@ -161,6 +172,7 @@ pub(crate) fn contained_specs(
                         env: env.clone(),
                         filesystem: filesystem.clone(),
                         network: (!network.is_default()).then(|| network.clone()),
+                        mach: mach.clone(),
                         grammar: None,
                         ingress: Vec::new(),
                     },
@@ -192,11 +204,13 @@ pub(crate) fn partition(
             McpEntry::Http {
                 destinations,
                 secret,
+                credential,
                 backends,
             } => http.push(HttpMcp {
                 name: name.clone(),
                 destinations: destinations.clone(),
                 secret: secret.clone(),
+                credential: credential.clone(),
                 backends: backends.clone(),
             }),
         }
@@ -1020,6 +1034,7 @@ mod tests {
             McpEntry::Stdio {
                 argument_wildcards: false,
                 file_watching: false,
+                mach: Default::default(),
                 native_filesystem_policy: None,
                 command: vec!["issues-mcp".to_string()],
                 workspace: None,
@@ -1043,6 +1058,7 @@ mod tests {
                 destinations,
                 secret,
                 backends,
+                ..
             } => {
                 assert_eq!(destinations, ["api.githubcopilot.com"]);
                 assert!(secret.is_some(), "the named credential is carried");

@@ -20,10 +20,7 @@ pub(crate) const MAX_LISTENERS: usize = 5;
 
 /// Refuse a list no run could honor: each entry, and the rules that span entries.
 pub(crate) fn validate_all(entries: &[Ingress], owner: &str) -> Result<(), ConfigError> {
-    let refuse = |reason: String| ConfigError::Process {
-        table: format!("[{}.ingress]]", owner.trim_end_matches(']')),
-        reason,
-    };
+    let refuse = |reason: String| refusal(owner, reason);
     if entries.len() > MAX_LISTENERS {
         return Err(refuse(format!(
             "{} entries declared; an agent may declare at most {MAX_LISTENERS}",
@@ -34,9 +31,9 @@ pub(crate) fn validate_all(entries: &[Ingress], owner: &str) -> Result<(), Confi
         entry.validate(owner)?;
     }
     for (index, entry) in entries.iter().enumerate() {
-        let listen = entry.listen_address().map(|address| address.port());
+        let listen = entry.listen_port();
         for other in &entries[index + 1..] {
-            if listen.is_some() && listen == other.listen_address().map(|address| address.port()) {
+            if listen.is_some() && listen == other.listen_port() {
                 return Err(refuse(format!(
                     "two entries listen on port {}; each entry needs its own `listen` port",
                     listen.unwrap_or_default()
@@ -66,18 +63,28 @@ pub(crate) fn validate_all(entries: &[Ingress], owner: &str) -> Result<(), Confi
     Ok(())
 }
 
+/// A refusal of an `[[agent.ingress]]` list or entry, naming the table `owner` that declares it.
+fn refusal(owner: &str, reason: String) -> ConfigError {
+    ConfigError::Process {
+        table: format!("[{}.ingress]]", owner.trim_end_matches(']')),
+        reason,
+    }
+}
+
 impl Ingress {
     /// The address the box binds, or `None` when `listen` is not an IP address and port.
     pub(crate) fn listen_address(&self) -> Option<std::net::SocketAddr> {
         self.listen.parse().ok()
     }
 
+    /// The port the box binds, or `None` when `listen` is not an IP address and port.
+    fn listen_port(&self) -> Option<u16> {
+        self.listen_address().map(|address| address.port())
+    }
+
     /// Refuse an `ingress` no run could honor, naming the table `owner` that declares it.
     pub(crate) fn validate(&self, owner: &str) -> Result<(), ConfigError> {
-        let refuse = |reason: String| ConfigError::Process {
-            table: format!("[{}.ingress]]", owner.trim_end_matches(']')),
-            reason,
-        };
+        let refuse = |reason: String| refusal(owner, reason);
         match self.listen_address() {
             None => {
                 return Err(refuse(format!(
@@ -93,9 +100,7 @@ impl Ingress {
         if self.workload_port == 0 {
             return Err(refuse("`workload_port` must not be 0".into()));
         }
-        if cfg!(target_os = "macos")
-            && self.listen_address().map(|address| address.port()) == Some(self.workload_port)
-        {
+        if cfg!(target_os = "macos") && self.listen_port() == Some(self.workload_port) {
             return Err(refuse(format!(
                 "`listen` and `workload_port` are both {}; on macOS the agent shares the host's \
                  network, so the box and the agent cannot listen on one port",

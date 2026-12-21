@@ -104,7 +104,7 @@ jobs:
         # rust-cache keys include the runner OS and architecture, so each
         # matrix leg gets its own cache entry; `key` keeps the two halves' builds apart. Only a
         # push to the default branch writes the cache; same guard as verdict-hermetic.yml.
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.part }}
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
@@ -154,7 +154,7 @@ jobs:
         # the current pack. Long-term fix — widen the `node` pack or
         # resolve Node dynamically — tracked at
         # https://github.com/strands-agents/box/issues/9.
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@v7.2.0
         with:
           node-version: '22'
 
@@ -197,6 +197,32 @@ jobs:
           python3 scripts/check-linux-test-output.py linux-workspace-tests.log | tee -a "$GITHUB_STEP_SUMMARY"
           exit "$test_status"
 
+      - name: Run the cgroup placement tests from a login session and from a service
+        # A capped box moves itself out of a login session and refuses from a service, and the
+        # runner's own cgroup is only one of them. systemd-run starts the test binary in each: with
+        # PAMName=login, logind opens a real session; without it, a system service. Neither may skip.
+        shell: bash
+        if: runner.os == 'Linux' && matrix.part == 'box' && inputs.filter == ''
+        run: |
+          set -euo pipefail
+          bin=$(find target/debug/deps -maxdepth 1 -type f -executable -name 'box_resource_limits-*' -printf '%T@ %p\n' | sort -n | tail -1 | cut -d' ' -f2)
+          as_runner() {
+            sudo systemd-run --uid="$(id -u)" --gid="$(id -g)" --wait --pipe --collect --quiet \
+              --working-directory="$PWD" -E PATH="$PATH" -E HOME="$HOME" "$@"
+          }
+          as_runner -p PAMName=login "$bin" --exact --nocapture --test-threads=1 \
+            a_box_outside_a_delegated_cgroup_asks_its_users_systemd_for_a_scope \
+            an_unenforceable_limit_refuses_to_start_and_names_the_fix \
+            the_workload_cannot_reach_the_user_bus 2>&1 | tee placement-session.log
+          as_runner "$bin" --exact --nocapture --test-threads=1 \
+            a_box_a_service_starts_refuses_rather_than_leave_the_services_cgroup 2>&1 | tee placement-service.log
+          if grep -n 'skipping' placement-session.log placement-service.log; then
+            echo "A cgroup placement test skipped where it must run." >&2
+            exit 1
+          fi
+          grep -q 'test result: ok. 3 passed' placement-session.log
+          grep -q 'test result: ok. 1 passed' placement-service.log
+
       - name: Test Linux native filesystem forwarding
         if: ${{ !cancelled() && runner.os == 'Linux' && matrix.part == 'others' && inputs.filter == '' }}
         shell: bash
@@ -235,16 +261,11 @@ jobs:
       - name: Check the native filesystem test package (macOS only)
         if: ${{ !cancelled() && matrix.os == 'macos-latest' && matrix.part == 'others' && inputs.filter == '' }}
         run: |
+          cargo test --locked -p strands-box --test macos_file_enforcement
           cargo test --manifest-path test-native-filesystem/Cargo.toml --locked --no-run
           cargo test --manifest-path test-native-filesystem/Cargo.toml --locked --test bridge -- --nocapture
           cargo fmt --manifest-path test-native-filesystem/Cargo.toml --check
           cargo clippy --manifest-path test-native-filesystem/Cargo.toml --locked --all-targets --all-features -- -D warnings
-
-      - name: Test native startup without native enforcement in both history modes (macOS only)
-        if: ${{ !cancelled() && matrix.os == 'macos-latest' && matrix.part == 'others' && inputs.filter == '' }}
-        run: |
-          cargo test --locked -p strands-box --test macos_file_enforcement
-          cargo test --locked -p strands-box --no-default-features --test macos_file_enforcement
 
       - name: Test signed receipt checker (macOS only)
         if: ${{ !cancelled() && matrix.os == 'macos-latest' && matrix.part == 'others' && inputs.filter == '' }}
@@ -264,9 +285,7 @@ jobs:
           echo "Native startup-refusal tests, the native test package, and the receipt checker passed. The adapter and configuration tests run in Unit Tests (box, macos-latest). The full signed native enforcement suite did not run." >> "$GITHUB_STEP_SUMMARY"
           echo "Signed receipt freshness: ${RECEIPT_OUTCOME} (informational only)." >> "$GITHUB_STEP_SUMMARY"
 
-      # History persistence: the batched default and the per-event opt-out, each built apart
-      # from the all-feature build above. They run after a unit-test failure, and a filtered
-      # dispatch skips them. Each mode's test waits for its own build.
+      # Exercise crash recovery and the history worker in the standard build.
       - name: "History persistence (default): build Box and launcher binaries"
         id: history_default_build
         if: ${{ !cancelled() && matrix.part == 'others' && inputs.filter == '' }}
@@ -285,13 +304,12 @@ jobs:
         shell: bash
         env:
           CARGO_INCREMENTAL: "0"
-          CARGO_FEATURE_ARGS: ""
           HISTORY_LOG: crash-recovery-default.log
           EXPERIMENTAL_X86_SUPPORT: ${{ runner.os == 'Linux' && runner.arch == 'X64' && 'TRUE' || '' }}
         run: |
           set -o pipefail
           set +e
-          cargo test --locked -p strands-box $CARGO_FEATURE_ARGS --test box_killed_run -- --show-output \
+          cargo test --locked -p strands-box --test box_killed_run -- --show-output \
             2>&1 | tee "$HISTORY_LOG"
           test_status=$?
           set -e
@@ -323,64 +341,17 @@ jobs:
         run: |
           set -o pipefail
           cargo test --locked -p strands-box --lib \
-            run::hosted::tests::hosted_idle_timer_flushes_pending_history_without_shutdown \
-            -- --exact --show-output 2>&1 | tee default-idle-history.log
+            run::hosted::tests::hosted_ -- --show-output 2>&1 | tee default-history.log
           python3 - <<'PYTHON'
           from pathlib import Path
           import re
 
-          output = Path("default-idle-history.log").read_text()
-          output = re.sub(r"\x1b\[[0-9;]*m", "", output)
-          expected = "test run::hosted::tests::hosted_idle_timer_flushes_pending_history_without_shutdown ... ok"
-          if expected not in output or not re.search(r"^test result: ok\. 1 passed; 0 failed; 0 ignored;", output, re.MULTILINE):
-              raise SystemExit("Expected the default build to execute and pass the idle history test.")
-          PYTHON
-
-      - name: "History persistence (per-event): build Box and launcher binaries"
-        id: history_per_event_build
-        if: ${{ !cancelled() && matrix.part == 'others' && inputs.filter == '' }}
-        env:
-          CARGO_INCREMENTAL: "0"
-        run: cargo build --locked -p strands-box -p strands-box-containment --bins --no-default-features
-
-      - name: "History persistence (per-event): install launcher images (Linux only)"
-        if: ${{ !cancelled() && runner.os == 'Linux' && steps.history_per_event_build.outcome == 'success' }}
-        run: |
-          install -m 0755 target/debug/strands-box-sock-alias target/debug/deps/strands-box-sock-alias
-          install -m 0755 target/debug/strands-box-contain-trampoline target/debug/deps/strands-box-contain-trampoline
-
-      - name: "History persistence (per-event): test crash recovery"
-        if: ${{ !cancelled() && steps.history_per_event_build.outcome == 'success' }}
-        shell: bash
-        env:
-          CARGO_INCREMENTAL: "0"
-          CARGO_FEATURE_ARGS: --no-default-features
-          HISTORY_LOG: crash-recovery-per-event.log
-          EXPERIMENTAL_X86_SUPPORT: ${{ runner.os == 'Linux' && runner.arch == 'X64' && 'TRUE' || '' }}
-        run: |
-          set -o pipefail
-          set +e
-          cargo test --locked -p strands-box $CARGO_FEATURE_ARGS --test box_killed_run -- --show-output \
-            2>&1 | tee "$HISTORY_LOG"
-          test_status=$?
-          set -e
-          if [ "$test_status" -ne 0 ]; then
-            exit "$test_status"
-          fi
-          if [ "$RUNNER_OS" = Linux ]; then
-            python3 scripts/check-linux-test-output.py "$HISTORY_LOG" | tee -a "$GITHUB_STEP_SUMMARY"
-          fi
-          python3 - <<'PYTHON'
-          import os
-          from pathlib import Path
-          import re
-
-          output = Path(os.environ["HISTORY_LOG"]).read_text()
-          output = re.sub(r"\x1b\[[0-9;]*m", "", output)
-          results = re.findall(r"^test result:.*$", output, re.MULTILINE)
-          expected = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;"
-          if len(results) != 1 or not results[0].startswith(expected):
-              raise SystemExit("Expected one passing crash-recovery test with no ignored or filtered cases.")
+          output = Path("default-history.log").read_text()
+          lines = re.sub(r"\x1b\[[0-9;]*m", "", output).splitlines()
+          for name in ("hosted_idle_timer_flushes_pending_history_without_shutdown",
+                       "hosted_shutdown_flushes_pending_history_without_dropping_the_engine"):
+              if f"test run::hosted::tests::{name} ... ok" not in lines:
+                  raise SystemExit(f"Expected the standard build to run and pass {name}.")
           PYTHON
 
       - name: Upload history persistence output
@@ -390,13 +361,12 @@ jobs:
           name: history-persistence-${{ matrix.os }}
           path: |
             crash-recovery-default.log
-            crash-recovery-per-event.log
-            default-idle-history.log
+            default-history.log
           if-no-files-found: warn
 
   # The deterministic containment suite (test-integ/) on macOS: the macOS leg of
   # containment-deterministic.yml. It has its own runner so it runs beside the unit tests;
-  # the history persistence modes share one runner, so a push still holds four macOS runners.
+  # the history persistence checks share one runner, so a push still holds four macOS runners.
   containment-macos:
     name: Containment (macos-latest)
     if: ${{ inputs.containment_macos && contains(fromJSON(inputs.os), 'macos-latest') }}
@@ -414,7 +384,7 @@ jobs:
       - name: Cache cargo for the deterministic suite
         # A distinct shared-key keeps the release target and the standalone
         # test-integ crate apart from the unit-test cache.
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: containment-deterministic
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
@@ -435,7 +405,7 @@ jobs:
 
       - name: Install Node 22
         # See the unit-test job: Homebrew's Node 24 needs a library the node pack does not grant.
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@v7.2.0
         with:
           node-version: '22'
 
@@ -501,7 +471,7 @@ jobs:
         run: rustup component add rustfmt clippy
 
       - name: Cache cargo
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 

@@ -21,5 +21,5 @@ pub(crate) use admission::admit_server;
 pub(crate) use discovery::CompletionOutcome;
 pub(crate) use discovery::report_omitted;
 pub(crate) use discovery::{DiscoveryRegistry, DiscoveryRegistryHost, DiscoveryReleaseGuard};
-pub(crate) use exchange::McpProgram;
+pub(crate) use exchange::{McpProgram, is_server_stop};
 pub(crate) use server::{RunningMcpServer, list_tools};

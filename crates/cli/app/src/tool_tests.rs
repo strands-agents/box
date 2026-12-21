@@ -806,11 +806,7 @@ fn a_script_inherits_its_interpreters_reads_with_the_deny_that_narrows_them() {
         "app",
         "extend = [\"rt\"]\n[tool.app]\nprogram = \"app\"\nhosts = [\"example.com\"]",
     );
-    let generated = trial(&host, &[&trees.path("rt/bin"), &trees.path("app/bin")])
-        .with("app")
-        .tools(Vec::<String>::new())
-        .generate()
-        .expect("a configuration");
+    let generated = app_trial(&host, &[&trees.path("rt/bin"), &trees.path("app/bin")]);
     let app = tool(&generated, "app");
     assert!(
         strings(&app["filesystem"]["read"]).contains(&text(&runtime)),
@@ -869,11 +865,7 @@ fn a_script_reads_its_interpreter_file_once() {
              [tool.app.filesystem]\nread_file = [{interpreter:?}, {alias:?}]"
         ),
     );
-    let generated = trial(&host, &[&trees.path("rt/bin"), &trees.path("app/bin")])
-        .with("app")
-        .tools(Vec::<String>::new())
-        .generate()
-        .expect("a configuration");
+    let generated = app_trial(&host, &[&trees.path("rt/bin"), &trees.path("app/bin")]);
     let app = tool(&generated, "app");
     assert_eq!(strings(&app["filesystem"]["read_file"]), [text(&alias)]);
     assert!(
@@ -927,11 +919,7 @@ fn a_tool_keeps_a_read_file_link_and_resolves_other_grants() {
                 state = readable.join("state"),
             ),
         );
-        let generated = trial(&host, &[&trees.path("app/bin")])
-            .with("app")
-            .tools(Vec::<String>::new())
-            .generate()
-            .expect("a configuration");
+        let generated = app_trial(&host, &[&trees.path("app/bin")]);
         let app = tool(&generated, "app");
         let expected = if covered {
             vec![text(&second)]
@@ -948,8 +936,35 @@ fn a_tool_keeps_a_read_file_link_and_resolves_other_grants() {
         let write = strings(&app["filesystem"]["write"]);
         assert!(write.contains(&text(&writable)), "{app}");
         assert!(!write.contains(&text(&readable.join("writable"))), "{app}");
-        assert_eq!(strings(&app["filesystem"]["write_file"]), [text(&state)]);
+        assert!(app["filesystem"].get("write_file").is_none(), "{app}");
     }
+}
+
+#[test]
+fn a_tool_file_entry_inside_its_read_folder_is_dropped() {
+    let host = FakeHost::new();
+    let trees = Trees::new();
+    binary(&trees.path("app/bin/app"));
+    let folder = trees.folder("data");
+    let inside = folder.join("inside.json");
+    write(&inside, "{}");
+    let outside = trees.path("other/outside.json");
+    write(&outside, "{}");
+    pack(
+        &host,
+        "app",
+        &format!(
+            "[tool.app]\nprogram = \"app\"\n[tool.app.filesystem]\n\
+             read = [{folder:?}]\nread_file = [{inside:?}, {outside:?}]"
+        ),
+    );
+    let generated = app_trial(&host, &[&trees.path("app/bin")]);
+    let app = tool(&generated, "app");
+    assert_eq!(
+        strings(&app["filesystem"]["read_file"]),
+        [text(&outside)],
+        "{app}"
+    );
 }
 
 #[test]
@@ -969,11 +984,7 @@ fn a_script_preserves_its_own_exact_interpreter_read() {
             text(&interpreter)
         ),
     );
-    let generated = trial(&host, &[&trees.path("python/bin"), &trees.path("app/bin")])
-        .with("app")
-        .tools(Vec::<String>::new())
-        .generate()
-        .expect("a configuration");
+    let generated = app_trial(&host, &[&trees.path("python/bin"), &trees.path("app/bin")]);
     let app = tool(&generated, "app");
     assert_eq!(
         strings(&app["filesystem"]["read_file"]),
@@ -1033,11 +1044,7 @@ fn a_missing_tool_a_skipped_interpreter_and_a_missing_path_each_leave_the_run_go
         .search_path(host.own_search_path())
         .generate()
         .expect("a configuration");
-    let skipped: Vec<&str> = generated
-        .skipped()
-        .iter()
-        .map(|(name, _)| name.as_str())
-        .collect();
+    let skipped = skipped_names(&generated);
     assert_eq!(skipped, ["node (@box/node)", "npm (@box/npm)"]);
     assert!(
         generated
@@ -1182,16 +1189,8 @@ fn a_script_whose_interpreter_lies_under_a_write_grant_is_skipped() {
             text(&trees.path("writable/rt"))
         ),
     );
-    let generated = trial(&host, &[&trees.path("writable"), &trees.path("clean")])
-        .with("app")
-        .tools(Vec::<String>::new())
-        .generate()
-        .expect("a configuration");
-    let skipped: Vec<&str> = generated
-        .skipped()
-        .iter()
-        .map(|(name, _)| name.as_str())
-        .collect();
+    let generated = app_trial(&host, &[&trees.path("writable"), &trees.path("clean")]);
+    let skipped = skipped_names(&generated);
     assert!(skipped.contains(&"rt (rt)"), "{skipped:?}");
     assert!(skipped.contains(&"app (app)"), "{skipped:?}");
     assert!(
@@ -1220,16 +1219,8 @@ fn a_script_whose_env_lies_under_a_write_grant_is_skipped() {
             text(&trees.path("writable/env"))
         ),
     );
-    let generated = trial(&host, &[&trees.path("rt"), &trees.path("clean")])
-        .with("app")
-        .tools(Vec::<String>::new())
-        .generate()
-        .expect("a configuration");
-    let skipped: Vec<&str> = generated
-        .skipped()
-        .iter()
-        .map(|(name, _)| name.as_str())
-        .collect();
+    let generated = app_trial(&host, &[&trees.path("rt"), &trees.path("clean")]);
+    let skipped = skipped_names(&generated);
     assert_eq!(skipped, vec!["app (app)"], "the env a box can write");
 }
 
@@ -1602,11 +1593,7 @@ fn a_tool_pack_script_inherits_its_interpreter_and_runs_it_first_on_path() {
          program = \"app\"\nsearch = [{ env = \"PATH\" }]\n[run]\n\
          command = [\"${{ inputs.app.path }}\"]\nhosts = [\"example.com\"]",
     );
-    let generated = trial(&host, &[&trees.path("rt/bin"), &trees.path("app/bin")])
-        .with("app")
-        .tools(Vec::<String>::new())
-        .generate()
-        .expect("a configuration");
+    let generated = app_trial(&host, &[&trees.path("rt/bin"), &trees.path("app/bin")]);
     let rt = tool(&generated, "rt");
     assert!(
         strings(&rt["filesystem"]["read"]).contains(&text(&trees.path("rt/lib"))),
@@ -1792,6 +1779,24 @@ fn greet(
         binary(&bin.join("greet"));
     }
     bin
+}
+
+/// The configuration for the operator's `app` pack with no optional tool pack.
+fn app_trial(host: &FakeHost, search: &[&Path]) -> Trialed {
+    trial(host, search)
+        .with("app")
+        .tools(Vec::<String>::new())
+        .generate()
+        .expect("a configuration")
+}
+
+/// The names of the tools that `generated` skipped, in order.
+fn skipped_names(generated: &Trialed) -> Vec<&str> {
+    generated
+        .skipped()
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect()
 }
 
 /// The trial of `host` with the operator's `greet` pack and no optional tool pack, on Linux.
@@ -2019,11 +2024,7 @@ fn a_tool_pack_that_extends_a_tool_pack_inherits_its_tool() {
         ),
     );
     tool_pack(&host, "app", &["git"], "[env]\nA = \"app\"");
-    let generated = trial(&host, &[&trees.path("git/bin"), &trees.path("app/bin")])
-        .with("app")
-        .tools(Vec::<String>::new())
-        .generate()
-        .expect("a configuration");
+    let generated = app_trial(&host, &[&trees.path("git/bin"), &trees.path("app/bin")]);
     let app = tool(&generated, "app");
     assert_eq!(app["env"]["A"].as_str(), Some("app"), "{app}");
     assert_eq!(app["env"]["B"].as_str(), Some("git"), "{app}");
@@ -2062,11 +2063,7 @@ fn the_hosts_of_a_tool_that_only_extend_brings_in_stay_in_the_box() {
     binary(&trees.path("app/bin/app"));
     tool_pack(&host, "git", &[], "hosts = [\"git.example.com\"]");
     tool_pack(&host, "app", &["git"], "");
-    let generated = trial(&host, &[&trees.path("git/bin"), &trees.path("app/bin")])
-        .with("app")
-        .tools(Vec::<String>::new())
-        .generate()
-        .expect("a configuration");
+    let generated = app_trial(&host, &[&trees.path("git/bin"), &trees.path("app/bin")]);
     assert!(box_toml(&generated)["tool"].get("git").is_none());
     assert!(
         generated
@@ -2095,11 +2092,7 @@ fn an_included_tool_pack_stays_a_tool_of_its_own() {
             "extend = [\"git\"]\ninclude = [\"git\"]\n",
         ),
     );
-    let generated = trial(&host, &[&trees.path("git/bin"), &trees.path("app/bin")])
-        .with("app")
-        .tools(Vec::<String>::new())
-        .generate()
-        .expect("a configuration");
+    let generated = app_trial(&host, &[&trees.path("git/bin"), &trees.path("app/bin")]);
     let app = tool(&generated, "app");
     assert_eq!(app["env"]["B"].as_str(), Some("git"), "{app}");
     let git = tool(&generated, "git");
@@ -2168,11 +2161,7 @@ fn a_tool_is_kept_when_the_tool_pack_it_extends_is_skipped() {
     binary(&trees.path("app/bin/app"));
     tool_pack(&host, "nogit", &[], "[env]\nB = \"git\"");
     tool_pack(&host, "app", &["nogit"], "");
-    let generated = trial(&host, &[&trees.path("app/bin")])
-        .with("app")
-        .tools(Vec::<String>::new())
-        .generate()
-        .expect("a configuration");
+    let generated = app_trial(&host, &[&trees.path("app/bin")]);
     assert!(
         generated
             .skipped()

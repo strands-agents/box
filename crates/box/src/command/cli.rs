@@ -1,9 +1,8 @@
 //! The CLI as an operator spells it: the verbs, their flags, and nothing else.
 //!
 //! **Separated from `config` because a clap derive tree is not a box.** `config` answers what the
-//! four inputs are and which are refused; this answers only how an operator types them. The two
-//! shared a 2,572-line file and no types: every field here is a `String`, an `Option<String>`, a
-//! `bool`, or a `Vec<OsString>`, and the domain types are built from them afterwards.
+//! four inputs are and which are refused; this answers only how an operator types them. Every field
+//! here is a plain value, and the domain types are built from them afterwards.
 //!
 //! The verb set is a frozen surface. Read `strands-box --help` for the live list.
 

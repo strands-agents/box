@@ -2,29 +2,7 @@ use crate::support::*;
 
 #[test]
 fn a_pi_run_loads_the_box_shell_with_this_runs_box_and_keeps_only_the_listed_settings() {
-    let host = FakeHost::new();
-    host.profile()
-        .with("pi")
-        .with("bedrock")
-        .tools(["git"])
-        .create()
-        .expect("a profile")
-        .write(false)
-        .expect("a write");
-    let instructions = host.home().join(".pi/agent/AGENTS.md");
-    std::fs::create_dir_all(instructions.parent().expect("a parent")).expect("a folder");
-    std::fs::write(&instructions, "Be brief.").expect("instructions");
-    let compiled = |launch: &strands_box_cli::Launch| -> toml::Table {
-        toml::from_str(&std::fs::read_to_string(launch.config()).expect("read")).expect("TOML")
-    };
-    let command = |file: &toml::Table| -> Vec<String> {
-        file["agent"]["command"]
-            .as_array()
-            .expect("a command")
-            .iter()
-            .map(|part| part.as_str().expect("a string").to_string())
-            .collect()
-    };
+    let host = pi_host();
     let pack = resources().join("packs/pi");
     let copy =
         storage_root(&host.home().join(".strands/box"), "pi").join("agent/agent/settings.json");
@@ -41,7 +19,7 @@ fn a_pi_run_loads_the_box_shell_with_this_runs_box_and_keeps_only_the_listed_set
         "{:?}",
         preview.parts
     );
-    let first = compiled(
+    let first = launch_config(
         &host
             .launcher()
             .prepare("pi", &host.project(), None)
@@ -51,7 +29,7 @@ fn a_pi_run_loads_the_box_shell_with_this_runs_box_and_keeps_only_the_listed_set
         .brew()
         .join("lib/node_modules/@earendil-works/pi-coding-agent");
     assert_eq!(
-        command(&first)[..5],
+        command_in(&first)[..5],
         [
             host.brew()
                 .join("Cellar/node/26.9.0/bin/node")
@@ -99,7 +77,7 @@ fn a_pi_run_loads_the_box_shell_with_this_runs_box_and_keeps_only_the_listed_set
         .to_string(),
     )
     .expect("settings");
-    let second = compiled(
+    let second = launch_config(
         &host
             .launcher()
             .prepare("pi", &host.project(), None)
@@ -155,8 +133,7 @@ fn mcp_import_declares_pis_servers_and_keeps_their_keys_out_of_its_mcp_json() {
         ])
         .prepare("pi", &host.project(), None)
         .expect("launch");
-    let compiled: toml::Table =
-        toml::from_str(&std::fs::read_to_string(launch.config()).expect("box.toml")).expect("TOML");
+    let compiled = launch_config(&launch);
     let docs: toml::Value = toml::from_str(
         r#"
 type = "http"
@@ -216,25 +193,13 @@ prefix = "Bearer "
         .launcher()
         .prepare("pi", &host.project(), None)
         .expect("launch");
-    let compiled: toml::Table =
-        toml::from_str(&std::fs::read_to_string(off.config()).expect("box.toml")).expect("TOML");
+    let compiled = launch_config(&off);
     assert!(compiled.get("mcp").is_none(), "off by default");
     assert!(!target.exists(), "off by default writes no mcp.json");
 }
 
-fn launch_command(launch: &strands_box_cli::Launch) -> Vec<String> {
-    let file: toml::Table =
-        toml::from_str(&std::fs::read_to_string(launch.config()).expect("read")).expect("TOML");
-    file["agent"]["command"]
-        .as_array()
-        .expect("a command")
-        .iter()
-        .map(|part| part.as_str().expect("a string").to_string())
-        .collect()
-}
-
-#[test]
-fn a_pi_box_tells_pi_about_its_shell_and_when_a_change_takes_effect() {
+/// A fake host with a pi profile that lists git, and pi instructions that say "Be brief.".
+fn pi_host() -> FakeHost {
     let host = FakeHost::new();
     host.profile()
         .with("pi")
@@ -247,11 +212,32 @@ fn a_pi_box_tells_pi_about_its_shell_and_when_a_change_takes_effect() {
     let instructions = host.home().join(".pi/agent/AGENTS.md");
     std::fs::create_dir_all(instructions.parent().expect("a parent")).expect("a folder");
     std::fs::write(&instructions, "Be brief.").expect("instructions");
+    host
+}
+
+/// The compiled `box.toml` of `launch`.
+fn launch_config(launch: &strands_box_cli::Launch) -> toml::Table {
+    toml::from_str(&std::fs::read_to_string(launch.config()).expect("read")).expect("TOML")
+}
+
+/// The `[agent] command` of a compiled `box.toml`.
+fn command_in(file: &toml::Table) -> Vec<String> {
+    file["agent"]["command"]
+        .as_array()
+        .expect("a command")
+        .iter()
+        .map(|part| part.as_str().expect("a string").to_string())
+        .collect()
+}
+
+#[test]
+fn a_pi_box_tells_pi_about_its_shell_and_when_a_change_takes_effect() {
+    let host = pi_host();
     let launch = host
         .launcher()
         .prepare("pi", &host.project(), None)
         .expect("a launch");
-    let command = launch_command(&launch);
+    let command = command_in(&launch_config(&launch));
     let at = command
         .iter()
         .position(|arg| arg == "--append-system-prompt")
@@ -261,6 +247,7 @@ fn a_pi_box_tells_pi_about_its_shell_and_when_a_change_takes_effect() {
     assert!(guidance.contains(OUTSIDE_FILES_NOTE), "{guidance}");
     assert!(guidance.contains(RESTART_NOTE), "{guidance}");
     assert!(guidance.contains(DNS_NOTE), "{guidance}");
+    assert!(guidance.contains(MCP_REFRESH_NOTE), "{guidance}");
     assert_eq!(
         std::fs::read_to_string(
             storage_root(&host.home().join(".strands/box"), "pi").join("agent/agent/AGENTS.md")

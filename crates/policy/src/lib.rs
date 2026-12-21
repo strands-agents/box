@@ -21,7 +21,6 @@ mod error;
     )
 )]
 mod grammar;
-#[cfg(feature = "experimental-idle-flush")]
 mod history_flush;
 mod mcp_input;
 mod mcp_schema;
@@ -59,6 +58,7 @@ pub use decision::{Decision, DenyReason, PolicyAttribution, RuleId};
 pub use dogwood::event_schema_source;
 pub use error::{PolicyDiagnostic, PolicyError, PolicyStagingError};
 pub use grammar::{BindingRefusal, GrammarBindings, ToolGrammar, ToolGrammarError, ToolGrammars};
+pub use history_flush::{HistoryFlushSnapshot, HistoryFlusher};
 pub use mcp_schema::{
     McpSchemaError, OmittedTool, compose_action_schema, generate_mcp_schema,
     generate_mcp_schema_with_omissions, validate_mcp_schema_composition,
@@ -72,6 +72,3 @@ pub use policy::{
 pub use request::{FsAccess, FsOperation, Principal, Request, RequestId};
 pub use schema::GovernedBox;
 pub use spelling::{Operator, PolicyWarning};
-
-#[cfg(feature = "experimental-idle-flush")]
-pub use history_flush::{HistoryFlushSnapshot, HistoryFlusher};

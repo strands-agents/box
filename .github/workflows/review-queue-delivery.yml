@@ -1,0 +1,47 @@
+name: Deliver review queue
+
+on:
+  workflow_call:
+    secrets:
+      role:
+        required: true
+      publisher:
+        required: true
+
+permissions: {}
+
+jobs:
+  deliver:
+    if: >-
+      github.repository == 'strands-agents/box' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    concurrency: box-review-queue-delivery
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+      statuses: read
+      actions: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Collect the review queue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: python3 scripts/collect_review_queue.py "$RUNNER_TEMP/review-queue.json"
+      - name: Assume the report delivery role
+        uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5
+        with:
+          role-to-assume: ${{ secrets.role }}
+          aws-region: us-west-2
+          mask-aws-account-id: true
+      - name: Verify the publisher preview before publishing
+        env:
+          PUBLISHER: ${{ secrets.publisher }}
+          PUBLISH: ${{ vars.BOX_REVIEW_MODE == 'publish' }}
+        run: bash scripts/deliver_review_queue.sh

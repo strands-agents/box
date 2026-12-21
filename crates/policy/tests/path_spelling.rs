@@ -1,4 +1,5 @@
-//! A rule's path and host literals are judged at load against the spelling a decision reads.
+//! A rule's path, host, and resource uri literals are judged at load against the spelling a decision
+//! reads.
 
 use std::path::PathBuf;
 
@@ -1157,4 +1158,342 @@ fn off_macos_a_data_volume_spelling_of_the_home_loads() {
         home.open(&format!("off-macos-{index}"), &text)
             .unwrap_or_else(|error| panic!("{comparison} must load: {error}"));
     }
+}
+
+#[test]
+fn a_pattern_rooted_above_the_home_loads_with_a_warning_and_leaves_the_home_out() {
+    let home = Home::new();
+    let parent = home
+        .canonical
+        .parent()
+        .expect("a home has a parent")
+        .display()
+        .to_string();
+    let parent_pattern = format!("{}/*", parent.trim_end_matches('/'));
+    for (index, pattern) in ["/*", parent_pattern.as_str(), "/*/project/*"]
+        .iter()
+        .enumerate()
+    {
+        for effect in ["forbid", "permit"] {
+            let text = format!(
+                r#"{READ_ALL}
+                @id("deny_homes")
+                {effect}(principal, action == Box::Action::"fs:read", resource)
+                when {{ context.input.path like "{pattern}" }};"#
+            );
+            let engine = home
+                .open(&format!("ancestor-{effect}-{index}"), &text)
+                .unwrap_or_else(|error| panic!("{effect} {pattern} must load: {error}"));
+            assert!(
+                matches!(engine.warnings(), [PolicyWarning::PatternAboveHome { rule, pattern: written, .. }]
+                    if rule == "rule @id(\"deny_homes\")" && written == pattern),
+                "{effect} {pattern}: {:?}",
+                engine.warnings()
+            );
+            assert_eq!(engine.warnings()[0].code().as_str(), "P0104");
+            // The warning says the rule may leave the home out, and it does.
+            if effect == "forbid" {
+                assert!(
+                    reads(&engine, &home.approved("project/secrets.env")),
+                    "{pattern} does not reach the home"
+                );
+            }
+        }
+    }
+
+    for (index, pattern) in ["~/*", "*/project/*", "*"].iter().enumerate() {
+        let text = format!(
+            r#"{READ_ALL}
+            forbid(principal, action == Box::Action::"fs:read", resource)
+            when {{ context.input.path like "{pattern}" }};"#
+        );
+        let engine = home
+            .open(&format!("ancestor-ok-{index}"), &text)
+            .unwrap_or_else(|error| panic!("{pattern} must load: {error}"));
+        assert!(
+            !engine
+                .warnings()
+                .iter()
+                .any(|warning| matches!(warning, PolicyWarning::PatternAboveHome { .. })),
+            "{pattern}: {:?}",
+            engine.warnings()
+        );
+        assert!(
+            !reads(&engine, &home.approved("project/secrets.env")),
+            "{pattern} should forbid a read under the home"
+        );
+    }
+
+    let beside = format!(
+        r#"{READ_ALL}
+        forbid(principal, action == Box::Action::"fs:read", resource)
+        when {{ context.input.path like "{}-other/*" }};"#,
+        home.canonical.display()
+    );
+    let engine = home
+        .open("ancestor-beside", &beside)
+        .expect("a sibling of the home loads");
+    assert!(engine.warnings().is_empty(), "{:?}", engine.warnings());
+}
+
+/// Naming the home in the same rule is how a rule covers it, and then nothing is left to warn about.
+#[test]
+fn a_pattern_rooted_above_the_home_beside_a_home_comparison_loads_without_a_warning() {
+    let home = Home::new();
+    let text = format!(
+        r#"{READ_ALL}
+        forbid(principal, action == Box::Action::"fs:read", resource)
+        when {{ context.input.path like "/*/project/*"
+            || context.input.path == "~"
+            || context.input.path like "~/project/*"
+            || context.input.path like "~/*/project/*" }};"#
+    );
+    let engine = home
+        .open("ancestor-covered", &text)
+        .expect("a rule that names the home loads");
+    assert!(engine.warnings().is_empty(), "{:?}", engine.warnings());
+    assert!(!reads(&engine, &home.approved("project/secrets.env")));
+}
+
+/// A pattern no reported path can match is refused whatever else the rule compares, so the warning
+/// for a pattern above the home never hides it.
+#[test]
+fn a_trailing_slash_pattern_above_the_home_is_refused_beside_a_home_comparison() {
+    let home = Home::new();
+    let parent = home
+        .canonical
+        .parent()
+        .expect("a home has a parent")
+        .display()
+        .to_string();
+    let parent_directories = format!("{}/*/", parent.trim_end_matches('/'));
+    for (index, pattern) in ["/*/.ssh/", parent_directories.as_str()].iter().enumerate() {
+        for (variant, alongside) in [
+            "",
+            r#" || context.input.path like "~/*""#,
+            r#" || context.input.path == "~" || context.input.path like "~/*""#,
+        ]
+        .iter()
+        .enumerate()
+        {
+            let reason = refusal(home.open(
+                &format!("ancestor-slash-{index}-{variant}"),
+                &format!(
+                    r#"{READ_ALL}
+                    forbid(principal, action == Box::Action::"fs:read", resource)
+                    when {{ context.input.path like "{pattern}"{alongside} }};"#
+                ),
+            ));
+            assert!(
+                reason.contains("without a trailing slash"),
+                "{pattern}{alongside}: {reason}"
+            );
+        }
+    }
+}
+
+/// A comparison with only part of the home leaves the gap open, so the warning stays.
+#[test]
+fn a_pattern_rooted_above_the_home_beside_a_partial_home_comparison_still_warns() {
+    let home = Home::new();
+    for (index, alongside) in [
+        r#"context.input.path like "~/project/*""#,
+        r#"context.input.path == "~""#,
+    ]
+    .iter()
+    .enumerate()
+    {
+        let engine = home
+            .open(
+                &format!("ancestor-partial-{index}"),
+                &format!(
+                    r#"{READ_ALL}
+                    forbid(principal, action == Box::Action::"fs:read", resource)
+                    when {{ context.input.path like "/*/.ssh/*" || {alongside} }};"#
+                ),
+            )
+            .expect("the rule loads");
+        assert!(
+            matches!(engine.warnings(), [PolicyWarning::PatternAboveHome { .. }]),
+            "{alongside}: {:?}",
+            engine.warnings()
+        );
+    }
+}
+
+/// A permit that leaves the home out on purpose says so with an `unless` clause, which loads and
+/// clears the warning; the same permit without it warns.
+#[test]
+fn a_permit_over_the_root_is_silenced_by_leaving_the_home_out_on_purpose() {
+    let home = Home::new();
+    let deliberate = home
+        .open(
+            "ancestor-deliberate",
+            r#"permit(principal, action == Box::Action::"fs:read", resource)
+            when { context.input.path like "/*" }
+            unless { context.input.path == "~" || context.input.path like "~/*" };"#,
+        )
+        .expect("the permit with its exclusion loads");
+    assert!(
+        deliberate.warnings().is_empty(),
+        "{:?}",
+        deliberate.warnings()
+    );
+    assert!(!reads(&deliberate, &home.approved("project/notes.md")));
+
+    let plain = home
+        .open(
+            "ancestor-plain",
+            r#"permit(principal, action == Box::Action::"fs:read", resource)
+            when { context.input.path like "/*" };"#,
+        )
+        .expect("the plain permit loads");
+    assert!(matches!(
+        plain.warnings(),
+        [PolicyWarning::PatternAboveHome { .. }]
+    ));
+}
+
+const CALL_ALL: &str =
+    r#"permit(principal == Box::Agent::"self", action == Box::Action::"mcp:call", resource);"#;
+
+fn reads_resource(engine: &PolicyEngine, uri: &str) -> bool {
+    engine
+        .decide(
+            &GovernedBox::assigned("spelling"),
+            &Principal::agent(),
+            &Request::McpCall {
+                server: "alpha",
+                method: "resources/read",
+                tool: None,
+                prompt: None,
+                uri: Some(uri),
+                arguments: None,
+            },
+        )
+        .0
+        .is_allow()
+}
+
+/// A decision reads the canonical resource uri only, so every other spelling of it is a rule that
+/// never fires.
+#[test]
+fn a_non_canonical_uri_literal_is_refused_and_its_canonical_form_forbids_the_read() {
+    let home = Home::new();
+    for (name, literal) in [
+        ("no-authority", "file:/data/secret.txt"),
+        ("cased-scheme", "FILE:///data/secret.txt"),
+        ("localhost", "file://localhost/data/secret.txt"),
+        ("dot-segment", "file:///data/./secret.txt"),
+        ("unreserved-escape", "file:///data/%73ecret.txt"),
+        ("fragment", "file:///data/secret.txt#top"),
+    ] {
+        let inert = format!(
+            r#"{CALL_ALL}
+            @id("no_secret")
+            forbid(principal, action == Box::Action::"mcp:call", resource)
+            when {{ context.input has uri && context.input.uri == "{literal}" }};"#
+        );
+        let reason = refusal(home.open(name, &inert));
+        assert!(reason.contains("rule @id(\"no_secret\")"), "{reason}");
+        assert!(
+            reason.contains("write \"file:///data/secret.txt\""),
+            "{literal}: {reason}"
+        );
+    }
+    let default_port = format!(
+        r#"{CALL_ALL}
+        forbid(principal, action == Box::Action::"mcp:call", resource)
+        when {{ context.input has uri && context.input.uri == "https://example.com:443/docs" }};"#
+    );
+    let reason = refusal(home.open("default-port", &default_port));
+    assert!(
+        reason.contains("write \"https://example.com/docs\""),
+        "{reason}"
+    );
+
+    let control = format!(
+        r#"{CALL_ALL}
+        forbid(principal, action == Box::Action::"mcp:call", resource)
+        when {{ context.input has uri && context.input.uri == "file:///data/secret.txt" }};"#
+    );
+    let engine = home
+        .open("canonical-uri", &control)
+        .expect("the canonical spelling loads");
+    assert!(
+        !reads_resource(&engine, "file:///data/secret.txt"),
+        "the spelling the judge names must be the spelling that denies"
+    );
+    assert!(reads_resource(&engine, "file:///data/notes.txt"));
+}
+
+#[test]
+fn a_uri_pattern_no_canonical_uri_starts_with_is_refused_and_its_canonical_form_forbids_the_read() {
+    let home = Home::new();
+    let inert = format!(
+        r#"{CALL_ALL}
+        @id("no_data")
+        forbid(principal, action == Box::Action::"mcp:call", resource)
+        when {{ context.input has uri && context.input.uri like "file:/data/*" }};"#
+    );
+    let reason = refusal(home.open("no-authority-pattern", &inert));
+    assert!(reason.contains("rule @id(\"no_data\")"), "{reason}");
+    assert!(reason.contains("write \"file:///data/*\""), "{reason}");
+
+    let control = format!(
+        r#"{CALL_ALL}
+        forbid(principal, action == Box::Action::"mcp:call", resource)
+        when {{ context.input has uri && context.input.uri like "file:///data/*" }};"#
+    );
+    let engine = home
+        .open("canonical-pattern", &control)
+        .expect("the canonical pattern loads");
+    assert!(!reads_resource(&engine, "file:///data/secret.txt"));
+    assert!(reads_resource(&engine, "file:///demo/notes.txt"));
+}
+
+/// The gateway reads no uri that holds a space, so a pattern that spells one matches no read and
+/// the `%20` spelling is the one that denies.
+#[test]
+fn a_uri_pattern_that_holds_a_space_is_refused_and_its_escaped_form_forbids_the_read() {
+    let home = Home::new();
+    let inert = format!(
+        r#"{CALL_ALL}
+        @id("no_notes")
+        forbid(principal, action == Box::Action::"mcp:call", resource)
+        when {{ context.input has uri && context.input.uri like "file:///data/my notes/*" }};"#
+    );
+    let reason = refusal(home.open("spaced-pattern", &inert));
+    assert!(reason.contains("rule @id(\"no_notes\")"), "{reason}");
+    assert!(reason.contains("no resource read can match"), "{reason}");
+
+    let control = format!(
+        r#"{CALL_ALL}
+        forbid(principal, action == Box::Action::"mcp:call", resource)
+        when {{ context.input has uri && context.input.uri like "file:///data/my%20notes/*" }};"#
+    );
+    let engine = home
+        .open("escaped-pattern", &control)
+        .expect("the escaped pattern loads");
+    assert!(!reads_resource(&engine, "file:///data/my%20notes/plan.txt"));
+    assert!(reads_resource(&engine, "file:///data/other/plan.txt"));
+
+    let any_host = format!(
+        r#"{CALL_ALL}
+        forbid(principal, action == Box::Action::"mcp:call", resource)
+        when {{ context.input has uri && context.input.uri like "file://*/data/my notes/plan.txt" }};"#
+    );
+    let reason = refusal(home.open("spaced-after-wildcard", &any_host));
+    assert!(reason.contains("no resource read can match"), "{reason}");
+
+    let escaped_any_host = format!(
+        r#"{CALL_ALL}
+        forbid(principal, action == Box::Action::"mcp:call", resource)
+        when {{ context.input has uri && context.input.uri like "file://*/data/my%20notes/plan.txt" }};"#
+    );
+    let engine = home
+        .open("escaped-after-wildcard", &escaped_any_host)
+        .expect("the escaped pattern loads");
+    assert!(!reads_resource(&engine, "file:///data/my%20notes/plan.txt"));
+    assert!(reads_resource(&engine, "file:///data/other/plan.txt"));
 }

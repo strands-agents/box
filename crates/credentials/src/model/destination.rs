@@ -144,6 +144,11 @@ impl DestinationPattern {
         matches!(self.host, HostPattern::Any)
     }
 
+    /// Whether this pattern's host half names exactly one host, with no `*`.
+    pub(crate) fn names_one_host(&self) -> bool {
+        matches!(self.host, HostPattern::Exact(_))
+    }
+
     /// The pattern as the operator wrote it — the round-trip of [`parse`](Self::parse).
     pub fn as_written(&self) -> String {
         let mut out = match &self.host {

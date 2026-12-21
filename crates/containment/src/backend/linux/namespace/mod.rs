@@ -1801,6 +1801,174 @@ mod tests {
     }
 
     #[test]
+    fn a_workload_passes_a_descriptor_over_a_unix_socket_under_the_filters() {
+        let filters = syscall::SyscallPolicy::for_config(&Network::Blocked)
+            .compile()
+            .expect("the filters compile");
+        let outcome = in_filtered_child(&filters, || {
+            let refused = || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+            let mut pair = [0; 2];
+            // SAFETY: the kernel writes two descriptors into the live array.
+            if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, pair.as_mut_ptr()) }
+                != 0
+            {
+                return 13;
+            }
+            let mut pipe = [0; 2];
+            // SAFETY: the kernel writes two descriptors into the live array.
+            if unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+                return 14;
+            }
+            // SAFETY: CMSG_SPACE computes a size from a scalar.
+            let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<libc::c_int>() as u32) };
+            let mut control = vec![0_u8; space as usize];
+            let mut byte = *b"x";
+            let mut part = libc::iovec {
+                iov_base: byte.as_mut_ptr().cast(),
+                iov_len: 1,
+            };
+            // SAFETY: an all-zero msghdr is a valid empty message.
+            let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
+            message.msg_iov = &mut part;
+            message.msg_iovlen = 1;
+            message.msg_control = control.as_mut_ptr().cast();
+            message.msg_controllen = control.len() as _;
+            // SAFETY: the control buffer holds one header with room for one descriptor.
+            unsafe {
+                let header = libc::CMSG_FIRSTHDR(&message);
+                (*header).cmsg_level = libc::SOL_SOCKET;
+                (*header).cmsg_type = libc::SCM_RIGHTS;
+                (*header).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<libc::c_int>() as u32) as _;
+                libc::CMSG_DATA(header)
+                    .cast::<libc::c_int>()
+                    .write_unaligned(pipe[1]);
+            }
+            // SAFETY: the message, its byte, and its control buffer stay live for the call.
+            if unsafe { libc::sendmsg(pair[0], &message, 0) } != 1 {
+                return if refused() { 10 } else { 15 };
+            }
+            control.fill(0);
+            let mut received = [0_u8];
+            let mut incoming = libc::iovec {
+                iov_base: received.as_mut_ptr().cast(),
+                iov_len: 1,
+            };
+            message.msg_iov = &mut incoming;
+            message.msg_controllen = control.len() as _;
+            // SAFETY: the same live buffers, now written by the kernel.
+            if unsafe { libc::recvmsg(pair[1], &mut message, libc::MSG_CMSG_CLOEXEC) } != 1
+                || received != *b"x"
+            {
+                return if refused() { 11 } else { 16 };
+            }
+            // SAFETY: the kernel wrote one SCM_RIGHTS header into the control buffer.
+            let passed = unsafe {
+                let header = libc::CMSG_FIRSTHDR(&message);
+                if header.is_null() || (*header).cmsg_type != libc::SCM_RIGHTS {
+                    return 17;
+                }
+                libc::CMSG_DATA(header)
+                    .cast::<libc::c_int>()
+                    .read_unaligned()
+            };
+            // The received descriptor is the pipe's write end: a byte through it reaches the pipe.
+            // SAFETY: writing one byte from a live buffer, and reading it into another.
+            let mut read = [0_u8];
+            if unsafe { libc::write(passed, b"y".as_ptr().cast(), 1) } != 1
+                || unsafe { libc::read(pipe[0], read.as_mut_ptr().cast(), 1) } != 1
+                || read != *b"y"
+            {
+                return 12;
+            }
+            0
+        });
+        assert_eq!(
+            outcome, 0,
+            "10/11 = sendmsg or recvmsg was refused (Chromium stops when its processes cannot \
+             pass descriptors), 12 = the received descriptor did not reach the pipe, 13/14 = \
+             fixture setup failed, 15/16 = sendmsg or recvmsg failed otherwise, 17 = no \
+             SCM_RIGHTS header arrived"
+        );
+    }
+
+    #[test]
+    fn a_workload_signals_its_own_child_with_kill_but_not_its_process_group_under_the_filters() {
+        let filters = syscall::SyscallPolicy::for_config(&Network::Blocked)
+            .compile()
+            .expect("the filters compile");
+        let outcome = in_filtered_child(&filters, || {
+            // Pid 0 is the caller's process group, which in a box holds the trampoline outside the
+            // namespace. Signal 0 delivers nothing, so an unrefused call here harms no test.
+            // SAFETY: a single syscall with scalar arguments.
+            if unsafe { libc::kill(0, 0) } != -1
+                || std::io::Error::last_os_error().raw_os_error() != Some(libc::EPERM)
+            {
+                return 14;
+            }
+            // SAFETY: the grandchild only pauses until the signal ends it.
+            let child = unsafe { libc::fork() };
+            if child == -1 {
+                return 12;
+            }
+            if child == 0 {
+                loop {
+                    // SAFETY: waiting for a signal; the default SIGTERM action ends the process.
+                    unsafe { libc::pause() };
+                }
+            }
+            // SAFETY: signalling this probe's own child.
+            if unsafe { libc::kill(child, libc::SIGTERM) } != 0 {
+                let refused = std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+                // SAFETY: the grandchild is still this probe's child; end it before reporting.
+                unsafe { libc::syscall(libc::SYS_tgkill, child, child, libc::SIGKILL) };
+                return if refused { 10 } else { 13 };
+            }
+            let mut status = 0;
+            // SAFETY: waiting on this probe's own child.
+            if unsafe { libc::waitpid(child, &mut status, 0) } != child
+                || !libc::WIFSIGNALED(status)
+                || libc::WTERMSIG(status) != libc::SIGTERM
+            {
+                return 11;
+            }
+            0
+        });
+        assert_eq!(
+            outcome, 0,
+            "10 = kill was refused (a harness cannot stop a program it started), 11 = the child \
+             did not end from SIGTERM, 12 = fork failed, 13 = kill failed otherwise, 14 = \
+             kill(0, ..) was not refused with EPERM (it would reach the trampoline's group)"
+        );
+    }
+
+    #[test]
+    fn a_workload_drops_its_capabilities_with_capset_under_the_filters() {
+        let filters = syscall::SyscallPolicy::for_config(&Network::Blocked)
+            .compile()
+            .expect("the filters compile");
+        let outcome = in_filtered_child(&filters, || {
+            // Version 3 of the capability ABI, for this thread, and two empty three-word data
+            // structs: every set cleared, as Chromium's helpers clear theirs.
+            let header: [u32; 2] = [0x2008_0522, 0];
+            let data = [0_u32; 6];
+            // SAFETY: `capset` reads one live header and two live three-word data structs.
+            if unsafe { libc::syscall(libc::SYS_capset, &header, data.as_ptr()) } != 0 {
+                return if std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) {
+                    10
+                } else {
+                    11
+                };
+            }
+            0
+        });
+        assert_eq!(
+            outcome, 0,
+            "10 = capset was refused (Chromium stops when a helper cannot drop its \
+             capabilities), 11 = capset failed otherwise"
+        );
+    }
+
+    #[test]
     fn select_waits_on_held_descriptors_under_the_filters() {
         let filters = syscall::SyscallPolicy::for_config(&Network::Blocked)
             .compile()

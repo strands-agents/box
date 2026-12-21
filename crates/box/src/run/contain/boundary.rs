@@ -18,7 +18,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::error::{BoxError, ConfigError, TrampolineError};
 use crate::record::config::filesystem::{self, DirectGrant, DirectReach, FilesystemContext};
-use crate::record::config::process::ProcessSpec;
+use crate::record::config::process::{MachTable, ProcessSpec};
 use crate::record::config::{AuthoritySource, ProcessTables, Record};
 use crate::record::layout::{BoxRoot, disk_identity, lies_within, respelled_under};
 use crate::run::contain::executable;
@@ -141,6 +141,17 @@ impl ApprovedReach {
     /// The reach approved for one process table, named as a refusal names it.
     pub(crate) fn table(&self, table: &str) -> Option<&DirectReach> {
         self.tables.get(table)
+    }
+
+    /// Every approved direct grant, beside the table that states it.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn grants(&self) -> impl Iterator<Item = (&str, &DirectGrant)> {
+        self.tables.iter().flat_map(|(table, reach)| {
+            reach
+                .grants
+                .iter()
+                .map(move |grant| (table.as_str(), grant))
+        })
     }
 }
 
@@ -525,7 +536,8 @@ impl Boundary {
         let mut containment = ContainmentConfig::new().set_network(network)?;
         // A leaf may run a bundled JS/Node runtime that touches host services at
         // startup — `getifaddrs` (net.* sysctls + a routing socket) and `getpwuid` (identity
-        // resolution) — dying with no diagnostic without them. Grant those to a leaf.
+        // resolution) — dying with no diagnostic without them. On macOS the same grant also covers
+        // the two host sysctls Chromium reads at startup. Grant those to a leaf.
         if launch.runtime_reach == RuntimeReach::Leaf {
             containment = containment.allow_runtime_services();
         }
@@ -756,6 +768,7 @@ impl Boundary {
         if spec.file_watching {
             containment = containment.allow_file_watching();
         }
+        containment = spec.mach.grant(containment)?;
 
         // **Every refusal the grants need, applied before the grants themselves.** macOS renders
         // these after every allow and Linux overmounts them empty, so each subtracts from the grant
@@ -882,6 +895,7 @@ impl Boundary {
             broad_exec,
             file_attributes: cfg!(target_os = "macos") && stored.file_attributes,
             file_watching: cfg!(target_os = "macos") && spec.file_watching,
+            mach: cfg!(target_os = "macos").then_some(&spec.mach),
             native_egress: launch.egress == EgressMode::Native,
             native_filesystem_policy: spec
                 .native_filesystem_policy
@@ -1059,6 +1073,8 @@ struct DisclosureInputs<'a> {
     broad_exec: bool,
     file_attributes: bool,
     file_watching: bool,
+    /// The Mach table to state, on macOS only, because Linux ignores it.
+    mach: Option<&'a MachTable>,
     native_egress: bool,
     native_filesystem_policy: bool,
 }
@@ -1073,6 +1089,25 @@ pub(crate) fn file_watching_disclosure(table: &str) -> String {
          write restrictions still apply, except that a root process can delete any volume's \
          event history"
     )
+}
+
+/// The Mach services a `table` may register and look up, or `None` when it names none; `B0215`.
+pub(crate) fn mach_disclosure(table: &str, mach: &MachTable) -> Option<String> {
+    if mach.is_empty() {
+        return None;
+    }
+    let mut lines = vec![format!("{table} Mach services:")];
+    lines.extend(
+        mach.register
+            .iter()
+            .map(|name| format!("  register    {name}")),
+    );
+    lines.extend(
+        mach.lookup
+            .iter()
+            .map(|name| format!("  lookup      {name}")),
+    );
+    Some(lines.join("\n"))
 }
 
 /// The selected sources and the whole-directory contract, including on-demand servers.
@@ -1179,6 +1214,9 @@ fn disclosure(inputs: &DisclosureInputs<'_>) -> Vec<DisclosureMessage> {
     }
     if inputs.file_watching {
         messages.push((Kind::Coded(Code::B0206), file_watching_disclosure(table)));
+    }
+    if let Some(text) = inputs.mach.and_then(|mach| mach_disclosure(table, mach)) {
+        messages.push((Kind::Coded(Code::B0215), text));
     }
     if inputs.native_egress {
         let arguments = if table.starts_with("[tool.") {
@@ -1709,7 +1747,10 @@ pub(crate) mod environment {
 
         // Core's own names, last.
         if let Route::Gateway { .. } = inputs.route {
-            let proxy = format!("http://127.0.0.1:{}", inputs.attachment.proxy_port);
+            let proxy = inputs
+                .attachment
+                .caller
+                .proxy_url(inputs.attachment.proxy_port);
             environment.insert(NODE_PROXY_OPT_IN.to_string(), "1".to_string());
             for name in PROXY_NAMES {
                 environment.insert(name.to_string(), proxy.clone());
@@ -1893,6 +1934,7 @@ mod tests {
     use crate::record::config::RECORD_VERSION;
     use crate::record::config::mcp::McpServer;
     use crate::record::config::process::{ContainedMcp, Filesystem};
+    use crate::run::caller::CallerToken;
     use crate::run::credential::ProvisionedVariable;
 
     /// **Each named trust path is judged where it sits and where it resolves.** A link is judged at
@@ -2227,6 +2269,7 @@ mod tests {
             };
             let attachment = Attachment {
                 proxy_port: 41080,
+                caller: CallerToken::fixed("fixture-token"),
                 telemetry_port: 44318,
                 trust_bundle: None,
                 phantoms: vec![
@@ -2273,6 +2316,7 @@ mod tests {
         fn spec(&self) -> ProcessSpec {
             ProcessSpec {
                 file_watching: false,
+                mach: Default::default(),
                 native_filesystem_policy: None,
                 command: vec!["/bin/sh".to_string(), "-c".to_string()],
                 workspace: Some(self.path("project")),
@@ -3096,7 +3140,7 @@ mod tests {
             EgressMode::Gateway,
         );
         let environment = environment_of(&leaf);
-        let proxy = format!("http://127.0.0.1:{}", fixture.attachment.proxy_port);
+        let proxy = "http://box:fixture-token@127.0.0.1:41080".to_string();
         for name in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
             assert_eq!(environment.get(name), Some(&proxy), "{name}");
         }
@@ -3594,6 +3638,47 @@ mod tests {
                     enabled && cfg!(target_os = "macos"),
                     "{table}: {}",
                     boundary.disclosure()
+                );
+            }
+        }
+    }
+
+    /// **A leaf's Mach names reach its own containment config, and are disclosed only where they
+    /// render.** A leaf without a `mach` table carries no Mach grant on the wire.
+    #[test]
+    fn mach_names_reach_the_leaf_config_and_are_disclosed_on_macos() {
+        let fixture = Fixture::new();
+        for table in ["[tool.browser]", "[mcp.browser]"] {
+            for selected in [false, true] {
+                let mut spec = fixture.spec();
+                if selected {
+                    spec.mach.register = vec!["org.chromium.*".into()];
+                    spec.mach.lookup = vec!["org.example.Exact".into()];
+                }
+                let boundary =
+                    fixture.translate_full(&spec, table, RuntimeReach::Leaf, EgressMode::Gateway);
+                let config: serde_json::Value =
+                    serde_json::from_str(&boundary.containment_config_text()).expect("config JSON");
+                if selected {
+                    assert_eq!(
+                        config["mach_register"],
+                        serde_json::json!(["org.chromium.*"])
+                    );
+                    assert_eq!(
+                        config["mach_lookup"],
+                        serde_json::json!(["org.example.Exact"])
+                    );
+                } else {
+                    assert!(config.get("mach_register").is_none(), "{table}");
+                    assert!(config.get("mach_lookup").is_none(), "{table}");
+                }
+                let disclosed = boundary.disclosure();
+                assert_eq!(
+                    disclosed.contains(&format!("{table} Mach services:"))
+                        && disclosed.contains("  register    org.chromium.*")
+                        && disclosed.contains("  lookup      org.example.Exact"),
+                    selected && cfg!(target_os = "macos"),
+                    "{table}: {disclosed}"
                 );
             }
         }
@@ -4129,7 +4214,10 @@ mod tests {
             fixture.path("project").display().to_string()
         );
         assert_eq!(environment["USER"], environment::WORKLOAD_USER);
-        assert_eq!(environment["HTTPS_PROXY"], "http://127.0.0.1:41080");
+        assert_eq!(
+            environment["HTTPS_PROXY"],
+            "http://box:fixture-token@127.0.0.1:41080"
+        );
         let allowed: Vec<&str> = ["HOME", "FOO", "TMPDIR"]
             .into_iter()
             .chain(

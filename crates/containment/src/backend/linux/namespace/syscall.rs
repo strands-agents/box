@@ -385,6 +385,13 @@ pub(crate) const WORKLOAD_PERMITTED: &[PermittedSyscall] = &[
         name: "clock_nanosleep",
         number: libc::SYS_clock_nanosleep,
     },
+    // musl sleeps on `CLOCK_REALTIME` with `nanosleep`, not `clock_nanosleep`, and Rust's
+    // standard library panics on any sleep error but `EINTR`, so a musl program needs it to wait at
+    // all. It only waits, so it reaches no path and no other process.
+    PermittedSyscall {
+        name: "nanosleep",
+        number: libc::SYS_nanosleep,
+    },
     PermittedSyscall {
         name: "sched_setscheduler",
         number: libc::SYS_sched_setscheduler,
@@ -425,6 +432,15 @@ pub(crate) const WORKLOAD_PERMITTED: &[PermittedSyscall] = &[
         name: "tgkill",
         number: libc::SYS_tgkill,
     },
+    // A harness stops a program it started with `kill`, such as Node's `child.kill()` or
+    // Playwright closing its browser. A positive pid, `-1`, or a negated group id is looked up in
+    // the PID namespace, so it reaches no process outside it. `kill(0, ..)` is refused; see the
+    // mediated entry. The kernel drops a signal to the reaper, namespace PID 1, unless it handles
+    // it, and its `SIGTERM` and `SIGINT` handlers forward to the workload.
+    PermittedSyscall {
+        name: "kill",
+        number: libc::SYS_kill,
+    },
     PermittedSyscall {
         name: "setsid",
         number: libc::SYS_setsid,
@@ -449,6 +465,13 @@ pub(crate) const WORKLOAD_PERMITTED: &[PermittedSyscall] = &[
     PermittedSyscall {
         name: "prctl",
         number: libc::SYS_prctl,
+    },
+    // Chromium drops its capabilities in each helper it starts, and stops on the refusal. The
+    // launcher has already cleared every set, the bounding set included, and set `no_new_privs`, so
+    // a call can only drop what is already gone.
+    PermittedSyscall {
+        name: "capset",
+        number: libc::SYS_capset,
     },
     PermittedSyscall {
         name: "getpid",
@@ -538,6 +561,19 @@ pub(crate) const WORKLOAD_PERMITTED: &[PermittedSyscall] = &[
     PermittedSyscall {
         name: "recvfrom",
         number: libc::SYS_recvfrom,
+    },
+    // Chromium's processes pass descriptors to each other over Unix sockets (`SCM_RIGHTS`), and
+    // the browser stops when the first `sendmsg` is refused. A message reaches only a socket the
+    // workload could already connect to, and carries only descriptors the sender holds. A peer
+    // outside the box that the workload reaches can hand it a descriptor too. On an `AF_INET`
+    // socket it sends what `sendto` sends, through the same network namespace.
+    PermittedSyscall {
+        name: "sendmsg",
+        number: libc::SYS_sendmsg,
+    },
+    PermittedSyscall {
+        name: "recvmsg",
+        number: libc::SYS_recvmsg,
     },
     PermittedSyscall {
         name: "setsockopt",
@@ -825,6 +861,13 @@ pub(crate) const MEDIATED: &[MediatedSyscall] = &[
                  complicate signal cleanup",
     },
     MediatedSyscall {
+        name: "kill",
+        number: libc::SYS_kill,
+        disposition: Disposition::ArgumentScoped,
+        reason: "pid 0 signals the caller's process group without a namespace lookup, and that \
+                 group holds the trampoline that supervises the box from outside the namespace",
+    },
+    MediatedSyscall {
         name: "pidfd_getfd",
         number: 438,
         disposition: Disposition::Deny,
@@ -1095,6 +1138,9 @@ impl SyscallPolicy {
         if entry.number == libc::SYS_setpgid {
             return setpgid_rules();
         }
+        if entry.number == libc::SYS_kill {
+            return own_process_group_signal_rules();
+        }
         Err(ContainmentError::ApplyFailed {
             backend: MECHANISM.to_string(),
             reason: format!(
@@ -1358,6 +1404,17 @@ fn setpgid_rules() -> Result<Vec<SeccompRule>, ContainmentError> {
         .collect()
 }
 
+/// Refuse `kill` with pid `0`, which signals the caller's process group, the trampoline included.
+fn own_process_group_signal_rules() -> Result<Vec<SeccompRule>, ContainmentError> {
+    Ok(vec![
+        SeccompRule::new(vec![
+            SeccompCondition::new(0, SeccompCmpArgLen::Dword, SeccompCmpOp::Eq, 0)
+                .map_err(filter_error)?,
+        ])
+        .map_err(filter_error)?,
+    ])
+}
+
 /// One rule for each way to name the workload's own id, `0` in its user namespace, or `-1` for
 /// "leave it", in each of the real, effective, and saved positions.
 fn unchanged_identity_rules() -> Result<Vec<SeccompRule>, ContainmentError> {
@@ -1484,10 +1541,10 @@ mod tests {
     #[test]
     fn permit_filter_has_the_expected_workload_and_installer_entries() {
         let x86_entries = usize::from(cfg!(target_arch = "x86_64"));
-        assert_eq!(WORKLOAD_PERMITTED.len(), 123 + 19 * x86_entries);
+        assert_eq!(WORKLOAD_PERMITTED.len(), 128 + 19 * x86_entries);
         let rules =
             build_permit_rules(WORKLOAD_PERMITTED, true).expect("the permit table must be unique");
-        assert_eq!(rules.len(), 127 + 20 * x86_entries);
+        assert_eq!(rules.len(), 132 + 20 * x86_entries);
         assert!(rules.contains_key(&libc::SYS_seccomp));
         // `0` or `-1` in each of three positions.
         assert_eq!(rules[&libc::SYS_setresuid].len(), 8);
@@ -1750,6 +1807,31 @@ mod tests {
                 .any(|instruction| instruction.k == number),
             "getrusage is absent from the compiled permit filter, so a Bun or Node \
              process asking for its own CPU time gets EPERM and exits at start"
+        );
+        assert!(
+            !filters
+                .restrictions
+                .iter()
+                .any(|instruction| instruction.k == number)
+        );
+    }
+
+    /// A musl program sleeps with `nanosleep`, and Rust's `thread::sleep` panics on its
+    /// `EPERM`, so the compiled permit filter must hold it as well as `clock_nanosleep`.
+    #[test]
+    fn a_musl_sleep_through_nanosleep_is_permitted_and_unmediated() {
+        assert!(!MEDIATED.iter().any(|entry| entry.name == "nanosleep"));
+        let filters = SyscallPolicy::for_config(&Network::Blocked)
+            .compile()
+            .expect("filters compile");
+        let number = u32::try_from(libc::SYS_nanosleep).expect("syscall numbers are small");
+        assert!(
+            filters
+                .permit
+                .iter()
+                .any(|instruction| instruction.k == number),
+            "nanosleep is absent from the compiled permit filter, so a musl program panics on \
+             its first thread::sleep"
         );
         assert!(
             !filters

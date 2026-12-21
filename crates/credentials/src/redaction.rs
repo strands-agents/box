@@ -4,8 +4,8 @@ use std::fmt;
 
 use zeroize::Zeroizing;
 
-use crate::Secret;
-use crate::attach::REDACTION;
+use crate::attach::{REDACTION, mask_in_str};
+use crate::{InjectMode, Secret};
 
 /// An owned response scrubber that retains a credential-sized tail between body chunks.
 pub struct ResponseRedactor {
@@ -13,11 +13,75 @@ pub struct ResponseRedactor {
     fallback: Zeroizing<Vec<usize>>,
     matched: usize,
     pending: Zeroizing<Vec<u8>>,
+    /// Whether this form is scanned only in an error response, as [`Self::for_status`] decides.
+    error_only: bool,
+    /// The scrubber for the credential's next wire form, fed this one's output.
+    next: Option<Box<ResponseRedactor>>,
 }
 
 impl ResponseRedactor {
-    pub(crate) fn new(secret: &Secret) -> Self {
-        let secret = Zeroizing::new(secret.as_str().to_owned());
+    /// Build one scrubber per wire form of `secret` under `inject`, each feeding the next.
+    pub(crate) fn new(secret: &Secret, inject: &InjectMode) -> Self {
+        Self::from_forms(crate::legs::wire_forms(inject, secret.as_str()), Vec::new())
+            .expect("a credential always has its literal form")
+    }
+
+    /// Chain the non-empty `forms`, then the non-empty `error_forms`, or `None` without a form.
+    pub(crate) fn from_forms(
+        forms: Vec<Zeroizing<String>>,
+        error_forms: Vec<Zeroizing<String>>,
+    ) -> Option<Self> {
+        let tagged = forms
+            .into_iter()
+            .map(|form| (form, false))
+            .chain(error_forms.into_iter().map(|form| (form, true)))
+            .filter(|(form, _)| !form.is_empty())
+            .map(|(form, error_only)| Self::for_form(form, error_only, None));
+        Self::link(tagged.collect())
+    }
+
+    /// Scan for `later`'s forms after this scrubber's own.
+    pub(crate) fn followed_by(self, later: Self) -> Self {
+        let mut nodes = Self::unlink(self);
+        nodes.extend(Self::unlink(later));
+        Self::link(nodes).expect("both chains hold a form")
+    }
+
+    /// Keep the error-only forms for an error `status` (400 or above), and drop them otherwise.
+    ///
+    /// Returns `None` when no form is left. Call it before the first body chunk: a scrubber that
+    /// has already scanned bytes is returned whole.
+    pub fn for_status(self, status: u16) -> Option<Self> {
+        let fresh = std::iter::successors(Some(&self), |redactor| redactor.next.as_deref())
+            .all(|redactor| redactor.matched == 0 && redactor.pending.is_empty());
+        if status >= 400 || !fresh {
+            return Some(self);
+        }
+        let mut nodes = Self::unlink(self);
+        nodes.retain(|node| !node.error_only);
+        Self::link(nodes)
+    }
+
+    /// Split a chain into its scrubbers, in scan order.
+    fn unlink(self) -> Vec<Self> {
+        let mut nodes = Vec::new();
+        let mut current = Some(self);
+        while let Some(mut node) = current {
+            current = node.next.take().map(|next| *next);
+            nodes.push(node);
+        }
+        nodes
+    }
+
+    /// Join scrubbers into one chain in the given scan order, or `None` when there are none.
+    fn link(nodes: Vec<Self>) -> Option<Self> {
+        nodes.into_iter().rev().fold(None, |next, mut node| {
+            node.next = next.map(Box::new);
+            Some(node)
+        })
+    }
+
+    fn for_form(secret: Zeroizing<String>, error_only: bool, next: Option<Box<Self>>) -> Self {
         let needle = secret.as_bytes();
         let mut fallback = Zeroizing::new(vec![0; needle.len()]);
         for index in 1..needle.len() {
@@ -35,20 +99,32 @@ impl ResponseRedactor {
             secret,
             fallback,
             matched: 0,
+            error_only,
+            next,
         }
     }
 
     /// Replace secret occurrences in one header value, returning `None` when it needs no edit.
     pub fn redact_header(&self, value: &str) -> Option<String> {
-        value
-            .contains(self.secret.as_str())
-            .then(|| value.replace(self.secret.as_str(), REDACTION))
+        Self::redact_header_all(std::slice::from_ref(self), value)
+    }
+
+    /// Mask every wire form of every scrubber in `redactors` in one header value at once, returning
+    /// `None` when it needs no edit.
+    pub fn redact_header_all(redactors: &[Self], value: &str) -> Option<String> {
+        mask_in_str(value, redactors.iter().flat_map(Self::forms))
+    }
+
+    /// The wire forms this scrubber and the ones it feeds search for.
+    fn forms(&self) -> impl Iterator<Item = &str> {
+        std::iter::successors(Some(self), |redactor| redactor.next.as_deref())
+            .map(|redactor| redactor.secret.as_str())
     }
 
     /// Consume a body chunk and return safe bytes, with allocation bounded by the chunk and credential sizes.
     pub fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
         let needle = self.secret.as_bytes();
-        let mut output = Vec::with_capacity(self.pending.len() + chunk.len());
+        let mut output = Vec::with_capacity(self.pending.len() + self.matched + chunk.len());
         output.extend_from_slice(&self.pending);
         self.pending.clear();
         for &byte in chunk {
@@ -72,14 +148,27 @@ impl ResponseRedactor {
         let ready = output.len() - retained;
         self.pending.extend_from_slice(&output[ready..]);
         output.truncate(ready);
-        output
+        match &mut self.next {
+            // A later form can still sit in this output, so the copy is wiped when dropped. Best effort:
+            // a form shorter than the marker can grow `output` and release an unwiped allocation.
+            Some(next) => next.push(&Zeroizing::new(output)),
+            None => output,
+        }
     }
 
     /// Release the retained tail at clean body completion; drop the scrubber instead on failure.
     pub fn finish(self) -> Vec<u8> {
-        let mut output = self.pending.to_vec();
+        let mut output = Vec::with_capacity(self.pending.len() + self.matched);
+        output.extend_from_slice(&self.pending);
         output.extend_from_slice(&self.secret.as_bytes()[..self.matched]);
-        output
+        match self.next {
+            Some(mut next) => {
+                let mut scanned = next.push(&Zeroizing::new(output));
+                scanned.extend(next.finish());
+                scanned
+            }
+            None => output,
+        }
     }
 }
 
@@ -98,7 +187,12 @@ mod tests {
         Secret::new(Zeroizing::new(value.to_owned()), "test://redaction").unwrap()
     }
 
-    fn whole_body(secret: &Secret, body: &[u8]) -> Vec<u8> {
+    /// A placement whose only wire form is the literal secret.
+    fn bearer() -> InjectMode {
+        InjectMode::header("Bearer {}", None).unwrap()
+    }
+
+    fn whole_body(secret: &Secret, inject: &InjectMode, body: &[u8]) -> Vec<u8> {
         Redactions::scan(
             &Inbound {
                 destination: Destination {
@@ -110,6 +204,7 @@ mod tests {
                 body,
             },
             secret,
+            inject,
         )
         .and_then(|redactions| redactions.body().map(<[u8]>::to_vec))
         .unwrap_or_else(|| body.to_vec())
@@ -117,7 +212,7 @@ mod tests {
 
     #[test]
     fn events_stream_with_a_credential_sized_tail() {
-        let mut redactor = ResponseRedactor::new(&secret("sk_secret_abcdef"));
+        let mut redactor = ResponseRedactor::new(&secret("sk_secret_abcdef"), &bearer());
         let event = b"data: {\"text\":\"hello\"}\n\n";
         let mut output = redactor.push(event);
         assert_eq!(output, event[..event.len() - 15]);
@@ -140,7 +235,7 @@ mod tests {
     fn partial_matches_do_not_change_chunk_release() {
         let chunks: &[&[u8]] = &[b"data: abc", b"d", b"", b"efg", b" more abc"];
         for value in ["abcdefX", "abcdYYY", "abZZZZZ", "XXXXXXX"] {
-            let mut redactor = ResponseRedactor::new(&secret(value));
+            let mut redactor = ResponseRedactor::new(&secret(value), &bearer());
             let mut received = Vec::new();
             let mut released = 0;
             for chunk in chunks {
@@ -182,10 +277,10 @@ mod tests {
                                 }
                             })
                             .collect();
-                        let expected = whole_body(&secret, &body);
+                        let expected = whole_body(&secret, &bearer(), &body);
                         for first in 0..=body.len() {
                             for second in first..=body.len() {
-                                let mut redactor = ResponseRedactor::new(&secret);
+                                let mut redactor = ResponseRedactor::new(&secret, &bearer());
                                 let mut actual = redactor.push(&body[..first]);
                                 actual.extend(redactor.push(&body[first..second]));
                                 actual.extend(redactor.push(&body[second..]));
@@ -208,19 +303,19 @@ mod tests {
         let mut body = vec![0, 255, b'c'];
         body.extend_from_slice("clé🔑clé🔑!".as_bytes());
         body.extend_from_slice(&[128, 0]);
-        let mut redactor = ResponseRedactor::new(&secret);
+        let mut redactor = ResponseRedactor::new(&secret, &bearer());
         let mut actual = Vec::new();
         for byte in &body {
             actual.extend(redactor.push(std::slice::from_ref(byte)));
         }
         actual.extend(redactor.finish());
-        assert_eq!(actual, whole_body(&secret, &body));
+        assert_eq!(actual, whole_body(&secret, &bearer(), &body));
     }
 
     #[test]
     fn a_long_stream_retains_only_credential_sized_state() {
         let secret = secret(&format!("{}B", "A".repeat(127)));
-        let mut redactor = ResponseRedactor::new(&secret);
+        let mut redactor = ResponseRedactor::new(&secret, &bearer());
         let secret_capacity = redactor.secret.capacity();
         let fallback_capacity = redactor.fallback.capacity();
         let pending_capacity = redactor.pending.capacity();
@@ -240,9 +335,167 @@ mod tests {
         assert_eq!(emitted, chunk.len() * 4096);
     }
 
+    /// The password `pw` sits inside the base64 text `dTpwdw==`, so the scan order decides the result.
+    #[test]
+    fn every_partition_of_a_basic_auth_body_matches_whole_body_redaction() {
+        let secret = secret("u:pw");
+        let inject = InjectMode::basic_auth();
+        let body = b"a u:pw b dTpwdw== c pw d dTpwdw=u:p";
+        let expected = whole_body(&secret, &inject, body);
+        assert_eq!(
+            expected,
+            b"a [REDACTED] b [REDACTED] c [REDACTED] d dT[REDACTED]dw=u:p"
+        );
+        for first in 0..=body.len() {
+            for second in first..=body.len() {
+                let mut redactor = ResponseRedactor::new(&secret, &inject);
+                let mut actual = redactor.push(&body[..first]);
+                actual.extend(redactor.push(&body[first..second]));
+                actual.extend(redactor.push(&body[second..]));
+                actual.extend(redactor.finish());
+                assert_eq!(actual, expected, "splits {first}/{second}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_basic_auth_stream_retains_only_credential_sized_state() {
+        let mut redactor = ResponseRedactor::new(
+            &secret("fake-user:fake-pass-0123"),
+            &InjectMode::basic_auth(),
+        );
+        let capacities = |redactor: &ResponseRedactor| -> Vec<[usize; 3]> {
+            std::iter::successors(Some(redactor), |form| form.next.as_deref())
+                .map(|form| {
+                    assert!(form.pending.len() + form.matched < form.secret.len());
+                    [
+                        form.secret.capacity(),
+                        form.fallback.capacity(),
+                        form.pending.capacity(),
+                    ]
+                })
+                .collect()
+        };
+        let initial = capacities(&redactor);
+        assert_eq!(initial.len(), 3, "the pair, its base64, and the password");
+        let chunk = [b'f'; 8192];
+        let mut emitted = 0;
+        for _ in 0..256 {
+            emitted += redactor.push(&chunk).len();
+            assert_eq!(capacities(&redactor), initial);
+        }
+        emitted += redactor.finish().len();
+        assert_eq!(emitted, chunk.len() * 256);
+    }
+
+    fn forms(values: &[&str]) -> Vec<Zeroizing<String>> {
+        values
+            .iter()
+            .map(|value| Zeroizing::new((*value).to_owned()))
+            .collect()
+    }
+
+    /// Scan `body` whole through `redactor`.
+    fn scanned(mut redactor: ResponseRedactor, body: &[u8]) -> Vec<u8> {
+        let mut out = redactor.push(body);
+        out.extend(redactor.finish());
+        out
+    }
+
+    /// The error-only forms are scanned from status 400 up and dropped below it.
+    #[test]
+    fn error_forms_are_scanned_only_in_an_error_response() {
+        let build = || ResponseRedactor::from_forms(forms(&["text"]), forms(&["hexed"])).unwrap();
+        let body = b"text hexed";
+        for (status, expected) in [
+            (200, "[REDACTED] hexed".as_bytes()),
+            (399, b"[REDACTED] hexed"),
+            (400, b"[REDACTED] [REDACTED]"),
+            (503, b"[REDACTED] [REDACTED]"),
+        ] {
+            let redactor = build().for_status(status).unwrap();
+            assert_eq!(scanned(redactor, body), expected, "status {status}");
+        }
+    }
+
+    /// A chain of error-only forms scans nothing in a success response.
+    #[test]
+    fn a_chain_of_only_error_forms_has_nothing_for_a_success_response() {
+        let redactor = ResponseRedactor::from_forms(Vec::new(), forms(&["hexed"])).unwrap();
+        assert!(redactor.for_status(200).is_none());
+        assert!(ResponseRedactor::from_forms(forms(&[""]), Vec::new()).is_none());
+    }
+
+    /// A scrubber that has scanned bytes keeps every form, so no held byte is lost.
+    #[test]
+    fn a_started_scrubber_keeps_its_error_forms() {
+        let mut redactor =
+            ResponseRedactor::from_forms(forms(&["text"]), forms(&["hexed"])).unwrap();
+        let mut out = redactor.push(b"he");
+        let mut redactor = redactor.for_status(200).unwrap();
+        out.extend(redactor.push(b"xed"));
+        out.extend(redactor.finish());
+        assert_eq!(out, b"[REDACTED]");
+    }
+
+    /// A chained scrubber scans its own forms, then the later chain's, and a success response
+    /// drops the error-only forms of both.
+    #[test]
+    fn followed_by_scans_both_chains_and_drops_their_error_forms() {
+        let signed = ResponseRedactor::from_forms(forms(&["token"]), forms(&["hex"])).unwrap();
+        let fixed = ResponseRedactor::from_forms(forms(&["fixed"]), forms(&["code"])).unwrap();
+        let body = b"token hex fixed code";
+
+        let success = signed.followed_by(fixed).for_status(200).unwrap();
+        assert_eq!(scanned(success, body), b"[REDACTED] hex [REDACTED] code");
+
+        let signed = ResponseRedactor::from_forms(forms(&["token"]), forms(&["hex"])).unwrap();
+        let fixed = ResponseRedactor::from_forms(forms(&["fixed"]), forms(&["code"])).unwrap();
+        let error = signed.followed_by(fixed).for_status(403).unwrap();
+        assert_eq!(
+            scanned(error, body),
+            b"[REDACTED] [REDACTED] [REDACTED] [REDACTED]"
+        );
+    }
+
+    /// A prefix held from an earlier chunk is released into the buffer `push` already sized for it.
+    #[test]
+    fn a_released_prefix_does_not_grow_the_output_buffer() {
+        let mut redactor = ResponseRedactor::new(&secret("private-value"), &bearer());
+        assert!(redactor.push(b"private-valu").is_empty());
+        // The mismatch releases the twelve held bytes beside the one-byte chunk.
+        let released = redactor.push(b"X");
+        assert_eq!(released, b"p");
+        assert!(released.capacity() <= 12 + 1);
+    }
+
+    /// Several scrubbers mask one header value against its original text, so two overlapping
+    /// secrets leave no fragment of either, whatever their order.
+    #[test]
+    fn redact_header_all_masks_overlapping_secrets_of_several_scrubbers() {
+        let first = ResponseRedactor::new(&secret("abc123"), &bearer());
+        let second = ResponseRedactor::new(&secret("123xyz"), &bearer());
+        let value = "echo abc123xyz end";
+        assert_eq!(
+            first.redact_header(value).as_deref(),
+            Some("echo [REDACTED]xyz end")
+        );
+        let both = [first, second];
+        assert_eq!(
+            ResponseRedactor::redact_header_all(&both, value).as_deref(),
+            Some("echo [REDACTED] end")
+        );
+        let [first, second] = both;
+        assert_eq!(
+            ResponseRedactor::redact_header_all(&[second, first], value).as_deref(),
+            Some("echo [REDACTED] end")
+        );
+        assert_eq!(ResponseRedactor::redact_header_all(&[], value), None);
+    }
+
     #[test]
     fn header_edits_and_debug_do_not_expose_the_credential() {
-        let mut redactor = ResponseRedactor::new(&secret("private-value"));
+        let mut redactor = ResponseRedactor::new(&secret("private-value"), &bearer());
         assert_eq!(
             redactor.redact_header("echo private-value, private-value"),
             Some("echo [REDACTED], [REDACTED]".to_owned())

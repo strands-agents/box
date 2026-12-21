@@ -21,7 +21,7 @@ use zeroize::Zeroizing;
 use crate::effect::{ClaimedEffectPermit, EffectOutcome};
 use crate::error::{ProxyError, Result};
 use crate::intercept::mitm::SharedState;
-use crate::intercept::mitm::http1::{self, ResponseHead};
+use crate::intercept::mitm::http1::{self, ResponseHead, StreamedBody};
 use crate::proxy::websocket::{Relay, Upgrade};
 use crate::transport::socket::{self, Counted, MAX_HEAD_BYTES, Socket, WriteCount};
 
@@ -36,6 +36,20 @@ pub(crate) struct Upstream<'a> {
 
 /// Why an exchange got no response head, and the I/O kind to record.
 type NoResponse = (io::ErrorKind, ProxyError);
+
+/// The request body the upstream receives: bytes the gateway holds, or a body it streams.
+pub(crate) enum RequestBody {
+    /// The whole body, wiped after it is written.
+    Buffered(Zeroizing<Vec<u8>>),
+    /// A body forwarded as the workload sends it, never held whole.
+    Streamed(StreamedBody),
+}
+
+impl From<Zeroizing<Vec<u8>>> for RequestBody {
+    fn from(body: Zeroizing<Vec<u8>>) -> Self {
+        Self::Buffered(body)
+    }
+}
 
 impl<'a> Upstream<'a> {
     /// `socket` is the pinned socket the listener opened. A TLS failure drops the exchange.
@@ -59,7 +73,7 @@ impl<'a> Upstream<'a> {
         state: &SharedState,
         method: &str,
         head: Zeroizing<String>,
-        body: Zeroizing<Vec<u8>>,
+        body: RequestBody,
         handshake: Option<Upgrade>,
     ) -> (EffectOutcome, Result<UpstreamResponse>) {
         let Self {
@@ -186,7 +200,7 @@ impl ResponseProgress {
 async fn round_trip<S>(
     upstream: S,
     writes: &WriteCount,
-    (method, head, body, handshake): (&str, Zeroizing<String>, Zeroizing<Vec<u8>>, Option<Upgrade>),
+    (method, head, body, handshake): (&str, Zeroizing<String>, RequestBody, Option<Upgrade>),
     status: &Cell<Option<u16>>,
     deadline: Instant,
 ) -> std::result::Result<UpstreamResponse, NoResponse>
@@ -431,17 +445,72 @@ struct Prepared<S> {
     inner: S,
     head: Zeroizing<String>,
     body: Zeroizing<Vec<u8>>,
+    /// A streamed body, written after `head` once `body` is empty.
+    streamed: Option<Streaming>,
     sent: usize,
     flushed: bool,
     reader: Option<Waker>,
 }
 
+/// A streamed body's unread frames, the chunk being written, and the bytes still owed.
+struct Streaming {
+    body: http_body_util::combinators::BoxBody<Bytes, io::Error>,
+    chunk: Bytes,
+    remaining: usize,
+}
+
+impl Streaming {
+    /// The next bytes to write, `None` once the declared length is written, or `Pending` while the
+    /// workload has sent nothing new.
+    fn poll_chunk(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Option<&[u8]>>> {
+        while self.chunk.is_empty() {
+            if self.remaining == 0 {
+                return Poll::Ready(Ok(None));
+            }
+            match ready!(Pin::new(&mut self.body).poll_frame(cx)) {
+                Some(Ok(frame)) => {
+                    if let Ok(data) = frame.into_data() {
+                        if data.len() > self.remaining {
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "request body exceeds its Content-Length",
+                            )));
+                        }
+                        self.remaining -= data.len();
+                        self.chunk = data;
+                    }
+                }
+                Some(Err(error)) => return Poll::Ready(Err(error)),
+                None => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "request body ended before its Content-Length",
+                    )));
+                }
+            }
+        }
+        Poll::Ready(Ok(Some(&self.chunk)))
+    }
+}
+
 impl<S> Prepared<S> {
-    fn new(inner: S, head: Zeroizing<String>, body: Zeroizing<Vec<u8>>) -> Self {
+    fn new(inner: S, head: Zeroizing<String>, body: RequestBody) -> Self {
+        let (body, streamed) = match body {
+            RequestBody::Buffered(body) => (body, None),
+            RequestBody::Streamed(StreamedBody { len, body }) => (
+                Zeroizing::default(),
+                Some(Streaming {
+                    body,
+                    chunk: Bytes::new(),
+                    remaining: len,
+                }),
+            ),
+        };
         Self {
             inner,
             head,
             body,
+            streamed,
             sent: 0,
             flushed: false,
             reader: None,
@@ -475,15 +544,24 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Prepared<S> {
             return Pin::new(&mut this.inner).poll_write(cx, stand_in);
         }
         loop {
-            let rest = match this.sent.checked_sub(this.head.len()) {
+            let held = match this.sent.checked_sub(this.head.len()) {
                 None => &this.head.as_bytes()[this.sent..],
                 Some(at) => &this.body[at..],
+            };
+            let (rest, streaming) = match (held.is_empty(), this.streamed.as_mut()) {
+                (false, _) => (held, false),
+                (true, Some(streamed)) => match ready!(streamed.poll_chunk(cx))? {
+                    Some(chunk) => (chunk, true),
+                    None => (&[][..], false),
+                },
+                (true, None) => (held, false),
             };
             if rest.is_empty() {
                 ready!(Pin::new(&mut this.inner).poll_flush(cx))?;
                 this.flushed = true;
                 this.head = Zeroizing::default();
                 this.body = Zeroizing::default();
+                this.streamed = None;
                 if let Some(reader) = this.reader.take() {
                     reader.wake();
                 }
@@ -493,7 +571,10 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Prepared<S> {
             if written == 0 {
                 return Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero)));
             }
-            this.sent += written;
+            match (streaming, this.streamed.as_mut()) {
+                (true, Some(streamed)) => streamed.chunk = streamed.chunk.slice(written..),
+                _ => this.sent += written,
+            }
         }
     }
 
@@ -544,7 +625,7 @@ mod tests {
                     (
                         "POST",
                         Zeroizing::new(std::str::from_utf8(HEAD).unwrap().to_string()),
-                        Zeroizing::new(b"ok".to_vec()),
+                        Zeroizing::new(b"ok".to_vec()).into(),
                         None,
                     ),
                     &status,
@@ -614,5 +695,56 @@ mod tests {
             assert!(matches!(result, Err((_, ProxyError::Intercept(_)))));
             assert_eq!(status, Some(200));
         }
+    }
+
+    /// A streamed body of `frames` that declares `len`.
+    fn streaming(len: usize, frames: &'static [u8]) -> Streaming {
+        Streaming {
+            body: http_body_util::Full::new(Bytes::from_static(frames))
+                .map_err(|never| match never {})
+                .boxed(),
+            chunk: Bytes::new(),
+            remaining: len,
+        }
+    }
+
+    /// Every byte of `streamed` up to its declared length, or the error that ended it.
+    fn drain(mut streamed: Streaming) -> io::Result<Vec<u8>> {
+        socket::block_on(async {
+            let mut out = Vec::new();
+            loop {
+                let next = std::future::poll_fn(|cx| {
+                    streamed
+                        .poll_chunk(cx)
+                        .map_ok(|chunk| chunk.map(<[u8]>::to_vec))
+                })
+                .await?;
+                match next {
+                    Some(chunk) => {
+                        out.extend(&chunk);
+                        streamed.chunk = Bytes::new();
+                    }
+                    None => return Ok(out),
+                }
+            }
+        })
+        .expect("a runtime")
+    }
+
+    #[test]
+    fn a_streamed_body_yields_exactly_its_declared_length() {
+        assert_eq!(drain(streaming(5, b"hello")).unwrap(), b"hello");
+    }
+
+    #[test]
+    fn a_streamed_body_longer_than_its_declared_length_fails() {
+        let error = drain(streaming(4, b"hello")).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn a_streamed_body_that_ends_before_its_declared_length_fails() {
+        let error = drain(streaming(9, b"hello")).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
     }
 }

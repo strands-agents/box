@@ -21,6 +21,9 @@ pub(crate) const KNOWN_FIELDS: &[&str] = &[
     "type", "command", "args", "env", "url", "enabled", "disabled",
 ];
 
+/// The tables that configure a local server's process, which `box` drops from a remote server.
+pub(crate) const LOCAL_GRANTS: &[&str] = &["filesystem", "mach", "network"];
+
 /// The known stdio fields that accept the `references` role.
 pub(crate) const EXPANDED_FIELDS: &[&str] = &["command", "args", "env"];
 
@@ -114,12 +117,12 @@ fn written_as_path(part: &str) -> bool {
             .any(|start| part.starts_with(start))
 }
 
-/// The path in the operator's home that `text` names, when it is `~` or opens with `~/`.
+/// The path in the operator's home that `text` names, when it is `~` or opens with `~/` and one
+/// `/`.
 fn in_home(text: &str, home: &Path) -> Option<PathBuf> {
-    match text.strip_prefix('~')? {
-        "" => Some(home.to_path_buf()),
-        rest => rest.strip_prefix('/').map(|rest| home.join(rest)),
-    }
+    (text == "~" || text.starts_with("~/"))
+        .then(|| crate::host::expand_home(home, Path::new(text)))
+        .filter(|path| path.is_absolute())
 }
 
 /// Why `box` declares no server whose variable `name` holds `value`, when a part of `value` is a
@@ -521,6 +524,9 @@ pub struct Servers {
     pub sources: Vec<(PathBuf, Reading)>,
     pub detected: Vec<Detected>,
     pub skipped: Vec<Skipped>,
+    /// Each grant left out of a remote server that the profile declares, as
+    /// `(name, key, profile, reason)`.
+    pub declared_drops: Vec<(String, String, PathBuf, String)>,
 }
 
 impl Servers {
@@ -598,7 +604,7 @@ impl Servers {
             .collect()
     }
 
-    /// Each variable a detected server goes without, as `(variable, name, source, reason)`.
+    /// Each variable or grant a server goes without, as `(variable, name, source, reason)`.
     pub fn dropped_lines(&self, home: &Path) -> Vec<(String, String, String, String)> {
         self.detected
             .iter()
@@ -612,6 +618,18 @@ impl Servers {
                     )
                 })
             })
+            .chain(
+                self.declared_drops
+                    .iter()
+                    .map(|(name, key, profile, reason)| {
+                        (
+                            key.clone(),
+                            name.clone(),
+                            tilde(home, profile),
+                            reason.clone(),
+                        )
+                    }),
+            )
             .collect()
     }
 
@@ -736,6 +754,8 @@ pub(crate) struct Context<'a> {
     pub(crate) profile: &'a Path,
     /// The pack file of each addition that a pack holds, which a skipped addition names instead.
     pub(crate) additions: &'a BTreeMap<String, PathBuf>,
+    /// Each file that holds an `[mcp.<name>]` table of `LOCAL_GRANTS`, which a dropped one names.
+    pub(crate) grant_sources: &'a BTreeMap<(String, String), Vec<PathBuf>>,
     pub(crate) refusals: &'a Refusals,
     /// The profile's routes, whose hosts a remote server cannot share.
     pub(crate) egress: &'a toml::Table,
@@ -749,9 +769,9 @@ pub(crate) struct Context<'a> {
     pub(crate) stand_ins: &'a BTreeMap<String, String>,
 }
 
-/// Each variable that a route of `egress` or a remote server of `mcp` names in `secret.env` for a
-/// key that is not that variable's own `env://` reference, with what names it, such as
-/// "the route github names in `secret.env` for its op:// key".
+/// Each variable that a route of `egress` or a remote server of `mcp` names in the `env` of a
+/// credential for a key that is not that variable's own `env://` reference, with what names it,
+/// such as "the route github names in `secret.env` for its op:// key".
 pub(crate) fn stand_ins(egress: &toml::Table, mcp: &toml::Table) -> BTreeMap<String, String> {
     let entries = egress
         .iter()
@@ -765,26 +785,42 @@ pub(crate) fn stand_ins(egress: &toml::Table, mcp: &toml::Table) -> BTreeMap<Str
         );
     let mut found = BTreeMap::new();
     for (owner, entry) in entries {
-        let Some(secret) = entry.get("secret") else {
-            continue;
-        };
-        let (Some(variable), Some(reference)) = (
-            secret.get("env").and_then(toml::Value::as_str),
-            secret.get("ref").and_then(toml::Value::as_str),
-        ) else {
-            continue;
-        };
-        if reference.strip_prefix("env://") == Some(variable) {
-            continue;
+        for (key, credential) in credentials(entry) {
+            let Some(reference) = credential.get("ref").and_then(toml::Value::as_str) else {
+                continue;
+            };
+            let scheme = reference
+                .split_once("://")
+                .map_or(reference, |(scheme, _)| scheme);
+            for variable in crate::reference::env_names(credential) {
+                if reference.strip_prefix("env://") == Some(variable) {
+                    continue;
+                }
+                found.entry(variable.to_string()).or_insert_with(|| {
+                    format!("{owner} names in `{key}.env` for its {scheme}:// key")
+                });
+            }
         }
-        let scheme = reference
-            .split_once("://")
-            .map_or(reference, |(scheme, _)| scheme);
-        found
-            .entry(variable.to_string())
-            .or_insert_with(|| format!("{owner} names in `secret.env` for its {scheme}:// key"));
     }
     found
+}
+
+/// Each credential of a route or a remote server in `entry`, with the key that names it:
+/// `secret`, then `credential.<id>` for each entry of its credential table.
+fn credentials(entry: &toml::Value) -> Vec<(String, &toml::Value)> {
+    entry
+        .get("secret")
+        .map(|secret| ("secret".to_string(), secret))
+        .into_iter()
+        .chain(
+            entry
+                .get("credential")
+                .and_then(toml::Value::as_table)
+                .into_iter()
+                .flatten()
+                .map(|(id, credential)| (format!("credential.{id}"), credential)),
+        )
+        .collect()
 }
 
 /// Whether two destination ports overlap as Box Core reads them: no port means 443 or 80.
@@ -840,6 +876,37 @@ struct Import {
     /// The syntax that marks a variable in `command` and in `args`.
     command_syntax: Option<Syntax>,
     args_syntax: Option<Syntax>,
+}
+
+/// Remove each of `LOCAL_GRANTS` from the table of the remote server `name`, and return each one
+/// removed as `` (`key`, reason) ``, with the reason naming every file that sets it.
+fn drop_local_grants(
+    name: &str,
+    table: &mut toml::Table,
+    context: &Context<'_>,
+) -> Vec<(String, String)> {
+    let mut dropped = Vec::new();
+    for key in LOCAL_GRANTS {
+        if table.remove(*key).is_none() {
+            continue;
+        }
+        let files = context
+            .grant_sources
+            .get(&(name.to_string(), key.to_string()))
+            .map(|files| {
+                files
+                    .iter()
+                    .map(|file| tilde(context.home, file))
+                    .collect::<Vec<_>>()
+                    .join(" and ")
+            })
+            .unwrap_or_else(|| tilde(context.home, context.profile));
+        dropped.push((
+            format!("`{key}`"),
+            format!("set in {files}, and a remote server has no process in the box to grant it to"),
+        ));
+    }
+    dropped
 }
 
 /// Read each source for import, and add each supported server to `mcp`.
@@ -982,7 +1049,11 @@ pub(crate) fn detect(
     let mut keyed: BTreeMap<String, String> = mcp
         .iter()
         .filter(|(_, entry)| entry.get("type").and_then(toml::Value::as_str) == Some("http"))
-        .filter_map(|(name, entry)| Some((key_variable(entry)?.to_string(), name.clone())))
+        .flat_map(|(name, entry)| {
+            key_variables(entry)
+                .into_iter()
+                .map(|variable| (variable.to_string(), name.clone()))
+        })
         .collect();
     let mut hosts: Vec<(String, String)> = Vec::new();
     for (name, route) in context.egress {
@@ -993,11 +1064,22 @@ pub(crate) fn detect(
             hosts.push((format!("the route {name}"), host));
         }
     }
-    for (name, entry) in mcp.iter() {
-        if entry.get("type").and_then(toml::Value::as_str) == Some("http") {
-            for host in destinations(entry) {
-                hosts.push((format!("the server {name}"), host));
+    for (name, entry) in mcp.iter_mut() {
+        if entry.get("type").and_then(toml::Value::as_str) != Some("http") {
+            continue;
+        }
+        if let toml::Value::Table(table) = entry {
+            for (key, reason) in drop_local_grants(name, table, context) {
+                servers.declared_drops.push((
+                    name.clone(),
+                    key,
+                    context.profile.to_path_buf(),
+                    reason,
+                ));
             }
+        }
+        for host in destinations(entry) {
+            hosts.push((format!("the server {name}"), host));
         }
     }
     for candidate in candidates {
@@ -1103,8 +1185,8 @@ pub(crate) fn detect(
             )));
             continue;
         }
-        let supplies_secret = mcp
-            .get(&name)
+        let addition = mcp.get(&name);
+        let supplies_secret = addition
             .and_then(|addition| addition.get("secret"))
             .is_some_and(|added| {
                 let held = candidate.table.get("secret");
@@ -1115,9 +1197,17 @@ pub(crate) fn detect(
                             .any(|(key, value)| held.and_then(|held| held.get(key)) != Some(value))
                     })
             });
-        if supplies_secret {
+        // A detected server holds no `credential` table, so any the profile adds is its own key.
+        let supplied = if supplies_secret {
+            Some("secret")
+        } else {
+            addition
+                .and_then(|addition| addition.get("credential"))
+                .map(|_| "credential")
+        };
+        if let Some(key) = supplied {
             servers.skipped.push(skip(format!(
-                "the profile's `[mcp.{name}]` sets `secret` without a `type`, and the box gives a \
+                "the profile's `[mcp.{name}]` sets `{key}` without a `type`, and the box gives a \
                  key only to a server the profile declares; to give this server a key, declare \
                  it with a `type` and its own `destinations`"
             )));
@@ -1150,7 +1240,11 @@ pub(crate) fn detect(
         let mut table = candidate.table;
         let addition = mcp.remove(&name);
         let extended = addition.is_some();
+        let mut unusable = Vec::new();
         if let Some(toml::Value::Table(mut additions)) = addition {
+            if candidate.transport == Transport::Http {
+                unusable = drop_local_grants(&name, &mut additions, context);
+            }
             if let (Some(toml::Value::Array(held)), Some(toml::Value::Array(added))) = (
                 table.get("destinations").cloned(),
                 additions.get("destinations").cloned(),
@@ -1218,6 +1312,7 @@ pub(crate) fn detect(
         }
         let mut env = candidate.env;
         let mut dropped = candidate.dropped;
+        dropped.extend(unusable);
         if direct && !candidate.held.is_empty() {
             let mut files = Vec::new();
             if let toml::Value::Table(own) = table
@@ -1701,7 +1796,7 @@ fn convert(
         if let Some((name, _)) = context
             .egress
             .iter()
-            .find(|(_, route)| key_variable(route) == Some(key.variable.as_str()))
+            .find(|(_, route)| key_variables(route).contains(&key.variable.as_str()))
         {
             return Err(format!(
                 "takes its key from {}, which the route {name} sends to its own hosts",
@@ -2177,15 +2272,20 @@ fn ca_file(name: &str, value: String, sources: &impl Sources, context: &Context<
     }
 }
 
-/// The variable that holds the key of a route or a remote server in `entry`: the one that its
-/// `secret.ref = "env://NAME"` reads, or else the one that its `secret.env` names.
-fn key_variable(entry: &toml::Value) -> Option<&str> {
-    let secret = entry.get("secret")?;
-    secret
-        .get("ref")
-        .and_then(toml::Value::as_str)
-        .and_then(|reference| reference.strip_prefix("env://"))
-        .or_else(|| secret.get("env").and_then(toml::Value::as_str))
+/// Each variable that holds a key of a route or a remote server in `entry`: for each of its
+/// credentials, the one that its `ref = "env://NAME"` reads and each one that its `env` names.
+fn key_variables(entry: &toml::Value) -> Vec<&str> {
+    credentials(entry)
+        .into_iter()
+        .flat_map(|(_, credential)| {
+            credential
+                .get("ref")
+                .and_then(toml::Value::as_str)
+                .and_then(|reference| reference.strip_prefix("env://"))
+                .into_iter()
+                .chain(crate::reference::env_names(credential))
+        })
+        .collect()
 }
 
 /// Why a stdio server cannot come in, when one of its fields reads a variable that a secret source
@@ -3060,6 +3160,7 @@ mod tests {
                     project: crate::profile::ProjectAccess::Write,
                     profile: Path::new("profile.toml"),
                     additions: &BTreeMap::new(),
+                    grant_sources: &BTreeMap::new(),
                     refusals: &refusals,
                     egress: &self.egress,
                     programs: &self.others,
@@ -5657,6 +5758,11 @@ mod tests {
                 "{server}"
             );
             assert_eq!(mcp[server]["secret"]["prefix"].as_str(), Some("Bearer "));
+            assert!(
+                mcp[server].get("credential").is_none()
+                    && mcp[server]["secret"].get("env").is_none(),
+                "one key under one name keeps the `secret.*` form, which an older Box reads: {server}"
+            );
         }
         assert!(mcp["priced"].get("secret").is_none(), "{:?}", mcp["priced"]);
         assert_eq!(
@@ -5918,12 +6024,14 @@ mod tests {
                 "agent": {"url": "https://agent.example.com", "headers": {"X-Key": "${AGENT_KEY}"}},
                 "docs": {"url": "https://docs.example.com", "headers": {"X-Key": "${DOCS_KEY}"}},
                 "plain": {"url": "https://plain.example.com"},
+                "tabled": {"url": "https://tabled.example.com"},
                 "same": {"url": "https://same.example.com", "headers": {"X-Key": "${OWN}"}},
                 "local": {"command": "tool"}
             }}"#,
         );
         let mut mcp: toml::Table = toml::from_str(
             "[docs]\nsecret.ref = \"env://OTHER\"\n[plain]\nsecret.ref = \"env://OWN\"\n\
+             [tabled]\ncredential.key.ref = \"env://OWN\"\n\
              [same]\nsecret = { ref = \"env://OWN\", header = \"X-Key\", prefix = \"\" }\n\
              [local]\nsecret.ref = \"env://OWN\"",
         )
@@ -5958,6 +6066,10 @@ mod tests {
                 ("docs".to_string(), untyped("docs")),
                 ("local".to_string(), untyped("local")),
                 ("plain".to_string(), untyped("plain")),
+                (
+                    "tabled".to_string(),
+                    untyped("tabled").replace("sets `secret`", "sets `credential`")
+                ),
             ]
         );
         assert_eq!(
@@ -6200,12 +6312,22 @@ mod tests {
     #[test]
     fn a_local_server_that_reads_the_stand_in_of_a_key_from_a_secret_source_is_skipped() {
         let mut host = Host::new();
-        host.set = vec![("GH_TOKEN", "stale_host_token"), ("MODEL_KEY", "model-key")];
+        host.set = vec![
+            ("GH_TOKEN", "stale_host_token"),
+            ("MODEL_KEY", "model-key"),
+            ("GITHUB_TOKEN", "stale_alias"),
+            ("APP_KEY", "stale_app_key"),
+        ];
         host.egress = toml::from_str(
             "[github]\ndestinations = [\"api.github.com\"]\n\
-             secret.ref = \"op://Private/GitHub/token\"\nsecret.env = \"GH_TOKEN\"\n\
+             secret.ref = \"op://Private/GitHub/token\"\n\
+             secret.env = [\"GH_TOKEN\", \"GITHUB_TOKEN\"]\n\
              [model]\ndestinations = [\"model.example.com\"]\n\
-             secret.ref = \"env://MODEL_KEY\"\nsecret.env = \"MODEL_KEY\"",
+             secret.ref = \"env://MODEL_KEY\"\nsecret.env = \"MODEL_KEY\"\n\
+             [metrics]\ndestinations = [\"metrics.example.com\"]\n\
+             credential.api.ref = \"env://MODEL_KEY\"\ncredential.api.header = \"x-api-key\"\n\
+             credential.app.ref = \"op://Private/Metrics/app\"\ncredential.app.env = \"APP_KEY\"\n\
+             credential.app.header = \"x-app-key\"",
         )
         .expect("TOML");
         host.program("bin/tool", "/bin/sh");
@@ -6215,7 +6337,9 @@ mod tests {
                 "github": {"command": "tool", "args": ["--github"], "env": {"T": "${GH_TOKEN}"}},
                 "github-args": {"command": "tool", "args": ["--token", "${GH_TOKEN}"]},
                 "docs-local": {"command": "tool", "args": ["--docs"], "env": {"T": "${DOCS_KEY}"}},
-                "model-local": {"command": "tool", "args": ["--model"], "env": {"T": "${MODEL_KEY}"}}
+                "model-local": {"command": "tool", "args": ["--model"], "env": {"T": "${MODEL_KEY}"}},
+                "alias-local": {"command": "tool", "args": ["--alias"], "env": {"T": "${GITHUB_TOKEN}"}},
+                "app-local": {"command": "tool", "args": ["--app"], "env": {"T": "${APP_KEY}"}}
             }}"#,
         );
         let mut mcp: toml::Table = toml::from_str(
@@ -6233,6 +6357,16 @@ mod tests {
         assert_eq!(
             reasons(&servers),
             vec![
+                (
+                    "alias-local",
+                    "reads GITHUB_TOKEN, which the route github names in `secret.env` for its \
+                     op:// key, and the host's value of GITHUB_TOKEN is not that key"
+                ),
+                (
+                    "app-local",
+                    "reads APP_KEY, which the route metrics names in `credential.app.env` for \
+                     its op:// key, and the host's value of APP_KEY is not that key"
+                ),
                 (
                     "docs-local",
                     "reads DOCS_KEY, which the server docs names in `secret.env` for its \
@@ -6387,13 +6521,22 @@ mod tests {
     }
 
     #[test]
-    fn a_remote_key_that_a_secret_env_names_is_skipped_as_an_env_reference_is() {
-        for set in [vec![], vec![("GH_TOKEN", "a-key"), ("DOCS_KEY", "a-key")]] {
+    fn a_remote_key_that_any_credential_env_names_is_skipped_as_an_env_reference_is() {
+        for set in [
+            vec![],
+            vec![
+                ("GH_TOKEN", "a-key"),
+                ("DOCS_KEY", "a-key"),
+                ("GITHUB_TOKEN", "a-key"),
+                ("DOCS_APP", "a-key"),
+            ],
+        ] {
             let mut host = Host::new();
             host.set = set.clone();
             host.egress = toml::from_str(
                 "[github]\ndestinations = [\"api.github.com\"]\n\
-                 secret.ref = \"op://Private/GitHub/token\"\nsecret.env = \"GH_TOKEN\"",
+                 secret.ref = \"op://Private/GitHub/token\"\n\
+                 secret.env = [\"GH_TOKEN\", \"GITHUB_TOKEN\"]",
             )
             .expect("TOML");
             let file = host.file(
@@ -6401,12 +6544,16 @@ mod tests {
                 r#"{"s": {
                     "github": {"url": "https://mcp.github.example.com", "headers": {"Authorization": "Bearer ${GH_TOKEN}"}},
                     "github-fallback": {"url": "https://fallback.github.example.com", "headers": {"Authorization": "Bearer ${GH_TOKEN:-}"}},
-                    "docs-copy": {"url": "https://copy.example.com", "headers": {"X-Key": "${DOCS_KEY}"}}
+                    "docs-copy": {"url": "https://copy.example.com", "headers": {"X-Key": "${DOCS_KEY}"}},
+                    "github-alias": {"url": "https://alias.github.example.com", "headers": {"Authorization": "Bearer ${GITHUB_TOKEN}"}},
+                    "docs-app": {"url": "https://app.example.com", "headers": {"X-App": "${DOCS_APP}"}}
                 }}"#,
             );
             let mut mcp: toml::Table = toml::from_str(
                 "[docs]\ntype = \"http\"\ndestinations = [\"docs.example.com\"]\n\
-                 secret.ref = \"op://Private/Docs/key\"\nsecret.env = \"DOCS_KEY\"",
+                 credential.key.ref = \"op://Private/Docs/key\"\ncredential.key.env = \"DOCS_KEY\"\n\
+                 credential.app.ref = \"op://Private/Docs/app\"\ncredential.app.env = [\"DOCS_APP\"]\n\
+                 credential.app.header = \"x-app\"",
             )
             .expect("TOML");
             let servers = host.detect(
@@ -6420,6 +6567,11 @@ mod tests {
                 reasons(&servers),
                 vec![
                     (
+                        "docs-app",
+                        "takes its key from DOCS_APP, which the server docs takes too; the box \
+                         gives each key to one remote server"
+                    ),
+                    (
                         "docs-copy",
                         "takes its key from DOCS_KEY, which the server docs takes too; the box \
                          gives each key to one remote server"
@@ -6427,6 +6579,11 @@ mod tests {
                     (
                         "github",
                         "takes its key from GH_TOKEN, which the route github sends to its own \
+                         hosts"
+                    ),
+                    (
+                        "github-alias",
+                        "takes its key from GITHUB_TOKEN, which the route github sends to its own \
                          hosts"
                     ),
                     (
@@ -7188,6 +7345,7 @@ mod tests {
                 ("as-written", r#"{"NOTES": "/usr/lib:~/lib"}"#),
                 ("as-written-part", r#"{"NOTES": "site,~/lib"}"#),
                 ("empty-and-tilde", r#"{"NOTES": ":~"}"#),
+                ("double-slash", r#"{"NOTES": "~//usr/lib"}"#),
             ],
         );
         let found: Vec<(&str, String)> = servers
@@ -7203,6 +7361,7 @@ mod tests {
                 ("any-name", not_full("NOTES")),
                 ("as-written", not_full("NOTES")),
                 ("as-written-part", not_full("NOTES")),
+                ("double-slash", not_full("NOTES")),
                 ("empty-and-home", not_full("NOTES")),
                 ("empty-and-tilde", not_full("NOTES")),
                 ("empty-element", not_full("NOTES")),
