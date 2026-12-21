@@ -3416,12 +3416,10 @@ while :; do :; done"#
             2,
         )
         .await;
-        let Some((port, _ipv4, ipv6)) =
-            crate::run::contain::supervise::testing::a_port_bound_on_both_loopbacks()
+        let Some((port, _ipv4)) = crate::run::contain::supervise::testing::a_port_bound_on_ipv4()
         else {
             return;
         };
-        drop(ipv6);
         workload
             .contained
             .testing_hold_loopback_port(port)

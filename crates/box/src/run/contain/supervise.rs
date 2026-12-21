@@ -1542,26 +1542,21 @@ fn hold_a_loopback_port(port: u16) -> Result<LoopbackHold, BoxError> {
 pub(crate) mod testing {
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 
-    /// A port that the kernel gave on `127.0.0.1`, with a socket bound on each loopback that listens
-    /// on neither, so that no other socket takes the port while a test keeps them; `None` when this
-    /// host has no IPv6 loopback.
-    pub(crate) fn a_port_bound_on_both_loopbacks()
-    -> Option<(u16, tokio::net::TcpSocket, tokio::net::TcpSocket)> {
+    /// A port that the kernel gave on `127.0.0.1`, with the socket that keeps it bound there and
+    /// never listens, so that no other socket takes the port while a test keeps it; `None` when
+    /// this host has no IPv6 loopback.
+    // A test never frees a port and binds it again: on macOS close-on-exec comes after `socket()`,
+    // so a socket can leak into a workload that another test spawns at that moment, and live on.
+    pub(crate) fn a_port_bound_on_ipv4() -> Option<(u16, tokio::net::TcpSocket)> {
         if let Err(error) = std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)) {
             println!("skipping: this host has no IPv6 loopback: {error}");
             return None;
         }
-        let bound = (0..50).find_map(|_| {
-            let ipv4 = tokio::net::TcpSocket::new_v4().expect("an IPv4 socket");
-            ipv4.bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
-                .expect("a port on 127.0.0.1");
-            let port = ipv4.local_addr().expect("its address").port();
-            let ipv6 = tokio::net::TcpSocket::new_v6().expect("an IPv6 socket");
-            ipv6.bind(SocketAddr::from((Ipv6Addr::LOCALHOST, port)))
-                .ok()?;
-            Some((port, ipv4, ipv6))
-        });
-        Some(bound.expect("one of 50 ports that the kernel gave on 127.0.0.1 is free on [::1]"))
+        let ipv4 = tokio::net::TcpSocket::new_v4().expect("an IPv4 socket");
+        ipv4.bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .expect("a port on 127.0.0.1");
+        let port = ipv4.local_addr().expect("its address").port();
+        Some((port, ipv4))
     }
 }
 
@@ -1584,16 +1579,14 @@ mod tests {
 
     /// **The box holds `[::1]` at the agent's loopback port without listening, so no other program
     /// listens there while the run lasts, and no caller there reaches a listener**: a client of
-    /// `localhost:<port>` that tries `[::1]` first goes on to `127.0.0.1`. Dropping the hold, as the
-    /// run's end does, frees it.
+    /// `localhost:<port>` that tries `[::1]` first goes on to `127.0.0.1`.
     #[tokio::test]
-    async fn a_loopback_port_is_held_on_ipv6_until_the_hold_drops() {
-        let Some((port, _ipv4, ipv6)) = testing::a_port_bound_on_both_loopbacks() else {
+    async fn a_loopback_port_is_held_on_ipv6_without_a_listener() {
+        let Some((port, _ipv4)) = testing::a_port_bound_on_ipv4() else {
             return;
         };
         let v6 = std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port));
-        drop(ipv6);
-        let hold = hold_a_loopback_port(port).expect("a free port is held");
+        let _hold = hold_a_loopback_port(port).expect("a free port is held");
 
         let impostor = std::net::TcpListener::bind(v6).map(|_| ());
         assert_eq!(
@@ -1604,9 +1597,6 @@ mod tests {
         // Linux refuses the caller; macOS gives it no answer.
         let caller = std::net::TcpStream::connect_timeout(&v6, Duration::from_millis(200));
         assert!(caller.is_err(), "a caller of {v6} reached a listener");
-
-        drop(hold);
-        std::net::TcpListener::bind(v6).expect("the run's end frees the port");
     }
 
     /// **The start check refuses a loopback port that another program listens on, at `127.0.0.1`
@@ -1624,7 +1614,7 @@ mod tests {
                 "{refusal}"
             );
         };
-        let Some((port, ipv4, _ipv6)) = testing::a_port_bound_on_both_loopbacks() else {
+        let Some((port, ipv4)) = testing::a_port_bound_on_ipv4() else {
             return;
         };
         let _other = ipv4
@@ -1632,11 +1622,16 @@ mod tests {
             .expect("another program listens on 127.0.0.1");
         refused_at(SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
 
-        let Some((port, _ipv4, ipv6)) = testing::a_port_bound_on_both_loopbacks() else {
+        let Some((port, _ipv4)) = testing::a_port_bound_on_ipv4() else {
             return;
         };
-        let _other = ipv6.listen(1).expect("another program listens on [::1]");
-        refused_at(SocketAddr::from((Ipv6Addr::LOCALHOST, port)));
+        let ipv6 = SocketAddr::from((Ipv6Addr::LOCALHOST, port));
+        let other = tokio::net::TcpSocket::new_v6().expect("an IPv6 socket");
+        other
+            .bind(ipv6)
+            .expect("another program binds [::1] at the port");
+        let _other = other.listen(1).expect("another program listens on [::1]");
+        refused_at(ipv6);
     }
 
     /// **A leaf setup failure carries the trampoline's message**, which names the binary and the
