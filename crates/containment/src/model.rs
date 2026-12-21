@@ -421,6 +421,10 @@ pub enum Network {
         connect: Vec<u16>,
         /// Ports the workload may bind, each reachable from the box. Empty by default.
         listen: Vec<u16>,
+        /// Whether macOS refuses the workload `SO_REUSEADDR` and `SO_REUSEPORT`, so that no bind
+        /// shares a port that another socket holds; Linux needs no refusal behind its own loopback.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        refuse_port_reuse: bool,
     },
 }
 
@@ -431,6 +435,7 @@ impl Network {
         Self::Localhost {
             connect: Vec::new(),
             listen: Vec::new(),
+            refuse_port_reuse: false,
         }
     }
 
@@ -448,6 +453,18 @@ impl Network {
     pub fn listen(mut self, port: u16) -> Self {
         if let Self::Localhost { listen, .. } = &mut self {
             listen.push(port);
+        }
+        self
+    }
+
+    /// Refuse the workload `SO_REUSEADDR` and `SO_REUSEPORT` on macOS.
+    #[must_use]
+    pub fn refuse_port_reuse(mut self) -> Self {
+        if let Self::Localhost {
+            refuse_port_reuse, ..
+        } = &mut self
+        {
+            *refuse_port_reuse = true;
         }
         self
     }

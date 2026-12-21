@@ -844,7 +844,7 @@ box: no relay carries callers to it, and policy decides no connection to it.
 ```toml
 [agent]
 command = ["opencode"]
-loopback_ports = [50123]
+loopback_ports = [30123]
 ```
 
 - On Linux the agent's network namespace holds its own loopback, so every port already works this
@@ -854,8 +854,25 @@ loopback_ports = [50123]
 - On macOS the box refuses to start when another process listens on the port at `127.0.0.1` or
   `[::1]`. Then the box listens on `[::1]:<port>` itself until the run ends and closes each caller
   there, so the agent's connections to `localhost:<port>` reach no other program over IPv6.
+- On macOS a listen grant names the port on every address of the Mac. So the box also binds the
+  port, without listening, on each address beyond the loopback before the agent starts, and on
+  each address that appears until the agent's server listens on `127.0.0.1`. Then the box binds
+  `0.0.0.0` and `[::]` on the port, which covers every address, a new one too. The agent may not
+  set `SO_REUSEADDR` or `SO_REUSEPORT`, so none of its binds can share a port that the box holds.
+- A server of the agent's that sets either option, as Node and Python servers do, fails to listen
+  in such a box. Once the box binds the wildcards, a later bind of the port fails even on
+  `127.0.0.1`, so the agent's server binds the port once in a run.
+- The box refuses to start with `B0705` when any socket uses the port on an address beyond the
+  loopback, a connection that another program opened from the port included. macOS opens such
+  connections from ports 49152 to 65535, so a port in that range meets this more often. The box
+  stops with `B0707`, and kills each process of the agent at once, when it cannot keep the port
+  held. An address that appears before the server listens leaves a short window: a program of the
+  agent's that binds the port there first can listen until the box sees the address and stops.
 - On macOS, when the agent's command exits, the box kills each process that it left at once. On the
   shared loopback, a client that outlived its server would call whichever program took the port.
+- A program that the agent starts in a session of its own, as `setsid` does, leaves the box's
+  process group on macOS, so the box kills it neither at the end nor on `B0707`. It outlives the
+  run, and once the box's holds close it can bind the port on every address of the Mac.
 - A local process of any user can connect to the agent's server on `127.0.0.1:<port>`, as with any
   loopback port, so the server needs its own password.
 - A port of 0, a port named twice, and a port that an `[[agent.ingress]]` entry uses are refused.
@@ -865,7 +882,7 @@ loopback_ports = [50123]
 At startup on macOS the box prints each port:
 
 ```text
-strands-box: note[B0706]: [agent] the agent's own port 50123 is on 127.0.0.1; box holds [::1]:50123 until the run ends, and no relay reaches either
+strands-box: note[B0706]: [agent] the agent's own port 30123 is on 127.0.0.1; box holds it on [::1] and on every other address of this Mac until the run ends, and no relay reaches it
 ```
 
 ## `[agent.filesystem]` and `[tool.<name>.filesystem]`

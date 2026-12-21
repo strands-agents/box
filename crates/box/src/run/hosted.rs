@@ -3317,6 +3317,62 @@ while :; do :; done"#
         );
     }
 
+    /// **A lockdown that cannot hold the workload's own port stops the box with B0707 and kills the
+    /// workload at once**: a workload that ignores `SIGTERM` is gone well before the second of grace
+    /// that a plain stop gives it.
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_breached_lockdown_stops_the_box_and_kills_the_workload_at_once() {
+        use crate::run::contain::lockdown::testing::{a_free_port, oracle_bind};
+        use std::net::{Ipv4Addr, SocketAddr};
+        static APPEARED: std::sync::OnceLock<Vec<SocketAddr>> = std::sync::OnceLock::new();
+        fn listed() -> std::io::Result<Vec<SocketAddr>> {
+            Ok(APPEARED.get().cloned().unwrap_or_default())
+        }
+        let mut workload = supervised_workload(HELD_GROUP, 2).await;
+        let port = a_free_port();
+        workload
+            .contained
+            .testing_hold_own_port(port, listed)
+            .expect("the own port's holds");
+        // Bound and not listening, so the watcher sees no server and takes no wildcard first.
+        let _other = oracle_bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+            .expect("another program binds the port on the address that then appears");
+        let descendant = workload.pids[1];
+        APPEARED
+            .set(vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 0))])
+            .expect("set once");
+        let appeared = std::time::Instant::now();
+        let gone = tokio::spawn(async move {
+            while process_exists(descendant) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            appeared.elapsed()
+        });
+
+        let failure = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            workload.contained.wait(),
+        )
+        .await
+        .expect("the breach stops the box")
+        .expect_err("the run reports the breach");
+        assert_eq!(
+            failure.code(),
+            ::diagnostics::Code::B0707.into(),
+            "{failure}"
+        );
+        let gone = tokio::time::timeout(std::time::Duration::from_secs(5), gone)
+            .await
+            .expect("the workload is gone")
+            .expect("the watch ends");
+        let grace = crate::run::contain::supervise::STOP_GRACE;
+        assert!(
+            gone < grace * 7 / 10,
+            "the box kills the workload at once, within {grace:?} of grace: {gone:?}"
+        );
+    }
+
     /// **A normal exit still ends the descendants the leader left behind.** The leader exits zero
     /// with a `SIGTERM`-ignoring child still running; `wait` reports the leader's own status and the
     /// child is gone when it returns.

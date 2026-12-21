@@ -11,6 +11,8 @@
 
 pub(crate) mod boundary;
 pub(crate) mod executable;
+#[cfg(target_os = "macos")]
+pub(crate) mod lockdown;
 mod mounts;
 pub(crate) mod runtime_minimum;
 pub(crate) mod supervise;

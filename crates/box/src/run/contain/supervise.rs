@@ -15,7 +15,7 @@ use crate::run::contain::terminal::ForegroundTerminal;
 use crate::run::contain::trampoline::{self, Trampoline};
 
 /// How long a signalled group may take to leave before it is killed.
-const STOP_GRACE: Duration = Duration::from_secs(1);
+pub(crate) const STOP_GRACE: Duration = Duration::from_secs(1);
 
 /// Prepare and start one contained workload after its required registration.
 async fn spawn_registered(
@@ -446,6 +446,11 @@ pub(crate) struct Contained {
     #[cfg(target_os = "macos")]
     loopback: Vec<LoopbackHold>,
 
+    /// The box's holds of the agent's `loopback_ports` on every other address of the Mac, while the
+    /// workload runs.
+    #[cfg(target_os = "macos")]
+    lockdown: Option<super::lockdown::Lockdown>,
+
     /// This box's trusted half. It outlives the workload it decides for: dropping it unbinds the
     /// broker socket, joins the gateway's thread, withdraws the live record, and releases the box
     /// lock. [`Contained::wait`] also watches its broker, because a boundary that stopped serving
@@ -512,9 +517,24 @@ impl Contained {
             _ingress: Vec::new(),
             #[cfg(target_os = "macos")]
             loopback: Vec::new(),
+            #[cfg(target_os = "macos")]
+            lockdown: None,
             hosted,
             diagnostics: None,
         })
+    }
+
+    /// Give this test's workload the own port `port`, held as a box with `loopback_ports` holds it,
+    /// and watched over the addresses that `addresses` lists.
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn testing_hold_own_port(
+        &mut self,
+        port: u16,
+        addresses: fn() -> std::io::Result<Vec<std::net::SocketAddr>>,
+    ) -> Result<(), BoxError> {
+        self.loopback.push(hold_a_loopback_port(port)?);
+        self.lockdown = Some(super::lockdown::Lockdown::hold_with(&[port], addresses)?);
+        Ok(())
     }
 
     /// The one spawn body. `stdio` supplies stdin and stdout; stderr is always inherited.
@@ -538,18 +558,25 @@ impl Contained {
         // Held before the spawn, so a loopback port that another program holds refuses the run
         // before the agent starts.
         #[cfg(target_os = "macos")]
-        let loopback = {
-            let mut held = Vec::with_capacity(boundary.loopback_ports().len());
-            for &port in boundary.loopback_ports() {
-                held.push(hold_a_loopback_port(port)?);
-                ::diagnostics::diag!(
-                    B0706,
-                    "[agent] the agent's own port {port} is on 127.0.0.1; box holds [::1]:{port} \
-                     until the run ends, and no relay reaches either"
-                );
-            }
-            held
+        let loopback = boundary
+            .loopback_ports()
+            .iter()
+            .map(|&port| hold_a_loopback_port(port))
+            .collect::<Result<Vec<_>, _>>()?;
+        #[cfg(target_os = "macos")]
+        let lockdown = if boundary.loopback_ports().is_empty() {
+            None
+        } else {
+            Some(super::lockdown::Lockdown::hold(boundary.loopback_ports())?)
         };
+        #[cfg(target_os = "macos")]
+        for &port in boundary.loopback_ports() {
+            ::diagnostics::diag!(
+                B0706,
+                "[agent] the agent's own port {port} is on 127.0.0.1; box holds it on [::1] and on \
+                 every other address of this Mac until the run ends, and no relay reaches it"
+            );
+        }
 
         // Bound before the spawn, so a port that is in use refuses the run before the agent starts.
         let mut ingress = Vec::with_capacity(boundary.ingress().len());
@@ -742,6 +769,8 @@ impl Contained {
             _ingress: ingress,
             #[cfg(target_os = "macos")]
             loopback,
+            #[cfg(target_os = "macos")]
+            lockdown,
             hosted,
             #[cfg(unix)]
             diagnostics,
@@ -761,22 +790,41 @@ impl Contained {
             Workload(Result<ExitStatus, BoxError>),
             Hosted(BoxError),
         }
+        #[cfg(target_os = "macos")]
+        let breached = async {
+            match self.lockdown.as_mut() {
+                Some(lockdown) => lockdown.breached().await,
+                None => std::future::pending().await,
+            }
+        };
+        #[cfg(not(target_os = "macos"))]
+        let breached = std::future::pending::<BoxError>();
         let completion = tokio::select! {
             status = self.signals.wait_forwarding(&mut self.group) => {
                 Completion::Workload(status)
             }
             failure = self.hosted.stopped() => Completion::Hosted(failure),
+            // An own port that the box could not hold may be open to other machines.
+            breach = breached => Completion::Hosted(breach),
         };
+        // No grace on macOS for a box with its own ports: the agent shares the host's loopback, so a
+        // client that outlives its server would call whichever program took the port, and a
+        // program on an address the box could not hold would go on serving other machines.
+        #[cfg(target_os = "macos")]
+        let no_grace = !self.loopback.is_empty();
+        #[cfg(not(target_os = "macos"))]
+        let no_grace = false;
         if matches!(completion, Completion::Hosted(_)) {
+            if no_grace {
+                let _ = self.group.terminate();
+            }
             let _ = self.group.stop().await;
         }
-        // No grace on macOS for a box with its own ports: the agent shares the host's loopback, so a
-        // client that outlives its server would call whichever program took the port.
         #[cfg(target_os = "macos")]
-        let termination_result = if self.loopback.is_empty() {
-            self.group.release().await
-        } else {
+        let termination_result = if no_grace {
             self.group.terminate()
+        } else {
+            self.group.release().await
         };
         #[cfg(not(target_os = "macos"))]
         let termination_result = self.group.release().await;

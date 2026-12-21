@@ -899,7 +899,11 @@ pub(crate) fn render_profile_with_streams(
     }
 
     match config.network() {
-        Network::Localhost { connect, listen } => {
+        Network::Localhost {
+            connect,
+            listen,
+            refuse_port_reuse,
+        } => {
             for port in connect {
                 cells.entry(CONNECT_PORTS).or_default().push_str(&format!(
                     "(allow network-outbound\n    (remote tcp \"localhost:{port}\"))\n"
@@ -910,6 +914,17 @@ pub(crate) fn render_profile_with_streams(
                     "(allow network-bind\n    (local tcp \"localhost:{port}\"))\n\
                      (allow network-inbound\n    (local tcp \"localhost:{port}\"))\n"
                 ));
+            }
+            // A bind rule names a port on every address, so `box` holds the port on each address
+            // beyond the loopback; with either option a bind could share a held port. Scoped to
+            // `SOL_SOCKET`: option 4 at another level is TCP_NOPUSH, IP_TTL or IPV6_UNICAST_HOPS.
+            if *refuse_port_reuse {
+                cells.entry(CONNECT_PORTS).or_default().push_str(
+                    "(deny socket-option-set\n    (require-all (socket-option-level SOL_SOCKET) \
+                     (socket-option-name SO_REUSEADDR)))\n\
+                     (deny socket-option-set\n    (require-all (socket-option-level SOL_SOCKET) \
+                     (socket-option-name SO_REUSEPORT)))\n",
+                );
             }
         }
         // Native egress: any IP host and the system resolver, and no other pathname socket.
@@ -1547,6 +1562,7 @@ mod tests {
             .set_network(Network::Localhost {
                 connect: vec![41080],
                 listen: Vec::new(),
+                refuse_port_reuse: false,
             })
             .expect("localhost")
             .allow(&app, Operation::Exec, Scope::File)
@@ -1584,6 +1600,7 @@ mod tests {
             .set_network(Network::Localhost {
                 connect: vec![41080],
                 listen: Vec::new(),
+                refuse_port_reuse: false,
             })
             .expect("localhost")
             .allow(&app, Operation::Exec, Scope::File)
@@ -1619,6 +1636,7 @@ mod tests {
             .set_network(Network::Localhost {
                 connect: vec![41080],
                 listen: Vec::new(),
+                refuse_port_reuse: false,
             })
             .expect("localhost")
             .allow(&app, Operation::Exec, Scope::File)
@@ -1672,6 +1690,7 @@ mod tests {
             .set_network(Network::Localhost {
                 connect: vec![41080],
                 listen: Vec::new(),
+                refuse_port_reuse: false,
             })
             .expect("localhost")
             .allow(&program, Operation::Exec, Scope::File)
@@ -1739,6 +1758,7 @@ mod tests {
             .set_network(Network::Localhost {
                 connect: vec![41080],
                 listen: Vec::new(),
+                refuse_port_reuse: false,
             })
             .expect("localhost")
             .allow(root.join("venv/bin/python3"), Operation::Exec, Scope::File)

@@ -86,6 +86,45 @@ A local MCP server can have `[mcp.<name>.network].contain_egress = false`. This 
 
 A native-egress profile also allows `(allow mach-lookup (global-name "com.apple.trustd.agent"))` and `(allow mach-lookup (global-name "com.apple.SecurityServer"))`, the services Apple's certificate check asks. Box sets no CA file for that program. A gateway profile and the agent get neither service. `SecurityServer` also serves the keychain: a login-keychain generic password stayed unreadable with both services allowed, because the profile refuses the keychain files. Data-protection and iCloud keychain items were not tested, and their service, `secd`, stays denied. See [a native-egress process keeps its own proxy and trust settings](decisions.md#a-native-egress-process-keeps-its-own-proxy-and-trust-settings).
 
+<a id="the-agents-own-port-on-every-address"></a>
+#### The agent's own port on every address
+
+A [`loopback_ports`](../user/config.md#loopback_ports) entry lets the agent listen on one port for
+its own server. Seatbelt's rule `(allow network-bind (local tcp "localhost:<port>"))` names the port
+but not the address, so it also lets a bind of `0.0.0.0:<port>` or of the Mac's network address
+through, where another machine connects. Box therefore binds the port on every other address
+itself, with sockets that never listen:
+
+| When | What Box binds | What a bind of the agent's then meets |
+| --- | --- | --- |
+| Before the agent starts | the port on each address beyond the loopback | a conflict on each of those addresses |
+| When an address appears, until the server listens | the port on the new address | a conflict there too |
+| Once the server listens on `127.0.0.1` | `0.0.0.0` and `[::]`, with `SO_REUSEADDR` | a conflict on every address, a new one too |
+
+Three kernel rules make this work. They were measured on macOS 26:
+
+1. A bind with no reuse option conflicts with each socket of its family on the port at the same
+   address or at a wildcard. A wildcard bind with no option conflicts with every socket of its own
+   family on the port, so only `0.0.0.0` and `[::]` together cover every socket. With
+   `SO_REUSEADDR`, only the same address conflicts. So Box binds the wildcards only after the server
+   holds `127.0.0.1`.
+2. A connection goes to the socket bound to its exact address before a wildcard socket, so callers
+   of `127.0.0.1:<port>` reach the server.
+3. A connection attempt to a socket that does not listen gets no answer, so a caller from another
+   machine reaches nothing.
+
+Box's `[::]` socket takes IPv6 alone. XNU checks an IPv6 socket's bind of `[::ffff:0.0.0.0]` only
+against the newest wildcard socket on the port, and lets the bind through when that socket is a
+dual-stack IPv6 one.
+
+The profile also refuses `setsockopt` of `SO_REUSEADDR` and `SO_REUSEPORT` at `SOL_SOCKET`, so no
+bind of the agent's shares a port that Box holds. A server of the agent's that sets either option,
+as Node and Python servers do, fails to listen. When Box cannot hold the port, it refuses the start
+with `B0705`, or stops the box with `B0707` and kills its processes at once. Two gaps remain. An
+address that appears before the server listens is open between a bind of the agent's there and
+Box's next look. A program that the agent starts in a session of its own leaves the box's process
+group, so it outlives the run and can bind the port once Box's holds close.
+
 <a id="how-a-leaf-boxs-profile-differs"></a>
 ### How the profile for a tool or local MCP server differs
 

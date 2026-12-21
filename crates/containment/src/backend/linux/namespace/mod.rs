@@ -96,7 +96,9 @@ impl ContainmentBackend for NamespaceBackend {
         // host's routes are already present and there is nothing to lower here. `Blocked` and
         // `Localhost` are set up in `apply`.
 
-        if let Network::Localhost { connect, listen } = config.network()
+        if let Network::Localhost {
+            connect, listen, ..
+        } = config.network()
             && let Some(port) = listen.iter().find(|port| connect.contains(port))
         {
             return Err(unenforceable(&format!(
@@ -195,7 +197,9 @@ impl ContainmentBackend for NamespaceBackend {
         let mut listeners = Vec::new();
         let mut connector = None;
         match config.network() {
-            Network::Localhost { connect, listen } => {
+            Network::Localhost {
+                connect, listen, ..
+            } => {
                 // Without a handoff the endpoint would be bound and unreachable: the box could
                 // never accept on it, so every request would hang rather than fail.
                 let handoff = egress_handoff.ok_or_else(|| {
@@ -2352,6 +2356,7 @@ mod tests {
             Network::Localhost {
                 connect: vec![8080],
                 listen: Vec::new(),
+                refuse_port_reuse: false,
             },
             Network::AllowAll,
         ] {

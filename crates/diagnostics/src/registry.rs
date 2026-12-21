@@ -155,6 +155,7 @@ codes! {
     B0704 => strands_box error, "ingress listener failures", "An ingress listener could not be bound or relayed, so the box did not start or stopped.";
     B0705 => strands_box error, "held loopback ports", "Another program holds one of the agent's loopback ports, or the box could not hold it, so the box did not start.";
     B0706 => strands_box note, "loopback ports", "The agent's own server listens on a loopback port that the box holds for it, and no relay reaches the port.";
+    B0707 => strands_box error, "unheld loopback ports", "The box could not keep one of the agent's loopback ports held on every address of the Mac, so the box stopped.";
     // Box: native filesystem policy.
     B0801 => strands_box note, "native filesystem limits", "This host's kernel limits what native filesystem policy can intercept.";
     B0802 => strands_box warning, "refused native filesystem requests", "Native filesystem policy refused a request it cannot decide.";

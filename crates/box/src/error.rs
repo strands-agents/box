@@ -97,6 +97,7 @@ impl Internal {
                 }
                 SuperviseError::Ingress { .. } => Code::B0704.into(),
                 SuperviseError::LoopbackPort { .. } => Code::B0705.into(),
+                SuperviseError::Lockdown { .. } => Code::B0707.into(),
                 SuperviseError::AlsoShutdown { outcome, .. } => outcome.code(),
                 SuperviseError::NoProcessId
                 | SuperviseError::Wait { .. }
@@ -872,6 +873,11 @@ pub(crate) enum SuperviseError {
     #[error("workload process control failed: {reason}")]
     LoopbackPort { reason: String },
 
+    /// The box could not keep an own port held on every address of the Mac while the box ran.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    #[error("workload process control failed: {reason}")]
+    Lockdown { reason: String },
+
     /// Native filesystem policy could not be set up or kept running.
     #[cfg_attr(not(feature = "native-filesystem-policy"), allow(dead_code))]
     #[error("workload process control failed: {reason}")]
@@ -1015,7 +1021,7 @@ mod tests {
     #[test]
     fn refusals_name_their_code() {
         use ::diagnostics::{Code, Kind, Severity};
-        let cases: [(BoxError, Kind); 38] = [
+        let cases: [(BoxError, Kind); 39] = [
             (
                 SuperviseError::NativeDuringRun {
                     reason: "native request deadline exceeded".into(),
@@ -1063,6 +1069,14 @@ mod tests {
                 }
                 .into(),
                 Code::B0705.into(),
+            ),
+            (
+                SuperviseError::Lockdown {
+                    reason: "holding 192.0.2.7:50123 for the agent's own port 50123: in use"
+                        .into(),
+                }
+                .into(),
+                Code::B0707.into(),
             ),
             (
                 SuperviseError::AlsoShutdown {

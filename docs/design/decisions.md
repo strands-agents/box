@@ -1636,9 +1636,11 @@ for it.
 The configuration type serializes and deserializes directly. Each field revalidates its invariants
 on load. A path grant reruns its validated constructor and refuses a changed resolved path. The
 network field reruns the builder's port checks. Unknown keys are refused at every level, and a
-missing key is an error except for one additive field that only a tool's or MCP server's sandbox
-sets. Its default is the closed value. An older trampoline reading a newer configuration therefore
-applies the agent restrictions rather than the wider tool and server grants. We rejected parallel
+missing key is an error except for an additive field with an explicit default. A field that grants
+defaults to its closed value, so a configuration that omits it grants nothing more. A field that
+refuses, such as the loopback mode's `refuse_port_reuse`, is written only when it refuses, so an
+older trampoline refuses the whole configuration as an unknown key and never runs without the
+refusal. We rejected parallel
 spec types because they would duplicate the model and could silently drift from it. A refusal
 reaches the operator as the serializer's parse-error text, reported verbatim.
 
@@ -1647,7 +1649,9 @@ reaches the operator as the serializer's parse-error text, reported verbatim.
 
 The loopback network mode carries two lists, one for outbound connect and one for listen. Both
 render: Seatbelt port rules on macOS, and sockets from the namespace's PID 1 on Linux
-([ingress relay design](../../team/designs/0003-ingress-relay.md)). Box refuses an empty connect
+([ingress relay design](../../team/designs/0003-ingress-relay.md)). A third field, used on macOS
+only, refuses the port-reuse options, because a Seatbelt bind rule names a port on every address
+([the agent's own port](macos-enforcement.md#the-agents-own-port-on-every-address)). Box refuses an empty connect
 list because it would select loopback access without
 granting any. It also refuses repeated entries. No count bounds the lists, because a limit there
 would refuse a composition the caller authorized, at a layer that cannot see what was asked for.

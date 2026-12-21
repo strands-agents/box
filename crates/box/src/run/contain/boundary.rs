@@ -544,6 +544,9 @@ impl Boundary {
                     .map(|ingress| ingress.workload_port)
                     .chain(loopback_ports.iter().copied())
                     .collect(),
+                // `box` holds each own port on every address beyond the loopback, and a reuse
+                // option would let a bind share a held port.
+                refuse_port_reuse: !loopback_ports.is_empty(),
             },
         };
         let mut containment = ContainmentConfig::new().set_network(network)?;
@@ -3575,17 +3578,26 @@ mod tests {
             let config = ContainmentConfig::from_json(&boundary.containment_config_text())
                 .expect("the translated config");
             match config.network() {
-                Network::Localhost { connect, listen } => (connect.clone(), listen.clone()),
+                Network::Localhost {
+                    connect,
+                    listen,
+                    refuse_port_reuse,
+                } => (connect.clone(), listen.clone(), *refuse_port_reuse),
                 other => panic!("the boundary routes through the gateway: {other:?}"),
             }
         };
 
         let agent = fixture.translate_with_reach(&declared, "[agent]", RuntimeReach::Agent);
-        let (connect, listen) = ports(&agent);
+        let (connect, listen, refuse_port_reuse) = ports(&agent);
         assert_eq!(
             connect.contains(&50123),
             cfg!(target_os = "macos"),
             "connect: {connect:?}"
+        );
+        assert_eq!(
+            refuse_port_reuse,
+            cfg!(target_os = "macos"),
+            "the agent of a box with an own port may not share a port on macOS"
         );
         assert_eq!(
             listen,
@@ -3601,10 +3613,16 @@ mod tests {
         );
 
         let tool = fixture.translate_with_reach(&declared, "[tool.git]", RuntimeReach::Leaf);
-        let (connect, listen) = ports(&tool);
+        let (connect, listen, refuse_port_reuse) = ports(&tool);
         assert!(
-            !connect.contains(&50123) && listen.is_empty(),
+            !connect.contains(&50123) && listen.is_empty() && !refuse_port_reuse,
             "a tool gets no loopback port: {connect:?} {listen:?}"
+        );
+
+        let plain = fixture.translate_with_reach(&fixture.spec(), "[agent]", RuntimeReach::Agent);
+        assert!(
+            !ports(&plain).2,
+            "an agent with no own port keeps the reuse options, which Node and Python servers set"
         );
     }
 

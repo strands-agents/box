@@ -971,7 +971,10 @@ fn require_absolute_home(home: &Path) -> Result<()> {
 }
 
 fn validate_network(network: &Network) -> Result<()> {
-    if let Network::Localhost { connect, listen } = network {
+    if let Network::Localhost {
+        connect, listen, ..
+    } = network
+    {
         // Not `InvalidPort`: there is no port 0 here, the list is simply empty, and an
         // "invalid port 0" diagnostic points an operator at the wrong defect.
         if connect.is_empty() {
@@ -1169,6 +1172,34 @@ mod tests {
         )
         .expect("the additive field defaults when absent");
         assert!(!restored.credential_store_exempts(restored.authorizations()[0]));
+    }
+
+    /// **The loopback mode's `refuse_port_reuse` is written only when it refuses**, so that an
+    /// older trampoline, which refuses an unknown key, never runs without the refusal, and a
+    /// configuration without the key reads as no refusal.
+    #[test]
+    fn refuse_port_reuse_is_written_only_when_it_refuses() {
+        let written = |network: Network| {
+            let config = ContainmentConfig::new()
+                .set_network(network)
+                .expect("a loopback network");
+            let json = config.to_json().expect("the config serializes");
+            let restored = ContainmentConfig::from_json(&json).expect("the config reloads");
+            let Network::Localhost {
+                refuse_port_reuse, ..
+            } = restored.network()
+            else {
+                panic!("a loopback network reloads as one");
+            };
+            (json.contains("refuse_port_reuse"), *refuse_port_reuse)
+        };
+        let open = Network::localhost().connect(8080).listen(50123);
+        assert_eq!(written(open.clone()), (false, false), "no refusal, no key");
+        assert_eq!(
+            written(open.refuse_port_reuse()),
+            (true, true),
+            "the refusal is written and reloads"
+        );
     }
 
     #[test]
@@ -1582,6 +1613,7 @@ mod tests {
             &Network::Localhost {
                 connect: vec![8080, 33085],
                 listen: vec![3000],
+                refuse_port_reuse: false,
             }
         );
     }

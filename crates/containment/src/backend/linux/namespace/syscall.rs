@@ -1514,6 +1514,7 @@ mod tests {
         Network::Localhost {
             connect: vec![8080],
             listen: Vec::new(),
+            refuse_port_reuse: false,
         }
     }
 

@@ -3458,6 +3458,7 @@ impl ShapeFixture {
             .set_network(Network::Localhost {
                 connect: SHAPE_PORTS.to_vec(),
                 listen: Vec::new(),
+                refuse_port_reuse: false,
             })
             .expect("the port pair")
             .allow(

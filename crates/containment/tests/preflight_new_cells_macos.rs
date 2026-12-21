@@ -295,6 +295,37 @@ fn a_listen_port_is_the_only_port_the_workload_can_listen_on() {
     );
 }
 
+/// **The reuse refusal refuses SO_REUSEADDR and SO_REUSEPORT and no other option**, and without it
+/// a box program sets both, as Node and Python servers do.
+#[test]
+fn a_refused_port_reuse_refuses_only_the_two_reuse_options() {
+    let fixture = Fixture::new();
+    let network = Network::localhost().connect(43123).listen(free_port());
+    let probes = |reuse: &str| {
+        [
+            format!("{reuse}:sockopt:SOL_SOCKET/SO_REUSEADDR"),
+            format!("{reuse}:sockopt:SOL_SOCKET/SO_REUSEPORT"),
+            "expect-ok:sockopt:SOL_SOCKET/SO_KEEPALIVE".to_string(),
+            "expect-ok:sockopt:IPPROTO_TCP/TCP_NOPUSH".to_string(),
+        ]
+    };
+    let refused = fixture.self_contained(
+        &probe_runs(fixture.baseline())
+            .set_network(network.clone().refuse_port_reuse())
+            .expect("the refusal"),
+        &probes("expect-deny"),
+    );
+    assert!(refused.status.success(), "{}", report("refused", &refused));
+
+    let allowed = fixture.self_contained(
+        &probe_runs(fixture.baseline())
+            .set_network(network)
+            .expect("a listen port"),
+        &probes("expect-ok"),
+    );
+    assert!(allowed.status.success(), "{}", report("allowed", &allowed));
+}
+
 /// A write-protected tree inside a write root runs a program from it, and refuses every write there.
 #[test]
 fn a_write_protected_tree_runs_its_programs_and_refuses_writes() {
