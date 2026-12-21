@@ -6,8 +6,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
 use strands_box_cli_feedback::{
-    Draft, TEXT_FIELDS, create, drafts, expire, fingerprint, home_as_tilde, ingest, is_hidden,
-    last_call, lock, queued_fingerprint, replace, validate,
+    Draft, Ingested, TEXT_FIELDS, create, drafts, expire, fingerprint, home_as_tilde, ingest,
+    is_hidden, last_call, lock, queued_fingerprint, replace, validate,
 };
 
 use super::{Launcher, answer_yes, confirm, create_real_directory};
@@ -689,6 +689,7 @@ impl Launcher {
         let now = SystemTime::now();
         let queued = self
             .feedback_take(&inbox, box_id, profile, project, now, RUN_DRAFTS)
+            .map(|taken| taken.queued)
             .unwrap_or_else(|error| {
                 eprintln!("box: could not queue the agent's feedback reports: {error}");
                 // A take that fails does not say how many it queued, so the run queues no more.
@@ -700,8 +701,8 @@ impl Launcher {
     }
 
     /// Queue at most `limit` new reports from the folder `inbox`, which the agent of the box
-    /// `box_id` drafted in `project`, and remove the folder when nothing stays in it. Returns how
-    /// many it queued.
+    /// `box_id` drafted in `project`, and remove the folder when nothing stays in it. Returns what
+    /// the take did.
     fn feedback_take(
         &self,
         inbox: &Path,
@@ -710,9 +711,9 @@ impl Launcher {
         project: &Path,
         started: SystemTime,
         limit: usize,
-    ) -> Result<usize, Error> {
+    ) -> Result<Ingested, Error> {
         if !inbox.symlink_metadata().is_ok_and(|inbox| inbox.is_dir()) {
-            return Ok(0);
+            return Ok(Ingested::default());
         }
         let queue = self.feedback_queue();
         let homes = self.feedback_homes();
@@ -737,13 +738,13 @@ impl Launcher {
                 taken.discarded
             );
         }
-        Ok(taken.queued)
+        Ok(taken)
     }
 
     /// Queue the reports the agent left during the run of `profile` in `project` that began at
     /// `started`, and say at most one thing about the drafts. `start` is what
     /// [`Self::feedback_start`] returned: a run that fails before its box starts has no
-    /// `box.toml` left to find its folder by.
+    /// `box.toml` left to find its folder by. `reuse` is the command that runs this box again.
     pub fn feedback_notice(
         &self,
         box_id: &str,
@@ -751,6 +752,7 @@ impl Launcher {
         project: &Path,
         started: SystemTime,
         start: Option<(PathBuf, usize)>,
+        reuse: &str,
     ) {
         let queue = self.feedback_queue();
         // Before the inbox is read, so a report sent more than 7 days ago can be drafted again.
@@ -765,9 +767,17 @@ impl Launcher {
             .collect();
         if let Some((inbox, queued)) = start {
             let room = RUN_DRAFTS.saturating_sub(queued);
-            let taken = self.feedback_take(&inbox, box_id, profile, project, started, room);
-            if let Err(error) = taken {
-                eprintln!("box: could not queue the agent's feedback reports: {error}");
+            match self.feedback_take(&inbox, box_id, profile, project, started, room) {
+                // The agent has stopped, so only the operator can fix a file that does not parse.
+                Ok(taken) if taken.unparsed > 0 => eprintln!(
+                    "box: left {} feedback file(s) from the agent in {}: not valid JSON; fix them, then to queue them run: {reuse}",
+                    taken.unparsed,
+                    inbox.display()
+                ),
+                Ok(_) => {}
+                Err(error) => {
+                    eprintln!("box: could not queue the agent's feedback reports: {error}");
+                }
             }
         }
         let waiting = drafts(&queue).unwrap_or_default();

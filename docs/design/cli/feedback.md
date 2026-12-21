@@ -101,7 +101,7 @@ in one run, and takes those oldest first:
 
 | Entry | Result |
 | --- | --- |
-| A file that does not parse as JSON and was written after this run began | Left in the run's folder, in case its writer has not finished. The next run of the box removes it. |
+| A file that does not parse as JSON and was written after this run began | Left in the run's folder. When the run ends, `box run` says how many such files it left, the folder, and the command that queues them once they are fixed. The folder stays until that box runs again, even if the operator deletes the file. No other run reads it: `box run --box-id` for this box queues a file that parses by then, removes one that still does not, and removes the folder when nothing is left in it. |
 | A link, an empty folder, a file over 16 KiB, or anything else that is not a JSON object | Removed. A folder that holds something stays. |
 | A report whose fingerprint matches a waiting draft | Removed, and that draft's `seen` goes up by one. The draft's fingerprint is the one it had when `box` queued it, kept in the draft's `fingerprint`, so an edit does not make the same problem a new one. |
 | A report whose fingerprint matches a sent report | Removed. The copy in `sent/` keeps the fingerprint that the draft was queued with. |
@@ -174,8 +174,11 @@ that prints one of the first two lines makes no last call. `unblocked` is the ag
 an agent that marks every report blocked brings the first line back on each run that queues a new
 report.
 
-Beside that line, a run can print three more. `box: removed N feedback draft(s) older than 7 days`
+Beside that line, a run can print four more. `box: removed N feedback draft(s) older than 7 days`
 comes when `expire` removed a draft.
+`box: left N feedback file(s) from the agent in <folder>: not valid JSON; fix them, then to queue them run: <command>`
+comes when the run ends and a file in its folder does not parse. The command is the one that
+`box run` prints when the run starts, which runs the same box again.
 `box: discarded N feedback file(s) from the agent: not a report` comes when the run removed a file
 from the agent's folder that is not a report.
 `box: could not queue the agent's feedback reports: <error>` comes when a take failed. The last two
@@ -242,6 +245,7 @@ operator removed or drop the count.
 | A run whose first take fails part-way queues no more | `a_run_whose_first_take_fails_part_way_queues_no_more_than_sixty_four_drafts` in `crates/cli/app/tests/engine.rs` |
 | A run queues 64 new drafts at most, and the rest wait for its box to run again | `a_run_queues_at_most_sixty_four_new_drafts_and_the_rest_wait_for_its_box_to_run_again` in `crates/cli/app/tests/engine.rs` |
 | A run reads no folder but its own, whatever an agent names the others | `a_run_reads_no_folder_but_its_own` in `crates/cli/app/tests/engine.rs` |
+| A file that is not valid JSON stays in its folder, `box run` says where, and its box run again queues it once it is fixed | `a_file_that_is_not_valid_json_stays_and_is_queued_once_fixed_when_its_box_runs_again` in `crates/cli/app/tests/engine.rs` |
 | The reports of a run that `box` could not end wait in its folder until its box runs again | `a_run_that_is_killed_keeps_its_reports_in_its_folder_until_its_box_runs_again` in `crates/cli/app/tests/engine.rs` |
 | A real run queues the report that its agent wrote, and counts a repeat | `a_report_the_agent_leaves_in_its_temporary_folder_is_queued_when_the_run_ends` in `crates/cli/app/tests/engine.rs` |
 | `box run` speaks once for a blocked report, a fifth draft, or a last call | `a_run_speaks_about_feedback_once_for_a_blocked_report_a_fifth_draft_or_a_last_call` in `crates/cli/app/tests/engine.rs` |

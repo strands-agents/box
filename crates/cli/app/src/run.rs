@@ -2528,7 +2528,7 @@ impl Launch {
     }
 
     /// The command that runs this profile in this box again.
-    fn reuse_command(&self) -> String {
+    pub fn reuse_command(&self) -> String {
         let argument = &self.policy.argument;
         let id = self.name();
         if banner::clean(argument) != *argument

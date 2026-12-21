@@ -405,6 +405,8 @@ pub struct Ingested {
     pub repeats: usize,
     /// Files removed because they were not a report.
     pub discarded: usize,
+    /// Files left where they are because they do not parse as JSON and are newer than `started`.
+    pub unparsed: usize,
 }
 
 /// The fingerprint of each report already sent, read from the `sent` folder beside `drafts`.
@@ -526,8 +528,10 @@ pub fn ingest(
         .map_or(0, |since| since.as_millis() as u64);
     for (written, name, bytes) in entries {
         let parsed = bytes.map(|bytes| serde_json::from_slice::<Value>(&bytes));
-        // Another run of the profile may still be writing a file that is newer than this run.
+        // A file that does not parse and is newer than `started` stays, and is counted. At the
+        // start of a run its writer may not have finished. At the end the operator can fix it.
         if matches!(parsed, Some(Err(_))) && written > started {
+            done.unparsed += 1;
             continue;
         }
         let Some(raw) = parsed.and_then(Result::ok).filter(Value::is_object) else {
@@ -818,7 +822,8 @@ mod tests {
             Ingested {
                 queued: 1,
                 repeats: 0,
-                discarded: 0
+                discarded: 0,
+                unparsed: 0,
             }
         );
         assert_eq!(std::fs::read_dir(&inbox).unwrap().count(), 0);
@@ -873,7 +878,8 @@ mod tests {
             Ingested {
                 queued: 0,
                 repeats: 0,
-                discarded: 5
+                discarded: 5,
+                unparsed: 0,
             }
         );
         assert_eq!(std::fs::read_dir(&inbox).unwrap().count(), 0);
@@ -895,7 +901,8 @@ mod tests {
             Ingested {
                 queued: 4,
                 repeats: 1,
-                discarded: 0
+                discarded: 0,
+                unparsed: 0,
             }
         );
         assert_eq!(drafts(&queue).unwrap().len(), 4);
@@ -919,7 +926,8 @@ mod tests {
             Ingested {
                 queued: 2,
                 repeats: 1,
-                discarded: 0
+                discarded: 0,
+                unparsed: 0,
             }
         );
         assert!(inbox.join("c.json").exists(), "the third problem waits");
@@ -964,7 +972,8 @@ mod tests {
             Ingested {
                 queued: 0,
                 repeats: 2,
-                discarded: 0
+                discarded: 0,
+                unparsed: 0,
             }
         );
         let queued = drafts(&queue).unwrap();
@@ -988,7 +997,8 @@ mod tests {
             Ingested {
                 queued: 0,
                 repeats: 1,
-                discarded: 0
+                discarded: 0,
+                unparsed: 0,
             }
         );
         assert!(drafts(&queue).unwrap().is_empty());
@@ -1020,7 +1030,8 @@ mod tests {
             Ingested {
                 queued: 0,
                 repeats: 1,
-                discarded: 0
+                discarded: 0,
+                unparsed: 0,
             }
         );
         let queued = drafts(&queue).unwrap();
@@ -1068,7 +1079,8 @@ mod tests {
                 Ingested {
                     queued: 0,
                     repeats: 1,
-                    discarded: 0
+                    discarded: 0,
+                    unparsed: 0,
                 },
                 "a repeat of the edited draft that waits"
             );
@@ -1088,7 +1100,8 @@ mod tests {
                 Ingested {
                     queued: 0,
                     repeats: 1,
-                    discarded: 0
+                    discarded: 0,
+                    unparsed: 0,
                 },
                 "a repeat of the edited report that was sent"
             );
@@ -1208,7 +1221,8 @@ mod tests {
             Ingested {
                 queued: 1,
                 repeats: 0,
-                discarded: 0
+                discarded: 0,
+                unparsed: 0,
             }
         );
         assert!(inbox.join("full/inner").is_dir());
@@ -1257,7 +1271,8 @@ mod tests {
             Ingested {
                 queued: 0,
                 repeats: 1,
-                discarded: 0
+                discarded: 0,
+                unparsed: 0,
             }
         );
     }
@@ -1441,7 +1456,8 @@ mod tests {
             Ingested {
                 queued: 0,
                 repeats: 1,
-                discarded: 0
+                discarded: 0,
+                unparsed: 0,
             }
         );
         assert_eq!(drafts(&queue).unwrap().len(), 1);
@@ -1455,7 +1471,10 @@ mod tests {
         let before = SystemTime::now() - std::time::Duration::from_secs(60);
         assert_eq!(
             ingest(&inbox, &queue, None, &[], before, usize::MAX).unwrap(),
-            Ingested::default()
+            Ingested {
+                unparsed: 1,
+                ..Ingested::default()
+            }
         );
         assert!(inbox.join("half.json").exists());
         // A run that starts after the file was written removes it.
@@ -1464,7 +1483,8 @@ mod tests {
             Ingested {
                 queued: 0,
                 repeats: 0,
-                discarded: 1
+                discarded: 1,
+                unparsed: 0,
             }
         );
         assert!(!inbox.join("half.json").exists());
@@ -1493,7 +1513,8 @@ mod tests {
             Ingested {
                 queued: 1,
                 repeats: 1,
-                discarded: 0
+                discarded: 0,
+                unparsed: 0,
             }
         );
         let draft = &drafts(&queue).unwrap()[0].value;
@@ -1546,7 +1567,8 @@ mod tests {
             Ingested {
                 queued: 0,
                 repeats: 0,
-                discarded: 2
+                discarded: 2,
+                unparsed: 0,
             }
         );
         assert_eq!(std::fs::read_dir(&inbox).unwrap().count(), 0);

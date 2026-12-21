@@ -545,8 +545,8 @@ box: 1 feedback draft is deleted within a day; review it with: box feedback
 The first line comes when a report from this run says the agent could not get past the problem.
 The second comes each time the number of drafts waiting reaches 5, 10, and so on. The third comes
 once for a draft, in the last day before `box` deletes it. A run also tells you when it deletes a
-draft that waited too long, removes a file from the agent's folder that is not a report, or cannot
-queue the reports.
+draft that waited too long, removes a file from the agent's folder that is not a report, leaves a
+file there that is not valid JSON, or cannot queue the reports.
 
 Nothing is sent until you run `box feedback send` and answer yes.
 [Feedback reports](../../FEEDBACK.md) says what a report holds and what `box` adds to it.
@@ -633,6 +633,20 @@ removes the box, and after it nothing queues those reports or removes the folder
  "goal": "fetch a page", "tried": "curl --retry 3 https://example.com",
  "box_output": "curl: invalid option '--retry'"}
 ```
+
+A file that is not valid JSON is not queued. It stays in the run's folder, and when the run ends,
+`box run` says how many such files it left, the folder they are in, and the command that queues
+them:
+
+```text
+box: left 1 feedback file(s) from the agent in /Users/you/.strands/box/storage/claude/default/agent/tmp/box-feedback-b-5b8e3d70c92f14ab: not valid JSON; fix them, then to queue them run: box run claude --box-id b-5b8e3d70c92f14ab
+```
+
+The file holds text that the agent wrote and that `box` has not cleaned, so open it in an editor.
+Fix it, and check that it parses before you run that command, for example with
+`python3 -m json.tool <file>`: that run removes a file that still does not parse. Then look in
+`box feedback`, because the run prints nothing when it queues the file. The folder stays until
+that box runs again, even if you delete the file.
 
 ## box telemetry
 

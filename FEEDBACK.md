@@ -31,7 +31,9 @@ report in full before it leaves your machine.
   [`box feedback`](docs/cli/cli.md#have-your-agent-draft-a-report) says how.
 - When the run ends, `box` checks each file against the report's limits and moves it into a queue
   outside the box. It removes a file that is not a report, and counts a repeat of a report that
-  is waiting or sent in place of queuing it again. One run queues at most 64 new drafts, each
+  is waiting or sent in place of queuing it again. A file that is not valid JSON stays in its
+  folder: `box run` says where it is and how to queue it once you fix it, and the folder stays
+  until that box runs again, even if you delete the file. One run queues at most 64 new drafts, each
   from a file of at most 16 KiB. It removes no report for being one too many: a report past the
   64 waits in its folder, and the next run of the same box takes it. A box that runs again first
   takes what it left. When that take fails, `box` says that it could not queue the reports, and
@@ -42,7 +44,8 @@ report in full before it leaves your machine.
 - `box run` tells you at the end when a report says the agent was blocked, each time the number
   of drafts waiting reaches a multiple of 5, and once when a draft is a day from deletion.
   It also says when it deletes a draft that waited too long, removes a file that is not a report,
-  or cannot queue the reports. Otherwise it says nothing about feedback.
+  leaves a file that is not valid JSON, or cannot queue the reports. Otherwise it says nothing
+  about feedback.
 - `box feedback send <number>` prints exactly what will be sent, asks, and sends it on a yes.
   The agent cannot approve a report: from inside the box it can neither change
   `~/.strands/box/feedback` nor run `box`. `send` also works only on a terminal, which keeps a

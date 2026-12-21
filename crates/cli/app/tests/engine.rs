@@ -1773,13 +1773,66 @@ fn a_file_that_does_not_parse_and_is_newer_than_its_run_waits_for_the_next_run()
     };
     // Half of a report, as a writer leaves that has not finished.
     let said = run(r#"printf '%s' '{"kind":"refus' > "$BOX_FEEDBACK_DIR/half.json""#);
-    assert!(!said.contains("feedback"), "{said}");
+    assert!(
+        said.contains("box: left 1 feedback file(s) from the agent in ")
+            && said.contains(&format!("box run reporter --box-id {id}\n")),
+        "{said}"
+    );
     let half = temporary.join(format!("box-feedback-{id}/half.json"));
     assert!(half.is_file(), "the file stays");
     // The next run began after the file was written, so the file is not a report.
     let said = run("true");
     assert!(said.contains("box: discarded 1 feedback file(s)"), "{said}");
     assert!(!half.exists());
+}
+
+#[test]
+fn a_file_that_is_not_valid_json_stays_and_is_queued_once_fixed_when_its_box_runs_again() {
+    let scene = Scene::new();
+    let temporary = feedback_probe(&scene);
+    let before = scene.runs();
+    // A whole report with a raw line break in a string, as an agent that pastes two lines of
+    // output writes it.
+    let script = r#"printf '%s\n%s' '{"kind":"refusal","unblocked":"no","title":"wget refused","goal":"g","tried":"t","box_output":"line one' 'line two"}' > "$BOX_FEEDBACK_DIR/bad.json""#;
+    let output = scene
+        .command(&scene.workspace(), "reporter", &["-c", script])
+        .output()
+        .expect("box runs");
+    succeeded(&output);
+    let said = String::from_utf8_lossy(&output.stderr).into_owned();
+    let run = scene
+        .runs()
+        .into_iter()
+        .find(|run| !before.contains(run))
+        .expect("the run");
+    let id = run
+        .file_name()
+        .and_then(|id| id.to_str())
+        .expect("a box ID");
+    let folder = std::fs::canonicalize(temporary.join(format!("box-feedback-{id}")))
+        .expect("the folder stays");
+    let line = format!(
+        "box: left 1 feedback file(s) from the agent in {}: not valid JSON; fix them, then to queue them run: box run reporter --box-id {id}\n",
+        folder.display()
+    );
+    assert!(said.contains(&line), "{said}");
+    assert!(folder.join("bad.json").is_file(), "the file stays");
+    assert_eq!(feedback_drafts(&scene).len(), 0, "nothing of it is queued");
+
+    // The operator fixes the file and runs the command that the line names.
+    std::fs::write(folder.join("bad.json"), FEEDBACK_REPORT).expect("the fix");
+    let again = scene
+        .command_with(
+            &scene.workspace(),
+            "reporter",
+            &["--box-id", id],
+            &["-c", "true"],
+        )
+        .output()
+        .expect("box runs");
+    succeeded(&again);
+    assert_eq!(feedback_drafts(&scene).len(), 1);
+    assert!(!folder.exists(), "the folder goes with its last file");
 }
 
 #[test]
