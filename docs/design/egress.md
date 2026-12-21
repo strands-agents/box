@@ -390,7 +390,8 @@ flowchart LR
    gateway takes over the request's `Cookie` header for a route's or a backend's credential, it also
    removes every `Set-Cookie` header from the response, including a `101`, before the redaction. On
    these routes the gateway replaces or removes the whole `Cookie` header, or refuses the request,
-   so the process cannot send a cookie of its own there.
+   so the process cannot send a cookie of its own there. A request that skips a credential with
+   `required = false` in `Cookie` carries no `Cookie` header, and its response keeps `Set-Cookie`.
    [Placement](../user/egress.md#placement) states what this does not cover.
 
 A placeholder sent anywhere else authenticates nothing. The gateway forwards it unchanged to a
