@@ -239,14 +239,49 @@ impl Update {
     }
 }
 
-/// The copy of one file in storage, as the box left it.
+/// One part of a copy in storage, as the box left it: a file, a kept value, or an MCP server.
 #[derive(Debug, PartialEq)]
-enum Copy {
+pub(crate) enum Copy {
     Missing,
     /// A link, a folder, a file with another hard link, a file below a link, a file `box` cannot
     /// read, or a file of a size that matches neither the host nor the record.
     Other,
     Same(Entry),
+}
+
+/// What a run does with one part of a copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// The copy holds what the host holds.
+    Same,
+    /// The box changed its copy and the host did not, so the box's edit stays.
+    Kept,
+    /// With no record, the copy differs from the host; it stays, and the record takes the host.
+    Adopted,
+    /// The host changed and the copy holds what `box` last copied, so the host's part comes in.
+    Copied,
+    /// The host and the box both changed the part, so the host's part replaces the box's edit.
+    Replaced,
+}
+
+/// The step for one part, from the host's part now (`None` when the host lacks it), what `box`
+/// last copied (`None` with no record, `Some(None)` when the host lacked it then), and the copy.
+pub(crate) fn step(host: Option<&Entry>, last: Option<Option<&Entry>>, copy: &Copy) -> Step {
+    let held = |entry: Option<&Entry>| match (entry, copy) {
+        (None, Copy::Missing) => true,
+        (Some(entry), Copy::Same(held)) => entry == held,
+        _ => false,
+    };
+    if held(host) {
+        return Step::Same;
+    }
+    match last {
+        None if *copy == Copy::Missing => Step::Copied,
+        None => Step::Adopted,
+        Some(last) if last == host => Step::Kept,
+        Some(last) if held(last) => Step::Copied,
+        Some(_) => Step::Replaced,
+    }
 }
 
 /// The folders above the file a run reaches, each opened from the storage root down without
@@ -550,39 +585,15 @@ pub fn update(
             .chain(recorded.map(|entry| entry.size))
             .collect();
         let copy = read_copy(&mut folders, &path, &sizes)?;
-        let in_copy = copy == Copy::Same(now.clone());
-        let take = match recorded {
-            Some(recorded) if *recorded == now => {
-                if !in_copy {
-                    update.kept.push(shown(&key));
-                }
-                false
-            }
-            Some(recorded) => {
-                if in_copy {
-                    false
-                } else if copy == Copy::Same(recorded.clone()) {
-                    update.copied.push(shown(&key));
-                    true
-                } else {
-                    update.replaced.push(shown(&key));
-                    true
-                }
-            }
-            None if in_copy => false,
-            None if copy == Copy::Missing => {
-                update.copied.push(shown(&key));
-                true
-            }
-            None if last.is_none() => {
-                update.adopted.push(shown(&key));
-                false
-            }
-            None => {
-                update.replaced.push(shown(&key));
-                true
-            }
-        };
+        let step = step(Some(&now), last.map(|_| recorded), &copy);
+        match step {
+            Step::Same => {}
+            Step::Kept => update.kept.push(shown(&key)),
+            Step::Adopted => update.adopted.push(shown(&key)),
+            Step::Copied => update.copied.push(shown(&key)),
+            Step::Replaced => update.replaced.push(shown(&key)),
+        }
+        let take = matches!(step, Step::Copied | Step::Replaced);
         if take
             && write
             && let Err(why) = write_copy(&mut folders, &path, &bytes, host.mode)
