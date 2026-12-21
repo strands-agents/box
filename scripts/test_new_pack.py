@@ -17,9 +17,46 @@ LIB = "crates/cli/pack-tests/src/lib.rs"
 NPM = "crates/cli/pack-tests/src/npm.rs"
 LIST = "docs/cli/README.md"
 MARKER = "TODO(new-pack)"
+# The decision that a toolchain's first pack is a corpus pack, which the script cites.
+CORPUS_DECISION = "docs/design/cli/decisions.md#the-scripted-layer-gates-pack-coverage"
+# A corpus pack that each copy of the tree holds, as the real test-corpus/packs/ holds several.
+CORPUS_PACK = "test-corpus/packs/fake-corpus-tool"
 # The unknown-tool list in npm.rs, and the name of each pack line in docs/cli/README.md.
 KNOWN = re.compile(r'known == "([^"]*)"')
 LISTED = re.compile(r"- \[?`@box/([^`]+)`")
+# A scaffold of each kind: the name, and the arguments that kind needs.
+KINDS = [
+    ("fake-tool", ["--kind", "tool"]),
+    ("fake-agent", ["--kind", "agent", "--summary", "an agent for this test"]),
+    ("fake-provider", ["--kind", "support", "--group", "Model providers", "--summary",
+                       "a provider for this test"]),
+]
+# Each step the script prints, in order, as what it names; a tool pack gets the bench step too.
+STEPS = [
+    [f"Replace each {MARKER} in resources/packs/{{name}}/ and "
+     "crates/cli/pack-tests/src/{module}.rs", "rg.rs and stash.rs"],
+    ["document it in docs/cli/packs-reference.md"],
+    ["cargo test --all-features -p strands-box-cli-pack-tests",
+     "cargo test --all-features -p strands-box-cli -p strands-box-cli-profile --lib every_shipped",
+     "python3 scripts/test_new_pack.py"],
+]
+BENCH_STEP = [
+    "list @box/{name} in `packs` in test-corpus/profiles/corpus/profile.toml",
+    "give a cell in test-corpus/corpus.toml a script that runs {name}, as "
+    "test-corpus/README.md#write-a-script says, with {name} in its `needs`",
+    "add {name} to PROBE_TOOLS in test-corpus/run_corpus.py",
+    "install {name} in test-corpus/bench-toolchains.sh",
+    "dispatch the bench on your branch with that cell's id "
+    "(test-corpus/README.md#run-the-cells-on-the-bench)",
+    "a corpus pack in test-corpus/packs/",
+    CORPUS_DECISION,
+]
+# What a step names: a path, which holds a slash as @box/NAME does not, and its anchor; a Rust file
+# beside the test module; a constant in a file; and a package.
+STEP_PATH = re.compile(r"(?<![\w/.@-])((?:[\w.-]+/)+[\w.-]*[\w/-])(?:#([\w-]+))?")
+STEP_FILE = re.compile(r"(?<![\w/.-])(\w+\.rs)\b")
+STEP_CONSTANT = re.compile(r"\b([A-Z][A-Z_]*[A-Z]) in ((?:[\w.-]+/)+[\w.-]*\w)")
+STEP_PACKAGE = re.compile(r"-p (\S+)")
 
 # Each refusal: the arguments, and the words of its error.
 REFUSALS = [
@@ -41,6 +78,14 @@ REFUSALS = [
     (["fake-provider", "--kind", "support"], "a support pack needs --group"),
     (["fake-provider", "--kind", "support", "--group", ""], "a support pack needs --group"),
     (["fake-tool", "--kind", "tool", "--group", "Agents"], "a tool pack is listed under Tools"),
+    (["fake-provider", "--kind", "support", "--group", "Tools", "--summary", "a provider"],
+     "a support pack is not listed under Tools, which lists only tool packs"),
+    (["fake-provider", "--kind", "support", "--group", "Agents", "--summary", "a provider"],
+     "a support pack is not listed under Agents, which lists only agent packs"),
+    (["fake-provider", "--kind", "support", "--group", "MCP Servers", "--summary", "a provider"],
+     "docs/cli/README.md has no **MCP Servers** group in `## Packs`"),
+    (["fake-provider", "--kind", "support", "--group", "MCP Servers", "--new-group", "--summary",
+      "a provider"], "docs/cli/README.md has a **MCP servers** group already"),
     (["fake-agent", "--kind", "agent", "--no-readme"], "an agent pack needs a README"),
     (["fake-agent", "--kind", "agent"], "an agent or support pack needs --summary"),
     (["fake-provider", "--kind", "support", "--group", "Model providers", "--summary", ""],
@@ -54,6 +99,7 @@ BROKEN_TREES = [
     (LIB, ("mod support;\n\n", "mod support;\n"), "lib.rs has no `mod support;` followed by"),
     (LIST, None, "docs/cli/README.md is missing"),
     (LIST, ("\n## Packs\n", "\n## Pack list\n"), "docs/cli/README.md has no `## Packs` section"),
+    (LIST, ("\n**Tools**\n", "\n**Tool packs**\n"), "docs/cli/README.md has no **Tools** group"),
     (NPM, None, "crates/cli/pack-tests/src/npm.rs is missing"),
     (NPM, ('known == "', 'known.eq("'), "npm.rs has no `known == \"...\"` list of tool packs"),
 ]
@@ -71,6 +117,8 @@ class NewPackTests(unittest.TestCase):
             shutil.copytree(ROOT / folder, self.root / folder)
         (self.root / LIST).parent.mkdir(parents=True)
         shutil.copy(ROOT / LIST, self.root / LIST)
+        (self.root / CORPUS_PACK).mkdir(parents=True)
+        (self.root / CORPUS_PACK / "pack.toml").write_text('[pack]\nname = "fake-corpus-tool"\n')
 
     def run_script(self, *arguments):
         return subprocess.run(
@@ -105,6 +153,7 @@ class NewPackTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn(error, result.stderr)
         self.assertEqual(self.changed(before), [])
+        return result
 
     def test_each_refusal_writes_nothing(self):
         for arguments, error in REFUSALS:
@@ -127,10 +176,7 @@ class NewPackTests(unittest.TestCase):
     def test_a_tool_pack_gets_its_files_and_a_sorted_line_in_each_list(self):
         lib, npm, page = self.read(LIB), self.read(NPM), self.read(LIST)
         before = self.tree()
-        result = self.scaffold("fake-tool", "--kind", "tool", "--summary", "a tool for this test")
-        self.assertTrue(result.stdout.startswith("Wrote @box/fake-tool. Before it ships:\n"),
-                        result.stdout)
-        self.assertIn("crates/cli/pack-tests/src/fake_tool.rs", result.stdout)
+        self.scaffold("fake-tool", "--kind", "tool", "--summary", "a tool for this test")
         self.assertEqual(
             self.changed(before),
             sorted([LIB, NPM, LIST, "crates/cli/pack-tests/src/fake_tool.rs",
@@ -189,6 +235,75 @@ class NewPackTests(unittest.TestCase):
         self.assertIn("\n## How fake-agent asks before it acts\n",
                       self.read("resources/packs/fake-agent/README.md"))
 
+    def test_a_new_group_goes_at_the_end_of_the_packs_section(self):
+        page = self.read(LIST)
+        self.scaffold("fake-provider", "--kind", "support", "--group", "Fake providers",
+                      "--new-group", "--summary", "a provider for this test")
+        group = ("\n**Fake providers**\n\n- [`@box/fake-provider`]"
+                 "(../../resources/packs/fake-provider/README.md): a provider for this test\n")
+        written = self.read(LIST)
+        self.assertEqual(written.replace(group, "", 1), page)
+        after = written.find("\n## ", written.index("\n## Packs\n") + 1)
+        self.assertEqual(written.index(group) + len(group), after)
+
+    def test_a_corpus_pack_is_refused_with_its_move_and_each_profile_that_lists_it(self):
+        profiles = {
+            "a": 'packs = ["@box/git", "fake-corpus-tool"]\n',
+            "b": 'packs = ["fake-corpus-tool"]\n',
+            # The name outside `packs` only.
+            "c": '# fake-corpus-tool\npacks = ["@box/git"]\n\n[tool.fake-corpus-tool.env]\n'
+                 'A = "fake-corpus-tool"\n',
+            # No `packs`, as the probe profile has.
+            "d": '[project]\naccess = "write"\n',
+        }
+        for folder, text in profiles.items():
+            path = self.root / "test-corpus/profiles" / folder / "profile.toml"
+            path.parent.mkdir(parents=True)
+            path.write_text(text)
+        refusal = self.assert_refused(["fake-corpus-tool", "--kind", "tool"], CORPUS_DECISION)
+        rename = ('  in test-corpus/profiles/{}/profile.toml, change "fake-corpus-tool" in `packs` '
+                  'to "@box/fake-corpus-tool"')
+        self.assertEqual(refusal.stderr.split(" Move it:\n", 1)[1].splitlines(), [
+            "  git mv test-corpus/packs/fake-corpus-tool resources/packs/fake-corpus-tool",
+            '  in resources/packs/fake-corpus-tool/pack.toml, set its name to '
+            '"@box/fake-corpus-tool"',
+            rename.format("a"),
+            rename.format("b"),
+        ])
+
+    def test_each_kind_prints_each_of_its_steps_in_order(self):
+        for name, arguments in KINDS:
+            with self.subTest(name=name):
+                printed = self.scaffold(name, *arguments).stdout
+                head, *steps = re.split(r"^\d+\. ", printed, flags=re.M)
+                self.assertEqual(head, f"Wrote @box/{name}. Before it ships:\n")
+                numbers = re.findall(r"^(\d+)\. ", printed, re.M)
+                self.assertEqual(numbers, [str(number) for number in range(1, len(steps) + 1)])
+                expected = STEPS + ([BENCH_STEP] if arguments[1] == "tool" else [])
+                self.assertEqual(len(steps), len(expected), printed)
+                for number, (step, names) in enumerate(zip(steps, expected), 1):
+                    for words in names:
+                        words = words.format(name=name, module=name.replace("-", "_"))
+                        self.assertIn(words, " ".join(step.split()), f"step {number}")
+
+    def test_each_file_anchor_constant_and_package_the_steps_name_exists(self):
+        packages = {tomllib.loads(path.read_text()).get("package", {}).get("name")
+                    for path in ROOT.glob("crates/**/Cargo.toml")}
+        for name, arguments in KINDS:
+            with self.subTest(name=name):
+                printed = self.scaffold(name, *arguments).stdout
+                for path, anchor in STEP_PATH.findall(printed):
+                    found = [base / path for base in [self.root, ROOT] if (base / path).exists()]
+                    self.assertTrue(found, path)
+                    if anchor:
+                        self.assertIn(anchor, anchors(found[0].read_text()), path)
+                for file in STEP_FILE.findall(printed):
+                    self.assertTrue((self.root / LIB).with_name(file).is_file(), file)
+                for constant, path in STEP_CONSTANT.findall(printed):
+                    self.assertIn(f"{constant} = ", (ROOT / path).read_text(), path)
+                for package in STEP_PACKAGE.findall(printed):
+                    self.assertIn(package, packages)
+
     def test_a_packs_section_at_the_end_of_the_page_takes_the_line(self):
         page = self.read(LIST)
         after = page.find("\n## ", page.index("\n## Packs\n") + 1)
@@ -225,6 +340,14 @@ class NewPackTests(unittest.TestCase):
         test = self.read("crates/cli/pack-tests/src/a_thirty_two_character_pack_name.rs")
         self.assertIn("mod a_thirty_two_character_pack_name;\n", self.read(LIB))
         self.assertLessEqual(max(len(line) for line in test.splitlines()), 100, test)
+
+
+def anchors(page):
+    """The anchors of a Markdown page: each `<a id>`, and GitHub's anchor for each heading."""
+    headings = re.findall(r"^#+ (.+)$", page, re.M)
+    return set(re.findall(r'<a id="([^"]+)"></a>', page)) | {
+        re.sub(r"[^\w\- ]", "", heading.lower()).replace(" ", "-") for heading in headings
+    }
 
 
 class ShippedTreeTests(unittest.TestCase):

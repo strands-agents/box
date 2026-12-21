@@ -212,12 +212,20 @@ scripts/new-pack.py my-provider --kind support --group "Model providers" --summa
 ```
 
 `--summary` is the text after the pack's name in the list of packs in `docs/cli/README.md`, and
-`--group` is the heading there that a support pack goes under. `scripts/new-pack.py --help` names
-the other options. The script writes the pack's `pack.toml`, its `README.md`, and its test module,
+`--group` is the heading there that a support pack goes under: one the list has, other than
+**Agents** and **Tools**, or a new one with `--new-group`. `scripts/new-pack.py --help` names the
+other options. The script writes the pack's `pack.toml`, its `README.md`, and its test module,
 adds the pack to each list that names the shipped packs, and prints the steps left before the pack
 ships. Each part that only you can write holds `TODO(new-pack)`, and the script's test fails until
-you replace each one. Run that test with `python3 scripts/test_new_pack.py`, with Python 3.11 or
-later.
+you replace each one. Run that test with `python3 scripts/test_new_pack.py`. The script and its
+test need Python 3.11 or later.
+
+A toolchain's first pack is a corpus pack in `test-corpus/packs/` until `box` ships it
+([decision](docs/design/cli/decisions.md#the-scripted-layer-gates-pack-coverage)). The script
+refuses a name that has a corpus pack. It says how to move that pack to `resources/packs/`, and
+names each corpus profile that lists the pack, because that profile must name it as
+`@box/<name>` after the move. For a tool pack, the printed steps also say what the corpus bench
+needs to test it, because the bench runs only the packs that a corpus profile lists.
 
 Title the pull request as a conventional commit with a lowercase subject, such as
 `fix(cli): refuse a profile with no agent`. The title becomes the commit on `main`.

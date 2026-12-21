@@ -7,12 +7,14 @@
 
 What only a person can write carries TODO(new-pack). The pack's test module fails with todo!()
 until a person writes its test, and scripts/test_new_pack.py fails while a marker is left.
+It reads the corpus profiles with tomllib, so it needs Python 3.11 or later, as its test does.
 """
 
 import argparse
 from pathlib import Path
 import re
 import sys
+import tomllib
 
 MARKER = "TODO(new-pack)"
 # crates/cli/telemetry/build.rs refuses a pack ID outside these bounds.
@@ -26,6 +28,8 @@ RUST_KEYWORDS = frozenset(
 )
 # docs/cli/README.md: the list group of each kind; a support pack names its own.
 KIND_GROUPS = {"agent": "Agents", "tool": "Tools"}
+# A toolchain's first pack is a corpus pack, and the shipped pack starts as that one.
+CORPUS_DECISION = "docs/design/cli/decisions.md#the-scripted-layer-gates-pack-coverage"
 # A pack module's line in crates/cli/pack-tests/src/lib.rs.
 MOD_LINE = re.compile(r"mod ([a-z0-9_]+);\n")
 
@@ -117,12 +121,29 @@ Wrote @box/{name}. Before it ships:
    and: python3 scripts/test_new_pack.py
 """
 
+# The scripted layer runs bash as the agent under profiles that list their packs by hand, so of
+# the three kinds only a tool pack runs there, and only once a profile lists it.
+BENCH_STEP = """\
+4. The corpus bench runs a pack only in a cell whose profile lists it. For it to test @box/{name}:
+   - list @box/{name} in `packs` in test-corpus/profiles/corpus/profile.toml;
+   - give a cell in test-corpus/corpus.toml a script that runs {name}, as
+     test-corpus/README.md#write-a-script says, with {name} in its `needs`;
+   - add {name} to PROBE_TOOLS in test-corpus/run_corpus.py, or that cell is SKIP;
+   - install {name} in test-corpus/bench-toolchains.sh if the bench's runner lacks it;
+   - dispatch the bench on your branch with that cell's id
+     (test-corpus/README.md#run-the-cells-on-the-bench).
+   A toolchain's first pack is a corpus pack in test-corpus/packs/ until box ships it:
+   {decision}
+"""
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("name", help="the pack's folder, as in @box/NAME")
     parser.add_argument("--kind", required=True, choices=sorted(PACK_TOML))
     parser.add_argument("--group", help="the docs/cli/README.md list group, for a support pack")
+    parser.add_argument("--new-group", action="store_true",
+                        help="add --group to the end of the list, as a group it lacks")
     parser.add_argument("--summary", help="the text after the name in the list, for an agent or "
                         "support pack")
     parser.add_argument("--no-readme", action="store_true", help="a tool or support pack only")
@@ -160,11 +181,27 @@ def scaffold(arguments: argparse.Namespace) -> None:
     for path in [folder, test_module]:
         if path.exists():
             raise ValueError(f"{path.relative_to(root)} exists")
+    if (root / "test-corpus/packs" / name).exists():
+        renames = "".join(
+            f"\n  in {profile}, change \"{name}\" in `packs` to \"@box/{name}\""
+            for profile in corpus_profiles_listing(root, name)
+        )
+        raise ValueError(
+            f"test-corpus/packs/{name} is the pack the corpus tested, and a shipped pack starts as "
+            f"that one ({CORPUS_DECISION}). Move it:\n"
+            f"  git mv test-corpus/packs/{name} resources/packs/{name}\n"
+            f"  in resources/packs/{name}/pack.toml, set its name to \"@box/{name}\"{renames}"
+        )
     group = KIND_GROUPS.get(kind, arguments.group)
     if not group:
         raise ValueError(f"a {kind} pack needs --group")
     if arguments.group not in (None, group):
         raise ValueError(f"a {kind} pack is listed under {group}")
+    # A kind's group lists only that kind; --tools takes only a tool pack (Lookup::tool_packs).
+    group_kind = {label: listed for listed, label in KIND_GROUPS.items()}.get(group)
+    if kind == "support" and group_kind:
+        raise ValueError(f"a support pack is not listed under {group}, which lists only "
+                         f"{group_kind} packs")
     readme = not arguments.no_readme
     if kind == "agent" and not readme:
         raise ValueError("an agent pack needs a README, which says how its agent asks")
@@ -174,12 +211,13 @@ def scaffold(arguments: argparse.Namespace) -> None:
     edits = {
         tests / "lib.rs": declare_module(read(tests / "lib.rs"), module),
         root / "docs/cli/README.md": list_pack(
-            read(root / "docs/cli/README.md"), name, group, arguments.summary or "", readme
+            read(root / "docs/cli/README.md"), name, group, arguments.summary or "", readme,
+            arguments.new_group,
         ),
     }
     if kind == "tool":
         edits[tests / "npm.rs"] = name_tool(read(tests / "npm.rs"), name)
-    fill = {"name": name, "module": module, "marker": MARKER}
+    fill = {"name": name, "module": module, "marker": MARKER, "decision": CORPUS_DECISION}
     program = PROGRAM_INPUT.format(**fill)
     edits[folder / "pack.toml"] = PACK_TOML[kind].format(program=program, **fill)
     if readme:
@@ -189,7 +227,17 @@ def scaffold(arguments: argparse.Namespace) -> None:
     folder.mkdir(parents=True)
     for path, text in edits.items():
         path.write_text(text)
-    print(STEPS.format(**fill), end="")
+    steps = STEPS + (BENCH_STEP if kind == "tool" else "")
+    print(steps.format(**fill), end="")
+
+
+def corpus_profiles_listing(root: Path, pack: str) -> list[str]:
+    """Each corpus profile whose `packs` names the corpus pack `pack`, which its move breaks."""
+    return [
+        str(path.relative_to(root))
+        for path in sorted((root / "test-corpus/profiles").glob("*/profile.toml"))
+        if pack in tomllib.loads(path.read_text()).get("packs", [])
+    ]
 
 
 def read(path: Path) -> str:
@@ -215,8 +263,11 @@ def declare_module(lib: str, module: str) -> str:
     return head + marker + "".join(lines[:at] + [f"mod {module};\n"] + lines[at:])
 
 
-def list_pack(page: str, name: str, group: str, summary: str, readme: bool) -> str:
-    """Add the pack's line to its group in `## Packs`, before the first name after it."""
+def list_pack(page: str, name: str, group: str, summary: str, readme: bool, new_group: bool) -> str:
+    """Add the pack's line to its group in `## Packs`, before the first name after it.
+
+    A new group goes at the end of `## Packs`, and a group that is not there needs `new_group`.
+    """
     start = page.find("\n## Packs\n")
     if start < 0:
         raise ValueError("docs/cli/README.md has no `## Packs` section")
@@ -226,11 +277,18 @@ def list_pack(page: str, name: str, group: str, summary: str, readme: bool) -> s
     line = f"- [{shown}](../../resources/packs/{name}/README.md)" if readme else f"- {shown}"
     line += f": {summary}\n" if summary else "\n"
     section = page[start:end]
+    groups = re.findall(r"\n\*\*(.+?)\*\*\n\n", section)
+    if new_group:
+        # A group that differs only in case is a misspelling, as "MCP Servers" is of "MCP servers".
+        same = [listed for listed in groups if listed.casefold() == group.casefold()]
+        if same:
+            raise ValueError(f"docs/cli/README.md has a **{same[0]}** group already")
+        return page[:start] + section.rstrip("\n") + f"\n\n**{group}**\n\n{line}" + page[end:]
+    if group not in groups:
+        raise ValueError(f"docs/cli/README.md has no **{group}** group in `## Packs` "
+                         f"({', '.join(groups)}); add one with --new-group")
     label = f"\n**{group}**\n\n"
     at = section.find(label)
-    if at < 0:
-        section = section.rstrip("\n") + f"\n{label}{line}"
-        return page[:start] + section + page[end:]
     position = at + len(label)
     while section.startswith("- ", position):
         current = re.match(r"- \[?`@box/([^`]+)`", section[position:])
