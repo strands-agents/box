@@ -291,6 +291,18 @@ class CiWorkflowTests(unittest.TestCase):
         cli = CI.read_text().split("            cli:\n", 1)[1].split("            shared:\n", 1)[0]
         self.assertIn("              - '.github/workflows/cli-test.yml'\n", cli)
 
+    def test_a_change_to_a_docs_page_that_cli_code_names_runs_the_cli_checks(self):
+        # No `cli` glob covers docs/, so each page that CLI code reads needs its own line.
+        cli = CI.read_text().split("            cli:\n", 1)[1].split("            release:\n", 1)[0]
+        filtered = set(re.findall(r"(?m)^              - '([^']+)'$", cli))
+        named = {
+            re.sub(r"^(\.\./)+", "", page)
+            for source in (WORKFLOWS.parents[1] / "crates/cli").rglob("*.rs")
+            for page in re.findall(r'"/?((?:\.\./)*docs/[\w./-]+\.md)"', source.read_text())
+        }
+        self.assertTrue(named, "no CLI source names a docs page")
+        self.assertEqual(sorted(named - filtered), [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -81,6 +81,9 @@ jobs:
               - 'crates/box/tests/support/namespace_launcher.rs'
               # crates/cli/app/src/profile_tests.rs reads it.
               - 'docs/cli/troubleshooting.md'
+              # crates/cli/profile/src/lang.rs reads them, and the guide that resources/** holds.
+              - 'docs/cli/profiles-reference.md'
+              - 'docs/cli/packs-reference.md'
               # crates/cli/app/src/explain.rs builds it into `box explain`.
               - 'docs/user/message-codes.md'
               - '.github/workflows/cli-test.yml'

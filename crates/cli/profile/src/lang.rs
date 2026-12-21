@@ -9990,4 +9990,324 @@ mod tests {
         );
         assert!(named.contains("imported as \"@acme/named\""), "{named}");
     }
+
+    // --- the keys the language reads, as the reference and the shipped guide name them ---
+
+    /// A Markdown page: its path in the repository, and its text.
+    type Page = (&'static str, &'static str);
+
+    /// The reference for a profile's keys and the keys that packs share.
+    const PROFILES: Page = (
+        "docs/cli/profiles-reference.md",
+        include_str!("../../../../docs/cli/profiles-reference.md"),
+    );
+
+    /// The reference for the keys that only a pack writes.
+    const PACKS: Page = (
+        "docs/cli/packs-reference.md",
+        include_str!("../../../../docs/cli/packs-reference.md"),
+    );
+
+    /// The shipped guide for coding agents, the one allowed copy of the reference.
+    const GUIDE: Page = (
+        "resources/editing-box-profile.md",
+        include_str!("../../../../resources/editing-box-profile.md"),
+    );
+
+    /// The keys that no key table row of their reference section names yet, as `(table, key)`.
+    const REFERENCE_GAPS: &[(&str, &str)] = &[
+        ("[tool.<name>.network]", "contain_egress"),
+        ("a pack's [mcp.<name>]", "filesystem"),
+        ("a pack's [mcp.<name>]", "network"),
+        ("a pack's [mcp.<name>]", "mach"),
+        ("[mcp.<name>.mach]", "register"),
+        ("[mcp.<name>.mach]", "lookup"),
+    ];
+
+    /// The keys that the guide does not name in their section yet, as `(table, key)`.
+    const GUIDE_GAPS: &[(&str, &str)] = &[
+        ("[tool.<name>]", "dependency"),
+        ("[tool.<name>]", "grammar"),
+    ];
+
+    /// A key list that the language reads, and the page sections that own its keys.
+    struct KeyList<'a> {
+        /// The table that holds the keys, as the pages name it.
+        table: &'a str,
+        keys: &'a [&'a str],
+        /// The reference sections, by heading, whose key tables give each key a row.
+        reference: &'a [(Page, &'a str)],
+        /// The guide's sections, by heading, that name each key in code; none when another test
+        /// checks the guide.
+        guide: &'a [&'a str],
+    }
+
+    #[test]
+    fn each_key_of_the_profile_and_pack_key_lists_is_in_the_reference_and_the_shipped_guide() {
+        let profile_top = [
+            AGENT_ARGS,
+            FILE_ATTRIBUTES,
+            LIMITS,
+            EXPERIMENTAL_FEATURES,
+            PROJECT,
+            PROFILE_FILESYSTEM,
+            REQUIRES,
+            SECRET_SOURCE,
+        ];
+        let workload = WORKLOAD_LIMITS.map(|(key, _)| key);
+        let file_boundaries = "File boundaries and merge rules";
+        let program_trust = "Tools and program trust";
+        let lists = [
+            KeyList {
+                table: "the top level",
+                keys: LANGUAGE_KEYS,
+                reference: &[
+                    (PROFILES, "What a profile holds"),
+                    (PACKS, "What a pack holds"),
+                    (PACKS, "`[pack]`"),
+                ],
+                guide: &[file_boundaries],
+            },
+            KeyList {
+                table: "the top level, for box.toml",
+                keys: BOX_KEYS,
+                reference: &[(PROFILES, "What a profile holds")],
+                guide: &[file_boundaries],
+            },
+            KeyList {
+                table: "a profile's top level",
+                keys: &profile_top,
+                reference: &[(PROFILES, "What a profile holds")],
+                guide: &[file_boundaries],
+            },
+            KeyList {
+                table: "an agent or tool pack's top level",
+                keys: PROGRAM_TABLES,
+                reference: &[(PACKS, "What a pack holds")],
+                guide: &[file_boundaries],
+            },
+            KeyList {
+                table: "[agent]",
+                keys: AGENT_KEYS,
+                reference: &[(PROFILES, "The `[agent]` table")],
+                guide: &[file_boundaries, "Options, commands, and environment"],
+            },
+            KeyList {
+                table: "an agent pack's [run]",
+                keys: AGENT_RUN_KEYS,
+                reference: &[(PACKS, "An agent pack's `[run]`")],
+                guide: &[file_boundaries],
+            },
+            KeyList {
+                table: "a tool pack's [run]",
+                keys: TOOL_RUN_KEYS,
+                reference: &[(PACKS, "Tool packs")],
+                guide: &[program_trust],
+            },
+            KeyList {
+                table: "[tool.<name>]",
+                keys: TOOL_TABLE_KEYS,
+                reference: &[
+                    (PROFILES, "Tools"),
+                    (PACKS, "Tool packs"),
+                    (PACKS, "What a pack holds"),
+                ],
+                guide: &[program_trust],
+            },
+            KeyList {
+                table: "filesystem",
+                keys: FILESYSTEM_KEYS,
+                reference: &[(PROFILES, "The `[agent]` table")],
+                guide: &[
+                    "Placeholders, paths, and conditions",
+                    "Select incoming storage mounts",
+                ],
+            },
+            KeyList {
+                table: "[tool.<name>.network]",
+                keys: NETWORK_KEYS,
+                reference: &[(PROFILES, "Tools")],
+                guide: &[program_trust],
+            },
+            KeyList {
+                table: "[storage]",
+                keys: STORAGE_KEYS,
+                reference: &[(PACKS, "Storage")],
+                guide: &["Stored files and settings"],
+            },
+            KeyList {
+                table: "[[storage.hooks]]",
+                keys: HOOK_KEYS,
+                reference: &[(PACKS, "Import hooks: `[[storage.hooks]]`")],
+                guide: &["Stored files and settings"],
+            },
+            KeyList {
+                table: "[pack]",
+                keys: HEADER_KEYS,
+                reference: &[(PACKS, "`[pack]`")],
+                guide: &[file_boundaries],
+            },
+            KeyList {
+                table: "[pack] kind",
+                keys: PACK_KINDS,
+                reference: &[(PACKS, "What a pack holds")],
+                guide: &[file_boundaries],
+            },
+            KeyList {
+                table: "[requires]",
+                keys: REQUIREMENTS,
+                reference: &[(PROFILES, "`[requires]`")],
+                guide: &[file_boundaries],
+            },
+            KeyList {
+                table: "[inputs.<name>]",
+                keys: DECLARATION_KEYS,
+                reference: &[(PACKS, "Inputs")],
+                // the guide's input table: the_editing_guide_documents_every_input_declaration_key
+                // in strands-box-cli
+                guide: &[],
+            },
+            KeyList {
+                table: "a profile's [filesystem]",
+                keys: PROFILE_LISTS,
+                reference: &[(PROFILES, "What a profile holds")],
+                guide: &["Filesystem access and policy"],
+            },
+            KeyList {
+                table: "[limits] workload",
+                keys: &workload,
+                reference: &[(PROFILES, "Limits")],
+                guide: &["Options, commands, and environment"],
+            },
+            KeyList {
+                table: "a pack's [mcp.<name>]",
+                keys: PACK_ADDITION_KEYS,
+                reference: &[(PROFILES, "`[mcp.<name>]` in a profile")],
+                guide: &["MCP servers"],
+            },
+            KeyList {
+                table: "[mcp.<name>.mach]",
+                keys: MACH_LISTS,
+                reference: &[(PROFILES, "`[mcp.<name>]` in a profile")],
+                guide: &["MCP servers"],
+            },
+            KeyList {
+                table: "[telemetry.<label>]",
+                keys: TELEMETRY_SETTINGS,
+                reference: &[(PROFILES, "Which fields take a placeholder")],
+                guide: &["Placeholders, paths, and conditions"],
+            },
+        ];
+        let mut missing = Vec::new();
+        let mut reference_gaps = Vec::new();
+        let mut guide_gaps = Vec::new();
+        for list in lists {
+            let reference_text: Vec<String> = list
+                .reference
+                .iter()
+                .map(|(page, heading)| section(*page, heading))
+                .collect();
+            let reference_words: BTreeSet<&str> = reference_text
+                .iter()
+                .flat_map(|text| text.lines())
+                .filter_map(|line| line.strip_prefix('|')?.split('|').next())
+                .flat_map(code_words)
+                .collect();
+            let guide_text: Vec<String> = list
+                .guide
+                .iter()
+                .map(|heading| section(GUIDE, heading))
+                .collect();
+            let guide_words: BTreeSet<&str> = guide_text
+                .iter()
+                .flat_map(|text| code_words(text))
+                .collect();
+            let reference_owners: Vec<String> = list
+                .reference
+                .iter()
+                .map(|((path, _), heading)| format!("\"{heading}\" in {path}"))
+                .collect();
+            for key in list.keys {
+                let gap = (list.table, *key);
+                match (reference_words.contains(key), REFERENCE_GAPS.contains(&gap)) {
+                    (true, _) => {}
+                    (false, true) => reference_gaps.push(gap),
+                    (false, false) => missing.push(format!(
+                        "{} `{key}`: no key table row under {} names it",
+                        list.table,
+                        reference_owners.join(" or ")
+                    )),
+                }
+                match (guide_words.contains(key), GUIDE_GAPS.contains(&gap)) {
+                    _ if list.guide.is_empty() => {}
+                    (true, _) => {}
+                    (false, true) => guide_gaps.push(gap),
+                    (false, false) => missing.push(format!(
+                        "{} `{key}`: no code under \"{}\" in {} names it",
+                        list.table,
+                        list.guide.join("\" or \""),
+                        GUIDE.0
+                    )),
+                }
+            }
+        }
+        assert!(missing.is_empty(), "{}", missing.join("\n"));
+        let closed: Vec<_> = REFERENCE_GAPS
+            .iter()
+            .filter(|gap| !reference_gaps.contains(gap))
+            .collect();
+        assert!(
+            closed.is_empty(),
+            "a gap closed; remove it from REFERENCE_GAPS: {closed:?}"
+        );
+        let closed: Vec<_> = GUIDE_GAPS
+            .iter()
+            .filter(|gap| !guide_gaps.contains(gap))
+            .collect();
+        assert!(
+            closed.is_empty(),
+            "a gap closed; remove it from GUIDE_GAPS: {closed:?}"
+        );
+    }
+
+    /// The text under `heading` in `page`, with its subsections and without its code blocks.
+    fn section(page: Page, heading: &str) -> String {
+        let (path, text) = page;
+        let mut level = None;
+        let mut fenced = false;
+        let mut lines = Vec::new();
+        for line in text.lines() {
+            if line.trim_start().starts_with("```") {
+                fenced = !fenced;
+                continue;
+            }
+            let depth = line.len() - line.trim_start_matches('#').len();
+            let title = line[depth..].strip_prefix(' ').filter(|_| depth > 0);
+            match (level, title) {
+                _ if fenced => {}
+                (None, Some(title)) if title == heading => level = Some(depth),
+                (Some(own), Some(_)) if depth <= own => break,
+                (Some(_), _) => lines.push(line),
+                (None, _) => {}
+            }
+        }
+        assert!(level.is_some(), "{path} has no heading \"{heading}\"");
+        lines.join("\n")
+    }
+
+    /// The words in the code spans of Markdown `text`, without the words of a `<placeholder>`.
+    fn code_words(text: &str) -> BTreeSet<&str> {
+        static SPAN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"(?s)``(.+?)``|`([^`]+)`").expect("a pattern")
+        });
+        static WORD: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"<[^>]*>|[A-Za-z0-9_-]+").expect("a pattern")
+        });
+        SPAN.captures_iter(text)
+            .filter_map(|captures| captures.get(1).or_else(|| captures.get(2)))
+            .flat_map(|code| WORD.find_iter(code.as_str()))
+            .map(|found| found.as_str())
+            .filter(|found| !found.starts_with('<'))
+            .collect()
+    }
 }
