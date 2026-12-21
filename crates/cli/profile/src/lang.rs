@@ -9993,29 +9993,18 @@ mod tests {
 
     // --- the keys the language reads, as the reference and the shipped guide name them ---
 
-    /// A Markdown page: its path in the repository, and its text.
-    type Page = (&'static str, &'static str);
-
     /// The reference for a profile's keys and the keys that packs share.
-    const PROFILES: Page = (
-        "docs/cli/profiles-reference.md",
-        include_str!("../../../../docs/cli/profiles-reference.md"),
-    );
+    const PROFILES: &str = "docs/cli/profiles-reference.md";
 
     /// The reference for the keys that only a pack writes.
-    const PACKS: Page = (
-        "docs/cli/packs-reference.md",
-        include_str!("../../../../docs/cli/packs-reference.md"),
-    );
+    const PACKS: &str = "docs/cli/packs-reference.md";
 
     /// The shipped guide for coding agents, the one allowed copy of the reference.
-    const GUIDE: Page = (
-        "resources/editing-box-profile.md",
-        include_str!("../../../../resources/editing-box-profile.md"),
-    );
+    const GUIDE: &str = "resources/editing-box-profile.md";
 
-    /// The keys that no key table row of their reference section names yet, as `(table, key)`.
+    /// The keys that no row of their key tables names yet, as `(table, key)`.
     const REFERENCE_GAPS: &[(&str, &str)] = &[
+        ("filesystem", "when"),
         ("[tool.<name>.network]", "contain_egress"),
         ("a pack's [mcp.<name>]", "filesystem"),
         ("a pack's [mcp.<name>]", "network"),
@@ -10030,212 +10019,56 @@ mod tests {
         ("[tool.<name>]", "grammar"),
     ];
 
-    /// A key list that the language reads, and the page sections that own its keys.
-    struct KeyList<'a> {
+    /// The pages that the test reads: each one's text, by its path in the repository.
+    type Pages = BTreeMap<&'static str, String>;
+
+    /// A reference table that gives keys a row each: its page, the heading right above it, and its
+    /// header row.
+    type KeyTable = (&'static str, &'static str, &'static str);
+
+    /// A key list that the language reads, and the tables and sections that own its keys.
+    struct KeyList {
         /// The table that holds the keys, as the pages name it.
-        table: &'a str,
-        keys: &'a [&'a str],
-        /// The reference sections, by heading, whose key tables give each key a row.
-        reference: &'a [(Page, &'a str)],
+        table: &'static str,
+        keys: &'static [&'static str],
+        /// The reference tables that give each key a row.
+        reference: &'static [KeyTable],
         /// The guide's sections, by heading, that name each key in code; none when another test
         /// checks the guide.
-        guide: &'a [&'a str],
+        guide: &'static [&'static str],
     }
 
     #[test]
     fn each_key_of_the_profile_and_pack_key_lists_is_in_the_reference_and_the_shipped_guide() {
-        let profile_top = [
-            AGENT_ARGS,
-            FILE_ATTRIBUTES,
-            LIMITS,
-            EXPERIMENTAL_FEATURES,
-            PROJECT,
-            PROFILE_FILESYSTEM,
-            REQUIRES,
-            SECRET_SOURCE,
-        ];
-        let workload = WORKLOAD_LIMITS.map(|(key, _)| key);
-        let file_boundaries = "File boundaries and merge rules";
-        let program_trust = "Tools and program trust";
-        let lists = [
-            KeyList {
-                table: "the top level",
-                keys: LANGUAGE_KEYS,
-                reference: &[
-                    (PROFILES, "What a profile holds"),
-                    (PACKS, "What a pack holds"),
-                    (PACKS, "`[pack]`"),
-                ],
-                guide: &[file_boundaries],
-            },
-            KeyList {
-                table: "the top level, for box.toml",
-                keys: BOX_KEYS,
-                reference: &[(PROFILES, "What a profile holds")],
-                guide: &[file_boundaries],
-            },
-            KeyList {
-                table: "a profile's top level",
-                keys: &profile_top,
-                reference: &[(PROFILES, "What a profile holds")],
-                guide: &[file_boundaries],
-            },
-            KeyList {
-                table: "an agent or tool pack's top level",
-                keys: PROGRAM_TABLES,
-                reference: &[(PACKS, "What a pack holds")],
-                guide: &[file_boundaries],
-            },
-            KeyList {
-                table: "[agent]",
-                keys: AGENT_KEYS,
-                reference: &[(PROFILES, "The `[agent]` table")],
-                guide: &[file_boundaries, "Options, commands, and environment"],
-            },
-            KeyList {
-                table: "an agent pack's [run]",
-                keys: AGENT_RUN_KEYS,
-                reference: &[(PACKS, "An agent pack's `[run]`")],
-                guide: &[file_boundaries],
-            },
-            KeyList {
-                table: "a tool pack's [run]",
-                keys: TOOL_RUN_KEYS,
-                reference: &[(PACKS, "Tool packs")],
-                guide: &[program_trust],
-            },
-            KeyList {
-                table: "[tool.<name>]",
-                keys: TOOL_TABLE_KEYS,
-                reference: &[
-                    (PROFILES, "Tools"),
-                    (PACKS, "Tool packs"),
-                    (PACKS, "What a pack holds"),
-                ],
-                guide: &[program_trust],
-            },
-            KeyList {
-                table: "filesystem",
-                keys: FILESYSTEM_KEYS,
-                reference: &[(PROFILES, "The `[agent]` table")],
-                guide: &[
-                    "Placeholders, paths, and conditions",
-                    "Select incoming storage mounts",
-                ],
-            },
-            KeyList {
-                table: "[tool.<name>.network]",
-                keys: NETWORK_KEYS,
-                reference: &[(PROFILES, "Tools")],
-                guide: &[program_trust],
-            },
-            KeyList {
-                table: "[storage]",
-                keys: STORAGE_KEYS,
-                reference: &[(PACKS, "Storage")],
-                guide: &["Stored files and settings"],
-            },
-            KeyList {
-                table: "[[storage.hooks]]",
-                keys: HOOK_KEYS,
-                reference: &[(PACKS, "Import hooks: `[[storage.hooks]]`")],
-                guide: &["Stored files and settings"],
-            },
-            KeyList {
-                table: "[pack]",
-                keys: HEADER_KEYS,
-                reference: &[(PACKS, "`[pack]`")],
-                guide: &[file_boundaries],
-            },
-            KeyList {
-                table: "[pack] kind",
-                keys: PACK_KINDS,
-                reference: &[(PACKS, "What a pack holds")],
-                guide: &[file_boundaries],
-            },
-            KeyList {
-                table: "[requires]",
-                keys: REQUIREMENTS,
-                reference: &[(PROFILES, "`[requires]`")],
-                guide: &[file_boundaries],
-            },
-            KeyList {
-                table: "[inputs.<name>]",
-                keys: DECLARATION_KEYS,
-                reference: &[(PACKS, "Inputs")],
-                // the guide's input table: the_editing_guide_documents_every_input_declaration_key
-                // in strands-box-cli
-                guide: &[],
-            },
-            KeyList {
-                table: "a profile's [filesystem]",
-                keys: PROFILE_LISTS,
-                reference: &[(PROFILES, "What a profile holds")],
-                guide: &["Filesystem access and policy"],
-            },
-            KeyList {
-                table: "[limits] workload",
-                keys: &workload,
-                reference: &[(PROFILES, "Limits")],
-                guide: &["Options, commands, and environment"],
-            },
-            KeyList {
-                table: "a pack's [mcp.<name>]",
-                keys: PACK_ADDITION_KEYS,
-                reference: &[(PROFILES, "`[mcp.<name>]` in a profile")],
-                guide: &["MCP servers"],
-            },
-            KeyList {
-                table: "[mcp.<name>.mach]",
-                keys: MACH_LISTS,
-                reference: &[(PROFILES, "`[mcp.<name>]` in a profile")],
-                guide: &["MCP servers"],
-            },
-            KeyList {
-                table: "[telemetry.<label>]",
-                keys: TELEMETRY_SETTINGS,
-                reference: &[(PROFILES, "Which fields take a placeholder")],
-                guide: &["Placeholders, paths, and conditions"],
-            },
-        ];
+        let pages = shipped_pages();
         let mut missing = Vec::new();
         let mut reference_gaps = Vec::new();
         let mut guide_gaps = Vec::new();
-        for list in lists {
-            let reference_text: Vec<String> = list
-                .reference
-                .iter()
-                .map(|(page, heading)| section(*page, heading))
-                .collect();
-            let reference_words: BTreeSet<&str> = reference_text
-                .iter()
-                .flat_map(|text| text.lines())
-                .filter_map(|line| line.strip_prefix('|')?.split('|').next())
-                .flat_map(code_words)
-                .collect();
+        for list in key_lists() {
+            let without_a_row = keys_without_a_row(&list, &pages);
             let guide_text: Vec<String> = list
                 .guide
                 .iter()
-                .map(|heading| section(GUIDE, heading))
+                .map(|heading| section(&pages, GUIDE, heading).join("\n"))
                 .collect();
             let guide_words: BTreeSet<&str> = guide_text
                 .iter()
                 .flat_map(|text| code_words(text))
                 .collect();
-            let reference_owners: Vec<String> = list
+            let reference_tables: Vec<String> = list
                 .reference
                 .iter()
-                .map(|((path, _), heading)| format!("\"{heading}\" in {path}"))
+                .map(|(path, heading, header)| format!("{header} under \"{heading}\" in {path}"))
                 .collect();
             for key in list.keys {
                 let gap = (list.table, *key);
-                match (reference_words.contains(key), REFERENCE_GAPS.contains(&gap)) {
-                    (true, _) => {}
-                    (false, true) => reference_gaps.push(gap),
-                    (false, false) => missing.push(format!(
-                        "{} `{key}`: no key table row under {} names it",
+                match (without_a_row.contains(key), REFERENCE_GAPS.contains(&gap)) {
+                    (false, _) => {}
+                    (true, true) => reference_gaps.push(gap),
+                    (true, false) => missing.push(format!(
+                        "{} `{key}`: no key table row names it, in {}",
                         list.table,
-                        reference_owners.join(" or ")
+                        reference_tables.join(", or ")
                     )),
                 }
                 match (guide_words.contains(key), GUIDE_GAPS.contains(&gap)) {
@@ -10243,10 +10076,9 @@ mod tests {
                     (true, _) => {}
                     (false, true) => guide_gaps.push(gap),
                     (false, false) => missing.push(format!(
-                        "{} `{key}`: no code under \"{}\" in {} names it",
+                        "{} `{key}`: no code under \"{}\" in {GUIDE} names it",
                         list.table,
                         list.guide.join("\" or \""),
-                        GUIDE.0
                     )),
                 }
             }
@@ -10270,13 +10102,318 @@ mod tests {
         );
     }
 
-    /// The text under `heading` in `page`, with its subsections and without its code blocks.
-    fn section(page: Page, heading: &str) -> String {
-        let (path, text) = page;
+    #[test]
+    fn a_row_of_another_table_under_the_same_heading_documents_no_key() {
+        let mut pages = shipped_pages();
+        // the table of the keys that `box run` sets and a profile may not hold names both
+        let set_by_box_run = KeyList {
+            keys: &["policy", "workspace"],
+            ..key_list("the top level")
+        };
+        assert_eq!(
+            keys_without_a_row(&set_by_box_run, &pages),
+            ["policy", "workspace"]
+        );
+        // that table's `workspace` row names `[agent]` and `[tool.<name>]` too
+        delete_row(
+            &mut pages,
+            PROFILES,
+            "What a profile holds",
+            "| `[agent]`, `[tool.<name>]`,",
+        );
+        assert_eq!(
+            keys_without_a_row(&key_list("the top level, for box.toml"), &pages),
+            ["agent", "tool", "egress", "mcp"]
+        );
+    }
+
+    #[test]
+    fn a_row_of_a_table_under_a_subheading_documents_no_key() {
+        // "An agent pack's `[run]`" names `dependency` below "What a pack holds"
+        let mut pages = shipped_pages();
+        delete_row(
+            &mut pages,
+            PROFILES,
+            "A tool table in the full form",
+            "| `dependency` |",
+        );
+        assert_eq!(
+            keys_without_a_row(&key_list("[tool.<name>]"), &pages),
+            ["dependency"]
+        );
+        // "Entry tables" has the same header row, and names an entry's `when`
+        let mut pages = shipped_pages();
+        delete_row(&mut pages, PROFILES, "The `[agent]` table", "| `when` |");
+        assert_eq!(keys_without_a_row(&key_list("[agent]"), &pages), ["when"]);
+    }
+
+    #[test]
+    fn a_header_row_documents_no_key() {
+        // the tool pack's `[run]` table: the one header row in `key_lists()` with code
+        const HEADER: &str = "| `[run]` key | What it does |";
+        let pages = Pages::from([(
+            PACKS,
+            format!("## Tool packs\n\n{HEADER}\n| --- | --- |\n| `command` | The program. |\n"),
+        )]);
+        let run_and_command = KeyList {
+            table: "a fixture",
+            keys: &["run", "command"],
+            reference: &[(PACKS, "Tool packs", HEADER)],
+            guide: &[],
+        };
+        assert_eq!(keys_without_a_row(&run_and_command, &pages), ["run"]);
+    }
+
+    /// The pages as this checkout holds them.
+    fn shipped_pages() -> Pages {
+        BTreeMap::from([
+            (
+                PROFILES,
+                include_str!("../../../../docs/cli/profiles-reference.md").to_owned(),
+            ),
+            (
+                PACKS,
+                include_str!("../../../../docs/cli/packs-reference.md").to_owned(),
+            ),
+            (
+                GUIDE,
+                include_str!("../../../../resources/editing-box-profile.md").to_owned(),
+            ),
+        ])
+    }
+
+    /// The key lists that the language reads, each with the tables and sections that own it.
+    fn key_lists() -> Vec<KeyList> {
+        const PROFILE_TOP: &[&str] = &[
+            AGENT_ARGS,
+            FILE_ATTRIBUTES,
+            LIMITS,
+            EXPERIMENTAL_FEATURES,
+            PROJECT,
+            PROFILE_FILESYSTEM,
+            REQUIRES,
+            SECRET_SOURCE,
+        ];
+        static WORKLOAD: std::sync::LazyLock<[&str; WORKLOAD_LIMITS.len()]> =
+            std::sync::LazyLock::new(|| WORKLOAD_LIMITS.map(|(key, _)| key));
+        const KEYS: &str = "| Key | What it does |";
+        const PROFILE_KEYS: KeyTable = (PROFILES, "What a profile holds", KEYS);
+        const PACK_TABLES: KeyTable = (
+            PACKS,
+            "What a pack holds",
+            "| Key | Kinds | What it holds |",
+        );
+        const TOOL_TABLE: KeyTable = (PROFILES, "A tool table in the full form", KEYS);
+        const TOOL_PACK_RUN: KeyTable = (PACKS, "Tool packs", "| `[run]` key | What it does |");
+        const MCP_TABLES: KeyTable = (
+            PROFILES,
+            "`[mcp.<name>]` in a profile",
+            "| Table | Who holds it | What it does |",
+        );
+        const FILE_BOUNDARIES: &str = "File boundaries and merge rules";
+        const PROGRAM_TRUST: &str = "Tools and program trust";
+        vec![
+            KeyList {
+                table: "the top level",
+                keys: LANGUAGE_KEYS,
+                reference: &[PROFILE_KEYS, PACK_TABLES, (PACKS, "`[pack]`", KEYS)],
+                guide: &[FILE_BOUNDARIES],
+            },
+            KeyList {
+                table: "the top level, for box.toml",
+                keys: BOX_KEYS,
+                reference: &[PROFILE_KEYS],
+                guide: &[FILE_BOUNDARIES],
+            },
+            KeyList {
+                table: "a profile's top level",
+                keys: PROFILE_TOP,
+                reference: &[PROFILE_KEYS],
+                guide: &[FILE_BOUNDARIES],
+            },
+            KeyList {
+                table: "an agent or tool pack's top level",
+                keys: PROGRAM_TABLES,
+                reference: &[PACK_TABLES],
+                guide: &[FILE_BOUNDARIES],
+            },
+            KeyList {
+                table: "[agent]",
+                keys: AGENT_KEYS,
+                reference: &[(PROFILES, "The `[agent]` table", KEYS)],
+                guide: &[FILE_BOUNDARIES, "Options, commands, and environment"],
+            },
+            KeyList {
+                table: "an agent pack's [run]",
+                keys: AGENT_RUN_KEYS,
+                reference: &[(PACKS, "An agent pack's `[run]`", KEYS)],
+                guide: &[FILE_BOUNDARIES],
+            },
+            KeyList {
+                table: "a tool pack's [run]",
+                keys: TOOL_RUN_KEYS,
+                reference: &[TOOL_PACK_RUN],
+                guide: &[PROGRAM_TRUST],
+            },
+            KeyList {
+                table: "[tool.<name>]",
+                keys: TOOL_TABLE_KEYS,
+                // the full form takes the `[run]` keys and the tool pack's tables
+                reference: &[TOOL_TABLE, TOOL_PACK_RUN, PACK_TABLES],
+                guide: &[PROGRAM_TRUST],
+            },
+            KeyList {
+                table: "filesystem",
+                keys: FILESYSTEM_KEYS,
+                reference: &[
+                    (
+                        PROFILES,
+                        "The `[agent]` table",
+                        "| List | What an entry does |",
+                    ),
+                    (
+                        PROFILES,
+                        "Incoming storage mounts on Linux",
+                        "| Setting | What it does |",
+                    ),
+                ],
+                guide: &[
+                    "Placeholders, paths, and conditions",
+                    "Select incoming storage mounts",
+                ],
+            },
+            KeyList {
+                table: "[tool.<name>.network]",
+                keys: NETWORK_KEYS,
+                reference: &[TOOL_TABLE],
+                guide: &[PROGRAM_TRUST],
+            },
+            KeyList {
+                table: "[storage]",
+                keys: STORAGE_KEYS,
+                // `files` and `hooks`: the `[[storage.files]]` and `[[storage.hooks]]` rows
+                reference: &[(PACKS, "Storage", KEYS), PACK_TABLES],
+                guide: &["Stored files and settings"],
+            },
+            KeyList {
+                table: "[[storage.hooks]]",
+                keys: HOOK_KEYS,
+                reference: &[(PACKS, "Import hooks: `[[storage.hooks]]`", KEYS)],
+                guide: &["Stored files and settings"],
+            },
+            KeyList {
+                table: "[pack]",
+                keys: HEADER_KEYS,
+                reference: &[(PACKS, "`[pack]`", KEYS)],
+                guide: &[FILE_BOUNDARIES],
+            },
+            KeyList {
+                table: "[pack] kind",
+                keys: PACK_KINDS,
+                reference: &[(
+                    PACKS,
+                    "What a pack holds",
+                    "| Kind | What it is | It can extend |",
+                )],
+                guide: &[FILE_BOUNDARIES],
+            },
+            KeyList {
+                table: "[requires]",
+                keys: REQUIREMENTS,
+                reference: &[(PROFILES, "`[requires]`", KEYS)],
+                guide: &[FILE_BOUNDARIES],
+            },
+            KeyList {
+                table: "[inputs.<name>]",
+                keys: DECLARATION_KEYS,
+                reference: &[(PACKS, "Inputs", KEYS)],
+                // the guide's input table: the_editing_guide_documents_every_input_declaration_key
+                // in strands-box-cli
+                guide: &[],
+            },
+            KeyList {
+                table: "a profile's [filesystem]",
+                keys: PROFILE_LISTS,
+                reference: &[PROFILE_KEYS],
+                guide: &["Filesystem access and policy"],
+            },
+            KeyList {
+                table: "[limits] workload",
+                keys: &*WORKLOAD,
+                reference: &[(PROFILES, "Workload caps", "| Key | What it caps |")],
+                guide: &["Options, commands, and environment"],
+            },
+            KeyList {
+                table: "a pack's [mcp.<name>]",
+                keys: PACK_ADDITION_KEYS,
+                reference: &[MCP_TABLES],
+                guide: &["MCP servers"],
+            },
+            KeyList {
+                table: "[mcp.<name>.mach]",
+                keys: MACH_LISTS,
+                reference: &[MCP_TABLES],
+                guide: &["MCP servers"],
+            },
+            KeyList {
+                table: "[telemetry.<label>]",
+                keys: TELEMETRY_SETTINGS,
+                reference: &[(
+                    PROFILES,
+                    "Which fields take a placeholder",
+                    "| Field | Tables |",
+                )],
+                guide: &["Placeholders, paths, and conditions"],
+            },
+        ]
+    }
+
+    /// The key list of `table`.
+    fn key_list(table: &str) -> KeyList {
+        key_lists()
+            .into_iter()
+            .find(|list| list.table == table)
+            .expect("a key list")
+    }
+
+    /// The keys of `list` that the first cell of no row of its reference tables names in code.
+    fn keys_without_a_row(list: &KeyList, pages: &Pages) -> Vec<&'static str> {
+        let mut named = BTreeSet::new();
+        for &(path, heading, header) in list.reference {
+            // a table under a subheading is the subheading's
+            let own: Vec<&str> = section(pages, path, heading)
+                .into_iter()
+                .take_while(|line| !line.starts_with('#'))
+                .collect();
+            let tables: Vec<&[&str]> = own
+                .split(|line| !line.starts_with('|'))
+                .filter(|table| table.first() == Some(&header))
+                .collect();
+            assert!(
+                !tables.is_empty(),
+                "{path} has no table {header} under \"{heading}\" above its first subheading"
+            );
+            let first_cells = tables
+                .iter()
+                // after the header row and the row of dashes
+                .flat_map(|table| table.iter().skip(2))
+                .filter_map(|row| row.strip_prefix('|')?.split('|').next());
+            named.extend(first_cells.flat_map(code_words));
+        }
+        list.keys
+            .iter()
+            .copied()
+            .filter(|key| !named.contains(key))
+            .collect()
+    }
+
+    /// The lines under `heading` on the page at `path`, with its subsections and without its code
+    /// blocks.
+    fn section<'p>(pages: &'p Pages, path: &str, heading: &str) -> Vec<&'p str> {
         let mut level = None;
         let mut fenced = false;
         let mut lines = Vec::new();
-        for line in text.lines() {
+        for line in pages[path].lines() {
             if line.trim_start().starts_with("```") {
                 fenced = !fenced;
                 continue;
@@ -10292,7 +10429,7 @@ mod tests {
             }
         }
         assert!(level.is_some(), "{path} has no heading \"{heading}\"");
-        lines.join("\n")
+        lines
     }
 
     /// The words in the code spans of Markdown `text`, without the words of a `<placeholder>`.
@@ -10309,5 +10446,21 @@ mod tests {
             .map(|found| found.as_str())
             .filter(|found| !found.starts_with('<'))
             .collect()
+    }
+
+    /// Delete the first row below `heading` on the page at `path` that starts with `first_cell`.
+    fn delete_row(pages: &mut Pages, path: &str, heading: &str, first_cell: &str) {
+        let text = &pages[path];
+        let below = text.find(&format!("# {heading}\n")).expect("the heading");
+        let row = below
+            + text[below..]
+                .find(&format!("\n{first_cell}"))
+                .expect("the row")
+            + 1;
+        let end = row + text[row..].find('\n').expect("the row's end") + 1;
+        pages
+            .get_mut(path)
+            .expect("the page")
+            .replace_range(row..end, "");
     }
 }
