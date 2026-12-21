@@ -9,6 +9,9 @@
 //! | `bind <address> <outcome>` | bind each address with no option |
 //! | `listen 127.0.0.1 <outcome>` | bind `127.0.0.1:<port>` with no option and listen, as the agent's server does, for a second |
 
+// A test probe's stderr is the probe's own output to its test, not a Box Core message.
+#![allow(clippy::print_stderr)]
+
 #[cfg(target_os = "macos")]
 fn main() {
     use std::net::{Ipv4Addr, SocketAddr};
