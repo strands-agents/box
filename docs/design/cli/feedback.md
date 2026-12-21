@@ -132,7 +132,11 @@ variation selectors, fillers, and the Tags block. The operator approves the text
 cleaning removes what a terminal hides. A space at the end of a line and a space character that
 looks like another one stay. The cost is that an emoji made of joined parts shows as
 its parts, and a script that needs a zero-width joiner loses it. Cleaning also replaces a token
-that starts with a known credential prefix with `[redacted]`. It also writes the operator's home folder as `~`, in both the form
+that starts with a known credential prefix with `[redacted]`. Before all of this, cleaning removes
+each terminal control sequence that starts with `ESC [`, such as a colour code, whole, so that the
+check for a credential reads the text as a terminal shows it. A credential right after a colour
+code is then found, unless the text before the code ends in a letter, a digit, `_`, or `-`: a
+prefix inside a word is kept. It also writes the operator's home folder as `~`, in both the form
 `box` resolves and the form `HOME` holds, before the fingerprint is taken. A path under it then
 holds no user name, and errors from different users that differ only in the home folder share a
 fingerprint. `box feedback` also drops the same characters from each field that it

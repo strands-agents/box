@@ -43,6 +43,9 @@ const SECRET_PREFIXES: &[(&str, usize)] = &[
     ("ASIA", 20),
     ("ghp_", 20),
     ("gho_", 20),
+    ("ghs_", 20),
+    ("ghu_", 20),
+    ("ghr_", 20),
     ("github_pat_", 20),
     ("sk-", 20),
     ("xoxb-", 20),
@@ -108,10 +111,26 @@ pub fn is_hidden(character: char) -> bool {
         )
 }
 
-/// Turn each tab into a space and drop the characters a report may not hold, so the operator sees
-/// all of what they approve.
+/// `text` without each terminal control sequence that starts with `ESC [`, such as a colour code.
+fn without_sequences(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("\u{1b}[") {
+        out.push_str(&rest[..at]);
+        // The parameter and intermediate bytes, then the one byte that ends the sequence.
+        rest = rest[at + 2..].trim_start_matches(|c| matches!(c, ' '..='?'));
+        rest = rest
+            .strip_prefix(|c| matches!(c, '@'..='~'))
+            .unwrap_or(rest);
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Remove each terminal control sequence, turn each tab into a space, and drop the characters a
+/// report may not hold, so the operator sees all of what they approve.
 fn clean(text: &str) -> String {
-    let kept: String = text
+    let kept: String = without_sequences(text)
         .chars()
         .map(|c| if c == '\t' { ' ' } else { c })
         .filter(|c| !is_hidden(*c))
@@ -651,10 +670,39 @@ mod tests {
         input["tried"] =
             "export KEY=AKIAABCDEFGHIJKLMNOP \u{1b}[31mthen ghp_abcdefghijklmnopqrstuvwxyz".into();
         let cleaned = validate(&input).unwrap();
+        assert_eq!(cleaned["tried"], "export KEY=[redacted] then [redacted]");
+    }
+
+    #[test]
+    fn each_github_token_prefix_is_redacted() {
+        for prefix in ["ghp_", "gho_", "ghs_", "ghu_", "ghr_", "github_pat_"] {
+            assert_eq!(
+                scrub(&format!(
+                    "token {prefix}abcdefghijklmnopqrstuvwxyz0123456789 end"
+                )),
+                "token [redacted] end",
+                "{prefix}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_token_right_after_a_colour_code_is_redacted() {
+        let mut input = report();
+        // This is how `grep --color` prints a match.
+        input["box_output"] =
+            "GITHUB_TOKEN=\u{1b}[01;31m\u{1b}[Kghp_abcdefghijklmnopqrstuvwxyz\u{1b}[m\u{1b}[K ok"
+                .into();
         assert_eq!(
-            cleaned["tried"],
-            "export KEY=[redacted] [31mthen [redacted]"
+            validate(&input).unwrap()["box_output"],
+            "GITHUB_TOKEN=[redacted] ok"
         );
+    }
+
+    #[test]
+    fn a_terminal_sequence_is_removed_whole_and_an_unfinished_one_loses_only_its_start() {
+        assert_eq!(clean("a\u{1b}[1;31mb\u{1b}[0m c"), "ab c");
+        assert_eq!(clean("left \u{1b}["), "left");
     }
 
     #[test]
@@ -1135,7 +1183,7 @@ mod tests {
         );
         let draft = &drafts(&queue).unwrap()[0].value;
         assert_eq!(draft["problem"], "unknown field `token`");
-        assert_eq!(draft["report"]["kind"], "[2Jrefusal");
+        assert_eq!(draft["report"]["kind"], "refusal");
         assert_eq!(draft["report"]["title"], "]0;pwna title");
         let report = draft["report"].as_object().unwrap();
         assert!(
@@ -1384,7 +1432,7 @@ mod tests {
         );
         let draft = drafts(&queue).unwrap().remove(0).value;
         // The rule names the field the agent chose, so it is cleaned too.
-        assert_eq!(draft["problem"], "unknown field `[2Jtoken`");
+        assert_eq!(draft["problem"], "unknown field `token`");
         assert_eq!(draft["report"]["tried"], "cat ~/notes.txt");
         // The same broken report in a later run is a repeat, and is not queued a second time.
         std::fs::write(inbox.join("b.json"), input.to_string()).unwrap();
