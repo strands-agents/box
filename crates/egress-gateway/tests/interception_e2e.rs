@@ -2183,6 +2183,166 @@ fn an_advisory_cookie_route_replaces_the_whole_cookie_header_and_drops_the_workl
     assert!(!seen.raw.contains("other=1"), "{:?}", seen.raw);
 }
 
+/// Answer one `GET /v1/x` with `NEW_SET_COOKIE_RESPONSE` on one route that attaches `credentials`,
+/// each a secret, its placement, and its phantom check. `sent` names the request's headers, each
+/// with the index of the credential whose phantom stands for `{}` in its value. Returns what the
+/// upstream saw and the response the workload read.
+fn set_cookie_exchange_with_credentials(
+    credentials: Vec<(&str, InjectMode, PhantomCheck)>,
+    sent: &[(&str, &str, usize)],
+) -> (SeenRequest, String) {
+    let host = "api.cookie.test";
+    let upstream = TlsUpstream::start_with_response(host, NEW_SET_COOKIE_RESPONSE);
+    let port = upstream.port();
+    let mut phantoms = Vec::new();
+    let mut capabilities = Vec::new();
+    for (secret, inject, check) in credentials {
+        let route = RouteSpec::opaque(pat(host, port), env_locator(secret), inject);
+        let config = VaultConfig::new(Backend::local(), "tenant");
+        let opened = Vault::open(config.route(route.phantom_check(check))).unwrap();
+        phantoms.push(opened.phantoms()[0].token().to_string());
+        capabilities.push(CredentialCapability::new(
+            pat(host, port),
+            Arc::new(opened.into_vault()),
+        ));
+    }
+    let controls = CapabilitySet::new(capabilities);
+    let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+    let values: Vec<String> = sent
+        .iter()
+        .map(|(_, value, credential)| value.replace("{}", &phantoms[*credential]))
+        .collect();
+    let headers: Vec<(&str, &str)> = sent
+        .iter()
+        .zip(&values)
+        .map(|((name, _, _), value)| (*name, value.as_str()))
+        .collect();
+    client.send_request("GET", "/v1/x", &headers, b"");
+    let response = client.read_response();
+
+    (upstream.last_request(), response)
+}
+
+/// The `Cookie` credential of a route with two credentials.
+fn session_in_cookie(check: PhantomCheck) -> (&'static str, InjectMode, PhantomCheck) {
+    (
+        "session-old-0123",
+        InjectMode::header("session={}", Some("Cookie".to_string())).unwrap(),
+        check,
+    )
+}
+
+/// A credential of a route with two credentials that goes in `X-Api-Key`.
+fn key_in_x_api_key() -> (&'static str, InjectMode, PhantomCheck) {
+    (
+        "api-key-0123",
+        InjectMode::header("{}", Some("X-Api-Key".to_string())).unwrap(),
+        PhantomCheck::Strict,
+    )
+}
+
+/// One credential of a route takes over `Cookie` and another sets `X-Api-Key`: the response loses
+/// `Set-Cookie`, whichever of the two the gateway evaluates first.
+#[test]
+fn a_route_with_a_cookie_credential_and_another_credential_removes_set_cookie() {
+    for cookie_first in [true, false] {
+        let (credentials, sent) = if cookie_first {
+            (
+                vec![session_in_cookie(PhantomCheck::Strict), key_in_x_api_key()],
+                [("Cookie", "session={}", 0), ("X-Api-Key", "{}", 1)],
+            )
+        } else {
+            (
+                vec![key_in_x_api_key(), session_in_cookie(PhantomCheck::Strict)],
+                [("X-Api-Key", "{}", 0), ("Cookie", "session={}", 1)],
+            )
+        };
+        let (seen, response) = set_cookie_exchange_with_credentials(credentials, &sent);
+
+        assert_eq!(
+            seen.header("cookie").as_deref(),
+            Some("session=session-old-0123"),
+            "cookie_first={cookie_first}"
+        );
+        assert_eq!(
+            seen.header("x-api-key").as_deref(),
+            Some("api-key-0123"),
+            "cookie_first={cookie_first}"
+        );
+        assert!(response.starts_with("HTTP/1.1 200"), "{response:?}");
+        assert_eq!(
+            harness::header_value(&response, "set-cookie"),
+            None,
+            "cookie_first={cookie_first}: {response:?}"
+        );
+    }
+}
+
+/// Neither credential of a route goes in `Cookie`, so the gateway leaves `Set-Cookie` alone.
+#[test]
+fn a_route_with_two_credentials_and_none_in_cookie_keeps_set_cookie() {
+    let (seen, response) = set_cookie_exchange_with_credentials(
+        vec![
+            (
+                "bearer-token-0123",
+                InjectMode::header("Bearer {}", None).unwrap(),
+                PhantomCheck::Strict,
+            ),
+            key_in_x_api_key(),
+        ],
+        &[("Authorization", "Bearer {}", 0), ("X-Api-Key", "{}", 1)],
+    );
+
+    assert_eq!(
+        seen.header("authorization").as_deref(),
+        Some("Bearer bearer-token-0123")
+    );
+    assert_eq!(seen.header("x-api-key").as_deref(), Some("api-key-0123"));
+    assert!(response.starts_with("HTTP/1.1 200"), "{response:?}");
+    assert_eq!(
+        harness::header_value(&response, "set-cookie"),
+        Some("session=session-new-4567; Path=/"),
+        "{response:?}"
+    );
+}
+
+/// A `Cookie` credential that a request may skip: a request that carries its placeholder loses
+/// `Set-Cookie`, and a request with no `Cookie` header, which the gateway does not edit, keeps it.
+#[test]
+fn an_optional_cookie_credential_removes_set_cookie_only_when_the_request_carries_its_placeholder()
+{
+    let credentials = || {
+        vec![
+            key_in_x_api_key(),
+            session_in_cookie(PhantomCheck::Optional),
+        ]
+    };
+
+    let (seen, response) = set_cookie_exchange_with_credentials(
+        credentials(),
+        &[("X-Api-Key", "{}", 0), ("Cookie", "session={}", 1)],
+    );
+    assert_eq!(
+        seen.header("cookie").as_deref(),
+        Some("session=session-old-0123")
+    );
+    assert!(response.starts_with("HTTP/1.1 200"), "{response:?}");
+    assert_eq!(harness::header_value(&response, "set-cookie"), None);
+
+    let (seen, response) =
+        set_cookie_exchange_with_credentials(credentials(), &[("X-Api-Key", "{}", 0)]);
+    assert_eq!(seen.header("x-api-key").as_deref(), Some("api-key-0123"));
+    assert_eq!(seen.header("cookie"), None);
+    assert!(response.starts_with("HTTP/1.1 200"), "{response:?}");
+    assert_eq!(
+        harness::header_value(&response, "set-cookie"),
+        Some("session=session-new-4567; Path=/"),
+        "{response:?}"
+    );
+}
+
 /// An upstream reply that echoes two overlapping secrets in one header value: the first ends with
 /// the text the second starts with.
 const OVERLAPPING_HEADER_ECHO_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nX-Echo: echo fake-key-abc123-fake-app end\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
