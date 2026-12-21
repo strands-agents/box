@@ -719,6 +719,7 @@ mod tests {
             effect_interceptor: policy,
             reply_copies: Arc::new(super::super::body::CopyBudget::for_limit(1024)),
             listening: None,
+            noted_handshakes: Default::default(),
         }
     }
 
@@ -1020,6 +1021,7 @@ mod tests {
             effect_interceptor: policy,
             reply_copies: Arc::new(super::super::body::CopyBudget::for_limit(1024)),
             listening: None,
+            noted_handshakes: Default::default(),
         }
     }
 
