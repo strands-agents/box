@@ -99,7 +99,7 @@ itself, with sockets that never listen:
 | --- | --- | --- |
 | Before the agent starts | the port on each address beyond the loopback | a conflict on each of those addresses |
 | When an address appears, until the server listens | the port on the new address | a conflict there too |
-| Once the server listens on `127.0.0.1` | `0.0.0.0` and `[::]`, with `SO_REUSEADDR` | a conflict on every address, a new one too |
+| Once the server listens on `127.0.0.1` | `0.0.0.0` and `[::]`, then the port on each address once more, all with `SO_REUSEADDR` | a conflict on every address, a new one too |
 
 Three kernel rules make this work. They were measured on macOS 26:
 
@@ -107,7 +107,9 @@ Three kernel rules make this work. They were measured on macOS 26:
    address or at a wildcard. A wildcard bind with no option conflicts with every socket of its own
    family on the port, so only `0.0.0.0` and `[::]` together cover every socket. With
    `SO_REUSEADDR`, only the same address conflicts. So Box binds the wildcards only after the server
-   holds `127.0.0.1`.
+   holds `127.0.0.1`. The wildcards then let stand a bind of the agent's on an address that appeared
+   after Box's last look, so Box binds the port on each address once more, and stops the box with
+   `B0707` when one of them is taken.
 2. A connection goes to the socket bound to its exact address before a wildcard socket, so callers
    of `127.0.0.1:<port>` reach the server.
 3. A connection attempt to a socket that does not listen gets no answer, so a caller from another

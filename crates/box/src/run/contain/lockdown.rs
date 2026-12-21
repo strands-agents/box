@@ -4,7 +4,7 @@
 //! | --- | --- | --- |
 //! | Before the agent starts | each own port on each address beyond the loopback | a bind rule names a port on every address, so a box program could listen where another machine reaches it |
 //! | When an address appears, until the port's server listens | the port on that address, or the box stops | the address is new, and no hold covers it yet |
-//! | Once the agent's server listens on `127.0.0.1` | `0.0.0.0` and `[::]` on the port | a later bind of the port on any address, a new one too, conflicts with them, so nothing is left to watch |
+//! | Once the agent's server listens on `127.0.0.1` | `0.0.0.0` and `[::]` on the port, then the port on each address once more, all with `SO_REUSEADDR`, or the box stops | a later bind of the port on any address, a new one too, conflicts with the wildcards, so nothing is left to watch; the wildcards let an earlier bind stand on an address that appeared after the last look |
 //!
 //! The agent may not set `SO_REUSEADDR` or `SO_REUSEPORT` (`Network::Localhost`'s
 //! `refuse_port_reuse`), so none of its binds shares a held port. A hold is the box's own socket,
@@ -122,39 +122,26 @@ impl Holds {
     }
 
     /// Bind each own port whose wildcards the box does not hold yet on each address that no hold
-    /// covers yet; an address that the kernel does not let any socket bind yet, such as a
-    /// tentative IPv6 address, waits for a later look.
+    /// covers yet.
     fn hold_new(&mut self) -> Result<(), String> {
-        let addresses =
-            (self.addresses)().map_err(|error| format!("listing this Mac's addresses: {error}"))?;
-        for address in addresses {
-            for &port in &self.ports {
-                // The port's wildcards cover every address, and a bind here would conflict with them.
-                if self.wild.contains(&port) {
-                    continue;
-                }
-                let mut address = address;
-                address.set_port(port);
-                if self.held.iter().any(|(held, _)| *held == address) {
-                    continue;
-                }
-                match bind(address, false) {
-                    Ok(socket) => self.held.push((address, socket)),
-                    Err(error) if error.raw_os_error() == Some(libc::EADDRNOTAVAIL) => {}
-                    Err(error) => {
-                        return Err(format!(
-                            "holding {address} for the agent's own port {port}: {error}; another \
-                             program may listen there, where another machine reaches it"
-                        ));
-                    }
-                }
+        let addresses = self.list()?;
+        for &port in &self.ports {
+            // The port's wildcards cover every address, and a bind here would conflict with them.
+            if !self.wild.contains(&port) {
+                hold_each(&mut self.held, &addresses, port, false)?;
             }
         }
         Ok(())
     }
 
-    /// Bind `0.0.0.0` and `[::]` on each own port whose server now listens on `127.0.0.1`; before
-    /// that, the server's own bind on `127.0.0.1` would conflict with them.
+    /// The addresses of this Mac beyond the loopback, each with port 0.
+    fn list(&self) -> Result<Vec<SocketAddr>, String> {
+        (self.addresses)().map_err(|error| format!("listing this Mac's addresses: {error}"))
+    }
+
+    /// Bind `0.0.0.0` and `[::]` on each own port whose server now listens on `127.0.0.1`, then the
+    /// port on each address once more; before the server listens, its own bind on `127.0.0.1` would
+    /// conflict with the wildcards.
     fn hold_wildcards(&mut self) -> Result<(), String> {
         for &port in &self.ports {
             if self.wild.contains(&port) || !listens_on_loopback(port) {
@@ -171,10 +158,43 @@ impl Holds {
                 })?;
                 self.held.push((address, socket));
             }
+            // An address that appeared after the last look may carry a bind of the agent's with no
+            // option, which wildcards with the option let stand.
+            let addresses = self.list()?;
+            hold_each(&mut self.held, &addresses, port, true)?;
             self.wild.push(port);
         }
         Ok(())
     }
+}
+
+/// Bind `port` on each of `addresses` that no hold in `held` covers yet, with `SO_REUSEADDR` when
+/// `reuse`; an address that no socket may bind yet, such as a tentative IPv6 address, is left to a
+/// later look or to the port's wildcards.
+fn hold_each(
+    held: &mut Vec<(SocketAddr, OwnedFd)>,
+    addresses: &[SocketAddr],
+    port: u16,
+    reuse: bool,
+) -> Result<(), String> {
+    for &address in addresses {
+        let mut address = address;
+        address.set_port(port);
+        if held.iter().any(|(held, _)| *held == address) {
+            continue;
+        }
+        match bind(address, reuse) {
+            Ok(socket) => held.push((address, socket)),
+            Err(error) if error.raw_os_error() == Some(libc::EADDRNOTAVAIL) => {}
+            Err(error) => {
+                return Err(format!(
+                    "holding {address} for the agent's own port {port}: {error}; another program \
+                     may listen there, where another machine reaches it"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Whether a server answers on `127.0.0.1:<port>`.
@@ -624,8 +644,14 @@ mod tests {
     /// port alone**: a bind of the first port there would conflict with the box's own wildcard.
     #[test]
     fn a_new_address_is_held_for_the_ports_without_wildcards() {
+        // `[::1]` stands in for the new address, which appears once the wildcards are held.
+        static APPEARED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         fn appeared() -> std::io::Result<Vec<SocketAddr>> {
-            Ok(vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 0))])
+            Ok(if APPEARED.load(std::sync::atomic::Ordering::SeqCst) {
+                vec![SocketAddr::from((Ipv6Addr::LOCALHOST, 0))]
+            } else {
+                Vec::new()
+            })
         }
         let served = a_free_port();
         let waiting = std::iter::repeat_with(a_free_port)
@@ -639,10 +665,11 @@ mod tests {
         };
         let _server = listening(SocketAddr::from((Ipv4Addr::LOCALHOST, served)));
         holds.hold_wildcards().expect("the first port's wildcards");
+        APPEARED.store(true, std::sync::atomic::Ordering::SeqCst);
         holds.hold_new().expect("the address that appeared");
         assert!(
-            exactly_held(SocketAddr::from((Ipv4Addr::LOCALHOST, waiting))),
-            "the box holds 127.0.0.1:{waiting}"
+            exactly_held(SocketAddr::from((Ipv6Addr::LOCALHOST, waiting))),
+            "the box holds [::1]:{waiting}"
         );
     }
 
@@ -670,6 +697,40 @@ mod tests {
                 .to_string()
                 .contains(&format!("holding 127.0.0.1:{port}")),
             "the breach names the address and port: {breach}"
+        );
+    }
+
+    /// **An address that appears after the watcher's last look, and that the agent binds the port on
+    /// first, breaches the lockdown once the wildcards are held**: the wildcards set `SO_REUSEADDR`,
+    /// so they let that bind stand, and the box looks at the addresses once more.
+    #[test]
+    fn an_address_bound_before_the_wildcards_breaches_the_lockdown() {
+        static APPEARED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        fn listed() -> std::io::Result<Vec<SocketAddr>> {
+            Ok(if APPEARED.load(std::sync::atomic::Ordering::SeqCst) {
+                vec![SocketAddr::from((Ipv6Addr::LOCALHOST, 0))]
+            } else {
+                Vec::new()
+            })
+        }
+        let port = a_free_port();
+        let mut holds = Holds {
+            ports: vec![port],
+            held: Vec::new(),
+            wild: Vec::new(),
+            addresses: listed,
+        };
+        holds.hold_new().expect("no address yet");
+        let _server = listening(SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
+        APPEARED.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _agent = oracle_bind(SocketAddr::from((Ipv6Addr::LOCALHOST, port)))
+            .expect("the agent binds the port on the address that appeared");
+        let refused = holds
+            .hold_wildcards()
+            .expect_err("the agent's bind there breaches the lockdown");
+        assert!(
+            refused.contains(&format!("holding [::1]:{port}")),
+            "{refused}"
         );
     }
 
