@@ -558,6 +558,60 @@ fn a_title_with_a_line_break_stays_on_one_row() {
 }
 
 #[test]
+fn a_kind_or_an_unblocked_with_a_line_break_stays_on_one_row() {
+    let home = Home::with(&["fine"]);
+    let (ok, said, error) = home.run(&["list"]);
+    assert!(ok, "{error}");
+    let lines = said.lines().count();
+    let mut draft = home.read(1);
+    draft["report"]["kind"] = "a\n  9  forged".into();
+    draft["report"]["unblocked"] = "no\n  8  ab".into();
+    std::fs::write(home.draft(1), draft.to_string()).unwrap();
+    let (ok, said, error) = home.run(&["list"]);
+    assert!(ok, "{error}");
+    assert_eq!(said.lines().count(), lines, "{said}");
+    assert!(
+        !said
+            .lines()
+            .any(|line| line.starts_with("  9") || line.starts_with("  8")),
+        "{said}"
+    );
+    let (ok, said, error) = home.run(&["show", "1"]);
+    assert!(ok, "{error}");
+    let first = said.lines().next().unwrap();
+    assert!(
+        first.starts_with("Draft 1 of 1: ") && first.ends_with(')'),
+        "{said}"
+    );
+}
+
+#[test]
+fn an_answer_from_the_service_with_a_line_break_stays_on_one_line() {
+    let home = Home::with(&["first"]);
+    for answer in [
+        r#"{"error":"too long\nforged"}"#,
+        r#"{"message":"too long\nforged"}"#,
+    ] {
+        let (endpoint, _bodies) = receiver(400, answer);
+        let (ok, _, error) = home.send("1", Some(&endpoint), "y\n");
+        assert!(!ok, "{error}");
+        assert!(
+            !error.lines().any(|line| line.starts_with("forged")),
+            "{error}"
+        );
+    }
+    let (endpoint, _bodies) = receiver(202, r#"{"id":"srv-1\nSent (id forged)."}"#);
+    let (ok, said, error) = home.send("1", Some(&endpoint), "y\n");
+    assert!(ok, "{error}");
+    assert!(
+        !said
+            .lines()
+            .any(|line| line.starts_with("Sent (id forged)")),
+        "{said}"
+    );
+}
+
+#[test]
 fn send_refuses_without_a_terminal_an_address_or_a_safe_address() {
     let home = Home::with(&["first"]);
     let (ok, _, error) = output(

@@ -97,9 +97,14 @@ fn plain(table: &Value, name: &str, limit: usize) -> String {
         .collect()
 }
 
-/// A draft's title for one line of the terminal: [`plain`], with a line break shown as a space.
+/// [`plain`] for one line of the terminal, with a line break shown as a space.
+fn line(table: &Value, name: &str, limit: usize) -> String {
+    plain(table, name, limit).replace('\n', " ")
+}
+
+/// A draft's title for one line of the terminal: [`line`] of at most 80 characters.
 fn title(report: &Value) -> String {
-    plain(report, "title", 80).replace('\n', " ")
+    line(report, "title", 80)
 }
 
 /// The run that queued `draft`: its profile, project, and box ID, which `box run --box-id` can use
@@ -362,8 +367,8 @@ impl Launcher {
             lines.push_str(&format!(
                 "  {:<3}{:<18}{:<12}{title}{note}\n",
                 index + 1,
-                plain(report, "kind", 16),
-                plain(report, "unblocked", 10),
+                line(report, "kind", 16),
+                line(report, "unblocked", 10),
             ));
         }
         lines.push_str("\nRead one with box feedback show <#>. Nothing is sent until you run box feedback send <#>.\n");
@@ -380,8 +385,8 @@ impl Launcher {
         let report = &Value::Object(report);
         let mut shown = format!(
             "Draft {number} of {count}: {} (unblocked: {})\n",
-            plain(report, "kind", 40),
-            plain(report, "unblocked", 40)
+            line(report, "kind", 40),
+            line(report, "unblocked", 40)
         );
         for (name, _, _) in TEXT_FIELDS {
             if report.get(*name).is_some_and(Value::is_string) {
@@ -549,9 +554,9 @@ impl Launcher {
         let status = response.status();
         let answer: Value = response.json().unwrap_or_default();
         if status != reqwest::StatusCode::ACCEPTED {
-            let reason = plain(&answer, "error", 200);
+            let reason = line(&answer, "error", 200);
             let reason = if reason.is_empty() {
-                plain(&answer, "message", 200)
+                line(&answer, "message", 200)
             } else {
                 reason
             };
@@ -561,7 +566,7 @@ impl Launcher {
                     .to_owned(),
             ));
         }
-        let id = plain(&answer, "id", 80);
+        let id = line(&answer, "id", 80);
         let sent = self.host.box_home.join("feedback/sent");
         let copy = sent.join(draft.path.file_name().unwrap_or_default());
         // The copy keeps the fingerprint from when the draft was queued, so an edit before sending
