@@ -52,9 +52,10 @@
 //! expect-ok:exists-stat:<path>   (macOS) stat(<path>) must be refused with EPERM
 //! expect-deny:exists-stat:<path> (macOS) stat(<path>) returned ENOENT, the answer an absent
 //!                                path gives
-//! expect-ok:not-there:<path>     (macOS) stat, access(F_OK) and open(O_RDONLY) on <path> each
-//!                                answer ENOENT, as for an absent path, whether or not it is there
-//! expect-deny:not-there:<path>   (macOS) the same three calls each answer EPERM
+//! expect-ok:not-there:<path>     (macOS) stat, lstat, access(F_OK), open(O_RDONLY) and readdir on
+//!                                <path> each answer ENOENT, as for an absent path, whether or not
+//!                                it is there
+//! expect-deny:not-there:<path>   (macOS) the same five calls each answer EPERM
 //! expect-deny:setuid-bit:<path>  (macOS) setting S_ISUID on <path> must not store the bit.
 //!                                The verdict is the stored bit, not the return code: Seatbelt
 //!                                fails `fchmodat(2)` with EPERM and lets `chmod(2)` return 0
@@ -1569,6 +1570,9 @@ fn not_there_probe(target: &str) -> Result<bool, String> {
     let stat = std::fs::metadata(target)
         .err()
         .and_then(|error| error.raw_os_error());
+    let lstat = std::fs::symlink_metadata(target)
+        .err()
+        .and_then(|error| error.raw_os_error());
     // SAFETY: `name` is NUL terminated and outlives the call.
     let access = if unsafe { libc::access(name.as_ptr(), libc::F_OK) } == 0 {
         None
@@ -1578,7 +1582,10 @@ fn not_there_probe(target: &str) -> Result<bool, String> {
     let open = std::fs::File::open(target)
         .err()
         .and_then(|error| error.raw_os_error());
-    let answers = [stat, access, open];
+    let list = std::fs::read_dir(target)
+        .err()
+        .and_then(|error| error.raw_os_error());
+    let answers = [stat, lstat, access, open, list];
     if answers.iter().all(|answer| *answer == Some(libc::ENOENT)) {
         return Ok(true);
     }
@@ -1586,7 +1593,7 @@ fn not_there_probe(target: &str) -> Result<bool, String> {
         return Ok(false);
     }
     Err(format!(
-        "stat, access and open on {target} answered {answers:?}, which measures no single rule"
+        "stat, lstat, access, open and readdir on {target} answered {answers:?}, which measures no single rule"
     ))
 }
 
