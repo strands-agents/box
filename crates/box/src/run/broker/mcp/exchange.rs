@@ -2306,6 +2306,34 @@ done"#
     }
 
     #[test]
+    fn a_server_request_with_a_fractional_id_stops_the_exchange_before_the_client_sees_it() {
+        let (runtime, local) = local_runtime();
+        runtime.block_on(local.run_until(async {
+            let fixture = fixture(PERMIT_ALL_MCP);
+            let log = tempfile::NamedTempFile::new().expect("frame log");
+            // a harness that reads numbers as doubles answers `7.0` as `7`
+            let (mut program, mut output) = exchange(
+                requesting_server(
+                    log.path(),
+                    r#"{"jsonrpc":"2.0","id":7.0,"method":"roots/list","params":{}}"#,
+                ),
+                &fixture,
+            )
+            .await;
+            initialize(&program, &mut output).await;
+            let error = tokio::time::timeout(TEST_WAIT_TIMEOUT, program.join())
+                .await
+                .expect("the exchange stops")
+                .expect_err("the fractional id is refused");
+            assert!(error.to_string().contains("must be an integer"), "{error}");
+            assert!(
+                output.try_recv().is_err(),
+                "the server request reached the client"
+            );
+        }));
+    }
+
+    #[test]
     fn an_unsolicited_or_repeated_client_reply_is_refused() {
         let (runtime, local) = local_runtime();
         runtime.block_on(local.run_until(async {
@@ -2400,6 +2428,18 @@ done"#
                     true,
                     r#"{"jsonrpc":"2.0","id":{"key":1},"method":"tools/call","params":{"name":"Search","arguments":{}}}"#,
                     "must be a string or number",
+                ),
+                (
+                    "request with a fractional id",
+                    true,
+                    r#"{"jsonrpc":"2.0","id":3.0,"method":"tools/call","params":{"name":"Search","arguments":{}}}"#,
+                    "must be an integer",
+                ),
+                (
+                    "request with an id past 2^53 - 1",
+                    true,
+                    r#"{"jsonrpc":"2.0","id":9007199254740992,"method":"tools/call","params":{"name":"Search","arguments":{}}}"#,
+                    "must be an integer",
                 ),
                 (
                     "list with no id",

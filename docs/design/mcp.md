@@ -543,6 +543,11 @@ the harness, and the harness's reply is decided as `mcp:call` on the method of t
 decided](decisions.md#a-client-reply-to-a-server-request-is-decided). For each refusal message and its cause, see
 [troubleshooting](../user/mcp-policy.md#troubleshooting).
 
+The broker keys each request and reply on a stdio connection, and each cancellation on a modern one,
+by its ID. It accepts a string, or an integer of at most 2^53 - 1 in magnitude, and refuses any other
+ID. Every JSON reader holds these values exactly, so a peer that reads numbers as doubles cannot take
+two IDs that the broker keeps apart, such as `3` and `3.0`, for one.
+
 ## Modern stdio requests
 
 The `2026-07-28` protocol uses per-request metadata instead of an initialization handshake.
