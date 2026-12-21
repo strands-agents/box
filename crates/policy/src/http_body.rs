@@ -98,12 +98,6 @@ impl HttpBodyFields {
         }
     }
 
-    /// Whether no field is declared, so `http:request` has no `body` attribute.
-    #[must_use]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
     /// The fragment the composer splices into the canonical schema, or `None` with no field.
     pub(crate) fn fragment(&self) -> Option<String> {
         if self.0.is_empty() {
