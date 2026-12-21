@@ -539,7 +539,9 @@ If `perPage` is 5, no `forbid` matches. The `mcp:call` permit allows the call to
 
 For a stdio server, the broker runs the same checks without the first, checks the tool list before
 `mcp:call`, and refuses with an MCP error. A legacy stdio server's own requests, such as `roots/list`, reach
-the harness, and the harness's reply is decided as `mcp:call` on the method of the request it answers. See [the client's reply to a server's own request is
+the harness, and the harness's reply is decided as `mcp:call` on the method of the request it answers. A server
+request that reuses the ID of a request the harness has not answered gets an MCP error and does not reach the
+harness. See [the client's reply to a server's own request is
 decided](decisions.md#a-client-reply-to-a-server-request-is-decided). For each refusal message and its cause, see
 [troubleshooting](../user/mcp-policy.md#troubleshooting).
 
