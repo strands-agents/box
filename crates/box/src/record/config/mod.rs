@@ -5124,6 +5124,41 @@ command = ["mcp-server-fetch"]
         ));
     }
 
+    /// **A secret on `host.box.internal` at one of the agent's `loopback_ports` is refused from
+    /// `box.toml`**: on an `[egress.*]` route as the file loads, and on a remote MCP server as the
+    /// run reads it. The same server loads when the agent names another port.
+    #[test]
+    fn a_secret_to_an_agent_loopback_port_is_refused_from_box_toml() {
+        let agent =
+            |ports: &str| format!("[agent]\ncommand = [\"/bin/sh\"]\nloopback_ports = {ports}\n");
+        let route = "[egress.local]\ndestinations = [\"host.box.internal:30123\"]\n\
+                     secret.ref = \"env://LOCAL_KEY\"\n";
+        let refused = ConfigFile::parse(
+            &format!(
+                "name = \"test\"\nbox_dir = \"/var/lib/box\"\n{}{route}",
+                agent("[30123]")
+            ),
+            Path::new("box.toml"),
+        )
+        .expect_err("a route to the agent's own port is refused");
+        assert!(
+            refused.to_string().contains("`[agent] loopback_ports`"),
+            "{refused}"
+        );
+
+        // A credsd source, which the run reads without fetching.
+        let server = "[mcp.local]\ntype = \"http\"\ndestinations = [\"host.box.internal:30123\"]\n\
+                      secret.ref = \"credsd://local-key\"\n";
+        record_from_config(&format!("{}{server}", agent("[30124]")))
+            .expect("a remote MCP server on another port loads");
+        let refused = record_from_config(&format!("{}{server}", agent("[30123]")))
+            .expect_err("a remote MCP server on the agent's own port is refused");
+        assert!(
+            refused.to_string().contains("`[agent] loopback_ports`"),
+            "{refused}"
+        );
+    }
+
     /// A `box.toml` whose egress re-routes a destination to a backend.
     const BACKEND_EGRESS: &str = "[egress.github]\ndestinations = [\"api.github.com\"]\n\
          [[egress.github.backends]]\nurl = \"https://gateway-1.example.com/github\"\n";
