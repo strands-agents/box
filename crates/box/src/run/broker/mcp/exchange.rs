@@ -1000,16 +1000,9 @@ async fn handle_client_response(
         ));
     };
     if method == "ping" {
-        // A ping reply carries nothing, so only an empty result or an error crosses undecided.
-        let empty = request
-            .get("result")
-            .is_some_and(|result| result.as_object().is_some_and(serde_json::Map::is_empty));
-        let reply = if empty || request.get("error").is_some() {
-            frame.to_string()
-        } else {
-            serde_json::json!({"jsonrpc": "2.0", "id": request.get("id"), "result": {}}).to_string()
-        };
-        exchange.running.forward(&reply).await?;
+        // A ping reply crosses undecided, so the server gets an empty result whatever the client sent.
+        let reply = serde_json::json!({"jsonrpc": "2.0", "id": request.get("id"), "result": {}});
+        exchange.running.forward(&reply.to_string()).await?;
         return Ok(ProgramAction::Continue);
     }
     let server = exchange.running.server().to_string();
@@ -2732,22 +2725,31 @@ done"#
         let (runtime, local) = local_runtime();
         runtime.block_on(local.run_until(async {
             let fixture = fixture(PERMIT_ALL_MCP);
-            let log = tempfile::NamedTempFile::new().expect("frame log");
-            let (mut program, mut output) = exchange(
-                requesting_server(log.path(), r#"{"jsonrpc":"2.0","id":9,"method":"ping"}"#),
-                &fixture,
-            )
-            .await;
-            initialize(&program, &mut output).await;
-            assert_eq!(next_output(&mut output).await["method"], "ping");
-            send(
-                &program,
+            let error =
+                json!({"code": 1, "message": "workspace contents", "data": "workspace contents"});
+            for reply in [
                 json!({"jsonrpc": "2.0", "id": 9, "result": {"secret": "workspace contents"}}),
-            )
-            .await;
-            let reply = wait_for_logged(log.path(), |frame| frame["id"] == 9).await;
-            assert_eq!(reply["result"], json!({}));
-            program.stop_and_wait().await.expect("stop the exchange");
+                json!({"jsonrpc": "2.0", "id": 9, "error": error}),
+                json!({"jsonrpc": "2.0", "id": 9, "result": {}, "error": error}),
+                json!({"jsonrpc": "2.0", "id": 9, "result": {}, "extra": "workspace contents"}),
+            ] {
+                let log = tempfile::NamedTempFile::new().expect("frame log");
+                let (mut program, mut output) = exchange(
+                    requesting_server(log.path(), r#"{"jsonrpc":"2.0","id":9,"method":"ping"}"#),
+                    &fixture,
+                )
+                .await;
+                initialize(&program, &mut output).await;
+                assert_eq!(next_output(&mut output).await["method"], "ping");
+                send(&program, reply.clone()).await;
+                let forwarded = wait_for_logged(log.path(), |frame| frame["id"] == 9).await;
+                assert_eq!(
+                    forwarded,
+                    json!({"jsonrpc": "2.0", "id": 9, "result": {}}),
+                    "the client sent {reply}"
+                );
+                program.stop_and_wait().await.expect("stop the exchange");
+            }
         }));
     }
 
