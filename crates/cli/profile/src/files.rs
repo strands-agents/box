@@ -49,7 +49,6 @@ pub fn create_real_directory(path: &Path, base: &Path) -> Result<(), Error> {
 /// made and opened relative to the open directory above it, never through a link. A `path` that is
 /// not `base` or below it is refused.
 pub fn open_real_directory(path: &Path, base: &Path) -> Result<OwnedFd, Error> {
-    let start = base;
     let below = path.strip_prefix(base).map_err(|_| {
         let invalid = std::io::Error::from(std::io::ErrorKind::InvalidInput);
         io_error("create", path, invalid)
@@ -57,15 +56,15 @@ pub fn open_real_directory(path: &Path, base: &Path) -> Result<OwnedFd, Error> {
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
-        .create(start)
-        .map_err(|source| io_error("create", start, source))?;
+        .create(base)
+        .map_err(|source| io_error("create", base, source))?;
     let mut directory = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY)
-        .open(start)
+        .open(base)
         .map(OwnedFd::from)
-        .map_err(|source| io_error("open", start, source))?;
-    let mut walked = start.to_path_buf();
+        .map_err(|source| io_error("open", base, source))?;
+    let mut walked = base.to_path_buf();
     for component in below.components() {
         let Component::Normal(name) = component else {
             let invalid = std::io::Error::from(std::io::ErrorKind::InvalidInput);
@@ -124,6 +123,15 @@ pub fn remove_if_present(path: &Path) -> Result<bool, Error> {
     }
 }
 
+/// The result of a call that returns zero on success and sets `errno` on failure.
+fn zero_or_errno(status: impl Into<i64>) -> std::io::Result<()> {
+    if status.into() == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 fn c_name(name: impl AsRef<OsStr>) -> std::io::Result<CString> {
     CString::new(name.as_ref().as_bytes())
         .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))
@@ -164,9 +172,7 @@ pub fn metadata_at(directory: &OwnedFd, name: impl AsRef<OsStr>) -> std::io::Res
             libc::AT_SYMLINK_NOFOLLOW,
         )
     };
-    if status != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
+    zero_or_errno(status)?;
     // SAFETY: a successful `fstatat` initialized `metadata`.
     Ok(unsafe { metadata.assume_init() })
 }
@@ -186,11 +192,11 @@ pub fn list_at(directory: &OwnedFd, limit: usize) -> std::io::Result<Option<Vec<
     // SAFETY: `stream` is a valid directory stream.
     unsafe { libc::rewinddir(stream) };
     let mut names = Vec::new();
-    let result = loop {
+    let complete = loop {
         // SAFETY: `stream` is a valid directory stream until `closedir` below.
         let entry = unsafe { libc::readdir(stream) };
         if entry.is_null() {
-            break Ok(Some(names));
+            break true;
         }
         // SAFETY: `readdir` returned a valid entry whose name is a C string.
         let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
@@ -199,24 +205,17 @@ pub fn list_at(directory: &OwnedFd, limit: usize) -> std::io::Result<Option<Vec<
             continue;
         }
         if names.len() == limit {
-            break Ok(None);
+            break false;
         }
         names.push(name);
     };
     // SAFETY: `stream` is valid and closed once.
     unsafe { libc::closedir(stream) };
-    names_sorted(result)
-}
-
-fn names_sorted(
-    result: std::io::Result<Option<Vec<String>>>,
-) -> std::io::Result<Option<Vec<String>>> {
-    result.map(|names| {
-        names.map(|mut names| {
-            names.sort();
-            names
-        })
-    })
+    if !complete {
+        return Ok(None);
+    }
+    names.sort();
+    Ok(Some(names))
 }
 
 /// Open `name` in `directory` with `flags`, never through a link.
@@ -263,11 +262,7 @@ fn rename_between(
             to.as_ptr(),
         )
     };
-    if status == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
+    zero_or_errno(status)
 }
 
 /// Move `from` in `source` to `to` in `directory` without replacing anything, and return whether
@@ -324,11 +319,7 @@ fn rename_new(
             libc::RENAME_NOREPLACE,
         )
     };
-    if status == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
+    zero_or_errno(status)
 }
 
 /// [`move_new_at`] for a filesystem without that system call: make an empty entry at `to`, which
@@ -368,11 +359,7 @@ fn remove_at(directory: &OwnedFd, name: &OsStr, folder: bool) -> std::io::Result
     let flags = if folder { libc::AT_REMOVEDIR } else { 0 };
     // SAFETY: `name` is a valid C string, and the descriptor is owned and open.
     let status = unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), flags) };
-    if status == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
+    zero_or_errno(status)
 }
 
 /// Publish a protected staged file relative to an open destination directory.
@@ -382,8 +369,7 @@ pub(crate) fn publish_at(
     name: &str,
     replace: bool,
 ) -> std::io::Result<()> {
-    let staged = CString::new(staged.as_os_str().as_bytes())
-        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    let staged = c_name(staged)?;
     let name = c_name(name)?;
     // SAFETY: both names are valid C strings, and the descriptor is owned and open.
     let status = unsafe {
@@ -404,11 +390,7 @@ pub(crate) fn publish_at(
             )
         }
     };
-    if status == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
+    zero_or_errno(status)
 }
 
 pub(crate) fn make_directory_at(
@@ -420,11 +402,7 @@ pub(crate) fn make_directory_at(
     // SAFETY: `name` is a valid C string, and the descriptor is owned and open.
     let status =
         unsafe { libc::mkdirat(directory.as_raw_fd(), name.as_ptr(), mode as libc::mode_t) };
-    if status == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
+    zero_or_errno(status)
 }
 
 pub fn unlink_at(directory: &OwnedFd, name: &str) -> std::io::Result<()> {

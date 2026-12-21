@@ -3,9 +3,14 @@
 use std::io;
 
 use serde_json::{Value, json};
+use tokio::sync::mpsc::Sender;
 
 use super::discovery::DiscoveryReleaseGuard;
 use super::server::MCP_BROKER_IO_TIMEOUT;
+use crate::run::broker::host::OutboundFrame;
+use crate::run::broker::protocol::{
+    Body, Frame, MAX_CHUNK_BYTES, PROTOCOL_VERSION, ProgramId, Stream, encode_payload,
+};
 
 pub(super) fn invalid_data(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
@@ -44,8 +49,8 @@ pub(super) fn id_key(id: &Value) -> io::Result<String> {
 }
 
 pub(super) async fn emit_request_error(
-    frames: &tokio::sync::mpsc::Sender<super::super::host::OutboundFrame>,
-    program: crate::run::broker::protocol::ProgramId,
+    frames: &Sender<OutboundFrame>,
+    program: ProgramId,
     id: Option<&Value>,
     code: i32,
     message: &str,
@@ -63,25 +68,23 @@ pub(super) async fn emit_request_error(
 }
 
 pub(super) async fn emit_text(
-    frames: &tokio::sync::mpsc::Sender<super::super::host::OutboundFrame>,
-    program: crate::run::broker::protocol::ProgramId,
+    frames: &Sender<OutboundFrame>,
+    program: ProgramId,
     bytes: &[u8],
     mut release: Option<DiscoveryReleaseGuard>,
 ) -> io::Result<()> {
-    let mut chunks = bytes
-        .chunks(crate::run::broker::protocol::MAX_CHUNK_BYTES)
-        .peekable();
+    let mut chunks = bytes.chunks(MAX_CHUNK_BYTES).peekable();
     while let Some(chunk) = chunks.next() {
         let final_release = chunks.peek().is_none().then(|| release.take()).flatten();
         tokio::time::timeout(
             MCP_BROKER_IO_TIMEOUT,
-            frames.send(super::super::host::OutboundFrame {
-                frame: crate::run::broker::protocol::Frame {
-                    version: crate::run::broker::protocol::PROTOCOL_VERSION,
+            frames.send(OutboundFrame {
+                frame: Frame {
+                    version: PROTOCOL_VERSION,
                     program,
-                    body: crate::run::broker::protocol::Body::Output {
-                        stream: crate::run::broker::protocol::Stream::Stdout,
-                        data: crate::run::broker::protocol::encode_payload(chunk),
+                    body: Body::Output {
+                        stream: Stream::Stdout,
+                        data: encode_payload(chunk),
                     },
                 },
                 release: final_release,

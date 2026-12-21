@@ -447,21 +447,20 @@ should change.
 
 ## Experimental native filesystem policy
 
-Box Core supports this experiment on macOS 27 or later and Linux ARM64. Use a CLI
+Box Core supports this experiment on macOS 27 or later and Linux ARM64 or x86-64. Use a CLI
 build that includes the Cargo feature `native-filesystem-policy`. On macOS, activating the feature
 requires a binary built with the macOS 27 software development kit (SDK) or later. The executable
 must have a valid signature and Apple's Endpoint Security entitlement
 (`com.apple.developer.endpoint-security.client`), which permits interception of selected system
 requests. The profile setting does not compile support into an existing binary.
 
-On Linux ARM64, the host must support seccomp user notifications and descriptor injection, which
+On Linux, the host must support seccomp user notifications and descriptor injection, which
 let Box pause a system call and supply an approved file descriptor. It also needs BPF Linux
 Security Module hooks and BPF type information so Box can load kernel checks for file identity.
 When any workload selects native checks, start the trusted Box process with `CAP_BPF` and
 `CAP_PERFMON`, the Linux capabilities for loading these programs and using their tracing hooks.
 A normal install does not provide these capabilities. Box loads its checks and drops these
 capabilities before launching workloads. Missing capabilities or kernel support stop launch.
-Linux x86-64 refuses selection.
 
 The feature adds policy checks for supported file operations that processes perform directly.
 It does not expand their filesystem grants, check every operation, or revoke access through an
@@ -631,8 +630,14 @@ that holds the input, such as `x=$(cat)` or `jq`, or a loop or group with a redi
 `while read ...; done > file` or `{ cat; } > file`, also needs `[limits] shell.max_output`:
 the bytes in each Shell output buffer, including command substitution, which Shell also applies when
 it loads a script with `source`. It is a whole number, 1048576 by default, and `0` disables it. Raising
-any size lets the Shell hold more data in the box's trusted process. No other `[limits]` key is
-accepted. Profile `file-attributes` defaults to `true`, except when Box
+any size lets the Shell hold more data in the box's trusted process. On Linux, `[limits]` also
+caps everything in the box together: `workload.processes` (1 to 4194304), `workload.memory` (bytes,
+or a string such as `"8G"`), `workload.memory-soft` (a percent of `workload.memory`, such as
+`"90%"`, which needs `workload.memory`), and `workload.cpu` (CPUs from `0.01` to `4096`). None has a
+default. On macOS `box` leaves them out and says so. Box Core's messages name them `limits.processes`,
+`limits.memory`, `limits.memory_soft`, and `limits.cpu`. A capped box needs a cgroup that systemd
+delegates to the user, so in a container leave the caps out and cap the container. No other
+`[limits]` key is accepted. Profile `file-attributes` defaults to `true`, except when Box
 CLI runs as root. On macOS it permits file times, set-ID bits, group changes, and ACL changes in
 writable folders.
 
@@ -696,7 +701,8 @@ A filesystem entry is a path. So are copy sources, the program in a command, and
 Existing filesystem paths are resolved through links. A path through a link in the project,
 run storage, `~/.strands/box`, or a folder that a `write` entry names fails because the workload
 can change it; name the real path. A missing required path can resolve but
-Box Core refuses it when the run starts. Use an entry table for a path that is optional or
+Box Core refuses it when the run starts, unless the entry has `missing`, which stops `box run` first
+with its text. Use an entry table for a path that is optional or
 conditional:
 
 ```toml
@@ -706,8 +712,9 @@ read_file = [
 ]
 ```
 
-The only entry keys are required `path`, optional `optional` (default `false`), and `when`.
-An optional missing path or broken link is dropped.
+The only entry keys are required `path`, optional `optional` (default `false`), `missing`, and `when`.
+An optional missing path or broken link is dropped. `missing` is text that a refusal of a missing path
+adds after naming it, such as how to create it, and an entry cannot have both `missing` and `optional`.
 A `read_file` or `write_file` entry for an existing file inside a folder that the same table's
 `read` or `write` names is dropped too, unless the file is a link that points outside that
 folder. The folder entry covers the file, and a `deny` entry still refuses it.
@@ -732,7 +739,8 @@ command = [
 ```
 
 This replaces the complete inherited command; retain its other required arguments in a real
-edit. Element 0 has no `when`. A route's `secret` also has no `when`; condition the entire route.
+edit. Element 0 has no `when`. A route's `secret` and `credential`, and each credential in it, also have
+no `when`; condition the entire route.
 A `when` on `[agent.env]` removes all merged variables when false, so condition individual
 variables when only those should change. A pack's MCP grants accept conditions on filesystem
 entries, not on the MCP table.
@@ -758,6 +766,8 @@ secret.ref = "env://GITHUB_TOKEN"
 | `secret.ref` | `env://<NAME>` reads a host variable; `aws://<profile>` signs with an AWS profile; `aws://` with no profile signs with the host's default AWS credential chain. A reference in a scheme that a plugin or the profile declares is read by that source's program. Input/environment `from` uses `env:<NAME>` instead. |
 | `secret.header` | Optional HTTP header, such as `x-api-key` |
 | `secret.phantom_prefix` | Optional prefix for the stand-in value, such as `sk-ant-`, when the agent checks key format |
+| `secret.env` | Variable, or list of variables, that hold the stand-in; with `env://`, the list includes that variable |
+| `credential.<id>` | One of several credentials on the route, each with the keys of `secret`; a route holds `secret` or `credential`, not both |
 
 The agent receives a stand-in, and the box supplies the real credential on requests. Do not
 also forward the credential in `env` or through an input. Give a credentialed route one

@@ -13,7 +13,7 @@ fn a_claude_subscription_puts_its_setup_token_on_every_request_to_anthropics_hos
         .option("claude.host", "anthropic")
         .generate()
         .expect("a configuration");
-    let file: toml::Value = toml::from_str(generated.box_toml()).expect("TOML");
+    let file = box_toml(&generated);
     let route = &file["egress"]["anthropic-subscription"];
     assert_eq!(
         strings(&route["destinations"]),

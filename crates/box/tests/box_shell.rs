@@ -1944,6 +1944,31 @@ fn an_alias_run_from_a_subfolder_runs_in_that_subfolder() {
     );
 }
 
+/// **An alias run from a subfolder exports `OLDPWD`, as `cd` does,** so a program the call runs
+/// sees the folder the call left as well as the one it started in.
+#[test]
+fn an_alias_run_from_a_subfolder_exports_its_folder() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let box_ = box_with_a_sub_folder(PERMISSIVE_POLICY, "alias-exports-folder");
+    let workspace = box_.workspace().display().to_string();
+    let sub = box_.workspace().join("sub").display().to_string();
+
+    let output = box_.bash("cd sub || exit 9\nzsh -c env");
+
+    let out = stdout(&output);
+    let lines: Vec<&str> = out.lines().collect();
+    assert!(
+        lines.contains(&format!("PWD={sub}").as_str()),
+        "the call must export the folder it starts in: {output:?}"
+    );
+    assert!(
+        lines.contains(&format!("OLDPWD={workspace}").as_str()),
+        "the call must export the folder it left: {output:?}"
+    );
+}
+
 /// **A folder the policy refuses fails the call, and the command runs nowhere.** The folder meets
 /// the same `fs:read` `change_dir` decision a typed `cd` gets.
 #[test]
@@ -2518,21 +2543,21 @@ fn the_project_is_readable_at_its_real_path_through_an_interpreter() {
 
 /// A policy permitting every program the Shell implements, and exactly one host binary.
 ///
-/// `hostname` rather than `git`: this suite must not depend on a developer tool being installed.
-/// `hostname` ships with macOS and every supported Linux, and the Shell does not implement it —
+/// `getconf` rather than `git`: this suite must not depend on a developer tool being installed.
+/// `getconf` ships with macOS and every supported Linux, and the Shell does not implement it —
 /// so it is a real host binary on every host this runs on.
 const ONE_BINARY_POLICY: &str = r#"
 permit(principal, action == Box::Action::"shell:exec", resource);
 permit(principal, action == Box::Action::"shell:spawn", resource)
-when { context.input.program == "hostname" };
+when { context.input.program == "getconf" };
 permit(principal, action == Box::Action::"fs:read", resource);
 "#;
 
-/// `hostname` as a declared tool with no filesystem of its own: it prints and reaches nothing.
+/// `getconf` as a declared tool with no filesystem of its own: it prints and reaches nothing.
 ///
 /// Declared under every policy below, so the pairs differ in one *rule* and nothing else: a tool
 /// the configuration names still runs only where `shell:spawn` permits it.
-const HOSTNAME_TOOL: &str = "[tool.hostname]\ncommand = [\"hostname\"]\n";
+const GETCONF_TOOL: &str = "[tool.getconf]\ncommand = [\"getconf\"]\n";
 
 /// `dd` as a declared tool holding the project read-write; `write` no longer implies `read`.
 const DD_TOOL: &str = "[tool.dd]\ncommand = [\"dd\"]\n[tool.dd.filesystem]\n\
@@ -2747,9 +2772,9 @@ fn a_permitted_host_binary_runs_and_its_output_returns() {
     if !fixture::namespace_launcher_is_usable() {
         return;
     }
-    let box_ = Request::with_config("spawn-permitted", ONE_BINARY_POLICY, HOSTNAME_TOOL).expect();
+    let box_ = Request::with_config("spawn-permitted", ONE_BINARY_POLICY, GETCONF_TOOL).expect();
 
-    let output = box_.bash(r#"zsh -lc "hostname""#);
+    let output = box_.bash(r#"zsh -lc "getconf ARG_MAX""#);
 
     assert!(
         !stdout(&output).trim().is_empty(),
@@ -2757,6 +2782,30 @@ fn a_permitted_host_binary_runs_and_its_output_returns() {
          {output:?}"
     );
     assert!(output.status.success(), "{output:?}");
+}
+
+/// A `[tool]` under a name the Shell implements is named at startup as unused for the bare name.
+#[test]
+fn startup_names_a_tool_the_shells_own_command_replaces() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let (_box, started) = Request::with_config(
+        "shell-command-tool",
+        ONE_BINARY_POLICY,
+        "[tool.stat]\ncommand = [\"stat\"]\n",
+    )
+    .attempt();
+
+    assert!(started.status.success(), "{}", stderr(&started));
+    assert!(
+        stderr(&started).contains(
+            "strands-box: note[B0208]: [tool.stat]: not used for a bare `stat`, because the \
+             Shell implements it; name the program by its path to run the tool\n"
+        ),
+        "startup says the Shell's `stat` answers the bare name: {}",
+        stderr(&started)
+    );
 }
 
 #[test]
@@ -2874,9 +2923,9 @@ fn a_host_binary_without_a_spawn_permit_is_denied() {
     if !fixture::namespace_launcher_is_usable() {
         return;
     }
-    let box_ = Request::with_config("spawn-denied", NO_BINARY_POLICY, HOSTNAME_TOOL).expect();
+    let box_ = Request::with_config("spawn-denied", NO_BINARY_POLICY, GETCONF_TOOL).expect();
 
-    let output = box_.bash(r#"zsh -lc "hostname && printf SPAWN_RAN""#);
+    let output = box_.bash(r#"zsh -lc "getconf ARG_MAX && printf SPAWN_RAN""#);
 
     assert!(
         !stdout(&output).contains("SPAWN_RAN"),
@@ -2900,7 +2949,7 @@ fn an_unconditional_run_permit_does_not_grant_a_host_binary() {
     if !fixture::namespace_launcher_is_usable() {
         return;
     }
-    let box_ = Request::with_config("spawn-not-run", NO_BINARY_POLICY, HOSTNAME_TOOL).expect();
+    let box_ = Request::with_config("spawn-not-run", NO_BINARY_POLICY, GETCONF_TOOL).expect();
 
     // The control: a program the Shell *does* implement is permitted by the same rule.
     let permitted = box_.bash(r#"zsh -lc "printf RUN_PERMITTED""#);
@@ -2911,7 +2960,7 @@ fn an_unconditional_run_permit_does_not_grant_a_host_binary() {
     );
 
     // The property: the same permit does not reach a host binary.
-    let refused = box_.bash(r#"zsh -lc "hostname""#);
+    let refused = box_.bash(r#"zsh -lc "getconf ARG_MAX""#);
     assert!(
         !refused.status.success(),
         "an unconditional shell:exec permit must not grant a host binary: {refused:?}"
@@ -2928,7 +2977,7 @@ fn a_program_that_exists_nowhere_is_not_found_rather_than_denied() {
     if !fixture::namespace_launcher_is_usable() {
         return;
     }
-    let box_ = Request::with_config("spawn-absent", ONE_BINARY_POLICY, HOSTNAME_TOOL).expect();
+    let box_ = Request::with_config("spawn-absent", ONE_BINARY_POLICY, GETCONF_TOOL).expect();
 
     let output = box_.bash(r#"zsh -lc "definitely-not-a-real-program-xyz""#);
 

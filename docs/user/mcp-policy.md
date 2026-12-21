@@ -127,6 +127,10 @@ server. It attempts to run ordinary `npx` inside the agent's sandbox. Add the de
 to the harness entry to select the MCP server. The same applies to every `stdio` server whose
 `command` has arguments.
 
+The Playwright entry shows how the settings match. To load a page, its browser also needs the box's
+proxy URL from the server: see
+[clients that ignore the proxy credentials](egress.md#clients-that-ignore-the-proxy-credentials).
+
 For an `http` server, use a URL whose hostname or IP address appears in that server's `destinations`
 in `box.toml`. An unmatched host does not select that server's MCP rules, even if it reaches the
 same application. The URL must also satisfy network and HTTP policy.

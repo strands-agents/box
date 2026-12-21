@@ -78,6 +78,18 @@ impl Host {
         assert!(output.status.success(), "{output:?}");
     }
 
+    /// The stderr of `box profile edit helper` with no terminal, which exits with status 1.
+    fn edit_refusal(&self) -> String {
+        let output = self
+            .command(&["profile", "edit", "helper"])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        stderr
+    }
+
     /// Run `args` in a pseudo-terminal, send each step's keys once the screen shows its text, and
     /// return the last screen.
     fn drive(&self, args: &[&str], steps: &[(&str, &str)], exit: i32) -> String {
@@ -252,13 +264,7 @@ fn edit_without_a_terminal_names_the_file_to_edit() {
         .unwrap()
         .modified()
         .unwrap();
-    let output = host
-        .command(&["profile", "edit", "helper"])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .unwrap();
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    let stderr = host.edit_refusal();
     assert!(
         stderr.contains("box profile edit needs a terminal"),
         "{stderr}"
@@ -281,13 +287,7 @@ fn edit_without_a_terminal_names_the_file_to_edit() {
 #[test]
 fn edit_refuses_a_missing_profile() {
     let host = Host::new(true);
-    let output = host
-        .command(&["profile", "edit", "helper"])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .unwrap();
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    let stderr = host.edit_refusal();
     assert!(stderr.contains("no profile named helper"), "{stderr}");
     assert!(!host.profile().exists());
 }
@@ -296,15 +296,11 @@ fn edit_refuses_a_missing_profile() {
 fn edit_refuses_a_profile_without_a_starter() {
     let host = Host::new(false);
     host.create();
-    let output = host
-        .command(&["profile", "edit", "helper"])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .unwrap();
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert_eq!(output.status.code(), Some(1), "{stderr}");
-    let words = stderr.split_whitespace().collect::<Vec<_>>().join(" ");
-    assert!(words.contains("guided setup is not available"), "{stderr}");
+    let stderr = host.edit_refusal();
+    assert!(
+        words(&stderr).contains("guided setup is not available"),
+        "{stderr}"
+    );
 }
 
 #[test]

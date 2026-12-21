@@ -691,6 +691,138 @@ fn an_advisory_route_injects_without_a_placeholder_but_stays_bound() {
     clear_var("E2E_ADVISORY_TOKEN");
 }
 
+/// An optional route attaches nothing to a request without its placeholder, refuses a foreign
+/// placeholder, and swaps its own placeholder like a strict route.
+#[test]
+fn an_optional_route_skips_an_absent_placeholder_and_refuses_a_foreign_one() {
+    set_var("E2E_OPTIONAL_TOKEN", "optional_real_secret");
+
+    let opened = Vault::open(
+        VaultConfig::new(Backend::local(), "tenant-a").route(
+            RouteSpec::opaque(
+                DestinationPattern::parse("api.optional.example").unwrap(),
+                Locator::parse_uri("env://E2E_OPTIONAL_TOKEN").unwrap(),
+                header("Bearer {}"),
+            )
+            .phantom_check(PhantomCheck::Optional),
+        ),
+    )
+    .unwrap();
+    let phantom = opened.phantoms()[0].token().to_string();
+    let store = opened.into_vault();
+    let request = |headers| {
+        bearer_request(
+            dest("api.optional.example", 443, "/"),
+            headers,
+            "https://api.optional.example/",
+        )
+    };
+
+    let empty: Vec<(String, String)> = Vec::new();
+    let skipped = store
+        .attach_for(request(&empty))
+        .expect("an absent placeholder is no failure on an optional route")
+        .expect("the optional route governs the destination");
+    assert!(
+        skipped.set_headers().next().is_none()
+            && skipped.strip_headers().next().is_none()
+            && skipped.set_query().next().is_none(),
+        "an optional route attaches nothing to a request without its placeholder"
+    );
+
+    let foreign = bearer_headers(
+        "strands_box_0000000000000000000000000000000000000000000000000000000000000000",
+    );
+    assert!(
+        store.attach_for(request(&foreign)).is_err(),
+        "an optional route refuses a placeholder that is not its own"
+    );
+
+    // A value at the credential's place that holds no placeholder slot is refused, not forwarded.
+    let unslotted: Vec<Vec<(String, String)>> =
+        [format!("token {phantom}"), "Basic dXNlcjpwYXNz".into()]
+            .into_iter()
+            .map(|value| vec![("Authorization".to_string(), value)])
+            .collect();
+    for headers in &unslotted {
+        assert!(
+            store.attach_for(request(headers)).is_err(),
+            "an optional route refuses {headers:?} at its place"
+        );
+    }
+
+    let own = bearer_headers(&phantom);
+    assert_eq!(
+        attached_authorization(&store, request(&own)),
+        "Bearer optional_real_secret"
+    );
+
+    clear_var("E2E_OPTIONAL_TOKEN");
+}
+
+/// An optional query route skips only a request that names its key under no spelling, because the
+/// gateway strips every spelling and the upstream may decode any of them.
+#[test]
+fn an_optional_query_route_refuses_its_key_under_any_spelling() {
+    set_var("E2E_OPTIONAL_QUERY_KEY", "optional_real_query_key");
+
+    let opened = Vault::open(
+        VaultConfig::new(Backend::local(), "tenant-a").route(
+            RouteSpec::opaque(
+                DestinationPattern::parse("api.optional-query.example").unwrap(),
+                Locator::parse_uri("env://E2E_OPTIONAL_QUERY_KEY").unwrap(),
+                InjectMode::query_param("api_key").unwrap(),
+            )
+            .phantom_check(PhantomCheck::Optional),
+        ),
+    )
+    .unwrap();
+    let phantom = opened.phantoms()[0].token().to_string();
+    let store = opened.into_vault();
+    let attach = |query: &str| {
+        store.attach_for(Outbound {
+            destination: dest("api.optional-query.example", 443, "/v1/data"),
+            method: "GET",
+            url: "https://api.optional-query.example/v1/data",
+            query,
+            headers: &[],
+            body: b"",
+        })
+    };
+
+    let skipped = attach("a=1")
+        .expect("a request without the key is no failure on an optional route")
+        .expect("the optional route governs the destination");
+    assert!(
+        skipped.set_query().next().is_none(),
+        "an optional route attaches nothing to a request without its key"
+    );
+
+    for query in [
+        "api_key=OWN",
+        "api%5Fkey=OWN",
+        "api%5fkey=OWN",
+        "%61pi_key=OWN",
+        "a=1&api%5Fkey",
+    ] {
+        assert!(
+            attach(query).is_err(),
+            "an optional route refuses {query:?}, a value at its key"
+        );
+    }
+
+    let attached = attach(&format!("api_key={phantom}"))
+        .expect("the route's own placeholder attaches")
+        .expect("the optional route governs the destination");
+    let set: Vec<(&str, &str)> = attached
+        .set_query()
+        .map(|(name, value)| (name, value.as_str()))
+        .collect();
+    assert_eq!(set, [("api_key", "optional_real_query_key")]);
+
+    clear_var("E2E_OPTIONAL_QUERY_KEY");
+}
+
 /// Two bindings matching one destination fail closed rather than the vault guessing which secret
 /// to attach to the host.
 #[test]
@@ -1168,18 +1300,72 @@ fn a_basic_auth_env_route_scans_the_user_name_after_the_base64_value() {
     assert_eq!(scrubbed, ["echo [REDACTED] end"; 4]);
 }
 
-/// Known limit, not a goal: each form is scanned over the previous pass's output, so a password
-/// that overlaps an echoed pair keeps the bytes before the pair.
+/// Known limit of the body scrub, not a goal: each form is scanned over the previous pass's output,
+/// so a password that overlaps an echoed pair keeps the bytes before the pair. A header value is
+/// masked against its original text, so it loses the whole stretch.
 #[test]
 fn a_basic_auth_env_route_keeps_part_of_a_password_that_overlaps_an_echoed_pair() {
     // The pair pass takes `u:abcu`, which breaks the match of the password `abcu` before it.
-    let scrubbed = scrubbed_echo(
+    let [streamed, streamed_header, whole, whole_header] = scrubbed_echo(
         "E2E_BASIC_ECHO_OVERLAP",
         "u:abcu",
         InjectMode::basic_auth(),
         "abcu:abcu",
     );
-    assert_eq!(scrubbed, ["echo abc[REDACTED] end"; 4]);
+    assert_eq!([streamed, whole], ["echo abc[REDACTED] end"; 2]);
+    assert_eq!([streamed_header, whole_header], ["echo [REDACTED] end"; 2]);
+}
+
+/// Known limit of the body scrub, not a goal: each form is scanned over the previous pass's output,
+/// so a password that matches text overlapping a marker an earlier pass wrote is replaced there. A
+/// header value is masked against its original text, so its marker stays whole.
+#[test]
+fn a_basic_auth_env_route_rewrites_a_marker_that_holds_the_password() {
+    // The pair pass writes `[REDACTED]`, and the password pass then replaces the `RED` inside it.
+    let [streamed, streamed_header, whole, whole_header] = scrubbed_echo(
+        "E2E_BASIC_ECHO_MARKER",
+        "fake-user:RED",
+        InjectMode::basic_auth(),
+        "fake-user:RED",
+    );
+    assert_eq!([streamed, whole], ["echo [[REDACTED]ACTED] end"; 2]);
+    assert_eq!([streamed_header, whole_header], ["echo [REDACTED] end"; 2]);
+
+    // The password pass also matches the marker's `]` together with the `x1` after it.
+    let [streamed, streamed_header, whole, whole_header] = scrubbed_echo(
+        "E2E_BASIC_ECHO_MARKER_EDGE",
+        "fake-user:]x1",
+        InjectMode::basic_auth(),
+        "fake-user:]x1x1",
+    );
+    assert_eq!([streamed, whole], ["echo [REDACTED[REDACTED] end"; 2]);
+    assert_eq!(
+        [streamed_header, whole_header],
+        ["echo [REDACTED]x1 end"; 2]
+    );
+}
+
+/// A box-owned `basic_auth` route redacts the password an upstream echoes without its user name.
+#[test]
+fn a_basic_auth_box_owned_route_redacts_an_echoed_password() {
+    set_var("E2E_BASIC_BOX_OWNED_ECHO", FAKE_PAIR);
+    let store = Vault::open(VaultConfig::new(Backend::local(), "tenant-a").route(
+        RouteSpec::box_owned(
+            DestinationPattern::parse("api.echo.example").unwrap(),
+            Locator::parse_uri("env://E2E_BASIC_BOX_OWNED_ECHO").unwrap(),
+            InjectMode::basic_auth(),
+        ),
+    ))
+    .expect("the box-owned route resolves")
+    .into_vault();
+    clear_var("E2E_BASIC_BOX_OWNED_ECHO");
+
+    let mut redactor = store
+        .response_redactor(dest("api.echo.example", 443, "/"))
+        .expect("a box-owned secret has a streaming scrubber");
+    let mut streamed = redactor.push(b"echo fake-pass-0123 end");
+    streamed.extend(redactor.finish());
+    assert_eq!(streamed, b"echo [REDACTED] end");
 }
 
 /// A placement other than `basic_auth` scans only the literal secret, even one shaped like a pair.
@@ -1728,6 +1914,120 @@ mod credsd_e2e {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// The session token, holding `/`, `+`, and `=` so its percent-encoding differs from its text.
+    const SIGNED_TOKEN: &str = "e2eSession/Token+Example=";
+    const SIGNED_KEY_ID: &str = "ASIASIGNEDE2E";
+    const SIGNED_SECRET: &str = "e2eSignedSecretKeyExample";
+
+    /// Sign one request over the fake daemon, which vends the `SIGNED_*` credentials, and return
+    /// the response scrubber that the signed attachment carries.
+    fn signed_redactor() -> credentials::ResponseRedactor {
+        let path = socket_path();
+        let mut response = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"result":{{"credential":"login","material":{{"type":"session_credentials","access_key_id":"{SIGNED_KEY_ID}","secret_access_key":"{SIGNED_SECRET}","session_token":"{SIGNED_TOKEN}"}},"expires_at":"2027-01-01T00:00:00Z","provenance":"minted_for_request"}}}}"#
+        )
+        .into_bytes();
+        response.push(b'\n');
+        let (_rx, handle) = fake_daemon(path.as_path(), response);
+
+        let (_, redactor) = credsd_vault(path.clone())
+            .attach_with_redactor(bedrock_request(&[]))
+            .expect("the signed resolve succeeds against the fake daemon")
+            .expect("the amazonaws.com destination is bound");
+
+        handle.join().expect("the daemon thread joins");
+        let _ = std::fs::remove_file(&path);
+        redactor.expect("a signed attachment carries a scrubber for its credentials")
+    }
+
+    /// Scan `body` as a response with `status`, in two chunks split mid-body.
+    fn scrub(redactor: credentials::ResponseRedactor, status: u16, body: &str) -> String {
+        let Some(mut redactor) = redactor.for_status(status) else {
+            return body.to_string();
+        };
+        let (first, second) = body.as_bytes().split_at(body.len() / 2);
+        let mut out = redactor.push(first);
+        out.extend(redactor.push(second));
+        out.extend(redactor.finish());
+        String::from_utf8(out).expect("the scrubbed body stays UTF-8")
+    }
+
+    /// The bytes of `value` as S3 writes them in `<CanonicalRequestBytes>`.
+    fn s3_hex(value: &str) -> String {
+        value
+            .bytes()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// A signed route's `SignatureDoesNotMatch` echo reaches the workload with the session token,
+    /// the key id, and the secret key redacted from the text, the hex bytes, and the query.
+    #[test]
+    fn a_signed_route_error_echo_is_redacted_in_every_form() {
+        let canonical = format!("x-amz-security-token:{SIGNED_TOKEN}\n");
+        let percent = SIGNED_TOKEN
+            .replace('/', "%2F")
+            .replace('+', "%2B")
+            .replace('=', "%3D");
+        let body = format!(
+            "<Error><Code>SignatureDoesNotMatch</Code><AWSAccessKeyId>{SIGNED_KEY_ID}</AWSAccessKeyId>\
+             <CanonicalRequest>{canonical}</CanonicalRequest>\
+             <CanonicalRequestBytes>{}</CanonicalRequestBytes>\
+             <Query>X-Amz-Security-Token={percent}</Query><Secret>{SIGNED_SECRET}</Secret></Error>",
+            s3_hex(&canonical),
+        );
+
+        let scrubbed = scrub(signed_redactor(), 403, &body);
+
+        for (form, leaked) in [
+            ("token text", SIGNED_TOKEN.to_string()),
+            ("token hex", s3_hex(SIGNED_TOKEN)),
+            ("token percent-encoded", percent.clone()),
+            ("key id", SIGNED_KEY_ID.to_string()),
+            ("secret key", SIGNED_SECRET.to_string()),
+        ] {
+            assert!(!scrubbed.contains(&leaked), "the {form} leaked: {scrubbed}");
+        }
+        assert!(scrubbed.contains("<Code>SignatureDoesNotMatch</Code>"));
+    }
+
+    /// A success response is scanned for the credentials' text only, so a streamed reply holds back
+    /// no more than the credentials' length.
+    #[test]
+    fn a_signed_route_success_response_is_scanned_for_the_text_only() {
+        let hex = s3_hex(SIGNED_TOKEN);
+        let body =
+            format!("{{\"echo\":\"{SIGNED_TOKEN}\",\"hex\":\"{hex}\",\"id\":\"{SIGNED_KEY_ID}\"}}");
+
+        let scrubbed = scrub(signed_redactor(), 200, &body);
+
+        assert!(
+            !scrubbed.contains(SIGNED_TOKEN),
+            "the token leaked: {scrubbed}"
+        );
+        assert!(
+            !scrubbed.contains(SIGNED_KEY_ID),
+            "the key id leaked: {scrubbed}"
+        );
+        assert!(
+            scrubbed.contains(&hex),
+            "a success response is not scanned for the hex form: {scrubbed}"
+        );
+    }
+
+    /// The signed credentials are redacted from a response header too.
+    #[test]
+    fn a_signed_route_response_header_is_redacted() {
+        let redactor = signed_redactor()
+            .for_status(200)
+            .expect("the text forms are scanned in a success response");
+        let echoed = redactor
+            .redact_header(&format!("token={SIGNED_TOKEN}; key={SIGNED_KEY_ID}"))
+            .expect("the header held the credentials");
+        assert_eq!(echoed, "token=[REDACTED]; key=[REDACTED]");
+    }
+
     /// A relative credsd socket is refused when the vault opens, naming the path.
     #[test]
     fn a_relative_credsd_socket_is_refused_at_open() {
@@ -1951,47 +2251,27 @@ mod credsd_e2e {
             .ok()
             .filter(|value| !value.trim().is_empty());
         // `CREDSD_SOCKET` alone may be set for the token test, so only this test's own credential
-        // makes it required.
-        let required = known_credential.is_some();
-        let socket = explicit_socket.unwrap_or_else(|| {
-            if cfg!(target_os = "macos") {
-                PathBuf::from("/var/run/credsd/credsd.sock")
-            } else {
-                PathBuf::from("/run/credsd/credsd.sock")
-            }
-        });
-        if !socket.exists() {
-            assert!(
-                !required,
-                "configured credsd socket is absent: {}",
-                socket.display()
-            );
-            eprintln!("skipping: no credsd daemon at {}", socket.display());
-            return;
-        }
+        // makes it run, and from here a daemon that does not answer is a failure.
         let Some(known_credential) = known_credential else {
-            assert!(
-                !required,
-                "set CREDSD_TEST_CREDENTIAL to a credential the fixture holds"
-            );
             eprintln!("skipping: CREDSD_TEST_CREDENTIAL is absent");
             return;
         };
-        credsd_preflight(Some(&socket), &[&known_credential], &[])
+        credsd_preflight(explicit_socket.as_deref(), &[&known_credential], &[])
             .expect("the fixture must answer health and authorize the caller's known credential");
         let credential = format!("strands-e2e-nonexistent-{}", std::process::id());
         assert_ne!(credential, known_credential);
-        let vault = Vault::open(
-            VaultConfig::new(credentials::Backend::local(), "tenant-e2e")
-                .credsd_socket(socket)
-                .route(RouteSpec::signed_aws(
-                    DestinationPattern::parse("*.amazonaws.com").unwrap(),
-                    Locator::parse_uri(&format!("credsd://{credential}")).unwrap(),
-                ))
-                .require_every_route(),
-        )
-        .expect("a credsd signed route registers at open without touching the daemon")
-        .into_vault();
+        let mut config = VaultConfig::new(credentials::Backend::local(), "tenant-e2e")
+            .route(RouteSpec::signed_aws(
+                DestinationPattern::parse("*.amazonaws.com").unwrap(),
+                Locator::parse_uri(&format!("credsd://{credential}")).unwrap(),
+            ))
+            .require_every_route();
+        if let Some(socket) = explicit_socket {
+            config = config.credsd_socket(socket);
+        }
+        let vault = Vault::open(config)
+            .expect("a credsd signed route registers at open without touching the daemon")
+            .into_vault();
         let error = vault
             .attach_for(bedrock_request(&[]))
             .expect_err("a credential the daemon does not hold must fail");

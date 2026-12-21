@@ -65,7 +65,9 @@ when { context.input.host == "api.github.com" };
 | `destinations` | string array | required | The destinations the credential goes to. See [Destinations](#destinations). |
 | `secret.ref` | string | required, unless the entry declares a backend | Where the credential comes from: `env://NAME`, `aws://PROFILE`, a bare `aws://` for the default credential chain, `credsd://NAME` for a credential in the credentials daemon, or a reference in a declared scheme. See [Credential sources](#credential-sources). |
 | `secret.type` | string | `aws`, with a warning | For `credsd://` only: the kind of credential that credsd serves under that name. `aws` signs each request with SigV4. `token` attaches an access token, as an `env://` route attaches its variable. Other schemes refuse the key, because the scheme sets the type. A later release requires the key. |
-| `secret.env` | string | `NAME` for `env://NAME` | The variable that holds the placeholder in the workload. Required for a reference in a declared scheme. For `env://NAME` it is optional and must equal `NAME`. Optional for a credsd token. Refused for `aws://` and a credsd AWS route. |
+| `secret.env` | string or string array | `NAME` for `env://NAME` | The variable that holds the placeholder in the workload, or a list of variables that each hold the same placeholder. Required for a reference in a declared scheme. For `env://NAME` it is optional: one name must equal `NAME`, and a list must include `NAME`. Box reads only `NAME` from its own environment. Optional for a credsd token. Refused for `aws://` and a credsd AWS route. |
+| `secret.required` | boolean | `true` | For `env://`, a declared scheme, and a credsd token: whether a request to the destinations must carry the placeholder. `true` refuses a request without it. `false` sends that request on without this credential. A request that carries another value where the placeholder goes is refused either way. Refused beside `inject = "always"`. |
+| `credential.<id>` | table | none | One credential of a route that attaches several. Each takes the keys of `secret`. See [Several credentials on one route](#several-credentials-on-one-route). |
 | `backends` | table array | none | A destination to re-route this entry's requests to. At most one. See [Backends](#backends). |
 | `secret.placement` | string | `header` | For `env://`, a declared scheme, and a credsd token: where the credential goes. `header`, `basic_auth`, or `query_param`. |
 | `secret.header` | string | `Authorization` | For `env://`, a declared scheme, and a credsd token, with `placement = "header"`: the header name. |
@@ -91,6 +93,78 @@ not, use `header` placement only if the API accepts the key in a header of its o
 replaces a short or common password wherever it appears in a response. On any other `basic_auth`
 route whose server accepts any password, use a long one that does not occur in ordinary responses.
 
+## Several credentials on one route
+
+An API that takes two keys on one request gets one route with a `credential` table. Each entry is
+one credential, under an id of your own, and takes the keys of `secret`:
+
+```toml
+[egress.datadog]
+destinations = ["api.datadoghq.com"]
+
+[egress.datadog.credential.api_key]
+ref    = "env://DD_API_KEY"
+header = "DD-API-KEY"
+
+[egress.datadog.credential.app_key]
+ref      = "env://DD_APP_KEY"
+header   = "DD-APPLICATION-KEY"
+required = false
+```
+
+The agent gets a placeholder in `DD_API_KEY` and another in `DD_APP_KEY`. The gateway replaces each
+placeholder with its own key on each request to `api.datadoghq.com`. A call that needs only the API
+key, such as submitting metrics, sends no `DD-APPLICATION-KEY` and goes out with `DD-API-KEY` alone,
+because `app_key` sets `required = false`. Without it, the gateway refuses that call.
+
+`secret` is the short form of one credential, and an entry uses `secret` or `credential.<id>`,
+never both. Every Box release reads `secret`, and the `box` CLI keeps writing it for a route with
+one credential. A `box.toml` that holds a `credential` table, a `secret.env` list, or `required` stores its
+record at a version that an older Box refuses, and the older Box says so before the agent starts.
+
+The credentials of one route follow five rules, and the load refuses a route that breaks one:
+
+- Each credential names a secret of its own: two credentials can't share a `ref`.
+- Each credential attaches at a place of its own: two credentials can't share a header or a query
+  parameter.
+- At most one credential signs, with `aws://` or a credsd AWS credential. It signs last, over the
+  headers the others attach, so no other credential attaches at `Authorization` or an `x-amz-`
+  header, which the signature writes.
+- Each variable holds the placeholder of one credential.
+- A route with a backend takes no `credential` table.
+
+An id holds letters, digits, `_`, and `-`. A refusal of one of these rules, or of a credential's
+`env`, `inject`, or `required`, names the credential's key, such as `credential.app_key`.
+
+### One placeholder in several variables
+
+A program that reads its key from a variable of its own gets the same placeholder in a list:
+
+```toml
+[egress.github]
+destinations = ["api.github.com"]
+secret.ref   = "env://GITHUB_TOKEN"
+secret.env   = ["GITHUB_TOKEN", "GH_TOKEN"]
+```
+
+Box reads `GITHUB_TOKEN` from its own environment, and the workload gets one placeholder in both
+`GITHUB_TOKEN` and `GH_TOKEN`. You don't set `GH_TOKEN`.
+
+### A credential that some requests skip
+
+A credential with `required = false` goes only on a request that carries its placeholder:
+
+```toml
+[egress.api.credential.user]
+ref      = "env://USER_TOKEN"
+required = false
+```
+
+A request without the placeholder goes on without this credential, and policy still decides it. A
+request that carries another value where the placeholder goes is refused, as it is with `required =
+true`. For a query parameter, a key with no value counts as a value there, and so does each spelling
+of the key that the gateway strips, such as `api%5Fkey` for `api_key`.
+
 ## Destinations
 
 Each entry in `destinations` is a host, with an optional port and path.
@@ -113,6 +187,25 @@ resolver reads it as an IPv4 address: write an IP address as four decimal number
 `api.example.com`, as the gateway compares it. A path is matched case-sensitively, against the path in the
 gateway's canonical form. Two routes, or two entries in one route, can't match the same
 destination, and an http MCP server's host can't appear in a route.
+
+A wildcard on a route that signs AWS requests, `aws://` or a `credsd://` credential that signs,
+signs for every AWS host under it. Each of those hosts receives the signing headers, session token
+included. Anyone can create an API Gateway host, such as
+`abc123.execute-api.us-west-2.amazonaws.com`, and send what it receives to a server outside AWS.
+Anyone can also run an EC2 instance named `ec2-<ip>.compute-1.amazonaws.com`. So the gateway signs
+for either kind of host only when the route names it, and refuses the request otherwise. A route
+can't hold a wildcard and a host under it, since both would match one destination. To sign for such
+a host, replace the wildcard with the exact hosts to sign for, including that one. Name each host a signed route signs for, such as
+`bedrock-runtime.us-west-2.amazonaws.com`. A wildcard signed route prints a warning when the box
+starts:
+
+```
+strands-box: warning[B0602]: *.amazonaws.com signs AWS requests for every host under it. Box refuses to sign for an API Gateway or EC2 host it does not name, but each other AWS host under it receives the signing headers, session token included. Name each host to sign for, and let policy name the hosts the workload may reach.
+```
+
+A route decides which requests carry a credential, not which hosts the workload reaches. Policy
+decides that. A policy that permits every host under `amazonaws.com` lets the workload send data to
+a host someone else created, with or without a credential.
 
 The canonical form keeps repeated slashes, and a path prefix matches by whole segment. So
 `api.example.com/v1` covers `/v1//chat`, and `api.example.com/v1/chat` doesn't cover `/v1//chat`.
@@ -254,8 +347,17 @@ An `aws://` route, or a `credsd://` route that signs, takes no placement, `heade
 `phantom_prefix`. The gateway signs each request to the destinations. The service and region come
 from the host, which ends in `.amazonaws.com` or `.api.aws`: `<service>.<region>.amazonaws.com`, a
 global `<service>.amazonaws.com` (signed for `us-east-1`), or an API Gateway
-`<id>.execute-api.<region>.amazonaws.com`. Any other shape, such as a PrivateLink (`vpce`) host or an
+`<id>.execute-api.<region>.amazonaws.com` that the route names exactly, as
+[Destinations](#destinations) explains. Any other shape, such as a PrivateLink (`vpce`) host or an
 AgentCore gateway host, can't be signed, and the gateway refuses the request.
+
+The gateway replaces the credentials it signed a request with, wherever they appear in the response,
+with `[REDACTED]`. That covers the session token, the access key ID, and the secret access key, in
+the headers and the body. In an error response, status 400 or above, it also replaces their
+percent-encoded forms and the space-separated hex bytes that S3 writes in a
+`SignatureDoesNotMatch` error. A streamed response from a signed route waits for a tail as long as
+those credentials, about 1 KB for a session credential, before each chunk reaches the workload. This
+applies to a [backend](#backends) signed with `aws://` too.
 
 Both forms resolve through the AWS SDK, so they share one capability. A bare `aws://` resolves the
 default credential provider chain, in order: the `AWS_*` environment variables, the profile files
@@ -310,7 +412,12 @@ A `credsd://` route connects to the socket that `CREDSD_SOCKET` names in the env
 | Platform | Socket |
 | --- | --- |
 | macOS | `~/Library/Application Support/credsd/credsd.sock` when a socket exists there, which a user-scoped credsd install sets up. Otherwise `/var/run/credsd/credsd.sock`. |
-| Linux | `/run/credsd/credsd.sock` |
+| Linux | `$XDG_DATA_HOME/credsd/credsd.sock` when a socket exists there, which `credsd serve` sets up when you run it as your own user. Without `XDG_DATA_HOME`, or when it is empty or relative, that path is `~/.local/share/credsd/credsd.sock`. Otherwise `/run/credsd/credsd.sock`. |
+
+Keep the folder that holds the per-user socket out of every `write` list, because a workload that
+can write there can leave its own socket, and a later run would ask that socket for its credentials.
+On Linux, `XDG_DATA_HOME` moves that folder, so don't set it to a path inside the project or another
+folder the box can write.
 
 ## A service on your machine
 
@@ -404,6 +511,53 @@ scheme, a port, a path, a `*` wildcard, or an IP address when the configuration 
 The match ignores case and a trailing dot, and names one host: listing `static.rust-lang.org` does
 not upgrade `rust-lang.org`.
 
+## Clients that ignore the proxy credentials
+
+The gateway serves only a request that presents the run's token, and answers any other with
+[an HTTP 407](#errors-and-exit-codes). The common clients send the token from the proxy variables.
+Chromium and the JDK's own HTTP clients don't.
+
+Chromium reads the proxy variables on Linux and ignores the user and the password in them. So it
+gets the 407 for each request and can't load a page, and the decision log shows nothing for it. A
+browser that Playwright drives reports `ERR_INVALID_AUTH_CREDENTIALS`. On macOS, Chromium reads no
+proxy variable (measured with the headless shell of Chrome for Testing 151). It reaches no site from
+a box, and the remedy is the same. Chromium's own `--proxy-server` option does not take a user and a
+password either. Give the proxy URL to a program that answers the 407 for the browser. The
+Playwright MCP server (measured with version 0.0.86) does that when its
+`PLAYWRIGHT_MCP_PROXY_SERVER` variable holds the URL. The URL is new on each run, so the server's
+`env` table can't hold it. Make the server's `command` a script of your own. The script copies the
+URL from the server's own `HTTPS_PROXY`, and then starts the server with its arguments:
+
+```sh
+#!/bin/bash
+export PLAYWRIGHT_MCP_PROXY_SERVER="$HTTPS_PROXY"
+exec npx -y @playwright/mcp --headless --ignore-https-errors
+```
+
+```toml
+[mcp.playwright]
+type = "stdio"
+command = ["/opt/mcp/bin/playwright-mcp.sh"]
+```
+
+With or without the token, Chromium doesn't trust the certificate that Box makes for each run. So
+without `--ignore-https-errors`, a page fails with `ERR_CERT_AUTHORITY_INVALID`. On Linux, the
+server's [filesystem lists](mcp.md#filesystem) must also cover the script's interpreter, for
+example in `read_file`. Box refuses the server's start and names the file to add when no list
+covers it: see [script commands on Linux](config.md#script-commands-on-linux). On macOS, Box grants
+the interpreter itself. On both platforms, the lists must cover the programs that the script
+starts. In the harness's MCP settings, the server's command is then `playwright-mcp.sh`, with no
+arguments. [Connect the harness](mcp-policy.md#step-2-connect-the-harness) shows where. The server
+also takes the URL as its `--proxy-server` argument. The token is then in the arguments of the
+server's process, and another local user can read the arguments of a process.
+
+The JDK's own HTTP clients, `HttpURLConnection` and `java.net.http.HttpClient`, do not read the
+proxy variables. When you point a Java program at the port with the JDK's proxy properties, the
+program must present the credentials through an `Authenticator`. The JVM also needs
+`-Djdk.http.auth.tunneling.disabledSchemes=`, because the JDK does not answer a Basic challenge for
+a tunnel by default (measured with JDK 8 to 25). A Java library that reads the proxy variables
+itself was not measured.
+
 ## Errors and exit codes
 
 `box run` exits with an error before the agent starts when a route breaks a rule on this page.
@@ -435,6 +589,17 @@ not upgrade `rust-lang.org`.
 | An expiring credsd token fails to load or refresh | The refusal gives the same reason and remedy as a failure at startup, such as the `creds login` or `creds revalidate` command to run. For re-authentication, the box warns on stderr once, and again only after a read succeeds and later fails for that reason. Each replacement must include a future RFC 3339 `expires_at`. Box reads again within 10 seconds after the source recovers. |
 | A `credsd://` route has no `secret.type`, at startup (a warning) | Set `secret.type = "aws"`, or `"token"` for a token. A later release requires the key. |
 | `secret.env` on an `env://NAME` route is not `NAME`, or an `aws://` route sets `secret.env` | Remove `secret.env`. |
+| `secret.env` is a list on an `env://NAME` route and does not include `NAME` | Add `NAME` to the list. Box reads the key from `NAME`. |
+| `env` is an empty list, or names one variable twice | Name each variable once. |
+| An entry sets both `secret` and a `credential` table | Keep one. `secret` is the short form of one credential. |
+| A `credential` id is empty, or holds a character other than a letter, a digit, `_`, or `-` | Rename the credential. |
+| Two credentials of one route name one `ref` | Give each credential a secret of its own, or keep one credential. |
+| Two credentials of one route attach at one header or query parameter | Give each credential a place of its own. |
+| Two credentials of one route hold a placeholder in one variable | Give each credential a variable of its own. |
+| Two credentials of one route sign the request, or one attaches at `Authorization` or an `x-amz-` header beside a signing credential | Keep one signing credential, and attach the others at headers the signature doesn't write. |
+| An entry has a backend and a `credential` table, a `secret.env` list, or `required` | Keep the single `env://` `secret` that a backend takes. |
+| `required` is set on a signed (`aws://`/`credsd://` AWS) route, or beside `inject = "always"` | Remove `required`. It applies only to a credential that mints a placeholder. |
+| An older Box reads a box directory that a newer one configured with a `credential` table, a `secret.env` list, or `required` | Run the newer Box, or configure the box again without those keys. |
 | Two entries hold a placeholder in one variable and name different secrets | Give one of them another variable. One placeholder variable holds one secret. |
 | An entry holds a placeholder in `AWS_ACCESS_KEY_ID` or `AWS_SECRET_ACCESS_KEY` beside a signed (`aws://`/`credsd://`) route | Give the entry another variable. A signed route fills those two variables with its own placeholders. |
 | `env://NAME` names a variable that a `pass-secret-env` list of a `[secret-source.<scheme>]` table names | Use another variable. No `env://` reference can read the credential of a declared source's vault. |
@@ -458,16 +623,40 @@ A request the gateway refuses while the box runs gets an HTTP 403 with the heade
 | Body | Cause |
 |---|---|
 | The policy decision, naming the rule | `net:connect` or `http:request` refused the request. |
-| `blocked by egress control` | A request to a route's destinations lacks the placeholder, carries a different value, or can't be signed. A bare `aws://` chain that resolved at startup but later stops (a rotated-away credential, a `credential_process` that begins to fail) can't be signed and refuses here; one that is already broken at startup stops `box run` instead. |
+| `blocked by egress control` | A request to a route's destinations lacks the placeholder, carries a different value, or can't be signed. That includes an API Gateway or EC2 host that a signed route matches only by a wildcard. A bare `aws://` chain that resolved at startup but later stops (a rotated-away credential, a `credential_process` that begins to fail) can't be signed and refuses here; one that is already broken at startup stops `box run` instead. |
 | `credential not permitted on a plaintext request` | A plain `http://` request went to a route's destination, including one the gateway [upgrades to HTTPS](#upgrade-plain-http-to-https). |
 | `... the gateway's own listener ...` | The request named the gateway's own port. |
 | `request authority rejected` | The request inside a `CONNECT` named a different host. |
 | `response blocked by egress control` | The server sent a compressed response to a credentialed request. |
 
 A request inside a `CONNECT` that the gateway can't read gets an HTTP 400 with the same header. The
-body says why, such as `intercept error: request body length exceeds limit 16777216` for a body
-over the request limit, or `intercept error: malformed Connection header`. Nothing reaches the
-server.
+body says why, such as `intercept error: malformed Connection header`. Nothing reaches the server.
+
+A request body over 16 MiB (16777216 bytes) reaches the server only when it declares its
+`Content-Length`, and only to a destination that has no credential route, is not an MCP server,
+and is not re-routed to a backend. The gateway forwards such a body as the workload sends it, and
+`http:request` judges the declared length as `body_bytes`. Any other body over the limit reaches no
+server, and gets a 400 unless an earlier refusal applies: a plain `http://` request to a
+credential route gets the 403 `credential not permitted on a plaintext request` first. A body with a
+`Content-Length` to one of those destinations reads, for example,
+`request body length 20000000 exceeds limit 16777216 for a destination with a credential, which may
+sign the body`. A chunked body over the limit reads
+`intercept error: request body length exceeds limit 16777216` inside a `CONNECT`, and gets a 400 with
+no body on a plain `http://` request.
+
+A request with no proxy credentials, or with other credentials, gets an HTTP 407 with the header
+`Proxy-Authenticate: Basic realm="strands-box"`. Nothing reaches the server. The decision log
+records one denial for a request with other credentials, and nothing for a request with none. Each
+`box run` puts a new token in the proxy variables, as the password of
+`http://box:<token>@127.0.0.1:<port>`. The common clients that read `HTTPS_PROXY` send it. A client
+that opens its own connection to the port must send the header
+`Proxy-Authorization: Basic <credentials>`, where `<credentials>` is the base64 form of
+`box:<token>`. A client that sends a large request body with no credentials can get a connection
+error in place of the 407, because the gateway answers before it reads the body. See
+[how traffic reaches the gateway](../design/egress.md#how-traffic-reaches-the-gateway) for what the
+token separates.
+[Clients that ignore the proxy credentials](#clients-that-ignore-the-proxy-credentials) covers
+Chromium and the JDK's HTTP clients.
 
 A request the gateway doesn't refuse but can't complete gets an HTTP 502 with the header
 `x-strands-box-egress: failed`. The body says why, for example:
@@ -476,7 +665,7 @@ A request the gateway doesn't refuse but can't complete gets an HTTP 502 with th
 |---|---|
 | `io error: upstream TLS handshake: <reason>` | The server's certificate chains to no root the gateway trusts, or the TLS handshake failed. See [networks that re-sign TLS](#networks-that-re-sign-tls). |
 | `io error: upstream exchange: <reason>` | The server closed the connection before it replied. |
-| `io error: upstream deadline passed` | The server didn't reply within the upstream deadline. |
+| `io error: upstream deadline passed` | The request wasn't sent, or the server didn't reply, within the upstream deadline. A large upload shares the deadline with the reply. |
 | `effect interceptor unavailable` | The box's policy check failed. |
 
 Except for `effect interceptor unavailable`, policy permitted the request, so it may have reached
@@ -506,9 +695,10 @@ message. The handshake can be refused:
 The gateway ends both connections, with no Close frame, when no byte moves for 300 seconds.
 
 Responses arrive progressively, including on credentialed routes. Credential redaction retains a
-short tail until more bytes arrive or the response completes cleanly. Requests and HTTP MCP
-`tools/list` responses retain the default 16 MiB cap. The gateway's 300-second upstream deadline
-covers complete response receipt; expiry or a later transfer error closes an unfinished response.
+short tail until more bytes arrive or the response completes cleanly. HTTP MCP `tools/list`
+responses, and request bodies that cannot stream, retain the default 16 MiB cap. The gateway's
+300-second upstream deadline covers sending the request, including a streamed body, and complete
+response receipt; expiry or a later transfer error closes an unfinished response.
 
 While the workload runs, Ctrl-C sends it an interrupt. After the workload stops,
 `strands-box run` restores the terminal before waiting for cleanup. While Box waits for

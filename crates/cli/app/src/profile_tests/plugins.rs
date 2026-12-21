@@ -1,4 +1,4 @@
-//! Plugins compiled into `box.toml`: the secret source, its program, and the feature switch.
+//! Plugins compiled into `box.toml`: the secret source and its program.
 
 use super::*;
 use crate::fixtures::binary;
@@ -38,7 +38,7 @@ impl Sources for Host {
     }
 
     fn program(&mut self, name: &str) -> Option<PathBuf> {
-        Some(self.bin.join(name)).filter(|candidate| candidate.is_file())
+        self.search(name)
     }
 
     fn search(&self, name: &str) -> Option<PathBuf> {
@@ -128,7 +128,12 @@ secret.header = "x-api-key"
 
 /// Write the plugin `@box/<name>` beside the scene's packs.
 fn plugin(scene: &Scene, name: &str, text: &str) {
-    let folder = scene.root.join("plugins").join(name);
+    write_plugin(&scene.root.join("plugins"), name, text);
+}
+
+/// Write `text` as the `plugin.toml` of the plugin `name` in the plugins folder `plugins`.
+fn write_plugin(plugins: &Path, name: &str, text: &str) {
+    let folder = plugins.join(name);
     std::fs::create_dir_all(&folder).expect("a plugin folder");
     std::fs::write(folder.join("plugin.toml"), text).expect("a plugin");
 }
@@ -198,16 +203,12 @@ fn a_plugin_writes_its_secret_source_into_box_toml_with_its_program() {
         pass-env = ["AWS_PROFILE", "AWS_REGION"]
         pass-secret-env = ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"]
         deny = ["~/.aws"]
-
-        [experimental-features]
-        secret-sources = true
         "#,
         bin = host.bin.display(),
     ))
     .expect("TOML");
     for at in [
         &["secret-source"][..],
-        &["experimental-features", "secret-sources"],
         &["egress", "github", "secret"],
         &["telemetry", "otlp", "secret"],
     ] {
@@ -238,14 +239,7 @@ fn a_plugin_writes_its_secret_source_into_box_toml_with_its_program() {
         file.as_table().expect("a table").keys().cloned().collect()
     };
     for key in keys(&written).iter().chain(&keys(&plain)) {
-        if [
-            "secret-source",
-            "experimental-features",
-            "egress",
-            "telemetry",
-        ]
-        .contains(&key.as_str())
-        {
+        if ["secret-source", "egress", "telemetry"].contains(&key.as_str()) {
             continue;
         }
         assert_eq!(
@@ -254,18 +248,14 @@ fn a_plugin_writes_its_secret_source_into_box_toml_with_its_program() {
             "`{key}`: a plugin adds nothing to it"
         );
     }
-    let mut features = written["experimental-features"]
-        .as_table()
-        .cloned()
-        .expect("the features");
-    features.remove("secret-sources");
     assert_eq!(
-        Some(features).filter(|features| !features.is_empty()),
-        plain
-            .get("experimental-features")
-            .and_then(toml::Value::as_table)
-            .cloned(),
-        "a plugin adds only `secret-sources` to the features"
+        written.get("experimental-features"),
+        plain.get("experimental-features"),
+        "a plugin adds no experimental feature"
+    );
+    assert!(
+        !written.to_string().contains("secret-sources"),
+        "the compiled box.toml names no `secret-sources` switch"
     );
     let routed = BOTH
         .replace(
@@ -500,7 +490,7 @@ fn an_input_in_a_later_argument_of_a_source_needs_a_bound() {
 }
 
 #[test]
-fn a_profiles_own_secret_source_turns_the_feature_on() {
+fn a_profiles_own_secret_source_reaches_box_toml_with_no_feature_switch() {
     let scene = Scene::new();
     let compiled = scene
         .compile(
@@ -513,19 +503,19 @@ fn a_profiles_own_secret_source_turns_the_feature_on() {
         .expect("a compile");
     let file = table(&compiled);
     assert_eq!(
-        (&file["secret-source"], &file["experimental-features"]),
+        (&file["secret-source"], file.get("experimental-features")),
         (
             &toml::from_str::<toml::Value>(
                 "[vault]\ncommand = [\"/usr/local/bin/vault\", \"kv\", \"get\", \"{ref}\"]"
             )
             .expect("TOML"),
-            &toml::from_str::<toml::Value>("secret-sources = true").expect("TOML"),
+            None,
         )
     );
 }
 
 #[test]
-fn a_secret_env_turns_the_feature_on_without_a_secret_source() {
+fn a_secret_env_writes_no_feature_switch_and_no_secret_source() {
     let scene = Scene::new();
     let switch = |extra: &str| {
         let compiled = scene
@@ -537,7 +527,6 @@ fn a_secret_env_turns_the_feature_on_without_a_secret_source() {
             file.get("secret-source").is_some(),
         )
     };
-    let on = Some(toml::from_str::<toml::Value>("secret-sources = true").expect("TOML"));
     assert_eq!(
         [
             switch(
@@ -553,8 +542,71 @@ fn a_secret_env_turns_the_feature_on_without_a_secret_source() {
                  secret.ref = \"env://MODEL_KEY\""
             ),
         ],
-        [(on.clone(), false), (on, false), (None, false)]
+        [(None, false), (None, false), (None, false)]
     );
+}
+
+/// **Box Core loads the compiled `box.toml` of each profile with a secret source or a
+/// `secret.env` key**, which holds no feature switch.
+#[test]
+fn the_pinned_box_core_accepts_a_secret_source_and_a_secret_env_with_no_feature_switch() {
+    let (scene, mut host) = plugins_scene();
+    let (_, plugins) = scene
+        .compile_using(&profile(BOTH), &mut host, "/usr/bin:/bin")
+        .expect("a compile with both plugins");
+    let own_source = scene
+        .compile(
+            &profile(&format!(
+                "{MINIMAL}\n[secret-source.vault]\nprotocol = \"box.secret-source.v1\"\n\
+                 command = [\"/usr/local/bin/vault\", \"kv\", \"get\", \"{{ref}}\"]\n\
+                 [egress.model]\ndestinations = [\"model.example.com\"]\n\
+                 secret.ref = \"vault://team/model\"\nsecret.env = \"MODEL_KEY\"\n"
+            )),
+            None,
+        )
+        .expect("a compile with a source of the profile");
+    let route = scene
+        .compile(
+            &profile(&format!(
+                "{MINIMAL}\n[egress.model]\ndestinations = [\"model.example.com\"]\n\
+                 secret.ref = \"env://MODEL_KEY\"\nsecret.env = \"MODEL_KEY\"\n"
+            )),
+            None,
+        )
+        .expect("a compile with a route `secret.env`");
+    let server = scene
+        .compile(
+            &profile(&format!(
+                "{MINIMAL}\n[mcp.docs]\ntype = \"http\"\ndestinations = [\"docs.example.com\"]\n\
+                 secret.ref = \"env://DOCS_KEY\"\nsecret.env = \"DOCS_KEY\"\n"
+            )),
+            None,
+        )
+        .expect("a compile with an MCP `secret.env`");
+    for (case, compiled) in [
+        ("both plugins", plugins),
+        ("a source of the profile", own_source),
+        ("a route `secret.env`", route),
+        ("an MCP `secret.env`", server),
+    ] {
+        assert!(
+            !compiled.box_toml.contains("experimental-features"),
+            "{case}: box.toml holds no feature switch:\n{}",
+            compiled.box_toml
+        );
+        let instance = scene.instance();
+        std::fs::create_dir_all(&instance.directory).expect("the run directory");
+        let config = instance.directory.join("box.toml");
+        std::fs::write(&config, &compiled.box_toml).expect("box.toml");
+        std::fs::write(instance.directory.join("policy.dw"), &compiled.policy).expect("policy.dw");
+        let checked = strands_box::check_policy(config)
+            .unwrap_or_else(|error| panic!("{case}: Box Core refuses the file: {error}"));
+        assert!(
+            checked.errors().is_empty(),
+            "{case}: {:?}",
+            checked.errors()
+        );
+    }
 }
 
 #[test]
@@ -2438,9 +2490,7 @@ impl PathProfiles {
                 ),
             ),
         ] {
-            let folder = home.join(".strands/box/plugins").join(name);
-            std::fs::create_dir_all(&folder).expect("a plugin folder");
-            std::fs::write(folder.join("plugin.toml"), text).expect("a plugin");
+            write_plugin(&home.join(".strands/box/plugins"), name, &text);
         }
         Self {
             _root: root,
@@ -2644,19 +2694,17 @@ const READS_PROFILE: [(&str, &str, &str, &str, &str); 4] = [
 
 /// Write the plugin `name` of `READS_PROFILE` into `~/.strands/box/plugins/`, with the scheme `name`.
 fn reads_profile(homes: &PathProfiles, name: &str, input: &str, argument: &str) {
-    let folder = homes.home.join(".strands/box/plugins").join(name);
-    std::fs::create_dir_all(&folder).expect("a plugin folder");
-    std::fs::write(
-        folder.join("plugin.toml"),
-        format!(
+    write_plugin(
+        &homes.home.join(".strands/box/plugins"),
+        name,
+        &format!(
             "[plugin]\nname = {name:?}\nversion = 1\nkind = \"secret-source\"\n\
              scheme = \"{name}\"\n\n\
              [inputs.p.path]\ntype = \"program\"\n{input}\n\n\
              [run]\n\
              command = [\"${{{{ inputs.p.path }}}}\"{argument}, \"read\", \"{{ref}}\"]\n"
         ),
-    )
-    .expect("a plugin");
+    );
 }
 
 /// **A profile file that runs by its path lists no plugin that reads `${{ profile }}`**: in that

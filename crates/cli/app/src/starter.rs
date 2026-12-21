@@ -22,11 +22,16 @@ pub(crate) fn short_name(pack: &str) -> &str {
     pack.rsplit('/').next().unwrap_or(pack)
 }
 
+/// The `resources/` directory that holds the packs of `lookup`.
+pub(crate) fn resources_root(lookup: &Lookup) -> Option<&Path> {
+    lookup.vendored.as_deref().and_then(Path::parent)
+}
+
 /// The folder of the starter `name`: `@box/<name>` in the `starters/` folder beside the packs that
 /// `box` ships, and `<name>` in `~/.strands/box/starters/`.
 fn starter_folder(lookup: &Lookup, name: &str) -> Option<PathBuf> {
     let (root, short) = match (name.strip_prefix(VENDORED), lookup.in_collection(name)) {
-        (Some(short), _) => (lookup.vendored.as_deref()?.parent()?.join(STARTERS), short),
+        (Some(short), _) => (resources_root(lookup)?.join(STARTERS), short),
         (None, Some(found)) => {
             let (collection, short) = found.ok()?;
             (collection.join(STARTERS), short)
@@ -123,7 +128,7 @@ pub(crate) struct Menu {
 impl Menu {
     /// The built-in list beside the packs, changed by `~/.strands/box/config.toml`.
     pub(crate) fn load(lookup: &Lookup) -> Result<Self, Error> {
-        let built_in = match lookup.vendored.as_deref().and_then(Path::parent) {
+        let mut built_in = match resources_root(lookup) {
             Some(root) => {
                 let path = root.join(CONFIG_FILE);
                 let lists = read_lists(&path, Kind::Shipped)?.unwrap_or_default();
@@ -137,36 +142,19 @@ impl Menu {
             }
             None => Vec::new(),
         };
-        let mut built_in = built_in;
         // Every starter that a layer has offered, so a `remove` of one that an earlier layer
         // already removed is no change, and a name that no layer offers is still refused.
         let mut offered = built_in.clone();
         for collection in &lookup.collections {
             let menus = crate::collection::read(collection)?;
             let path = collection.root.join(crate::collection::COLLECTION_FILE);
-            let invalid = |reason: String| Error::Config {
-                path: path.clone(),
-                reason,
-            };
-            for starter in &menus.starters_remove {
-                if !offered.contains(starter) {
-                    return Err(invalid(format!(
-                        "`[starters] remove` names {starter:?}, which is not in the starter \
-                         menu; the menu offers {}",
-                        offered.join(", ")
-                    )));
-                }
-                built_in.retain(|kept| kept != starter);
-            }
-            for starter in menus.starters_add {
-                if built_in.contains(&starter) {
-                    return Err(invalid(format!(
-                        "`[starters] add` names {starter:?}, which is already a starter"
-                    )));
-                }
-                offered.push(starter.clone());
-                built_in.push(starter);
-            }
+            change(
+                &mut built_in,
+                &mut offered,
+                &menus.starters_remove,
+                menus.starters_add,
+                &path,
+            )?;
             Self::checked(built_in.clone(), &path, lookup)?;
         }
         let path = lookup.config_file();
@@ -186,47 +174,29 @@ impl Menu {
             }
             return Self::checked(only, &path, lookup);
         }
-        let mut starters = built_in.clone();
-        for starter in &user.remove {
-            if !offered.contains(starter) {
-                return Err(invalid(format!(
-                    "`[starters] remove` names {starter:?}, which is not in the starter menu; \
-                     the menu offers {}",
-                    offered.join(", ")
-                )));
-            }
-            starters.retain(|kept| kept != starter);
-        }
-        for starter in user.add {
-            if starters.contains(&starter) {
-                return Err(invalid(format!(
-                    "`[starters] add` names {starter:?}, which is already a starter"
-                )));
-            }
-            starters.push(starter);
-        }
-        Self::checked(starters, &path, lookup)
+        change(&mut built_in, &mut offered, &user.remove, user.add, &path)?;
+        Self::checked(built_in, &path, lookup)
     }
 
     fn checked(starters: Vec<String>, path: &Path, lookup: &Lookup) -> Result<Self, Error> {
         for (index, starter) in starters.iter().enumerate() {
-            if let Some(Err(reason)) = lookup.in_collection(starter) {
-                return Err(Error::Config {
-                    path: path.to_path_buf(),
-                    reason,
-                });
-            }
-            if starter.contains('/')
-                && !starter.starts_with(VENDORED)
-                && lookup.in_collection(starter).is_none()
-            {
-                return Err(Error::Config {
-                    path: path.to_path_buf(),
-                    reason: format!(
-                        "`[starters]` names {starter:?}, which is not a starter name; a starter \
-                         that box ships is {VENDORED}<name>"
-                    ),
-                });
+            match lookup.in_collection(starter) {
+                Some(Err(reason)) => {
+                    return Err(Error::Config {
+                        path: path.to_path_buf(),
+                        reason,
+                    });
+                }
+                None if starter.contains('/') && !starter.starts_with(VENDORED) => {
+                    return Err(Error::Config {
+                        path: path.to_path_buf(),
+                        reason: format!(
+                            "`[starters]` names {starter:?}, which is not a starter name; a \
+                             starter that box ships is {VENDORED}<name>"
+                        ),
+                    });
+                }
+                _ => {}
             }
             if let Some(earlier) = starters[..index]
                 .iter()
@@ -266,6 +236,41 @@ impl Menu {
     }
 }
 
+/// Take each of `remove` out of `starters`, then add each of `add`, as `[starters]` in `path`
+/// asks; `offered` is every starter that a layer has offered.
+fn change(
+    starters: &mut Vec<String>,
+    offered: &mut Vec<String>,
+    remove: &[String],
+    add: Vec<String>,
+    path: &Path,
+) -> Result<(), Error> {
+    let invalid = |reason: String| Error::Config {
+        path: path.to_path_buf(),
+        reason,
+    };
+    for starter in remove {
+        if !offered.contains(starter) {
+            return Err(invalid(format!(
+                "`[starters] remove` names {starter:?}, which is not in the starter menu; the \
+                 menu offers {}",
+                offered.join(", ")
+            )));
+        }
+        starters.retain(|kept| kept != starter);
+    }
+    for starter in add {
+        if starters.contains(&starter) {
+            return Err(invalid(format!(
+                "`[starters] add` names {starter:?}, which is already a starter"
+            )));
+        }
+        offered.push(starter.clone());
+        starters.push(starter);
+    }
+    Ok(())
+}
+
 /// The lists of one `[starters]` table.
 #[derive(Debug, Default)]
 struct Lists {
@@ -284,16 +289,9 @@ enum Kind {
 /// The `config.toml` at `path` as a table, refusing a key that `kind` does not hold, or `None`
 /// when the file is absent.
 fn read_config(path: &Path, kind: Kind) -> Result<Option<toml::Table>, Error> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(source) => return Err(io_error("read", path, source)),
+    let Some(table) = read_toml(path)? else {
+        return Ok(None);
     };
-    let invalid = |reason: String| Error::Config {
-        path: path.to_path_buf(),
-        reason,
-    };
-    let table: toml::Table = toml::from_str(&text).map_err(|error| invalid(error.to_string()))?;
     let known: &[&str] = match kind {
         Kind::Shipped => &["starters", "policy-starters", "tools"],
         Kind::Operator => &["starters", "policy-starters", lang::BANNER],
@@ -304,21 +302,42 @@ fn read_config(path: &Path, kind: Kind) -> Result<Option<toml::Table>, Error> {
             .map(|key| format!("`[{key}]`"))
             .collect::<Vec<_>>()
             .join(" and ");
-        return Err(invalid(format!(
-            "`config.toml` holds the unknown key `{key}`; it holds {holds}"
-        )));
+        return Err(Error::Config {
+            path: path.to_path_buf(),
+            reason: format!("`config.toml` holds the unknown key `{key}`; it holds {holds}"),
+        });
     }
     Ok(Some(table))
+}
+
+/// The TOML file at `path` as a table, or `None` when the file is absent.
+pub(crate) fn read_toml(path: &Path) -> Result<Option<toml::Table>, Error> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => return Err(io_error("read", path, source)),
+    };
+    toml::from_str::<toml::Table>(&text)
+        .map(Some)
+        .map_err(|error| Error::Config {
+            path: path.to_path_buf(),
+            reason: error.to_string(),
+        })
+}
+
+/// The strings of the list `value`, or `None` when it is not a list of strings.
+pub(crate) fn string_list(value: &toml::Value) -> Option<Vec<String>> {
+    value
+        .as_array()?
+        .iter()
+        .map(|item| item.as_str().map(str::to_string))
+        .collect()
 }
 
 /// The operator's `[banner] enabled` in the `config.toml` in the box home of `lookup`, or `None`
 /// when the file or the key is absent.
 pub(crate) fn banner_enabled(lookup: &Lookup) -> Result<Option<bool>, Error> {
-    let path = lookup
-        .operator
-        .parent()
-        .map(|root| root.join(CONFIG_FILE))
-        .unwrap_or_else(|| PathBuf::from(CONFIG_FILE));
+    let path = lookup.config_file();
     let Some(table) = read_config(&path, Kind::Operator)? else {
         return Ok(None);
     };
@@ -328,7 +347,7 @@ pub(crate) fn banner_enabled(lookup: &Lookup) -> Result<Option<bool>, Error> {
 /// The tools `box profile create` adds when `--tools` names none, by full pack name: the
 /// `[tools] defaults` of the `config.toml` beside the packs `box` ships.
 pub(crate) fn default_tools(lookup: &Lookup) -> Result<Vec<String>, Error> {
-    let Some(root) = lookup.vendored.as_deref().and_then(Path::parent) else {
+    let Some(root) = resources_root(lookup) else {
         return Ok(Vec::new());
     };
     let path = root.join(CONFIG_FILE);
@@ -361,14 +380,7 @@ pub(crate) fn default_tools(lookup: &Lookup) -> Result<Vec<String>, Error> {
                 "`config.toml` holds no `[tools] defaults`; it names the default tools".to_string(),
             ));
         }
-        Some(value) => value
-            .as_array()
-            .and_then(|items| {
-                items
-                    .iter()
-                    .map(|item| item.as_str().map(str::to_string))
-                    .collect::<Option<Vec<_>>>()
-            })
+        Some(value) => string_list(value)
             .ok_or_else(|| invalid("`[tools] defaults` is not a list of tool names".to_string()))?,
     };
     let shipped = lookup.tool_packs();
@@ -421,16 +433,9 @@ fn read_lists(path: &Path, kind: Kind) -> Result<Option<Lists>, Error> {
         let Some(value) = starters.get(key) else {
             return Ok(None);
         };
-        let items = value
-            .as_array()
-            .and_then(|items| {
-                items
-                    .iter()
-                    .map(|item| item.as_str().map(str::to_string))
-                    .collect::<Option<Vec<_>>>()
-            })
-            .ok_or_else(|| invalid(format!("`[starters] {key}` is not a list of starter names")))?;
-        Ok(Some(items))
+        string_list(value)
+            .map(Some)
+            .ok_or_else(|| invalid(format!("`[starters] {key}` is not a list of starter names")))
     };
     Ok(Some(Lists {
         only: list("only")?,
@@ -569,12 +574,12 @@ impl Starter {
             ));
         }
         let mut questions: Vec<Question> = Vec::new();
-        let items = match table.get("question") {
-            None => Vec::new(),
-            Some(toml::Value::Array(items)) => items.clone(),
+        let items: &[toml::Value] = match table.get("question") {
+            None => &[],
+            Some(toml::Value::Array(items)) => items,
             Some(_) => return Err("`[[question]]` is not a list of tables".to_string()),
         };
-        for item in &items {
+        for item in items {
             let question = parse_question(item, &questions, &sources, lookup)?;
             questions.push(question);
         }
@@ -611,17 +616,17 @@ fn parse_question(
         return Err(format!("two questions have the id {id:?}"));
     }
     let prompt = required_string(table, "prompt", &owner)?;
-    let when = match table.get("when") {
-        None => None,
-        Some(value) => Some(parse_when(value, &owner, earlier)?),
-    };
+    let when = table
+        .get("when")
+        .map(|value| parse_when(value, &owner, earlier))
+        .transpose()?;
     let mut choices: Vec<Choice> = Vec::new();
-    let items = match table.get("choice") {
-        Some(toml::Value::Array(items)) => items.clone(),
-        None => Vec::new(),
+    let items: &[toml::Value] = match table.get("choice") {
+        Some(toml::Value::Array(items)) => items,
+        None => &[],
         Some(_) => return Err(format!("the choices of {owner} are not a list of tables")),
     };
-    for item in &items {
+    for item in items {
         let choice = item
             .as_table()
             .ok_or_else(|| format!("the choices of {owner} are not a list of tables"))?;
@@ -643,10 +648,10 @@ fn parse_question(
             lookup,
         )?;
         let options = options(choice.get("options"), &format!("{at} options"))?;
-        let detect = match choice.get("detect") {
-            None => None,
-            Some(value) => Some(detect::parse_detect(value, &at, sources)?),
-        };
+        let detect = choice
+            .get("detect")
+            .map(|value| detect::parse_detect(value, &at, sources))
+            .transpose()?;
         if packs.is_empty() && !options.is_empty() {
             return Err(format!(
                 "{at} adds no pack, so it is the none choice, and the none choice sets no options"
@@ -765,15 +770,7 @@ fn required_string(table: &toml::Table, key: &str, owner: &str) -> Result<String
 }
 
 fn strings(value: &toml::Value, owner: &str) -> Result<Vec<String>, String> {
-    value
-        .as_array()
-        .and_then(|items| {
-            items
-                .iter()
-                .map(|item| item.as_str().map(str::to_string))
-                .collect::<Option<Vec<_>>>()
-        })
-        .ok_or_else(|| format!("`{owner}` is not a list of strings"))
+    string_list(value).ok_or_else(|| format!("`{owner}` is not a list of strings"))
 }
 
 fn pack_list(value: &toml::Value, owner: &str, lookup: &Lookup) -> Result<Vec<String>, String> {
@@ -905,7 +902,7 @@ impl<'a> Terminal<'a> {
         }
     }
 
-    fn accept(&mut self, value: String) {
+    pub(crate) fn accept(&mut self, value: String) {
         if let Some(session) = &mut self.session {
             session.accept(value);
         }
@@ -979,8 +976,8 @@ impl<'a> Terminal<'a> {
         descriptions: &[&str],
         selected: usize,
     ) -> Result<usize, Error> {
-        for (number, choice) in choices.iter().enumerate() {
-            if !self.choice_controls {
+        if !self.choice_controls {
+            for (number, choice) in choices.iter().enumerate() {
                 let _ = writeln!(self.output, "  {}. {choice}", number + 1);
                 if let Some(description) = descriptions.get(number) {
                     let _ = writeln!(self.output, "     {description}");
@@ -1184,13 +1181,6 @@ pub(crate) fn answer(
         }
     }
     let stands_for = |pack: &str, listed: &str| stands_for(request.lookup, pack, listed);
-    let in_place = |listed: &String| {
-        extras
-            .iter()
-            .find(|pack| stands_for(pack, listed))
-            .unwrap_or(listed)
-            .clone()
-    };
     let mut answers: Vec<Option<usize>> = vec![None; starter.questions.len()];
     let inferred = if saved.is_some() {
         lang::imported(request.lookup, &extras).map_err(|reason| profile_error(request, reason))?
@@ -1431,9 +1421,10 @@ pub(crate) fn answer(
         };
         let choice = &question.choices[choice];
         if saved.is_none() || saved_answers[index] != answers[index] {
-            for pack in choice.packs.iter().map(in_place) {
-                if !packs.contains(&pack) {
-                    packs.push(pack);
+            for listed in &choice.packs {
+                let pack = in_place(request.lookup, &extras, listed);
+                if !packs.contains(pack) {
+                    packs.push(pack.clone());
                 }
             }
         }
@@ -1649,6 +1640,14 @@ fn stands_for(lookup: &Lookup, pack: &str, listed: &str) -> bool {
     pack == listed || (lookup.shadows(pack) && listed.strip_prefix(lang::VENDORED) == Some(pack))
 }
 
+/// The `--with` pack of `extras` that stands for the choice pack `listed`, else `listed`.
+fn in_place<'a>(lookup: &Lookup, extras: &'a [String], listed: &'a String) -> &'a String {
+    extras
+        .iter()
+        .find(|pack| stands_for(lookup, pack, listed))
+        .unwrap_or(listed)
+}
+
 /// Read each source once, after checking credentials and write grants in every candidate layer.
 fn read_sources(
     starter: &Starter,
@@ -1665,12 +1664,7 @@ fn read_sources(
         .iter()
         .flat_map(|question| &question.choices)
         .flat_map(|choice| &choice.packs)
-        .map(|listed| {
-            extras
-                .iter()
-                .find(|pack| stands_for(request.lookup, pack, listed))
-                .unwrap_or(listed)
-        })
+        .map(|listed| in_place(request.lookup, extras, listed))
         .chain(extras)
     {
         if !candidates.contains(pack) {
@@ -1944,17 +1938,15 @@ fn ask_question(
         .or(none)
         .and_then(|choice| order.iter().position(|index| *index == choice));
     terminal.question(&question.prompt);
-    for (number, index) in order
-        .iter()
-        .enumerate()
-        .filter(|_| !terminal.choice_controls)
-    {
-        let _ = writeln!(
-            terminal.output,
-            "  {}. {}",
-            number + 1,
-            question.choices[*index].label
-        );
+    if !terminal.choice_controls {
+        for (number, index) in order.iter().enumerate() {
+            let _ = writeln!(
+                terminal.output,
+                "  {}. {}",
+                number + 1,
+                question.choices[*index].label
+            );
+        }
     }
     let labels: Vec<&str> = order
         .iter()
