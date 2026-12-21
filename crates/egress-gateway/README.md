@@ -328,8 +328,7 @@ can still block shutdown.
 
 | Status | Variants |
 |---|---|
-| `403` | `HostDenied`, `IpDenied`, `ControlDenied`, `Credential`, `NotAuthorized` |
-| `407` | `InvalidToken` |
+| `403` | `ControlDenied` |
 | `502` | `UpstreamConnect`, `Intercept`, `ResponseLimit`, `Io` |
 | `503` | `Config`, `Bind` |
 

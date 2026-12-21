@@ -859,9 +859,6 @@ impl MountView {
                 } else {
                     libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC
                 };
-                // **`writable` was ignored here until 2026-08-19, and every fresh mount was
-                // writable.** That was harmless while the only fresh mounts were `/proc`, `/tmp`,
-                // and the root while the launcher builds it.
                 if !entry.writable {
                     fresh_flags |= libc::MS_RDONLY;
                 }

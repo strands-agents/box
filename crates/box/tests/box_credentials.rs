@@ -3957,13 +3957,6 @@ fn the_policy_shorthand_configures_a_box() {
     assert_ran(&output);
     assert_eq!(stdout(&output), "done");
 }
-// **The config-plus-policy composition test was removed with the `create` verb (2026-08-18).**
-//
-// It asserted that `create --config X --policy Y` let `--policy` override the file's `policy` key
-// while every other key survived. That was a property of the two `create` flags. A box is created
-// by `run` in a workspace now, from one `.strands-box/box.toml` plus a `policy.dw` beside it, so
-// there are no two flags to compose. The properties that outlive it — the box stores the policy it
-// was given, and its `box.toml` keys round-trip — are covered by the record round-trip tests.
 
 /// Workload arguments cannot replace the configuration's policy.
 #[test]

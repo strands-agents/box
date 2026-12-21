@@ -43,11 +43,6 @@ impl Builder {
         self
     }
 
-    /// Keep the network off, which a kernel with no `Network` already does.
-    pub fn disable_network(self) -> Self {
-        self
-    }
-
     /// Decide each effect with `interceptor`.
     pub fn effect_interceptor(mut self, interceptor: Arc<dyn EffectInterceptor>) -> Self {
         self.interceptor = Some(interceptor);
