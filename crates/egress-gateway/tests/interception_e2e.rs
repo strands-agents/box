@@ -610,6 +610,231 @@ fn a_backend_aws_auth_signs_over_the_backend_host() {
 }
 
 // ============================================================================================
+// NEGATIVE: a signed upstream that echoes the signing credentials does not leak them
+// ============================================================================================
+
+/// The session token, holding `/`, `+`, and `=` so its percent-encoding differs from its text.
+const ECHO_TOKEN: &str = "FwoGZXIvYXdzEExampleSession/Token+Value==";
+const ECHO_KEY_ID: &str = "ASIAECHOEXAMPLE";
+
+/// The bytes of `value` as S3 writes them in `<CanonicalRequestBytes>`.
+fn s3_hex(value: &str) -> String {
+    value
+        .bytes()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// An upstream answering every request as S3 answers a signature it cannot verify: a 403 whose
+/// body echoes the received security token as text and as hex bytes, and the access key id.
+fn signature_mismatch_upstream(host: &str) -> TlsUpstream {
+    echo_upstream(host, "403 Forbidden")
+}
+
+/// An upstream answering every request with `status` and a body that echoes the received security
+/// token as text and as hex bytes, and the access key id.
+fn echo_upstream(host: &str, status: &'static str) -> TlsUpstream {
+    TlsUpstream::start_custom(host, move |tls, request| {
+        use std::io::Write as _;
+        let token = request
+            .header("x-amz-security-token")
+            .expect("a signed request carries the session token");
+        let authorization = request.header("authorization").unwrap_or_default();
+        let key_id = authorization
+            .split("Credential=")
+            .nth(1)
+            .and_then(|rest| rest.split('/').next())
+            .unwrap_or_default()
+            .to_string();
+        let canonical = format!("x-amz-security-token:{token}\n");
+        let body = format!(
+            "<Error><Code>SignatureDoesNotMatch</Code><AWSAccessKeyId>{key_id}</AWSAccessKeyId>\
+             <CanonicalRequest>{canonical}</CanonicalRequest>\
+             <CanonicalRequestBytes>{}</CanonicalRequestBytes></Error>",
+            s3_hex(&canonical)
+        );
+        write!(
+            tls,
+            "HTTP/1.1 {status}\r\nContent-Type: application/xml\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        tls.flush().unwrap();
+    })
+}
+
+/// Assert that `response` reached the workload with no form of the signing credentials.
+fn assert_no_signing_credential(response: &str) {
+    assert!(
+        response.contains("SignatureDoesNotMatch"),
+        "the upstream's error reached the workload: {response}"
+    );
+    for (form, leaked) in [
+        ("token text", ECHO_TOKEN.to_string()),
+        ("token hex", s3_hex(ECHO_TOKEN)),
+        ("key id", ECHO_KEY_ID.to_string()),
+    ] {
+        assert!(!response.contains(&leaked), "the {form} leaked: {response}");
+    }
+}
+
+/// The reported bypass: a signed route's `SignatureDoesNotMatch` echo of the canonical request is
+/// scrubbed before it reaches the workload.
+#[test]
+fn a_signed_route_echo_of_the_signing_credentials_is_redacted() {
+    let _env = harness::AwsEnvGuard::set(
+        ECHO_KEY_ID,
+        "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+        Some(ECHO_TOKEN),
+    );
+    let host = "s3.us-east-1.amazonaws.com";
+    let upstream = signature_mismatch_upstream(host);
+    let port = upstream.port();
+    let aws_auth = Locator::structured(
+        [("source".to_string(), "aws".to_string())]
+            .into_iter()
+            .collect(),
+    )
+    .unwrap();
+    let store = Arc::new(
+        Vault::open(
+            VaultConfig::new(Backend::local(), "t")
+                .route(RouteSpec::signed_aws(pat(host, port), aws_auth)),
+        )
+        .unwrap()
+        .into_vault(),
+    );
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(host, port), store)]);
+    let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+    let mut client = WorkloadClient::connect_to_ip(proxy_port(&handle), host, port);
+    client.send_request("GET", "/?x=%2F", &[], b"");
+    let response = client.read_response();
+
+    assert_eq!(
+        upstream.request_count(),
+        1,
+        "the signed request reached the upstream"
+    );
+    assert_no_signing_credential(&response);
+}
+
+/// A success response from a signed route is scanned for the credentials' text, and not for their
+/// hex bytes, so a streamed reply holds back only a text-sized tail.
+#[test]
+fn a_signed_route_success_response_is_scanned_for_the_text_forms_only() {
+    let _env = harness::AwsEnvGuard::set(
+        ECHO_KEY_ID,
+        "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+        Some(ECHO_TOKEN),
+    );
+    let host = "s3.us-east-1.amazonaws.com";
+    let upstream = echo_upstream(host, "200 OK");
+    let port = upstream.port();
+    let aws_auth = Locator::structured(
+        [("source".to_string(), "aws".to_string())]
+            .into_iter()
+            .collect(),
+    )
+    .unwrap();
+    let store = Arc::new(
+        Vault::open(
+            VaultConfig::new(Backend::local(), "t")
+                .route(RouteSpec::signed_aws(pat(host, port), aws_auth)),
+        )
+        .unwrap()
+        .into_vault(),
+    );
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(host, port), store)]);
+    let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+    let mut client = WorkloadClient::connect_to_ip(proxy_port(&handle), host, port);
+    client.send_request("GET", "/", &[], b"");
+    let response = client.read_response();
+
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(
+        !response.contains(ECHO_TOKEN),
+        "the token text leaked: {response}"
+    );
+    assert!(
+        !response.contains(ECHO_KEY_ID),
+        "the key id leaked: {response}"
+    );
+    assert!(
+        response.contains(&s3_hex(ECHO_TOKEN)),
+        "a success response is not scanned for the hex bytes: {response}"
+    );
+}
+
+/// A re-route whose backend `auth` is `aws://` scrubs the backend's echo of its signing credentials.
+#[test]
+fn a_backend_echo_of_its_signing_credentials_is_redacted() {
+    let _env = harness::AwsEnvGuard::set(
+        ECHO_KEY_ID,
+        "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+        Some(ECHO_TOKEN),
+    );
+    let backend_host = "gw.gateway.bedrock-agentcore.us-east-1.amazonaws.com";
+    let upstream = signature_mismatch_upstream(backend_host);
+    let port = upstream.port();
+    let original = "api.github.test";
+    let aws_auth = Locator::structured(
+        [("source".to_string(), "aws".to_string())]
+            .into_iter()
+            .collect(),
+    )
+    .unwrap();
+    let store = Arc::new(
+        Vault::open(
+            VaultConfig::new(Backend::local(), "t").route(
+                RouteSpec::signed_aws(pat(backend_host, port), aws_auth)
+                    .aws_scope("bedrock-agentcore", "us-east-1"),
+            ),
+        )
+        .unwrap()
+        .into_vault(),
+    );
+    let controls = CapabilitySet::new(vec![CredentialCapability::new(pat(original, port), store)]);
+    let config = MitmConfig {
+        upstream_ca_pems: vec![upstream.ca_pem()],
+        dns_overrides: vec![(backend_host.to_string(), "127.0.0.1".parse().unwrap())],
+        backends: vec![(
+            pat(original, port),
+            BackendDial {
+                host: backend_host.to_string(),
+                port,
+                tls: true,
+                path_prefix: "/github".to_string(),
+            },
+        )],
+        ..MitmConfig::default()
+    };
+    let emitter = Box::new(RECORDS.with(Clone::clone));
+    let handle = MitmInterceptor::start_with(
+        config,
+        controls,
+        FixedPolicy::allowing(&[original]),
+        emitter,
+        None,
+    )
+    .unwrap();
+
+    let mut client = WorkloadClient::connect(proxy_port(&handle), original, port);
+    client.send_request("GET", "/zen", &[], b"");
+    let response = client.read_response();
+
+    assert_eq!(
+        upstream.request_count(),
+        1,
+        "the signed request reached the backend"
+    );
+    assert_no_signing_credential(&response);
+}
+
+// ============================================================================================
 // NEGATIVE: a re-route does not open a Host pivot; the binding check runs before the rewrite
 // ============================================================================================
 
@@ -994,6 +1219,89 @@ fn aws_sigv4_signs_the_accept_encoding_that_reaches_upstream() {
     panic!("no two requests were signed in the same second");
 }
 
+/// A signing credential signs after the header credentials of its destination are attached, so the
+/// signature covers the real header value the upstream receives.
+#[test]
+fn a_signing_credential_signs_after_header_credentials_are_attached() {
+    let _env = harness::AwsEnvGuard::set(
+        "AKIDEXAMPLE",
+        "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+        None,
+    );
+    let host = "execute-api.us-west-2.amazonaws.com";
+    let upstream = TlsUpstream::start(host);
+    let port = upstream.port();
+
+    let opened = Vault::open(
+        VaultConfig::new(Backend::local(), "key").route(RouteSpec::opaque(
+            pat(host, port),
+            env_locator("xk_REALKEY"),
+            InjectMode::header("{}", Some("x-api-key".to_string())).unwrap(),
+        )),
+    )
+    .unwrap();
+    let phantom = opened.phantoms()[0].token().to_string();
+    let header_store = Arc::new(opened.into_vault());
+    let aws_auth = Locator::structured(
+        [("source".to_string(), "aws".to_string())]
+            .into_iter()
+            .collect(),
+    )
+    .unwrap();
+    let signer = Arc::new(
+        Vault::open(
+            VaultConfig::new(Backend::local(), "sign")
+                .route(RouteSpec::signed_aws(pat(host, port), aws_auth)),
+        )
+        .unwrap()
+        .into_vault(),
+    );
+    // The signer is registered first, so the order of the set does not decide the order of edits.
+    let controls = CapabilitySet::new(vec![
+        CredentialCapability::new(pat(host, port), signer),
+        CredentialCapability::new(pat(host, port), header_store),
+    ]);
+    let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+    let mut client = WorkloadClient::connect_to_ip(proxy_port(&handle), host, port);
+    client.send_request("POST", "/prod/orders", &[("x-api-key", &phantom)], b"{}");
+    assert_eq!(client.read_status(), 200);
+
+    let seen = upstream.last_request();
+    assert_eq!(seen.header("x-api-key").as_deref(), Some("xk_REALKEY"));
+    assert!(
+        !seen.raw.contains(&phantom),
+        "the phantom reached the upstream"
+    );
+    let authz = seen.header("authorization").expect("a signed request");
+    let credential = authz
+        .split("Credential=")
+        .nth(1)
+        .and_then(|rest| rest.split(',').next())
+        .expect("a credential scope");
+    let signed_headers = authz
+        .split("SignedHeaders=")
+        .nth(1)
+        .and_then(|rest| rest.split(',').next())
+        .expect("signed headers");
+    assert!(
+        signed_headers.split(';').any(|name| name == "x-api-key"),
+        "the signature covers the attached header: {authz}"
+    );
+    let signature = authz.rsplit("Signature=").next().unwrap();
+    assert_eq!(
+        signature,
+        recompute_sigv4(
+            &seen,
+            "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+            credential,
+            signed_headers,
+            b"{}"
+        ),
+        "the signature is over the real header value"
+    );
+}
+
 /// The trace and agent headers get to the upstream with no change, and the signature does not
 /// include them.
 #[test]
@@ -1280,29 +1588,28 @@ fn advisory_route_injects_without_a_matching_phantom() {
 }
 
 // ============================================================================================
-// NEGATIVE: config-load fail-closed — two credential controls on one pattern is a startup error
+// NEGATIVE: config-load fail-closed — one vault registered twice on one pattern is a startup error
 // ============================================================================================
 
 #[test]
-fn duplicate_credential_pattern_is_rejected_at_config_load() {
+fn one_vault_registered_twice_on_one_pattern_is_rejected_at_config_load() {
     let host = "api.dupe.test";
     let port = 443;
-    let (store_a, _a) = opaque_store(host, port, "sk_live_A");
-    let (store_b, _b) = opaque_store(host, port, "sk_live_B");
+    let (store, _phantom) = opaque_store(host, port, "sk_live_A");
     let controls = CapabilitySet::new(vec![
-        CredentialCapability::new(pat(host, port), store_a),
-        CredentialCapability::new(pat(host, port), store_b),
+        CredentialCapability::new(pat(host, port), store.clone()),
+        CredentialCapability::new(pat(host, port), store),
     ]);
 
-    // start() runs CapabilitySet::validate against the adapter's max visibility; two controls on
-    // one pattern would collide on `Authorization` for every request, so it is rejected before a socket
-    // is bound. (MitmHandle is not Debug, so match rather than expect_err.)
+    // start() runs CapabilitySet::validate; one vault twice on one pattern would attach its
+    // credential twice, so it is rejected before a socket is bound. (MitmHandle is not Debug, so
+    // match rather than expect_err.)
     match MitmInterceptor::start(
         MitmConfig::default(),
         controls,
         FixedPolicy::allowing(&[host]),
     ) {
-        Ok(_) => panic!("two credential controls on one pattern must fail config-load"),
+        Ok(_) => panic!("one vault twice on one pattern must fail config-load"),
         Err(err) => {
             let msg = err.to_string();
             assert!(
@@ -1876,6 +2183,59 @@ fn an_advisory_cookie_route_replaces_the_whole_cookie_header_and_drops_the_workl
     assert!(!seen.raw.contains("other=1"), "{:?}", seen.raw);
 }
 
+/// An upstream reply that echoes two overlapping secrets in one header value: the first ends with
+/// the text the second starts with.
+const OVERLAPPING_HEADER_ECHO_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nX-Echo: echo fake-key-abc123-fake-app end\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+
+/// Two credentials of one route that both appear in one echoed header mask it once, against its
+/// original value, so the response is delivered with no fragment of either secret.
+#[test]
+fn two_credentials_echoed_in_one_header_are_masked_together() {
+    let host = "api.echo.test";
+    let upstream = TlsUpstream::start_with_response(host, OVERLAPPING_HEADER_ECHO_RESPONSE);
+    let port = upstream.port();
+    let (bearer, bearer_phantom) = opaque_store(host, port, "fake-key-abc123");
+    let opened = Vault::open(
+        VaultConfig::new(Backend::local(), "app").route(RouteSpec::opaque(
+            pat(host, port),
+            env_locator("abc123-fake-app"),
+            InjectMode::header("{}", Some("x-app-key".to_string())).unwrap(),
+        )),
+    )
+    .unwrap();
+    let app_phantom = opened.phantoms()[0].token().to_string();
+    let controls = CapabilitySet::new(vec![
+        CredentialCapability::new(pat(host, port), bearer),
+        CredentialCapability::new(pat(host, port), Arc::new(opened.into_vault())),
+    ]);
+    let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+    client.send_request(
+        "GET",
+        "/v1/echo",
+        &[
+            ("Authorization", &format!("Bearer {bearer_phantom}")),
+            ("x-app-key", &app_phantom),
+        ],
+        b"",
+    );
+    let response = client.read_response();
+
+    let seen = upstream.last_request();
+    assert_eq!(
+        seen.header("authorization").as_deref(),
+        Some("Bearer fake-key-abc123")
+    );
+    assert_eq!(seen.header("x-app-key").as_deref(), Some("abc123-fake-app"));
+    assert!(response.starts_with("HTTP/1.1 200"), "{response:?}");
+    assert_eq!(
+        harness::header_value(&response, "x-echo"),
+        Some("echo [REDACTED] end"),
+        "{response:?}"
+    );
+}
+
 #[cfg(unix)]
 mod rotating_credsd {
     use std::io::Write as _;
@@ -2012,24 +2372,6 @@ mod rotating_credsd {
         assert_eq!(request.target, target);
         assert_eq!(request.body, b"unchanged");
         assert_eq!(request.advisory_note.as_deref(), Some(original_note));
-
-        let backend = BackendDial {
-            host: host.into(),
-            port: 443,
-            tls: true,
-            path_prefix: String::new(),
-        };
-        let reason = set
-            .backend_signature_mutations(
-                &request.target.as_destination(),
-                &request.method,
-                request.headers.iter(),
-                &backend,
-                "/",
-                &request.body,
-            )
-            .unwrap_err();
-        assert!(reason.contains("paired response redactor"), "{reason}");
         daemon.join().unwrap();
     }
 
@@ -2931,4 +3273,72 @@ fn plain_secret_only_to_reserved_name() {
         "only the reserved name reached a service"
     );
     assert!(backend.requests().is_empty());
+}
+
+// ============================================================================================
+// NEGATIVE: a wildcard signed route sends nothing to a host anyone can create
+// ============================================================================================
+
+/// Open a vault with one signed route over `pattern`, and the capability set that serves it.
+fn signed_controls(pattern: &str) -> CapabilitySet {
+    let aws_auth = Locator::structured(
+        [("source".to_string(), "aws".to_string())]
+            .into_iter()
+            .collect(),
+    )
+    .unwrap();
+    let pattern = DestinationPattern::parse(pattern).unwrap();
+    let store = Arc::new(
+        Vault::open(
+            VaultConfig::new(Backend::local(), "t")
+                .route(RouteSpec::signed_aws(pattern.clone(), aws_auth)),
+        )
+        .unwrap()
+        .into_vault(),
+    );
+    CapabilitySet::new(vec![CredentialCapability::new(pattern, store)])
+}
+
+/// Under `*.amazonaws.com`, a request to an API Gateway host or a us-east-1 EC2 name, which serves
+/// a certificate the gateway trusts, is refused and never reaches it. A route that names the host
+/// signs for it, so the refusal is the wildcard's.
+#[test]
+fn a_wildcard_signed_route_sends_nothing_to_a_host_anyone_can_create() {
+    let _env = harness::AwsEnvGuard::set(
+        ECHO_KEY_ID,
+        "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+        Some(ECHO_TOKEN),
+    );
+    for host in [
+        "abc123.execute-api.us-west-2.amazonaws.com",
+        "ec2-203-0-113-7.compute-1.amazonaws.com",
+    ] {
+        let upstream = TlsUpstream::start(host);
+        let port = upstream.port();
+
+        let controls = signed_controls(&format!("*.amazonaws.com:{port}"));
+        let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+        let mut client = WorkloadClient::connect_to_ip(proxy_port(&handle), host, port);
+        client.send_request("GET", "/", &[], b"");
+        let response = client.read_response();
+        assert!(
+            response.starts_with("HTTP/1.1 403") && response.contains("blocked by egress control"),
+            "{host}: {response}"
+        );
+        assert_eq!(upstream.request_count(), 0, "{host} received the request");
+
+        let controls = signed_controls(&format!("{host}:{port}"));
+        let handle = start_gateway(host, &upstream, controls, FixedPolicy::allowing(&[host]));
+        let mut client = WorkloadClient::connect_to_ip(proxy_port(&handle), host, port);
+        client.send_request("GET", "/", &[], b"");
+        let response = client.read_response();
+        assert!(response.starts_with("HTTP/1.1 200"), "{host}: {response}");
+        let seen = upstream.last_request();
+        assert_eq!(
+            seen.header("x-amz-security-token").as_deref(),
+            Some(ECHO_TOKEN),
+            "a named {host} receives the signed request"
+        );
+        assert!(seen.header("authorization").is_some(), "{host}");
+    }
 }

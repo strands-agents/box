@@ -642,6 +642,25 @@ fn startup_groups_missing_reads_across_executables_without_inspecting_them() {
 }
 
 #[test]
+fn a_missing_read_names_every_hard_link_of_the_image() {
+    let (_directory, program, note, config) = fixture();
+    std::fs::write(
+        &program,
+        synthetic_elf(None, &[note.to_str().unwrap()], None),
+    )
+    .unwrap();
+    let alias = program.with_file_name("alias");
+    std::fs::hard_link(&program, &alias).unwrap();
+    let config = config.allow(&alias, Operation::Exec, Scope::File).unwrap();
+    let error = MountView::plan(&config).unwrap_err().to_string();
+    assert!(error.contains("1 dependencies lack read access"), "{error}");
+    assert!(
+        error.contains(program.to_str().unwrap()) && error.contains(alias.to_str().unwrap()),
+        "{error}"
+    );
+}
+
+#[test]
 fn an_explicitly_denied_dependency_is_not_offered_as_a_read_grant() {
     let (_directory, program, note, config) = fixture();
     std::fs::write(

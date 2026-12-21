@@ -37,7 +37,7 @@ on:
         default: false
         type: boolean
       native_filesystem_policy:
-        description: 'Compile native policy into the ARM64 packages (experimental dry run)'
+        description: 'Compile native policy into the macOS and Linux packages (experimental dry run)'
         required: false
         default: false
         type: boolean
@@ -101,7 +101,7 @@ jobs:
         run: rustup target add ${{ matrix.target.triple }}
 
       - name: Install cargo-edit
-        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
           tool: cargo-edit
 
@@ -152,7 +152,7 @@ jobs:
         run: |
           set -euo pipefail
           set --
-          if [ "${NATIVE_FILESYSTEM_POLICY:-false}" = true ] && [ "$TARGET" = aarch64-unknown-linux-gnu ]; then
+          if [ "${NATIVE_FILESYSTEM_POLICY:-false}" = true ]; then
             set -- --features strands-box-cli/native-filesystem-policy
           fi
           mkdir -p target
@@ -227,7 +227,7 @@ jobs:
           archive = Path("dist") / f"box-cli-{os.environ['NEW_TAG']}-{target}.tar.gz"
           record = json.loads(Path("stage/package/release.json").read_text())
           features = ["strands-box-cli/native-filesystem-policy"] if target in (
-              "aarch64-apple-darwin", "aarch64-unknown-linux-gnu") else []
+              "aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu") else []
           record.update(cargo_features=features, archive=archive.name,
                         archive_sha256=hashlib.sha256(archive.read_bytes()).hexdigest(),
                         archive_stage="unsigned_build", runtime_qualified=False)
@@ -384,7 +384,7 @@ jobs:
           "$RUNNER_TEMP/signing-venv/bin/pip" install boto3==1.42.61 requests==2.32.5
 
       - name: Obtain temporary signing credentials
-        uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5.1.1
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: ${{ vars.CD_SIGNER_CALLER_ROLE }}
           aws-region: ${{ vars.CD_SIGNER_REGION }}

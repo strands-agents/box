@@ -627,43 +627,410 @@ fn request_outcome_sink_failure_on_an_empty_reply_hides_the_interceptor_error() 
 /// gateway's own 400, which says why, and reaches no upstream.
 #[test]
 fn an_unreadable_request_in_the_tunnel_gets_a_400() {
-    for (headers, body, reason) in [
-        (
-            &[("Connection", "not a token")][..],
-            &b""[..],
-            "malformed Connection header",
-        ),
-        (
-            &[][..],
-            &[b'x'; 64][..],
-            "request body length exceeds limit 16",
-        ),
-    ] {
-        let host = "unreadable.test";
-        let upstream = TlsUpstream::start(host);
-        let config = MitmConfig {
-            response_limits: egress_gateway::ResponseLimits { max_body_bytes: 16 },
-            ..config_for(host, &upstream)
+    let host = "unreadable.test";
+    let upstream = TlsUpstream::start(host);
+    let handle = MitmInterceptor::start(
+        config_for(host, &upstream),
+        no_injection(),
+        Arc::new(RecordingInterceptor::allowing(Arc::default())),
+    )
+    .unwrap();
+
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, upstream.port());
+    client.send_request("POST", "/", &[("Connection", "not a token")], b"");
+    let response = client.read_response();
+    assert!(response.starts_with("HTTP/1.1 400 "), "{response}");
+    assert_eq!(
+        harness::header_value(&response, PROXY_ORIGIN_HEADER),
+        Some("refused"),
+        "{response}"
+    );
+    assert!(
+        response.contains("malformed Connection header"),
+        "{response}"
+    );
+    assert_eq!(upstream.request_count(), 0, "nothing reaches the upstream");
+}
+
+/// A chunked body over the read limit is still refused: its length is unknown until it ends, so
+/// policy could not judge it before it streams.
+#[test]
+fn a_chunked_body_over_the_read_limit_gets_a_400() {
+    let host = "chunked-upload.test";
+    let upstream = TlsUpstream::start(host);
+    let config = MitmConfig {
+        response_limits: egress_gateway::ResponseLimits { max_body_bytes: 16 },
+        ..config_for(host, &upstream)
+    };
+    let handle = MitmInterceptor::start(
+        config,
+        no_injection(),
+        Arc::new(RecordingInterceptor::allowing(Arc::default())),
+    )
+    .unwrap();
+
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, upstream.port());
+    // One write, so the gateway's early refusal cannot break a later write of the request.
+    client.send_raw(
+        format!(
+            "POST / HTTP/1.1\r\nHost: {host}:{}\r\nTransfer-Encoding: chunked\r\n\r\n40\r\n{}\r\n0\r\n\r\n",
+            upstream.port(),
+            "x".repeat(64)
+        )
+        .as_bytes(),
+    );
+    let response = client.read_response();
+    assert!(response.starts_with("HTTP/1.1 400 "), "{response}");
+    assert!(
+        response.contains("request body length exceeds limit 16"),
+        "{response}"
+    );
+    assert_eq!(upstream.request_count(), 0, "nothing reaches the upstream");
+}
+
+/// Policy judges a streamed upload by its declared length before any of it is read: a denial
+/// answers at once, though most of the body never arrives, and nothing reaches the upstream.
+#[test]
+fn a_policy_denial_stops_a_streamed_upload_before_any_byte_leaves() {
+    let host = "denied-upload.test";
+    let upstream = TlsUpstream::start(host);
+    let shared = Arc::new(Mutex::new(Vec::new()));
+    let config = MitmConfig {
+        response_limits: egress_gateway::ResponseLimits { max_body_bytes: 16 },
+        ..config_for(host, &upstream)
+    };
+    let handle = MitmInterceptor::start(
+        config,
+        no_injection(),
+        Arc::new(RecordingInterceptor::denying(
+            shared.clone(),
+            EffectKind::HttpRequest,
+        )),
+    )
+    .unwrap();
+
+    // Declares 20 MB but sends 64 bytes, so a gateway that waited for the body would never answer.
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, upstream.port());
+    client.set_read_timeout(Duration::from_secs(5));
+    client.send_raw(
+        format!(
+            "POST /upload HTTP/1.1\r\nHost: {host}:{}\r\nContent-Length: 20000000\r\n\r\n{}",
+            upstream.port(),
+            "x".repeat(64)
+        )
+        .as_bytes(),
+    );
+    let response = client.read_response();
+
+    assert!(response.starts_with("HTTP/1.1 403 "), "{response}");
+    assert_eq!(upstream.request_count(), 0, "nothing reaches the upstream");
+    let events = shared.lock().unwrap().clone();
+    let judged: Vec<usize> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Attempt(AttemptSnapshot::HttpRequest { body_bytes, .. }) => Some(*body_bytes),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        judged,
+        vec![20_000_000],
+        "policy judged the declared length once"
+    );
+}
+
+/// A `Content-Length` upload over the read limit streams to a destination with no credential: the
+/// upstream receives every byte, and policy judges the declared length.
+#[test]
+fn an_upload_over_the_read_limit_streams_to_a_destination_without_a_credential() {
+    let host = "upload.test";
+    let upstream = TlsUpstream::start(host);
+    let shared = Arc::new(Mutex::new(Vec::new()));
+    let handle = MitmInterceptor::start(
+        config_for(host, &upstream),
+        no_injection(),
+        Arc::new(RecordingInterceptor::allowing(shared.clone())),
+    )
+    .unwrap();
+    // One byte over the default 16 MiB read limit.
+    let len = 16 * 1024 * 1024 + 1;
+    let body: Vec<u8> = (0..len).map(|i| b'a' + (i % 26) as u8).collect();
+
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, upstream.port());
+    client.send_request("POST", "/upload", &[], &body);
+    let response = client.read_response();
+
+    assert!(
+        response.starts_with("HTTP/1.1 200 "),
+        "{}",
+        &response[..80.min(response.len())]
+    );
+    let seen = upstream.last_request();
+    assert_eq!(seen.header("Content-Length"), Some(len.to_string()));
+    let (_, forwarded) = seen.raw.split_once("\r\n\r\n").unwrap();
+    assert!(
+        forwarded.as_bytes() == body,
+        "the upstream receives the body unchanged"
+    );
+    let events = wait_for_event_count(&shared, 4);
+    assert!(matches!(
+        &events[3],
+        Event::Attempt(AttemptSnapshot::HttpRequest { body_bytes, .. }) if *body_bytes == len
+    ));
+}
+
+/// A plain-HTTP upstream on loopback that reads one request, keeps its body after the first
+/// `answer_after` bytes, and answers `reply`. Returns its port and the body it read.
+fn plain_upstream(
+    answer_after: Option<usize>,
+    reply: &'static [u8],
+) -> (u16, std::sync::mpsc::Receiver<Vec<u8>>) {
+    use std::io::{Read, Write};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (sent, received) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (mut tcp, _) = listener.accept().unwrap();
+        let head = harness::read_http_head(&mut tcp);
+        // A gateway that refuses after dialing closes without a request, and that sends no body.
+        let Some(declared) = harness::header_value(&head, "Content-Length") else {
+            return;
         };
-        let handle = MitmInterceptor::start(
-            config,
-            no_injection(),
-            Arc::new(RecordingInterceptor::allowing(Arc::default())),
+        let declared: usize = declared.parse().unwrap();
+        let mut body = vec![0u8; answer_after.unwrap_or(declared).min(declared)];
+        tcp.read_exact(&mut body).unwrap();
+        let _ = tcp.write_all(reply);
+        let _ = tcp.shutdown(std::net::Shutdown::Both);
+        let _ = sent.send(body);
+    });
+    (port, received)
+}
+
+/// Send `body` as a plain-HTTP proxy request to `host:port` and return the gateway's reply.
+fn plain_upload(proxy: u16, host: &str, port: u16, body: &[u8]) -> String {
+    use std::io::{Read, Write};
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", proxy)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream
+        .write_all(
+            format!(
+                "POST http://{host}:{port}/upload HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .as_bytes(),
         )
         .unwrap();
+    // An upstream that answers early can close before the whole body is written.
+    let _ = stream.write_all(body);
+    let mut reply = Vec::new();
+    let _ = stream.read_to_end(&mut reply);
+    String::from_utf8_lossy(&reply).into_owned()
+}
 
-        let mut client = WorkloadClient::connect(proxy_port(&handle), host, upstream.port());
-        client.send_request("POST", "/", headers, body);
-        let response = client.read_response();
-        assert!(response.starts_with("HTTP/1.1 400 "), "{response}");
-        assert_eq!(
-            harness::header_value(&response, PROXY_ORIGIN_HEADER),
-            Some("refused"),
-            "{response}"
-        );
-        assert!(response.contains(reason), "{response}");
-        assert_eq!(upstream.request_count(), 0, "nothing reaches the upstream");
-    }
+/// A plain-HTTP upload over the read limit streams to the upstream as a CONNECT one does.
+#[test]
+fn a_plain_http_upload_over_the_read_limit_streams_to_the_upstream() {
+    let host = "plain-upload.test";
+    let (port, received) = plain_upstream(
+        None,
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+    );
+    let shared = Arc::new(Mutex::new(Vec::new()));
+    let config = MitmConfig {
+        dns_overrides: vec![(host.to_string(), "127.0.0.1".parse().unwrap())],
+        response_limits: egress_gateway::ResponseLimits { max_body_bytes: 16 },
+        ..MitmConfig::default()
+    };
+    let handle = MitmInterceptor::start(
+        config,
+        no_injection(),
+        Arc::new(RecordingInterceptor::allowing(shared.clone())),
+    )
+    .unwrap();
+    let body: Vec<u8> = (0..64u8).collect();
+
+    let reply = plain_upload(proxy_port(&handle), host, port, &body);
+    assert!(reply.starts_with("HTTP/1.1 200 "), "{reply}");
+    assert_eq!(
+        received.recv_timeout(Duration::from_secs(5)).unwrap(),
+        body,
+        "the upstream receives the body unchanged"
+    );
+    let events = wait_for_event_count(&shared, 4);
+    assert!(matches!(
+        &events[3],
+        Event::Attempt(AttemptSnapshot::HttpRequest { body_bytes: 64, .. })
+    ));
+}
+
+/// A plain-HTTP upload over the read limit to a credential destination gets the plaintext
+/// credential refusal, which is audited, before the read-limit refusal.
+#[test]
+fn a_plain_http_upload_over_the_read_limit_to_a_credential_destination_is_refused_as_plaintext() {
+    let host = "plain-credential-upload.test";
+    let (port, received) = plain_upstream(None, b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+    let (controls, _) = credential_route(host, port, "PLAIN_UPLOAD_TOKEN");
+    let config = MitmConfig {
+        dns_overrides: vec![(host.to_string(), "127.0.0.1".parse().unwrap())],
+        response_limits: egress_gateway::ResponseLimits { max_body_bytes: 16 },
+        ..MitmConfig::default()
+    };
+    let handle = MitmInterceptor::start(
+        config,
+        controls,
+        Arc::new(RecordingInterceptor::allowing(Arc::default())),
+    )
+    .unwrap();
+
+    let reply = plain_upload(proxy_port(&handle), host, port, &[b'x'; 64]);
+    assert!(reply.starts_with("HTTP/1.1 403 "), "{reply}");
+    assert!(
+        reply.contains("credential not permitted on a plaintext request"),
+        "{reply}"
+    );
+    assert!(
+        received.recv_timeout(Duration::from_millis(500)).is_err(),
+        "the refused upload's body never reaches the upstream"
+    );
+}
+
+/// An upstream that answers and closes partway through a streamed upload ends the exchange
+/// promptly, and records the request as partly written, not complete.
+#[test]
+fn an_upstream_that_answers_mid_upload_ends_the_exchange_promptly() {
+    let host = "early-answer.test";
+    let (port, received) = plain_upstream(
+        Some(1024),
+        b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    );
+    let shared = Arc::new(Mutex::new(Vec::new()));
+    let config = MitmConfig {
+        dns_overrides: vec![(host.to_string(), "127.0.0.1".parse().unwrap())],
+        response_limits: egress_gateway::ResponseLimits { max_body_bytes: 16 },
+        ..MitmConfig::default()
+    };
+    let handle = MitmInterceptor::start(
+        config,
+        no_injection(),
+        Arc::new(RecordingInterceptor::allowing(shared.clone())),
+    )
+    .unwrap();
+
+    let started = Instant::now();
+    let reply = plain_upload(proxy_port(&handle), host, port, &vec![b'x'; 16 << 20]);
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "no wait for the upstream deadline: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        received.recv_timeout(Duration::from_secs(5)).unwrap().len(),
+        1024
+    );
+    // The upstream's own 413 doesn't reach the workload: the gateway reads a reply only after the
+    // whole request is written, so the failed write ends the exchange as a gateway failure.
+    assert!(reply.starts_with("HTTP/1.1 502 "), "{reply}");
+    assert!(reply.contains("upstream exchange"), "{reply}");
+    let events = wait_for_event_count(&shared, 5);
+    assert!(
+        matches!(
+            &events[4],
+            Event::Outcome(EffectKind::HttpRequest, EffectOutcome::Partial { .. })
+        ),
+        "{:?} reply: {}",
+        events[4],
+        reply.lines().next().unwrap_or("")
+    );
+}
+
+/// A request body over the read limit keeps the limit where the gateway reads the body whole: a
+/// credential destination is refused before any upstream request.
+#[test]
+fn an_upload_over_the_read_limit_to_a_credential_destination_is_refused() {
+    let host = "signed-upload.test";
+    let upstream = TlsUpstream::start(host);
+    let (controls, authorization) = credential_route(host, upstream.port(), "UPLOAD_TOKEN");
+    let config = MitmConfig {
+        response_limits: egress_gateway::ResponseLimits { max_body_bytes: 16 },
+        ..config_for(host, &upstream)
+    };
+    let handle = MitmInterceptor::start(
+        config,
+        controls,
+        Arc::new(RecordingInterceptor::allowing(Arc::default())),
+    )
+    .unwrap();
+
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, upstream.port());
+    client.send_request(
+        "POST",
+        "/upload",
+        &[("Authorization", authorization.as_str())],
+        &[b'x'; 64],
+    );
+    let response = client.read_response();
+    assert!(response.starts_with("HTTP/1.1 400 "), "{response}");
+    assert_eq!(
+        harness::header_value(&response, PROXY_ORIGIN_HEADER),
+        Some("refused"),
+        "{response}"
+    );
+    assert!(
+        response.contains(
+            "request body length 64 exceeds limit 16 for a destination with a credential"
+        ),
+        "{response}"
+    );
+    assert_eq!(upstream.request_count(), 0, "nothing reaches the upstream");
+}
+
+/// A workload that closes before sending its declared length fails the exchange instead of
+/// sending a short body upstream as complete.
+#[test]
+fn a_streamed_upload_cut_short_is_not_forwarded_as_complete() {
+    let host = "short-upload.test";
+    let upstream = TlsUpstream::start(host);
+    let config = MitmConfig {
+        response_limits: egress_gateway::ResponseLimits { max_body_bytes: 16 },
+        ..config_for(host, &upstream)
+    };
+    let shared = Arc::new(Mutex::new(Vec::new()));
+    let handle = MitmInterceptor::start(
+        config,
+        no_injection(),
+        Arc::new(RecordingInterceptor::allowing(shared.clone())),
+    )
+    .unwrap();
+
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, upstream.port());
+    client.send_raw(
+        format!(
+            "POST /upload HTTP/1.1\r\nHost: {host}:{}\r\nContent-Length: 64\r\n\r\n{}",
+            upstream.port(),
+            "x".repeat(20)
+        )
+        .as_bytes(),
+    );
+    client.abort();
+
+    // The request outcome records a partial write promptly, rather than a complete one or none
+    // until the exchange deadline.
+    let events = wait_for_event_count(&shared, 5);
+    assert!(
+        matches!(
+            &events[4],
+            Event::Outcome(EffectKind::HttpRequest, EffectOutcome::Partial { .. })
+        ),
+        "{:?}",
+        event_names(&events)
+    );
+    assert_eq!(
+        upstream.request_count(),
+        0,
+        "the upstream never completes a request"
+    );
 }
 
 /// An upstream that closes without a reply: the request outcome records the delivered bytes with

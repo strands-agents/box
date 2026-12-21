@@ -189,6 +189,28 @@ You have two ways out:
   from zero. For a box that was running, stop the run first, because `box profile clean` refuses a
   box that is still running.
 
+### A cap stops the box from starting
+
+```text
+strands-box: error[B0123]: this host cannot enforce `limits.memory`, so the box did not start: /sys/fs/cgroup is mounted read-only, as a container usually mounts it. ...
+```
+
+The profile sets a [workload cap](profiles-reference.md#workload-caps), and Box names it by its own
+key: `limits.memory` is your `workload.memory`. Box puts a capped box in a cgroup that systemd
+delegates to you. Started outside one in an SSH login, it asks your systemd to move it into one
+over your user bus, so it can't when no user manager or user bus of yours runs. Started by a
+service, it refuses rather than leave the service's cgroup. In most containers the cgroup file
+system is read-only or no service of yours manages it.
+
+- In a container, remove the `workload.*` keys and cap the container instead, such as with
+  Docker's `--pids-limit` and `--memory`, or the memory limit of a Kubernetes pod.
+- For a service, or a remote command with no login session, start the box under
+  `XDG_RUNTIME_DIR=/run/user/$(id -u) systemd-run --user --scope -- box run`, and keep your user
+  manager running: `loginctl enable-linger "$USER"`. An SSH login starts one. Or cap the service
+  itself and remove the `workload.*` keys.
+
+Run `box explain B0123` for the other reasons the message can give.
+
 ### The agent could change what a later run trusts
 
 ```text
@@ -427,7 +449,7 @@ Before the agent starts, the box checks that the
 
 | The message says | What to do |
 | --- | --- |
-| `cannot reach the credsd socket /run/credsd/credsd.sock` | The daemon isn't running, or it listens on another socket. Run `credsd status`. If the daemon is running, set `CREDSD_SOCKET` to its socket in the shell where you run `box run` ([Where the box finds the daemon](credentials.md#where-the-box-finds-the-daemon)). |
+| `cannot reach the credsd socket` | The daemon isn't running, or it listens on another socket. Run `credsd status`. If the daemon is running, set `CREDSD_SOCKET` to its socket in the shell where you run `box run` ([Where the box finds the daemon](credentials.md#where-the-box-finds-the-daemon)). If the message names credsd's per-user socket and says `Connection refused`, no daemon listens on that file: start the daemon again, such as with `credsd serve`, or delete the file. |
 | `credsd has no credential "work", or this box is not authorized for it` | The route names a credential that the daemon doesn't list for you. Run `creds list` to see your credentials, then fix the name in `secret.ref`, or create the credential with `creds bootstrap --credential work`. |
 | `credsd speaks protocol version 2, but this box requires version 1` | The daemon and `box` don't speak the same version. Upgrade the older one. |
 

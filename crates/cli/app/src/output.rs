@@ -21,13 +21,17 @@ pub(crate) fn json(output: &mut impl Write, value: &impl Serialize) -> io::Resul
     })
 }
 
-/// Writes `value` to `output` as one line of JSON, and takes a closed pipe as success.
-pub fn json_line<W: Write + ?Sized>(output: &mut W, value: &impl Serialize) -> io::Result<()> {
-    let mut output = output;
-    match json(&mut output, value).and_then(|()| writeln!(output)) {
+/// `result`, with a closed pipe taken as success.
+pub(crate) fn unless_closed(result: io::Result<()>) -> io::Result<()> {
+    match result {
         Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
         result => result,
     }
+}
+
+/// Writes `value` to `output` as one line of JSON, and takes a closed pipe as success.
+pub fn json_line<W: Write + ?Sized>(mut output: &mut W, value: &impl Serialize) -> io::Result<()> {
+    unless_closed(json(&mut output, value).and_then(|()| writeln!(output)))
 }
 
 #[cfg(test)]
