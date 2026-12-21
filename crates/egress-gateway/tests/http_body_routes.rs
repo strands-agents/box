@@ -8,8 +8,8 @@ use std::io;
 use std::sync::{Arc, Mutex};
 
 use egress_gateway::{
-    CapabilitySet, EffectAttempt, EffectInterceptor, EffectOutcome, EffectPermit, HttpBody,
-    HttpBodyFieldSpec, HttpBodyKind, HttpBodyRoute, HttpBodyValue, MitmConfig, MitmInterceptor,
+    CapabilitySet, EffectAttempt, EffectInterceptor, EffectOutcome, EffectPermit, HttpBodyRoute,
+    MitmConfig, MitmInterceptor,
 };
 
 use harness::{TlsUpstream, WorkloadClient};
@@ -30,25 +30,28 @@ struct BodyRecorder {
 impl EffectInterceptor for BodyRecorder {
     fn intercept(&self, attempt: &EffectAttempt<'_>) -> io::Result<Box<dyn EffectPermit>> {
         if let EffectAttempt::HttpRequest { body, .. } = attempt {
-            let seen = match body {
-                None => Seen::None,
-                Some(HttpBody::Fields(fields)) => Seen::Fields(
+            let seen = match (
+                body.and_then(|b| b.fields()),
+                body.and_then(|b| b.refusal()),
+            ) {
+                (None, None) => Seen::None,
+                (Some(fields), None) => Seen::Fields(
                     fields
                         .iter()
                         .map(|field| {
-                            let value = match &field.value {
-                                HttpBodyValue::String(value) => value.clone(),
-                                HttpBodyValue::Long(value) => value.to_string(),
-                                HttpBodyValue::Bool(value) => value.to_string(),
-                                HttpBodyValue::StringSet(values) => values.join(","),
-                                _ => panic!("unexpected future body value"),
-                            };
-                            (field.name.clone(), value)
+                            let value = field
+                                .as_string()
+                                .map(str::to_string)
+                                .or_else(|| field.as_long().map(|value| value.to_string()))
+                                .or_else(|| field.as_bool().map(|value| value.to_string()))
+                                .or_else(|| field.as_string_set().map(|values| values.join(",")))
+                                .expect("a field has one typed value");
+                            (field.name().to_string(), value)
                         })
                         .collect(),
                 ),
-                Some(HttpBody::Refused(refusal)) => Seen::Refused(refusal.to_string()),
-                Some(_) => panic!("unexpected future body"),
+                (None, Some(refusal)) => Seen::Refused(refusal),
+                (Some(_), Some(_)) => panic!("a body is either read or refused"),
             };
             self.seen.lock().unwrap().push(seen);
         }
@@ -71,13 +74,9 @@ fn route(host: &str, port: u16) -> HttpBodyRoute {
         &[format!("{host}:{port}/v1/")],
         vec!["POST".to_string()],
         1024,
-        vec![HttpBodyFieldSpec {
-            name: "space".to_string(),
-            pointer: "/filter/space".to_string(),
-            kind: HttpBodyKind::String,
-        }],
     )
     .unwrap()
+    .string_field("space", "/filter/space")
 }
 
 /// `headers` with `Content-Type: application/json` unless they name a Content-Type.
@@ -192,13 +191,9 @@ fn a_websocket_handshake_on_a_matching_route_carries_no_body() {
         &[format!("{host}:{}/v1/", upstream.port())],
         vec!["GET".to_string()],
         1024,
-        vec![HttpBodyFieldSpec {
-            name: "space".to_string(),
-            pointer: "/filter/space".to_string(),
-            kind: HttpBodyKind::String,
-        }],
     )
-    .unwrap();
+    .unwrap()
+    .string_field("space", "/filter/space");
     let config = MitmConfig {
         upstream_ca_pems: vec![upstream.ca_pem()],
         dns_overrides: vec![(host.to_string(), "127.0.0.1".parse().unwrap())],

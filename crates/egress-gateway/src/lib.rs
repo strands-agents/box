@@ -24,10 +24,7 @@ mod seams;
 mod transport;
 
 pub use audit::{Decision as AuditDecision, EgressDecision, RequestId};
-pub use body_fields::{
-    HttpBody, HttpBodyField, HttpBodyFieldSpec, HttpBodyKind, HttpBodyRefusal, HttpBodyRoute,
-    HttpBodyValue,
-};
+pub use body_fields::{HttpBody, HttpBodyField, HttpBodyRoute};
 pub use boundary::{
     HeaderMap, InterceptedRequest, InterceptedResponse, Mutation, MutationTarget, Target,
 };

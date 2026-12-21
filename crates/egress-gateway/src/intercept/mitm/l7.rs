@@ -413,10 +413,9 @@ async fn run_l7_legs(
                 )
         })
         .map(|route| route.read(&req.headers, &req.body, streamed.is_some()));
-    let body = body_read.as_ref().map(|read| match read {
-        Ok(fields) => HttpBody::Fields(fields),
-        Err(refusal) => HttpBody::Refused(*refusal),
-    });
+    let body = body_read
+        .as_ref()
+        .map(|read| HttpBody::read(read.as_deref().map_err(|refusal| *refusal)));
     let request_attempt = EffectAttempt::HttpRequest {
         host: &connect.host,
         port: connect.port,

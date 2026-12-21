@@ -46,7 +46,7 @@ which add seven names.
 | `event_schema_source` | The embedded Dogwood event schema text. |
 | `DecisionObserver` | A synchronous sink for each policy verdict. |
 | `ToolGrammar`, `ToolGrammars`, `ToolGrammarError` | One checked tool grammar from its `box.toml` table, the set a box installs with no two that share a name or a program, the action schema with their actions, and why one is refused. |
-| `HttpBodyFields`, `HttpBodyType`, `HttpBodyFieldsError` | The request-body fields a box declares for `http:request`, each with one type, which `validate_with_declarations`, `check_with_declarations`, and `open_staged_file_with_declarations` compose into the action schema as `context.input.body`, and why a declaration is refused. |
+| `HttpBodyFields`, `HttpBodyFieldsError` | The request-body fields a box declares for `http:request`, each added with one type by `add_string`, `add_long`, `add_bool`, or `add_string_set`, which `validate_with_declarations`, `check_with_declarations`, and `open_staged_file_with_declarations` compose into the action schema as `context.input.body`, and why a declaration is refused. |
 | `GrammarBindings`, `BindingRefusal` | The engine's tool grammars bound to each tool's opened program file and called name, which `PolicyEngine::bound_by` installs for the engine's life, and why declaring a tool or installing bindings from another engine is refused. |
 | `EgressPolicyInterceptor` and `ReplyReader` (`egress-adapter`), `ShellPolicyInterceptor` (`shell-adapter`), `ScriptPolicyInterceptor`, `ScriptPermit`, `ScriptRefusal`, and `RenameDestination` (`script-adapter`) | One adapter per enforcement point, each behind its own feature. `ReplyReader` reads one remote `tools/call` reply body, plain JSON or Server-Sent Events, as it grows, and finds the JSON-RPC reply to its request. |
 | `HistoryFlusher`, `HistoryFlushSnapshot` | Own one timer and observe its completed flush calls. |
@@ -245,7 +245,7 @@ above.
 
 `RuleId::as_str` returns the determining rule identifier. Default denials use
 `RuleId::DEFAULT_DENY`. A recorded `http:request` whose declared body the gateway could not read is
-denied `Forbidden` with `RuleId::HTTP_BODY_REFUSED` when the rules permit it or match nothing; an
+denied `Forbidden` with the rule `<http-body-refused>` when the rules permit it or match nothing; an
 authored `forbid` keeps its own rule. The denial's one `PolicyAttribution` carries the refusal as
 its `description`, which names no body content. An admitted request's declared body is also carried
 on its `::response` or `::error`. Log-only mode flips that denial like any other recorded one.

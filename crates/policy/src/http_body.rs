@@ -3,7 +3,7 @@
 //! | Item | Role |
 //! |---|---|
 //! | [`HttpBodyFields`] | the declared fields, checked, which the engine's openers take |
-//! | [`HttpBodyType`] | the type of one declared field |
+//! | `HttpBodyType` | the type of one declared field |
 //! | `HttpBodyInput` | what one request carries: the declared values, or why the body was refused |
 
 use std::collections::BTreeMap;
@@ -11,8 +11,7 @@ use std::fmt;
 
 /// The type of one declared body field, as a rule reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum HttpBodyType {
+pub(crate) enum HttpBodyType {
     /// A Cedar `String`.
     String,
     /// A Cedar `Long`.
@@ -58,34 +57,50 @@ pub(crate) const FRAGMENT_MARKER: &str = "// strands-box: http-request body fiel
 const BODY_TYPE: &str = "HttpRequestBody";
 
 impl HttpBodyFields {
-    /// Hold `fields`, or refuse a name that is not a Cedar identifier or is declared twice.
-    pub fn new(
-        fields: impl IntoIterator<Item = (String, HttpBodyType)>,
-    ) -> Result<Self, HttpBodyFieldsError> {
-        let mut held = BTreeMap::new();
-        for (name, kind) in fields {
-            if crate::schema::cedar_identifier(&name) != name {
-                return Err(HttpBodyFieldsError(format!(
-                    "body field name {name:?} is not a Cedar identifier: use letters, digits, and \
-                     `_`, not starting with a digit, and not a Cedar keyword"
-                )));
-            }
-            if let Some(first) = held.insert(name.clone(), kind)
-                && first != kind
-            {
-                return Err(HttpBodyFieldsError(format!(
-                    "body field `{name}` is declared as both {} and {}",
-                    first.cedar(),
-                    kind.cedar()
-                )));
+    /// Declare `name` as a Cedar `String`, or refuse it as [`Self::add_long`] says.
+    pub fn add_string(&mut self, name: &str) -> Result<(), HttpBodyFieldsError> {
+        self.add(name, HttpBodyType::String)
+    }
+
+    /// Declare `name` as a Cedar `Long`, or refuse a name that is not a Cedar identifier or that
+    /// is already declared with another type.
+    pub fn add_long(&mut self, name: &str) -> Result<(), HttpBodyFieldsError> {
+        self.add(name, HttpBodyType::Long)
+    }
+
+    /// Declare `name` as a Cedar `Bool`, or refuse it as [`Self::add_long`] says.
+    pub fn add_bool(&mut self, name: &str) -> Result<(), HttpBodyFieldsError> {
+        self.add(name, HttpBodyType::Bool)
+    }
+
+    /// Declare `name` as a Cedar `Set<String>`, or refuse it as [`Self::add_long`] says.
+    pub fn add_string_set(&mut self, name: &str) -> Result<(), HttpBodyFieldsError> {
+        self.add(name, HttpBodyType::StringSet)
+    }
+
+    fn add(&mut self, name: &str, kind: HttpBodyType) -> Result<(), HttpBodyFieldsError> {
+        if crate::schema::cedar_identifier(name) != name {
+            return Err(HttpBodyFieldsError(format!(
+                "body field name {name:?} is not a Cedar identifier: use letters, digits, and \
+                 `_`, not starting with a digit, and not a Cedar keyword"
+            )));
+        }
+        match self.0.get(name) {
+            Some(first) if *first != kind => Err(HttpBodyFieldsError(format!(
+                "body field `{name}` is declared as both {} and {}",
+                first.cedar(),
+                kind.cedar()
+            ))),
+            _ => {
+                self.0.insert(name.to_string(), kind);
+                Ok(())
             }
         }
-        Ok(Self(held))
     }
 
     /// Whether no field is declared, so `http:request` has no `body` attribute.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
@@ -258,12 +273,11 @@ mod tests {
     use super::*;
 
     fn fields(declared: &[(&str, HttpBodyType)]) -> Result<HttpBodyFields, String> {
-        HttpBodyFields::new(
-            declared
-                .iter()
-                .map(|(name, kind)| ((*name).to_string(), *kind)),
-        )
-        .map_err(|error| error.to_string())
+        let mut fields = HttpBodyFields::default();
+        for (name, kind) in declared {
+            fields.add(name, *kind).map_err(|error| error.to_string())?;
+        }
+        Ok(fields)
     }
 
     #[test]
@@ -286,6 +300,31 @@ mod tests {
         assert_eq!(error, "body field `v` is declared as both String and Long");
         let kept = fields(&[("v", HttpBodyType::Long), ("v", HttpBodyType::Long)]).unwrap();
         assert_eq!(kept.0.get("v"), Some(&HttpBodyType::Long));
+    }
+
+    #[test]
+    fn each_add_method_declares_its_own_type() {
+        let mut fields = HttpBodyFields::default();
+        fields.add_string("s").unwrap();
+        fields.add_long("l").unwrap();
+        fields.add_bool("b").unwrap();
+        fields.add_string_set("t").unwrap();
+        let declared: Vec<_> = fields
+            .0
+            .iter()
+            .map(|(name, kind)| (name.as_str(), *kind))
+            .collect();
+        assert_eq!(
+            declared,
+            [
+                ("b", HttpBodyType::Bool),
+                ("l", HttpBodyType::Long),
+                ("s", HttpBodyType::String),
+                ("t", HttpBodyType::StringSet),
+            ]
+        );
+        let error = fields.add_long("s").unwrap_err().to_string();
+        assert_eq!(error, "body field `s` is declared as both String and Long");
     }
 
     #[test]

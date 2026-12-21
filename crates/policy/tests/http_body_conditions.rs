@@ -20,16 +20,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use dogwood_local_engine::DurableTemporalEngine;
-use egress_gateway::{
-    CapabilitySet, HttpBodyFieldSpec, HttpBodyKind, HttpBodyRoute, MitmConfig, MitmHandle,
-    MitmInterceptor,
-};
+use egress_gateway::{CapabilitySet, HttpBodyRoute, MitmConfig, MitmHandle, MitmInterceptor};
 use policy::{
     Decision, DecisionObserver, DenyReason, EgressPolicyInterceptor, GovernedBox, HttpBodyFields,
-    HttpBodyType, Operator, Policy, PolicyEngine, Principal, RuleId, ToolGrammars,
+    Operator, Policy, PolicyEngine, Principal, ToolGrammars,
 };
 
 use harness::{TlsUpstream, WorkloadClient};
+
+/// The rule a denial of a refused body names.
+const BODY_REFUSED: &str = "<http-body-refused>";
 
 const TRANSPORT: &str = r#"
 permit(principal, action == Box::Action::"net:connect", resource);
@@ -51,33 +51,21 @@ when { context.input has body && context.input.body has draft && context.input.b
 "#;
 
 fn declared() -> HttpBodyFields {
-    HttpBodyFields::new([
-        ("space".to_string(), HttpBodyType::String),
-        ("limit".to_string(), HttpBodyType::Long),
-        ("draft".to_string(), HttpBodyType::Bool),
-        ("labels".to_string(), HttpBodyType::StringSet),
-    ])
-    .expect("the fields are valid")
+    let mut fields = HttpBodyFields::default();
+    fields.add_string("space").expect("a valid name");
+    fields.add_long("limit").expect("a valid name");
+    fields.add_bool("draft").expect("a valid name");
+    fields.add_string_set("labels").expect("a valid name");
+    fields
 }
 
 fn route(destination: &str) -> HttpBodyRoute {
-    let field = |name: &str, pointer: &str, kind| HttpBodyFieldSpec {
-        name: name.to_string(),
-        pointer: pointer.to_string(),
-        kind,
-    };
-    HttpBodyRoute::new(
-        &[destination.to_string()],
-        vec!["POST".to_string()],
-        256,
-        vec![
-            field("space", "/filter/space", HttpBodyKind::String),
-            field("limit", "/limit", HttpBodyKind::Long),
-            field("draft", "/draft", HttpBodyKind::Bool),
-            field("labels", "/labels", HttpBodyKind::StringSet),
-        ],
-    )
-    .unwrap()
+    HttpBodyRoute::new(&[destination.to_string()], vec!["POST".to_string()], 256)
+        .unwrap()
+        .string_field("space", "/filter/space")
+        .long_field("limit", "/limit")
+        .bool_field("draft", "/draft")
+        .string_set_field("labels", "/labels")
 }
 
 fn sources(rules: &str) -> Vec<Policy> {
@@ -291,7 +279,7 @@ fn each_unreadable_body_is_a_recorded_forbid_that_fails_closed_when_enforced() {
     let responses = send_tls(&gateway, host, &upstream, &requests);
     for ((status, response), (_, body, reason)) in responses.iter().zip(cases) {
         assert_eq!(*status, 403, "{response}");
-        assert!(response.contains(RuleId::HTTP_BODY_REFUSED), "{response}");
+        assert!(response.contains(BODY_REFUSED), "{response}");
         assert!(response.contains(reason), "{reason}: {response}");
         assert_eq!(
             response.matches("The request body was refused").count(),
@@ -316,7 +304,7 @@ fn each_unreadable_body_is_a_recorded_forbid_that_fails_closed_when_enforced() {
             matches!(
                 &verdict,
                 Decision::Deny { reason: DenyReason::Forbidden, rule, .. }
-                    if rule.as_str() == RuleId::HTTP_BODY_REFUSED
+                    if rule.as_str() == BODY_REFUSED
             ),
             "{verdict:?}"
         );
@@ -347,7 +335,7 @@ fn log_only_mode_records_a_refused_body_as_a_would_deny_and_forwards_it() {
         matches!(
             &verdicts[0],
             Decision::Allow { rule, would_deny: Some(DenyReason::Forbidden), .. }
-                if rule.as_str() == RuleId::HTTP_BODY_REFUSED
+                if rule.as_str() == BODY_REFUSED
         ),
         "the refused body is a recorded would-deny: {:?}",
         verdicts[0]
@@ -568,13 +556,9 @@ fn a_body_value_the_declarations_do_not_type_fails_the_request_schema_gate() {
         &[format!("{host}:{}/v1/", upstream.port())],
         vec!["POST".to_string()],
         256,
-        vec![HttpBodyFieldSpec {
-            name: "space".to_string(),
-            pointer: "/filter/space".to_string(),
-            kind: HttpBodyKind::Long,
-        }],
     )
-    .unwrap();
+    .unwrap()
+    .long_field("space", "/filter/space");
     let config = MitmConfig {
         http_body_routes: vec![mismatched],
         ..tls_config(host, &upstream)
@@ -585,7 +569,7 @@ fn a_body_value_the_declarations_do_not_type_fails_the_request_schema_gate() {
         false,
         config,
     );
-    let statuses: Vec<u16> = send_tls(
+    let responses = send_tls(
         &gateway,
         host,
         &upstream,
@@ -593,11 +577,11 @@ fn a_body_value_the_declarations_do_not_type_fails_the_request_schema_gate() {
             (&[], br#"{"other":1}"#),
             (&[], br#"{"filter":{"space":7}}"#),
         ],
-    )
-    .into_iter()
-    .map(|(status, _)| status)
-    .collect();
+    );
+    let statuses: Vec<u16> = responses.iter().map(|(status, _)| *status).collect();
     assert_eq!(statuses, [200, 403]);
+    // The gateway read the integer, so the schema gate denied it, not a body refusal.
+    assert!(!responses[1].1.contains(BODY_REFUSED), "{}", responses[1].1);
     assert_eq!(upstream.request_count(), 1);
 }
 
@@ -672,7 +656,7 @@ when { context.input.path == "/v1/search" };"#,
         matches!(
             &gateway.verdicts.http()[..],
             [Decision::Deny { reason: DenyReason::Forbidden, rule, .. }]
-                if rule.as_str() != RuleId::HTTP_BODY_REFUSED
+                if rule.as_str() != BODY_REFUSED
         ),
         "{:?}",
         gateway.verdicts.http()

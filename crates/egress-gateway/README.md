@@ -15,7 +15,7 @@ operators inspecting egress decisions.
 
 ## Public Interface
 
-The crate root is the complete public API — 45 names, 39 unconditional and 6
+The crate root is the complete public API — 42 names, 36 unconditional and 6
 behind the `tls-intercept` feature:
 
 | Area | Items |
@@ -25,8 +25,8 @@ behind the `tls-intercept` feature:
 | Credential mutators | `CapabilitySet`, `CredentialCapability` |
 | Host spelling | `is_bindable_host`, `normalize_host` |
 | Effect lifecycle | `EffectAttempt`, `EffectInterceptor`, `EffectOutcome`, `EffectPermit`, `McpFrame`, `McpListReply`, `McpSource`, `ReplyObserver` |
-| Request-body fields | `HttpBody`, `HttpBodyField`, `HttpBodyFieldSpec`, `HttpBodyKind`, `HttpBodyRefusal`, `HttpBodyRoute`, `HttpBodyValue` |
-| Remote MCP | `McpTarget`, `McpTargetIdentity`, `canonicalize_mcp_frame`, `mcp_denial_response`, `refuse_duplicate_mcp_keys` |
+| Request-body fields | `HttpBody`, `HttpBodyField`, `HttpBodyRoute` |
+| Remote MCP | `McpTarget`, `McpTargetIdentity`, `canonicalize_mcp_frame`, `canonicalize_resource_uri`, `mcp_denial_response`, `refuse_duplicate_mcp_keys` |
 | Audit seam | `Emitter`, `StubEmitter` |
 | Errors | `PROXY_ORIGIN_HEADER`, `PROXY_ORIGIN_VALUE`, `ProxyError`, `Result` |
 | Default adapter | `BackendDial`, `HostRoots`, `MitmConfig`, `MitmHandle`, `MitmInterceptor`, `ResponseLimits` |
@@ -74,15 +74,17 @@ query string and is the path the workload sent, captured before any credential
 edit. `HttpRequest::body_bytes` is the complete request body length. Response release requires
 no upfront body length.
 
-`HttpRequest::body` is `None` unless an `HttpBodyRoute` in `MitmConfig::http_body_routes` matches the
-request's host, port, path, and method, and the request is not a WebSocket handshake. On a match it
-is `HttpBody::Fields`, the declared fields the JSON object body holds, or `HttpBody::Refused` with
-why the body can't be read: too large or streamed, a `Content-Encoding` other than `identity`, a
-`Content-Type` that isn't UTF-8 `application/json` or `+json`, not a JSON object, a duplicate key, a
-key that case-folds onto a declared field's key in an object on that field's path, or a field of the
-wrong type. The first matching route reads the
-body; Box refuses overlapping routes before it starts the gateway. A refusal names no body content,
-and `HttpBodyField`'s `Debug` omits its value. The gateway refuses nothing itself on a refused body:
+An `HttpBodyRoute` names destinations, methods, and a byte limit, and each `string_field`,
+`long_field`, `bool_field`, or `string_set_field` call adds one typed field at a JSON pointer.
+`HttpRequest::body` is `None` unless an `HttpBodyRoute` in `MitmConfig::http_body_routes` matches
+the request's host, port, path, and method, and the request is not a WebSocket handshake. On a match
+`HttpBody::fields` returns the declared fields the JSON object body holds, each read through the
+`HttpBodyField` accessor for its type, or `HttpBody::refusal` says why the body can't be read:
+too large or streamed, a `Content-Encoding` other than `identity`, a `Content-Type` that isn't
+UTF-8 `application/json` or `+json`, not a JSON object, a duplicate key, a key that case-folds
+onto a declared field's key in an object on that field's path, or a field of the wrong type. The
+first matching route reads the body; Box refuses overlapping routes before it starts the gateway.
+A refusal names no body content, and `HttpBodyField`'s `Debug` omits its value. The gateway refuses nothing itself on a refused body:
 the interceptor decides, so a policy log-only mode can still let it through.
 
 For an MCP request, `HttpRequest::mcp_source` identifies the HTTP method, upstream scheme, host, port,

@@ -60,7 +60,7 @@ pub use dogwood::event_schema_source;
 pub use error::{PolicyDiagnostic, PolicyError, PolicyStagingError};
 pub use grammar::{BindingRefusal, GrammarBindings, ToolGrammar, ToolGrammarError, ToolGrammars};
 pub use history_flush::{HistoryFlushSnapshot, HistoryFlusher};
-pub use http_body::{HttpBodyFields, HttpBodyFieldsError, HttpBodyType};
+pub use http_body::{HttpBodyFields, HttpBodyFieldsError};
 pub use mcp_schema::{
     McpSchemaError, OmittedTool, compose_action_schema, generate_mcp_schema,
     generate_mcp_schema_with_omissions, validate_mcp_schema_composition,

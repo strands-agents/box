@@ -58,26 +58,6 @@ pub(crate) enum HttpBodyFieldType {
     StringSet,
 }
 
-impl HttpBodyFieldType {
-    fn policy(self) -> policy::HttpBodyType {
-        match self {
-            Self::String => policy::HttpBodyType::String,
-            Self::Long => policy::HttpBodyType::Long,
-            Self::Bool => policy::HttpBodyType::Bool,
-            Self::StringSet => policy::HttpBodyType::StringSet,
-        }
-    }
-
-    fn gateway(self) -> egress_gateway::HttpBodyKind {
-        match self {
-            Self::String => egress_gateway::HttpBodyKind::String,
-            Self::Long => egress_gateway::HttpBodyKind::Long,
-            Self::Bool => egress_gateway::HttpBodyKind::Bool,
-            Self::StringSet => egress_gateway::HttpBodyKind::StringSet,
-        }
-    }
-}
-
 /// The largest body any table may read: the most the egress gateway holds of one request.
 fn read_limit() -> usize {
     egress_gateway::ResponseLimits::default().max_body_bytes
@@ -181,19 +161,20 @@ impl HttpBodyEntry {
 
     /// This table as the route the gateway reads bodies by.
     fn route(&self) -> Result<egress_gateway::HttpBodyRoute, String> {
-        egress_gateway::HttpBodyRoute::new(
+        let route = egress_gateway::HttpBodyRoute::new(
             &self.destinations,
             self.methods.clone(),
             self.max_bytes,
-            self.fields
-                .iter()
-                .map(|(name, field)| egress_gateway::HttpBodyFieldSpec {
-                    name: name.clone(),
-                    pointer: field.pointer.clone(),
-                    kind: field.kind.gateway(),
-                })
-                .collect(),
-        )
+        )?;
+        Ok(self.fields.iter().fold(route, |route, (name, field)| {
+            let pointer = &field.pointer;
+            match field.kind {
+                HttpBodyFieldType::String => route.string_field(name, pointer),
+                HttpBodyFieldType::Long => route.long_field(name, pointer),
+                HttpBodyFieldType::Bool => route.bool_field(name, pointer),
+                HttpBodyFieldType::StringSet => route.string_set_field(name, pointer),
+            }
+        }))
     }
 }
 
@@ -237,15 +218,19 @@ pub(crate) fn declarations(
             }
         }
     }
-    policy::HttpBodyFields::new(
-        tables
-            .values()
-            .flat_map(|entry| entry.fields.iter())
-            .map(|(name, field)| (name.clone(), field.kind.policy())),
-    )
-    .map_err(|error| ConfigError::Contract {
-        reason: format!("`[http-body]`: {error}"),
-    })
+    let mut declared = policy::HttpBodyFields::default();
+    for (name, field) in tables.values().flat_map(|entry| entry.fields.iter()) {
+        match field.kind {
+            HttpBodyFieldType::String => declared.add_string(name),
+            HttpBodyFieldType::Long => declared.add_long(name),
+            HttpBodyFieldType::Bool => declared.add_bool(name),
+            HttpBodyFieldType::StringSet => declared.add_string_set(name),
+        }
+        .map_err(|error| ConfigError::Contract {
+            reason: format!("`[http-body]`: {error}"),
+        })?;
+    }
+    Ok(declared)
 }
 
 fn type_name(kind: HttpBodyFieldType) -> &'static str {
@@ -342,8 +327,31 @@ fields.labels = { pointer = "/labels", type = "string_set" }
     fn a_table_loads_with_the_default_max_bytes_and_composes_its_fields() {
         let tables = validated(SEARCH).expect("the table loads");
         assert_eq!(tables["search"].max_bytes, 65536);
-        assert!(!declarations(&tables).unwrap().is_empty());
-        assert_eq!(routes(&tables).unwrap().len(), 1);
+        let mut declared = policy::HttpBodyFields::default();
+        declared.add_string("space").unwrap();
+        declared.add_long("limit").unwrap();
+        declared.add_bool("draft").unwrap();
+        declared.add_string_set("labels").unwrap();
+        assert_eq!(declarations(&tables).unwrap(), declared);
+        let routes = routes(&tables).unwrap();
+        let expected = egress_gateway::HttpBodyRoute::new(
+            &["api.example.com/v1/search".to_string()],
+            vec!["POST".to_string()],
+            65536,
+        )
+        .unwrap()
+        .bool_field("draft", "/draft")
+        .string_set_field("labels", "/labels")
+        .long_field("limit", "/limit")
+        .string_field("space", "/filter/space");
+        // The route has no equality, and its Debug names each field's pointer and type.
+        assert_eq!(
+            routes
+                .iter()
+                .map(|route| format!("{route:?}"))
+                .collect::<Vec<_>>(),
+            [format!("{expected:?}")]
+        );
     }
 
     #[test]

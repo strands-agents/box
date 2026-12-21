@@ -1072,31 +1072,30 @@ fn authorize(
 
 /// What the gateway read of a declared body, as the authority decides it.
 fn body_input(body: egress_gateway::HttpBody<'_>) -> HttpBodyInput {
-    match body {
-        egress_gateway::HttpBody::Fields(fields) => HttpBodyInput::Fields(
-            fields
-                .iter()
-                .filter_map(|field| {
-                    let value = match &field.value {
-                        egress_gateway::HttpBodyValue::String(value) => {
-                            HttpBodyValue::String(value.clone())
-                        }
-                        egress_gateway::HttpBodyValue::Long(value) => HttpBodyValue::Long(*value),
-                        egress_gateway::HttpBodyValue::Bool(value) => HttpBodyValue::Bool(*value),
-                        egress_gateway::HttpBodyValue::StringSet(values) => {
-                            HttpBodyValue::StringSet(values.clone())
-                        }
-                        // A value this build cannot type is left out, so no rule reads it.
-                        _ => return None,
-                    };
-                    Some((field.name.clone(), value))
-                })
-                .collect(),
-        ),
-        egress_gateway::HttpBody::Refused(refusal) => HttpBodyInput::Refused(refusal.to_string()),
-        // A body this build cannot read is refused.
-        _ => HttpBodyInput::Refused("the body is in a form this build cannot read".to_string()),
-    }
+    let Some(fields) = body.fields() else {
+        return HttpBodyInput::Refused(
+            body.refusal()
+                .unwrap_or_else(|| "the body is in a form this build cannot read".to_string()),
+        );
+    };
+    HttpBodyInput::Fields(
+        fields
+            .iter()
+            .filter_map(|field| {
+                let value = if let Some(value) = field.as_string() {
+                    HttpBodyValue::String(value.to_string())
+                } else if let Some(value) = field.as_long() {
+                    HttpBodyValue::Long(value)
+                } else if let Some(value) = field.as_bool() {
+                    HttpBodyValue::Bool(value)
+                } else {
+                    // A value no accessor reads is left out, so no rule reads it.
+                    HttpBodyValue::StringSet(field.as_string_set()?.to_vec())
+                };
+                Some((field.name().to_string(), value))
+            })
+            .collect(),
+    )
 }
 
 fn diagnostic_context(value: &str) -> String {

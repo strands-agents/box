@@ -2,10 +2,9 @@
 //!
 //! | Item | Role |
 //! |---|---|
-//! | [`HttpBodyRoute`] | which requests a declaration reads, and the fields it reads |
-//! | [`HttpBodyField`] | one declared field a body carried, with its typed value |
-//! | [`HttpBodyRefusal`] | why a body on a matching route was not read, for a policy denial |
-//! | [`HttpBody`] | what an `HttpRequest` attempt carries: the fields, or the refusal |
+//! | [`HttpBodyRoute`] | which requests a declaration reads, and the typed fields it reads |
+//! | [`HttpBody`] | what an `HttpRequest` attempt carries: the fields read, or why none were |
+//! | [`HttpBodyField`] | one declared field a body carried, read through its typed accessor |
 
 use std::fmt;
 
@@ -15,8 +14,7 @@ use crate::boundary::HeaderMap;
 
 /// The type a declared body field must have.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum HttpBodyKind {
+pub(crate) enum HttpBodyKind {
     /// A JSON string.
     String,
     /// A JSON integer that fits an `i64`.
@@ -40,13 +38,13 @@ impl fmt::Display for HttpBodyKind {
 
 /// One declared field: the name policy reads, the RFC 6901 pointer into the body, and its type.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HttpBodyFieldSpec {
+pub(crate) struct HttpBodyFieldSpec {
     /// The attribute a rule reads as `context.input.body.<name>`.
-    pub name: String,
+    pub(crate) name: String,
     /// The RFC 6901 JSON pointer that locates the value in the body.
-    pub pointer: String,
+    pub(crate) pointer: String,
     /// The type the value must have.
-    pub kind: HttpBodyKind,
+    pub(crate) kind: HttpBodyKind,
 }
 
 /// Which requests a declaration reads, and the fields it reads from each body.
@@ -63,13 +61,13 @@ pub struct HttpBodyRoute {
 }
 
 impl HttpBodyRoute {
-    /// A route over `destinations`, each a destination pattern as `[egress.<name>]` writes one, or
-    /// why it cannot be one: a pattern that does not parse, no method, or a zero `max_bytes`.
+    /// A route over `destinations`, each a destination pattern as `[egress.<name>]` writes one, that
+    /// reads no field yet, or why it cannot be one: a pattern that does not parse, no method, or a
+    /// zero `max_bytes`.
     pub fn new(
         destinations: &[String],
         methods: Vec<String>,
         max_bytes: usize,
-        fields: Vec<HttpBodyFieldSpec>,
     ) -> Result<Self, String> {
         let destinations = destinations
             .iter()
@@ -91,12 +89,45 @@ impl HttpBodyRoute {
             destinations,
             methods,
             max_bytes,
-            fields,
+            fields: Vec::new(),
         })
     }
 
+    /// This route, also reading `name` at the RFC 6901 `pointer` as a JSON string.
+    #[must_use]
+    pub fn string_field(self, name: &str, pointer: &str) -> Self {
+        self.field(name, pointer, HttpBodyKind::String)
+    }
+
+    /// This route, also reading `name` at `pointer` as a JSON integer that fits an `i64`.
+    #[must_use]
+    pub fn long_field(self, name: &str, pointer: &str) -> Self {
+        self.field(name, pointer, HttpBodyKind::Long)
+    }
+
+    /// This route, also reading `name` at `pointer` as a JSON `true` or `false`.
+    #[must_use]
+    pub fn bool_field(self, name: &str, pointer: &str) -> Self {
+        self.field(name, pointer, HttpBodyKind::Bool)
+    }
+
+    /// This route, also reading `name` at `pointer` as a JSON array whose every element is a string.
+    #[must_use]
+    pub fn string_set_field(self, name: &str, pointer: &str) -> Self {
+        self.field(name, pointer, HttpBodyKind::StringSet)
+    }
+
+    fn field(mut self, name: &str, pointer: &str, kind: HttpBodyKind) -> Self {
+        self.fields.push(HttpBodyFieldSpec {
+            name: name.to_string(),
+            pointer: pointer.to_string(),
+            kind,
+        });
+        self
+    }
+
     /// Whether a request with `method` to `destination` is one this route reads.
-    pub fn matches(&self, method: &str, destination: &credentials::Destination<'_>) -> bool {
+    pub(crate) fn matches(&self, method: &str, destination: &credentials::Destination<'_>) -> bool {
         self.methods
             .iter()
             .any(|declared| declared.eq_ignore_ascii_case(method))
@@ -187,8 +218,7 @@ impl HttpBodyRoute {
 
 /// The typed value of one declared body field.
 #[derive(Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum HttpBodyValue {
+pub(crate) enum HttpBodyValue {
     /// A JSON string.
     String(String),
     /// A JSON integer that fits an `i64`.
@@ -203,9 +233,53 @@ pub enum HttpBodyValue {
 #[derive(Clone, PartialEq, Eq)]
 pub struct HttpBodyField {
     /// The declared field name.
-    pub name: String,
+    pub(crate) name: String,
     /// The value the body carried at the field's pointer.
-    pub value: HttpBodyValue,
+    pub(crate) value: HttpBodyValue,
+}
+
+impl HttpBodyField {
+    /// The declared field name, as a rule reads it under `context.input.body`.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The value, when the field is declared as a string.
+    #[must_use]
+    pub fn as_string(&self) -> Option<&str> {
+        match &self.value {
+            HttpBodyValue::String(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    /// The value, when the field is declared as an integer.
+    #[must_use]
+    pub fn as_long(&self) -> Option<i64> {
+        match self.value {
+            HttpBodyValue::Long(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    /// The value, when the field is declared as a boolean.
+    #[must_use]
+    pub fn as_bool(&self) -> Option<bool> {
+        match self.value {
+            HttpBodyValue::Bool(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    /// The values, when the field is declared as an array of strings.
+    #[must_use]
+    pub fn as_string_set(&self) -> Option<&[String]> {
+        match &self.value {
+            HttpBodyValue::StringSet(values) => Some(values),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Debug for HttpBodyField {
@@ -221,8 +295,7 @@ impl fmt::Debug for HttpBodyField {
 
 /// Why a body on a matching route was not read; each reason names no body content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum HttpBodyRefusal<'a> {
+pub(crate) enum HttpBodyRefusal<'a> {
     /// The body is larger than the route reads, or too large for the gateway to hold.
     TooLarge {
         /// The largest body the route reads.
@@ -361,14 +434,46 @@ fn is_json_content_type(headers: &HeaderMap) -> bool {
     })
 }
 
-/// What an `HttpRequest` attempt to a declared route carries about its body.
+/// What an `HttpRequest` attempt to a declared route carries about its body: the declared fields
+/// it carried, or why the gateway could not read it, in which case policy must deny the request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum HttpBody<'a> {
-    /// The body was read: each declared field it carried, with its value.
+pub struct HttpBody<'a>(BodyRead<'a>);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BodyRead<'a> {
     Fields(&'a [HttpBodyField]),
-    /// The body was not read, so policy must deny the request.
     Refused(HttpBodyRefusal<'a>),
+}
+
+impl<'a> HttpBody<'a> {
+    #[cfg_attr(
+        not(feature = "tls-intercept"),
+        expect(dead_code, reason = "only the TLS-capable L7 leg reads a body")
+    )]
+    pub(crate) fn read(read: Result<&'a [HttpBodyField], HttpBodyRefusal<'a>>) -> Self {
+        Self(match read {
+            Ok(fields) => BodyRead::Fields(fields),
+            Err(refusal) => BodyRead::Refused(refusal),
+        })
+    }
+
+    /// The declared fields the body carried, or `None` when the gateway could not read it.
+    #[must_use]
+    pub fn fields(&self) -> Option<&'a [HttpBodyField]> {
+        match self.0 {
+            BodyRead::Fields(fields) => Some(fields),
+            BodyRead::Refused(_) => None,
+        }
+    }
+
+    /// Why the gateway could not read the body, naming no body content, or `None` when it did.
+    #[must_use]
+    pub fn refusal(&self) -> Option<String> {
+        match self.0 {
+            BodyRead::Fields(_) => None,
+            BodyRead::Refused(refusal) => Some(refusal.to_string()),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -376,20 +481,15 @@ mod tests {
     use super::*;
 
     fn route(fields: &[(&str, &str, HttpBodyKind)]) -> HttpBodyRoute {
-        HttpBodyRoute::new(
+        let route = HttpBodyRoute::new(
             &["api.example.com/v1/".to_string()],
             vec!["POST".to_string()],
             80,
-            fields
-                .iter()
-                .map(|(name, pointer, kind)| HttpBodyFieldSpec {
-                    name: (*name).to_string(),
-                    pointer: (*pointer).to_string(),
-                    kind: *kind,
-                })
-                .collect(),
         )
-        .unwrap()
+        .unwrap();
+        fields.iter().fold(route, |route, (name, pointer, kind)| {
+            route.field(name, pointer, *kind)
+        })
     }
 
     #[test]
@@ -402,7 +502,6 @@ mod tests {
                     .collect::<Vec<_>>(),
                 methods.iter().map(|m| m.to_string()).collect(),
                 max_bytes,
-                Vec::new(),
             )
         };
         assert!(new(&["api.example.com"], &["POST"], 1).is_ok());
@@ -541,12 +640,55 @@ mod tests {
     }
 
     #[test]
+    fn each_accessor_reads_only_its_own_type_and_a_body_is_fields_or_a_refusal() {
+        let route = HttpBodyRoute::new(
+            &["api.example.com/v1/".to_string()],
+            vec!["POST".to_string()],
+            80,
+        )
+        .unwrap()
+        .string_field("s", "/s")
+        .long_field("l", "/l")
+        .bool_field("b", "/b")
+        .string_set_field("t", "/t");
+        let fields = read(&route, r#"{"s":"x","l":5,"b":true,"t":["a"]}"#).unwrap();
+        let body = HttpBody::read(Ok(&fields));
+        assert!(body.refusal().is_none());
+        let fields = body.fields().unwrap();
+        let names: Vec<_> = fields.iter().map(HttpBodyField::name).collect();
+        assert_eq!(names, ["s", "l", "b", "t"]);
+        let typed = |field: &HttpBodyField| {
+            (
+                field.as_string().is_some(),
+                field.as_long().is_some(),
+                field.as_bool().is_some(),
+                field.as_string_set().is_some(),
+            )
+        };
+        assert_eq!(typed(&fields[0]), (true, false, false, false));
+        assert_eq!(fields[0].as_string(), Some("x"));
+        assert_eq!(typed(&fields[1]), (false, true, false, false));
+        assert_eq!(fields[1].as_long(), Some(5));
+        assert_eq!(typed(&fields[2]), (false, false, true, false));
+        assert_eq!(fields[2].as_bool(), Some(true));
+        assert_eq!(typed(&fields[3]), (false, false, false, true));
+        assert_eq!(fields[3].as_string_set(), Some(&["a".to_string()][..]));
+
+        let refused = HttpBody::read(Err(HttpBodyRefusal::NotObject));
+        assert!(refused.fields().is_none());
+        assert_eq!(
+            refused.refusal(),
+            Some(HttpBodyRefusal::NotObject.to_string())
+        );
+    }
+
+    #[test]
     fn debug_names_a_field_and_never_its_value() {
         let field = HttpBodyField {
             name: "space".into(),
             value: HttpBodyValue::String("secret-space".into()),
         };
-        let printed = format!("{:?}", HttpBody::Fields(std::slice::from_ref(&field)));
+        let printed = format!("{:?}", HttpBody::read(Ok(std::slice::from_ref(&field))));
         assert!(printed.contains("space"), "{printed}");
         assert!(!printed.contains("secret-space"), "{printed}");
     }

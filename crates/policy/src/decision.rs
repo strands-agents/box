@@ -12,7 +12,7 @@ impl RuleId {
     /// Synthetic identifier used while the complete policy bundle is pending.
     pub const POLICY_PENDING: &'static str = "<policy-pending>";
     /// Synthetic identifier of the denial of a request whose declared body the gateway refused.
-    pub const HTTP_BODY_REFUSED: &'static str = "<http-body-refused>";
+    pub(crate) const HTTP_BODY_REFUSED: &'static str = "<http-body-refused>";
 
     /// A determining rule as the engine names it.
     pub(crate) fn from_engine(value: String) -> Self {
