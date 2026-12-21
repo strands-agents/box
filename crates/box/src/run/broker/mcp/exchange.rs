@@ -2234,7 +2234,14 @@ done"#
     fn a_server_request_that_reuses_a_pending_id_is_refused_and_the_first_is_still_decided() {
         let (runtime, local) = local_runtime();
         runtime.block_on(local.run_until(async {
-            for second in ["sampling/createMessage", "elicitation/create"] {
+            let reused = "the MCP server reused a pending request id";
+            let respelled = "the MCP server sent a request id that a client can read as another";
+            for (second_id, second, message) in [
+                ("5", "sampling/createMessage", reused),
+                ("5", "elicitation/create", reused),
+                ("5.0", "sampling/createMessage", respelled),
+                ("9007199254740993", "sampling/createMessage", respelled),
+            ] {
                 let fixture = fixture(&format!(
                     r#"{PERMIT_ALL_MCP}
                     forbid (principal, action == Box::Action::"mcp:call", resource)
@@ -2244,24 +2251,30 @@ done"#
                 let requests = [
                     r#"{"jsonrpc":"2.0","id":5,"method":"elicitation/create","params":{}}"#
                         .to_string(),
-                    format!(r#"{{"jsonrpc":"2.0","id":5,"method":"{second}","params":{{}}}}"#),
+                    format!(
+                        r#"{{"jsonrpc":"2.0","id":{second_id},"method":"{second}","params":{{}}}}"#
+                    ),
                 ]
                 .join("\n");
                 let (mut program, mut output) =
                     exchange(requesting_server(log.path(), &requests), &fixture).await;
                 initialize(&program, &mut output).await;
                 assert_eq!(next_output(&mut output).await["method"], "elicitation/create");
+                let id: Value = serde_json::from_str(second_id).expect("JSON id");
                 tokio::select! {
-                    refusal = wait_for_logged(log.path(), |frame| frame["id"] == 5) => {
-                        assert_eq!(refusal["error"]["code"], -32600, "second request {second}");
+                    refusal = wait_for_logged(log.path(), |frame| frame["id"] == id) => {
+                        assert_eq!(
+                            refusal,
+                            json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32600, "message": message}})
+                        );
                     }
-                    reused = next_output(&mut output) => {
-                        panic!("the reused request reached the client: {reused}");
+                    forwarded = next_output(&mut output) => {
+                        panic!("the second request reached the client: {forwarded}");
                     }
                 }
                 assert!(
                     output.try_recv().is_err(),
-                    "the reused {second} request must not reach the client"
+                    "the second request under {second_id} must not reach the client"
                 );
                 send(
                     &program,
