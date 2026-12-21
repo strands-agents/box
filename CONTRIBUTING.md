@@ -203,6 +203,22 @@ enable `test-transport` in the combined suite:
 cargo test --locked -p strands-box-cli-telemetry --no-default-features --test endpoint_override
 ```
 
+To add a pack that `box` ships, run the line for its kind:
+
+```sh
+scripts/new-pack.py my-tool --kind tool
+scripts/new-pack.py my-agent --kind agent --summary "My Agent"
+scripts/new-pack.py my-provider --kind support --group "Model providers" --summary "the My API"
+```
+
+`--summary` is the text after the pack's name in the list of packs in `docs/cli/README.md`, and
+`--group` is the heading there that a support pack goes under. `scripts/new-pack.py --help` names
+the other options. The script writes the pack's `pack.toml`, its `README.md`, and its test module,
+adds the pack to each list that names the shipped packs, and prints the steps left before the pack
+ships. Each part that only you can write holds `TODO(new-pack)`, and the script's test fails until
+you replace each one. Run that test with `python3 scripts/test_new_pack.py`, with Python 3.11 or
+later.
+
 Title the pull request as a conventional commit with a lowercase subject, such as
 `fix(cli): refuse a profile with no agent`. The title becomes the commit on `main`.
 [crates/cli/AGENTS.md](crates/cli/AGENTS.md#pull-request-title) lists the types and scopes.
