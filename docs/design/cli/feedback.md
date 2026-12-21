@@ -15,7 +15,7 @@ and [feedback is not telemetry](decisions.md#feedback-is-its-own-route-and-never
 | Step | Where | What happens |
 | --- | --- | --- |
 | Draft | The run's own folder in the agent's temporary folder, `box-feedback-<box ID>` in `${{ storage.tmp }}` | The agent writes one JSON file for each report, with its own file tool. |
-| Queue | `box run`, as it ends | `box` moves each report to `feedback/drafts/` in the Box home, and prints at most one line about the drafts. |
+| Queue | `box run`, as it ends | `box` moves each report to `feedback/drafts/` in the Box home, and prints at most one line that asks the operator to review the drafts. |
 | Review | `box feedback` | The operator lists the drafts by run, and reads, edits, discards, or sends each one. |
 | Send | `box feedback send` | `box` prints the exact body, asks, and posts it to the address in `BOX_FEEDBACK_ENDPOINT`. A copy goes to `feedback/sent/`. |
 
@@ -158,7 +158,7 @@ repeat on it, or saves an edit. It is never the time the agent wrote.
 
 ## When `box run` speaks
 
-`feedback_notice` prints at most one line about the drafts, and the first that applies wins:
+`feedback_notice` prints at most one of these lines, and the first that applies wins:
 
 | When | Line |
 | --- | --- |
@@ -173,6 +173,13 @@ have. A repeat or an edit gives the draft a new time, and with it another last c
 that prints one of the first two lines makes no last call. `unblocked` is the agent's own word:
 an agent that marks every report blocked brings the first line back on each run that queues a new
 report.
+
+Beside that line, a run can print three more. `box: removed N feedback draft(s) older than 7 days`
+comes when `expire` removed a draft.
+`box: discarded N feedback file(s) from the agent: not a report` comes when the run removed a file
+from the agent's folder that is not a report.
+`box: could not queue the agent's feedback reports: <error>` comes when a take failed. The last two
+can also come at the start of a run, when a box that runs again takes what it left.
 
 ## The list
 

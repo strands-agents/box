@@ -41,7 +41,8 @@ report in full before it leaves your machine.
   the agent cannot change a queued report. No pack that comes with `box` lets it read there.
 - `box run` tells you at the end when a report says the agent was blocked, each time the number
   of drafts waiting reaches a multiple of 5, and once when a draft is a day from deletion.
-  Otherwise it says nothing about feedback.
+  It also says when it deletes a draft that waited too long, removes a file that is not a report,
+  or cannot queue the reports. Otherwise it says nothing about feedback.
 - `box feedback send <number>` prints exactly what will be sent, asks, and sends it on a yes.
   The agent cannot approve a report: from inside the box it can neither change
   `~/.strands/box/feedback` nor run `box`. `send` also works only on a terminal, which keeps a

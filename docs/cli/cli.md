@@ -534,7 +534,7 @@ code.
 Review the reports your agent drafted about trouble with Box, and send the ones you approve. The
 packs that come with `box` do not ask their agent to draft reports yet, so a draft appears only
 when you ask your agent to write one. The drafts wait on your machine. When a run ends,
-`box run` prints at most one line about them, and most runs print none:
+`box run` prints at most one of these three lines, and most runs print none:
 
 ```text
 box: Box blocked your agent, and it drafted a report; review it with: box feedback
@@ -544,7 +544,9 @@ box: 1 feedback draft is deleted within a day; review it with: box feedback
 
 The first line comes when a report from this run says the agent could not get past the problem.
 The second comes each time the number of drafts waiting reaches 5, 10, and so on. The third comes
-once for a draft, in the last day before `box` deletes it.
+once for a draft, in the last day before `box` deletes it. A run also tells you when it deletes a
+draft that waited too long, removes a file from the agent's folder that is not a report, or cannot
+queue the reports.
 
 Nothing is sent until you run `box feedback send` and answer yes.
 [Feedback reports](../../FEEDBACK.md) says what a report holds and what `box` adds to it.
