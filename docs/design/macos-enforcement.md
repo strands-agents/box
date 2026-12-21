@@ -121,7 +121,9 @@ dual-stack IPv6 one.
 
 The profile also refuses `setsockopt` of `SO_REUSEADDR` and `SO_REUSEPORT` at `SOL_SOCKET`, so no
 bind of the agent's shares a port that Box holds. A server of the agent's that sets either option,
-as Node and Python servers do, fails to listen. When Box cannot hold the port, it refuses the start
+as Node and Python servers do, fails to listen. So does a Rust server that binds with
+`TcpListener::bind` from the standard library or from tokio, which set `SO_REUSEADDR` (read from
+their source, not run). When Box cannot hold the port, it refuses the start
 with `B0705`, or stops the box with `B0707` and kills its processes at once. Two gaps remain. An
 address that appears before the server listens is open between a bind of the agent's there and
 Box's next look. A program that the agent starts in a session of its own leaves the box's process

@@ -865,7 +865,8 @@ loopback_ports = [30123]
   `0.0.0.0` and `[::]` on the port, which covers every address, a new one too. The agent may not
   set `SO_REUSEADDR` or `SO_REUSEPORT`, so none of its binds can share a port that the box holds.
 - A server of the agent's that sets either option, as Node and Python servers do, fails to listen
-  in such a box. Once the box binds the wildcards, a later bind of the port fails even on
+  in such a box. So does a Rust server that binds with `TcpListener::bind` from the standard library
+  or from tokio, which set `SO_REUSEADDR` (read from their source, not run). Once the box binds the wildcards, a later bind of the port fails even on
   `127.0.0.1`, so the agent's server binds the port once in a run.
 - The box refuses to start with `B0705` when any socket uses the port on an address beyond the
   loopback, a connection that another program opened from the port included. macOS opens such

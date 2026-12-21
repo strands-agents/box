@@ -2,13 +2,9 @@
 //!
 //! | When | What the box binds, never listening | Why |
 //! | --- | --- | --- |
-//! | Before the agent starts | each own port on each address beyond the loopback | a bind rule names a port on every address, so a box program could listen where another machine reaches it |
+//! | Before the agent starts | each own port on each address beyond the loopback | a bind rule names a port on every address, so a box program could listen where another machine reaches it; it may not set `SO_REUSEADDR` or `SO_REUSEPORT` (`refuse_port_reuse`), so its bind conflicts with a hold |
 //! | When an address appears, until the port's server listens | the port on that address, or the box stops | the address is new, and no hold covers it yet |
 //! | Once the agent's server listens on `127.0.0.1` | `0.0.0.0` and `[::]` on the port, then the port on each address once more, all with `SO_REUSEADDR`, or the box stops | a later bind of the port on any address, a new one too, conflicts with the wildcards, so nothing is left to watch; the wildcards let an earlier bind stand on an address that appeared after the last look |
-//!
-//! The agent may not set `SO_REUSEADDR` or `SO_REUSEPORT` (`Network::Localhost`'s
-//! `refuse_port_reuse`), so none of its binds shares a held port. A hold is the box's own socket,
-//! opened close-on-exec, so the agent never receives it.
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
@@ -285,6 +281,7 @@ fn bind(address: SocketAddr, reuse: bool) -> std::io::Result<OwnedFd> {
         OwnedFd::from_raw_fd(descriptor)
     };
     let descriptor = socket.as_raw_fd();
+    // Close-on-exec, so the agent never receives a hold.
     // SAFETY: `descriptor` is open for the whole call.
     if unsafe { libc::fcntl(descriptor, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
         return Err(std::io::Error::last_os_error());
@@ -603,6 +600,11 @@ mod tests {
         assert_eq!(
             without_embedded_scope(address("fe80:e::1c2b:3c4d:5e6f:7a8b"), 0),
             (clean, 14)
+        );
+        assert_eq!(
+            without_embedded_scope(address("fe80:e::1c2b:3c4d:5e6f:7a8b"), 7),
+            (clean, 7),
+            "a scope id the kernel sets wins over the embedded one"
         );
         assert_eq!(without_embedded_scope(clean, 14), (clean, 14));
         let global = address("2001:db8:1::5");
