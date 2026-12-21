@@ -16,8 +16,8 @@ use serde_json::Value;
 use super::admission::{McpRequestAdmission, admit_tool_call, policy_denial_response};
 use super::discovery::{CompletionOutcome, DiscoveryRegistry, StagedList, failure_response};
 use super::jsonrpc::{
-    emit_request_error, emit_text, id_key, invalid_data, list_cursor, optional_request_id,
-    require_request_id,
+    emit_request_error, emit_text, id_key, invalid_data, is_request_id, list_cursor,
+    optional_request_id, require_request_id,
 };
 use super::server::{
     MCP_BROKER_IO_TIMEOUT, MCP_DISCOVERY_RESPONSE_TIMEOUT, RunningMcpServer, read_server_frame,
@@ -1410,6 +1410,16 @@ async fn forward_server_frame(
                 ));
             }
             let method = method.as_str().unwrap_or_default();
+            // a client that reads numbers as doubles takes `5.0` for `5`, and 2^53 + 1 for 2^53
+            if id.is_number() && !is_request_id(id) {
+                let refusal = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {"code": -32600, "message": "the MCP server sent a request id that a client can read as another"},
+                });
+                exchange.running.forward(&refusal.to_string()).await?;
+                return Ok(ProgramAction::Continue);
+            }
             let key = id_key(id)?;
             if exchange.connection.server_requests.len() >= MAXIMUM_PENDING_SERVER_REQUESTS
                 || method.len() > MAXIMUM_SERVER_REQUEST_FIELD_BYTES
@@ -2306,7 +2316,7 @@ done"#
     }
 
     #[test]
-    fn a_server_request_with_a_fractional_id_stops_the_exchange_before_the_client_sees_it() {
+    fn a_server_request_with_a_fractional_id_is_refused_before_the_client_sees_it() {
         let (runtime, local) = local_runtime();
         runtime.block_on(local.run_until(async {
             let fixture = fixture(PERMIT_ALL_MCP);
@@ -2321,15 +2331,23 @@ done"#
             )
             .await;
             initialize(&program, &mut output).await;
-            let error = tokio::time::timeout(TEST_WAIT_TIMEOUT, program.join())
-                .await
-                .expect("the exchange stops")
-                .expect_err("the fractional id is refused");
-            assert!(error.to_string().contains("must be an integer"), "{error}");
+            tokio::select! {
+                refusal = wait_for_logged(log.path(), |frame| frame["id"] == json!(7.0)) => {
+                    assert_eq!(
+                        refusal,
+                        json!({"jsonrpc": "2.0", "id": 7.0, "error": {"code": -32600,
+                            "message": "the MCP server sent a request id that a client can read as another"}})
+                    );
+                }
+                forwarded = next_output(&mut output) => {
+                    panic!("the server request reached the client: {forwarded}");
+                }
+            }
             assert!(
                 output.try_recv().is_err(),
                 "the server request reached the client"
             );
+            program.stop_and_wait().await.expect("stop the exchange");
         }));
     }
 
