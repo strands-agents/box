@@ -1913,7 +1913,7 @@ fn a_cookie_route_is_matched_without_regard_to_the_case_of_its_header_name() {
 }
 
 #[test]
-fn a_cookie_route_with_inject_always_removes_set_cookie() {
+fn an_advisory_cookie_route_removes_set_cookie_when_the_request_carries_no_cookie() {
     let (seen, response) = set_cookie_exchange(
         InjectMode::header("session={}", Some("Cookie".to_string())).unwrap(),
         PhantomCheck::Advisory,
