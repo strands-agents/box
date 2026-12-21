@@ -951,10 +951,6 @@ fn two_socket_grants_on_one_path_are_rejected() {
 
 /// Every filesystem grant the profile cannot express is refused, never
 /// silently widened to the nearest slot or narrowed to fit one.
-///
-/// This is the guard the deleted `allow_system_*` builders used to provide by
-/// rejecting write access up front: the check now lives where the enforcement
-/// is, so it covers grants arriving over the wire too.
 #[test]
 fn grant_shapes_the_profile_cannot_express_are_rejected() {
     let directory = tempfile::tempdir().expect("tempdir");
@@ -2733,8 +2729,7 @@ fn an_execute_grant_inside_a_read_only_root_is_still_expressible() {
 fn grants_naming_a_whole_filesystem_or_system_root_are_rejected() {
     // **A root the running host does not have is skipped, not asserted.** `/Users` is macOS-only,
     // and a grant on a path that does not resolve is refused *before* the breadth floor is
-    // consulted — so on Linux it would pass for the wrong reason. `FORBIDDEN_GRANT_ROOTS` still
-    // lists it, and macOS covers it.
+    // consulted — so on Linux it would pass for the wrong reason.
     let mut checked = 0;
     for (root, operation) in [
         ("/", Operation::Write),

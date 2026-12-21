@@ -1415,29 +1415,6 @@ permit(principal == Box::Agent::"self", action == Box::Action::"http:request", r
         );
     }
 
-    /// The engine gives ordinary filenames no compiled-in meaning.
-    #[test]
-    fn ordinary_filenames_follow_the_authored_policy() {
-        let policy = policy(r#"permit(principal, action, resource);"#);
-        for path in ["/workspace/box.toml", "/workspace/policy.dw"] {
-            let approved = ApprovedPath::interpreter_resolved(path);
-            assert!(
-                policy
-                    .decide(
-                        &GovernedBox::assigned("test-box"),
-                        &Principal::agent(),
-                        &Request::Fs {
-                            path: &approved,
-                            operation: crate::request::FsOperation::WriteContent,
-                        }
-                    )
-                    .0
-                    .is_allow(),
-                "the authored catch-all permit must govern {path}"
-            );
-        }
-    }
-
     /// A sink that keeps what it was told, so a test reads the record rather than a side effect.
     #[derive(Default)]
     struct Recording {

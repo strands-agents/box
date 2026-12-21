@@ -98,14 +98,6 @@ surface.
       chose to publish. The one allowed `pub mod` is a `#[cfg(any(test, feature =
       "test-support"))] pub mod test_support;` — `containment` has exactly that and
       nothing else.
-      *Private modules bound the surface but do not shrink it on their own:
-      `credentials` had no `pub mod` and still reached 61 public methods of which
-      **37 had no caller anywhere** (2026-08-07 audit). It is now **17 exported
-      names**, all five phases landed. What catches the difference is
-      `unreachable_pub` plus the "a public item needs a concrete external consumer"
-      rule below — the lint fires the moment an item is left `pub` inside a private
-      module, and demoting the last of them is what surfaced four dead methods and
-      an unconstructible enum variant.*
       → `grep '^pub mod' <crate-path>/src/lib.rs` lists only a `test_support`
         module carrying a `#[cfg(…test-support…)]` attribute on the line above.
 - [ ] **One composition entry point; root nouns match the owned lifecycle.**
@@ -123,11 +115,6 @@ surface.
       authored in-crate; `containment`'s backends are private the same way.
       Publish a trait only when an out-of-crate implementor is a named use case
       (`PolicyEngine` is the built engine-substitution axis).
-      *`credentials::SecretSource` was cited here as the source axis until
-      2026-08-07; it had **zero** out-of-crate implementors, so by this rule's own
-      test it should never have been public. It is now `pub(crate)` behind
-      `Backend::local()`, and a documented-but-unused axis is
-      not a reason to publish a trait.*
       → each `pub trait` in the façade has a named external implementor.
 - [ ] **Sealed profile for backend choice; no caller-constructed backends.** When
       a crate can be backed by more than one implementation, expose named
@@ -151,8 +138,7 @@ surface.
       removed working audit. `egress-gateway` also carried serde near-mirrors of four
       `credentials` shapes — `RouteConfig`/`CredentialRouteSpec`, `InjectModeConfig`/`InjectMode`,
       `AwsAuthConfig`, `OAuth2Config` — bridged by a `map_routes` function; **all four and
-      the bridge are gone** as of 2026-08-09 (verified: zero occurrences in `crates/**/*.rs`
-      beyond one doc comment recording the removal). (`RequestId` was a fifth shared name;
+      the bridge are gone** as of 2026-08-09. (`RequestId` was a fifth shared name;
       **resolved 2026-08-07** by moving it to the gateway, which generates it — the vault
       discarded it unread.) The rule stands on the original problem: a reader at the
       call site cannot tell which crate a name came from. Own a concept in one
@@ -169,20 +155,6 @@ surface.
       contained process. Avoid abbreviations (`Cx`) and a name that describes the
       collection rather than the concept (`ControlSet`, `CredentialStore` — which
       stores nothing).
-      *`CredentialStore` was this rule's own long-standing counter-example and is
-      **now resolved** (2026-08-09), along with the two redundant `Credential` prefixes
-      beside it: the credentials crate ships `Vault` (in `src/vault.rs`, with
-      `Opened::into_vault`), `RouteSpec`, and `Locator`. Kept as the worked example
-      because of how the deviation was finally caught. All three were deferred on
-      2026-08-07 to keep a ten-name sweep out of a commit carrying two fail-open fixes —
-      a reasonable call — but the deferral left `Vault::open` taking a `VaultConfig`
-      while the type was named `CredentialStore`, and it was **that mismatch a reader
-      tripped over**, not this rule. Two lessons, and the second is the useful one: a
-      half-applied rename advertises itself, so finish one; and a deferred rename needs a
-      recorded owner and next step, or the record of the deferral reads as a decision
-      rather than a queue. `strands-box-credentials` no longer stutters its own crate
-      name in a type — a `Credential` prefix inside that crate said nothing a caller did
-      not already know from the import.*
       → a new public name reads correctly at a call site with no doc open.
 
 ## SHOULD — common (most crates; diverge only with a recorded reason)

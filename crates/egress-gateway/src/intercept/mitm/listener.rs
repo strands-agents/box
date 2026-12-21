@@ -334,11 +334,6 @@ fn open_upstream(
             // **Unconditionally true, so TLS termination is never selective.** Every connection is
             // terminated and inspected; no opaque-tunnel path exists.
             //
-            // This arrived through three layers — a `SharedState::route_needs_http` that returned
-            // `true` for every route, a `needs_http` local at each caller, and a parameter on this
-            // function. All three are gone. A maintainer reading them went looking for the selective
-            // path they implied, and there was none to find.
-            //
             // The field stays because `EffectAttempt` is in this crate's frozen `lib.rs` `pub use`
             // set, and it is an attribute a policy adapter could expose to a rule. Its one production
             // consumer, `policy`'s egress adapter, discards it today.

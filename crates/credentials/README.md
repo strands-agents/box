@@ -190,9 +190,8 @@ crate does not protect the program's files; the caller owns that.
 `open` returns an error naming the destination for a route whose locator is `cmd://` or
 `oauth2://`, and the message says which references to use instead. `cmd://` has no
 request-time capture path wired; `oauth2://` has no token-exchange lifecycle wired. The check
-runs before any dispatch, so no branch can claim a route first and leave the field unread. It
-previously loaded and registered a binding nothing dispatched, so the request went upstream
-with no credential. One refused route aborts the whole open, so the vault never comes up with
+runs before any dispatch, so no branch can claim a route first and leave the field unread.
+One refused route aborts the whole open, so the vault never comes up with
 the other routes bound and this one silently missing.
 
 A signed AWS route whose destination is a wildcard opens with a warning, because it signs for
@@ -267,8 +266,7 @@ empty or not an RFC 7230 token. `query_param` refuses a name that is empty or ca
 outside ASCII alphanumerics and `-._~!$'*+`. That rule is deliberately stricter than the header
 rule: `&`, `%`, and `#` are legal RFC 7230 token bytes, and each is a URL metacharacter. `&`
 separates query parameters, `%` begins a percent-escape, and `#` begins the fragment. Only
-`basic_auth` is infallible, because it carries no operator-supplied value. Each refused shape
-used to open a vault cleanly and then fail every request to that destination.
+`basic_auth` is infallible, because it carries no operator-supplied value.
 
 `decode_query_key` decodes one query-string key, `+` as a space and `%XX` as its byte. An optional
 `query_param` credential counts its key under every spelling this decodes, and the gateway strips
