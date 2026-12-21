@@ -749,9 +749,16 @@ the outcome is recorded as it happened. The `Allow` carries `would_deny` and the
 the observer sees that same verdict. An absent policy, a pending one, an evaluation fault, and a
 degraded MCP tool still deny, so a missing or broken policy never fails open.
 
+A request whose declared JSON body fails the gateway's checks on an
+[`[http-body.<label>]`](../user/config.md#http-bodylabel) route is one of these denials. The
+authority records it and denies it as a `forbid` with the rule `<http-body-refused>`, and log-only
+mode lets it through like any other recorded denial. Log-only mode stays log-only for body
+refusals too.
+
 **Rejected.** Showing the observer the real denial while the caller gets the allow, because every
 record would then reconcile two answers for one request. A new `Decision` variant, which every
-caller would have to handle.
+caller would have to handle. Refusing a body that fails the checks in the gateway, before policy,
+because log-only mode would then block requests it was asked only to record.
 
 **Cost.** The policy protects nothing while the mode is on. Code that reads an `Allow` must check
 `would_deny` before treating it as a permit the policy gave.
