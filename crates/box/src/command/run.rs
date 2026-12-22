@@ -97,6 +97,8 @@ struct LockedRun {
     /// The program each tool grammar of the record decides, including a left-out tool's.
     grammar_programs: std::collections::BTreeSet<String>,
     sources: Vec<AuthoritySource>,
+    /// The path each declared `file` telemetry target resolved to when the run judged it.
+    file_targets: std::collections::BTreeMap<String, PathBuf>,
     owned: Lock,
     /// The cgroup `[limits]` caps the workload in, created before any secret-source program runs.
     #[cfg(target_os = "linux")]
@@ -471,7 +473,7 @@ pub(crate) async fn execute(
     let (fetched, secrets) =
         off_the_worker(move || secrets.fetch_telemetry(::diagnostics::stderr())).await;
     let secrets = secrets?;
-    let collector = telemetry::open(&locked.root, &locked.record, &secrets)?;
+    let collector = telemetry::open(&locked.root, &locked.record, &locked.file_targets, &secrets)?;
     let name = locked.root.name().to_string();
     collector.control(telemetry::ControlRecord::completed(
         telemetry::ControlOperation::BoxStarted,
@@ -835,6 +837,13 @@ fn prepare_contract(
     let (SettledTools { record, left_out }, secrets) = settle_tools(&request.record, |record| {
         SecretSources::check(record, &request.sources, ::diagnostics::stderr())
     })?;
+    // On the tables this run starts, before the record is stored, so a refusal stores nothing.
+    let file_targets = crate::run::file_targets::judge(
+        &record,
+        root.operator_home(),
+        &request.sources,
+        ::diagnostics::stderr(),
+    )?;
     // Before the record is stored, so no refusal sits between the record and the history of a
     // first run.
     let operator = crate::record::config::policy_operator()?;
@@ -879,6 +888,7 @@ fn prepare_contract(
         policy_identity,
         grammar_programs,
         sources: request.sources,
+        file_targets,
         owned,
         #[cfg(target_os = "linux")]
         workload_cgroup: None,

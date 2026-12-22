@@ -60,11 +60,20 @@ the operator's home. These destinations are refused:
 | A relative path, such as `records.jsonl` | ``a file destination must be absolute or begin with `~/` `` |
 | A path that carries a `..` component | ``carries a `..` component`` |
 | A path inside `box_dir` and outside `private/` | `is inside the box directory ... but outside its private tree` |
+| A path through a symbolic link in a folder that a `write` grant covers | `is a symbolic link on the path of` |
+| A path whose last name is a symbolic link | `is a symbolic link, and a file destination must name the file itself` |
 
-**Name a destination outside every path the agent may write.** Box does not compare the destination
-against `[agent.filesystem]`, so a file inside a granted directory is a file the agent can truncate. The
-default destination needs no such care, because it sits in the box directory, which the agent cannot
-reach.
+**Name a destination outside every path a process may write.** Box compares each `file`
+destination with the `write` grants of `[agent]`, each `[tool.<name>]`, and each stdio
+`[mcp.<name>]`. A destination inside one of them is a file that process can truncate or replace, so
+the box starts with a warning:
+`strands-box: warning[B0219]: [telemetry.<label>] <path> lies inside the <table> write grant <path>, so that process can truncate or replace the records`.
+
+Box refuses a destination whose path passes through a symbolic link in a folder that a `write` grant
+covers, because that process can change the link. If you made the link, name the file you intend by a
+path with no symbolic link. Otherwise, remove the link. Box follows each other link on the path when
+the box starts. The default destination needs no such care, because it sits in the box's private
+tree, which no process can reach.
 
 Declare one target per file. Two boxes that append to one file can tear a line.
 
@@ -445,6 +454,8 @@ message does: a telemetry refusal reads `telemetry: error[T0103]: ...`. See
 | ``a file destination must be absolute or begin with `~/` `` | A file destination is relative. |
 | ``carries a `..` component`` | A destination carries `..`. |
 | `is inside the box directory ... but outside its private tree` | A file destination sits where a process could truncate it. |
+| `is a symbolic link on the path of` | A file destination's path passes through a symbolic link that a process can change. |
+| `is a symbolic link, and a file destination must name the file itself` | A file destination names a symbolic link, not a file. |
 | ``a `<kind>` target sets `<key>` itself, so leave it out`` | A vendor kind names a key it sets. |
 | `` `<key>` does not apply to a `<kind>` target `` | A key belongs to another kind. |
 | ``a `cloudwatch_logs` target needs `log_group` and `log_stream` `` | A CloudWatch Logs target names no group or stream. |

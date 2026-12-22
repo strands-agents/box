@@ -1705,6 +1705,66 @@ fn open_relative_parent(
     ))
 }
 
+/// Open the absolute `path` to append, creating each missing folder, and refuse a symbolic link
+/// at every step.
+#[cfg(unix)]
+pub(crate) fn open_to_append_through_no_link(path: &Path) -> std::io::Result<std::fs::File> {
+    let relative = path.strip_prefix("/").map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path is not absolute")
+    })?;
+    let mut parent = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open("/")?;
+    let mut components = relative.components().peekable();
+    while let Some(component) = components.next() {
+        let std::path::Component::Normal(name) = component else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "path holds a component that is not a name",
+            ));
+        };
+        let name = c_name(name)?;
+        if components.peek().is_none() {
+            // The modes that `create_dir_all` and `OpenOptions` use, so the umask decides.
+            return open_child_name_with_mode(
+                &parent,
+                name.as_c_str(),
+                libc::O_WRONLY
+                    | libc::O_CREAT
+                    | libc::O_APPEND
+                    | libc::O_NOFOLLOW
+                    | libc::O_CLOEXEC,
+                0o666,
+            );
+        }
+        // SAFETY: name is one valid component and mkdirat uses the retained parent.
+        if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o777) } == -1 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(error);
+            }
+        }
+        parent = open_child_name(
+            &parent,
+            name.as_c_str(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )?;
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        "path names no file",
+    ))
+}
+
+#[cfg(not(unix))]
+pub(crate) fn open_to_append_through_no_link(_path: &Path) -> std::io::Result<std::fs::File> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "this platform cannot open through a directory descriptor",
+    ))
+}
+
 #[cfg(unix)]
 fn remove_relative_file(anchor: &std::fs::File, relative: &Path) -> std::io::Result<()> {
     let (parent, name) = open_relative_parent(anchor, relative)?;
@@ -6529,5 +6589,77 @@ mod tests {
             assert_eq!(children(&private), [RECORD_FILE, PRIVATE_COMMIT_FILE]);
             assert_eq!(children(&root), [PRIVATE_DIRECTORY]);
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod append_through_no_link_tests {
+    use std::io::Write as _;
+
+    use super::open_to_append_through_no_link;
+
+    #[test]
+    fn missing_folders_are_created_and_each_open_appends() {
+        let scratch = tempfile::tempdir().expect("a scratch directory");
+        let root = scratch.path().canonicalize().expect("the scratch resolves");
+        let file = root.join("a/b/records.jsonl");
+
+        for line in ["one\n", "two\n"] {
+            open_to_append_through_no_link(&file)
+                .expect("the file opens")
+                .write_all(line.as_bytes())
+                .expect("the line writes");
+        }
+
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("the file reads"),
+            "one\ntwo\n"
+        );
+    }
+
+    #[test]
+    fn a_linked_folder_on_the_path_is_not_followed() {
+        let scratch = tempfile::tempdir().expect("a scratch directory");
+        let root = scratch.path().canonicalize().expect("the scratch resolves");
+        let elsewhere = root.join("elsewhere");
+        std::fs::create_dir(&elsewhere).expect("the other folder");
+        std::fs::create_dir(root.join("logs")).expect("the logs folder");
+        std::os::unix::fs::symlink(&elsewhere, root.join("logs/out")).expect("out -> elsewhere");
+
+        let opened = open_to_append_through_no_link(&root.join("logs/out/records.jsonl"));
+
+        assert!(opened.is_err(), "the open must refuse the linked folder");
+        assert!(
+            !elsewhere.join("records.jsonl").exists(),
+            "no file may appear where the link points"
+        );
+    }
+
+    #[test]
+    fn a_link_at_the_file_name_is_not_followed() {
+        let scratch = tempfile::tempdir().expect("a scratch directory");
+        let root = scratch.path().canonicalize().expect("the scratch resolves");
+        let target = root.join("target.txt");
+        std::fs::write(&target, "kept\n").expect("the linked file");
+        std::os::unix::fs::symlink(&target, root.join("records.jsonl"))
+            .expect("records.jsonl -> target.txt");
+
+        let opened = open_to_append_through_no_link(&root.join("records.jsonl"));
+
+        assert!(opened.is_err(), "the open must refuse the linked file");
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("the linked file reads"),
+            "kept\n"
+        );
+    }
+
+    #[test]
+    fn a_path_that_is_not_absolute_is_refused() {
+        let opened = open_to_append_through_no_link(std::path::Path::new("logs/records.jsonl"));
+
+        assert_eq!(
+            opened.expect_err("a relative path must be refused").kind(),
+            std::io::ErrorKind::InvalidInput
+        );
     }
 }

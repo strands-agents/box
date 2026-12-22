@@ -279,6 +279,9 @@ interpreters are part of the code the operator must trust.
    source and prints one line for each on stderr. On Linux, one more line follows for each
    `reads` or `deny` entry whose path does not exist, which no sandbox of the run denies. Before those lines, it refuses a write grant that
    covers a program and a grant that reaches a path that a source protects.
+   It then compares each declared `file` telemetry destination with the write grants of every
+   process table. A path through a symbolic link in a folder that a write grant covers stops startup.
+   A destination that a write grant covers gets a `B0219` warning on stderr.
    The check reads no table of a left-out tool. A run that
    this check stops leaves a new box directory empty. It then stores the box record and takes
    the run lock. On the first run of a box directory, it also opens the policy history here and

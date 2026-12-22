@@ -11,7 +11,7 @@
 //! shares its spelling and `telemetry::Signal` would read as `self::Signal`.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use base64::Engine as _;
@@ -431,15 +431,39 @@ fn refuse(name: &str, reason: String) -> ConfigError {
     }
 }
 
-/// One declared target as the collector's own value.
+/// The file that a declared `file` target names, with `~/` expanded against `home`, when it is an
+/// absolute path.
+pub(crate) fn file_destination(entry: &TelemetryEntry, home: Option<&Path>) -> Option<PathBuf> {
+    if entry.kind != TelemetryKind::File {
+        return None;
+    }
+    let expanded = PathBuf::from(expanded_home_path(entry.destination.trim(), home)?);
+    expanded.is_absolute().then_some(expanded)
+}
+
+/// The declared file at `resolved`, the path its links resolved to when the run judged it, opened
+/// to append with no link followed.
+fn opened_declared_file(resolved: &Path) -> Result<std::fs::File, String> {
+    crate::record::layout::open_to_append_through_no_link(resolved).map_err(|source| {
+        format!(
+            "{} could not be opened with no symbolic link followed on its path: {source}",
+            resolved.display()
+        )
+    })
+}
+
+/// One declared target as the collector's own value, with a `file` target's file opened at
+/// `resolved` when it is given.
 fn target_for(
     entry: &TelemetryEntry,
     home: Option<&Path>,
     box_directory: &Path,
     secret: Option<TargetSecret>,
+    resolved: Option<&Path>,
 ) -> Result<Target, String> {
     // `~/…` is expanded here and nowhere else, so one answer decides which file a relative-looking
     // destination names. Absolute after this, which is what the collector requires of a file target.
+    let mut opened = None;
     let destination = match entry.kind {
         TelemetryKind::File => {
             let expanded = expanded_home_path(entry.destination.trim(), home).ok_or_else(|| {
@@ -448,12 +472,19 @@ fn target_for(
                     .to_string()
             })?;
             refuse_a_workload_reachable_destination(&expanded, box_directory)?;
+            // A path that is not absolute has no judged path, and the collector refuses it.
+            if let Some(resolved) = resolved {
+                opened = Some(opened_declared_file(resolved)?);
+            }
             expanded
         }
         _ => entry.destination.trim().to_string(),
     };
 
-    let mut target = Target::new(entry.kind.exporter(), destination);
+    let mut target = match opened {
+        Some(file) => Target::opened_file(destination, file),
+        None => Target::new(entry.kind.exporter(), destination),
+    };
     if let Some(include) = &entry.include {
         target = target.receiving(signals_for(include));
     }
@@ -826,11 +857,13 @@ fn resolved_secret(
     Ok((Arc::new(opened.into_vault()), presented))
 }
 
-/// The stored telemetry entries as one collector request, with each secret read through `backend`
-/// in a configuration that declares `sources`.
+/// The stored telemetry entries as one collector request, with each `file` target opened at the
+/// path in `file_targets` and each secret read through `backend` in a configuration that declares
+/// `sources`.
 pub(crate) fn config_for(
     box_name: &str,
     entries: &BTreeMap<String, TelemetryEntry>,
+    file_targets: &BTreeMap<String, PathBuf>,
     layout: &crate::record::layout::BoxRoot,
     sources: &DeclaredSources,
     backend: &credentials::Backend,
@@ -844,8 +877,14 @@ pub(crate) fn config_for(
 
     for (name, entry) in entries {
         let entry = &expanded(entry).map_err(|reason| refuse(name, reason))?;
-        let mut target = target_for(entry, layout.operator_home(), layout.root(), None)
-            .map_err(|reason| refuse(name, reason))?;
+        let mut target = target_for(
+            entry,
+            layout.operator_home(),
+            layout.root(),
+            None,
+            file_targets.get(name).map(PathBuf::as_path),
+        )
+        .map_err(|reason| refuse(name, reason))?;
         if let Some(secret) = &entry.secret {
             let (vault, presented) =
                 resolved_secret(name, entry.destination.trim(), secret, sources, backend)?;
@@ -1022,6 +1061,7 @@ pub(crate) fn checked(
                     .secret
                     .as_ref()
                     .map(|_| TargetSecret::new("probe", "")),
+                None,
             )
             .map_err(|reason| refuse(name, reason))?;
             TelemetryConfig::for_box("probe")
@@ -1456,6 +1496,7 @@ mod tests {
             None,
             Path::new("/var/lib/boxes/codex"),
             None,
+            None,
         )
         .expect("the entry is well formed");
         assert_eq!(naming.signals(), &[Signal::McpToolCalls]);
@@ -1463,6 +1504,7 @@ mod tests {
             &entry(Some(vec![SignalGroup::Deny])),
             None,
             Path::new("/var/lib/boxes/codex"),
+            None,
             None,
         )
         .expect("the entry is well formed");
@@ -1505,7 +1547,7 @@ mod tests {
             project: None,
             region: None,
         };
-        let target = target_for(&entry, None, Path::new("/var/lib/boxes/codex"), None)
+        let target = target_for(&entry, None, Path::new("/var/lib/boxes/codex"), None, None)
             .expect("the entry is well formed");
         assert_eq!(
             target.signals().len(),

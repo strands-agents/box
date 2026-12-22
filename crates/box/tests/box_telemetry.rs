@@ -11,6 +11,11 @@
 //! | A misspelled signal refuses before the box exists | `a_misspelled_signal_refuses_before_the_box_exists` |
 //! | A target naming no signal refuses too | `an_empty_signal_list_refuses_before_the_box_exists` |
 //! | An unbuilt exporter refuses, naming what works | `an_unbuilt_exporter_refuses_and_names_what_works` |
+//! | A link on a file target's path, in a writable folder, refuses the run | `a_link_in_a_writable_folder_on_a_file_targets_path_refuses_the_run` |
+//! | A file target that names a link refuses the run | `a_file_target_that_names_a_link_refuses_the_run` |
+//! | A file target inside a write grant is warned | `a_file_target_inside_a_write_grant_is_warned_at_startup` |
+//! | A file target outside every write grant is not warned | `a_file_target_outside_every_write_grant_is_not_warned` |
+//! | A link no grant reaches leads the records to its target | `a_link_outside_every_write_grant_leads_the_records_to_its_target` |
 //! | An OTLP target receives protobuf with the secret attached | `an_otlp_target_receives_the_records_with_the_secret_attached` |
 //! | The agent holds the endpoint and never the secret | `the_agent_holds_the_endpoint_and_never_the_vendor_secret` |
 //! | With `trace`, a span is kept and cannot forge a record | `at_trace_an_agent_span_is_kept_and_cannot_claim_the_boxs_namespace` |
@@ -1557,6 +1562,166 @@ fn a_destination_inside_the_box_directory_outside_private_refuses_before_the_box
     );
     let walked_stderr = String::from_utf8_lossy(&walked.stderr);
     assert!(walked_stderr.contains(".."), "{walked_stderr}");
+}
+
+/// The config body of one `file` target at `destination`, written in the fixture's tokens.
+fn file_target(destination: &str) -> String {
+    format!("[telemetry.decisions]\nkind = \"file\"\ndestination = \"{destination}\"\n")
+}
+
+/// **A symbolic link on a file target's path, in a folder the agent can write, refuses the run.**
+///
+/// The refusal names the link and what to do about it, and not the place that the link leads to. No
+/// file appears in that place.
+#[test]
+fn a_link_in_a_writable_folder_on_a_file_targets_path_refuses_the_run() {
+    let request = Request::with_config(
+        "telemetry-linked-folder",
+        READ_ONE_FILE,
+        &file_target("{workspace}/shared/out/records.jsonl"),
+    )
+    .agent_list("write", &["{workspace}/shared"]);
+    let elsewhere = request.operator_home().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).expect("the folder the link names");
+    std::fs::create_dir_all(request.workspace().join("shared")).expect("the writable folder");
+    std::os::unix::fs::symlink(&elsewhere, request.workspace().join("shared/out"))
+        .expect("shared/out -> elsewhere");
+    // The refusal spells the link in its real folder, which differs from this path on macOS.
+    let link = request.workspace().join("shared").canonicalize();
+    let link = link.expect("the folder resolves").join("out");
+
+    let (_configured, output) = request.attempt();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "a link the agent can change must refuse the run: {stderr}"
+    );
+    for part in [
+        format!("{} is a symbolic link on the path of", link.display()),
+        "If you made this link, name the file you intend by a path with no symbolic link. \
+         Otherwise, remove the link"
+            .to_string(),
+    ] {
+        assert!(stderr.contains(&part), "{part:?} is missing: {stderr}");
+    }
+    assert!(
+        !stderr.contains("/elsewhere"),
+        "the refusal must not offer the place that the link leads to: {stderr}"
+    );
+    assert!(
+        !elsewhere.join("records.jsonl").exists(),
+        "no record file may appear where the link points"
+    );
+}
+
+/// **A file target whose last name is a symbolic link refuses the run**, even in a folder that no
+/// grant covers.
+#[test]
+fn a_file_target_that_names_a_link_refuses_the_run() {
+    let request = Request::with_config(
+        "telemetry-linked-name",
+        READ_ONE_FILE,
+        &file_target("{workspace}/records.jsonl"),
+    );
+    let real = request.operator_home().join("real.jsonl");
+    std::fs::create_dir_all(request.workspace()).expect("the workspace");
+    std::os::unix::fs::symlink(&real, request.workspace().join("records.jsonl"))
+        .expect("records.jsonl -> real.jsonl");
+
+    let (_configured, output) = request.attempt();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "a destination that names a link must refuse the run: {stderr}"
+    );
+    assert!(
+        stderr.contains("is a symbolic link, and a file destination must name the file itself"),
+        "the refusal must name the link: {stderr}"
+    );
+    assert!(
+        !real.exists(),
+        "no record file may appear where the link points"
+    );
+}
+
+/// **A file target inside a write grant starts with a `B0219` warning.**
+#[test]
+fn a_file_target_inside_a_write_grant_is_warned_at_startup() {
+    let request = Request::with_config(
+        "telemetry-writable-file",
+        READ_ONE_FILE,
+        &file_target("{workspace}/shared/logs/records.jsonl"),
+    )
+    .agent_list("write", &["{workspace}/shared"]);
+    std::fs::create_dir_all(request.workspace().join("shared")).expect("the writable folder");
+
+    let (_configured, output) = request.attempt();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("warning[B0219]: [telemetry.decisions]"),
+        "a destination the agent can write must be warned: {stderr}"
+    );
+    assert!(
+        !stderr.contains("is a symbolic link on the path of"),
+        "a path with no link must not be refused: {stderr}"
+    );
+}
+
+/// **A file target outside every write grant gets no `B0219` warning.**
+///
+/// The paired negative for the warning above, so a warning on every file target fails here.
+#[test]
+fn a_file_target_outside_every_write_grant_is_not_warned() {
+    let request = Request::with_config(
+        "telemetry-outside-grants",
+        READ_ONE_FILE,
+        &file_target("{workspace}/records/records.jsonl"),
+    )
+    .agent_list("write", &["{workspace}/shared"]);
+    std::fs::create_dir_all(request.workspace().join("shared")).expect("the writable folder");
+
+    let (_configured, output) = request.attempt();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("B0219"), "{stderr}");
+}
+
+/// **A link in a folder that no grant reaches is followed, and the records arrive at its target.**
+///
+/// The operator's own links, such as `/tmp` on macOS, stay usable: the open follows the path the
+/// links resolve to when the box starts, and no link after that.
+#[test]
+fn a_link_outside_every_write_grant_leads_the_records_to_its_target() {
+    needs_a_box!("a_link_outside_every_write_grant_leads_the_records_to_its_target");
+    let request = Request::with_config(
+        "telemetry-operator-link",
+        READ_ONE_FILE,
+        &format!(
+            "{}include = [\"deny\", \"permit\"]\n",
+            file_target("{workspace}/linked/records.jsonl")
+        ),
+    );
+    let real = request.operator_home().join("real");
+    std::fs::create_dir_all(&real).expect("the folder the link names");
+    std::fs::create_dir_all(request.workspace()).expect("the workspace");
+    std::os::unix::fs::symlink(&real, request.workspace().join("linked")).expect("linked -> real");
+
+    let configured = request.expect();
+    let output = configured.bash("zsh -c 'true'");
+
+    assert!(
+        output.status.success(),
+        "a link no process can change must not refuse the run: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let records = std::fs::read_to_string(real.join("records.jsonl")).unwrap_or_default();
+    assert!(
+        !records.is_empty(),
+        "the records must arrive at the file the link resolves to"
+    );
 }
 
 /// **The default destination under `private/` stays acceptable.**
