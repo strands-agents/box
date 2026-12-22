@@ -2396,10 +2396,18 @@ fn holds_credential(
     let env = env
         .iter()
         .map(|(name, value)| (name.as_str(), value.as_str()));
-    let (name, variable, source) = held_credential(env, sources, credentials)?;
+    if let Some((name, variable, source)) = held_credential(env.clone(), sources, credentials) {
+        return Some(format!(
+            "its env {name} holds the value of {variable}, which {source}, so no server in the \
+             box gets its value"
+        ));
+    }
+    // A name that holds the value is not printed.
+    let names = env.map(|(name, _)| ("", name));
+    let (_, variable, source) = held_credential(names, sources, credentials)?;
     Some(format!(
-        "its env {name} holds the value of {variable}, which {source}, so no server in the box \
-         gets its value"
+        "the name of a variable in its env holds the value of {variable}, which {source}, so no \
+         server in the box gets its value"
     ))
 }
 
@@ -2444,12 +2452,26 @@ fn percent_unescaped(text: &str) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-/// Each word of `text` that is standard or URL-safe base64, decoded, as the `user:password` of an
-/// `Authorization: Basic` header carries a value. A word that does not decode yields nothing.
-fn base64_words(text: &str) -> impl Iterator<Item = String> + '_ {
-    text.split(|separator: char| separator.is_whitespace() || separator == ',')
-        .filter(|word| word.len() >= 4)
-        .filter_map(base64_decoded)
+/// Each word of `text`, and of `text` with each `%XX` read as its byte, that is standard or URL-safe
+/// base64, decoded, as the `user:password` of an `Authorization: Basic` header or a query value
+/// such as `?auth=<base64>` carries a value. Words split at white space and at `,`, `=`, `&`, `?`,
+/// and `;`, so `token=<base64>` and `%3D` padding are read too. A word that does not decode yields
+/// nothing.
+fn base64_words(text: &str) -> impl Iterator<Item = String> {
+    let decoded = text.contains('%').then(|| percent_unescaped(text));
+    let words: Vec<String> = [Some(text.to_string()), decoded]
+        .into_iter()
+        .flatten()
+        .flat_map(|text| {
+            text.split(|separator: char| {
+                separator.is_whitespace() || [',', '=', '&', '?', ';'].contains(&separator)
+            })
+            .filter(|word| word.len() >= 4)
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+        })
+        .collect();
+    words.into_iter().filter_map(|word| base64_decoded(&word))
 }
 
 /// `word` decoded from standard or URL-safe base64, with or without its `=` padding.
@@ -2496,13 +2518,15 @@ fn held_credential<'a>(
             .map(move |(variable, value)| (variable, value, source.clone()))
     });
     named.chain(prefixed).find_map(|(variable, value, source)| {
-        if value.trim().is_empty() {
+        // A value read from a file or a command can end in a newline that no pasted copy holds.
+        let value = value.trim();
+        if value.is_empty() {
             return None;
         }
         let (name, _) = env.clone().find(|(_, held)| {
-            held.contains(value.as_str())
-                || (held.contains('%') && percent_unescaped(held).contains(value.as_str()))
-                || base64_words(held).any(|decoded| decoded.contains(value.as_str()))
+            held.contains(value)
+                || (held.contains('%') && percent_unescaped(held).contains(value))
+                || base64_words(held).any(|decoded| decoded.contains(value))
         })?;
         Some((name, variable, source))
     })
@@ -2560,8 +2584,10 @@ fn imports_credential(
     let values = env
         .iter()
         .filter_map(|(name, value)| Some((name.as_str(), value.as_str()?)));
+    let names = env.keys().map(|name| ("", name.as_str()));
     transport_of(fields) == Ok("stdio")
         && (held_credential(values, sources, credentials).is_some()
+            || held_credential(names, sources, credentials).is_some()
             || sets_credential(fields, credentials).is_some())
 }
 
@@ -6755,6 +6781,92 @@ mod tests {
              credential, whatever skips the server, and keeps a reference to another variable \
              and another key"
         );
+    }
+
+    /// The servers of `json` read with Claude Code's roles, as `(skipped names, declared names,
+    /// the agent's copy)`.
+    fn detect_claude_servers(host: &Host, json: &str) -> (Vec<String>, Vec<String>, Value) {
+        let claude = host.file(".claude.json", json);
+        let mut claude_row = with_roles(
+            row(&claude, &["s"]),
+            &[
+                ("command", "references"),
+                ("args", "references"),
+                ("env", "references"),
+                ("headers", "header-references"),
+            ],
+        );
+        claude_row.target = Some(Target {
+            path: host.home().join(".strands/box/storage/claude.json"),
+            kind: Format::Json,
+            key: vec!["s".into()],
+        });
+        let mut mcp = toml::Table::new();
+        let servers = host.detect(&[claude_row], &mut mcp);
+        (
+            reasons(&servers)
+                .into_iter()
+                .map(|(name, _)| name.to_string())
+                .collect(),
+            mcp.keys().cloned().collect(),
+            serde_json::to_value(&servers.configs[0].servers).expect("JSON"),
+        )
+    }
+
+    /// A base64 value in a URL query, as written or with its `=` percent-encoded, or after
+    /// `token=` in a header, holds the operator's value of a vault credential, so the server is
+    /// left out, and the agent's copy keeps no encoded value.
+    #[test]
+    fn a_base64_value_in_a_query_or_after_an_equals_sign_is_found() {
+        let mut host = Host::new();
+        host.set = vec![("OP_SERVICE_ACCOUNT_TOKEN", "ops_real")];
+        host.credentials = vault_credentials();
+        // `user:ops_real` in base64.
+        let (skipped, imported, copy) = detect_claude_servers(
+            &host,
+            r#"{"s": {
+                "query": {"url": "https://q.example.com/mcp?auth=dXNlcjpvcHNfcmVhbA=="},
+                "encoded": {"url": "https://e.example.com/mcp?auth=dXNlcjpvcHNfcmVhbA%3D%3D"},
+                "header": {"url": "https://h.example.com", "headers": {"X-Auth": "token=dXNlcjpvcHNfcmVhbA"}}
+            }}"#,
+        );
+        assert_eq!(
+            skipped,
+            ["encoded", "header", "query"],
+            "imported {imported:?}"
+        );
+        assert!(!copy.to_string().contains("dXNlcjpvcHNfcmVhbA"), "{copy}");
+    }
+
+    /// The operator's value of a vault credential with a trailing newline, as a value read from a
+    /// file keeps, is found without it.
+    #[test]
+    fn a_vault_credential_with_a_trailing_newline_is_found() {
+        let mut host = Host::new();
+        host.set = vec![("OP_SERVICE_ACCOUNT_TOKEN", "ops_real\n")];
+        host.credentials = vault_credentials();
+        let (skipped, imported, copy) = detect_claude_servers(
+            &host,
+            r#"{"s": {"header": {"url": "https://h.example.com", "headers": {"Authorization": "Bearer ops_real"}}}}"#,
+        );
+        assert_eq!(skipped, ["header"], "imported {imported:?}");
+        assert!(!copy.to_string().contains("ops_real"), "{copy}");
+    }
+
+    /// A local server whose `env` has a variable named with the operator's value of a vault
+    /// credential is left out, and the agent's copy keeps no such name.
+    #[test]
+    fn a_vault_credential_in_a_local_servers_env_name_is_found() {
+        let mut host = Host::new();
+        host.set = vec![("OP_SERVICE_ACCOUNT_TOKEN", "ops_real")];
+        host.credentials = vault_credentials();
+        host.program("bin/tool", "/bin/sh");
+        let (skipped, imported, copy) = detect_claude_servers(
+            &host,
+            r#"{"s": {"local": {"command": "tool", "args": ["--x"], "env": {"ops_real": "1"}}}}"#,
+        );
+        assert_eq!(skipped, ["local"], "imported {imported:?}");
+        assert!(!copy.to_string().contains("ops_real"), "{copy}");
     }
 
     /// A remote server whose `Authorization: Basic` header carries, base64-encoded, the
