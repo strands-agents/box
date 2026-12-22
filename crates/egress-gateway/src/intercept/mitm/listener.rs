@@ -1207,6 +1207,41 @@ mod tests {
         );
     }
 
+    /// When every address fails, the first address's failure is named. A dual-stack host on a
+    /// machine with no IPv6 route lists its IPv6 addresses last, and each fails at once as
+    /// unreachable; naming that would tell the agent its network is blocked when the host refused.
+    #[test]
+    fn a_host_whose_addresses_all_fail_is_named_by_its_first_address() {
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let refusing = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        // A broadcast address fails at once without a reply, as an unroutable one does.
+        let unroutable = IpAddr::V4(Ipv4Addr::BROADCAST);
+        let shared = state(AddressPolicy::permit_all());
+        let named = |ips: Vec<IpAddr>| match open_upstream(
+            &shared,
+            &connect_to("dual.test", port),
+            &PinnedDestination::from_ips(port, ips),
+            &RequestId::new("test"),
+        ) {
+            Err(OpenUpstreamError::Failed(category)) => category,
+            Ok(_) => panic!("no address connects"),
+            Err(OpenUpstreamError::Denied(error)) => panic!("denied: {error}"),
+        };
+        assert_eq!(
+            named(vec![refusing, unroutable]),
+            FailureCategory::Refused,
+            "the refusal of the preferred address is named, not the unroutable one after it"
+        );
+        assert_ne!(
+            named(vec![unroutable, refusing]),
+            FailureCategory::Refused,
+            "the order decides, not a ranking of failures"
+        );
+    }
+
     /// Every failure before the upstream connects is marked as the gateway's own and its body is
     /// the category's word alone, so a client never reads it as the origin's reply or a success.
     #[test]
