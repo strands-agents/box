@@ -360,8 +360,9 @@ support names that include these forms, except on a route whose [backend](egress
 path prefix.
 
 A permit can't name one of these forms. With `context.input.path like "/projects/a%2Fb/*"` as the
-only permit, Box refuses `/projects/a%2Fb/issues`. For a server that needs such names, permit the
-host and the method instead.
+only permit, Box refuses `/projects/a%2Fb/issues`. npm needs such names: it asks the registry for
+`@types/node` as `/@types%2fnode`, so with a path rule on `registry.npmjs.org`, Box refuses each
+package that has a scope. For a server that needs such names, permit the host and the method instead.
 
 Write a forbid on the path and its children, as the example does. A pattern on the end of the path,
 such as `context.input.path like "*/drafts"`, permits `/catalog/drafts/` and
