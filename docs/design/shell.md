@@ -185,10 +185,10 @@ tool chooses what to read by the kind of stdin it holds. The program's output co
 when it exits, and the Shell writes it to the command's own output.
 
 Use `context.input.program_path` to allow or refuse a program by its resolved file, which reads as
-`~/…` under the operator's home, as a path does. `program` holds the first word as the agent typed
-it, so `git` and `/usr/bin/git` are two values of `program` for one file, and a `forbid` that names
-`program` alone misses the second. The argument fields work as they do for `shell:exec`, so a rule
-can refuse one subcommand.
+`~/…` under the operator's home, as a path does. `program` holds the first word after expansion, so
+`git` and `/usr/bin/git` are two values of `program` for one file, and a `forbid` that names
+`program` alone misses the second. A `forbid` therefore compares both. The argument fields work as
+they do for `shell:exec`, so a rule can refuse one subcommand.
 
 ```cedar
 permit (principal, action == Box::Action::"shell:spawn", resource)
@@ -196,7 +196,7 @@ when { context.input.program_path like "~/src/project/target/debug/*" };
 
 forbid (principal, action == Box::Action::"shell:spawn", resource)
 when {
-  context.input.program_path == "/usr/bin/git" &&
+  (context.input.program == "git" || context.input.program_path like "*/git") &&
   context.input has arg1 &&
   context.input.arg1 == "push"
 };
@@ -246,7 +246,7 @@ sees](./policy.md#what-a-history-rule-sees).
 ```cedar
 forbid (principal, action == Box::Action::"shell:spawn", resource)
 when {
-  context.input.program_path == "/usr/bin/git" &&
+  (context.input.program == "git" || context.input.program_path like "*/git") &&
   context.input has arg1 &&
   context.input.arg1 == "commit"
 }

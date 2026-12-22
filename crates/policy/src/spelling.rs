@@ -145,7 +145,7 @@ pub enum PolicyWarning {
         /// The spelling to write, or why no request path can be the literal.
         advice: String,
     },
-    /// A `forbid` on `shell:spawn` compares `program`, the first word as typed, and not
+    /// A `forbid` on `shell:spawn` compares `program`, the first word after expansion, and not
     /// `program_path`, so another spelling of the same program compares differently.
     SpawnForbidOnProgramAlone {
         /// The rule, by `@id` when it has one.
@@ -232,12 +232,16 @@ impl std::fmt::Display for PolicyWarning {
                 "{rule} compares context.input.{PATH} with \"{literal}\", which no request path \
                  equals: {advice}"
             ),
+            // The advised comparison reads `program_path` behind a `has` guard, so it loads under
+            // a scope that also names `shell:exec`, which carries no `program_path`.
             Self::SpawnForbidOnProgramAlone { rule } => write!(
                 formatter,
                 "{rule} forbids a shell:spawn by context.input.{PROGRAM} and not \
-                 context.input.{PROGRAM_PATH}; {PROGRAM} holds the first word as it was typed, so \
-                 another spelling of the same program compares differently; compare \
-                 context.input.{PROGRAM_PATH}, the resolved file, to hold for every spelling"
+                 context.input.{PROGRAM_PATH}; {PROGRAM} holds the first word after expansion, so \
+                 another spelling of the same program compares differently; add a comparison of \
+                 context.input.{PROGRAM_PATH}, the resolved file, beside it, as in \
+                 context.input.{PROGRAM} == \"git\" || (context.input has {PROGRAM_PATH} && \
+                 context.input.{PROGRAM_PATH} like \"*/git\")"
             ),
         }
     }
@@ -325,12 +329,25 @@ pub(crate) fn judge_naming(
             }
         }
         let excluded = unless.comparisons;
-        let compares =
-            |attribute: &str| found.comparisons.iter().any(|(name, _)| name == attribute);
+        // A comparison in an `unless` body only narrows what the rule exempts, and a pattern that
+        // starts with a wildcard already reaches a path spelling.
+        let names_program = |comparisons: &[(String, Comparison)]| {
+            comparisons
+                .iter()
+                .filter(|(name, comparison)| {
+                    name == PROGRAM
+                        && !matches!(comparison, Comparison::Like(elements)
+                            if elements.first() == Some(&PatternElement::Wildcard))
+                })
+                .count()
+        };
         if policy.effect() == cedar_policy::Effect::Forbid
             && names_spawn(policy)
-            && compares(PROGRAM)
-            && !compares(PROGRAM_PATH)
+            && names_program(&found.comparisons) > names_program(&excluded)
+            && !found
+                .comparisons
+                .iter()
+                .any(|(name, _)| name == PROGRAM_PATH)
         {
             warnings.push(PolicyWarning::SpawnForbidOnProgramAlone { rule: rule.clone() });
         }
@@ -854,11 +871,13 @@ fn judge_uri_literal(subject: &str, literal: &str, spelled: fn(&str) -> String) 
 /// What to write in place of a request path literal, or `None` when the literal is its own
 /// [`canonicalize_request_path`] form, the only spelling of a path the gateway presents.
 fn request_path_advice(literal: &str) -> Option<String> {
+    // A request names `*` or a path from the root. The canonicalizer keeps any other literal
+    // relative, so its canonical form is no spelling to write.
+    if !literal.is_empty() && literal != "*" && !literal.starts_with('/') {
+        return Some("a request path starts with \"/\"".to_string());
+    }
     match canonicalize_request_path(literal) {
-        // The canonicalizer keeps a relative path as it is, and the gateway presents none: a
-        // request names `*` or a path from the root.
-        Ok(canonical) if canonical == literal => (literal != "*" && !literal.starts_with('/'))
-            .then(|| "a request path starts with \"/\"".to_string()),
+        Ok(canonical) if canonical == literal => None,
         Ok(canonical) => Some(format!(
             "a decision reads a request path in its canonical spelling; write \"{canonical}\""
         )),
@@ -2088,14 +2107,28 @@ mod tests {
                 assert_eq!(warnings[0].code(), diagnostics::Code::P0106);
                 assert!(
                     warnings[0].to_string().ends_with(
-                        "compare context.input.program_path, the resolved file, to hold for every \
-                         spelling"
+                        "add a comparison of context.input.program_path, the resolved file, \
+                         beside it, as in context.input.program == \"git\" || (context.input has \
+                         program_path && context.input.program_path like \"*/git\")"
                     ),
                     "{}",
                     warnings[0]
                 );
             }
         }
+        // A comparison in `unless` does not hide one in `when`.
+        let both = parsed(
+            r#"@id("no_git")
+            forbid(principal, action == Box::Action::"shell:spawn", resource)
+            when { context.input.program like "g*" }
+            unless { context.input.program == "gh" };"#,
+        );
+        assert_eq!(
+            judge(&both, &anchored()).expect("a warning, not a refusal"),
+            vec![PolicyWarning::SpawnForbidOnProgramAlone {
+                rule: "rule @id(\"no_git\")".to_string()
+            }]
+        );
     }
 
     #[test]
@@ -2106,9 +2139,15 @@ mod tests {
             r#"forbid(principal, action == Box::Action::"shell:spawn", resource)
                when { context.input.program == "git" && context.input.program_path == "/usr/bin/git" };"#,
             r#"forbid(principal, action == Box::Action::"shell:spawn", resource)
+               when { context.input.program == "git" || context.input.program_path like "*/git" };"#,
+            r#"forbid(principal, action == Box::Action::"shell:spawn", resource)
                when { context.input.program_path == "/usr/bin/git" };"#,
             r#"forbid(principal, action == Box::Action::"shell:spawn", resource)
                when { context.input has arg1 && context.input.arg1 == "push" };"#,
+            r#"forbid(principal, action == Box::Action::"shell:spawn", resource)
+               unless { context.input.program == "git" };"#,
+            r#"forbid(principal, action == Box::Action::"shell:spawn", resource)
+               when { context.input.program like "*git" };"#,
             r#"forbid(principal, action == Box::Action::"shell:exec", resource)
                when { context.input.program == "rm" };"#,
         ] {
@@ -2289,6 +2328,7 @@ mod tests {
                 ("/v1/a b", "a character a URI path does not allow at byte 5"),
                 ("/v1/admin?all", "it holds a `?` or `#`"),
                 ("v1/admin", "a request path starts with \"/\""),
+                ("%61dmin", "a request path starts with \"/\""),
                 (
                     "https://api.example.com/v1/admin",
                     "a request path starts with \"/\"",
@@ -2297,6 +2337,66 @@ mod tests {
                 let text = request_path_warning(action, literal);
                 assert!(text.ends_with(reason), "{action} {literal:?}: {text}");
             }
+        }
+    }
+
+    /// The warning does not depend on the rule's effect or on how the literal is compared.
+    #[test]
+    fn a_request_path_warning_covers_each_effect_and_comparison_form() {
+        for action in ["http:request", "websocket:connect"] {
+            for effect in ["permit", "forbid"] {
+                for condition in [
+                    r#"context.input.path == "/v1/./admin""#,
+                    r#""/v1/./admin" == context.input.path"#,
+                    r#"["/v1/users", "/v1/./admin"].contains(context.input.path)"#,
+                    r#"context.input.host == "api.example.com" && context.input.path == "/v1/./admin""#,
+                ] {
+                    let policies = parsed(&format!(
+                        r#"{effect}(principal, action == Box::Action::"{action}", resource)
+                        when {{ {condition} }};"#
+                    ));
+                    let warnings = judge(&policies, &anchored()).expect("a warning, not a refusal");
+                    assert!(
+                        matches!(
+                            warnings.as_slice(),
+                            [PolicyWarning::RequestPathNotCanonical { literal, advice, .. }]
+                                if literal == "/v1/./admin" && advice.ends_with("write \"/v1/admin\"")
+                        ),
+                        "{effect} {action} {condition}: {warnings:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A spelling the warning tells the operator to write is one the load accepts.
+    #[test]
+    fn the_spelling_a_request_path_warning_names_has_no_warning_itself() {
+        for literal in [
+            "",
+            "/v1/./admin",
+            "/v1/users/../admin",
+            "/v1/%61dmin",
+            "/v1/admin%2fexport",
+            "/../..",
+            "%61dmin",
+            "v1/../admin",
+            "v1/%7Eadmin",
+        ] {
+            let text = request_path_warning("http:request", literal);
+            let Some((_, named)) = text.rsplit_once("write \"") else {
+                continue;
+            };
+            let named = named.strip_suffix('"').expect("the spelling is quoted");
+            let policies = parsed(&format!(
+                r#"forbid(principal, action == Box::Action::"http:request", resource)
+                when {{ context.input.path == "{named}" }};"#
+            ));
+            assert_eq!(
+                judge(&policies, &anchored()).expect("the rule loads"),
+                vec![],
+                "{literal:?} names {named:?}"
+            );
         }
     }
 
@@ -2323,6 +2423,16 @@ mod tests {
                     "{action} {literal:?}"
                 );
             }
+            // A pattern is not held to the canonical spelling.
+            let pattern = parsed(&format!(
+                r#"forbid(principal, action == Box::Action::"{action}", resource)
+                when {{ context.input.path like "*/admin" }};"#
+            ));
+            assert_eq!(
+                judge(&pattern, &anchored()).expect("the rule loads"),
+                vec![],
+                "{action}"
+            );
         }
     }
 

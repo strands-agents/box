@@ -168,24 +168,29 @@ a program. Each nested command, such as the one `find -exec` or `xargs` runs, is
 | Field | Type | Meaning |
 |---|---|---|
 | `command` | String | The submitted text. |
-| `program` | String | The program the first word resolved to. A shell alias changes `command`; `program` is the resolved target. |
+| `program` | String | The program the first word resolved to. A shell alias changes `command`; `program` is the resolved target. On `shell:spawn`, it is the first word after expansion. |
 | `arg1?` | String | The first argument after the program. |
 | `arg2?` | String | The second argument. |
 | `arg_count` | Long | How many arguments follow the program. |
 | `cwd` | String | The Shell's working directory: `~` for the operator's home, `~/…` below it, and an absolute path elsewhere. |
 
-**`shell:spawn`**, for a program of the surrounding OS, carries the six `shell:exec` fields and two
-more:
+**`shell:spawn`**, for a program of the surrounding OS, carries the six `shell:exec` fields, with
+`program` as the first word after expansion, and two more:
 
 | Field | Type | Meaning |
 |---|---|---|
 | `program_path` | String | The resolved binary, spelled `~/…` under the operator's home and absolute elsewhere. |
 | `credential_reads?` | Set of String | The credential stores that `box.toml` names for this program under its `[tool.<name>]` table, such as `~/.aws`. |
 
-On `shell:spawn`, `program` holds the first word after expansion, as the agent typed it. `git` and
-`/usr/bin/git` are two values of `program` for one binary, and `program_path` is the same for both.
-A `forbid` on a spawned program compares `program_path`. A `forbid` on `shell:spawn` that compares
-`program` and not `program_path` loads with a warning.
+On `shell:spawn`, `program` holds the first word after expansion. `git` and `/usr/bin/git` are two
+values of `program` for one binary, and `program_path` is the same for both. A `forbid` on a spawned
+program also compares `program_path`, as in
+`context.input.program == "git" || context.input.program_path like "*/git"`. The `program_path`
+half matches a typed path only when the file that runs has that name. When the name on `PATH` is a
+link to a file with another name, compare that file's path as well. In a rule that also names
+`shell:exec`, which carries no `program_path`, read it behind a guard, as
+`(context.input has program_path && context.input.program_path like "*/git")`. A `forbid` on
+`shell:spawn` that compares `program` and not `program_path` loads with a warning.
 
 `credential_reads` covers twelve credential stores under the operator's home: `~/.aws`, `~/.ssh`,
 `~/.gnupg`, `~/.netrc`, `~/.docker`, `~/.kube`, `~/.config/gcloud`, `~/.config/google-chrome`,

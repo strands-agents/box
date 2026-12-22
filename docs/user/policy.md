@@ -287,7 +287,7 @@ a failure with no later pass, or once the last pass is more than an hour old, it
 @description("Run the tests first.")
 forbid (principal, action == Box::Action::"shell:spawn", resource)
 when {
-  context.input.program_path == "/usr/bin/git" &&
+  (context.input.program == "git" || context.input.program_path like "*/git") &&
   context.input has arg1 && context.input.arg1 == "commit"
 }
 unless temporal {
@@ -336,7 +336,8 @@ uppercase hex digits, and removes `.` and `..` segments. `/v1/./admin`, `/v1/%61
 
 So write a `path` literal in canonical form. A rule on `http:request` or `websocket:connect` that
 compares `path` with another spelling, such as `"/v1/users/../admin"`, equals no request path. It
-loads with a warning that names the spelling to write:
+loads with a warning that names the spelling to write. For a literal that can be no request path,
+such as one that does not start with `/`, the warning gives the reason instead:
 
 ```text
 policy: warning[P0105]: rule @id("no_admin") compares context.input.path with "/v1/users/../admin", which no request path equals: a decision reads a request path in its canonical spelling; write "/v1/admin"
@@ -1035,8 +1036,13 @@ rule @id("no_bin_rm") compares context.input.program with "/bin/rm", which match
 ```
 
 The second is a `forbid` on `shell:spawn` that compares `program` and not `program_path`. On
-`shell:spawn`, `program` holds the first word as the agent typed it, so the rule matches `git` and
-misses `/usr/bin/git`. `program_path` is the same for every spelling:
+`shell:spawn`, `program` holds the first word after expansion, so the rule matches `git` and misses
+`/usr/bin/git`. `program_path` is the same for every spelling of one file, so add a comparison of
+it beside the one on `program`, as in
+`context.input.program == "git" || context.input.program_path like "*/git"`. The warning shows that
+comparison behind `context.input has program_path`. The guard is needed only when the rule also
+names an action that carries no `program_path`, such as `shell:exec`. A comparison in an `unless`
+clause, or a pattern that starts with a wildcard, prints no warning:
 
 ```text
 @id("no_git")
@@ -1045,7 +1051,7 @@ when { context.input.program == "git" };
 ```
 
 ```text
-rule @id("no_git") forbids a shell:spawn by context.input.program and not context.input.program_path; program holds the first word as it was typed, so another spelling of the same program compares differently; compare context.input.program_path, the resolved file, to hold for every spelling
+rule @id("no_git") forbids a shell:spawn by context.input.program and not context.input.program_path; program holds the first word after expansion, so another spelling of the same program compares differently; add a comparison of context.input.program_path, the resolved file, beside it, as in context.input.program == "git" || (context.input has program_path && context.input.program_path like "*/git")
 ```
 
 A pattern that names the operator's home after a wildcard may match nothing:

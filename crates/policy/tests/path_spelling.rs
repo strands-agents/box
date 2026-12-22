@@ -321,8 +321,8 @@ fn a_program_spelled_as_a_path_warns_because_it_matches_only_that_spelling() {
     assert!(!spawns(&engine, "wget"));
 }
 
-/// `program` is the first word as it was typed, so a `forbid` on it alone misses a path spelling of
-/// the same program; `program_path` is the same for every spelling.
+/// `program` is the first word after expansion, so a `forbid` on it alone misses a path spelling of
+/// the same program; the rule the warning advises also compares `program_path`.
 #[test]
 fn a_spawn_forbid_on_program_alone_warns_and_the_program_path_form_forbids_every_spelling() {
     const SPAWN_ALL: &str = r#"permit(principal == Box::Agent::"self", action == Box::Action::"shell:spawn", resource);"#;
@@ -345,7 +345,7 @@ fn a_spawn_forbid_on_program_alone_warns_and_the_program_path_form_forbids_every
         }]
     );
     assert_eq!(engine.warnings()[0].code().as_str(), "P0106");
-    assert!(!spawns(&engine, "curl"), "the typed name is forbidden");
+    assert!(!spawns(&engine, "curl"), "the bare name is forbidden");
     assert!(
         spawns(&engine, "/usr/bin/curl"),
         "and the path spelling of the same program slips past the rule"
@@ -358,13 +358,175 @@ fn a_spawn_forbid_on_program_alone_warns_and_the_program_path_form_forbids_every
                 r#"{SPAWN_ALL}
                 @id("no_curl")
                 forbid(principal, action == Box::Action::"shell:spawn", resource)
-                when {{ context.input.program_path == "/usr/bin/curl" }};"#
+                when {{ context.input.program == "curl" || context.input.program_path like "*/curl" }};"#
             ),
         )
-        .expect("a forbid on the resolved file loads");
+        .expect("a forbid on the program and its resolved file loads");
     assert!(engine.warnings().is_empty(), "{:?}", engine.warnings());
     assert!(!spawns(&engine, "curl"));
     assert!(!spawns(&engine, "/usr/bin/curl"));
+}
+
+/// The rule the warning advises names the program by its bare name and by its resolved file, so it
+/// holds however the program is spelled and wherever it is installed.
+#[test]
+fn a_spawn_forbid_on_the_name_or_the_resolved_file_denies_every_spelling_and_install() {
+    let home = Home::new();
+    let engine = home
+        .open(
+            "spawn-forbid-name-or-file",
+            r#"permit(principal == Box::Agent::"self", action == Box::Action::"shell:spawn", resource);
+            @id("no_git")
+            forbid(principal, action == Box::Action::"shell:spawn", resource)
+            when { context.input.program == "git" || context.input.program_path like "*/git" };"#,
+        )
+        .expect("the advised rule loads");
+    assert!(engine.warnings().is_empty(), "{:?}", engine.warnings());
+    let spawns = |program: &str, program_path: &str| {
+        engine
+            .decide(
+                &GovernedBox::assigned("spelling"),
+                &Principal::agent(),
+                &Request::ShellSpawn {
+                    command: program,
+                    program,
+                    program_path,
+                    credential_reads: &[],
+                    args: &[],
+                    cwd: "/workspace",
+                },
+            )
+            .0
+            .is_allow()
+    };
+    for (program, program_path) in [
+        ("git", "/usr/bin/git"),
+        ("/usr/bin/git", "/usr/bin/git"),
+        ("git", "/opt/homebrew/Cellar/git/2.47.1/bin/git"),
+        (
+            "/opt/homebrew/bin/git",
+            "/opt/homebrew/Cellar/git/2.47.1/bin/git",
+        ),
+        ("git", "/nix/store/abc-git-2.47.1/bin/git"),
+    ] {
+        assert!(
+            !spawns(program, program_path),
+            "{program} resolved to {program_path} must be forbidden"
+        );
+    }
+    assert!(
+        spawns("gh", "/usr/bin/gh"),
+        "another program is left to the permit"
+    );
+}
+
+/// `shell:exec` carries no `program_path`, so the comparison the warning advises reads it behind a
+/// `has` guard, and the rule loads under a scope that names both actions and under `shell:spawn`.
+#[test]
+fn the_comparison_the_spawn_warning_advises_loads_over_both_shell_actions() {
+    const BOTH: &str = r#"action in [Box::Action::"shell:exec", Box::Action::"shell:spawn"]"#;
+    let home = Home::new();
+    let engine = home
+        .open(
+            "spawn-forbid-both-actions",
+            &format!(
+                r#"@id("no_git")
+                forbid(principal, {BOTH}, resource)
+                when {{ context.input.program == "git" }};"#
+            ),
+        )
+        .expect("a forbid on the program alone loads with a warning");
+    assert_eq!(
+        engine.warnings(),
+        [PolicyWarning::SpawnForbidOnProgramAlone {
+            rule: "rule @id(\"no_git\")".to_string()
+        }]
+    );
+    assert!(
+        engine.warnings()[0].to_string().contains(
+            "context.input.program == \"git\" || (context.input has program_path && \
+             context.input.program_path like \"*/git\")"
+        ),
+        "{}",
+        engine.warnings()[0]
+    );
+
+    for (name, scope) in [
+        ("both", BOTH),
+        ("spawn", r#"action == Box::Action::"shell:spawn""#),
+    ] {
+        let engine = home
+            .open(
+                &format!("spawn-forbid-guarded-{name}"),
+                &format!(
+                    r#"@id("no_git")
+                    forbid(principal, {scope}, resource)
+                    when {{
+                      context.input.program == "git" ||
+                      (context.input has program_path && context.input.program_path like "*/git")
+                    }};"#
+                ),
+            )
+            .unwrap_or_else(|error| panic!("{name}: the guarded rule must load: {error}"));
+        assert!(
+            engine.warnings().is_empty(),
+            "{name}: {:?}",
+            engine.warnings()
+        );
+    }
+}
+
+/// The Dogwood lowering writes `!=` as a negated equality, so its literal is judged too.
+#[test]
+fn a_request_path_literal_under_a_not_equal_comparison_warns_too() {
+    let home = Home::new();
+    let engine = home
+        .open(
+            "request-path-not-equal",
+            r#"@id("only_admin")
+            forbid(principal, action == Box::Action::"http:request", resource)
+            when { context.input.path != "/v1/./admin" };"#,
+        )
+        .expect("the rule loads with a warning");
+    assert!(
+        matches!(
+            engine.warnings(),
+            [PolicyWarning::RequestPathNotCanonical { literal, advice, .. }]
+                if literal == "/v1/./admin" && advice.ends_with("write \"/v1/admin\"")
+        ),
+        "{:?}",
+        engine.warnings()
+    );
+}
+
+/// A history clause does not change the judgement: the condition still names `program` alone.
+#[test]
+fn a_spawn_forbid_with_a_history_clause_warns_on_program_alone_too() {
+    let home = Home::new();
+    let engine = home
+        .open(
+            "spawn-forbid-history",
+            r#"@id("cap_git_commits")
+            forbid (principal, action == Box::Action::"shell:spawn", resource)
+            when { context.input.program == "git" && context.input has arg1 && context.input.arg1 == "commit" }
+            when temporal {
+              exists (n: Long). (
+                (count for (t: Timepoint). where (
+                  formerly within 3600s (
+                    Box::Action::"shell:spawn"::request{ input.program: "git", input.arg1: "commit" } && tp(t)
+                  )
+                )) == n
+                && n > 5
+              )
+            };"#,
+        )
+        .expect("the cap loads with a warning");
+    assert_eq!(
+        engine.warnings(),
+        [PolicyWarning::SpawnForbidOnProgramAlone {
+            rule: "rule @id(\"cap_git_commits\")".to_string()
+        }]
+    );
 }
 
 #[test]
