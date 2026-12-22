@@ -93,13 +93,15 @@ read_file = [
 - When your profile and your machine have the tool, the agent may read and run its program, and the
   program's folder goes last on the `PATH` that `[env]` sets. Otherwise, the key changes nothing.
 - The program runs in the agent's sandbox, with the agent's files and network, and with no policy
-  decision for each start.
+  decision for each start. `box profile show` says which tools the agent starts so.
 - The agent gets the program and nothing else. So the pack adds what the program needs: an `exec`
   entry for the script and for the `/usr/bin/env` of its `#!` line, a `read` of the script's folder,
   the settings file that Homebrew's `node` reads, or `GIT_CONFIG_NOSYSTEM = "1"` in `[env]` for `git`
   on macOS. Node also looks at each folder on the way to a script behind a link, so Homebrew's `npm`
   needs `metadata` on `/opt/homebrew/bin` and `/opt/homebrew/Cellar`.
 - A tool that a profile writes with `command`, and not with `program`, is not opened.
+- A program with a [tool grammar](#tool-grammars) is not opened either, because the grammar's rules
+  could not decide the starts that the agent makes itself. The box's shell still starts it.
 
 ## `[pack]`
 

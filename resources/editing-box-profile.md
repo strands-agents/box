@@ -991,8 +991,10 @@ it, and with `[project] access = "write"` each tool reads and writes it, so a pr
 shell starts in a worktree runs there.
 
 An agent pack's `[run] tools`, such as `tools = ["node"]`, names tools whose program the agent
-starts itself: a read and an exec grant on the program, and its folder last on the agent's `PATH`. The
-key adds no tool, and a name that the profile or the host lacks adds nothing, a misspelled one too. It
+starts itself: a read and an exec grant on the program, and its folder last on the agent's `PATH`. No
+policy decides those starts, so a program with a tool grammar stays with the box's shell, and `box
+profile show` names both kinds. The key adds no tool, and a name that the profile or the host lacks
+adds nothing, a misspelled one too. It
 adds nothing that the program needs: for a script with `#!/usr/bin/env node`, the pack also grants
 `exec` on the script and on `/usr/bin/env`, `read` on the script's folder, and on macOS a `read_file`
 of Homebrew's `openssl.cnf`; for `git` on macOS, `[env]` sets `GIT_CONFIG_NOSYSTEM = "1"`.

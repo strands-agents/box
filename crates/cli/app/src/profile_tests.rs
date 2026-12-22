@@ -14940,24 +14940,24 @@ fn an_agent_starts_the_tools_that_its_pack_names_when_the_host_has_them() {
         );
     };
     let text = "packs = [\"@box/agent\"]";
-    let program = real("/usr/bin/true");
-    let folder = Path::new(&program)
-        .parent()
-        .expect("a folder")
-        .display()
-        .to_string();
+    // On some Linux hosts, `/usr/bin/true` is a link to a program of another name.
+    let (folder, program) = (real("/usr/bin"), real("/usr/bin/true"));
+    let name = format!("{folder}/true");
     for (path, expected) in [
         ("/a:/b", format!("/a:/b:{folder}")),
         (&*format!("{folder}:/b"), format!("{folder}:/b")),
     ] {
         pack("\"rt\"", path);
-        let agent = detected(&scene, text).expect("a profile").agent;
+        let resolved = detected(&scene, text).expect("a profile");
+        assert_eq!(resolved.tools.agent_starts, [("rt".to_string(), true)]);
+        let agent = resolved.agent;
         assert_eq!(agent.filesystem.exec, std::slice::from_ref(&program));
-        assert!(agent.filesystem.read.contains(&program));
+        assert!(agent.filesystem.read.contains(&name));
         assert_eq!(agent.env["PATH"], expected);
     }
     pack("\"rt\"", "/a:/b");
     let absent = scene.resolve(&profile(text)).expect("a host without rt");
+    assert!(absent.tools.agent_starts.is_empty());
     assert!(absent.tool.is_empty(), "{:?}", absent.tool);
     assert_eq!(absent.agent.filesystem.exec, Vec::<String>::new());
     assert_eq!(absent.agent.env["PATH"], "/a:/b");

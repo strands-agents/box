@@ -622,7 +622,10 @@ reaches, `tool::let_the_agent_start` gives the agent the program of each one tha
 name that `PATH` found, which can be a link to a file of another name. It puts that name's folder last
 on the agent's `PATH`, so the folder's other programs replace no name that the agent resolved before. Box Core
 stops a run whose agent has one grant twice, so a grant that another one of the agent covers, such as
-an `exec` on the program's folder, is left out.
+an `exec` on the program's folder, is left out. A program that has a tool grammar is not opened,
+whichever tool table names it: the grammar's `Tool::<name>` rules decide each start in the box's shell,
+and nothing decides a start in the agent's own sandbox. `Tools::agent_starts` holds both kinds, and
+`box profile show` prints them.
 
 The load checks run on the moved table, so a refusal names the full key, such as `[agent]
 command`, and `Refusal::in_file` finds its line under `[run]` or the top-level table. A profile

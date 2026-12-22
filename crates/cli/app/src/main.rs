@@ -774,6 +774,7 @@ fn show(name: &str, full: bool, format: OutputFormat, output: &mut dyn Write) ->
     if guided
         && (!preview.skipped.is_empty()
             || !preview.dropped.is_empty()
+            || !preview.agent_starts.is_empty()
             || preview.limits_dropped.is_some()
             || !preview.open_routes.is_empty())
     {
@@ -790,6 +791,14 @@ fn show(name: &str, full: bool, format: OutputFormat, output: &mut dyn Write) ->
             output,
             format!("dropped {path} from tool {tool}: not on this host"),
         );
+    }
+    for (tool, opened) in &preview.agent_starts {
+        let what = if *opened {
+            format!("the agent starts {tool} itself, and no policy decides those starts")
+        } else {
+            format!("the agent does not start {tool} itself: a tool grammar decides each start")
+        };
+        note(output, what);
     }
     for (route, hosts) in &preview.open_routes {
         note(

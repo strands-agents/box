@@ -1624,6 +1624,9 @@ pub struct Preview {
     pub skipped: Vec<(String, String)>,
     /// Each path or helper of a kept tool that the host lacks, as `(tool, path)`.
     pub dropped: Vec<(String, String)>,
+    /// Each tool that `[run] tools` names, and whether the agent starts its program itself, with no
+    /// policy decision, where a tool grammar does not decide its starts.
+    pub agent_starts: Vec<(String, bool)>,
     /// Each `[[storage.files]]` copy, as `(source, target, action)`, where `action` is what the
     /// run does.
     pub copies: Vec<(String, String, String)>,
@@ -1721,6 +1724,9 @@ impl Preview {
                 json!({"tool": tool, "reason": reason})
             }),
             "dropped": rows(&self.dropped, |(tool, path)| json!({"tool": tool, "path": path})),
+            "agent_starts": rows(&self.agent_starts, |(tool, opened)| {
+                json!({"tool": tool, "opened": opened})
+            }),
             "limits_ignored": self.limits_dropped,
             "open_routes": rows(&self.open_routes, |(route, destinations)| {
                 json!({"route": route, "destinations": destinations})
@@ -1917,6 +1923,7 @@ impl Launcher {
             project: resolved.project,
             skipped: resolved.tools.skipped,
             dropped: resolved.tools.dropped,
+            agent_starts: resolved.tools.agent_starts,
         })
     }
 }
@@ -2980,6 +2987,7 @@ mod tests {
             }),
             skipped: vec![(text("cargo (@box/cargo)"), text("no cargo on this host"))],
             dropped: vec![(text("git"), text("/opt/git/libexec"))],
+            agent_starts: vec![(text("node"), true)],
             copies: vec![(
                 text("~/.claude/rules"),
                 text("config/rules"),
@@ -3058,6 +3066,7 @@ mod tests {
             "inputs": [{"name": "terminal.term", "value": "vt100", "source": "your profile"}],
             "skipped": [{"tool": "cargo (@box/cargo)", "reason": "no cargo on this host"}],
             "dropped": [{"tool": "git", "path": "/opt/git/libexec"}],
+            "agent_starts": [{"tool": "node", "opened": true}],
             "limits_ignored": "[limits] workload.memory: only Linux caps a box's processes, memory, and CPU",
             "open_routes": [{
                 "route": "login",

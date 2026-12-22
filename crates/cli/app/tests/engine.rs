@@ -1710,6 +1710,48 @@ fn show_prints_the_options_and_full_adds_the_configuration() {
     assert!(!output.status.success(), "`profile check` is not a command");
 }
 
+/// **`box profile show` names each tool that the agent starts itself**, because no policy decides
+/// those starts, and each one that a tool grammar keeps from it.
+#[test]
+fn show_names_each_tool_that_the_agents_pack_opens() {
+    let scene = Scene::new();
+    scene.pack(
+        "acme",
+        "[pack]\nname = \"acme\"\nversion = 1\nkind = \"agent\"\n\n\
+         [run]\ncommand = [\"/usr/bin/true\"]\ntools = [\"awk\", \"sleep\"]\n",
+    );
+    scene.profile(
+        "acme",
+        "packs = [\"acme\"]\n\n[tool.awk]\nprogram = \"awk\"\n\n[tool.sleep]\nprogram = \"sleep\"\n\n\
+         [tool.sleep.grammar]\nformat = 1\nversion = 1\nname = \"sleep\"\nprogram = \"sleep\"\n\n\
+         [tool.sleep.grammar.shell.nap]\nusage = \"sleep nap\"\n",
+        PROBE_POLICY,
+    );
+    let show = |format: &str| {
+        let output = scene
+            .process(Path::new(env!("CARGO_BIN_EXE_box")))
+            .env("PATH", "/usr/bin:/bin")
+            .args(["profile", "show", "acme", "--format", format])
+            .current_dir(scene.workspace())
+            .output()
+            .expect("box runs");
+        succeeded(&output);
+        stdout(&output)
+    };
+    let text = show("text");
+    for line in [
+        "  ! the agent starts awk itself, and no policy decides those starts\n",
+        "  ! the agent does not start sleep itself: a tool grammar decides each start\n",
+    ] {
+        assert!(text.contains(line), "{text}");
+    }
+    let document: serde_json::Value = serde_json::from_str(&show("json")).expect("JSON");
+    assert_eq!(
+        document["agent_starts"],
+        serde_json::json!([{"tool": "awk", "opened": true}, {"tool": "sleep", "opened": false}])
+    );
+}
+
 #[test]
 fn show_format_json_prints_one_document_with_what_the_text_and_full_print() {
     let scene = Scene::new();
@@ -1806,6 +1848,7 @@ fn show_format_json_prints_one_document_with_what_the_text_and_full_print() {
         "inputs",
         "skipped",
         "dropped",
+        "agent_starts",
         "limits_ignored",
         "open_routes",
         "copies",

@@ -63,6 +63,9 @@ pub struct Tools {
     pub skipped: Vec<(String, String)>,
     /// Each absent path or helper of a kept tool, as `(tool, path)`.
     pub dropped: Vec<(String, String)>,
+    /// Each kept tool that `[run] tools` names, and whether the agent starts its program itself, with
+    /// no policy decision. It does not when a tool grammar decides each start of that program.
+    pub agent_starts: Vec<(String, bool)>,
     /// The tools that only a tool pack's `extend` brings in, which the compose step leaves out
     /// of the box once the tools that extend them have their tables.
     pub(crate) hidden: Vec<String>,
@@ -708,17 +711,30 @@ pub(crate) fn installation_reads(
 /// Let the agent start the program of each kept tool that its pack's `[run] tools` names, under the
 /// name that `PATH` found: a read grant on that name, an exec grant on its real file, and its folder
 /// last on the agent's `PATH`, so no name that resolved before resolves to another program. Box Core
-/// refuses a grant that another one of the agent covers, so such a grant is left out.
-pub(crate) fn let_the_agent_start(resolved: &mut Resolved, tools: &Tools, home: &Path) {
+/// refuses a grant that another one of the agent covers, so such a grant is left out. A program
+/// whose starts a tool grammar decides stays with the box's shell, whichever tool table names it.
+pub(crate) fn let_the_agent_start(resolved: &mut Resolved, tools: &mut Tools, home: &Path) {
     let expand = |entry: &String| crate::host::expand_home(home, Path::new(entry));
     let covers = |entry: &String, path: &Path| {
         crate::host::within(path, &crate::host::resolved(&expand(entry)))
     };
     let named = std::mem::take(&mut resolved.agent.tools);
+    let governed: Vec<PathBuf> = resolved
+        .tool
+        .values()
+        .filter(|tool| tool.grammar.is_some())
+        .filter_map(|tool| tool.command.first())
+        .map(|program| crate::host::resolved(Path::new(program)))
+        .collect();
     for found in named
         .iter()
         .filter_map(|name| tools.found.iter().find(|found| &found.name == name))
     {
+        let opened = !governed.contains(&found.identity);
+        tools.agent_starts.push((found.name.clone(), opened));
+        if !opened {
+            continue;
+        }
         let name =
             name_in_its_real_folder(&found.spelling).unwrap_or_else(|| found.identity.clone());
         let program = &found.identity;
