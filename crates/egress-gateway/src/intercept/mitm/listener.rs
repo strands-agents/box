@@ -304,9 +304,11 @@ fn open_upstream(
     pinned: &PinnedDestination,
     correlation: &RequestId,
 ) -> std::result::Result<TcpStream, OpenUpstreamError> {
-    // When every address fails, the workload is told how the last one failed: one fixed rule, so the
-    // word does not depend on how failures are ranked, and each address's outcome is still recorded.
-    let mut last_failure = FailureCategory::CouldNotComplete;
+    // When every address fails, the workload is told how the first one failed: the resolver's
+    // preferred address, and not one sorted last because this machine cannot route to it (RFC 6724),
+    // whose instant `unreachable` would read as the box's own network being blocked. Each address's
+    // outcome is still recorded and on stderr.
+    let mut first_failure = None;
     for address in pinned.pinned_addrs() {
         // A deny-only floor beneath policy, not a destination list: a dial to the gateway's own
         // listener connects the gateway to itself, so the request meets the gateway in place of a
@@ -388,7 +390,7 @@ fn open_upstream(
                 permit
                     .record_outcome(EffectOutcome::ConnectFailed(error.kind()))
                     .map_err(|error| failed_to_record(connect, &error))?;
-                last_failure = FailureCategory::of_kind(error.kind());
+                first_failure.get_or_insert(FailureCategory::of_kind(error.kind()));
                 continue;
             }
         };
@@ -404,7 +406,9 @@ fn open_upstream(
         return Ok(upstream);
     }
 
-    Err(OpenUpstreamError::Failed(last_failure))
+    Err(OpenUpstreamError::Failed(
+        first_failure.unwrap_or(FailureCategory::CouldNotComplete),
+    ))
 }
 
 /// A connect the gateway could not record, with the cause on stderr, since the workload is told

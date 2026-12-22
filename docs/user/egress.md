@@ -678,7 +678,7 @@ failure's own text, which can carry words the server chose:
 | `response-too-large` | The reply broke one of the gateway's limits. |
 | `could-not-complete` | Any other failure, including the box's policy check failing. |
 
-When several addresses of a host fail, the body names how the last one failed. Policy permitted
+When several addresses of a host fail, the body names how the first one failed. Policy permitted
 the request, so it may have reached the server; `could-not-complete` may also mean the policy
 check itself failed. The box prints the full reason on stderr, naming the backend when the
 destination re-routes to one:
