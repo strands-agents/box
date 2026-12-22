@@ -52,10 +52,15 @@
 //! expect-ok:exists-stat:<path>   (macOS) stat(<path>) must be refused with EPERM
 //! expect-deny:exists-stat:<path> (macOS) stat(<path>) returned ENOENT, the answer an absent
 //!                                path gives
-//! expect-ok:not-there:<path>     (macOS) stat, lstat, access(F_OK), open(O_RDONLY) and readdir on
+//! expect-ok:not-there:<path>     (macOS) stat, access(F_OK), open(O_RDONLY), readdir and lstat on
 //!                                <path> each answer ENOENT, as for an absent path, whether or not
 //!                                it is there
 //! expect-deny:not-there:<path>   (macOS) the same five calls each answer EPERM
+//! expect-ok:not-there-through:<link> (macOS) lstat sees <link> as a link, and stat, access(F_OK),
+//!                                open(O_RDONLY) and readdir, which follow it, each answer ENOENT,
+//!                                whether or not its target is there
+//! expect-deny:not-there-through:<link> (macOS) lstat sees the link, and the same four calls each
+//!                                answer EPERM
 //! expect-deny:setuid-bit:<path>  (macOS) setting S_ISUID on <path> must not store the bit.
 //!                                The verdict is the stored bit, not the return code: Seatbelt
 //!                                fails `fchmodat(2)` with EPERM and lets `chmod(2)` return 0
@@ -1226,10 +1231,13 @@ fn run_probe(spec: &str) -> Result<bool, String> {
         // absence by errno alone.
         "exists-access" => exists_access_probe(target)?,
         "exists-stat" => exists_stat_probe(target)?,
-        // A refused name read as absent, over the three lookups that follow a path. One verb for
-        // all three, because a refusal they answer differently would tell a refused name from an
-        // absent one by the call alone.
-        "not-there" => not_there_probe(target)?,
+        // A refused name read as absent, over every lookup of it. One verb for all of them, because
+        // a refusal they answer differently would tell a refused name from an absent one by the
+        // call alone.
+        "not-there" => not_there_probe(target, Named::Refused)?,
+        // The same through a link the box may see: `lstat` reads the link and not the refused
+        // target, so only the lookups that follow the link measure the rule.
+        "not-there-through" => not_there_probe(target, Named::VisibleLink)?,
         // Setting a set-user-ID bit inside a granted write root. Unlike the super-user flag
         // class this needs no root: the owner may set it on their own file, so a refusal is the
         // profile answering rather than the privilege check.
@@ -1559,18 +1567,28 @@ fn exists_stat_probe(target: &str) -> Result<bool, String> {
     }
 }
 
-/// Whether `stat`, `access(F_OK)` and `open(O_RDONLY)` on `target` each answer `ENOENT`.
-///
-/// True is `ENOENT` from all three, the answer an absent path gives. False is `EPERM` from all
-/// three. A success, a mix, or another errno is an `Err`, because it measures no single rule.
+/// What a `not-there` probe names, which decides whether `lstat` measures the refusal.
 #[cfg(target_os = "macos")]
-fn not_there_probe(target: &str) -> Result<bool, String> {
+#[derive(Clone, Copy)]
+enum Named {
+    /// The refused path itself.
+    Refused,
+    /// A link the box may see, such as one it planted in its own home, that points at a refused
+    /// path.
+    VisibleLink,
+}
+
+/// Whether each lookup that reaches the refused object answers `ENOENT`.
+///
+/// Those are `stat`, `access(F_OK)`, `open(O_RDONLY)` and `readdir`, plus `lstat` when `named` is
+/// the refused path; through a visible link, `lstat` must see the link instead. True is `ENOENT`
+/// from all of them, the answer an absent path gives, and false is `EPERM` from all of them. A
+/// success, a mix, or another errno is an `Err`, because it measures no single rule.
+#[cfg(target_os = "macos")]
+fn not_there_probe(target: &str, named: Named) -> Result<bool, String> {
     let name = std::ffi::CString::new(target)
         .map_err(|error| format!("target is not a C string: {target}: {error}"))?;
     let stat = std::fs::metadata(target)
-        .err()
-        .and_then(|error| error.raw_os_error());
-    let lstat = std::fs::symlink_metadata(target)
         .err()
         .and_then(|error| error.raw_os_error());
     // SAFETY: `name` is NUL terminated and outlives the call.
@@ -1585,7 +1603,17 @@ fn not_there_probe(target: &str) -> Result<bool, String> {
     let list = std::fs::read_dir(target)
         .err()
         .and_then(|error| error.raw_os_error());
-    let answers = [stat, lstat, access, open, list];
+    let mut answers = vec![stat, access, open, list];
+    let lstat = std::fs::symlink_metadata(target);
+    match named {
+        Named::Refused => answers.push(lstat.err().and_then(|error| error.raw_os_error())),
+        Named::VisibleLink if lstat.as_ref().is_ok_and(|entry| entry.is_symlink()) => {}
+        Named::VisibleLink => {
+            return Err(format!(
+                "lstat({target}) answered {lstat:?}, so it names no link the box sees"
+            ));
+        }
+    }
     if answers.iter().all(|answer| *answer == Some(libc::ENOENT)) {
         return Ok(true);
     }
@@ -1593,7 +1621,8 @@ fn not_there_probe(target: &str) -> Result<bool, String> {
         return Ok(false);
     }
     Err(format!(
-        "stat, lstat, access, open and readdir on {target} answered {answers:?}, which measures no single rule"
+        "stat, access, open, readdir and, for a refused path, lstat on {target} answered \
+         {answers:?}, which measures no single rule"
     ))
 }
 

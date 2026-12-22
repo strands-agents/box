@@ -178,6 +178,11 @@ fn a_present_name_and_an_absent_name_are_the_same_answer() {
     let present = root.join("sibling-that-exists");
     std::fs::create_dir(&present).expect("a sibling the box is not granted");
     let absent = root.join("sibling-that-does-not-exist");
+    // The operator's own links, outside every grant, so `lstat` must not see them either.
+    let link_to_present = root.join("link-to-present");
+    let link_to_absent = root.join("link-to-absent");
+    std::os::unix::fs::symlink(&present, &link_to_present).expect("an operator link");
+    std::os::unix::fs::symlink(&absent, &link_to_absent).expect("a dangling operator link");
 
     // Present and absent both answer that nothing is there, over each lookup.
     let output = probed(
@@ -185,6 +190,8 @@ fn a_present_name_and_an_absent_name_are_the_same_answer() {
         &[
             format!("expect-ok:not-there:{}", present.display()),
             format!("expect-ok:not-there:{}", absent.display()),
+            format!("expect-ok:not-there:{}", link_to_present.display()),
+            format!("expect-ok:not-there:{}", link_to_absent.display()),
         ],
     );
 
@@ -265,14 +272,11 @@ fn no_respelling_of_a_refused_path_answers() {
     std::os::unix::fs::symlink(&absent, &to_absent).expect("planted dangling link");
 
     let text = present.display().to_string();
+    // Lexical variants the kernel normalizes before Seatbelt matches.
     let respellings = vec![
-        // Lexical variants the kernel normalizes before Seatbelt matches.
         format!("/{text}"),
         text.replacen('/', "/./", 1),
         format!("{}/../sibling-that-exists", present.display()),
-        // Both planted links, one to a present target and one dangling.
-        to_present.display().to_string(),
-        to_absent.display().to_string(),
     ];
     // A symlinked prefix, where the host has one. `/Volumes/Macintosh HD` is a link to `/`.
     let through_a_linked_prefix = Path::new("/Volumes/Macintosh HD").join(
@@ -283,6 +287,11 @@ fn no_respelling_of_a_refused_path_answers() {
     let mut probes = Vec::new();
     for respelled in &respellings {
         probes.push(format!("expect-ok:not-there:{respelled}"));
+    }
+    // Both planted links, one to a present target and one dangling. Each link is the box's own
+    // entry, so `lstat` sees it, as on Linux, where the box home is in the view.
+    for link in [&to_present, &to_absent] {
+        probes.push(format!("expect-ok:not-there-through:{}", link.display()));
     }
     // The box cannot look up `/Volumes`, so the linked prefix refuses present and absent alike.
     if through_a_linked_prefix.exists() {
