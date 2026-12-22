@@ -514,7 +514,7 @@ impl AnswerScreen {
     /// Whether the stateless rules decide each of `requests`, one request with each answer its
     /// entries can give, or `None` where one could not be built, alike: the same `forbid`s hold or
     /// not, and the same `permit`s, with no rule that cannot be evaluated. It stops at the first
-    /// request decided otherwise, so an answer that matters costs two evaluations.
+    /// request decided otherwise.
     #[cfg(feature = "egress-adapter")]
     pub(crate) fn alike(
         &self,
@@ -524,7 +524,7 @@ impl AnswerScreen {
             return false;
         };
         let authorizer = cedar_policy::Authorizer::new();
-        let mut verdicts = requests.into_iter().map(|request| {
+        let verdicts = requests.into_iter().map(|request| {
             let request = request?;
             let forbidden = authorizer.is_authorized(&request, forbids, entities);
             let permitted = authorizer.is_authorized(&request, permits, entities);
@@ -537,11 +537,18 @@ impl AnswerScreen {
                 )
             })
         });
-        let Some(Some(first)) = verdicts.next() else {
-            return false;
-        };
-        verdicts.all(|verdict| verdict == Some(first))
+        all_alike(verdicts)
     }
+}
+
+/// Whether every one of `verdicts` is present and equal to the first, read only up to the first
+/// that is not.
+#[cfg(feature = "egress-adapter")]
+fn all_alike<T: PartialEq>(mut verdicts: impl Iterator<Item = Option<T>>) -> bool {
+    let Some(Some(first)) = verdicts.next() else {
+        return false;
+    };
+    verdicts.all(|verdict| verdict.as_ref() == Some(&first))
 }
 
 /// Every set of answers the entries of `subject` that a rule names in `read` can give, with each
@@ -1000,6 +1007,22 @@ mod tests {
         assert_eq!(sets(&[("a", 9)], &["a"]), None);
         assert_eq!(sets(&[("a", 8), ("b", 8)], &["a", "b"]), None);
         assert_eq!(sets(&[("a", 8), ("b", 8)], &["a"]), Some(257));
+    }
+
+    /// The exact screen stops reading verdicts at the first one that differs or is missing, so an
+    /// answer that matters is not followed by an evaluation of every remaining answer set.
+    #[cfg(feature = "egress-adapter")]
+    #[test]
+    fn the_exact_screen_stops_at_the_first_differing_verdict() {
+        use super::all_alike;
+        let unread = || std::iter::from_fn(|| -> Option<Option<u8>> { panic!("read past") });
+        assert!(!all_alike(
+            [Some(1), Some(1), Some(2)].into_iter().chain(unread())
+        ));
+        assert!(!all_alike([Some(1), None].into_iter().chain(unread())));
+        assert!(!all_alike([None].into_iter().chain(unread())));
+        assert!(all_alike([Some(1), Some(1)].into_iter()));
+        assert!(!all_alike(std::iter::empty::<Option<u8>>()));
     }
 
     /// Rules the screen cannot sort leave every name to the helpers, and the box says so.
