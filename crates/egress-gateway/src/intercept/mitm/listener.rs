@@ -14,6 +14,7 @@ use super::l7::{self, WorkloadResponse};
 use super::resolve::PinnedDestination;
 use crate::audit::Decision as AuditDecision;
 use crate::effect::{ClaimedEffectPermit, EffectAttempt, EffectOutcome};
+use crate::error::FailureCategory;
 use crate::transport::socket::{Socket, SocketShutdown};
 
 /// The bounded set of client sockets whose connection workers have not finished.
@@ -162,15 +163,16 @@ pub(super) fn accept_loop<S: Socket + Send + 'static>(
 pub(crate) enum OpenUpstreamError {
     /// The effect interceptor explicitly denied the socket open.
     Denied(io::Error),
-    /// The interceptor, socket open, peer lookup, or outcome sink failed.
-    Failed,
+    /// The interceptor, name lookup, socket open, peer lookup, or outcome sink failed, for the
+    /// category the workload is told.
+    Failed(FailureCategory),
 }
 
 impl OpenUpstreamError {
     pub(crate) fn response(&self) -> WorkloadResponse {
         match self {
             Self::Denied(error) => l7::interceptor_error(error, None),
-            Self::Failed => WorkloadResponse::bare(502),
+            Self::Failed(category) => WorkloadResponse::failure(502, category.word().as_bytes()),
         }
     }
 }
@@ -210,7 +212,7 @@ pub(crate) fn open_governed_upstream(
             let refusal = if error.kind() == io::ErrorKind::PermissionDenied {
                 OpenUpstreamError::Denied(error)
             } else {
-                OpenUpstreamError::Failed
+                OpenUpstreamError::Failed(FailureCategory::CouldNotComplete)
             };
             return Err(refusal);
         }
@@ -281,8 +283,8 @@ pub(crate) fn open_governed_upstream(
                 // resolver's message, not its kind.
                 host_permit
                     .record_outcome(EffectOutcome::ConnectFailed(io::ErrorKind::NotFound))
-                    .map_err(|_| OpenUpstreamError::Failed)?;
-                return Err(OpenUpstreamError::Failed);
+                    .map_err(|_| OpenUpstreamError::Failed(FailureCategory::CouldNotComplete))?;
+                return Err(OpenUpstreamError::Failed(FailureCategory::DidNotResolve));
             }
         };
 
@@ -302,6 +304,9 @@ fn open_upstream(
     pinned: &PinnedDestination,
     correlation: &RequestId,
 ) -> std::result::Result<TcpStream, OpenUpstreamError> {
+    // When every address fails, the workload is told how the last one failed: one fixed rule, so the
+    // word does not depend on how failures are ranked, and each address's outcome is still recorded.
+    let mut last_failure = FailureCategory::CouldNotComplete;
     for address in pinned.pinned_addrs() {
         // A deny-only floor beneath policy, not a destination list: a dial to the gateway's own
         // listener connects the gateway to itself, so the request meets the gateway in place of a
@@ -359,7 +364,7 @@ fn open_upstream(
                     &error.to_string(),
                     correlation.clone(),
                 );
-                return Err(OpenUpstreamError::Failed);
+                return Err(OpenUpstreamError::Failed(FailureCategory::CouldNotComplete));
             }
         };
         emit_connect_decision(
@@ -373,9 +378,17 @@ fn open_upstream(
         let upstream = match TcpStream::connect(address) {
             Ok(upstream) => upstream,
             Err(error) => {
+                // The workload gets only the category, so each address's error goes to stderr.
+                diagnostics::diag!(
+                    B0501,
+                    "egress request to {}:{} failed to connect to {address}: {error}",
+                    connect.host,
+                    connect.port
+                );
                 permit
                     .record_outcome(EffectOutcome::ConnectFailed(error.kind()))
-                    .map_err(|_| OpenUpstreamError::Failed)?;
+                    .map_err(|error| failed_to_record(connect, &error))?;
+                last_failure = FailureCategory::of_kind(error.kind());
                 continue;
             }
         };
@@ -384,14 +397,26 @@ fn open_upstream(
 
         let peer = upstream
             .peer_addr()
-            .map_err(|_| OpenUpstreamError::Failed)?;
+            .map_err(|error| failed_to_record(connect, &error))?;
         permit
             .record_outcome(EffectOutcome::Connected(peer))
-            .map_err(|_| OpenUpstreamError::Failed)?;
+            .map_err(|error| failed_to_record(connect, &error))?;
         return Ok(upstream);
     }
 
-    Err(OpenUpstreamError::Failed)
+    Err(OpenUpstreamError::Failed(last_failure))
+}
+
+/// A connect the gateway could not record, with the cause on stderr, since the workload is told
+/// only `could-not-complete`.
+fn failed_to_record(connect: &ConnectRequest, error: &dyn std::fmt::Display) -> OpenUpstreamError {
+    diagnostics::diag!(
+        B0501,
+        "egress request to {}:{} could not record its connect: {error}",
+        connect.host,
+        connect.port
+    );
+    OpenUpstreamError::Failed(FailureCategory::CouldNotComplete)
 }
 
 /// Emit the connection decision for `connect`: no method, and the all-paths `/`.

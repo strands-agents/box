@@ -34,6 +34,127 @@ pub enum ProxyError {
     /// An underlying I/O failure.
     #[error("io error: {0}")]
     Io(String),
+
+    /// A failure whose [`FailureCategory`] was known where it happened; displays as the failure.
+    #[error("{1}")]
+    Classified(FailureCategory, Box<ProxyError>),
+}
+
+/// Why the gateway could not complete a request it did not refuse, as the one word it tells the
+/// workload in place of the failure's own text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum FailureCategory {
+    /// The host's name did not resolve.
+    DidNotResolve,
+    /// The host refused the connection.
+    Refused,
+    /// The network or host was unreachable.
+    Unreachable,
+    /// The connection or the exchange ran out of time.
+    TimedOut,
+    /// The host's certificate has expired.
+    CertificateExpired,
+    /// The host's certificate does not name the host.
+    CertificateWrongName,
+    /// The host's certificate comes from an issuer the gateway does not trust.
+    CertificateUnknownIssuer,
+    /// The host's certificate was refused for another reason.
+    CertificateRefused,
+    /// The TLS handshake with the host failed.
+    TlsHandshake,
+    /// The host closed the connection without replying.
+    ClosedWithoutReply,
+    /// The connection dropped part way through the response.
+    DroppedMidResponse,
+    /// The response broke one of the gateway's limits.
+    ResponseTooLarge,
+    /// Any other failure, including one inside the gateway.
+    CouldNotComplete,
+}
+
+impl FailureCategory {
+    /// Every category, in a fixed order.
+    pub const ALL: &'static [FailureCategory] = &[
+        Self::DidNotResolve,
+        Self::Refused,
+        Self::Unreachable,
+        Self::TimedOut,
+        Self::CertificateExpired,
+        Self::CertificateWrongName,
+        Self::CertificateUnknownIssuer,
+        Self::CertificateRefused,
+        Self::TlsHandshake,
+        Self::ClosedWithoutReply,
+        Self::DroppedMidResponse,
+        Self::ResponseTooLarge,
+        Self::CouldNotComplete,
+    ];
+
+    /// The word the gateway writes as the body of its failure response.
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::DidNotResolve => "did-not-resolve",
+            Self::Refused => "connection-refused",
+            Self::Unreachable => "unreachable",
+            Self::TimedOut => "timed-out",
+            Self::CertificateExpired => "certificate-expired",
+            Self::CertificateWrongName => "certificate-wrong-name",
+            Self::CertificateUnknownIssuer => "certificate-unknown-issuer",
+            Self::CertificateRefused => "certificate-refused",
+            Self::TlsHandshake => "tls-handshake-failed",
+            Self::ClosedWithoutReply => "closed-without-reply",
+            Self::DroppedMidResponse => "dropped-mid-response",
+            Self::ResponseTooLarge => "response-too-large",
+            Self::CouldNotComplete => "could-not-complete",
+        }
+    }
+
+    /// The category a failure response's `word` names; `None` for any other text.
+    pub fn from_word(word: &str) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|category| category.word() == word)
+    }
+
+    /// The fixed phrase a message to the workload uses for this category.
+    pub const fn phrase(self) -> &'static str {
+        match self {
+            Self::DidNotResolve => "the host did not resolve",
+            Self::Refused => "the connection was refused",
+            Self::Unreachable => "the network was unreachable",
+            Self::TimedOut => "it timed out",
+            Self::CertificateExpired => "the host's certificate has expired",
+            Self::CertificateWrongName => "the host's certificate is for a different name",
+            Self::CertificateUnknownIssuer => {
+                "the host's certificate has an issuer the gateway does not trust"
+            }
+            Self::CertificateRefused => "the host's certificate was refused",
+            Self::TlsHandshake => "the TLS handshake failed",
+            Self::ClosedWithoutReply => "the connection closed without a reply",
+            Self::DroppedMidResponse => "the connection dropped during the response",
+            Self::ResponseTooLarge => "the response was too large",
+            Self::CouldNotComplete => "the request could not be completed",
+        }
+    }
+
+    /// The category of a connect or exchange that failed with `kind` and no finer cause.
+    pub fn of_kind(kind: std::io::ErrorKind) -> Self {
+        use std::io::ErrorKind;
+        match kind {
+            ErrorKind::TimedOut | ErrorKind::WouldBlock => Self::TimedOut,
+            ErrorKind::ConnectionRefused => Self::Refused,
+            ErrorKind::HostUnreachable
+            | ErrorKind::NetworkUnreachable
+            | ErrorKind::AddrNotAvailable => Self::Unreachable,
+            ErrorKind::UnexpectedEof
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::BrokenPipe => Self::ClosedWithoutReply,
+            _ => Self::CouldNotComplete,
+        }
+    }
 }
 
 /// The header naming a response as the gateway's own.
@@ -64,6 +185,21 @@ impl ProxyError {
             | ProxyError::ResponseLimit(_)
             | ProxyError::Io(_) => 502,
             ProxyError::Config(_) | ProxyError::Bind(_) => 503,
+            ProxyError::Classified(_, error) => error.http_status(),
+        }
+    }
+
+    /// This error marked with the `category` known where it happened.
+    pub fn classified(self, category: FailureCategory) -> Self {
+        ProxyError::Classified(category, Box::new(self))
+    }
+
+    /// The category the workload is told for this error.
+    pub fn category(&self) -> FailureCategory {
+        match self {
+            ProxyError::Classified(category, _) => *category,
+            ProxyError::ResponseLimit(_) => FailureCategory::ResponseTooLarge,
+            _ => FailureCategory::CouldNotComplete,
         }
     }
 }

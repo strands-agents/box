@@ -19,7 +19,7 @@ use tokio_rustls::TlsConnector;
 use zeroize::Zeroizing;
 
 use crate::effect::{ClaimedEffectPermit, EffectOutcome};
-use crate::error::{ProxyError, Result};
+use crate::error::{FailureCategory, ProxyError, Result};
 use crate::intercept::mitm::SharedState;
 use crate::intercept::mitm::http1::{self, ResponseHead, StreamedBody};
 use crate::proxy::websocket::{Relay, Upgrade};
@@ -85,12 +85,14 @@ impl<'a> Upstream<'a> {
         let writes = WriteCount::default();
         let status = Cell::new(None);
         let exchange = async {
-            let lost = |what: &str, error: io::Error| {
-                (error.kind(), ProxyError::Io(format!("{what}: {error}")))
+            let lost = |what: &str, error: io::Error, category: FailureCategory| {
+                let failure = ProxyError::Io(format!("{what}: {error}")).classified(category);
+                (error.kind(), failure)
             };
-            let tcp = socket
-                .into_async()
-                .map_err(|e| lost("upstream socket", e))?;
+            let tcp = socket.into_async().map_err(|e| {
+                let category = FailureCategory::of_kind(e.kind());
+                lost("upstream socket", e, category)
+            })?;
             let request = (method, head, body, handshake);
             match tls {
                 None => round_trip(tcp, &writes, request, &status, deadline).await,
@@ -98,7 +100,10 @@ impl<'a> Upstream<'a> {
                     let tls = TlsConnector::from(state.upstream_config.clone())
                         .connect(name, tcp)
                         .await
-                        .map_err(|e| lost("upstream TLS handshake", e))?;
+                        .map_err(|e| {
+                            let category = tls_category(&e);
+                            lost("upstream TLS handshake", e, category)
+                        })?;
                     round_trip(tls, &writes, request, &status, deadline).await
                 }
             }
@@ -108,7 +113,8 @@ impl<'a> Upstream<'a> {
             Ok(Err((kind, error))) => (Some(kind), Err(error)),
             Err(_) => (
                 Some(io::ErrorKind::TimedOut),
-                Err(ProxyError::Io("upstream deadline passed".to_string())),
+                Err(ProxyError::Io("upstream deadline passed".to_string())
+                    .classified(FailureCategory::TimedOut)),
             ),
         };
         let outcome = match status.get() {
@@ -209,7 +215,13 @@ where
 {
     let lost = |error: hyper::Error| {
         let kind = socket::error_kind(&error);
-        (kind, ProxyError::Io(format!("upstream exchange: {error}")))
+        let category = if error.is_incomplete_message() {
+            FailureCategory::ClosedWithoutReply
+        } else {
+            FailureCategory::of_kind(kind)
+        };
+        let failure = ProxyError::Io(format!("upstream exchange: {error}")).classified(category);
+        (kind, failure)
     };
     let stand_in = Request::builder()
         .method(method)
@@ -584,6 +596,32 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Prepared<S> {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+/// The category of a failed upstream TLS handshake, naming the certificate's fault when rustls
+/// gives one.
+fn tls_category(error: &io::Error) -> FailureCategory {
+    use rustls::{CertificateError, Error};
+    let rustls = error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<Error>());
+    match rustls {
+        Some(Error::InvalidCertificate(fault)) => match fault {
+            CertificateError::Expired | CertificateError::ExpiredContext { .. } => {
+                FailureCategory::CertificateExpired
+            }
+            CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. } => {
+                FailureCategory::CertificateWrongName
+            }
+            CertificateError::UnknownIssuer => FailureCategory::CertificateUnknownIssuer,
+            _ => FailureCategory::CertificateRefused,
+        },
+        Some(_) => FailureCategory::TlsHandshake,
+        None => match FailureCategory::of_kind(error.kind()) {
+            FailureCategory::CouldNotComplete => FailureCategory::TlsHandshake,
+            category => category,
+        },
     }
 }
 

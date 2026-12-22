@@ -777,7 +777,8 @@ fn claim_effect(
 /// The response to an effect refusal or a static interceptor failure.
 pub(super) fn interceptor_error(error: &io::Error, mcp_request: Option<&[u8]>) -> WorkloadResponse {
     if error.kind() != io::ErrorKind::PermissionDenied {
-        return WorkloadResponse::failure(502, b"effect interceptor unavailable");
+        let word = crate::FailureCategory::CouldNotComplete.word();
+        return WorkloadResponse::failure(502, word.as_bytes());
     }
     let message = super::diagnostic::denial_message(error);
     if let Some(response) = mcp_request.and_then(|request| mcp_denial_response(request, &message)) {

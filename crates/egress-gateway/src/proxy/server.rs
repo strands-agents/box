@@ -179,7 +179,8 @@ fn answered(
             connect.host,
             connect.port
         );
-        WorkloadResponse::failure(error.http_status(), error.to_string().as_bytes())
+        // The workload gets the category's word only: the reason can carry an origin's text.
+        WorkloadResponse::failure(error.http_status(), error.category().word().as_bytes())
     })
 }
 
