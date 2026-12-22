@@ -1322,6 +1322,47 @@ mod tests {
         }
     }
 
+    /// A grant on the folder where a toolchain keeps its login file is refused, whether or not the
+    /// file is there yet, and the folders beside the file stay grantable.
+    #[test]
+    fn a_toolchain_folder_grant_is_refused_and_its_other_folders_render() {
+        let login_files = [
+            ("~/.cargo", "~/.cargo/credentials.toml", "~/.cargo/registry"),
+            ("~/.cargo", "~/.cargo/credentials", "~/.cargo/bin"),
+            ("~/.m2", "~/.m2/settings.xml", "~/.m2/repository"),
+            ("~/.m2", "~/.m2/settings-security.xml", "~/.m2/wrapper"),
+            (
+                "~/.gradle",
+                "~/.gradle/gradle.properties",
+                "~/.gradle/caches",
+            ),
+            ("~/.gem", "~/.gem/credentials", "~/.gem/specs"),
+            (
+                "~/.terraform.d",
+                "~/.terraform.d/credentials.tfrc.json",
+                "~/.terraform.d/plugins",
+            ),
+        ];
+        for (folder, login_file, other_folder) in login_files {
+            assert!(
+                refused(folder, Scope::Root),
+                "{folder} is where {login_file} lives and must be refused"
+            );
+            assert!(
+                refused(login_file, Scope::File),
+                "{login_file} must be refused"
+            );
+            assert!(
+                !refused(other_folder, Scope::Root),
+                "{other_folder} holds no login file and must render"
+            );
+        }
+        // Every file in this folder is login state, so the row is the folder.
+        assert!(refused("~/.azure", Scope::Root));
+        assert!(refused("~/.azure/msal_token_cache.json", Scope::File));
+        assert!(!refused("~/.azure-pipelines", Scope::Root));
+    }
+
     /// An anchor's spelling matches its kind, so no entry means the wrong path.
     #[test]
     fn every_anchor_is_spelled_for_its_kind() {
@@ -1940,6 +1981,14 @@ mod tests {
             "Library/Keychains",
             "Library/Application Support/Google/Chrome",
             "Library/Application Support/Firefox",
+            ".cargo/credentials.toml",
+            ".cargo/credentials",
+            ".m2/settings.xml",
+            ".m2/settings-security.xml",
+            ".gradle/gradle.properties",
+            ".gem/credentials",
+            ".terraform.d/credentials.tfrc.json",
+            ".azure",
         ]
         .iter()
         .map(|relative| home.join(relative).display().to_string())

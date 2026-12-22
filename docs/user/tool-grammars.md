@@ -202,7 +202,7 @@ git grammar:
 command = ["cargo"]
 
 [tool.cargo.filesystem]
-read  = ["~/src/project", "~/.cargo", "~/.rustup"]
+read  = ["~/src/project", "~/.cargo/bin", "~/.cargo/registry", "~/.rustup"]
 write = ["~/src/project/target"]
 
 [tool.cargo.grammar]
@@ -214,6 +214,11 @@ program = "cargo"
 [tool.cargo.grammar.shell.test]
 usage = "cargo test"
 ```
+
+The `read` list names the folders cargo reads inside `~/.cargo`, not `~/.cargo` itself. Box refuses
+a grant on `~/.cargo`, because cargo keeps its login file, `~/.cargo/credentials.toml`, there. Box
+also refuses a path that does not exist, and `~/.cargo/registry` appears only after cargo first
+downloads a crate. On a new install, run `mkdir -p ~/.cargo/registry` first.
 
 With rustup, `~/.cargo/bin/cargo` is a link to `rustup`, and so are `rustc` and `cargo-clippy`.
 The cargo grammar decides only the name `cargo`. A spawn of `rustc` or `cargo-clippy` is still a
