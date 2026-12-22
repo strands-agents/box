@@ -9261,7 +9261,9 @@ mod on_the_host {
             );
             let launcher = host.launcher().search_path(program.with_file_name(""));
             let started = launcher.prepare("acme", &host.project(), None);
-            started.map(drop).map_err(|refused| refused.to_string())
+            started
+                .map(|launch| std::fs::read_to_string(launch.config()).expect("box.toml"))
+                .map_err(|refused| refused.to_string())
         };
         let profile = host.home().join(".strands/box/profiles/acme/profile.toml");
         std::fs::create_dir_all(profile.parent().expect("a parent")).expect("a folder");
@@ -9303,7 +9305,17 @@ mod on_the_host {
             refused.ends_with(&format!(": no `{plain}` that the agent can start")),
             "{refused}"
         );
-        assert_eq!(start(&path, "a compiled program", ""), Ok(()));
+        start(&path, "a compiled program", "").expect("a compiled agent");
+        let link = host.home().join("linked");
+        std::os::unix::fs::symlink(&program, &link).expect("a link");
+        let started = start(&link.display().to_string(), "a compiled program", "")
+            .expect("a link to a compiled agent");
+        let real = program.canonicalize().expect("the agent's program");
+        assert!(
+            started.contains(&format!("\"{}\"", real.display())),
+            "{started}"
+        );
+        assert!(!started.contains("linked"), "{started}");
         let env = format!("[env]\nPATH = \"{}\"\n", other.display());
         let refused = start("acme", "a compiled program", &env).expect_err("no program");
         assert!(
@@ -9311,7 +9323,7 @@ mod on_the_host {
             "the agent's own `PATH` does not have it: {refused}"
         );
         write(&other.join("acme"), "a compiled program");
-        assert_eq!(start("acme", "#!/bin/bash\n", &env), Ok(()));
+        start("acme", "#!/bin/bash\n", &env).expect("the program on the agent's own `PATH`");
         write(&other.join("acme"), "#!/bin/bash\n");
         let refused = start("acme", "a compiled program", &env).expect_err("a script");
         assert!(refused.contains("other/acme (a script"), "{refused}");
