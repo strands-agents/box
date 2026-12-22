@@ -1449,6 +1449,7 @@ mod tests {
                 network: None,
                 grammar: None,
                 ingress: Vec::new(),
+                loopback_ports: Vec::new(),
             }),
             tool: Default::default(),
             egress: Default::default(),
@@ -2647,6 +2648,7 @@ when temporal {
             network: None,
             grammar: None,
             ingress: Vec::new(),
+            loopback_ports: Vec::new(),
         };
         let mut record = record(&root);
         record.tool.insert("t".to_string(), tool(vendor.clone()));
@@ -2733,6 +2735,7 @@ when temporal {
                 network: None,
                 grammar: None,
                 ingress: Vec::new(),
+                loopback_ports: Vec::new(),
             },
         );
 
@@ -3314,6 +3317,62 @@ while :; do :; done"#
         );
     }
 
+    /// **A box that cannot keep the workload's own port held stops with B0707 and kills the workload at
+    /// once**: a workload that ignores `SIGTERM` is gone well before the second of grace
+    /// that a plain stop gives it.
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unheld_own_port_stops_the_box_and_kills_the_workload_at_once() {
+        use crate::run::contain::own_ports::OwnPorts;
+        use crate::run::contain::own_ports::testing::{a_free_port, taken};
+        use std::net::Ipv4Addr;
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        static APPEARED: AtomicBool = AtomicBool::new(false);
+        // `127.0.0.1` stands in for the address that appears.
+        fn listed() -> std::io::Result<Vec<Ipv4Addr>> {
+            let appeared = APPEARED.load(SeqCst).then_some(Ipv4Addr::LOCALHOST);
+            Ok(appeared.into_iter().collect())
+        }
+        let mut workload = supervised_workload(HELD_GROUP, 2).await;
+        let port = a_free_port();
+        let own_ports = OwnPorts::hold_with(&[port], listed).expect("the own port's holds");
+        workload.contained.testing_set_own_ports(own_ports);
+        // Bound and not listening, so the watcher sees no server and takes no wildcard first.
+        let _other = taken(Ipv4Addr::LOCALHOST, port)
+            .expect("a box program binds the port on the address that then appears");
+        let descendant = workload.pids[1];
+        APPEARED.store(true, SeqCst);
+        let appeared = std::time::Instant::now();
+        let gone = tokio::spawn(async move {
+            while process_exists(descendant) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            appeared.elapsed()
+        });
+
+        let failure = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            workload.contained.wait(),
+        )
+        .await
+        .expect("the breach stops the box")
+        .expect_err("the run reports the breach");
+        assert_eq!(
+            failure.code(),
+            ::diagnostics::Code::B0707.into(),
+            "{failure}"
+        );
+        let gone = tokio::time::timeout(std::time::Duration::from_secs(5), gone)
+            .await
+            .expect("the workload is gone")
+            .expect("the watch ends");
+        let grace = crate::run::contain::supervise::STOP_GRACE;
+        assert!(
+            gone < grace * 7 / 10,
+            "the box kills the workload at once, within {grace:?} of grace: {gone:?}"
+        );
+    }
+
     /// **A normal exit still ends the descendants the leader left behind.** The leader exits zero
     /// with a `SIGTERM`-ignoring child still running; `wait` reports the leader's own status and the
     /// child is gone when it returns.
@@ -3342,6 +3401,55 @@ while :; do :; done"#
         assert!(
             processes_exit(&pids).await,
             "the descendant must be gone once the run has returned: {pids:?}"
+        );
+    }
+
+    /// **When the leader of a box with a loopback port exits, the box kills what it left at once**:
+    /// the descendant never gets the `SIGTERM` that a box without one sends first, because on the
+    /// shared loopback a client that outlived its server would call whichever program took the port.
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_box_with_a_loopback_port_kills_what_the_leader_left_at_once() {
+        // The descendant notes a `SIGTERM` in `<pid file>.term`, and names itself once its trap is set.
+        let mut workload = supervised_workload(
+            r#"/bin/sh -c 'trap "echo > \"$0.term\"; exit 0" TERM; printf "%s %s" "$PPID" "$$" > "$0"; while :; do sleep 1; done' "$1" & while [ ! -s "$1" ]; do sleep 0.01; done"#,
+            2,
+        )
+        .await;
+        let port = crate::run::contain::own_ports::testing::a_free_port();
+        let own_ports = crate::run::contain::own_ports::OwnPorts::hold(&[port])
+            .expect("the agent's own port is held");
+        workload
+            .contained
+            .testing_set_own_ports(own_ports.expect("a Mac box holds it"));
+        let terminated = workload
+            ._operator
+            .path()
+            .join("scratch")
+            .canonicalize()
+            .expect("the scratch tree")
+            .join("workload.pids.term");
+        let pids = workload.pids.clone();
+
+        let code = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            workload.contained.wait(),
+        )
+        .await
+        .expect("the run ends once the leader has exited")
+        .expect("the run reports the leader's status");
+
+        assert_eq!(
+            format!("{code:?}"),
+            format!("{:?}", std::process::ExitCode::SUCCESS)
+        );
+        assert!(
+            processes_exit(&pids).await,
+            "the descendant must be gone once the run has returned: {pids:?}"
+        );
+        assert!(
+            !terminated.exists(),
+            "the descendant got SIGTERM before it was killed"
         );
     }
 
@@ -3680,6 +3788,7 @@ while :; do :; done"#
             network: None,
             grammar: None,
             ingress: Vec::new(),
+            loopback_ports: Vec::new(),
         };
         let agent = spec(&["/bin/sh"]);
         Record {
@@ -4382,6 +4491,7 @@ while :; do :; done"#
             network: None,
             grammar: None,
             ingress: Vec::new(),
+            loopback_ports: Vec::new(),
         };
         tool.filesystem.read = vec![root_path.join("vendor")];
 

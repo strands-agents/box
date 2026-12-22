@@ -11,11 +11,12 @@ use tokio::process::Command;
 use crate::error::{BoxError, SuperviseError, TrampolineError};
 use crate::record::layout::BoxRoot;
 use crate::run::contain::boundary::Boundary;
+use crate::run::contain::own_ports::OwnPorts;
 use crate::run::contain::terminal::ForegroundTerminal;
 use crate::run::contain::trampoline::{self, Trampoline};
 
 /// How long a signalled group may take to leave before it is killed.
-const STOP_GRACE: Duration = Duration::from_secs(1);
+pub(crate) const STOP_GRACE: Duration = Duration::from_secs(1);
 
 /// Prepare and start one contained workload after its required registration.
 async fn spawn_registered(
@@ -441,6 +442,9 @@ pub(crate) struct Contained {
     /// workload's lifetime.
     _ingress: Vec<ingress::Ingress>,
 
+    /// The box's holds of the agent's `loopback_ports`, for exactly the workload's lifetime.
+    own_ports: Option<OwnPorts>,
+
     /// This box's trusted half. It outlives the workload it decides for: dropping it unbinds the
     /// broker socket, joins the gateway's thread, withdraws the live record, and releases the box
     /// lock. [`Contained::wait`] also watches its broker, because a boundary that stopped serving
@@ -505,9 +509,16 @@ impl Contained {
             #[cfg(target_os = "linux")]
             _relays: Vec::new(),
             _ingress: Vec::new(),
+            own_ports: None,
             hosted,
             diagnostics: None,
         })
+    }
+
+    /// Give this test's workload `own_ports`, as a box with `loopback_ports` holds them.
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn testing_set_own_ports(&mut self, own_ports: OwnPorts) {
+        self.own_ports = Some(own_ports);
     }
 
     /// The one spawn body. `stdio` supplies stdin and stdout; stderr is always inherited.
@@ -527,6 +538,9 @@ impl Contained {
         #[cfg(target_os = "linux")]
         let (relay_box_side, relay_child_side) =
             crate::run::netns_relay::NetnsRelay::control_pair()?;
+
+        // Held before the spawn, so a port in use refuses the run before the agent starts.
+        let own_ports = OwnPorts::hold(boundary.loopback_ports())?;
 
         // Bound before the spawn, so a port that is in use refuses the run before the agent starts.
         let mut ingress = Vec::with_capacity(boundary.ingress().len());
@@ -717,6 +731,7 @@ impl Contained {
             #[cfg(target_os = "linux")]
             _relays: relays,
             _ingress: ingress,
+            own_ports,
             hosted,
             #[cfg(unix)]
             diagnostics,
@@ -736,16 +751,35 @@ impl Contained {
             Workload(Result<ExitStatus, BoxError>),
             Hosted(BoxError),
         }
+        let unheld = async {
+            match self.own_ports.as_mut() {
+                Some(own_ports) => own_ports.breached().await,
+                None => std::future::pending().await,
+            }
+        };
         let completion = tokio::select! {
             status = self.signals.wait_forwarding(&mut self.group) => {
                 Completion::Workload(status)
             }
             failure = self.hosted.stopped() => Completion::Hosted(failure),
+            // An own port that the box could not hold may be open to other machines.
+            failure = unheld => Completion::Hosted(failure),
         };
+        // No grace for an agent with own ports, which shares the host's loopback: a client that
+        // outlives its server would call whichever program took the port, and a program on an
+        // address the box could not hold would go on serving other machines.
+        let no_grace = self.own_ports.is_some();
         if matches!(completion, Completion::Hosted(_)) {
+            if no_grace {
+                let _ = self.group.terminate();
+            }
             let _ = self.group.stop().await;
         }
-        let termination_result = self.group.release().await;
+        let termination_result = if no_grace {
+            self.group.terminate()
+        } else {
+            self.group.release().await
+        };
         // A piped run never claimed the terminal, so there is nothing to give back.
         let terminal_result = match self.terminal.as_mut() {
             Some(terminal) => terminal.restore(),

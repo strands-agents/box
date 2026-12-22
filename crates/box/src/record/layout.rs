@@ -4167,6 +4167,7 @@ mod tests {
             network: None,
             grammar: None,
             ingress: Vec::new(),
+            loopback_ports: Vec::new(),
         });
         let updated_text = updated.to_toml().expect("updated record");
 

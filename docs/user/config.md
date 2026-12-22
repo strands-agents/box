@@ -523,6 +523,7 @@ Both tables hold one process, in one shape:
 | `[tool.<name>.mach]` | table | `[tool.<name>]` only, empty by default. On macOS, the Mach services this tool may register and look up. See [Mach services](#mach-services). Linux ignores this setting. |
 | `[tool.<name>.grammar]` | table | Experimental, and `[tool.<name>]` only. The tool grammar for the program this tool runs. See [`[tool.<name>.grammar]`](#toolnamegrammar). |
 | `[[agent.ingress]]` | list of tables | `[agent]` only. Where callers reach the agent's servers, one entry per port. See [`[[agent.ingress]]`](#agentingress). |
+| `loopback_ports` | integer array | `[agent]` only, empty by default. Ports on the loopback that the agent binds and connects to itself, such as the port of a server that its own client calls. No relay reaches them. See [`loopback_ports`](#loopback_ports). |
 
 The box adds the runtime minimum to every process; see
 [the runtime minimum](../design/containment.md#the-runtime-minimum).
@@ -833,6 +834,60 @@ The box holds at most an eighth of [its own raised open-file limit](#agent-and-t
 at once, split evenly across the listeners. A further caller waits until one closes. When nothing
 accepts on `workload_port`, the box closes each caller and prints one line until a caller is served
 again.
+
+## `loopback_ports`
+
+Each port is one the agent's own programs bind and connect to on the loopback, such as a server
+that the agent's client starts and calls. Nothing outside the agent reaches the port through the
+box: no relay carries callers to it, and policy decides no connection to it.
+
+```toml
+[agent]
+command = ["opencode"]
+loopback_ports = [30123]
+```
+
+- On Linux the agent's network namespace holds its own loopback, so every port already works this
+  way and the list adds no grant.
+- On macOS the agent shares the Mac's loopback. Each port is a grant for the agent alone, over IPv4;
+  no tool and no MCP server gets one, though one with `contain_egress = false` can call any port of
+  the Mac. The box holds the port on every other IPv4 address of the Mac while the run lasts. A short
+  window remains: a program of the agent's that binds the port on an address that appears before the
+  server listens can listen there, where another machine reaches it, until the box sees the address
+  and stops. See
+  [the agent's own port on every address](../design/macos-enforcement.md#the-agents-own-port-on-every-address).
+- On macOS the agent's server binds `127.0.0.1:<port>`, once in a run, and sets neither
+  `SO_REUSEADDR` nor `SO_REUSEPORT`, which the sandbox refuses. A server that binds `localhost` as
+  `[::1]`, or another address, fails, and so does a server that sets either option. Node, Python and
+  Java servers set `SO_REUSEADDR`, and so do Go's `net.Listen` and the `TcpListener::bind` of Rust's
+  standard library and of tokio (the Go and Rust behavior is read from their source, not run).
+- The box refuses to start with `B0705` when the port is in use on any IPv4 address: another program
+  listens on it or opened a connection from it. Name a port from 1024 to 49151: macOS opens
+  connections from the ports above, and only root can bind `127.0.0.1` at the ports below. The port
+  also counts as in use for up to 30 seconds after a run whose server closed a connection first, so
+  a second run on the same port can need that wait.
+- The box stops with `B0707`, and kills each process of the agent at once, when it cannot keep the
+  port held.
+- On macOS, when the agent's command exits, the box kills each process that it left in the box's
+  process group at once. On the shared loopback, a client that outlived its server would call
+  whichever program took the port.
+- A program that the agent starts in a session of its own, as `setsid` does, leaves the box's
+  process group on macOS, so the box kills it neither at the end nor on `B0707`. It outlives the
+  run, and once the box's holds close it can bind the port on every IPv4 address of the Mac.
+- A local process of any user can connect to the agent's server on `127.0.0.1:<port>`, as with any
+  loopback port, so the server needs its own password.
+- The box leaves `127.0.0.1:<port>` free for the agent's server. A program that listens there after
+  the start is the one that the agent's client reaches: before that server binds the port, or after
+  it closes when the program sets `SO_REUSEADDR`.
+- A port of 0, a port named twice, and a port that an `[[agent.ingress]]` entry uses are refused.
+- A secret on `host.box.internal:<port>` is refused. On macOS the gateway would carry it to the
+  agent's own server.
+
+At startup on macOS the box prints each port:
+
+```text
+strands-box: note[B0706]: [agent] the agent's own port 30123 is on 127.0.0.1; box holds it on every other IPv4 address of this Mac until the run ends, and no relay reaches it
+```
 
 ## `[agent.filesystem]` and `[tool.<name>.filesystem]`
 

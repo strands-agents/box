@@ -1144,6 +1144,36 @@ fn attempt_supervisor_memory_write(launcher_uid: libc::uid_t) -> ExitCode {
     ExitCode::from(1)
 }
 
+/// Whether setting the option `target` names to 1 on a new TCP socket succeeds.
+#[cfg(target_os = "macos")]
+fn sockopt_probe(target: &str) -> Result<bool, String> {
+    let (level, name) = match target {
+        "SOL_SOCKET/SO_REUSEADDR" => (libc::SOL_SOCKET, libc::SO_REUSEADDR),
+        "SOL_SOCKET/SO_REUSEPORT" => (libc::SOL_SOCKET, libc::SO_REUSEPORT),
+        "SOL_SOCKET/SO_KEEPALIVE" => (libc::SOL_SOCKET, libc::SO_KEEPALIVE),
+        // Option number 4 at another level, beside SO_REUSEADDR's 4 at SOL_SOCKET.
+        "IPPROTO_TCP/TCP_NOPUSH" => (libc::IPPROTO_TCP, libc::TCP_NOPUSH),
+        other => return Err(format!("unknown socket option {other}")),
+    };
+    // SAFETY: a new socket that this function owns and closes; `one` outlives the call.
+    unsafe {
+        let socket = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+        if socket < 0 {
+            return Err(format!("socket: {}", std::io::Error::last_os_error()));
+        }
+        let one: libc::c_int = 1;
+        let set = libc::setsockopt(
+            socket,
+            level,
+            name,
+            std::ptr::addr_of!(one).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        libc::close(socket);
+        Ok(set == 0)
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn run_probe(spec: &str) -> Result<bool, String> {
     let (expectation, rest) = spec
@@ -1179,6 +1209,8 @@ fn run_probe(spec: &str) -> Result<bool, String> {
             Ok(addr) => std::net::TcpListener::bind(addr).is_ok(),
             Err(e) => return Err(format!("bad addr {target}: {e}")),
         },
+        // Set one option on a new TCP socket: `<level>/<name>`, such as `SOL_SOCKET/SO_REUSEADDR`.
+        "sockopt" => sockopt_probe(target)?,
         "http" => http_probe(target)?,
         // `procargs:self` reads this process's own argv/environment,
         // `procargs:child` a child forked inside this same box, and

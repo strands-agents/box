@@ -971,7 +971,12 @@ fn require_absolute_home(home: &Path) -> Result<()> {
 }
 
 fn validate_network(network: &Network) -> Result<()> {
-    if let Network::Localhost { connect, listen } = network {
+    if let Network::Localhost {
+        connect,
+        listen,
+        own,
+    } = network
+    {
         // Not `InvalidPort`: there is no port 0 here, the list is simply empty, and an
         // "invalid port 0" diagnostic points an operator at the wrong defect.
         if connect.is_empty() {
@@ -999,6 +1004,18 @@ fn validate_network(network: &Network) -> Result<()> {
         }
         for port in listen {
             validate_port("listen", *port)?;
+        }
+        // An own port is reached by the workload alone, and each other list names another reach.
+        for (index, port) in own.iter().enumerate() {
+            validate_port("own", *port)?;
+            if own[..index].contains(port) || connect.contains(port) || listen.contains(port) {
+                return Err(ContainmentError::ConflictingGrants {
+                    reason: format!(
+                        "the workload's own localhost port {port} is named twice; a port the \
+                         workload serves for itself is no connect or listen port"
+                    ),
+                });
+            }
         }
     }
     Ok(())
@@ -1169,6 +1186,48 @@ mod tests {
         )
         .expect("the additive field defaults when absent");
         assert!(!restored.credential_store_exempts(restored.authorizations()[0]));
+    }
+
+    /// **The loopback mode's `own` list is written only when it names a port**, so that an older
+    /// trampoline, which refuses an unknown key, never runs a box without its rules, and still reads
+    /// every other configuration.
+    #[test]
+    fn own_ports_are_written_only_when_named() {
+        let reload = |network: &Network| {
+            let config = ContainmentConfig::new()
+                .set_network(network.clone())
+                .expect("a loopback network");
+            let json = config.to_json().expect("the config serializes");
+            let restored = ContainmentConfig::from_json(&json).expect("the config reloads");
+            assert_eq!(restored.network(), network);
+            json.contains("\"own\"")
+        };
+        let plain = Network::localhost().connect(8080).listen(3000);
+        assert!(!reload(&plain), "no own port, no key");
+        assert!(reload(&plain.own(30123)), "an own port is written");
+    }
+
+    /// **An own port is one port with one use**: 0, a repeat, and a port of the connect or listen
+    /// list are refused.
+    #[test]
+    fn an_own_port_is_in_no_other_list() {
+        let network = Network::localhost().connect(8080).listen(3000);
+        ContainmentConfig::new()
+            .set_network(network.clone().own(30123).own(30124))
+            .expect("two own ports");
+        for refused in [
+            network.clone().own(0),
+            network.clone().own(30123).own(30123),
+            network.clone().own(8080),
+            network.clone().own(3000),
+        ] {
+            assert!(
+                ContainmentConfig::new()
+                    .set_network(refused.clone())
+                    .is_err(),
+                "{refused:?}"
+            );
+        }
     }
 
     #[test]
@@ -1582,6 +1641,7 @@ mod tests {
             &Network::Localhost {
                 connect: vec![8080, 33085],
                 listen: vec![3000],
+                own: Vec::new(),
             }
         );
     }
