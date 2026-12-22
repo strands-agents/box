@@ -215,6 +215,14 @@ impl EgressPolicyInterceptor {
 }
 
 impl EgressEffectInterceptor for EgressPolicyInterceptor {
+    fn check_ambiguous_http_path(
+        &self,
+        request: egress_gateway::HttpPathContext<'_>,
+    ) -> io::Result<()> {
+        self.policy
+            .check_ambiguous_http_path(&self.principal, request)
+    }
+
     fn intercept(
         &self,
         effect: &EgressEffectAttempt<'_>,
@@ -1113,6 +1121,321 @@ mod tests {
             interceptor,
             _history: history,
         }
+    }
+
+    fn catalog_request(host: &str) -> egress_gateway::HttpPathContext<'_> {
+        egress_gateway::HttpPathContext {
+            host,
+            port: 443,
+            method: "GET",
+            body_bytes: 0,
+            intercepted: true,
+            websocket: false,
+        }
+    }
+
+    #[test]
+    fn http_path_scope_uses_the_current_host_method_port_and_action() {
+        let policy = interceptor(
+            r#"
+            permit(principal, action == Box::Action::"http:request", resource);
+            forbid(principal, action == Box::Action::"http:request", resource) when {
+                context.input.path == "/catalog" && context.input.host == "textures.example" &&
+                context.input.port == 443 && context.input.method == "GET"
+            };"#,
+        );
+        let catalog = catalog_request("textures.example");
+        assert_eq!(
+            policy
+                .check_ambiguous_http_path(catalog)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        for independent in [
+            catalog_request("labels.example"),
+            egress_gateway::HttpPathContext {
+                method: "HEAD",
+                ..catalog
+            },
+            egress_gateway::HttpPathContext {
+                port: 8443,
+                ..catalog
+            },
+            egress_gateway::HttpPathContext {
+                websocket: true,
+                ..catalog
+            },
+        ] {
+            policy.check_ambiguous_http_path(independent).unwrap();
+        }
+    }
+
+    #[test]
+    fn http_path_scope_preflight_records_no_request_and_admission_records_one() {
+        use crate::adapters::correlation_tests::events;
+        let rule = r#"permit(principal, action == Box::Action::"http:request", resource) when { context.input.host == "labels.example" };"#;
+        let host = "labels.example";
+        let preflight = interceptor(rule);
+        preflight
+            .check_ambiguous_http_path(catalog_request(host))
+            .unwrap();
+        drop(preflight.interceptor);
+        assert!(events(&preflight._history.path().join("dogwood.redb")).is_empty());
+
+        let policy = interceptor(rule);
+        let log = policy._history.path().join("dogwood.redb");
+        policy
+            .check_ambiguous_http_path(catalog_request(host))
+            .unwrap();
+        policy
+            .intercept(&EgressEffectAttempt::HttpRequest {
+                host,
+                port: 443,
+                method: "GET",
+                path: "/labels//blue",
+                body_bytes: 0,
+                intercepted: true,
+                websocket: false,
+                mcp: None,
+                mcp_source: None,
+            })
+            .unwrap()
+            .record_outcome(EgressEffectOutcome::Completed(0))
+            .unwrap();
+        drop(policy.interceptor);
+        let recorded = events(&log);
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0].action(), "http:request");
+        assert_eq!(recorded[1].kind(), "response");
+        crate::adapters::correlation_tests::assert_pair(&recorded[0], &recorded[1]);
+    }
+
+    #[test]
+    fn http_path_scope_uses_only_temporal_fields_that_read_this_requests_path() {
+        let rules = r#"
+            permit(principal, action == Box::Action::"http:request", resource);
+            forbid(principal, action == Box::Action::"http:request", resource)
+            when temporal { formerly within 1h (Box::Action::"http:request"::request{
+                input.host: "textures.example", input.path: "/catalog" }) };"#;
+        let policy = interceptor(rules);
+        assert_eq!(
+            policy
+                .check_ambiguous_http_path(catalog_request("textures.example"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        policy
+            .check_ambiguous_http_path(catalog_request("labels.example"))
+            .unwrap();
+    }
+
+    #[test]
+    fn http_path_scope_covers_a_recorded_path_that_a_later_decision_reads() {
+        let permits = r#"
+            permit(principal, action == Box::Action::"http:request", resource);
+            permit(principal, action == Box::Action::"websocket:connect", resource);"#;
+        let later_host = r#"when { context.input.host == "prints.example" }"#;
+        for (later, guard, recorded, read) in [
+            (
+                "http:request",
+                later_host,
+                r#"response{ input.host: "textures.example", input.path: "/catalog" }"#,
+                true,
+            ),
+            (
+                "http:request",
+                "",
+                r#"request{ input.host: context.input.host, input.path: "/catalog" }"#,
+                true,
+            ),
+            (
+                "websocket:connect",
+                later_host,
+                r#"response{ input.path: "/catalog" }"#,
+                true,
+            ),
+            (
+                "http:request",
+                later_host,
+                r#"response{ input.host: "labels.example", input.path: "/catalog" }"#,
+                false,
+            ),
+            (
+                "http:request",
+                later_host,
+                r#"response{ input.host: "textures.example", input.path: _ }"#,
+                false,
+            ),
+        ] {
+            let policy = interceptor(&format!(
+                r#"{permits}
+                forbid(principal, action == Box::Action::"{later}", resource) {guard}
+                when temporal {{ formerly within 1h (Box::Action::"http:request"::{recorded}) }};"#
+            ));
+            assert_eq!(
+                policy
+                    .check_ambiguous_http_path(catalog_request("textures.example"))
+                    .is_err(),
+                read,
+                "{later} after {recorded}"
+            );
+        }
+    }
+
+    #[test]
+    fn http_path_scope_ignores_a_path_rule_that_cannot_change_the_decision() {
+        let rule = |effect: &str, condition: &str| {
+            format!(
+                r#"{effect}(principal, action == Box::Action::"http:request", resource) when {{ {condition} }};"#
+            )
+        };
+        let host = r#"context.input.host == "labels.example""#;
+        let path = r#"context.input.path like "/public/*""#;
+        let overflow = format!("{path} && context.input.body_bytes * {} > 0", i64::MAX);
+        let cap = format!(
+            r#"forbid(principal, action == Box::Action::"http:request", resource) when {{ {host} }}
+            when temporal {{ exists (total: Long). ((count for (t: Timepoint). where (
+                formerly within 10m (Box::Action::"http:request"::response{{
+                    input.host: "labels.example" }} && tp(t)))) == total && total >= 60) }};"#
+        );
+        let wide = rule("permit", host);
+        let narrow = rule("permit", path);
+        for (rules, depends) in [
+            (format!("{wide}{narrow}{cap}"), false),
+            (rule("permit", &format!("{path} || {host}")), false),
+            (rule("permit", &format!("{host} || {path}")), false),
+            (format!("{narrow}{cap}"), true),
+            (format!("{wide}{}{cap}", rule("forbid", path)), true),
+            // the multiplication overflows for a path below `/public`, and a failed rule denies
+            (format!("{wide}{}", rule("permit", &overflow)), true),
+            (rule("permit", &format!("({overflow}) || {host}")), true),
+        ] {
+            assert_eq!(
+                interceptor(&rules)
+                    .check_ambiguous_http_path(egress_gateway::HttpPathContext {
+                        body_bytes: 4,
+                        ..catalog_request("labels.example")
+                    })
+                    .is_err(),
+                depends,
+                "{rules}"
+            );
+        }
+    }
+
+    #[test]
+    fn http_path_scope_preserves_definite_denials_and_host_guards_in_temporal_rules() {
+        let policy = interceptor(
+            r#"
+            forbid(principal, action == Box::Action::"http:request", resource);
+            permit(principal, action == Box::Action::"http:request", resource) when {context.input.path == "/catalog"};"#,
+        );
+        policy
+            .check_ambiguous_http_path(catalog_request("labels.example"))
+            .unwrap();
+        let policy = interceptor(
+            r#"
+            permit(principal, action == Box::Action::"http:request", resource);
+            forbid(principal, action == Box::Action::"http:request", resource)
+            when temporal { formerly within 1h (context.input.host == "textures.example" &&
+                context.input.path == "/catalog" &&
+                Box::Action::"http:request"::request{input.method: "GET"}) };"#,
+        );
+        policy
+            .check_ambiguous_http_path(catalog_request("labels.example"))
+            .unwrap();
+        assert_eq!(
+            policy
+                .check_ambiguous_http_path(catalog_request("textures.example"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn admission_refuses_a_path_that_servers_split_differently_only_under_a_path_rule() {
+        let permit = r#"permit(principal, action == Box::Action::"http:request", resource)"#;
+        for (rule, admitted) in [
+            (format!("{permit};"), true),
+            (
+                format!(r#"{permit} when {{ context.input.path like "/labels/*" }};"#),
+                false,
+            ),
+        ] {
+            let decision = interceptor(&rule).intercept(&EgressEffectAttempt::HttpRequest {
+                host: "labels.example",
+                port: 443,
+                method: "GET",
+                path: "/labels/blue;v=1",
+                body_bytes: 0,
+                intercepted: true,
+                websocket: false,
+                mcp: None,
+                mcp_source: None,
+            });
+            assert_eq!(decision.is_ok(), admitted, "{rule}");
+        }
+    }
+
+    #[test]
+    fn http_path_scope_rechecks_the_installed_policy_at_admission_after_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("catalog.redb");
+        let source = |text: &str| Policy {
+            origin: "catalog.dw".into(),
+            text: text.into(),
+        };
+        let wide = source(r#"permit(principal, action == Box::Action::"http:request", resource);"#);
+        let limited = source(
+            r#"permit(principal, action == Box::Action::"http:request", resource) unless { context.input.path == "/catalog/retired" };"#,
+        );
+        let engine = Arc::new(
+            PolicyEngine::open_staged(&crate::Operator::unanchored(), vec![wide.clone()], &log)
+                .unwrap(),
+        );
+        let interceptor = EgressPolicyInterceptor::into_handle(
+            Arc::clone(&engine),
+            Principal::agent(),
+            GovernedBox::assigned("catalog"),
+        );
+        let host = "labels.example";
+        let attempt = EgressEffectAttempt::HttpRequest {
+            host,
+            port: 443,
+            method: "GET",
+            path: "/labels//blue",
+            body_bytes: 0,
+            intercepted: true,
+            websocket: false,
+            mcp: None,
+            mcp_source: None,
+        };
+        interceptor
+            .check_ambiguous_http_path(catalog_request(host))
+            .unwrap();
+        engine.reload(&[limited]).unwrap();
+        assert_eq!(
+            interceptor
+                .intercept(&attempt)
+                .err()
+                .expect("new rule applies")
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        engine.reload(&[wide]).unwrap();
+        interceptor
+            .intercept(&attempt)
+            .unwrap()
+            .record_outcome(EgressEffectOutcome::Completed(0))
+            .unwrap();
+        drop(interceptor);
+        drop(engine);
+        let recorded = crate::adapters::correlation_tests::events(&log);
+        assert_eq!(recorded.len(), 2);
+        crate::adapters::correlation_tests::assert_pair(&recorded[0], &recorded[1]);
     }
 
     #[test]

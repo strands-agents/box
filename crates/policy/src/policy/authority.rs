@@ -497,6 +497,22 @@ impl Authority {
         self.log_only = true;
     }
 
+    #[cfg(feature = "egress-adapter")]
+    pub(super) fn check_ambiguous_http_path(
+        &self,
+        principal: &Principal,
+        request: egress_gateway::HttpPathContext<'_>,
+    ) -> std::io::Result<()> {
+        let live = self
+            .live
+            .lock()
+            .map_err(|_| std::io::Error::other("policy authority lock poisoned"))?;
+        live.engine
+            .request_schema()
+            .http_paths
+            .check(principal, request)
+    }
+
     /// Decides one request; in log-only mode, a recorded policy denial is let through.
     pub(super) fn decide(
         &self,
@@ -549,6 +565,37 @@ impl Authority {
                         }
                     }
                     Readiness::Ready => {}
+                }
+                // A reload may have replaced the policy since the pre-credential check. Repeat only
+                // the read-only path check under this same lock as the single durable authorization.
+                if let ActionRequest::Request(Request::Http {
+                    host,
+                    port,
+                    method,
+                    path,
+                    body_bytes,
+                    intercepted,
+                    websocket,
+                }) = request
+                    && egress_gateway::HttpPathContext::ambiguous_spelling(path).is_some()
+                    && live
+                        .engine
+                        .request_schema()
+                        .http_paths
+                        .check(
+                            principal,
+                            egress_gateway::HttpPathContext {
+                                host,
+                                port: *port,
+                                method,
+                                body_bytes: *body_bytes,
+                                intercepted: *intercepted,
+                                websocket: *websocket,
+                            },
+                        )
+                        .is_err()
+                {
+                    return (Decision::no_match(), None);
                 }
                 let (decision, request_id) = live.engine.decide(governed, principal, request);
                 (
@@ -1148,6 +1195,8 @@ fn commit_discovering(
 ) -> Result<(), DurableError> {
     match retaining {
         Some((policies, installed)) => {
+            let mut served_schema = served_schema;
+            served_schema.http_paths = installed.http_paths;
             engine.commit_staged_under(&policies, &installed.source, served_schema)
         }
         None => engine.commit_staged(subset, served_schema),

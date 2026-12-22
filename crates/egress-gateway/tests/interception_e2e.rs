@@ -37,7 +37,8 @@ use credentials::{
 };
 use egress_gateway::{
     AuditDecision, BackendDial, CapabilitySet, CredentialCapability, EffectAttempt,
-    EffectInterceptor, EffectOutcome, EffectPermit, MitmConfig, MitmInterceptor, StubEmitter,
+    EffectInterceptor, EffectOutcome, EffectPermit, HttpPathContext, MitmConfig, MitmInterceptor,
+    StubEmitter,
 };
 
 use harness::{SeenRequest, TlsUpstream, WorkloadClient};
@@ -54,12 +55,22 @@ use harness::{SeenRequest, TlsUpstream, WorkloadClient};
 /// real `policy` crate plugs in (that crate depends on this one, never the reverse).
 struct FixedPolicy {
     allowed_hosts: Vec<String>,
+    reads_path: bool,
 }
 
 impl FixedPolicy {
     fn allowing(hosts: &[&str]) -> Arc<Self> {
         Arc::new(Self {
             allowed_hosts: hosts.iter().map(|h| (*h).to_string()).collect(),
+            reads_path: false,
+        })
+    }
+
+    /// Permit `host`, with a rule whose answer depends on the request path.
+    fn reading_the_path_on(host: &str) -> Arc<Self> {
+        Arc::new(Self {
+            allowed_hosts: vec![host.to_string()],
+            reads_path: true,
         })
     }
 
@@ -67,11 +78,22 @@ impl FixedPolicy {
     fn denying_all() -> Arc<Self> {
         Arc::new(Self {
             allowed_hosts: Vec::new(),
+            reads_path: false,
         })
     }
 }
 
 impl EffectInterceptor for FixedPolicy {
+    fn check_ambiguous_http_path(&self, _request: HttpPathContext<'_>) -> io::Result<()> {
+        if self.reads_path {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the test policy reads the path",
+            ));
+        }
+        Ok(())
+    }
+
     fn intercept(&self, attempt: &EffectAttempt<'_>) -> io::Result<Box<dyn EffectPermit>> {
         if let EffectAttempt::Resolve { host, .. } | EffectAttempt::Connect { host, .. } = attempt
             && !self
@@ -958,6 +980,63 @@ fn a_backend_reroute_refuses_a_path_that_could_escape_the_prefix() {
             before,
             "{path:?} never reached the backend"
         );
+    }
+}
+
+/// Where a key is limited to a path, or a rule reads the path, a path that servers split in more than
+/// one way is refused before the key is attached. Otherwise the server receives that path unchanged.
+#[test]
+fn a_path_that_servers_split_differently_is_refused_where_a_key_or_a_rule_reads_the_path() {
+    let host = "labels.example.test";
+    for path in [
+        "/cards/blue//green",
+        "/cards/blue%2Fgreen",
+        "/cards/blue;v=1",
+        "/cards/blue%3Bv=1",
+        "/cards/blue%5Cgreen",
+        "/cards/blue%252Fgreen",
+    ] {
+        for (limit, policy, status) in [
+            ("/cards/", FixedPolicy::allowing(&[host]), 403),
+            ("", FixedPolicy::reading_the_path_on(host), 403),
+            ("", FixedPolicy::allowing(&[host]), 200),
+        ] {
+            let upstream = TlsUpstream::start(host);
+            let port = upstream.port();
+            let pattern = DestinationPattern::parse(&format!("{host}:{port}{limit}")).unwrap();
+            let (store, phantom) = opaque_store_for(pattern.clone(), "sample-label");
+            let controls = CapabilitySet::new(vec![CredentialCapability::new(pattern, store)]);
+            let handle = start_gateway(host, &upstream, controls, policy);
+            let before = upstream.request_count();
+
+            let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+            let placeholder = format!("Bearer {phantom}");
+            client.send_request("GET", path, &[("Authorization", &placeholder)], b"");
+            assert_eq!(
+                client.read_status(),
+                status,
+                "{path} with a key on {host}{limit}"
+            );
+
+            if status == 403 {
+                assert_eq!(
+                    upstream.request_count(),
+                    before,
+                    "{path} never left the box"
+                );
+            } else {
+                let seen = upstream.last_request();
+                assert!(
+                    seen.raw.starts_with(&format!("GET {path} ")),
+                    "{}",
+                    seen.raw
+                );
+                assert_eq!(
+                    seen.header("authorization").as_deref(),
+                    Some("Bearer sample-label")
+                );
+            }
+        }
     }
 }
 

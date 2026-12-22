@@ -684,6 +684,13 @@ impl Drop for McpToolCallRecord {
 }
 
 impl EgressEffectInterceptor for EgressDecisionInterceptor {
+    fn check_ambiguous_http_path(
+        &self,
+        request: egress_gateway::HttpPathContext<'_>,
+    ) -> io::Result<()> {
+        self.inner.check_ambiguous_http_path(request)
+    }
+
     fn intercept(
         &self,
         effect: &EgressEffectAttempt<'_>,

@@ -184,6 +184,13 @@ the body size, and whether the request came inside a `CONNECT`. The gateway puts
 canonical form first. It decodes percent-escapes only for unreserved characters, leaving `%2F`
 encoded. It removes `.` and `..` segments and omits the query from the policy path.
 
+For a canonical path that servers split in more than one way, such as one with `//`, `%2F`, `%5C`,
+or `;`, the gateway checks whether credential selection, access to this destination, or a later
+history rule that reads the recorded path depends on the path. It returns HTTP 403 before credential
+edits if any of them requires a single interpretation. The policy check does not record a request.
+At admission, Box checks the installed policy again in case it changed during preparation,
+then records the usual decision. Host-wide access can preserve these forms.
+
 The forwarded request retains its query, including an explicitly empty `?`. This applies to plain
 HTTP and intercepted HTTPS: `/report?` reaches the origin as `/report?`, while `/report` remains
 `/report`. Header or path edits preserve an empty query unless the replacement path supplies its
