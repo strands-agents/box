@@ -24,6 +24,9 @@ pub const SECRET_SOURCE: &str = "secret-source";
 /// connects to.
 pub const ENRICHMENT: &str = "enrichment";
 
+/// The longest body a body plugin's helper can read, as Box Core bounds `max-body-bytes`.
+const MAXIMUM_BODY_BYTES: i64 = 16 * 1024 * 1024;
+
 /// The table of a plugin that names its program and how Box Core reads the program's output.
 const RUN: &str = "run";
 
@@ -345,7 +348,7 @@ fn check(table: &toml::Table, text: &str, name: &str) -> Result<(), Refusal> {
 }
 
 /// Refuse the `[plugin]` header of an enrichment plugin whose `entry` is not a lowercase name,
-/// whose `subject` is not `host` or `body`, whose `max_body_bytes` is not a positive number on a
+/// whose `subject` is not `host` or `body`, whose `max_body_bytes` is not from 1 to 16777216 on a
 /// `body` subject, whose `output` is not `labels`, whose `labels` are not one to eight unique
 /// lowercase names, whose `min_confidence` is not HIGH, MEDIUM, or LOW, or that names a `scheme`.
 fn check_enrichment_header(header: &toml::Table) -> Result<(), Refusal> {
@@ -403,7 +406,7 @@ fn check_enrichment_header(header: &toml::Table) -> Result<(), Refusal> {
     };
     match header.get("max_body_bytes") {
         None => {}
-        Some(toml::Value::Integer(bytes)) if body && *bytes > 0 => {}
+        Some(toml::Value::Integer(bytes)) if body && (1..=MAXIMUM_BODY_BYTES).contains(bytes) => {}
         Some(_) if !body => {
             return Err(Refusal::at(
                 format!(
@@ -415,8 +418,8 @@ fn check_enrichment_header(header: &toml::Table) -> Result<(), Refusal> {
         Some(_) => {
             return Err(Refusal::at(
                 format!(
-                    "`[{HEADER}] max_body_bytes` is a positive whole number of bytes, such as \
-                     65536"
+                    "`[{HEADER}] max_body_bytes` is a whole number of bytes from 1 to \
+                     {MAXIMUM_BODY_BYTES}, such as 65536"
                 ),
                 &[HEADER, "max_body_bytes"],
             ));
@@ -2650,13 +2653,19 @@ mod tests {
                 "entry = \"pii\"\nsubject = \"body\"\noutput = \"labels\"\nlabels = [\"x\"]\n\
                  max_body_bytes = 0\n"
                     .to_string(),
-                "`[plugin] max_body_bytes` is a positive whole number",
+                "`[plugin] max_body_bytes` is a whole number of bytes from 1 to 16777216",
+            ),
+            (
+                "entry = \"pii\"\nsubject = \"body\"\noutput = \"labels\"\nlabels = [\"x\"]\n\
+                 max_body_bytes = 16777217\n"
+                    .to_string(),
+                "`[plugin] max_body_bytes` is a whole number of bytes from 1 to 16777216",
             ),
             (
                 "entry = \"pii\"\nsubject = \"body\"\noutput = \"labels\"\nlabels = [\"x\"]\n\
                  max_body_bytes = \"64k\"\n"
                     .to_string(),
-                "`[plugin] max_body_bytes` is a positive whole number",
+                "`[plugin] max_body_bytes` is a whole number of bytes from 1 to 16777216",
             ),
             (
                 "entry = \"dns\"\nsubject = \"host\"\nlabels = [\"malware\"]\n".to_string(),
