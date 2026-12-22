@@ -8538,17 +8538,6 @@ env-var-syntax = "{env:NAME}"
             [format!("Imported MCP settings into {shown}.")],
             "one line for one file"
         );
-        assert_eq!(
-            launch.mcp_dropped(),
-            [(
-                "`team`".to_string(),
-                "old".to_string(),
-                "~/.acme/settings.jsonc".to_string(),
-                "the agent's copy keeps only settings that box knows, with a key written as \
-                 {env:NAME}"
-                    .to_string()
-            )]
-        );
         let written: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&copy).expect("a copy")).expect("JSON");
         assert_eq!(
@@ -8556,7 +8545,7 @@ env-var-syntax = "{env:NAME}"
             serde_json::json!({
                 "model": "mine",
                 "tools": {
-                    "old": {"type": "web", "url": "https://old.example.com/mcp"},
+                    "old": {"type": "web", "url": "https://old.example.com/mcp", "team": "docs"},
                     "servers": {
                         "first": {"type": "web", "url": "https://first.example.com/mcp"},
                         "current": {"type": "web", "url": "https://current.example.com/mcp"},
@@ -12908,7 +12897,7 @@ fn an_mcp_servers_row_is_checked_where_it_is_written() {
             "file = \"/a.json\"\nkind = \"json\"\nkey = [\"s\"]\nshape = \"json\"",
             "`mcp-servers[0]` holds the unknown key `shape`; a row holds `file`, `files`, `kind`, \
              `key`, `keys`, `env-var-locations`, `env-var-syntax`, `command-prefix`, `types`, \
-             `fields`, `keep`, `target`, `target-key`, `when`",
+             `fields`, `target`, `target-key`, `when`",
         ),
         (
             "files = [\"/a.json\"]\nfile = \"/b.json\"\nkind = \"json\"\nkey = [\"s\"]",
@@ -12939,17 +12928,8 @@ fn an_mcp_servers_row_is_checked_where_it_is_written() {
             "`mcp-servers[0] fields.environment = \"vars\"` names no field box reads",
         ),
         (
-            "file = \"/a.json\"\nkind = \"json\"\nkey = [\"s\"]\nkeep = [[\"timeout\"]]",
-            "`mcp-servers[0] fields` and `keep` need the row's `types`",
-        ),
-        (
-            "file = \"/a.json\"\nkind = \"json\"\nkey = [\"s\"]\ntypes = { local = \"stdio\" }\nkeep = [\"timeout\"]",
-            "`mcp-servers[0] keep` is a list of one or more key lists",
-        ),
-        (
-            "file = \"/a.json\"\nkind = \"json\"\nkey = [\"s\"]\ntypes = { local = \"stdio\" }\nkeep = [[\"${{ home }}\"]]",
-            "`mcp-servers[0] keep` is a list of one or more key lists, such as [[\"timeout\"]], with \
-             no placeholder",
+            "file = \"/a.json\"\nkind = \"json\"\nkey = [\"s\"]\nfields = { environment = \"env\" }",
+            "`mcp-servers[0] fields` needs the row's `types`",
         ),
         (
             "file = \"/a.json\"\nkind = \"json\"\nkey = [\"s\"]\ntypes = {}",

@@ -232,7 +232,6 @@ when = { variable = "inputs.claude.import-mcp", equals = "true" }   # only when 
 | `command-prefix` | The text that starts a setting the agent runs as a command, such as `"!"`. `box` declares no server with such a setting. Needs `env-var-syntax`. |
 | `types` | The agent's `type` values, each with the kind of server it names, such as `{ local = "stdio", remote = "http" }`, for an agent that writes its servers in a shape of its own. See [An agent with its own server shape](#an-agent-with-its-own-server-shape). |
 | `fields` | Each setting that the agent names differently, with the name `box` reads it as, such as `{ environment = "env" }`. Needs `types`. |
-| `keep` | The settings that `box` does not read and that the agent's copy keeps, each as a list of keys, such as `[["timeout"], ["oauth", "scope"]]`. List no setting that can hold a key. Needs `types`. |
 | `target` | A file below a storage directory, such as `config/.claude.json`. Without it, the row declares servers but writes nothing into the agent's settings. |
 | `target-key` | Required with `target` and `key`. The key in `target` that holds the servers: a top-level key, such as `mcpServers`, or a list of keys, one for each level, such as `["projects", "${{ workspace }}", "mcpServers"]`. |
 | `when` | Read the file only when the condition holds, as in [`when`](profiles-reference.md#when). When it does not hold, the row adds nothing and leaves the stored file alone. |
@@ -278,7 +277,6 @@ keys = [["mcp"], ["mcp", "servers"]]
 target = "config/settings.jsonc"
 types = { local = "stdio", remote = "http" }   # "type": "local" is a server on your machine
 fields = { environment = "env" }               # the agent's name for env
-keep = [["timeout"]]                           # stays in the agent's copy
 env-var-syntax = "{env:NAME}"
 ```
 
@@ -291,11 +289,10 @@ env-var-syntax = "{env:NAME}"
 - `command` can be one list of the program and its arguments, and the agent's copy keeps that form.
 - With `env-var-syntax`, `command`, `args`, and `env` have the role `references`, and `headers` has
   `header-references`, unless the row sets `env-var-locations`.
-- The agent's copy holds only the settings that `box` reads and those in `keep`. It keeps a value in
-  `env` or in a header only when the value is a reference, such as `Bearer {env:NAME}`. A key written
-  into a URL or into the command's arguments comes in as it is, as for every agent. For each server
-  that it declares, `box run` names every other setting that the copy leaves out, such as an OAuth
-  client secret. The server still gets its `env`, in its own sandbox.
+- The agent's copy of a server is the entry as you wrote it, as for every agent, so a key written into
+  a header, or an OAuth client secret, is in it. A server on your machine that `box` declares has
+  its program without the folder there and no `env`, because that server runs in its own sandbox with
+  its `env`.
 - `box` declares no server that has another `type`, that sets `cwd`, or that writes a variable in a
   form `box` does not fill in, such as `{file:key.txt}` when the row's form is `{env:NAME}`. The
   report gives the reason.

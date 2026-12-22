@@ -1447,10 +1447,9 @@ them when it merges the file:
 - `mcp::Shape` holds what the row says of how the harness writes a server. `kind = "jsonc"` parses
   with `jsonc::to_json`. A row with `types` reads an entry through `Shape::generic`, which renames
   its `fields` and splits a `command` list, so the generic checks see box's own names. `Shape::copy`
-  writes the agent's copy from the same entry: the harness's names, the settings in `keep`, and only
-  references in `env` and headers. It starts from nothing, so a setting that the harness adds later
-  stays out of the copy until the pack lists it, and `Shape::left_out` names it. `Shape::unread`
-  skips a server whose values the harness reads in a way box does not.
+  writes the agent's copy: the entry as the host has it, with the changes that the import made to
+  box's reading of it, under the harness's names. `Shape::unread` skips a server whose values the
+  harness reads in a way box does not.
 - A row with `files` and `keys` is one `mcp::Source` for each file and table, in the order that the
   harness reads them. `Source::inner` names a table that lies inside another of the row's tables,
   such as `mcp.servers` inside `mcp`: each table compares only its own servers in the agent's copy,

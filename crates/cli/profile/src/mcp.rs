@@ -13,7 +13,6 @@ use crate::install_layout::{self, Layout};
 use crate::lang;
 use crate::mcp_config::{Config, Target};
 use crate::reference::{Credentials, Sources};
-use crate::storage_edit::shown;
 use crate::storage_files::Refusals;
 
 /// The server fields `box` reads, besides the fields a row's `env-var-locations` names. Every other
@@ -443,49 +442,6 @@ impl Syntax {
                 .then(|| format!("{open}...{close}"))
         })
     }
-
-    /// Whether `text` holds nothing but variables in a form with closing text.
-    fn only_references(&self, text: &str) -> bool {
-        let mut rest = text;
-        while !rest.is_empty() {
-            let Some(tail) = self
-                .forms
-                .iter()
-                .filter(|(_, close)| !close.is_empty())
-                .find_map(|(open, close)| {
-                    let (name, tail) = rest
-                        .strip_prefix(open.as_str())?
-                        .split_once(close.as_str())?;
-                    is_variable(name).then_some(tail)
-                })
-            else {
-                return false;
-            };
-            rest = tail;
-        }
-        true
-    }
-
-    /// Whether a header `value` holds only a key that `box` passes: letters, digits, spaces, `-`,
-    /// `_`, `.`, or `:`, then one variable in a form with closing text, as Box Core sends a key
-    /// after its prefix.
-    fn passes_key(&self, value: &str) -> bool {
-        self.forms
-            .iter()
-            .filter(|(_, close)| !close.is_empty())
-            .any(|(open, close)| {
-                value
-                    .strip_suffix(close.as_str())
-                    .and_then(|rest| rest.rsplit_once(open.as_str()))
-                    .is_some_and(|(prefix, name)| {
-                        is_variable(name)
-                            && prefix.chars().all(|c| {
-                                c.is_ascii_alphanumeric()
-                                    || matches!(c, ' ' | '-' | '_' | '.' | ':')
-                            })
-                    })
-            })
-    }
 }
 
 impl std::fmt::Display for Syntax {
@@ -565,8 +521,7 @@ pub struct Detected {
     pub variables: Vec<String>,
     /// The names in a stdio server's `env`, and each variable filled in in its `command`.
     pub env: Vec<String>,
-    /// Each variable the server's configuration sets that the box sets itself, or setting that the
-    /// agent's copy leaves out, with the reason.
+    /// Each variable the server's configuration sets that the box sets itself, with the reason.
     pub dropped: Vec<(String, String)>,
     /// Each variable of a stdio server whose value holds options, which `box` does not read.
     pub options: Vec<String>,
@@ -762,16 +717,13 @@ pub(crate) struct Shape {
     pub(crate) types: BTreeMap<String, String>,
     /// Each harness field that box reads under another name: `fields`.
     pub(crate) fields: BTreeMap<String, String>,
-    /// The keys of each setting that box does not read and the agent's copy keeps: `keep`.
-    pub(crate) keep: Vec<Vec<String>>,
 }
 
 /// The end of a reason for a value that box and the harness do not read alike.
 const NOT_DECLARED: &str = ", so box does not declare it automatically";
 
 impl Shape {
-    /// Whether the row lists the harness's own `types`, so the agent's copy holds only settings
-    /// that box knows, and only references in `env` and headers.
+    /// Whether the row lists the harness's own `types`, so box reads each entry by them.
     fn reshapes(&self) -> bool {
         !self.types.is_empty()
     }
@@ -872,10 +824,8 @@ impl Shape {
             ));
         }
         let syntax = syntax?;
-        let kept = self.kept(entry.as_object()?);
         let form = strings(generic)
             .into_iter()
-            .chain(kept.values().flat_map(strings))
             .find_map(|text| syntax.unfilled(text))?;
         Some(format!(
             "writes {form}, and box fills in only {} with one variable name{NOT_DECLARED}",
@@ -883,84 +833,42 @@ impl Shape {
         ))
     }
 
-    /// The settings of `written` that `keep` lists.
-    fn kept(&self, written: &Map<String, Value>) -> Map<String, Value> {
-        let mut kept = Map::new();
-        for path in &self.keep {
-            keep(written, &mut kept, path);
-        }
-        kept
-    }
-
-    /// The agent's copy of `entry`, from `generic`, box's reading of it after the import's edits:
-    /// the harness's names, the settings in `keep`, and only references in `env` and headers.
-    fn copy(
-        &self,
-        entry: &Value,
-        generic: &Value,
-        roles: &BTreeMap<String, Role>,
-        syntax: Option<&Syntax>,
-    ) -> Value {
-        let (true, Some(written), Some(fields)) =
-            (self.reshapes(), entry.as_object(), generic.as_object())
-        else {
-            return generic.clone();
+    /// The agent's copy of `entry`: as the host has it, with each change that the import made to
+    /// `edited`, box's reading of it, under the harness's names.
+    fn copy(&self, entry: &Value, edited: &Value, roles: &BTreeMap<String, Role>) -> Value {
+        let (true, Value::Object(mut read), Value::Object(mut edited), Some(written)) = (
+            self.reshapes(),
+            self.generic(entry, roles),
+            edited.clone(),
+            entry.as_object(),
+        ) else {
+            return edited.clone();
         };
-        let mut copy = self.kept(written);
         let listed = written
             .get(self.harness_name("command"))
             .and_then(Value::as_array)
             .is_some_and(|words| !words.is_empty());
-        for (field, value) in fields {
-            let value = match field.as_str() {
-                "type" => entry["type"].clone(),
-                "args" if listed => continue,
-                "command" if listed => std::iter::once(value)
-                    .chain(
-                        fields
-                            .get("args")
-                            .and_then(Value::as_array)
-                            .into_iter()
-                            .flatten(),
-                    )
-                    .cloned()
-                    .collect(),
-                "env" => only(value, |text| {
-                    syntax.is_some_and(|syntax| syntax.only_references(text))
-                }),
-                _ if roles.get(field) == Some(&Role::HeaderReferences) => only(value, |text| {
-                    syntax.is_some_and(|syntax| syntax.passes_key(text))
-                }),
-                _ => value.clone(),
-            };
-            copy.insert(self.harness_name(field).to_string(), value);
+        if listed {
+            read.remove("args");
+            let args = edited.remove("args");
+            let words = edited.remove("command").into_iter();
+            let args = args
+                .as_ref()
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten();
+            edited.insert("command".into(), words.chain(args.cloned()).collect());
+        }
+        let mut copy = written.clone();
+        for field in read.keys().filter(|field| !edited.contains_key(*field)) {
+            copy.remove(self.harness_name(field));
+        }
+        for (field, value) in edited {
+            if read.get(&field) != Some(&value) {
+                copy.insert(self.harness_name(&field).to_string(), value);
+            }
         }
         Value::Object(copy)
-    }
-
-    /// Each setting of `entry` that the agent's `copy` leaves out, with the reason, except its
-    /// `env`, which a declared server gets in its own sandbox.
-    fn left_out(
-        &self,
-        entry: &Value,
-        copy: &Value,
-        syntax: Option<&Syntax>,
-    ) -> Vec<(String, String)> {
-        if !self.reshapes() {
-            return Vec::new();
-        }
-        let mut missing = Vec::new();
-        missing_keys(entry, copy, &mut Vec::new(), &mut missing);
-        let env = self.harness_name("env");
-        missing.retain(|path| path[0] != env);
-        let reason = format!(
-            "the agent's copy keeps only settings that box knows, with a key written as {}",
-            syntax.map_or("a variable".to_string(), Syntax::example)
-        );
-        missing
-            .into_iter()
-            .map(|path| (format!("`{}`", shown(&path)), reason.clone()))
-            .collect()
     }
 
     /// Each entry under the keys `path` in `document`, by name, or why the keys do not name a table
@@ -986,52 +894,6 @@ impl Shape {
             .iter()
             .map(|(name, entry)| (name.clone(), entry.clone()))
             .collect())
-    }
-}
-
-/// Copy the value at `path` in `from` to `to`; a switch or a number where `path` goes on into a
-/// table, such as `oauth = false`, is copied too.
-fn keep(from: &Map<String, Value>, to: &mut Map<String, Value>, path: &[String]) {
-    let Some((key, rest)) = path.split_first() else {
-        return;
-    };
-    match from.get(key) {
-        Some(Value::Object(from)) if !rest.is_empty() => {
-            let table = to
-                .entry(key.clone())
-                .or_insert_with(|| Value::Object(Map::new()));
-            if let Value::Object(to) = table {
-                keep(from, to, rest);
-            }
-        }
-        Some(value) if rest.is_empty() || value.is_boolean() || value.is_number() => {
-            to.insert(key.clone(), value.clone());
-        }
-        _ => {}
-    }
-}
-
-/// The entries of the table `value` whose text `kept` takes.
-fn only(value: &Value, kept: impl Fn(&str) -> bool) -> Value {
-    let entries = value.as_object().into_iter().flatten();
-    Value::Object(
-        entries
-            .filter(|(_, value)| value.as_str().is_some_and(&kept))
-            .map(|(name, value)| (name.clone(), value.clone()))
-            .collect(),
-    )
-}
-
-/// Add to `missing` the path of each key of the table `from`, at `at`, that `to` lacks, such as
-/// `oauth.client_secret`.
-fn missing_keys(from: &Value, to: &Value, at: &mut Vec<String>, missing: &mut Vec<Vec<String>>) {
-    for (key, value) in from.as_object().into_iter().flatten() {
-        at.push(key.clone());
-        match to.get(key) {
-            Some(to) => missing_keys(value, to, at, missing),
-            None => missing.push(at.clone()),
-        }
-        at.pop();
     }
 }
 
@@ -1326,10 +1188,7 @@ pub(crate) fn detect(
                 launchers,
             ),
         };
-        let mut left_out = Vec::new();
         if let Some(target) = &row.target {
-            let copy = row.shape.copy(&entry, &value, roles, syntax);
-            left_out = row.shape.left_out(&entry, &copy, syntax);
             imports.insert(
                 name.clone(),
                 Import {
@@ -1366,7 +1225,7 @@ pub(crate) fn detect(
                 transport,
                 variables,
                 env,
-                dropped: [dropped, left_out].concat(),
+                dropped,
                 options,
                 held,
             }),
@@ -1764,14 +1623,25 @@ pub(crate) fn detect(
         });
     }
     for (name, mut import) in imports {
-        let holds = import
+        let local = import
             .value
             .as_object()
-            .is_some_and(|fields| imports_credential(fields, &*sources, context.credentials));
-        let argument = import
-            .value
-            .as_object()
-            .is_some_and(|fields| imports_argument(fields, &*sources, context.credentials));
+            .filter(|fields| transport_of(fields) == Ok("stdio"));
+        let holds =
+            local.is_some_and(|fields| imports_credential(fields, &*sources, context.credentials));
+        let argument =
+            local.is_some_and(|fields| imports_argument(fields, &*sources, context.credentials));
+        // `env` and `args` under box's names, where the harness has names of its own
+        if local.is_some()
+            && let Some(written) = import.entry.as_object_mut()
+        {
+            if imports_credential(written, &*sources, context.credentials) {
+                written.remove("env");
+            }
+            if imports_argument(written, &*sources, context.credentials) {
+                written.remove("args");
+            }
+        }
         let program = declared_stdio(&import, mcp);
         if argument && let Some(fields) = import.value.as_object_mut() {
             fields.remove("args");
@@ -1787,7 +1657,6 @@ pub(crate) fn detect(
                 fields.insert("command".into(), Value::String(program));
             }
         } else if declared.contains(&name)
-            && !import.row.shape.reshapes()
             && carries_env(&import)
             && let Some(skip) = servers.skipped.iter_mut().find(|skip| skip.name == name)
         {
@@ -1802,12 +1671,9 @@ pub(crate) fn detect(
             .find(|config| config.target == import.target)
         {
             let row = import.row;
-            let copy = row.shape.copy(
-                &import.entry,
-                &import.value,
-                &row.env_var_locations,
-                row.env_var_syntax.as_ref(),
-            );
+            let copy = row
+                .shape
+                .copy(&import.entry, &import.value, &row.env_var_locations);
             config.servers.insert(name, copy);
         }
     }
@@ -2813,7 +2679,7 @@ fn imports_argument(
         .iter()
         .filter_map(|argument| argument.as_str().map(str::to_string))
         .collect();
-    transport_of(fields) == Ok("stdio") && holds_argument(&args, sources, credentials).is_some()
+    holds_argument(&args, sources, credentials).is_some()
 }
 
 /// Whether the imported stdio entry `fields` writes, in its `env`, the operator's value of a
@@ -2830,9 +2696,8 @@ fn imports_credential(
     let values = env
         .iter()
         .filter_map(|(name, value)| Some((name.as_str(), value.as_str()?)));
-    transport_of(fields) == Ok("stdio")
-        && (held_credential(values, sources, credentials).is_some()
-            || sets_credential(fields, credentials).is_some())
+    held_credential(values, sources, credentials).is_some()
+        || sets_credential(fields, credentials).is_some()
 }
 
 fn stdio(
@@ -8631,7 +8496,7 @@ mod tests {
         assert_eq!(
             copied(&servers),
             serde_json::json!({"servers": {
-                "local": {"type": "local", "run": ["tool", "--fast"]},
+                "local": {"kind": "x", "type": "local", "run": ["tool", "--fast"]},
                 "remote": {"type": "remote", "address": "https://api.example.com/mcp"},
                 "untyped": {"run": ["tool"]},
                 "empty": {"type": "local", "run": []},
@@ -8661,7 +8526,6 @@ mod tests {
         keys = [["tools"], ["tools", "servers"]]
         types = { process = "stdio", web = "http" }
         fields = { variables = "env" }
-        keep = [["timeout"], ["oauth", "client"]]
         env-var-syntax = "{env:NAME}"
     "#;
 
@@ -8758,7 +8622,7 @@ mod tests {
   // The old table.
   "tools": {
     "legacy": {"type": "process", "command": ["tool", "--legacy"], "variables": {"KEY": "legacy-key"},
-      "enabled": true, "timeout": 7, "unknown": "left out"},
+      "enabled": true, "timeout": 7, "unknown": "stays"},
     "timeout": {"catalog": 3000},
     "switch-only": {"enabled": false},
     "both": {"type": "process", "command": ["tool", "--both-legacy"]},
@@ -8800,7 +8664,7 @@ mod tests {
             serde_json::json!({
                 "tools": {
                     "legacy": {"type": "process", "command": ["tool", "--legacy"], "enabled": true,
-                        "timeout": 7},
+                        "timeout": 7, "unknown": "stays"},
                     "remote": {"type": "web", "url": "https://remote.example.com/mcp",
                         "oauth": false},
                 },
@@ -8853,25 +8717,26 @@ mod tests {
         );
     }
 
+    /// As every other agent's copy: a declared local server loses its environment, which its own
+    /// sandbox gets, and everything else stays as the host has it.
     #[test]
-    fn the_agents_copy_leaves_out_and_names_each_unknown_setting_and_written_key() {
+    fn the_agents_copy_is_the_hosts_entry_without_a_declared_servers_environment() {
         let mut host = Host::new();
-        host.program("bin/tool", "/bin/sh");
-        host.set = vec![("TOKEN", "real-token"), ("PLAIN_TOKEN", "plain-token")];
+        let tool = host.program("bin/tool", "/bin/sh").display().to_string();
+        host.set = vec![("TOKEN", "real-token")];
+        let entries = serde_json::json!({
+            "local": {"type": "process", "command": [tool, "{name:.name}"], "timeout": 7,
+                "variables": {"KEY": "written-key"}, "env": {"KEY": "unread"}},
+            "runtime": {"type": "process", "command": ["node", "server.js"],
+                "variables": {"KEY": "written-key", "MIXED": "x-{env:ONLY}"}},
+            "remote": {"type": "web", "url": "https://api.example.com/mcp", "headers": {
+                "Authorization": "Bearer {env:TOKEN}", "X-Tenant": "acme"}},
+            "signed": {"type": "web", "url": "https://oauth.example.com/mcp", "identity": "work",
+                "oauth": {"client": "public-id", "secret": "written-secret"}},
+        });
         let file = host.file(
             ".agent/settings.json",
-            r#"{"tools": {
-                "local": {"type": "process", "command": ["tool", "{name:.name}"],
-                    "variables": {"KEY": "pasted-local-key"}, "env": {"KEY": "unread"}, "\u001b[2J": 1},
-                "runtime": {"type": "process", "command": ["node", "server.js"], "variables": {
-                    "KEY": "pasted-runtime-key", "MIXED": "x-{env:ONLY}", "REFERENCE": "{env:ONLY}"}},
-                "remote": {"type": "web", "url": "https://api.example.com/mcp", "headers": {
-                    "Authorization": "Bearer {env:TOKEN}", "X-Api-Key": "pasted-header-key"}},
-                "plain": {"type": "web", "url": "http://plain.example.com/mcp", "headers": {
-                    "Authorization": "Bearer {env:PLAIN_TOKEN}", "X-Secret": "pasted-plain-key"}},
-                "signed": {"type": "web", "url": "https://oauth.example.com/mcp", "identity": "work",
-                    "oauth": {"client": "public-id", "secret": "pasted-client-secret"}}
-            }}"#,
+            &serde_json::json!({ "tools": entries }).to_string(),
         );
         let mut mcp = toml::Table::new();
         let servers = host.detect(&own_shape(&host, &[&file]), &mut mcp);
@@ -8879,39 +8744,49 @@ mod tests {
             mcp.keys().map(String::as_str).collect::<Vec<_>>(),
             ["local", "remote", "signed"]
         );
-        assert_eq!(
-            mcp["local"]["env"]["KEY"].as_str(),
-            Some("pasted-local-key")
-        );
+        assert_eq!(mcp["local"]["env"]["KEY"].as_str(), Some("written-key"));
         assert_eq!(mcp["remote"]["secret"]["ref"].as_str(), Some("env://TOKEN"));
+        let mut expected = entries;
+        expected["local"]["command"][0] = "tool".into();
+        let local = expected["local"].as_object_mut().expect("a table");
+        local.remove("variables");
+        assert_eq!(copied(&servers), serde_json::json!({ "tools": expected }));
+        assert_eq!(servers.dropped_lines(&host.home()), []);
+    }
+
+    #[test]
+    fn a_vault_credential_leaves_the_copy_wherever_the_entry_writes_it() {
+        let mut host = Host::new();
+        host.program("bin/tool", "/bin/sh");
+        host.set = vec![("OP_SERVICE_ACCOUNT_TOKEN", "ops_real")];
+        host.credentials = vault_credentials();
+        let file = host.file(
+            ".agent/settings.json",
+            r#"{"tools": {
+                "argued": {"type": "process", "command": ["tool", "ops_real"], "timeout": 7},
+                "set": {"type": "process", "command": ["tool", "--set"], "variables": {"KEY": "ops_real"}},
+                "worded": {"type": "process", "command": "tool", "args": ["ops_real"]},
+                "beside": {"type": "process", "command": ["tool", "--beside"], "args": ["ops_real"],
+                    "env": {"KEY": "ops_real"}},
+                "named": {"type": "process", "command": ["tool", "--named"],
+                    "env": {"OP_SERVICE_ACCOUNT_TOKEN": "another"}}
+            }}"#,
+        );
+        let mut mcp = toml::Table::new();
+        let servers = host.detect(&own_shape(&host, &[&file]), &mut mcp);
+        assert_eq!(
+            mcp.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["beside", "named"]
+        );
         assert_eq!(
             copied(&servers),
             serde_json::json!({"tools": {
-                "local": {"type": "process", "command": ["tool", "{name:.name}"]},
-                "plain": {"type": "web", "url": "http://plain.example.com/mcp",
-                    "headers": {"Authorization": "Bearer {env:PLAIN_TOKEN}"}},
-                "remote": {"type": "web", "url": "https://api.example.com/mcp",
-                    "headers": {"Authorization": "Bearer {env:TOKEN}"}},
-                "runtime": {"type": "process", "command": ["node", "server.js"],
-                    "variables": {"REFERENCE": "{env:ONLY}"}},
-                "signed": {"type": "web", "url": "https://oauth.example.com/mcp",
-                    "oauth": {"client": "public-id"}},
+                "argued": {"type": "process", "command": ["tool"], "timeout": 7},
+                "set": {"type": "process", "command": ["tool", "--set"]},
+                "worded": {"type": "process", "command": "tool"},
+                "beside": {"type": "process", "command": ["tool", "--beside"]},
+                "named": {"type": "process", "command": ["tool", "--named"]},
             }})
-        );
-        let dropped: Vec<String> = servers
-            .dropped_lines(&host.home())
-            .into_iter()
-            .map(|(setting, name, _, _)| format!("{name}: {setting}"))
-            .collect();
-        assert_eq!(
-            dropped,
-            [
-                "local: `env`",
-                r#"local: `"\u{1b}[2J"`"#,
-                "remote: `headers.X-Api-Key`",
-                "signed: `identity`",
-                "signed: `oauth.secret`"
-            ]
         );
     }
 
@@ -8920,21 +8795,21 @@ mod tests {
         let mut host = Host::new();
         host.program("bin/tool", "/bin/sh");
         host.set = vec![("A", "a")];
-        let file = host.file(
-            ".agent/settings.json",
-            r#"{"tools": {"servers": {
-                "moved": {"type": "process", "command": ["tool", "--moved"], "cwd": "/srv"},
+        let entries = serde_json::json!({
+                "moved": {"type": "process", "command": ["tool", "--moved"], "cwd": "/srv", "variables": {"KEY": "written"}},
                 "resting": {"type": "process", "command": ["tool"], "cwd": "/srv", "disabled": true},
                 "filed": {"type": "process", "command": ["tool", "--filed"], "variables": {"KEY": "{file:~/.key}"}},
                 "defaulted": {"type": "process", "command": ["tool", "--defaulted"], "variables": {"KEY": "{env:A:-b}"}},
-                "identified": {"type": "web", "url": "https://id.example.com/mcp", "oauth": {"client": "{file:~/.id}"}},
                 "../escape": {"type": "process", "command": ["tool", "--escape"]},
                 "relative": {"type": "process", "command": ["../tool"]},
                 "typeless": {"command": ["tool", "--typeless"]},
                 "streamed": {"type": "sse", "url": "https://sse.example.com/mcp"},
                 "nested": {"type": "process", "command": [["tool"]]},
                 "shell": {"type": "process", "command": ["sh", "-c", "tool"]}
-            }}}"#,
+        });
+        let file = host.file(
+            ".agent/settings.json",
+            &serde_json::json!({"tools": {"servers": entries}}).to_string(),
         );
         let mut mcp = toml::Table::new();
         let servers = host.detect(&own_shape(&host, &[&file]), &mut mcp);
@@ -8948,10 +8823,6 @@ mod tests {
             ),
             (
                 "filed",
-                "writes {file:...}, and box fills in only {env:NAME}",
-            ),
-            (
-                "identified",
                 "writes {file:...}, and box fills in only {env:NAME}",
             ),
             ("moved", "sets cwd"),
@@ -8972,6 +8843,11 @@ mod tests {
                 "{name}: {reasons:?}"
             );
         }
+        assert_eq!(
+            copied(&servers),
+            serde_json::json!({ "tools.servers": entries }),
+            "a server that box does not declare stays in the agent's copy as the host has it"
+        );
     }
 
     #[test]

@@ -3857,7 +3857,6 @@ const MCP_ROW_KEYS: &[&str] = &[
     "command-prefix",
     "types",
     "fields",
-    "keep",
     "target",
     "target-key",
     "when",
@@ -4042,8 +4041,7 @@ pub(crate) fn mcp_row<'a>(row: &'a toml::Value, at: &str) -> Result<McpRow<'a>, 
     })
 }
 
-/// What a `[[mcp-servers]]` row says of how the harness writes a server: `types`, `fields`, and
-/// `keep`.
+/// What a `[[mcp-servers]]` row says of how the harness writes a server: `types` and `fields`.
 fn mcp_shape(row: &toml::Table, at: &str, jsonc: bool) -> Result<mcp::Shape, String> {
     let names = |key: &str| -> Result<BTreeMap<String, String>, String> {
         match row.get(key) {
@@ -4093,25 +4091,13 @@ fn mcp_shape(row: &toml::Table, at: &str, jsonc: bool) -> Result<mcp::Shape, Str
             ));
         }
     }
-    let keep = match row.get("keep") {
-        None => Vec::new(),
-        Some(keep) => text_lists(keep)
-            .filter(|keep| !keep.iter().flatten().any(|key| has_placeholder(key)))
-            .ok_or_else(|| {
-                format!(
-                    "`{at} keep` is a list of one or more key lists, such as [[\"timeout\"]], with no \
-                     placeholder"
-                )
-            })?,
-    };
-    if types.is_empty() && !(fields.is_empty() && keep.is_empty()) {
-        return Err(format!("`{at} fields` and `keep` need the row's `types`"));
+    if types.is_empty() && !fields.is_empty() {
+        return Err(format!("`{at} fields` needs the row's `types`"));
     }
     Ok(mcp::Shape {
         jsonc,
         types,
         fields,
-        keep,
     })
 }
 

@@ -1133,9 +1133,8 @@ Change these only when the host's MCP configuration format or saved destination 
 | `env-var-locations` | Map agent setting names to one of the roles below |
 | `env-var-syntax` | Variable syntax containing `NAME`, such as `${NAME}`, or a list of forms, such as `["${NAME}", "$NAME"]`; required by reference roles. A form with no closing text, such as `$NAME`, takes no `:-default`, and a server that writes `$$`, or `$` before the `command-prefix`, is skipped. It also enables references in URL query values. |
 | `command-prefix` | Text that starts a value the agent runs as a command, such as `!`; a server with one is skipped. Needs `env-var-syntax`. |
-| `types` | The agent's `type` values, each naming `stdio` or `http`, for an agent with its own server shape. The agent's copy then holds only settings box reads and those in `keep`, with `env` and header values only as references, and the run names each other setting left out of a declared server. An entry with another `type`, a `cwd`, or a variable form box does not fill in is skipped with the reason. |
+| `types` | The agent's `type` values, each naming `stdio` or `http`, for an agent with its own server shape. An entry with another `type`, a `cwd`, or a variable form box does not fill in is skipped with the reason. |
 | `fields` | Agent setting names that box reads under its own names, such as `{ environment = "env" }`; needs `types` |
-| `keep` | Key lists of settings box does not read and the agent's copy keeps, such as `[["timeout"]]`; needs `types`. List nothing that can hold a credential. |
 
 | Variable role | Setting contents |
 | --- | --- |
@@ -1166,8 +1165,7 @@ or partial wildcard overlap is insufficient. Other entries retain their environm
 without host variable expansion, so literal keys in those fields remain visible to the agent, and
 the skip line says so when a profile table with `type` replaces the entry. A saved import keeps the
 fields it was written with until the operator refreshes it.
-Remote entries retain plain headers and variable references, except in a row with `types`, whose copy
-keeps a header or an `env` value only as a reference. Import copies no other host settings
+Remote entries retain plain headers and variable references. Import copies no other host settings
 and grants no permissions.
 
 Local command collisions compare the executable's filename and arguments. Different installation
