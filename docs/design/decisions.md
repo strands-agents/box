@@ -1655,8 +1655,8 @@ Every entry is loopback: a Box listener, or one of
 [the agent's own ports](#the-agents-own-loopback-ports-are-held-for-it-on-every-address). Each is a
 port that the box's configuration names, not a destination the workload picks, so the lists cannot
 become a destination allowlist; an own port can still reach a program that takes `127.0.0.1` at it,
-as that entry's cost says. Box refuses an empty connect list, which would select loopback access without granting
-any, and a repeated entry.
+as that entry's cost says. Box refuses an empty connect list, which would select loopback access
+without granting any, and a repeated entry.
 
 **Rejected.** A count bound on the lists: it would refuse a composition the caller authorized, at a
 layer that cannot see what was asked for.
@@ -2408,11 +2408,12 @@ that the box carries cleartext to a permitted host, so anything on that path can
 
 Inside a box, `localhost` reaches the box's own servers: Box's listeners, and the agent's
 [own ports](#the-agents-own-loopback-ports-are-held-for-it-on-every-address), which on macOS are
-ports of the Mac's loopback that Box keeps for the agent's own server. The reserved name `host.box.internal` is
-the surrounding OS's loopback: the gateway decides the name, maps it to `127.0.0.1` with no DNS
-lookup, and decides that address before it dials. No starter policy permits it, and a secret on it
-at an ingress port or one of the agent's own ports is refused, because it would reach the agent.
-The `box` label avoids a real machine named `host.internal`.
+ports of the Mac's loopback that Box keeps for the agent's own server. The reserved name
+`host.box.internal` is the surrounding OS's loopback: the gateway decides the name, maps it to
+`127.0.0.1` with no DNS lookup, and decides that address before it dials. No starter policy permits
+it. A secret on it at an ingress port, or at one of the agent's own ports, is refused, because each
+can lead to the agent: an own port does on macOS. The `box` label avoids a real machine named
+`host.internal`.
 
 **Rejected.** Letting an operator clear `NO_PROXY`: it sends all loopback traffic to the host,
 which breaks the agent's own servers, and it cannot name one port.
