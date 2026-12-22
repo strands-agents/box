@@ -322,7 +322,7 @@ fn resolve_tools(
         home: inputs.home,
         box_home: inputs.box_home,
     };
-    let (mut tools, roots) = tool::prepare(
+    let (mut tools, mut roots) = tool::prepare(
         &mut table,
         &tool_packs,
         &tool_bases,
@@ -364,7 +364,8 @@ fn resolve_tools(
                     None => name.clone(),
                 };
                 tools.found.retain(|found| found.name != name);
-                tools.skipped.push((label, why));
+                roots.found.remove(&name);
+                tool::skip(&mut tools, &mut roots, &name, label, why, ".");
             }
             Err(unresolved) if unresolved.absent => {
                 return Err(Error::NotOnHost {

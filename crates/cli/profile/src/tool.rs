@@ -266,7 +266,14 @@ pub(crate) fn prepare(
 
 /// Leave the tool table `name` out of the run because of `why`, which `rest` ends for a value that
 /// names the tool's folder: the program to install, or why box skipped the interpreter.
-fn skip(tools: &mut Tools, roots: &mut Roots, name: &str, label: String, why: String, rest: &str) {
+pub(crate) fn skip(
+    tools: &mut Tools,
+    roots: &mut Roots,
+    name: &str,
+    label: String,
+    why: String,
+    rest: &str,
+) {
     roots
         .lacking
         .insert(name.to_string(), (label.clone(), format!("{why}{rest}")));
