@@ -16,7 +16,9 @@ use crate::audit::Decision as AuditDecision;
 use crate::audit::EgressDecision;
 use crate::boundary::{HeaderMap, InterceptedRequest, Target};
 use crate::client::http::{RequestBody, ResponseCompletion, ResponseProgress, Upstream};
-use crate::effect::{ClaimedEffectPermit, EffectAttempt, McpFrame, McpListReply, McpSource};
+use crate::effect::{
+    ClaimedEffectPermit, EffectAttempt, McpFrame, McpListReply, McpSource, RequestContent,
+};
 use crate::error::{ProxyError, Result};
 use crate::mcp::{
     McpTarget, McpTargetIdentity, canonicalize_mcp_frame, mcp_denial_response, normalize_path,
@@ -112,6 +114,19 @@ fn backend_host_header(dial: &BackendDial) -> String {
     }
 }
 
+/// Whether `headers` name a `Content-Encoding` other than `identity`, so the body's bytes are not
+/// its content.
+fn declares_content_coding(headers: &HeaderMap) -> bool {
+    headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("content-encoding"))
+        .flat_map(|(_, value)| value.split(','))
+        .any(|coding| {
+            let coding = coding.trim();
+            !coding.is_empty() && !coding.eq_ignore_ascii_case("identity")
+        })
+}
+
 /// Run the request and response legs, and return the response for the workload. `revalidate`
 /// re-checks the CONNECT binding after the credential edit; plain HTTP passes a no-op.
 #[allow(clippy::too_many_arguments)]
@@ -163,6 +178,8 @@ async fn run_l7_legs(
     // value instead, so an attempt or a durable record never carries credential material.
     let method = req.method.clone();
     let workload_path = req.target.path.clone();
+    // Whether the workload's body declares a content coding.
+    let encoded = declares_content_coding(&req.headers);
     let refuse = |reason: &str, refusal: WorkloadResponse| {
         let request = (method.as_str(), workload_path.as_str());
         deny(
@@ -399,6 +416,12 @@ async fn run_l7_legs(
         method: &method,
         path: &workload_path,
         body_bytes: body_bytes(forwarded_body.len()),
+        // The workload's own bytes, not the canonical MCP frame: no credential edit changes a body.
+        body: match (&streamed, encoded) {
+            (Some(_), _) => RequestContent::Unread,
+            (None, true) => RequestContent::Encoded,
+            (None, false) => RequestContent::Held(&req.body),
+        },
         intercepted,
         websocket,
         mcp: mcp_target.as_ref().map(|(server, target)| {

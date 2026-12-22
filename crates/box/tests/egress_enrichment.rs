@@ -1,0 +1,574 @@
+//! Enrichment through a real `strands-box run`: a helper program's answer reaches the authored
+//! policy before the gateway resolves the name.
+
+use std::path::{Path, PathBuf};
+use std::process::Output;
+
+#[path = "support/fixture.rs"]
+mod fixture;
+
+use fixture::Request;
+
+/// A box that refuses a labelled host, a host its helper did not answer about, and one domain by
+/// name.
+const THREAT_POLICY: &str = r#"
+permit(principal, action == Box::Action::"net:connect", resource);
+@id("block_malware")
+forbid(principal, action == Box::Action::"net:connect", resource)
+when { context.input.enrichment.threat.labels.contains("malware") };
+@id("require_answer")
+forbid(principal, action == Box::Action::"net:connect", resource)
+unless { context.input.enrichment.threat.answered };
+@id("no_exfil")
+forbid(principal, action == Box::Action::"net:connect", resource)
+when { context.input.host like "*.exfil.invalid" };
+"#;
+
+/// The helper's files: its blocklist, and the file it appends each question's host to.
+struct Helper {
+    _directory: tempfile::TempDir,
+    blocklist: PathBuf,
+    calls: PathBuf,
+}
+
+impl Helper {
+    /// A blocklist that labels `evil.invalid`.
+    fn new() -> Self {
+        let directory = tempfile::tempdir().expect("a helper directory");
+        let blocklist = directory.path().join("blocklist.txt");
+        std::fs::write(&blocklist, "evil.invalid malware\n").expect("the blocklist writes");
+        let calls = directory.path().join("calls.txt");
+        Self {
+            _directory: directory,
+            blocklist,
+            calls,
+        }
+    }
+
+    /// The `[enrichment.<name>]` table that runs this helper with `flags`, and `extra` keys.
+    fn table(&self, name: &str, flags: &[&str], extra: &str) -> String {
+        let mut command = vec![
+            env!("CARGO_BIN_EXE_box-enrichment-blocklist").to_string(),
+            self.blocklist.display().to_string(),
+            "--calls".to_string(),
+            self.calls.display().to_string(),
+        ];
+        command.extend(flags.iter().map(|flag| (*flag).to_string()));
+        format!(
+            "[enrichment.{name}]\nprotocol = \"box.enrichment.v1\"\ncommand = {command:?}\n\
+             subject = \"host\"\nlabels = [\"malware\"]\nmin-confidence = \"high\"\n{extra}"
+        )
+    }
+
+    /// Each host the helper was asked about, in order.
+    fn asked(&self) -> Vec<String> {
+        std::fs::read_to_string(&self.calls)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+fn seen(output: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+/// Run `box-egress-probe` to `host` in `box_`.
+fn probe(box_: &fixture::Configured, host: &str) -> String {
+    seen(&box_.run(&[
+        env!("CARGO_BIN_EXE_box-egress-probe"),
+        &format!("https://{host}/v1/upload"),
+        "HOME",
+    ]))
+}
+
+/// Each value of `strands.box.enrichment.<name>.<field>` on the run's decision records.
+fn attribute_values(root: &Path, name: &str, field: &str) -> Vec<serde_json::Value> {
+    values_of(root, &format!("strands.box.enrichment.{name}.{field}"))
+}
+
+/// Each rule the run's decision records name, so a test reads which rule refused a request from
+/// the record, since the gateway's refusal carries only its status.
+fn rules(root: &Path) -> Vec<String> {
+    values_of(root, "strands.box.policy.rule")
+        .into_iter()
+        .filter_map(|value| value["stringValue"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// Each value of the attribute `key` on the run's decision records.
+fn values_of(root: &Path, key: &str) -> Vec<serde_json::Value> {
+    let text = std::fs::read_to_string(root.join("private/telemetry/records.jsonl"))
+        .expect("the run drains its decision records");
+    text.lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .flat_map(|request| {
+            let logs = request["resourceLogs"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            logs.into_iter()
+                .flat_map(|resource| {
+                    resource["scopeLogs"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default()
+                })
+                .flat_map(|scope| scope["logRecords"].as_array().cloned().unwrap_or_default())
+                .flat_map(|record| record["attributes"].as_array().cloned().unwrap_or_default())
+        })
+        .filter(|attribute| attribute["key"] == key)
+        .map(|attribute| attribute["value"].clone())
+        .collect()
+}
+
+/// A workload that connects to a labelled `.invalid` name gets the policy's refusal at CONNECT,
+/// which the gateway answers before any DNS query; a clean name passes policy and fails only at
+/// resolution; and a name a rule refuses whatever the helper says is never sent to it.
+#[test]
+fn a_labelled_name_is_refused_by_policy_before_it_is_resolved() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let helper = Helper::new();
+    let box_ = Request::with_config(
+        "enrichment-refusal",
+        THREAT_POLICY,
+        &helper.table("threat", &[], ""),
+    )
+    .expect();
+
+    let labelled = probe(&box_, "evil.invalid");
+    assert!(
+        labelled.contains("status=403") && rules(&box_.root()).contains(&"block_malware".into()),
+        "the policy refuses the labelled name at CONNECT: {labelled}"
+    );
+    assert!(
+        labelled.contains(&format!(
+            "note[B0217]: [enrichment.threat] sends {} the DNS name of each host the workload \
+             connects to, before policy decides the connection; the helper runs outside every \
+             sandbox.",
+            env!("CARGO_BIN_EXE_box-enrichment-blocklist")
+        )),
+        "the run discloses what leaves the box: {labelled}"
+    );
+    assert!(
+        labelled.contains("note[B0217]: [enrichment.threat] helper: blocklist helper ready"),
+        "the helper's stderr reaches Box's stderr: {labelled}"
+    );
+
+    let clean = probe(&box_, "clean.invalid");
+    assert!(
+        clean.contains("status=") && !clean.contains("status=403"),
+        "a clean name passes policy and fails only at resolution: {clean}"
+    );
+
+    // An unasked entry reads unanswered, so `require_answer` refuses this name as well as
+    // `no_exfil`, and the record names one of the two forbids.
+    let skipped = probe(&box_, "c2vjcmv0.exfil.invalid");
+    let refusing = rules(&box_.root());
+    assert!(
+        skipped.contains("status=403")
+            && refusing
+                .last()
+                .is_some_and(|rule| ["no_exfil", "require_answer"].contains(&rule.as_str())),
+        "a forbid refuses the name: {refusing:?} {skipped}"
+    );
+    assert_eq!(
+        helper.asked(),
+        ["evil.invalid", "clean.invalid"],
+        "the name a rule refuses whatever the helper says is never sent"
+    );
+    assert!(
+        attribute_values(&box_.root(), "threat", "how").contains(&serde_json::json!({
+            "stringValue": "skipped"
+        })),
+        "the decision record says the question was skipped"
+    );
+}
+
+/// A helper that gives no answer within the entry's timeout leaves the entry unanswered, which the
+/// policy refuses, and the decision record says the question timed out.
+#[test]
+fn a_helper_that_does_not_answer_in_time_reads_unanswered() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let helper = Helper::new();
+    let box_ = Request::with_config(
+        "enrichment-timeout",
+        THREAT_POLICY,
+        &helper.table(
+            "threat",
+            &["--stall", "slow.invalid"],
+            "timeout = \"1ms\"\n",
+        ),
+    )
+    .expect();
+
+    let output = probe(&box_, "slow.invalid");
+    assert!(
+        output.contains("status=403") && rules(&box_.root()).contains(&"require_answer".into()),
+        "{output}"
+    );
+    assert_eq!(helper.asked(), ["slow.invalid"]);
+    assert_eq!(
+        attribute_values(&box_.root(), "threat", "how"),
+        [serde_json::json!({ "stringValue": "timeout" })]
+    );
+}
+
+/// A helper that never says it is ready is disclosed as not started, its entry reads unanswered,
+/// and the run goes on.
+#[test]
+fn a_helper_that_does_not_start_reads_unanswered() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let helper = Helper::new();
+    let box_ = Request::with_config(
+        "enrichment-not-ready",
+        THREAT_POLICY,
+        &helper.table("threat", &["--not-ready"], "start-timeout = \"50ms\"\n"),
+    )
+    .expect();
+
+    let output = probe(&box_, "clean.invalid");
+    assert!(
+        output.contains(
+            "note[B0217]: [enrichment.threat] helper did not start: it was not ready \
+             within 50ms"
+        ),
+        "{output}"
+    );
+    assert!(
+        output.contains("status=403") && rules(&box_.root()).contains(&"require_answer".into()),
+        "{output}"
+    );
+}
+
+/// A box that refuses a request whose body carries a secret, and a body its helper did not answer
+/// about, while letting every connection through.
+const BODY_POLICY: &str = r#"
+permit(principal, action == Box::Action::"net:connect", resource);
+permit(principal, action == Box::Action::"http:request", resource);
+@id("pii_out")
+forbid(principal, action == Box::Action::"http:request", resource)
+when { context.input.enrichment.pii.labels.contains("secret") };
+@id("require_pii")
+forbid(principal, action == Box::Action::"http:request", resource)
+unless { context.input.enrichment.pii.answered };
+"#;
+
+/// A body the stand-in labels `secret`.
+const SECRET: &str = "078-05-1120";
+
+/// A loopback upstream that accepts each connection and closes it, so an admitted request fails
+/// after policy, upstream.
+fn closing_upstream() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind upstream");
+    let port = listener.local_addr().expect("upstream addr").port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            drop(stream);
+        }
+    });
+    port
+}
+
+/// Each file under `root`, read whole, so a test can show a value appears in none of them.
+fn every_file(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut files = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => pending.push(path),
+                Ok(kind) if kind.is_file() => {
+                    if let Ok(bytes) = std::fs::read(&path) {
+                        files.push((path, bytes));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    files
+}
+
+/// A body entry asks its helper about each whole body within its limit before policy decides the
+/// request: a secret body is refused by the rule that reads the label, a body over the limit is
+/// never sent and reads unanswered, a clean one passes, and the body reaches no record Box keeps.
+#[test]
+fn a_body_answer_decides_its_request_and_stays_out_of_every_record() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let helper = Helper::new();
+    std::fs::write(&helper.blocklist, format!("{SECRET} secret\n")).expect("the blocklist writes");
+    let mut table = helper.table("pii", &[], "max-body-bytes = 256\n");
+    table = table
+        .replace("subject = \"host\"", "subject = \"body\"")
+        .replace("labels = [\"malware\"]", "labels = [\"secret\"]");
+    let box_ = Request::with_config("enrichment-body", BODY_POLICY, &table).expect();
+    let port = closing_upstream();
+    let url = format!("https://localhost:{port}/v1/upload");
+    let secret = serde_json::json!({ "ssn": SECRET });
+    let clean = serde_json::json!({ "note": "nothing to see" });
+    let large = serde_json::json!({ "pad": "x".repeat(512) });
+    let requests = serde_json::json!([
+        { "url": url, "body": secret },
+        { "url": url, "body": large },
+        { "url": url, "body": clean },
+    ]);
+    let output = box_.run(&[
+        env!("CARGO_BIN_EXE_box-egress-probe"),
+        "trace-requests",
+        &requests.to_string(),
+    ]);
+    let seen = seen(&output);
+    assert!(
+        seen.contains(&format!(
+            "note[B0217]: [enrichment.pii] sends {} the body of each HTTP request the workload \
+             sends, of at most 256 bytes, with its host, method, and path, before policy decides \
+             the request; the helper runs outside every sandbox.",
+            env!("CARGO_BIN_EXE_box-enrichment-blocklist")
+        )),
+        "the run discloses what leaves the box: {seen}"
+    );
+    let statuses: Vec<_> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .map(|reply| reply["status"].as_u64().unwrap_or_default())
+        .collect();
+    let probe_error = seen.lines().find(|line| line.starts_with("probe-error"));
+    assert_eq!(statuses.first(), Some(&403), "{seen}");
+    let refused = rules(&box_.root());
+    assert!(refused.contains(&"pii_out".into()), "{refused:?}");
+    assert_eq!(statuses.get(1), Some(&403), "{seen}");
+    assert!(refused.contains(&"require_pii".into()), "{refused:?}");
+    assert!(
+        statuses.get(2).is_some_and(|status| *status != 403)
+            || probe_error.is_some_and(|line| !line.contains("403")),
+        "a clean body passes policy: {seen}"
+    );
+    assert_eq!(
+        helper.asked(),
+        [
+            format!("body localhost {}", secret.to_string().len()),
+            format!("body localhost {}", clean.to_string().len()),
+        ],
+        "each body within the limit is asked about whole, and the large one is not sent"
+    );
+    let how = attribute_values(&box_.root(), "pii", "how");
+    for expected in ["asked", "large"] {
+        assert!(
+            how.contains(&serde_json::json!({ "stringValue": expected })),
+            "{expected}: {how:?}"
+        );
+    }
+    // The body as the workload sent it, as Box sends it to the helper, and as a derived rendering
+    // of its bytes would print the number.
+    let forms = [
+        SECRET.to_string(),
+        base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            secret.to_string(),
+        ),
+        SECRET
+            .bytes()
+            .map(|byte| byte.to_string())
+            .collect::<Vec<_>>()
+            .join(", "),
+    ];
+    for (path, bytes) in every_file(&box_.root()) {
+        for form in &forms {
+            assert!(
+                !bytes
+                    .windows(form.len())
+                    .any(|window| window == form.as_bytes()),
+                "the body reaches no file Box keeps, as {form}: {}",
+                path.display()
+            );
+        }
+    }
+}
+
+/// A table no rule reads starts no helper and gets no name: its entry reads unanswered on the
+/// decision even for a host its blocklist labels, and stderr says it is unused.
+#[test]
+fn a_table_no_rule_reads_is_never_asked() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let read = Helper::new();
+    let unread = Helper::new();
+    let tables = format!(
+        "{}{}",
+        read.table("threat", &[], ""),
+        unread.table("unused", &[], "")
+    );
+    let box_ = Request::with_config("enrichment-unused", THREAT_POLICY, &tables).expect();
+
+    let output = probe(&box_, "evil.invalid");
+    assert!(
+        output.contains(
+            "note[B0217]: [enrichment.unused] is unused: no rule reads it, so Box starts no \
+             helper for it and sends it nothing."
+        ),
+        "{output}"
+    );
+    assert!(
+        unread.asked().is_empty(),
+        "the unread helper is never asked"
+    );
+    assert!(
+        !output.contains("helper ready for unused"),
+        "the unread helper never starts: {output}"
+    );
+    for (name, answered, why) in [
+        (
+            "threat",
+            true,
+            "the read table answers about the labelled host",
+        ),
+        ("unused", false, "the unread table is never asked about it"),
+    ] {
+        let values = attribute_values(&box_.root(), name, "answered");
+        assert!(
+            !values.is_empty()
+                && values
+                    .iter()
+                    .all(|value| *value == serde_json::json!({ "boolValue": answered })),
+            "{why}: {values:?}\n{output}"
+        );
+    }
+}
+
+/// A run whose agent may write the helper's program is refused before the box stores its record,
+/// because the workload could choose what the next run starts outside every sandbox.
+#[test]
+fn a_grant_that_can_change_the_helper_is_refused() {
+    let helper = Helper::new();
+    let writable = tempfile::tempdir().expect("a writable directory");
+    // A grant names the path the kernel checks, which on macOS is not the temporary path itself.
+    let granted = writable
+        .path()
+        .canonicalize()
+        .expect("the directory resolves");
+    let started = tempfile::tempdir().expect("a directory for the start marker");
+    let marker = started.path().join("started");
+    let program = granted.join("helper");
+    // The helper notes that it started, outside the agent's grants, before it runs the blocklist.
+    std::fs::write(
+        &program,
+        format!(
+            "#!/bin/sh\ntouch '{}'\nexec '{}' \"$@\"\n",
+            marker.display(),
+            env!("CARGO_BIN_EXE_box-enrichment-blocklist")
+        ),
+    )
+    .expect("the helper writes");
+    std::fs::set_permissions(
+        &program,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .expect("the helper is executable");
+    let table = helper.table("threat", &[], "").replace(
+        env!("CARGO_BIN_EXE_box-enrichment-blocklist"),
+        &program.display().to_string(),
+    );
+    let (configured, output) = Request::with_config("enrichment-writable", THREAT_POLICY, &table)
+        .agent_read(&[granted.as_path()])
+        .agent_write(&[granted.as_path()])
+        .attempt();
+    let text = seen(&output);
+    assert!(!output.status.success(), "{text}");
+    assert!(
+        text.contains(&format!(
+            "this write grant can change [enrichment.threat] command {} or its path. Keep the \
+             program of each enrichment helper outside every process's write grants",
+            program
+                .canonicalize()
+                .expect("the program resolves")
+                .display()
+        )) && helper.asked().is_empty(),
+        "the refusal names the helper's table and program, and no helper started: {text}"
+    );
+    assert!(!marker.exists(), "the helper never started: {text}");
+    assert!(
+        stored_records(&configured.root()).is_empty(),
+        "the box stored no record before it refused: {text}"
+    );
+}
+
+/// Each box record under `root`, at any depth.
+fn stored_records(root: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .flat_map(|entry| {
+            let path = entry.path();
+            if path.is_dir() {
+                stored_records(&path)
+            } else if path.file_name().is_some_and(|name| name == "box.toml") {
+                vec![path]
+            } else {
+                Vec::new()
+            }
+        })
+        .collect()
+}
+
+/// `box policy generate-schema` writes each declared entry on the `net:connect` input, so the
+/// written schema strict-validates a rule that reads it.
+#[test]
+fn the_generated_schema_declares_each_enrichment_entry() {
+    let home = tempfile::tempdir().expect("an operator home");
+    let workspace = home.path().join("workspace");
+    std::fs::create_dir_all(&workspace).expect("the workspace is created");
+    let helper = Helper::new();
+    let config = workspace.join("box.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "name = \"enrichment-schema\"\nbox_dir = \"/nonexistent/enrichment-schema\"\n{}",
+            helper.table("threat", &[], "")
+        ),
+    )
+    .expect("the config writes");
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_strands-box"))
+        .args(["policy", "generate-schema", "--config"])
+        .arg(&config)
+        .args(["--output-dir", "schemas"])
+        .env("HOME", home.path())
+        .current_dir(&workspace)
+        .output()
+        .expect("the schema command runs");
+    assert!(output.status.success(), "{}", seen(&output));
+
+    let actions = std::fs::read_to_string(workspace.join("schemas/actions.cedarschema"))
+        .expect("the action schema is written");
+    let (schema, _) =
+        cedar_policy::Schema::from_cedarschema_str(&actions).expect("the action schema parses");
+    let rules: cedar_policy::PolicySet = THREAT_POLICY.parse().expect("the rules parse");
+    let validated =
+        cedar_policy::Validator::new(schema).validate(&rules, cedar_policy::ValidationMode::Strict);
+    assert!(
+        validated.validation_passed(),
+        "{:?}\n{actions}",
+        validated.validation_errors().collect::<Vec<_>>()
+    );
+}

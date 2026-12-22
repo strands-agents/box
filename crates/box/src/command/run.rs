@@ -8,6 +8,7 @@ use std::sync::Arc;
 use policy::{Policy, PolicyEngine, ToolGrammars};
 
 use crate::error::{BoxError, ConfigError, DaemonError};
+use crate::record::config::enrichment::Subject;
 use crate::record::config::process::ProcessSpec;
 use crate::record::config::{
     AuthoritySource, ConfigureRequest, Record, RunContract, trailing_arguments,
@@ -30,6 +31,8 @@ struct PolicyInputs {
     operator: policy::Operator,
     sources: Vec<Policy>,
     grammars: ToolGrammars,
+    /// The enrichment entries the record declares.
+    enrichment: policy::EnrichmentNames,
     enforcement: crate::record::config::Enforcement,
 }
 
@@ -41,6 +44,7 @@ impl PolicyInputs {
             &self.operator,
             self.sources,
             self.grammars,
+            &self.enrichment,
             self.enforcement,
         )
     }
@@ -355,6 +359,47 @@ fn write_log_only_disclosure(
     Ok(())
 }
 
+/// Disclose each declared enrichment entry: which helper Box sends the DNS name of each host or
+/// the body of each request to, or that it sends none because no rule reads the entry.
+fn write_enrichment_disclosures(
+    record: &Record,
+    read: &std::collections::BTreeSet<String>,
+    mut output: impl std::io::Write,
+) -> std::io::Result<()> {
+    for (name, entry) in &record.enrichment {
+        if read.contains(name) {
+            let program = entry.command.first().map_or("", String::as_str);
+            match entry.subject {
+                Subject::Host => ::diagnostics::diag!(
+                    into output,
+                    B0217,
+                    "[enrichment.{name}] sends {} the DNS name of each host the workload \
+                     connects to, before policy decides the connection; the helper runs outside \
+                     every sandbox.",
+                    program.escape_debug()
+                )?,
+                Subject::Body => ::diagnostics::diag!(
+                    into output,
+                    B0217,
+                    "[enrichment.{name}] sends {} the body of each HTTP request the workload \
+                     sends, of at most {} bytes, with its host, method, and path, before policy \
+                     decides the request; the helper runs outside every sandbox.",
+                    program.escape_debug(),
+                    entry.body_limit()
+                )?,
+            }
+        } else {
+            ::diagnostics::diag!(
+                into output,
+                B0217,
+                "[enrichment.{name}] is unused: no rule reads it, so Box starts no helper for it \
+                 and sends it nothing."
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Disclose each telemetry target that receives MCP tool-call values in clear text.
 fn write_tool_call_disclosures(
     record: &Record,
@@ -616,6 +661,21 @@ async fn hosted(
         .map_err(|source| ConfigError::Disclosure { source })?;
     write_log_only_disclosure(enforcement, ::diagnostics::stderr().lock())
         .map_err(|source| ConfigError::Disclosure { source })?;
+    write_enrichment_disclosures(
+        &locked.record,
+        policy.read_enrichment(),
+        ::diagnostics::stderr().lock(),
+    )
+    .map_err(|source| ConfigError::Disclosure { source })?;
+    // Each helper a rule reads starts before the workload, off the runtime's worker, as a secret
+    // source runs.
+    let enricher = {
+        let declared = locked.record.enrichment.clone();
+        let read = policy.read_enrichment().clone();
+        let commands = Arc::clone(&commands);
+        off_the_worker(move || crate::run::enrichment::Enricher::open(&declared, &read, &commands))
+            .await?
+    };
     ::diagnostics::diag!(B0302, "starting workload");
     let control = Arc::clone(&collector);
     let hosted = HostedBox::open(
@@ -623,6 +683,7 @@ async fn hosted(
         &locked.record,
         policy,
         commands,
+        Arc::new(enricher),
         collector,
         policy_decisions,
         secrets,
@@ -832,8 +893,11 @@ fn prepare_contract(
     // tools that this run leaves out are chosen first, once, so the check judges each table that
     // this run starts and no other. The `left out` lines and a refusal of that choice come after
     // the record is stored.
+    // Each enrichment helper's program is checked the same way, and with the same tables.
     let (SettledTools { record, left_out }, secrets) = settle_tools(&request.record, |record| {
-        SecretSources::check(record, &request.sources, ::diagnostics::stderr())
+        let secrets = SecretSources::check(record, &request.sources, ::diagnostics::stderr())?;
+        crate::run::enrichment::check_helpers(record, &request.sources)?;
+        Ok(secrets)
     })?;
     // Before the record is stored, so no refusal sits between the record and the history of a
     // first run.
@@ -844,6 +908,7 @@ fn prepare_contract(
         operator,
         sources,
         grammars: request.grammars.clone(),
+        enrichment: request.record.enrichment_names()?,
         enforcement: record.enforcement,
     };
     // `hosted` records the outcome of the opening once the collector is open.
@@ -972,6 +1037,7 @@ mod tests {
             mcp: Vec::new(),
             contained_mcp: BTreeMap::new(),
             telemetry: BTreeMap::new(),
+            enrichment: std::collections::BTreeMap::new(),
             secret_source: Default::default(),
         }
     }
@@ -1165,6 +1231,66 @@ mod tests {
         ] {
             assert!(text.contains(named), "{named}: {text}");
         }
+    }
+
+    /// Each declared entry is disclosed: a read one names its kind and never its endpoint, and an
+    /// unread one says it is unused and Box sends it nothing.
+    #[test]
+    fn each_enrichment_entry_is_disclosed() {
+        let mut record = record_with(None, BTreeMap::new());
+        let entry: crate::record::config::enrichment::EnrichmentEntry = toml::from_str(
+            crate::record::config::enrichment::tests::TABLE
+                .split_once('\n')
+                .map_or("", |(_, rest)| rest),
+        )
+        .expect("the entry parses");
+        let mut entry = entry;
+        entry.command.push("--list=/secret/blocklist".to_string());
+        let body = crate::record::config::enrichment::EnrichmentEntry {
+            subject: Subject::Body,
+            ..entry.clone()
+        };
+        record.enrichment = BTreeMap::from([
+            ("threat".to_string(), entry.clone()),
+            ("unused".to_string(), entry),
+            ("pii".to_string(), body),
+        ]);
+        let mut output = Vec::new();
+        write_enrichment_disclosures(
+            &record,
+            &std::collections::BTreeSet::from(["threat".to_string(), "pii".to_string()]),
+            &mut output,
+        )
+        .expect("writes");
+        let text = String::from_utf8(output).expect("UTF-8");
+
+        assert!(
+            text.contains(
+                "note[B0217]: [enrichment.threat] sends /bin/cat the DNS name of each host the \
+                 workload connects to, before policy decides the connection; the helper runs \
+                 outside every sandbox."
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "note[B0217]: [enrichment.unused] is unused: no rule reads it, so Box starts no \
+                 helper for it and sends it nothing."
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "note[B0217]: [enrichment.pii] sends /bin/cat the body of each HTTP request the \
+                 workload sends, of at most 65536 bytes, with its host, method, and path, before \
+                 policy decides the request; the helper runs outside every sandbox."
+            ),
+            "{text}"
+        );
+        assert!(
+            !text.contains("/secret/blocklist"),
+            "a helper's arguments are not printed: {text}"
+        );
     }
 
     /// Only a target that names `mcp_tool_calls` is disclosed, because only it receives the values.

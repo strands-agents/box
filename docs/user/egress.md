@@ -558,6 +558,128 @@ program must present the credentials through an `Authenticator`. The JVM also ne
 a tunnel by default (measured with JDK 8 to 25). A Java library that reads the proxy variables
 itself was not measured.
 
+<a id="ask-an-enrichment-helper-about-each-host"></a>
+## Ask an enrichment helper about each host
+
+To refuse a host by what a classifier says about it, declare a host program that asks the
+classifier as an [`[enrichment.<name>]`](config.md#enrichmentname) helper, and write rules on its
+answer. Before the gateway looks up the host's address, Box asks the helper about the host's DNS
+name, when the answer can change the decision. The answer reaches that host's `net:connect` as
+`context.input.enrichment.<name>`, with `answered` and the `labels` the helper gave, and policy
+decides. [Rules on an enrichment answer](policy.md#rules-on-an-enrichment-answer) shows the rules.
+
+What Box asks, and when:
+
+- **Box asks about the name in lowercase, with one trailing dot removed.** `Evil.Example.` and
+  `evil.example` are one name.
+- **Box asks only a helper that a rule reads**, in a condition or in a `when temporal` clause. Box
+  starts no helper for a table that no rule reads, and its entry reads `answered: false`. The startup
+  line for each table says which it is.
+- **Box asks only when the answer can change the decision.** It first decides the connection on
+  the rules that read no entry and have no `when temporal` clause. A `forbid` with no such clause
+  that reads an entry takes part through each `||` branch of its `when` that reads none, so
+  `when { context.input.host like "*.exfil.example" || context.input.enrichment.threat.labels.contains("malware") }`
+  refuses `secret.exfil.example` with no question. When one of these forbids the connection, or
+  none of them permits it and no other rule permits `net:connect`, the policy refuses the host
+  whatever a helper answers. Box then asks no helper, and every entry reads `answered: false`, so a
+  name the policy refuses anyway never leaves the box. A `forbid` with a `when temporal` clause
+  takes no part, so Box asks about a name that only such a rule refuses. When Box cannot make this
+  check, a `B0217` line says so, and Box asks about every name. Box also asks nothing when no rule
+  with a `when temporal` clause reads an entry and the rules decide the connection alike for every
+  answer the entries can give: every set of labels from `labels`, answered or not. With more than
+  512 such answer sets, Box makes only the first check. One table with eight labels gives 257.
+- **A rule that reads an answer from history makes Box ask about every name.** When a `when
+  temporal` clause reads an entry, an answer that Box skipped could change a later decision, so Box
+  skips no question while that rule is installed. A reload cannot add or remove such a rule;
+  restart the box to apply it.
+- **Box asks only on the decision before DNS.** The gateway decides `net:connect` on the host, then
+  again on each address it resolved. The decisions on the addresses read the answer that the first
+  decision got and ask nothing.
+- **The first connection to a name waits for the answer**, for at most the table's `timeout`. When
+  the helper doesn't answer in time, answers an error, or is not running, the entry reads
+  `answered: false` with no labels. Box enforces the `timeout` itself, so a helper that hangs holds
+  no connection longer. A helper that is down or starting again is not waited for, and while 64
+  questions to one helper are still waiting, Box asks it nothing more and the entry reads
+  `answered: false`. Box asks the tables a rule reads one after another, so with two such tables a
+  first connection waits for at most the sum of their `timeout` values.
+- **Box keeps an answer, never its absence.** It keeps an answer for the time the helper states, and
+  at most `max-age`, so a later connection to the name in that time asks nothing. It keeps no
+  missing answer, so the next connection to that name asks again.
+- **Two connections at the same moment to a name that Box holds no answer for can each ask the
+  helper.**
+- **Only a label in `labels`, at `min-confidence` or above, reaches policy.** Box drops the rest.
+
+Each `net:connect` decision record states what each table answered and how Box got the answer,
+including `skipped` for a refusal for which Box asked no helper, as above. [A
+decision](telemetry.md#a-decision) lists the keys.
+
+<a id="a-connection-to-an-ip-address"></a>
+### A connection to an IP address
+
+Box asks no helper about an IP address, because an address is not a DNS name. A connection to
+`203.0.113.7` or `[2001:db8::1]` reads `answered: false` on every entry, so a rule that refuses an
+unanswered host also refuses every direct connection to an address. To let one address through,
+put its exemption inside that `forbid`. A separate `permit` doesn't help, because a `forbid` beats
+every `permit`:
+
+```text
+@id("require_answer")
+forbid (principal, action == Box::Action::"net:connect", resource)
+unless { context.input.enrichment.threat.answered || context.input.host == "203.0.113.7" };
+```
+
+## Ask an enrichment helper about each request body
+
+To refuse a request by what a classifier says about its body, such as a body that carries a
+government ID, declare an [`[enrichment.<name>]`](config.md#enrichmentname) table with
+`subject = "body"`, and write rules on its answer on `http:request`. Before policy decides an HTTP
+request the workload sends, Box asks the helper about the request's whole body, with its host,
+method, and path, when the answer can change the decision. The answer reaches that request's
+`http:request` as `context.input.enrichment.<name>`, and policy decides:
+
+```text
+@id("pii_out")
+forbid (principal, action == Box::Action::"http:request", resource)
+when { context.input.host != "model.example" && context.input.enrichment.pii.labels.containsAny(["secret", "government_id"]) };
+
+@id("pii_unanswered")
+forbid (principal, action == Box::Action::"http:request", resource)
+unless { context.input.host == "model.example" || context.input.enrichment.pii.answered };
+```
+
+`pii_out` alone lets through a body the helper gave no answer about, so a workload could pass it with
+a body over the limit or a `Content-Encoding`; `pii_unanswered` refuses those too.
+
+A body table classifies the bytes the workload chooses to send. It catches what a careless or
+misled agent sends, and it is no boundary against a workload that hides its data: one can encode
+or encrypt a body itself, put the data in the query string or a header, which the helper is not
+sent, or send it in WebSocket frames. To bound where data can go, permit only the destinations the
+agent needs, on `net:connect` and `http:request`, and forbid `websocket:connect` unless the agent
+needs it.
+
+A body table follows the rules of [a host table](#ask-an-enrichment-helper-about-each-host), with
+these differences:
+
+- **Box sends a body only whole.** A body over the table's `max-body-bytes` (64 KiB unless it names
+  one) reads `answered: false`, and so does a body over the gateway's 16 MiB read limit. Box never
+  asks about part of a body. Box reads a chunked body to its end before it asks.
+- **Box sends no encoded body.** A body whose request names a `Content-Encoding` other than
+  `identity` reads `answered: false`, because its bytes are not its content.
+- **Box keeps no answer about a body.** It asks about each body anew, whatever `ttl_seconds` the
+  helper gives.
+- **The rules decide first.** With the rules above, a request to `model.example` is never asked
+  about, because neither rule can refuse it whatever the helper answers. When a `when temporal`
+  clause reads a body entry, Box asks about every body.
+- **A body entry rides `http:request` alone.** A `websocket:connect` handshake and the frames of a
+  WebSocket carry no body entry. A message to a remote MCP server is an `http:request`, so its
+  body is asked about like any other, before the MCP checks.
+- **The body stays out of Box's records.** Box sends the body to the helper and keeps it nowhere: no
+  decision record, log, or history holds it. The helper runs outside every sandbox, as the operator,
+  and sees each body it is sent.
+
+Each `http:request` decision record states what each table answered and how, as for a host, with
+`large` for a body over a limit and `encoded` for a body with a content coding.
+
 ## Errors and exit codes
 
 `box run` exits with an error before the agent starts when a route breaks a rule on this page.

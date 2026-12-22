@@ -173,7 +173,7 @@ box profile create [<name>] [--with <packs>] [--option <name>=<value>]... [--pol
 | Flag | What it does |
 | --- | --- |
 | `<name>` | The profile name: 1 to 64 letters, digits, `.`, `_`, and `-`, not starting with `.` or `-`, not ending in `.toml`, and not `base` or `box`. When it's a starter's name, such as `claude`, that starter asks what the profile needs. Leave it out at a terminal to pick an agent. |
-| `--with <packs>` | The starter and packs to use, separated by commas, such as `claude,bedrock`. A short name such as `claude` means your own starter or pack of that name when you have one, else the one that comes with `box`. Write `@box/claude` for the one that comes with `box`. |
+| `--with <packs>` | The starter and packs to use, separated by commas, such as `claude,bedrock`. A short name such as `claude` means your own starter or pack of that name when you have one, else the one that comes with `box`. Write `@box/claude` for the one that comes with `box`. A name that is no pack but a [plugin](plugins.md) goes in the profile's `plugins`, such as `--with claude,bedrock,blocklist`. |
 | `--option <name>=<value>` | Answer a question ahead of time, such as `--option bedrock.region=us-east-1`. Repeat it for more. |
 | `--policy <policy>` | The policy the agent starts with, such as `open` or `scoped` ([Pick the agent's policy](starters.md#pick-the-agents-policy)). |
 | `--tools <list>` | The toolchains the agent can use, such as `git,cargo`. Without it, a profile gets `cargo`, `git`, `node`, `npm`, `pnpm`, and `yarn`, and a run skips any your machine doesn't have. |
@@ -244,7 +244,9 @@ Options
 A line that starts with `!` is a note: the run goes on without what it names, and the note says
 why. Each option shows its source: `your profile`, `default`, `env:<NAME>` for a variable in your
 shell, or `search` for a program `box` found. A profile that lists a
-[plugin](plugins.md) also gets a `plugins` line. Each secret source, from a plugin or the profile, gets a `source` line: its scheme, such as `op://`, the program that runs on your machine, outside the box, and the plugin that declares it, or `your profile`. A `copy` line is a file of yours that comes into the
+[plugin](plugins.md) also gets a `plugins` line, and each enrichment plugin gets a `helper` line:
+the `enrichment.<entry>` it answers, the program Box asks on your machine, outside the box, and
+the plugin that declares it. Each secret source, from a plugin or the profile, gets a `source` line: its scheme, such as `op://`, the program that runs on your machine, outside the box, and the plugin that declares it, or `your profile`. A `copy` line is a file of yours that comes into the
 profile's storage, and [Copy status](packs-reference.md#copy-status) explains each status.
 
 ### JSON output
@@ -269,6 +271,7 @@ The document holds what the text report prints, and `--full` adds `box_toml` and
 | `packs` | `name` and `version` of each pack on the `packs` line, in the same order. |
 | `plugins` | `name` and `version` of each plugin on the `plugins` line, in the same order. |
 | `sources` | `scheme` (such as `op`), `program`, and `plugin` of each `source` line. `plugin` is `null` for a source that your profile declares. |
+| `helpers` | `entry` (such as `threat`), `program`, and `plugin` of each `helper` line: the enrichment entry, the helper Box asks about each host, and the plugin that declares it. |
 | `policies` | Each file on the `policies` line. |
 | `storage` | The `storage` folder. |
 | `project` | `access` from `[project]`: `none`, `read`, or `write`. It's `null` when the profile has no `[project]`. |

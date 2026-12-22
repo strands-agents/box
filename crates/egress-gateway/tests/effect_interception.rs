@@ -16,7 +16,7 @@ use credentials::{
 use egress_gateway::{
     AuditDecision, CapabilitySet, CredentialCapability, EffectAttempt, EffectInterceptor,
     EffectOutcome, EffectPermit, EgressDecision, Emitter, McpFrame, MitmConfig, MitmInterceptor,
-    PROXY_ORIGIN_HEADER, StubEmitter,
+    PROXY_ORIGIN_HEADER, RequestContent, StubEmitter,
 };
 
 use harness::{TlsUpstream, WorkloadClient};
@@ -47,6 +47,7 @@ enum AttemptSnapshot {
         method: String,
         path: String,
         body_bytes: usize,
+        body: BodySeen,
     },
     ResponseRelease {
         host: String,
@@ -55,6 +56,14 @@ enum AttemptSnapshot {
         path: String,
         status: u16,
     },
+}
+
+/// What an `http:request` attempt lent of its body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BodySeen {
+    Held(Vec<u8>),
+    Encoded,
+    Unread,
 }
 
 impl AttemptSnapshot {
@@ -81,6 +90,7 @@ impl AttemptSnapshot {
                 method,
                 path,
                 body_bytes,
+                body,
                 intercepted: _,
                 websocket: _,
                 mcp: _,
@@ -91,6 +101,12 @@ impl AttemptSnapshot {
                 method: (*method).to_string(),
                 path: (*path).to_string(),
                 body_bytes: *body_bytes,
+                body: match body {
+                    RequestContent::Held(bytes) => BodySeen::Held(bytes.to_vec()),
+                    RequestContent::Encoded => BodySeen::Encoded,
+                    RequestContent::Unread => BodySeen::Unread,
+                    _ => panic!("unexpected future body content"),
+                },
             },
             EffectAttempt::ResponseRelease {
                 host,
@@ -777,6 +793,186 @@ fn an_upload_over_the_read_limit_streams_to_a_destination_without_a_credential()
         &events[3],
         Event::Attempt(AttemptSnapshot::HttpRequest { body_bytes, .. }) if *body_bytes == len
     ));
+}
+
+/// The `http:request` attempt lends the body the workload sent when the gateway holds it whole,
+/// and says only that it is encoded, or unread, when its bytes are not its content or stream past
+/// the read limit.
+#[test]
+fn a_request_attempt_lends_the_body_the_workload_sent() {
+    let host = "lend.test";
+    let upstream = TlsUpstream::start(host);
+    let shared = Arc::new(Mutex::new(Vec::new()));
+    let config = MitmConfig {
+        response_limits: egress_gateway::ResponseLimits { max_body_bytes: 32 },
+        ..config_for(host, &upstream)
+    };
+    let handle = MitmInterceptor::start(
+        config,
+        no_injection(),
+        Arc::new(RecordingInterceptor::allowing(shared.clone())),
+    )
+    .unwrap();
+    let sent = |headers: &[(&str, &str)], body: &[u8]| {
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, upstream.port());
+        client.send_request("POST", "/items", headers, body);
+        let response = client.read_response();
+        assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+    };
+    sent(&[], br#"{"name":"Jane"}"#);
+    sent(&[("Content-Encoding", "gzip")], b"\x1f\x8b compressed");
+    sent(&[("Content-Encoding", "identity")], b"plain");
+    sent(&[], &[b'a'; 33]);
+
+    // Each request finished before the next was sent, so its attempt is already recorded.
+    let bodies: Vec<BodySeen> = shared
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|event| match event {
+            Event::Attempt(AttemptSnapshot::HttpRequest { body, .. }) => Some(body.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        bodies,
+        vec![
+            BodySeen::Held(br#"{"name":"Jane"}"#.to_vec()),
+            BodySeen::Encoded,
+            BodySeen::Held(b"plain".to_vec()),
+            BodySeen::Unread,
+        ]
+    );
+}
+
+/// A credential placeholder the workload puts in its body reaches the lent body unchanged: the
+/// credential capability edits only headers, the path, and the query, so a body helper reads the
+/// workload's own bytes and never the real secret, even on a route that attaches one.
+#[test]
+fn a_lent_body_keeps_a_credential_placeholder_and_never_holds_the_secret() {
+    const SECRET: &str = "sk_live_never_in_a_lent_body";
+    let host = "lendcred.test";
+    let upstream = TlsUpstream::start(host);
+    let (controls, authorization) = credential_route(host, upstream.port(), SECRET);
+    let phantom = authorization.trim_start_matches("Bearer ").to_string();
+    let shared = Arc::new(Mutex::new(Vec::new()));
+    let handle = MitmInterceptor::start(
+        config_for(host, &upstream),
+        controls,
+        Arc::new(RecordingInterceptor::allowing(shared.clone())),
+    )
+    .unwrap();
+    let body = format!(r#"{{"token":"{phantom}"}}"#);
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, upstream.port());
+    client.send_request(
+        "POST",
+        "/items",
+        &[("Authorization", authorization.as_str())],
+        body.as_bytes(),
+    );
+    assert_eq!(client.read_status(), 200);
+    let seen = upstream.last_request().raw.clone();
+    assert!(
+        seen.contains(SECRET),
+        "the route attaches the real secret: {seen}"
+    );
+
+    let lent: Vec<BodySeen> = shared
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|event| match event {
+            Event::Attempt(AttemptSnapshot::HttpRequest { body, .. }) => Some(body.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(lent, vec![BodySeen::Held(body.clone().into_bytes())]);
+    let BodySeen::Held(bytes) = &lent[0] else {
+        unreachable!()
+    };
+    assert!(
+        !bytes
+            .windows(SECRET.len())
+            .any(|window| window == SECRET.as_bytes()),
+        "the lent body never holds the secret"
+    );
+}
+
+/// A body question reads the request's path and body from its `http:request` attempt, so both
+/// stay the workload's own when a credential is spliced into the path or the query: the real
+/// secret reaches the upstream and never the path or body a body helper is asked about.
+#[test]
+fn a_lent_path_and_body_hold_no_path_or_query_secret() {
+    const SECRET: &str = "sk_live_never_in_a_lent_path";
+    let cases = [
+        (
+            "lendpath.test",
+            InjectMode::url_path("/v1/{}/models").expect("a valid url-path placement"),
+        ),
+        (
+            "lendquery.test",
+            InjectMode::query_param("key").expect("a valid query placement"),
+        ),
+    ];
+    for (host, mode) in cases {
+        let upstream = TlsUpstream::start(host);
+        let port = upstream.port();
+        let opened = Vault::open(VaultConfig::new(Backend::local(), "tenant").route(
+            RouteSpec::opaque(destination(host, port), env_locator(SECRET), mode),
+        ))
+        .unwrap();
+        let phantom = opened.phantoms()[0].token().to_string();
+        let controls = CapabilitySet::new(vec![CredentialCapability::new(
+            destination(host, port),
+            Arc::new(opened.into_vault()),
+        )]);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let handle = MitmInterceptor::start(
+            config_for(host, &upstream),
+            controls,
+            Arc::new(RecordingInterceptor::allowing(events.clone())),
+        )
+        .unwrap();
+        let (target, path) = if host == "lendpath.test" {
+            let path = format!("/v1/{phantom}/models");
+            (path.clone(), path)
+        } else {
+            (
+                format!("/v1/models?key={phantom}"),
+                "/v1/models".to_string(),
+            )
+        };
+        let body = format!(r#"{{"note":"{phantom}"}}"#);
+        let mut client = WorkloadClient::connect(proxy_port(&handle), host, port);
+        client.send_request("POST", &target, &[], body.as_bytes());
+        assert_eq!(client.read_status(), 200, "{host}");
+        let seen = upstream.last_request().raw.clone();
+        assert!(
+            seen.contains(SECRET),
+            "{host}: the route attaches the real secret: {seen}"
+        );
+
+        let lent: Vec<(String, BodySeen)> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| match event {
+                Event::Attempt(AttemptSnapshot::HttpRequest { path, body, .. }) => {
+                    Some((path.clone(), body.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            lent,
+            vec![(path, BodySeen::Held(body.into_bytes()))],
+            "{host}: the lent path is the workload's, without its query, and the body its own"
+        );
+        assert!(
+            !format!("{lent:?}").contains(SECRET),
+            "{host}: no lent path or body holds the secret: {lent:?}"
+        );
+    }
 }
 
 /// A plain-HTTP upstream on loopback that reads one request, keeps its body after the first
@@ -2603,12 +2799,15 @@ fn attempts_carry_the_pre_mutation_path_for_a_path_spliced_credential() {
 
 #[test]
 fn attempt_schema_never_carries_body_or_header_content() {
+    const BODY: &[u8] = b"authorization: the secret body content";
     let attempt = EffectAttempt::HttpRequest {
         host: "api.example",
         port: 443,
         method: "POST",
         path: "/v1",
         body_bytes: 42,
+        // The lent body never reaches a rendering of the attempt.
+        body: RequestContent::Held(BODY),
         intercepted: true,
         websocket: false,
         mcp: None,
@@ -2619,6 +2818,13 @@ fn attempt_schema_never_carries_body_or_header_content() {
     assert!(!rendered.contains("authorization"));
     assert!(!rendered.contains("secret"));
     assert!(!rendered.contains("body content"));
+    // Nor as the numbers a derived rendering of the bytes would print.
+    let numbers = BODY[..4]
+        .iter()
+        .map(u8::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    assert!(!rendered.contains(&numbers), "{rendered}");
 
     // A frame's identity (`tool`) and its args are workload-controlled `params.*`, so a hostile
     // frame could put a forged header or a secret in either. The frame's Debug redacts both, so an
@@ -2630,6 +2836,7 @@ fn attempt_schema_never_carries_body_or_header_content() {
             method: "POST",
             path: "/mcp",
             body_bytes: 64,
+            body: RequestContent::Held(b""),
             intercepted: false,
             websocket: false,
             mcp: Some(McpFrame::ToolCall {

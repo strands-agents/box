@@ -8,6 +8,7 @@ this route unless the operator enables the network exception described below.
 | The gateway | What it does |
 |---|---|
 | Requests policy decisions | `net:connect` for each destination before DNS and again for each address it connects to; `http:request` for each request, or `websocket:connect` for a WebSocket handshake; `mcp:call` for MCP requests whose host matches a configured HTTP MCP server, except the protocol methods that pass without an MCP decision. |
+| Asks before the first `net:connect`, and before `http:request` | Each `[enrichment.<name>]` helper program that a rule reads, about the destination's DNS name, or about the request's whole body for a `subject = "body"` table, when the answer can change the decision. The answer is a fact on the request, and policy decides. |
 | Adds | The secret an `[egress.<name>]` route binds to the destination. |
 | Removes | A copy of that secret from the response, before the process sees it. |
 
@@ -171,6 +172,81 @@ must use that spelling. Box checks hostname literals in `when` clauses at load a
 required form when it refuses one. See [a rule that cannot fire is refused at
 load](decisions.md#a-rule-that-cannot-fire-is-refused-at-load-and-an-uncertain-one-warns).
 Internationalized domains reach the gateway in punycode form, which rules must also use.
+
+### Enrichment before the host decision
+
+Before the first `net:connect` decision on a host, the gateway's policy adapter, in the box's
+trusted process, can ask each `[enrichment.<name>]` helper that some rule reads about the host's DNS
+name. The helper is a host program that Box starts once per run, outside every sandbox, and speaks
+JSON lines to over its stdin and stdout. It grants nothing: its answer is a fact on the request, and the authored policy
+decides, including what an unanswered question means. See [every decision is local, and an
+enrichment helper is the one outside call](decisions.md#every-decision-is-local-and-in-process).
+[Ask an enrichment helper about each
+host](../user/egress.md#ask-an-enrichment-helper-about-each-host) states what the request carries,
+what Box asks, when, and what it keeps.
+
+The adapter asks only when the answer can change the host decision. The host decision runs before
+DNS so that a workload cannot carry data out in the labels of a name the gateway refuses, and a
+question to a helper about such a name would carry those labels out anyway. So each time the engine
+installs rules, it also sets apart the stateless rules that read no entry, which decide alike
+whatever a helper answers. A rule that could see an entry is not among them: one that reads
+`context`, `context.input`, or anything under `context.input.enrichment`, or tests one of them with
+`has`. A stateless `forbid` that reads an entry adds each top-level `||` branch of its lone `when`
+condition that reads none, as a `forbid` of its own, because that branch alone makes the whole
+`forbid` hold. Dogwood lowers `unless { X }` to `when { !(X) }`, which has no such branch. A rule
+with a temporal clause stays out, because history the screen does not read can change its result.
+Before it asks, the adapter decides the request on those rules alone, in plain Cedar, with no
+history event. When one of their `forbid`s holds, or none of their `permit`s does and no other rule
+can permit `net:connect`, the host is refused whatever the helper says. The adapter then asks
+nothing, and the engine decides and records the request as usual, with every entry unanswered, so
+log-only mode still lets the denial through. When the engine cannot sort the rules, it prints a
+`B0217` note, and the adapter asks about every name. When a `when temporal` clause reads an entry,
+the adapter sets nothing apart and asks about every name: a skipped question leaves an unanswered
+event in history, and a later decision on that history could differ from the one a real answer
+would give. Because this changes which names leave the box, a reload may not add or remove such a
+rule.
+
+Each per-address decision reads the answers its host decision read and asks nothing, so the
+decisions of one connection agree even when the answer expires between them. The gateway makes one
+connection's host decision and its per-address decisions on one thread, so the adapter keeps those
+answers by thread, host, and port, for the latest 1024 host decisions, and no decision reads another
+connection's answer. A per-address decision that finds none asks as a host decision would, so a
+change in how the gateway schedules connections can cost a question, never a decision on another
+connection's answer. Box also bounds how long a question waits, how many wait at once, and how many
+answers each table keeps, because a helper can stall and the workload chooses the names.
+
+The answer the decision read reaches history and telemetry too. Both `net:connect` events,
+`::request` and `::response`, carry the same `input.enrichment` record, and the connection's
+decision record states each table's `answered`, `labels`, how Box got the answer, and how long the
+question took. A policy that reads an entry's `labels` and not its `answered` loads, and lets an
+unanswered host through; what an unanswered host means is the operator's rule.
+
+Beside the `||` branches, the screen makes an exact check when no rule with a temporal clause reads
+an entry: it evaluates the stateless rules once for each set of answers the read entries can give,
+every subset of each entry's `labels`, answered or not, and asks nothing when every set gives the
+same decision. It evaluates in plain Cedar and writes no history. With more than 512 such sets it
+makes the branch check alone, because each set is one evaluation under the box's one policy lock: one
+table with eight labels gives 257. A reload can install rules between the screen and the decision, so
+the engine checks a skipped answer again under the same lock as the decision, and when the new rules
+could decide differently, the adapter asks and decides again.
+
+### Enrichment before the request decision
+
+A table with `subject = "body"` asks about the body of an `http:request` rather than a host. The
+gateway already holds a request's body, up to 16 MiB, before policy decides the request, so the
+question adds no buffering, and a request no body entry reads streams as before. The adapter sends
+the body whole or not at all: a body over the table's `max-body-bytes`, a body that streams unread
+past the gateway's limit, and a body whose request names a content coding read unanswered, with
+`large` or `encoded` as how. Sending part of a body would let a workload hide data past the cut.
+The body is the workload's own bytes: no credential edit changes it. The screen is the host
+decision's, on `http:request`, so a request whose host a rule exempts is never asked about. Box
+keeps no answer about a body, because two bodies rarely repeat and a kept body would be a second
+copy of the workload's data. No record, log, or history holds the body; the history event and the
+decision record carry only the answer. A WebSocket handshake is `websocket:connect`, and the frames
+after it are not `http:request`, so no body entry reads them. A message to a remote MCP server is
+an `http:request` whose body the gateway holds whole, so it is asked about like any other body.
+Leaving it out would leave the request's declared entry absent, and the request would not
+validate.
 
 ### TLS and `http:request`
 

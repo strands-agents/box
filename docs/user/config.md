@@ -72,7 +72,7 @@ An unknown key at any level is a load error.
 
 ## Keys
 
-The file carries fourteen keys. `name` and `box_dir` are required.
+The file carries fifteen keys. `name` and `box_dir` are required.
 
 | Key | Type | Meaning |
 |---|---|---|
@@ -85,13 +85,14 @@ The file carries fourteen keys. `name` and `box_dir` are required.
 | `[secret-source.<scheme>]` | tables | The host program that reads the secret of a reference in `<scheme>://`. See [`[secret-source.<scheme>]`](#secret-sourcescheme). |
 | `[mcp.<name>]` | tables | The MCP servers this box declares. |
 | `[telemetry.<label>]` | tables | Where this box's decision records and agent spans go. |
+| `[enrichment.<name>]` | tables | The host programs Box asks about the DNS name of each host the workload connects to, or about the body of each HTTP request it sends. See [`[enrichment.<name>]`](#enrichmentname). |
 | `file-attributes` | boolean | Whether write folders on macOS may also set file times, and with them set-ID bits, the group, the owner, and access control lists. `false` by default. |
 | `[experimental-features]` | table | Optional experimental features: native filesystem policy checks, tool grammars, and ingress. Each is disabled by default. |
 | `[limits]` | table | Execution limits for Strands Shell, and on Linux the process, memory, and CPU caps of the box's workload. |
 | `monty` | boolean | Whether a bare `python3` or `python` in the Shell runs Monty, Box's built-in Python subset. `true` by default. With `false`, both names resolve like any other program: a `[tool.python3]` or `[tool.python]`, else the host's `PATH`. |
 | `[gateway]` | table | Settings for every request through the egress gateway: `upgrade_http`, the hosts whose plain `http://` on port 80 the gateway sends as `https://` on port 443. See [`[gateway]`](#gateway). |
 
-The example uses five of the fourteen: `name`, `box_dir`, `policy`, `[agent]`, and one
+The example uses five of the fifteen: `name`, `box_dir`, `policy`, `[agent]`, and one
 `[egress.<name>]` table. It declares no tool, no MCP server, and no telemetry target.
 
 `name` and `box_dir` are the two required keys. `name` labels the box in its record and its
@@ -1859,6 +1860,130 @@ a different workload from the Strands CLI on this page.
 
 The record omits `url.full` and `process.command_line`.
 
+## `[enrichment.<name>]`
+
+Each table declares one enrichment helper: a host program that Box asks about the DNS name of a host
+the workload connects to, before policy decides the connection, or about the body of an HTTP request
+the workload sends, before policy decides the request. The answer reaches the rule as
+`context.input.enrichment.<name>`, and the policy decides. The table itself permits and refuses
+nothing. [Ask an enrichment helper about each
+host](egress.md#ask-an-enrichment-helper-about-each-host) states when Box asks and how long it keeps
+an answer, and [rules on an enrichment answer](policy.md#rules-on-an-enrichment-answer) shows the
+rules.
+
+`<name>` is a lowercase letter, then at most 31 lowercase letters, digits, or `_`, so a rule reads
+it with no quoting. It cannot be one of the words `true`, `false`, `if`, `then`, `else`, `in`, `is`,
+`like`, or `has`.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `protocol` | string | required | `"box.enrichment.v1"`, the version of the [helper protocol](#the-helper-protocol). |
+| `command` | string array | required | The helper's absolute path, then its arguments. Box searches no `PATH` for it. |
+| `subject` | string | required | `"host"`: Box asks about the DNS name of each host the workload connects to, on `net:resolve` and `net:connect`. `"body"`: Box asks about the body of each HTTP request the workload sends, on `http:request`. |
+| `max-body-bytes` | integer | `65536` | Only with `subject = "body"`: the largest body Box sends the helper, from 1 to 16777216 (16 MiB). Box never sends part of a body: a larger body reads unanswered. |
+| `labels` | string array | required | The labels the helper may give: from 1 to 8, each one a lowercase letter then at most 31 lowercase letters, digits, or `_`, named once. Box drops every other label, so no other label reaches policy, and a rule on a label that `labels` does not name loads and never fires. |
+| `min-confidence` | string | `"low"` | `low`, `medium`, or `high`: the least confidence of a label that reaches policy. Box drops a label the helper is less sure of. |
+| `timeout` | string | `"500ms"` | How long Box waits for one answer. A whole number followed by `ms`, `s`, `m`, or `h`, from `1ms` to `30s`. A helper that does not answer in time leaves the host unanswered. |
+| `start-timeout` | string | `"10s"` | How long Box waits for the helper to say it is ready, from `1ms` to `10m`, written as `timeout` is. |
+| `max-age` | string | `"1h"` | The longest Box keeps an answer, from `1s` to `1h`, written as `timeout` is. Box keeps an answer for the time the helper states, and never longer than `max-age`. |
+| `pass-env` | string array | none | The names of variables in the environment of `strands-box` that the helper also receives. It cannot name `PATH` or `HOME`. |
+| `reads` | string array | none | Absolute paths that the helper reads, such as its own configuration. Box refuses a grant that reaches one, as it does for a [secret source's `reads`](#secret-sourcescheme). |
+
+```toml
+[enrichment.threat]
+protocol = "box.enrichment.v1"
+command = ["/usr/local/bin/threat-helper", "--list", "/etc/threat-helper/names.txt"]
+subject = "host"
+labels = ["malware", "phishing"]
+min-confidence = "high"
+timeout = "500ms"
+reads = ["/etc/threat-helper"]
+```
+
+The helper runs outside every sandbox, as the operator. It starts with an empty environment except
+`PATH=/usr/bin:/bin`, the operator's `HOME`, and each `pass-env` variable, in the directory `/`. Box
+checks the program as it checks a [secret source's program](#secret-sourcescheme): it must be a
+regular file that the workload and its tools cannot write, and Box protects every symbolic link on
+the route to it. Box makes these checks for every table, before it stores the box record, whether
+or not a rule reads the table.
+
+Box starts the helper of a table that a rule reads once, before the workload starts, and stops it
+when the run ends. A helper that exits or stops answering is started again in the background, at
+most four starts in one run, and each question asked while it is down reads unanswered at once, so
+no connection waits for a restart. A helper that does not start leaves its entry unanswered, and the
+run goes on. From each process it starts, Box copies at most 64 lines of the helper's stderr to its
+own, each line at most 1 KiB, after `[enrichment.<name>] helper: `. Each of these prints a `B0217` line, and so does the first answer
+that gives a label Box drops, once for each label.
+
+Before the workload starts, Box prints one line on stderr for each table. For a table that a rule
+reads:
+
+```text
+strands-box: note[B0217]: [enrichment.threat] sends /usr/local/bin/threat-helper the DNS name of each host the workload connects to, before policy decides the connection; the helper runs outside every sandbox.
+```
+
+For a body table that a rule reads:
+
+```text
+strands-box: note[B0217]: [enrichment.pii] sends /usr/local/bin/pii-helper the body of each HTTP request the workload sends, of at most 65536 bytes, with its host, method, and path, before policy decides the request; the helper runs outside every sandbox.
+```
+
+For a table that no rule reads:
+
+```text
+strands-box: note[B0217]: [enrichment.threat] is unused: no rule reads it, so Box starts no helper for it and sends it nothing.
+```
+
+When Box cannot tell which requests the rules decide alike whatever a helper answers, it prints
+this line as it installs the policy, and sends every DNS name and every body to each helper a rule
+reads:
+
+```text
+strands-box: note[B0217]: Box cannot tell which requests the installed rules decide alike whatever an enrichment helper answers, so it asks each helper a rule reads about every DNS name the workload connects to and every body it sends.
+```
+
+### The helper protocol
+
+Box and the helper exchange one JSON object per line: Box writes to the helper's stdin, and the
+helper answers on its stdout. A line the helper writes holds at most 64 KiB. A line Box writes
+has no such limit: a body question is as long as its body in base64, about four thirds of
+`max-body-bytes`, plus its host, method, and path, so a helper reads it with no line limit of its
+own.
+
+1. Box writes the handshake: `{"protocol":"box.enrichment.v1","entry":"threat","subject":"host","labels":["malware","phishing"]}`.
+2. The helper answers `{"protocol":"box.enrichment.v1","ready":true}` within `start-timeout`.
+3. For each question, Box writes `{"id":1,"host":"evil.example"}`. The helper answers with the same
+   `id`, in any order: `{"id":1,"labels":[{"label":"malware","confidence":"HIGH"}],"ttl_seconds":300}`.
+   `confidence` is `HIGH`, `MEDIUM`, or `LOW`. With no `ttl_seconds`, Box keeps no answer. An answer
+   of `{"id":1,"error":"..."}` leaves the host unanswered.
+   A body question also names the request and carries its whole body in standard base64:
+   `{"id":2,"host":"api.example","method":"POST","path":"/v1/upload","body_base64":"eyJzc24iOi4uLn0="}`.
+   The helper answers it as it answers a host. Box keeps no answer about a body, whatever its
+   `ttl_seconds`, so it asks about each body anew.
+4. When the run ends, Box closes the helper's stdin, waits two seconds, and then stops it.
+
+A line that is not JSON, a line without an `id` or with an `id` that is not a whole number, and a
+line that is too long end the helper: Box stops it, every waiting question reads unanswered, and Box
+starts it again in the background. Any other answer Box cannot read reads as an error for its own
+question alone, and Box keeps no answer about that host: an answer with neither `labels` nor
+`error`, a `labels` that is not a list, and a label without a `label` or whose `confidence` is not
+`HIGH`, `MEDIUM`, or `LOW`.
+
+### What is refused
+
+The file refuses a table that breaks a rule above when it loads, before any box state exists, and
+the refusal names the table. It also refuses a key the table does not take, a relative program, a
+control character in `command`, any subject but `"host"` or `"body"`, a `max-body-bytes` on a
+table whose subject is not `"body"`, and a `max-body-bytes` outside 1 to 16777216. A `timeout`, `start-timeout`, or
+`max-age` message names its key, and a bare number, such as `timeout = 500`, is refused too:
+``timeout must be a whole number followed by ms, s, m, or h, from 1ms to 30s, such as "500ms"; found
+the bare number 500``.
+
+Before Box stores the box record, it refuses a helper program that it cannot check or that the
+workload can write, and a grant that reaches a path in `reads`. The policy load refuses, as `B0103`,
+a rule that reads an entry no table declares. [Troubleshooting load
+failures](policy.md#troubleshooting-load-failures) shows it.
+
 ## Errors
 
 A refusal of the file's shape happens at parse, before any box state exists: an unknown key, an
@@ -1867,7 +1992,8 @@ relative `workspace`, an `env` name the box owns, a relative `env.HOME` or `env.
 or relative `filesystem` path, a `filesystem` path carrying `..`, a duplicated `filesystem` path, an
 overlapping or all-hosts egress destination, a secretless egress entry, a literal egress secret,
 each [`[secret-source.<scheme>]`](#secret-sourcescheme) refusal,
-each [`[tool.<name>.grammar]`](#toolnamegrammar) refusal, an `ingress` outside `[agent]`, an
+each [`[tool.<name>.grammar]`](#toolnamegrammar) refusal,
+each [`[enrichment.<name>]`](#enrichmentname) refusal, an `ingress` outside `[agent]`, an
 `[[agent.ingress]]` while `ingress` is off in `[experimental-features]`, more than
 five `[[agent.ingress]]` entries, an `[[agent.ingress]] listen` that is not an IP address and port, a
 port of 0, two entries with one `listen` port or one `workload_port`, and on macOS a `listen` port

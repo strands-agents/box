@@ -47,8 +47,8 @@ A plugin is a `plugin.toml` in a folder of its own. Every key is in a table, the
 
 | Key | What it holds |
 | --- | --- |
-| `kind` | `"secret-source"`, the one kind of plugin. |
-| `scheme` | The part of a reference before `://`, such as `op` for `op://Personal/GitHub/token`. |
+| `kind` | `"secret-source"`, for a plugin that reads secrets, or `"enrichment"`, for a plugin whose helper answers questions about each host the agent connects to, or about the body of each HTTP request it sends ([An enrichment plugin](#an-enrichment-plugin)). |
+| `scheme` | The part of a reference before `://`, such as `op` for `op://Personal/GitHub/token`. A secret-source plugin only. |
 
 ## Inputs
 
@@ -114,6 +114,48 @@ The paths that a plugin names here, such as `~/.config/op`, stay on your machine
 
 Each entry of `paths` is a string that names one path: `${{ home }}/...`, `~/...`, or a full path. `box` refuses an entry that starts with `~//`, because it names no path under your home; write one `/` after `~`. It takes no other placeholder, and no `when` or `optional`. A plugin holds no `[filesystem]` table, because it grants nothing. The box's shell and Python follow your policy, not this list, so a policy rule that permits a read of one of these paths lets the agent read it through them. Box's [What Box protects](../user/config.md#what-box-protects) shows the rule to write.
 
+## An enrichment plugin
+
+An enrichment plugin names a helper program that labels each host the agent connects to, such as a program that looks the host up in a blocklist, or with `subject = "body"` each HTTP request body the agent sends. Box starts the helper once when the box starts, asks it about each host before your policy decides the connection, and gives each rule the answer as `context.input.enrichment.<entry>`. The helper runs on your machine, outside the box, as a secret source's program does, and it passes the same checks ([Inputs](#inputs)).
+
+```toml
+[plugin]
+name           = "blocklist"
+version        = 1
+kind           = "enrichment"
+entry          = "threat"
+subject        = "host"
+output         = "labels"
+labels         = ["malware", "phishing"]
+min_confidence = "MEDIUM"
+
+[inputs.blocklist.path]
+type    = "program"
+program = "blocklist-helper"
+
+[run]
+command = ["${{ inputs.blocklist.path }}", "--list", "/etc/blocklist.txt"]
+timeout = "500ms"
+
+[protect]
+paths = ["/etc/blocklist.txt"]
+```
+
+An enrichment plugin's `[plugin]` holds these keys, and no `scheme`:
+
+| Key | What it holds |
+| --- | --- |
+| `entry` | The name that rules read the answer under, such as `threat` for `context.input.enrichment.threat`: a lowercase letter, then at most 31 lowercase letters, digits, or `_`. Two plugins that declare the same entry stop the run. |
+| `subject` | `"host"`: Box asks about the DNS name of each host the agent connects to. `"body"`: Box asks about the body of each HTTP request the agent sends, with its host, method, and path, before your policy decides the request; a rule reads the answer on `http:request`. |
+| `max_body_bytes` | Only with `subject = "body"`: the largest body Box sends the helper, a whole number of bytes from 1 to 16777216 (16 MiB), `65536` unless you set it. A larger body reads unanswered. |
+| `output` | `"labels"`. |
+| `labels` | The labels the helper may give a host or a body, from one to eight, each lowercase and named once. A rule reads them as `context.input.enrichment.<entry>.labels`. |
+| `min_confidence` | The least confidence of a label that reaches your policy: `"HIGH"`, `"MEDIUM"`, or `"LOW"`, the default. |
+
+Its `[run]` holds `command`, and optionally `timeout`, `start-timeout`, and `max-age`, each a string such as `"500ms"`. Box's [`[enrichment.<name>]` reference](../user/config.md#enrichmentname) says what each one means and its bounds. Its `[env]` is the helper's, as for a secret source. Its `[protect]` holds `paths`, the files the helper reads, which the box keeps from the agent; it holds no `env`.
+
+Box asks a helper only about an entry that a rule of your policy reads. For each entry, `box profile create` and `box profile show` name the plugin whose helper Box asks.
+
 ## A message from Box Core
 
 `box` writes a plugin into the run's configuration as one `[secret-source.<scheme>]` table, with the real path of the program. Box reads that table when the box starts, and it checks what a source may hold: the scheme, the `{ref}` in `command`, the value of `output`, each name in `[env]`, and each path. So a message from Box names that table and its keys, not the keys of your plugin:
@@ -127,7 +169,9 @@ Each entry of `paths` is a string that names one path: `${{ home }}/...`, `~/...
 | `pass-secret-env` | An `[env]` entry that `[protect] env` names |
 | `deny` | `[protect] paths` |
 
-A plugin's paths all go to `deny`. A [source of your own](profiles-reference.md#what-a-profile-holds) in a profile can also hold `reads`, which Box protects the same way.
+An enrichment plugin is written as one `[enrichment.<entry>]` table: its `[run]` keys keep their names, `min_confidence` is `min-confidence` in lowercase, `max_body_bytes` is `max-body-bytes`, each `[env]` entry is in `pass-env`, and `[protect] paths` is `reads`.
+
+A secret-source plugin's paths all go to `deny`. A [source of your own](profiles-reference.md#what-a-profile-holds) in a profile can also hold `reads`, which Box protects the same way.
 
 Box's [`[secret-source.<scheme>]` reference](../user/config.md#secret-sourcescheme) lists what each key may hold.
 
@@ -136,7 +180,7 @@ Box's [`[secret-source.<scheme>]` reference](../user/config.md#secret-sourcesche
 A plugin names a program that runs on your machine, outside the box, with your own sign-in. So a plugin follows stricter rules than a pack:
 
 - Only your profile lists a plugin, in `plugins`. A pack can't pull one in with `extend` or `include`, and `packs` refuses one.
-- Only a plugin, or your profile itself, declares a secret source. A pack can't. A source in your profile is a [`[secret-source.<scheme>]`](profiles-reference.md#what-a-profile-holds) table.
+- Only a plugin, or your profile itself, declares a secret source. A pack can't. Only a plugin declares an enrichment entry; a pack or a profile can't. A source in your profile is a [`[secret-source.<scheme>]`](profiles-reference.md#what-a-profile-holds) table.
 - One scheme, such as `op`, comes from one plugin. Two plugins, or a plugin and your profile, that declare the same scheme stop the run.
 - A pack, or a second plugin, can't declare an input of a plugin, so it can't choose which program the plugin runs. Your profile sets a plugin's input in `[options]`.
 - A plugin reads no `${{ root }}` or `${{ tool.<name>.root }}`, the folder of a program that a pack finds.

@@ -65,12 +65,16 @@ kinds, and the proxy presents each one immediately before its effect:
 | Attempt | Fields | Reported when |
 |---|---|---|
 | `EffectAttempt::Connect` | `host`, `port`, `address`, `http_visibility` | before one upstream socket opens, once per pinned address |
-| `EffectAttempt::HttpRequest` | `host`, `port`, `method`, `path`, `body_bytes`, `intercepted`, `mcp`, `mcp_source`, `websocket` | after the request is serialized, before it is written |
+| `EffectAttempt::HttpRequest` | `host`, `port`, `method`, `path`, `body_bytes`, `body`, `intercepted`, `mcp`, `mcp_source`, `websocket` | after the request is serialized, before it is written |
 | `EffectAttempt::ResponseRelease` | `host`, `port`, `method`, `path`, `status` | after header controls and required catalog capture, before the workload receives bytes |
 
-HTTP routing fields carry no credential header or body content. `path` excludes the
+HTTP routing fields carry no credential header. `path` excludes the
 query string and is the path the workload sent, captured before any credential
-edit. `HttpRequest::body_bytes` is the complete request body length. Response release requires
+edit. `HttpRequest::body_bytes` is the complete request body length.
+`HttpRequest::body` is a `RequestContent`: `Held` lends the body bytes as the workload sent them,
+which no credential edit changes, when the gateway holds the whole body (up to its 16 MiB read
+limit); `Encoded` when the body declares a `Content-Encoding` other than `identity`; and `Unread`
+when the body streams past the read limit. Its `Debug` prints only the length. Response release requires
 no upfront body length.
 
 For an MCP request, `HttpRequest::mcp_source` identifies the HTTP method, upstream scheme, host, port,

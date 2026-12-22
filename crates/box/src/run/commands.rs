@@ -1,4 +1,5 @@
-//! The configured programs whose identities belong to one run: each tool, and each secret source.
+//! The configured programs whose identities belong to one run: each tool, each secret source, and
+//! each enrichment helper.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -9,6 +10,7 @@ use containment::{Operation, Scope};
 
 use crate::error::{BoxError, ConfigError};
 use crate::record::config::Record;
+use crate::record::config::enrichment::EnrichmentEntry;
 use crate::record::config::filesystem::DirectReach;
 use crate::record::config::secret_source::SecretSourceEntry;
 use crate::record::layout::{
@@ -23,6 +25,8 @@ pub(crate) struct ConfiguredCommands {
     tools: BTreeMap<String, Arc<ConfiguredCommand>>,
     /// The program of each `[secret-source.<scheme>]` table, which no workload may change.
     sources: BTreeMap<String, Arc<ConfiguredCommand>>,
+    /// The program of each `[enrichment.<name>]` table, which no workload may change.
+    helpers: BTreeMap<String, Arc<ConfiguredCommand>>,
 }
 
 /// The file each bare name runs in the hosted Shell, from the `[tool]` tables that answer to it.
@@ -145,7 +149,62 @@ impl ConfiguredCommands {
             })
             .collect::<Result<_, BoxError>>()?;
         let sources = Self::source_programs(&record.secret_source)?;
-        Ok(Self { tools, sources })
+        let helpers = Self::helper_programs(&record.enrichment)?;
+        Ok(Self {
+            tools,
+            sources,
+            helpers,
+        })
+    }
+
+    /// The program of each `[enrichment.<name>]` table alone, opened and checked.
+    pub(crate) fn of_enrichment_helpers(
+        entries: &BTreeMap<String, EnrichmentEntry>,
+    ) -> Result<Self, BoxError> {
+        Ok(Self {
+            helpers: Self::helper_programs(entries)?,
+            ..Self::default()
+        })
+    }
+
+    fn helper_programs(
+        entries: &BTreeMap<String, EnrichmentEntry>,
+    ) -> Result<BTreeMap<String, Arc<ConfiguredCommand>>, BoxError> {
+        entries
+            .iter()
+            .map(|(name, entry)| {
+                let refuse = |reason: String| ConfigError::Enrichment {
+                    name: name.clone(),
+                    reason,
+                };
+                let program = entry
+                    .command
+                    .first()
+                    .ok_or_else(|| refuse("has an empty command".to_string()))?;
+                let command =
+                    Self::outside_program(format!("[enrichment.{name}]"), program, &refuse)?;
+                Ok((name.clone(), Arc::new(command)))
+            })
+            .collect()
+    }
+
+    /// The checked program at the absolute path `program`, which runs outside every sandbox, with
+    /// each symbolic link on the way to it protected.
+    fn outside_program(
+        table: String,
+        program: &str,
+        refuse: &dyn Fn(String) -> ConfigError,
+    ) -> Result<ConfiguredCommand, BoxError> {
+        // The program is an absolute path, so no search path finds it.
+        let nowhere = std::ffi::OsStr::new("");
+        super::contain::executable::resolve(program, nowhere)
+            .map_err(|error| refuse(format!("its program cannot run: {error}")))?;
+        let mut command = ConfiguredCommand::load(table, program, nowhere)?;
+        // A workload that can change one link of the chain chooses the file that the next run
+        // starts.
+        command.links = links_on_the_way(Path::new(program))
+            .map_err(|error| refuse(format!("its program path cannot be inspected: {error}")))?;
+        Ok(command)
     }
 
     /// The program of each `[secret-source.<scheme>]` table alone, opened and checked.
@@ -153,8 +212,8 @@ impl ConfiguredCommands {
         entries: &BTreeMap<String, SecretSourceEntry>,
     ) -> Result<Self, BoxError> {
         Ok(Self {
-            tools: BTreeMap::new(),
             sources: Self::source_programs(entries)?,
+            ..Self::default()
         })
     }
 
@@ -172,17 +231,8 @@ impl ConfiguredCommands {
                     .command
                     .first()
                     .ok_or_else(|| refuse("has an empty command".to_string()))?;
-                // The program is an absolute path, so no search path finds it.
-                let nowhere = std::ffi::OsStr::new("");
-                super::contain::executable::resolve(program, nowhere)
-                    .map_err(|error| refuse(format!("its program cannot run: {error}")))?;
-                let mut command =
-                    ConfiguredCommand::load(format!("[secret-source.{scheme}]"), program, nowhere)?;
-                // A workload that can change one link of the chain chooses the file that the
-                // next run starts.
-                command.links = links_on_the_way(Path::new(program)).map_err(|error| {
-                    refuse(format!("its program path cannot be inspected: {error}"))
-                })?;
+                let command =
+                    Self::outside_program(format!("[secret-source.{scheme}]"), program, &refuse)?;
                 Ok((scheme.clone(), Arc::new(command)))
             })
             .collect()
@@ -198,9 +248,18 @@ impl ConfiguredCommands {
         !self.sources.is_empty()
     }
 
-    /// Each program that no workload may change: of a tool, and of a secret source.
+    /// The checked program of the `[enrichment.<name>]` table for `name`.
+    pub(crate) fn helper(&self, name: &str) -> Option<&Arc<ConfiguredCommand>> {
+        self.helpers.get(name)
+    }
+
+    /// Each program that no workload may change: of a tool, of a secret source, and of an
+    /// enrichment helper.
     fn protected(&self) -> impl Iterator<Item = &Arc<ConfiguredCommand>> {
-        self.tools.values().chain(self.sources.values())
+        self.tools
+            .values()
+            .chain(self.sources.values())
+            .chain(self.helpers.values())
     }
 
     pub(crate) fn get(&self, label: &str) -> Option<&Arc<ConfiguredCommand>> {
@@ -338,6 +397,8 @@ impl ConfiguredCommands {
                             command.path.display(),
                             if command.table.starts_with("[secret-source.") {
                                 "the program of each secret source"
+                            } else if command.table.starts_with("[enrichment.") {
+                                "the program of each enrichment helper"
                             } else {
                                 "configured tools"
                             }
@@ -680,6 +741,7 @@ mod tests {
             mcp: Default::default(),
             contained_mcp: Default::default(),
             telemetry: Default::default(),
+            enrichment: std::collections::BTreeMap::new(),
             secret_source: Default::default(),
         }
     }
@@ -2007,6 +2069,7 @@ mod left_out_tests {
             mcp: Default::default(),
             contained_mcp: Default::default(),
             telemetry: Default::default(),
+            enrichment: std::collections::BTreeMap::new(),
             secret_source: Default::default(),
         }
     }
