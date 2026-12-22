@@ -375,7 +375,7 @@ pub enum Error {
     },
     /// An incoming selection requires its own exact executable directory entry.
     #[error(
-        "the `[{table}.filesystem] exec` folder {exec} contains incoming mount selection {selected}; replace that exec entry with the exact selected directory and list any other executable directories separately"
+        "the `[{table}.filesystem] exec` folder {exec} contains incoming mount selection {selected}; select a directory outside it, or replace that exec entry with the exact selected directory and list any other executable directories separately"
     )]
     IncomingMountExecAncestor {
         /// The process table that selects the incoming directory.

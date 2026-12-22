@@ -1492,7 +1492,7 @@ fn refuse_reach(profile: &Resolved, run: &Run<'_>) -> Result<(), Error> {
             .collect();
         for exec in reach.exec.iter().map(|entry| expand(entry)) {
             // Selecting this directory explicitly accepts native read, write, and execute access.
-            if receiving.contains(&exec) || runs_what_it_writes(&exec) {
+            if receiving.contains(&exec) {
                 continue;
             }
             if let Some(selected) = receiving.iter().find(|selected| within(selected, &exec)) {
@@ -1501,6 +1501,9 @@ fn refuse_reach(profile: &Resolved, run: &Run<'_>) -> Result<(), Error> {
                     exec,
                     selected: selected.clone(),
                 });
+            }
+            if runs_what_it_writes(&exec) {
+                continue;
             }
             if let Some(grant) = grants.iter().find(|grant| within(grant, &exec)) {
                 return Err(Error::WriteUnderExec {

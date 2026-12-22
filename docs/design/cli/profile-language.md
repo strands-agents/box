@@ -686,7 +686,7 @@ each name into its folder, and `compile` adds the folder to the agent's `exec` l
 and write grants. Box Core then lets the agent run and map files there, and warns about the pair.
 `refuse_reach` refuses every other `exec` folder that holds a write grant, and every program that lies
 under one. It passes a runnable folder for the agent alone, and only when no tool and no MCP server
-has a write grant that is the folder or lies in it. A grant that holds the folder is refused before, as
+has a write grant that is the folder or lies in it, and no incoming mount selection of the agent lies in it. A grant that holds the folder is refused before, as
 one over the box home. Lists from several packs join. The key belongs in an agent pack: a profile, a
 support pack, and a tool pack that hold it stop the load
 ([decision](decisions.md#an-agent-runs-what-it-writes-only-where-its-pack-says)).
