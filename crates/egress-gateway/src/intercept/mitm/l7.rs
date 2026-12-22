@@ -12,6 +12,7 @@ use crate::audit::RequestId;
 use super::body::ResponseBody;
 use super::connect::{ConnectRequest, parse_authority, same_host};
 use super::{BackendDial, SharedState, http1};
+use crate::HttpBody;
 use crate::audit::Decision as AuditDecision;
 use crate::audit::EgressDecision;
 use crate::boundary::{HeaderMap, InterceptedRequest, Target};
@@ -393,6 +394,28 @@ async fn run_l7_legs(
         body_bytes(forwarded_body.len()),
         websocket,
     )?;
+    // A declared body route reads the body whole, for policy alone: a body it cannot read reaches
+    // policy as a refusal, so the denial is recorded, and log-only mode lets it through like any
+    // other policy denial. A WebSocket handshake is `websocket:connect`, which reads no body.
+    let body_read = state
+        .config
+        .http_body_routes
+        .iter()
+        .find(|route| {
+            !websocket
+                && route.matches(
+                    &method,
+                    &credentials::Destination {
+                        host: &connect.host,
+                        port: connect.port,
+                        path: &workload_path,
+                    },
+                )
+        })
+        .map(|route| route.read(&req.headers, &req.body, streamed.is_some()));
+    let body = body_read
+        .as_ref()
+        .map(|read| HttpBody::read(read.as_deref().map_err(|refusal| *refusal)));
     let request_attempt = EffectAttempt::HttpRequest {
         host: &connect.host,
         port: connect.port,
@@ -401,6 +424,7 @@ async fn run_l7_legs(
         body_bytes: body_bytes(forwarded_body.len()),
         intercepted,
         websocket,
+        body,
         mcp: mcp_target.as_ref().map(|(server, target)| {
             let server = *server;
             match &target.identity {

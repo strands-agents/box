@@ -41,8 +41,10 @@ pub(crate) fn composed_action_schema(
         crate::mcp_schema::validate_unbound_mcp_schema(fragment)
             .map_err(|error| PolicyError::Schema(error.to_string()))?;
     }
-    let mut source = SCHEMA_SRC.to_string();
-    for fragment in grammar_schemas.iter().chain(mcp_schemas) {
+    let (mut source, fragments) =
+        crate::http_body::spliced_base(SCHEMA_SRC, grammar_schemas.iter().chain(mcp_schemas))
+            .map_err(PolicyError::Schema)?;
+    for fragment in fragments {
         let base = source.trim_end();
         source = format!("{base}\n{fragment}");
     }
@@ -336,6 +338,8 @@ pub(crate) mod attr {
     pub(crate) const STRUCTURED: &str = "structured";
     /// `context.input.body_bytes` — HTTP body length (`http:request`).
     pub(crate) const BODY_BYTES: &str = "body_bytes";
+    /// `context.input.body` — the declared fields of an HTTP request body (`http:request`).
+    pub(crate) const BODY: &str = "body";
     /// `context.input.intercepted` — whether HTTP was seen through TLS interception.
     pub(crate) const INTERCEPTED: &str = "intercepted";
     /// `context.input.server` — the MCP server a tool call names (`mcp:call`).
@@ -564,6 +568,7 @@ fn credential_read_field(paths: &[String]) -> Option<(String, RestrictedExpressi
 /// `context` leaves every temporal predicate with no fields and a hard load error.
 fn context_for(
     req: &Request<'_>,
+    body: Option<&[(String, crate::http_body::HttpBodyValue)]>,
     schema: &Schema,
     action: &EntityUid,
 ) -> Result<Context, PolicyError> {
@@ -646,6 +651,12 @@ fn context_for(
                 attr::INTERCEPTED.to_string(),
                 RestrictedExpression::new_bool(*intercepted),
             ));
+            if let Some(body) = body {
+                fields.push((
+                    attr::BODY.to_string(),
+                    crate::http_body::HttpBodyInput::cedar_record(body)?,
+                ));
+            }
             fields
         }
         Request::McpCall {
@@ -752,10 +763,21 @@ pub(crate) fn to_cedar_request(
     identity: &ActionIdentity,
     schema: &Schema,
 ) -> Result<CedarRequest, PolicyError> {
+    to_cedar_request_with_body(principal, req, None, identity, schema)
+}
+
+/// Build a schema-bound Cedar authorization request from a [`Request`] and its declared body fields.
+pub(crate) fn to_cedar_request_with_body(
+    principal: &Principal,
+    req: &Request<'_>,
+    body: Option<&[(String, crate::http_body::HttpBodyValue)]>,
+    identity: &ActionIdentity,
+    schema: &Schema,
+) -> Result<CedarRequest, PolicyError> {
     let principal = principal_uid(principal)?;
     let action = identity.cedar_uid()?;
     let resource = resource_uid()?;
-    let context = context_for(req, schema, &action)?;
+    let context = context_for(req, body, schema, &action)?;
     // The schema is bound: a non-conforming request errors here rather than silently
     // no-matching.
     CedarRequest::new(principal, action, resource, context, Some(schema))

@@ -222,6 +222,7 @@ fn the_pinned_address_reaches_history_as_the_connect_outcomes_ip4() {
 
 fn request_attempt(port: u16, body_bytes: usize) -> EffectAttempt<'static> {
     EffectAttempt::HttpRequest {
+        body: None,
         host: "api.github.com",
         port,
         method: "POST",
@@ -252,6 +253,7 @@ fn mcp_request_attempt(
     arguments: &'static str,
 ) -> EffectAttempt<'static> {
     EffectAttempt::HttpRequest {
+        body: None,
         host: "mcp-fixture.demo",
         port: 8931,
         method: "POST",
@@ -511,6 +513,7 @@ fn a_rule_that_reads_context_output_outside_a_temporal_clause_is_refused_or_neve
 
 fn request_to_host(host: &'static str) -> EffectAttempt<'static> {
     EffectAttempt::HttpRequest {
+        body: None,
         host,
         port: 443,
         method: "GET",

@@ -748,14 +748,16 @@ impl HostedBox {
         operator: &policy::Operator,
         sources: Vec<policy::Policy>,
         grammars: policy::ToolGrammars,
+        http_body: &policy::HttpBodyFields,
         enforcement: crate::record::config::Enforcement,
     ) -> Result<PolicyEngine, BoxError> {
         let database_path = root.dogwood_database();
         let database = root.open_dogwood_database()?;
-        let engine = PolicyEngine::open_staged_file_with_grammars(
+        let engine = PolicyEngine::open_staged_file_with_declarations(
             operator,
             sources,
             grammars,
+            http_body,
             database,
             database_path,
         )?
@@ -969,6 +971,8 @@ impl HostedBox {
                 backends: backend_dials,
                 // The hosts whose plain HTTP on port 80 is decided and sent as HTTPS on 443.
                 upgrade_http: record.gateway.upgrade_http.clone(),
+                // The routes whose JSON request bodies policy reads as declared fields.
+                http_body_routes: record.http_body_routes()?,
                 // The host's own trusted roots, beside the built-in ones.
                 upstream_host_roots: true,
                 // The reserved name of the surrounding OS's loopback, dialed with no DNS lookup.
@@ -1185,6 +1189,7 @@ impl HostedBox {
             &policy::Operator::unanchored(),
             sources,
             policy::ToolGrammars::default(),
+            &Default::default(),
             crate::record::config::Enforcement::Enforce,
         )
         .map(Arc::new)
@@ -1427,6 +1432,7 @@ mod tests {
     /// A record declaring every server named, so each gets an alias.
     fn record_with_mcp(root: &BoxRoot, mcp: Vec<crate::record::config::mcp::McpServer>) -> Record {
         Record {
+            http_body: Default::default(),
             enforcement: Default::default(),
             version: crate::record::config::RECORD_VERSION,
             experimental_features: Default::default(),
@@ -1511,6 +1517,7 @@ mod tests {
                 text: text.to_string(),
             }],
             grammars,
+            &Default::default(),
             crate::record::config::Enforcement::Enforce,
         )
         .expect("the policy opens");
@@ -2243,6 +2250,7 @@ permit (principal, action == alpha::Action::"read", resource);"#
             &policy::Operator::unanchored(),
             sources,
             policy::ToolGrammars::default(),
+            &Default::default(),
             crate::record::config::Enforcement::Enforce,
         )
         .map(Arc::new)
@@ -2676,6 +2684,7 @@ when temporal {
             &policy::Operator::unanchored(),
             Vec::new(),
             policy::ToolGrammars::default(),
+            &Default::default(),
             crate::record::config::Enforcement::Enforce,
         )
         .map(Arc::new)
@@ -3683,6 +3692,7 @@ while :; do :; done"#
         };
         let agent = spec(&["/bin/sh"]);
         Record {
+            http_body: Default::default(),
             enforcement: Default::default(),
             version: crate::record::config::RECORD_VERSION,
             experimental_features: Default::default(),

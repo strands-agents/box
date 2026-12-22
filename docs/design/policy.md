@@ -136,6 +136,11 @@ three kinds of event:
   including one that failed.
 - `::error` for any other operation that definitely didn't happen.
 
+An `http:request::request` also carries `input.body`, the declared JSON body fields of an
+[`[http-body.<label>]`](../user/config.md#http-bodylabel) route, so their values stay in durable
+history. The egress permit of an admitted request holds its declared values and records them on its
+`::response` or `::error` too, so a denied request, which has no permit, leaves nothing behind.
+
 An MCP call records only `::response`, both as `mcp:call` and, for a `tools/call` a per-tool action
 decided, as that tool's action with the request's `input`, after
 [MCP argument projection](mcp.md#per-tool-actions-and-their-arguments).
@@ -345,6 +350,9 @@ rule whose action list names actions of more than one action type, such as a `Bo
 MCP tool's action or the actions of two servers, whether or not it reads the input: Cedar refuses a set
 of mixed types, so the rule would stay pending until discovery finishes and then be dropped, and its
 other arms would go unenforced. It also
+refuses a rule that reads or guards `context.input.body`, or a field of it, that no
+`[http-body.<label>]` table declares, so a misspelled guarded `forbid` can't load and never fire, because `body` and its fields enter the action schema only from `box.toml`; `check`,
+`validate`, and opening the engine compose that schema the same way. It also
 refuses a temporal predicate on `mcp:call::error` or a per-tool `::error`, because an MCP call records only
 `::response`, and one on `net:connect::error`, because a connect records only `::response`. It also
 refuses a rule that carries an annotation other than `@id` or `@description`, because Box reads no

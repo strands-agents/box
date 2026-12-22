@@ -135,6 +135,21 @@ with `expected ipaddr but saw String`.
 | `path` | String | The URL path in canonical form, without the query. |
 | `body_bytes` | Long | The request body length. |
 | `intercepted` | Bool | `true` when the gateway decrypted a TLS exchange, `false` for plain HTTP. |
+| `body?` | Record | Experimental. The declared fields of a JSON request body, present only when an [`[http-body.<label>]`](../config.md#http-bodylabel) table reads the request. Each field is optional and typed `String`, `Long`, `Bool`, or `Set<String>` as its table declares. |
+
+`body` exists in the schema only when `box.toml` declares a body field, so a rule that reads
+or guards `context.input.body`, or a field no table declares, is refused when the policy loads. Guard each
+read: `context.input has body && context.input.body has space && context.input.body.space == "eng"`.
+A body that a table matches but the gateway can't read is denied by the rule `<http-body-refused>`;
+[what the gateway reads](../config.md#what-the-gateway-reads) lists those bodies. Each declared
+field's value is recorded on `http:request::request` in the box's durable history. The gateway
+compares a value exactly.
+
+A `forbid` keyed on a body field can be bypassed: a request can leave the field out, use a method
+the table doesn't list, or go to a path the table doesn't match. Write a `permit` that requires
+the field, list every method that carries a body, and add the backstop that
+[a `forbid` on a body field can be bypassed](../config.md#a-forbid-on-a-body-field-can-be-bypassed)
+shows.
 
 A rule on `path` has caveats for repeated slashes and `%2F`.
 [Forbid one URL path on a host](../policy.md#forbid-one-url-path-on-a-host) lists them.
@@ -143,7 +158,7 @@ A rule on `path` has caveats for repeated slashes and `%2F`.
 [reach a service on your machine](../policy.md#reach-a-service-on-your-machine).
 
 **`websocket:connect`**, once per WebSocket, on its handshake, in place of `http:request`. Its fields
-are those of `http:request` without `body_bytes`, because a handshake has no body. The reply's
+are those of `http:request` without `body_bytes` and `body`, because a handshake has no body. The reply's
 `status` is on `output`. It is 101 when the server answered 101, even if the gateway then refused
 that reply because it didn't switch to WebSocket.
 
@@ -367,6 +382,12 @@ refuses a clause that names it. A rule that counts `net:connect::response` count
 including one that failed. Name `::response{ output.connected: true }` to read only a socket that
 opened, and `::response{ output.connected: false }` to read only a connect that failed.
 A `tools/call` to a tool that no per-tool action declares records only `mcp:call::response`.
+
+An `http:request::request` event carries `input.body` with the declared body fields the request
+held, so `formerly within 1h ( Box::Action::"http:request"::request{ input.body.space: "eng" } )`
+matches an earlier request to that space. The exchange's `::response` or `::error` event carries
+the same `input.body`, so `::response{ input.body.space: "eng" }` matches an exchange to that space
+that completed.
 
 Each temporal operator carries a window of at most `24h`. A temporal predicate names exactly one
 action, so a budget that spans `fs:read` and `fs:write` is one clause per action.

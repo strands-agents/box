@@ -1384,28 +1384,15 @@ impl EgressEntry {
             })
         };
 
-        if destination.is_empty() {
-            return refuse("destination is empty");
-        }
-        if destination.bytes().any(|byte| byte.is_ascii_whitespace()) {
-            return refuse("destination contains whitespace");
-        }
         // An all-hosts pattern would attach one credential to every request policy permits,
         // including hosts the operator never considered.
-        if self.pattern(destination)?.matches_every_host() {
-            return refuse(
-                "destination must name something narrower: this matches every host, so it \
-                 would attach this secret to every permitted request — a wildcard needs a \
-                 domain such as *.example.com",
-            );
-        }
-
-        let host = host_of(destination);
-        if let Some(reason) = not_a_canonical_host(host.strip_prefix("*.").unwrap_or(host)) {
-            return refuse(&format!(
-                "destination host {host:?} is not the spelling the gateway matches a connection \
-                 against: {reason}"
-            ));
+        if let Some(reason) = destination_refusal(
+            destination,
+            "destination must name something narrower: this matches every host, so it \
+             would attach this secret to every permitted request — a wildcard needs a \
+             domain such as *.example.com",
+        ) {
+            return refuse(&reason);
         }
         if self.protocol == Protocol::Mcp
             && self.pattern(destination)?.as_written().starts_with('*')
@@ -1414,14 +1401,6 @@ impl EgressEntry {
                 "a remote MCP server destination may not be a wildcard: the gateway recognizes a \
                  remote MCP server by its exact host, so name each host",
             );
-        }
-
-        // Port 0 survives `DestinationPattern::parse`, which only range-checks the u16. Nothing
-        // listens there, so a destination naming it declares a secret for a request that cannot
-        if let Some(port) = declared_port(destination)
-            && port == 0
-        {
-            return refuse("port must be between 1 and 65535");
         }
         Ok(())
     }
@@ -2143,6 +2122,39 @@ fn validate_secret(secret: &EgressSecret, label: &str) -> Result<(), ConfigError
 }
 
 /// The explicitly declared port of one destination, if its authority carries one.
+/// Why `destination` is not a destination pattern the gateway can match, or `None` when it is one.
+///
+/// `every_host` is the refusal of a pattern that matches every host, in the words of the table that
+/// declares it. `[egress.<name>]` and `[http-body.<label>]` both judge their destinations here.
+pub(crate) fn destination_refusal(destination: &str, every_host: &str) -> Option<String> {
+    if destination.is_empty() {
+        return Some("destination is empty".to_string());
+    }
+    if destination.bytes().any(|byte| byte.is_ascii_whitespace()) {
+        return Some("destination contains whitespace".to_string());
+    }
+    let pattern = match DestinationPattern::parse(destination) {
+        Ok(pattern) => pattern,
+        Err(error) => return Some(error.to_string()),
+    };
+    if pattern.matches_every_host() {
+        return Some(every_host.to_string());
+    }
+    let host = host_of(destination);
+    if let Some(reason) = not_a_canonical_host(host.strip_prefix("*.").unwrap_or(host)) {
+        return Some(format!(
+            "destination host {host:?} is not the spelling the gateway matches a connection \
+             against: {reason}"
+        ));
+    }
+    // Port 0 survives `DestinationPattern::parse`, which only range-checks the u16. Nothing
+    // listens there, so a destination naming it names a request that cannot be sent.
+    if declared_port(destination) == Some(0) {
+        return Some("port must be between 1 and 65535".to_string());
+    }
+    None
+}
+
 fn declared_port(destination: &str) -> Option<u16> {
     let authority = destination.split('/').next()?;
     authority.rsplit_once(':')?.1.parse().ok()

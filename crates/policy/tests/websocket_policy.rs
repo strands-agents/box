@@ -114,6 +114,7 @@ impl Fixture {
 
 fn handshake<'a>(host: &'a str, path: &'a str, websocket: bool) -> EffectAttempt<'a> {
     EffectAttempt::HttpRequest {
+        body: None,
         host,
         port: 443,
         method: "GET",

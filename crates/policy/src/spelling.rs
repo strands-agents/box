@@ -395,6 +395,93 @@ pub(crate) fn refuse_removed_address_attribute(
     Ok(())
 }
 
+/// Refuse a rule that reads or guards a `context.input.body` field no `[http-body]` table
+/// declares, or `context.input.body` when none is declared. A `has` guard on an undeclared field
+/// would otherwise load and never be true, so a misspelled guarded `forbid` would never fire.
+pub(crate) fn refuse_undeclared_body_fields(
+    policies: &PolicySet,
+    rule_of: &dyn Fn(&str) -> Option<RuleRef>,
+    schema_source: &str,
+) -> Result<(), Refused> {
+    let declared = crate::http_body::declared_names(schema_source);
+    for policy in policies.policies() {
+        let rule = rule_name(policy);
+        let est = policy.to_json().map_err(|error| {
+            PolicyError::Schema(format!("{rule} cannot be inspected at load: {error}"))
+        })?;
+        let text = match (
+            &declared,
+            undeclared_body_read(&est["conditions"], declared.as_ref()),
+        ) {
+            (_, None) => continue,
+            (None, Some(_)) => format!(
+                "{rule} reads context.input.body, which exists only when an `[http-body]` table \
+                 in box.toml declares a body field"
+            ),
+            (Some(names), Some(field)) => format!(
+                "{rule} reads context.input.body.{field}, which no `[http-body]` table declares; \
+                 the declared fields are {}",
+                names
+                    .iter()
+                    .map(|name| format!("`{name}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        };
+        let rules = rule_of(policy.id().as_ref()).into_iter().collect();
+        return Err(Refused::new(
+            PolicyError::Schema(text.clone()),
+            vec![crate::check::Finding::new(text).with_rules(rules)],
+        ));
+    }
+    Ok(())
+}
+
+/// The first undeclared body field `node` reads or guards, or, with no declaration, the first
+/// read or guard of `context.input.body` itself.
+fn undeclared_body_read(node: &Value, declared: Option<&BTreeSet<String>>) -> Option<String> {
+    match node {
+        Value::Array(items) => items
+            .iter()
+            .find_map(|item| undeclared_body_read(item, declared)),
+        Value::Object(fields) => {
+            for operator in [".", "has"] {
+                let Some(access) = fields.get(operator) else {
+                    continue;
+                };
+                let attr = access.get("attr").and_then(Value::as_str);
+                let left = access.get("left");
+                match declared {
+                    None if attr == Some(crate::schema::attr::BODY)
+                        && left.is_some_and(is_context_input) =>
+                    {
+                        return Some(crate::schema::attr::BODY.to_string());
+                    }
+                    Some(names)
+                        if left.is_some_and(is_context_input_body)
+                            && attr.is_some_and(|attr| !names.contains(attr)) =>
+                    {
+                        return attr.map(str::to_string);
+                    }
+                    _ => {}
+                }
+            }
+            fields
+                .values()
+                .find_map(|value| undeclared_body_read(value, declared))
+        }
+        _ => None,
+    }
+}
+
+/// Whether `node` is `context.input.body`.
+fn is_context_input_body(node: &Value) -> bool {
+    node.get(".").is_some_and(|access| {
+        access.get("attr").and_then(Value::as_str) == Some(crate::schema::attr::BODY)
+            && access.get("left").is_some_and(is_context_input)
+    })
+}
+
 /// Whether `node` reads or guards `context.input.ip` anywhere.
 fn names_removed_address(node: &Value) -> bool {
     match node {

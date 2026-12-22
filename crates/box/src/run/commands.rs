@@ -648,6 +648,7 @@ mod tests {
 
     fn record(path: &Path) -> Record {
         Record {
+            http_body: Default::default(),
             enforcement: Default::default(),
             version: crate::record::config::RECORD_VERSION,
             experimental_features: Default::default(),
@@ -1986,6 +1987,7 @@ mod left_out_tests {
 
     fn with_tools(tools: Vec<(&str, ProcessSpec)>) -> Record {
         Record {
+            http_body: Default::default(),
             enforcement: Default::default(),
             version: crate::record::config::RECORD_VERSION,
             experimental_features: Default::default(),

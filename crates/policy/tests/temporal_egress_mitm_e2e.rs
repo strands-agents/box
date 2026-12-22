@@ -263,6 +263,7 @@ fn streamed_http_and_mcp_history_waits_for_upstream_termination() {
         .unwrap();
         let probe = |path| {
             interceptor.intercept(&EffectAttempt::HttpRequest {
+                body: None,
                 host,
                 port: upstream.port(),
                 method: "GET",

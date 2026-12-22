@@ -72,7 +72,7 @@ An unknown key at any level is a load error.
 
 ## Keys
 
-The file carries fourteen keys. `name` and `box_dir` are required.
+The file carries fifteen keys. `name` and `box_dir` are required.
 
 | Key | Type | Meaning |
 |---|---|---|
@@ -86,12 +86,13 @@ The file carries fourteen keys. `name` and `box_dir` are required.
 | `[mcp.<name>]` | tables | The MCP servers this box declares. |
 | `[telemetry.<label>]` | tables | Where this box's decision records and agent spans go. |
 | `file-attributes` | boolean | Whether write folders on macOS may also set file times, and with them set-ID bits, the group, the owner, and access control lists. `false` by default. |
-| `[experimental-features]` | table | Optional experimental features: native filesystem policy checks, tool grammars, and ingress. Each is disabled by default. |
+| `[experimental-features]` | table | Optional experimental features: native filesystem policy checks, tool grammars, ingress, and request-body conditions. Each is disabled by default. |
 | `[limits]` | table | Execution limits for Strands Shell, and on Linux the process, memory, and CPU caps of the box's workload. |
 | `monty` | boolean | Whether a bare `python3` or `python` in the Shell runs Monty, Box's built-in Python subset. `true` by default. With `false`, both names resolve like any other program: a `[tool.python3]` or `[tool.python]`, else the host's `PATH`. |
 | `[gateway]` | table | Settings for every request through the egress gateway: `upgrade_http`, the hosts whose plain `http://` on port 80 the gateway sends as `https://` on port 443. See [`[gateway]`](#gateway). |
+| `[http-body.<label>]` | tables | Experimental. The JSON request-body fields that an `http:request` rule reads. See [`[http-body.<label>]`](#http-bodylabel). |
 
-The example uses five of the fourteen: `name`, `box_dir`, `policy`, `[agent]`, and one
+The example uses five of the fifteen: `name`, `box_dir`, `policy`, `[agent]`, and one
 `[egress.<name>]` table. It declares no tool, no MCP server, and no telemetry target.
 
 `name` and `box_dir` are the two required keys. `name` labels the box in its record and its
@@ -416,6 +417,149 @@ it. A box that sets the list stores its record at version 32, and an older build
 [Upgrade plain HTTP to HTTPS](egress.md#upgrade-plain-http-to-https) describes the behaviour and
 its limits.
 
+## `[http-body.<label>]`
+
+To write a rule on a field of a JSON request body, declare the field in an `[http-body.<label>]`
+table and turn the feature on. The feature is experimental:
+
+```toml
+[experimental-features]
+http-body-conditions = true
+
+[http-body.search]
+destinations = ["api.example.com/v1/search"]
+methods = ["POST"]
+max_bytes = 65536
+fields.space = { pointer = "/filter/space", type = "string" }
+fields.limit = { pointer = "/limit", type = "long" }
+fields.labels = { pointer = "/labels", type = "string_set" }
+```
+
+A rule then reads each field under `context.input.body` on
+[`http:request`](policy/actions.md#httprequest). The record and each of its fields are optional,
+so a rule tests each with `has` before it reads it:
+
+```cedar
+permit (principal, action == Box::Action::"http:request", resource)
+when {
+  context.input has body &&
+  context.input.body has space &&
+  context.input.body.space == "engineering"
+};
+```
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `destinations` | string array | required | The requests whose bodies the table reads, as destination patterns: `host`, `host:port`, a path prefix, or a `/*` suffix. The patterns and their checks are the ones [`[egress.<name>] destinations`](egress.md) uses. |
+| `methods` | string array | required | The request methods the table reads, such as `["POST"]`. A method matches without regard to case. |
+| `max_bytes` | integer | `65536` | The largest body the table reads. At least 1, and at most 16777216, the most the gateway holds of one request. |
+| `fields.<name>` | table | required, at least one | `pointer`, an [RFC 6901](https://www.rfc-editor.org/rfc/rfc6901) JSON pointer into the body, such as `/filter/space`, and `type`: `string`, `long`, `bool`, or `string_set`. A rule reads the value as `context.input.body.<name>`, typed `String`, `Long`, `Bool`, or `Set<String>`. |
+
+A field `<name>` uses letters, digits, and `_`, does not start with a digit, and is not a Cedar
+keyword such as `in` or `has`. One name has one type in every table.
+
+### What the gateway reads
+
+The gateway reads the body of each request that matches a table's destinations and one of its
+methods, and that it sees in plaintext: an intercepted HTTPS request or a plain HTTP request. It
+reads no WebSocket handshake, which [`websocket:connect`](policy/actions.md#websocketconnect)
+decides without a body, and no connection whose HTTP the gateway does not see.
+
+The gateway holds a matching body whole, up to 16 MiB, before policy decides it. A `Content-Length`
+body over that hold limit on a matching route reaches policy as too large: enforcing mode refuses
+it, and log-only mode forwards it unread. When a credential, a backend, or an MCP server also covers
+the destination, the gateway must read the body itself, so it refuses that body with a `400` before
+policy in either mode, as on any such route. A chunked body over the hold limit is refused the same
+way. Each declared field the body carries reaches policy with
+its value, compared exactly as the body spells it. A field whose pointer finds nothing is left out
+of `context.input.body`, so a `has` test of it is false.
+
+A body that the gateway can't read is a policy denial, not a parse error. The request is recorded,
+and the verdict names the rule `<http-body-refused>`, unless one of your `forbid` rules matched
+the request, which the verdict then names. The workload gets a `403` whose message names
+the reason. These bodies are refused:
+
+- a `Content-Encoding` other than `identity`
+- a missing `Content-Type`, or one that is not `application/json` or a `+json` type such as
+  `application/vnd.api+json`, or that names a `charset` other than `utf-8`. A form-encoded body
+  could otherwise read one way to the gateway and another way to the server.
+- a body larger than `max_bytes`
+- a body that is not JSON, or JSON that is not an object
+- an object that names one key twice, even when an escape such as `\u0073` spells it
+- an object on a declared field's path that names another key equal to that field's key once both
+  are case-folded, such as `Space` or `ſpace` beside `space`, because some servers match keys
+  without regard to case. Such pairs elsewhere in the body are read.
+- a declared field of another type than its `type`, or `null`. A `long` is an integer that fits
+  a signed 64-bit number, so `1.5` and `9223372036854775808` are refused. A `string_set` is an array
+  whose every element is a string.
+
+In [log-only mode](policy.md#log-only-mode) each refusal is recorded as the denial it would have
+been, and the request goes ahead, like any other policy denial. The recorded decision's
+description names the reason, such as `The request body was refused: the body is not JSON.`
+
+### A `forbid` on a body field can be bypassed
+
+A rule keyed on a body field sees only the requests the gateway reads, and only the fields they
+carry. A workload can avoid a `forbid` on a field in three ways: it can leave the field out, send
+the body with a method the table doesn't list, such as a `GET` with a body, or send it to a path
+the table's destinations don't match. So:
+
+- Write a `permit` that requires the field, as `context.input has body && context.input.body has
+  space && …` does, rather than a `forbid` that refuses a bad value.
+- List every method that carries a body to that endpoint in `methods`.
+- Add a backstop on that host that refuses a body the gateway did not read:
+
+  ```text
+  forbid (principal, action == Box::Action::"http:request", resource)
+  when {
+    context.input.host == "api.example.com" &&
+    context.input.body_bytes > 0 &&
+    !(context.input has body)
+  };
+  ```
+
+The gateway compares a value exactly: `"Engineering"` and `"engineering"` are two values.
+
+### What is recorded
+
+**The value of each declared field is recorded in the box's durable history**, on the request's
+`http:request::request` event, so a `when temporal` rule can read it, as
+[what a temporal rule observes](policy/actions.md#what-a-temporal-rule-observes) describes. Declare
+only fields whose values may stay in that history. The gateway records no other part of the body,
+and a refusal's reason quotes no body content. The exchange's `::response` or `::error` event
+carries the same `body` as its `::request`.
+
+### Refusals
+
+Each of these is refused at startup, before any box state exists:
+
+- A table while the feature is off: ``invalid Box configuration: `[http-body.search]` is experimental:
+  set `http-body-conditions = true` in `[experimental-features]` to load it``.
+- An empty `destinations`, `methods`, or `fields`: ``invalid Box configuration: `[http-body.search]` has
+  no `methods`; it would read nothing``.
+- A destination that `[egress.<name>]` would refuse, such as `*`: ``invalid Box configuration:
+  `[http-body.search]` destination "*": destination must name something narrower: this matches
+  every host, ...``.
+- A method that is not an HTTP method name, a `max_bytes` out of range, or a `pointer` that does not
+  start with `/`: ``invalid Box configuration: `[http-body.search]` field `space` pointer "filter" is not
+  an RFC 6901 JSON pointer: ...``.
+- A field name that is not a Cedar identifier: ``invalid Box configuration: `[http-body]`: body field
+  name "has" is not a Cedar identifier: ...``.
+- One field name with two types: ``invalid Box configuration: `[http-body.b]` field `space` has type
+  "long", but `[http-body.a]` declares it as "string"; one name has one type in every table``.
+- Two tables that could both read one request, because a method is in both and their destinations
+  overlap: ``invalid Box configuration: `[http-body.b]` destination "api.example.com/v1/" overlaps
+  "api.example.com" of `[http-body.a]` for a method both read, so one request would have two
+  readings; narrow one table``.
+
+A policy rule that reads a field no table declares, or guards one with `has`, is refused when the
+policy loads, so a misspelled field can't leave a `forbid` that never fires:
+``rule @id("no_finance") reads context.input.body.spcae, which no `[http-body]` table declares; the
+declared fields are `labels`, `limit`, `space` ``. A rule that reads or guards `context.input.body`
+when no table is declared is refused the same way.
+
+A box that declares a table stores its record at version 47, and an older build refuses it.
+
 ## `monty`
 
 `monty` decides what a bare `python3` or `python` in the Shell runs. It is `true` by default: both
@@ -498,6 +642,9 @@ by default.
 
 `ingress = true` turns on [`[[agent.ingress]]`](#agentingress), which is experimental and off by
 default.
+
+`http-body-conditions = true` turns on [`[http-body.<label>]`](#http-bodylabel), which is
+experimental and off by default.
 
 `secret-sources = true` has no effect. A [`[secret-source.<scheme>]`](#secret-sourcescheme) table
 loads without it, and a configuration from an earlier build, which required the key for a table,
@@ -1867,7 +2014,8 @@ relative `workspace`, an `env` name the box owns, a relative `env.HOME` or `env.
 or relative `filesystem` path, a `filesystem` path carrying `..`, a duplicated `filesystem` path, an
 overlapping or all-hosts egress destination, a secretless egress entry, a literal egress secret,
 each [`[secret-source.<scheme>]`](#secret-sourcescheme) refusal,
-each [`[tool.<name>.grammar]`](#toolnamegrammar) refusal, an `ingress` outside `[agent]`, an
+each [`[tool.<name>.grammar]`](#toolnamegrammar) refusal, each
+[`[http-body.<label>]`](#http-bodylabel) refusal, an `ingress` outside `[agent]`, an
 `[[agent.ingress]]` while `ingress` is off in `[experimental-features]`, more than
 five `[[agent.ingress]]` entries, an `[[agent.ingress]] listen` that is not an IP address and port, a
 port of 0, two entries with one `listen` port or one `workload_port`, and on macOS a `listen` port

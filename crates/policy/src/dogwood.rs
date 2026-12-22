@@ -736,6 +736,14 @@ impl DogwoodEngine {
                 &request_schema.cedar,
             )
             .map(|_| ()),
+            ActionRequest::HttpBody(request, body) => crate::schema::to_cedar_request_with_body(
+                principal,
+                request,
+                body_fields(body),
+                &identity,
+                &request_schema.cedar,
+            )
+            .map(|_| ()),
         };
         if let Err(error) = gate {
             diagnostics::diag!(P0202, "{error}; denying");
@@ -762,6 +770,21 @@ impl DogwoodEngine {
                         identity.event_builder(KIND_REQUEST),
                         entity_json_value(request.input()),
                     ),
+                    (ActionRequest::HttpBody(request, body), _) => {
+                        let mut fields = request_fields(request);
+                        if let Some(body) = body_fields(body) {
+                            fields.push((
+                                attr::BODY,
+                                crate::http_body::HttpBodyInput::history_record(body),
+                            ));
+                        }
+                        with_fields(
+                            identity.event_builder(KIND_REQUEST),
+                            governed,
+                            principal,
+                            fields,
+                        )
+                    }
                 },
                 &RequestId::new(&self.request_scope, offset),
             )
@@ -794,9 +817,28 @@ impl DogwoodEngine {
         request_id: &RequestId,
         outcome: &Outcome<'_>,
     ) -> Result<(), PolicyError> {
+        self.observe_outcome_with_body(governed, principal, request_id, outcome, None)
+    }
+
+    /// Submit one completed effect as history, with the declared `body` its `http:request`
+    /// carried, so its `::response` or `::error` carries the same `input.body`.
+    pub(crate) fn observe_outcome_with_body(
+        &self,
+        governed: &GovernedBox,
+        principal: &Principal,
+        request_id: &RequestId,
+        outcome: &Outcome<'_>,
+        body: Option<&crate::http_body::HttpBodyInput>,
+    ) -> Result<(), PolicyError> {
         self.verify_request_id(request_id)?;
+        let body = match outcome {
+            Outcome::Http { .. } => body
+                .and_then(body_fields)
+                .map(crate::http_body::HttpBodyInput::history_record),
+            _ => None,
+        };
         self.record_outcome(with_request_id(
-            outcome_event(governed, principal, outcome),
+            outcome_event(governed, principal, outcome, body),
             request_id,
         ))
     }
@@ -1543,6 +1585,11 @@ pub(crate) fn check_against(
     crate::spelling::refuse_removed_address_attribute(lowered.as_cedar(), &rule_of)?;
     crate::spelling::refuse_input_across_families(lowered.as_cedar(), &rule_of)?;
     crate::spelling::refuse_mixed_action_namespaces(lowered.as_cedar(), &rule_of)?;
+    crate::spelling::refuse_undeclared_body_fields(
+        lowered.as_cedar(),
+        &rule_of,
+        &effective_schema.source,
+    )?;
     let cap_warnings = crate::cap::judge(&parsed, &lowered, positions)?;
 
     // Strict schema validation, and it is load-bearing: `lower` alone accepts a
@@ -2481,6 +2528,16 @@ fn request_event(
     with_fields(builder, governed, principal, request_fields(request))
 }
 
+/// The declared body values a request carries, or `None` for a refused body, which records none.
+fn body_fields(
+    body: &crate::http_body::HttpBodyInput,
+) -> Option<&[(String, crate::http_body::HttpBodyValue)]> {
+    match body {
+        crate::http_body::HttpBodyInput::Fields(fields) => Some(fields),
+        crate::http_body::HttpBodyInput::Refused(_) => None,
+    }
+}
+
 /// Set the principal/resource and write `input` to both bags, for a request whose context is a raw
 /// JSON record rather than the fixed vocabulary.
 fn with_input(mut builder: EventBuilder, input: Value) -> EventBuilder {
@@ -2545,10 +2602,13 @@ fn outcome_event(
     governed: &GovernedBox,
     principal: &Principal,
     outcome: &Outcome<'_>,
+    body: Option<Value>,
 ) -> EventBuilder {
     let action = outcome_action_id(outcome);
     let builder = Event::builder_for(FIXED_ACTION_NAMESPACE, action, outcome_kind(outcome));
-    let builder = with_fields(builder, governed, principal, outcome_fields(outcome));
+    let mut fields = outcome_fields(outcome);
+    fields.extend(body.map(|body| (attr::BODY, body)));
+    let builder = with_fields(builder, governed, principal, fields);
     with_output_fields(builder, output_fields(outcome))
 }
 

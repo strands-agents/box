@@ -333,12 +333,24 @@ pub(crate) enum ActionRequest<'a> {
         expect(dead_code, reason = "only the shell adapter decides a grammar action")
     )]
     Grammar(&'a crate::grammar::GrammarRequest),
+    /// An `http:request` to a declared body route, with what its body carries.
+    #[cfg_attr(
+        not(any(test, feature = "egress-adapter")),
+        expect(dead_code, reason = "only the egress adapter carries a request body")
+    )]
+    #[cfg_attr(
+        all(test, not(feature = "egress-adapter")),
+        allow(dead_code, reason = "only the egress adapter builds one")
+    )]
+    HttpBody(&'a Request<'a>, &'a crate::http_body::HttpBodyInput),
 }
 
 impl ActionRequest<'_> {
     pub(crate) fn identity(&self) -> crate::schema::ActionIdentity {
         match self {
-            Self::Request(request) => crate::schema::ActionIdentity::for_request(request),
+            Self::Request(request) | Self::HttpBody(request, _) => {
+                crate::schema::ActionIdentity::for_request(request)
+            }
             Self::Grammar(request) => request.identity().clone(),
         }
     }
@@ -346,7 +358,7 @@ impl ActionRequest<'_> {
     /// The resource that the verdict names.
     pub(crate) fn resource(&self) -> String {
         match self {
-            Self::Request(request) => request.resource(),
+            Self::Request(request) | Self::HttpBody(request, _) => request.resource(),
             Self::Grammar(request) => request.resource().to_string(),
         }
     }

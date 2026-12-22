@@ -76,9 +76,10 @@ the home reads `permit fs:write … when path like "~/*"`. That reaches `~/.aws/
 every harness's stored credentials, through an interpreter that runs outside containment. The
 refusal tells the operator to make a directory for the workspace and to work there.
 
-The config file's complete key set is **fourteen**: `name`, `box_dir`, `policy`, `[agent]`,
+The config file's complete key set is **fifteen**: `name`, `box_dir`, `policy`, `[agent]`,
 `[tool.<label>]`, `[egress.<name>]`, `[secret-source.<scheme>]`, `[mcp.<name>]`,
-`[telemetry.<kind>]`, `[experimental-features]`, `file-attributes`, `[limits]`, `[gateway]`, and `monty`.
+`[telemetry.<kind>]`, `[experimental-features]`, `file-attributes`, `[limits]`, `[gateway]`,
+`[http-body.<label>]`, and `monty`.
 `name` and `box_dir` are required. The file rejects an unknown key rather than ignoring it, so a typo is a load error, and
 every removed spelling is refused by its own name with its replacement.
 `four_inputs.rs::the_config_record_carries_only_the_four_inputs` pins the set, and
@@ -109,6 +110,13 @@ the egress gateway decides and sends as `https://` on port 443. Policy still dec
 request, on port 443, so the key grants no reach a permit does not. An entry with a scheme, a port, a
 path, a wildcard, or an IP address is a load error. See
 [upgrade plain HTTP to HTTPS](../../docs/user/egress.md#upgrade-plain-http-to-https).
+
+`[http-body.<label>]` is experimental and loads only when `[experimental-features]
+http-body-conditions = true`. It names the JSON request-body fields that `http:request` reads as
+`context.input.body` on requests to its `destinations` with one of its `methods`. It permits no
+request: the gateway holds a matching body whole, and a body it cannot read is a policy denial.
+The declared values are recorded in the box's durable history. See
+[request-body fields](../../docs/user/config.md#http-bodylabel).
 
 **`[agent]` and each `[tool.<label>]` hold the same four fields.** `[agent]` is the process the
 operator starts. A `[tool.<label>]` is a process the Shell runs for a request the policy already

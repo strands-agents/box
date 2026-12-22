@@ -85,6 +85,7 @@ impl AttemptSnapshot {
                 websocket: _,
                 mcp: _,
                 mcp_source: _,
+                body: _,
             } => Self::HttpRequest {
                 host: (*host).to_string(),
                 port: *port,
@@ -2613,6 +2614,7 @@ fn attempt_schema_never_carries_body_or_header_content() {
         websocket: false,
         mcp: None,
         mcp_source: None,
+        body: None,
     };
 
     let rendered = format!("{attempt:?}").to_ascii_lowercase();
@@ -2641,6 +2643,7 @@ fn attempt_schema_never_carries_body_or_header_content() {
                 endpoint: [7; 32],
                 session: Some("the-secret-value"),
             }),
+            body: None,
         };
         let rendered = format!("{attempt:?}").to_ascii_lowercase();
         assert!(

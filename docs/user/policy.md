@@ -386,6 +386,56 @@ http:request gate: policy denied this operation on 'api.example.com:443/v1//admi
   path, such as `context.input.path like "*/admin"`, refuses `/v1//admin` and also
   `/v1/users/admin`, and it permits `/v1/admin/` and `/v1/admin/export`.
 
+### Permit a request by a field of its JSON body
+
+A search API takes a `POST` whose JSON body names a space, and the agent may search one space. This
+rule needs the experimental [`[http-body.<label>]`](config.md#http-bodylabel) table, which declares
+the field:
+
+```toml
+[experimental-features]
+http-body-conditions = true
+
+[http-body.search]
+destinations = ["api.example.com/v1/search"]
+methods = ["POST"]
+fields.space = { pointer = "/filter/space", type = "string" }
+```
+
+```text
+@id("api_connect")
+permit (principal, action == Box::Action::"net:connect", resource)
+when { context.input.host == "api.example.com" };
+
+@id("search_engineering")
+permit (principal, action == Box::Action::"http:request", resource)
+when {
+  context.input.host == "api.example.com" &&
+  context.input.path == "/v1/search" &&
+  context.input has body &&
+  context.input.body has space &&
+  context.input.body.space == "engineering"
+};
+```
+
+| Request body | Decision | Rule |
+|---|---|---|
+| `{"filter": {"space": "engineering"}}` | Permitted | `search_engineering` |
+| `{"filter": {"space": "finance"}}` | Refused | none matches |
+| `{"query": "x"}`, with no `/filter/space` | Refused | none matches |
+| `{"filter": {"space": 7}}`, or a gzip body | Refused | `<http-body-refused>` |
+
+- The value of `space` is recorded in the box's durable history on each request. Declare only
+  fields whose values may stay there.
+- The gateway reads bodies only on the routes the table names. A request to another path carries no
+  `body`, so this rule doesn't permit it.
+- Write the condition as a `permit` that requires the field, as this one does. A `forbid` on a bad
+  value is bypassed by a body that leaves the field out, by a method the table doesn't list, such as
+  a `GET` with a body, or by a path the table doesn't match. List every method that carries a body,
+  and add the backstop that
+  [a `forbid` on a body field can be bypassed](config.md#a-forbid-on-a-body-field-can-be-bypassed)
+  shows. The gateway compares values exactly, so `"Engineering"` doesn't match `"engineering"`.
+
 ### Bind a credential to one host and one method
 
 A `POST` to the Bedrock host on port 443 goes out with the key the box holds. Every other method on

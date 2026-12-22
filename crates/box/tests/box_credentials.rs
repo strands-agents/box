@@ -3108,6 +3108,107 @@ fn policy_explanations_reach_the_contained_http_and_remote_mcp_workload() {
     }
 }
 
+/// Serve plain HTTP on `listener`, answering `200` to each request and counting the bodies.
+fn serve_plain(listener: TcpListener, bodies: Arc<Mutex<Vec<String>>>) {
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") && head.len() < 16 * 1024 {
+                match stream.read(&mut byte) {
+                    Ok(1) => head.push(byte[0]),
+                    _ => break,
+                }
+            }
+            let head = String::from_utf8_lossy(&head).into_owned();
+            if head.is_empty() {
+                continue;
+            }
+            let length: usize = head
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                .and_then(|(_, value)| value.trim().parse().ok())
+                .unwrap_or(0);
+            let mut body = vec![0; length];
+            if stream.read_exact(&mut body).is_err() {
+                continue;
+            }
+            bodies
+                .lock()
+                .expect("upstream lock")
+                .push(String::from_utf8_lossy(&body).into_owned());
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+        }
+    });
+}
+
+/// A run reads the fields an `[http-body]` table declares, and its policy decides on them.
+///
+/// This goes through `create` and `run`, so it proves the run hands the table's route to its
+/// gateway and opens its policy engine with the declared fields. Either missing refuses the
+/// permitted body too: no route gives no `body`, and an engine without the declaration can't
+/// take a request that carries one.
+#[test]
+fn a_run_decides_a_request_by_a_field_its_http_body_table_declares() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+    let authority = upstream.local_addr().unwrap().to_string();
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    serve_plain(upstream, Arc::clone(&bodies));
+    let policy = r#"
+permit(principal, action == Box::Action::"net:connect", resource);
+@id("engineering_search")
+permit(principal, action == Box::Action::"http:request", resource)
+when {
+  context.input has body &&
+  context.input.body has space &&
+  context.input.body.space == "engineering"
+};
+"#;
+    let config = format!(
+        "[experimental-features]\nhttp-body-conditions = true\n\n\
+         [http-body.search]\ndestinations = [\"{authority}/v1/search\"]\nmethods = [\"POST\"]\n\
+         fields.space = {{ pointer = \"/filter/space\", type = \"string\" }}\n"
+    );
+    let box_ = Request::with_config("http-body", policy, &config).expect();
+    let url = format!("http://{authority}/v1/search");
+    let replies = trace_probe(
+        &box_,
+        &json!([
+            { "url": url, "body": { "filter": { "space": "engineering" } } },
+            { "url": url, "body": { "filter": { "space": "finance" } } },
+            { "url": url, "body": { "filter": { "space": ["engineering"] } } },
+        ]),
+    );
+    let statuses: Vec<_> = replies
+        .iter()
+        .map(|reply| reply["status"].clone())
+        .collect();
+    assert_eq!(
+        statuses,
+        [json!(200), json!(403), json!(403)],
+        "{replies:?}"
+    );
+    assert!(
+        replies[2]["body"]
+            .as_str()
+            .unwrap()
+            .contains("<http-body-refused>"),
+        "{replies:?}"
+    );
+    assert_eq!(
+        *bodies.lock().unwrap(),
+        [r#"{"filter":{"space":"engineering"}}"#],
+        "only the permitted body reaches the upstream"
+    );
+}
+
 fn trace_probe(box_: &Configured, requests: &Value) -> Vec<Value> {
     let output = box_.run(&[
         env!("CARGO_BIN_EXE_box-egress-probe"),
