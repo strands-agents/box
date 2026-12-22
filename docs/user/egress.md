@@ -95,9 +95,12 @@ route whose server accepts any password, use a long one that does not occur in o
 
 With `query_param`, the gateway replaces the credential as written and its percent-encoded form,
 with the hex digits in uppercase or in lowercase, and with a space written as `%20` or as `+`,
-because the request carries it encoded. It does not match a credential that a server encodes in
-only some places, encodes twice, or writes with uppercase and lowercase hex digits mixed in one
-value.
+because the request carries it encoded. It encodes every byte except letters, digits, `-`, `_`,
+`.`, and `~`. It does not match a credential that a server encodes in only some places, encodes
+twice, writes with uppercase and lowercase hex digits mixed in one value, or encodes with a
+different set of bytes left as they are. For example, Java's `URLEncoder` writes `~` as `%7E` and
+leaves `*` as it is, and JavaScript's `encodeURIComponent` leaves `!`, `'`, `(`, `)`, and `*` as
+they are.
 
 ## Several credentials on one route
 
