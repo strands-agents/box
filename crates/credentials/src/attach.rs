@@ -193,17 +193,9 @@ impl Redactions {
     /// Scan `res` for each wire form of `secret` under `inject`, returning `None` if none leaked.
     pub(crate) fn scan(res: &Inbound<'_>, secret: &Secret, inject: &InjectMode) -> Option<Self> {
         let forms = crate::legs::wire_forms(inject, secret.as_str());
-        // A later form can still sit in an earlier pass's output, so each replaced copy is wiped when
-        // dropped. Best effort: `redact_in_bytes` frees its working copy unwiped when a form is absent,
-        // and a form shorter than the marker can grow that copy and free its first allocation.
-        let mut body: Option<Zeroizing<Vec<u8>>> = None;
-        for form in &forms {
-            let scanned = body.as_ref().map_or(res.body, |body| body.as_slice());
-            if let Some(redacted) = redact_in_bytes(scanned, form.as_bytes()) {
-                body = Some(Zeroizing::new(redacted));
-            }
-        }
-        let body = body.map(|mut body| std::mem::take(&mut *body));
+        // Every form is matched against the original body, so overlapping forms leave no fragment
+        // and none is matched inside a marker. Only ranges are kept, so no copy of a form is made.
+        let body = mask_in_bytes(res.body, forms.iter().map(|form| form.as_bytes()));
         let set_headers: Vec<(String, String)> = res
             .headers
             .iter()
@@ -235,58 +227,48 @@ pub(crate) fn mask_in_str<'a>(
     value: &str,
     forms: impl IntoIterator<Item = &'a str>,
 ) -> Option<String> {
-    // Byte ranges only, so no secret is copied. Each search restarts one character past the last
-    // match, so overlapping copies of one form all count.
+    // A UTF-8 form matches UTF-8 text only at character boundaries, so the masked bytes stay text.
+    let masked = mask_in_bytes(value.as_bytes(), forms.into_iter().map(str::as_bytes))?;
+    Some(String::from_utf8(masked).expect("masking UTF-8 text at its matches keeps it UTF-8"))
+}
+
+/// Mask every stretch of `haystack` that any of `forms` covers with one marker, matching each form
+/// against the original bytes, returning `None` when none appears.
+pub(crate) fn mask_in_bytes<'a>(
+    haystack: &[u8],
+    forms: impl IntoIterator<Item = &'a [u8]>,
+) -> Option<Vec<u8>> {
+    // Byte ranges only, so no secret is copied. Every start is tried, so overlapping copies of one
+    // form all count.
     let mut covered: Vec<(usize, usize)> = Vec::new();
     for form in forms.into_iter().filter(|form| !form.is_empty()) {
-        let mut from = 0;
-        while let Some(found) = value[from..].find(form) {
-            let start = from + found;
-            covered.push((start, start + form.len()));
-            from = start + value[start..].chars().next().map_or(1, char::len_utf8);
-        }
+        covered.extend(
+            haystack
+                .windows(form.len())
+                .enumerate()
+                .filter(|(_, window)| window == &form)
+                .map(|(start, _)| (start, start + form.len())),
+        );
     }
     if covered.is_empty() {
         return None;
     }
     covered.sort_unstable();
-    let mut masked = String::with_capacity(value.len());
+    let mut masked = Vec::with_capacity(haystack.len());
     let mut written = 0;
     let mut covered = covered.into_iter().peekable();
     while let Some((start, mut end)) = covered.next() {
-        // Overlapping ranges merge under one marker. Touching ones keep a marker each, as the body
-        // scrub writes them.
+        // Overlapping ranges merge under one marker. Touching ones keep a marker each, as the
+        // streaming scrub writes them.
         while let Some((_, next_end)) = covered.next_if(|&(next_start, _)| next_start < end) {
             end = end.max(next_end);
         }
-        masked.push_str(&value[written..start]);
-        masked.push_str(REDACTION);
+        masked.extend_from_slice(&haystack[written..start]);
+        masked.extend_from_slice(REDACTION.as_bytes());
         written = end;
     }
-    masked.push_str(&value[written..]);
+    masked.extend_from_slice(&haystack[written..]);
     Some(masked)
-}
-
-/// Replace every occurrence of `needle` in `haystack` with the redaction marker, returning
-/// `Some(new_bytes)` when any was found.
-fn redact_in_bytes(haystack: &[u8], needle: &[u8]) -> Option<Vec<u8>> {
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return None;
-    }
-    let mut out = Vec::with_capacity(haystack.len());
-    let mut i = 0;
-    let mut found = false;
-    while i < haystack.len() {
-        if haystack[i..].starts_with(needle) {
-            out.extend_from_slice(REDACTION.as_bytes());
-            i += needle.len();
-            found = true;
-        } else {
-            out.push(haystack[i]);
-            i += 1;
-        }
-    }
-    found.then_some(out)
 }
 
 /// Extract the `{}` slot of a `template` from a concrete `value`: match the fixed prefix and suffix

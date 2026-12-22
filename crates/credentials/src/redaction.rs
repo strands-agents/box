@@ -1,5 +1,6 @@
 //! Incremental response redaction with credential-sized retained state.
 
+use std::collections::VecDeque;
 use std::fmt;
 
 use zeroize::Zeroizing;
@@ -7,44 +8,122 @@ use zeroize::Zeroizing;
 use crate::attach::{REDACTION, mask_in_str};
 use crate::{InjectMode, Secret};
 
-/// An owned response scrubber that retains a credential-sized tail between body chunks.
+/// An owned response scrubber that finds every form of its credentials in the original body bytes
+/// and writes one marker over each stretch they cover, retaining a credential-sized tail between
+/// body chunks.
 pub struct ResponseRedactor {
-    secret: Zeroizing<String>,
+    forms: Vec<Form>,
+    /// The longest form's byte length, which sets how far back a later match can start.
+    longest: usize,
+    /// The body bytes not yet released, at most `longest - 1` between chunks.
+    held: Zeroizing<Vec<u8>>,
+    /// How many body bytes have been pushed.
+    seen: usize,
+    /// The merged stretches, as body offsets, that end after the released bytes, in order.
+    stretches: VecDeque<(usize, usize)>,
+}
+
+/// One wire form and its matching state.
+struct Form {
+    needle: Zeroizing<String>,
+    /// The Knuth-Morris-Pratt failure table of `needle`.
     fallback: Zeroizing<Vec<usize>>,
     matched: usize,
-    pending: Zeroizing<Vec<u8>>,
-    /// Whether this form is scanned only in an error response, as [`Self::for_status`] decides.
+    /// Whether this form is scanned only in an error response, as [`ResponseRedactor::for_status`]
+    /// decides.
     error_only: bool,
-    /// The scrubber for the credential's next wire form, fed this one's output.
-    next: Option<Box<ResponseRedactor>>,
+}
+
+impl Form {
+    fn new(needle: Zeroizing<String>, error_only: bool) -> Self {
+        let bytes = needle.as_bytes();
+        let mut fallback = Zeroizing::new(vec![0; bytes.len()]);
+        for index in 1..bytes.len() {
+            let mut matched = fallback[index - 1];
+            while matched > 0 && bytes[index] != bytes[matched] {
+                matched = fallback[matched - 1];
+            }
+            if bytes[index] == bytes[matched] {
+                matched += 1;
+            }
+            fallback[index] = matched;
+        }
+        Self {
+            needle,
+            fallback,
+            matched: 0,
+            error_only,
+        }
+    }
+
+    /// Feed one byte, returning whether a copy of the form ends with it.
+    fn step(&mut self, byte: u8) -> bool {
+        let needle = self.needle.as_bytes();
+        while self.matched > 0 && byte != needle[self.matched] {
+            self.matched = self.fallback[self.matched - 1];
+        }
+        if byte != needle[self.matched] {
+            return false;
+        }
+        self.matched += 1;
+        if self.matched < needle.len() {
+            return false;
+        }
+        // Keep the longest proper prefix that is also a suffix, so an overlapping copy still counts.
+        self.matched = self.fallback[needle.len() - 1];
+        true
+    }
 }
 
 impl ResponseRedactor {
-    /// Build one scrubber per wire form of `secret` under `inject`, each feeding the next.
+    /// Build one scrubber for every wire form of `secret` under `inject`.
     pub(crate) fn new(secret: &Secret, inject: &InjectMode) -> Self {
         Self::from_forms(crate::legs::wire_forms(inject, secret.as_str()), Vec::new())
             .expect("a credential always has its literal form")
     }
 
-    /// Chain the non-empty `forms`, then the non-empty `error_forms`, or `None` without a form.
+    /// Scan for the non-empty `forms`, and the non-empty `error_forms` in an error response, or
+    /// `None` without a form.
     pub(crate) fn from_forms(
         forms: Vec<Zeroizing<String>>,
         error_forms: Vec<Zeroizing<String>>,
     ) -> Option<Self> {
-        let tagged = forms
+        let forms = forms
             .into_iter()
             .map(|form| (form, false))
             .chain(error_forms.into_iter().map(|form| (form, true)))
             .filter(|(form, _)| !form.is_empty())
-            .map(|(form, error_only)| Self::for_form(form, error_only, None));
-        Self::link(tagged.collect())
+            .map(|(form, error_only)| Form::new(form, error_only));
+        Self::with_forms(forms.collect())
     }
 
-    /// Scan for `later`'s forms after this scrubber's own.
+    /// Scan for `later`'s forms too, each against the original body. Call it before either has
+    /// scanned a byte.
     pub(crate) fn followed_by(self, later: Self) -> Self {
-        let mut nodes = Self::unlink(self);
-        nodes.extend(Self::unlink(later));
-        Self::link(nodes).expect("both chains hold a form")
+        assert!(
+            self.is_fresh() && later.is_fresh(),
+            "scrubbers are joined before the body"
+        );
+        let mut forms = self.forms;
+        forms.extend(later.forms);
+        Self::with_forms(forms).expect("both scrubbers hold a form")
+    }
+
+    /// A fresh scrubber for `forms`, sized for the longest, or `None` when there are none.
+    fn with_forms(forms: Vec<Form>) -> Option<Self> {
+        let longest = forms.iter().map(|form| form.needle.len()).max()?;
+        Some(Self {
+            forms,
+            longest,
+            held: Zeroizing::new(Vec::with_capacity(longest - 1)),
+            seen: 0,
+            // Stretches are disjoint and end within the last `longest` offsets.
+            stretches: VecDeque::with_capacity(longest),
+        })
+    }
+
+    fn is_fresh(&self) -> bool {
+        self.seen == 0
     }
 
     /// Keep the error-only forms for an error `status` (400 or above), and drop them otherwise.
@@ -52,56 +131,12 @@ impl ResponseRedactor {
     /// Returns `None` when no form is left. Call it before the first body chunk: a scrubber that
     /// has already scanned bytes is returned whole.
     pub fn for_status(self, status: u16) -> Option<Self> {
-        let fresh = std::iter::successors(Some(&self), |redactor| redactor.next.as_deref())
-            .all(|redactor| redactor.matched == 0 && redactor.pending.is_empty());
-        if status >= 400 || !fresh {
+        if status >= 400 || !self.is_fresh() {
             return Some(self);
         }
-        let mut nodes = Self::unlink(self);
-        nodes.retain(|node| !node.error_only);
-        Self::link(nodes)
-    }
-
-    /// Split a chain into its scrubbers, in scan order.
-    fn unlink(self) -> Vec<Self> {
-        let mut nodes = Vec::new();
-        let mut current = Some(self);
-        while let Some(mut node) = current {
-            current = node.next.take().map(|next| *next);
-            nodes.push(node);
-        }
-        nodes
-    }
-
-    /// Join scrubbers into one chain in the given scan order, or `None` when there are none.
-    fn link(nodes: Vec<Self>) -> Option<Self> {
-        nodes.into_iter().rev().fold(None, |next, mut node| {
-            node.next = next.map(Box::new);
-            Some(node)
-        })
-    }
-
-    fn for_form(secret: Zeroizing<String>, error_only: bool, next: Option<Box<Self>>) -> Self {
-        let needle = secret.as_bytes();
-        let mut fallback = Zeroizing::new(vec![0; needle.len()]);
-        for index in 1..needle.len() {
-            let mut matched = fallback[index - 1];
-            while matched > 0 && needle[index] != needle[matched] {
-                matched = fallback[matched - 1];
-            }
-            if needle[index] == needle[matched] {
-                matched += 1;
-            }
-            fallback[index] = matched;
-        }
-        Self {
-            pending: Zeroizing::new(Vec::with_capacity(needle.len() - 1)),
-            secret,
-            fallback,
-            matched: 0,
-            error_only,
-            next,
-        }
+        let mut forms = self.forms;
+        forms.retain(|form| !form.error_only);
+        Self::with_forms(forms)
     }
 
     /// Replace secret occurrences in one header value, returning `None` when it needs no edit.
@@ -112,63 +147,102 @@ impl ResponseRedactor {
     /// Mask every wire form of every scrubber in `redactors` in one header value at once, returning
     /// `None` when it needs no edit.
     pub fn redact_header_all(redactors: &[Self], value: &str) -> Option<String> {
-        mask_in_str(value, redactors.iter().flat_map(Self::forms))
-    }
-
-    /// The wire forms this scrubber and the ones it feeds search for.
-    fn forms(&self) -> impl Iterator<Item = &str> {
-        std::iter::successors(Some(self), |redactor| redactor.next.as_deref())
-            .map(|redactor| redactor.secret.as_str())
+        mask_in_str(
+            value,
+            redactors
+                .iter()
+                .flat_map(|redactor| &redactor.forms)
+                .map(|form| form.needle.as_str()),
+        )
     }
 
     /// Consume a body chunk and return safe bytes, with allocation bounded by the chunk and credential sizes.
     pub fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
-        let needle = self.secret.as_bytes();
-        let mut output = Vec::with_capacity(self.pending.len() + self.matched + chunk.len());
-        output.extend_from_slice(&self.pending);
-        self.pending.clear();
+        // A byte is released once `longest - 1` later bytes are seen: no later match can reach it.
+        let window = self.longest - 1;
+        let held_from = self.seen - self.held.len();
+        let releasing = (self.seen + chunk.len()).saturating_sub(window) - held_from;
+        let mut output = Vec::with_capacity(releasing);
+        let chunk_from = self.seen;
         for &byte in chunk {
-            while self.matched > 0 && byte != needle[self.matched] {
-                let retained = self.fallback[self.matched - 1];
-                output.extend_from_slice(&needle[..self.matched - retained]);
-                self.matched = retained;
-            }
-            if byte == needle[self.matched] {
-                self.matched += 1;
-                if self.matched == needle.len() {
-                    output.extend_from_slice(REDACTION.as_bytes());
-                    self.matched = 0;
+            self.seen += 1;
+            for form in &mut self.forms {
+                if form.step(byte) {
+                    let start = self.seen - form.needle.len();
+                    cover(&mut self.stretches, start, self.seen);
                 }
-            } else {
-                output.push(byte);
+            }
+            if let Some(offset) = self.seen.checked_sub(self.longest) {
+                let original = if offset < chunk_from {
+                    self.held[offset - held_from]
+                } else {
+                    chunk[offset - chunk_from]
+                };
+                release(&mut self.stretches, offset, original, &mut output);
             }
         }
-        // Pad the held prefix to a fixed tail so partial matches do not change release boundaries.
-        let retained = (needle.len() - 1 - self.matched).min(output.len());
-        let ready = output.len() - retained;
-        self.pending.extend_from_slice(&output[ready..]);
-        output.truncate(ready);
-        match &mut self.next {
-            // A later form can still sit in this output, so the copy is wiped when dropped. Best effort:
-            // a form shorter than the marker can grow `output` and release an unwiped allocation.
-            Some(next) => next.push(&Zeroizing::new(output)),
-            None => output,
+        // Keep the last `window` bytes. The capacity reserved for them is never exceeded, so no
+        // copy of a secret prefix is freed unwiped.
+        let keep_from = self.seen.saturating_sub(window).max(held_from);
+        if keep_from <= chunk_from {
+            self.held.drain(..keep_from - held_from);
+            self.held.extend_from_slice(chunk);
+        } else {
+            self.held.clear();
+            self.held
+                .extend_from_slice(&chunk[keep_from - chunk_from..]);
         }
+        output
     }
 
     /// Release the retained tail at clean body completion; drop the scrubber instead on failure.
-    pub fn finish(self) -> Vec<u8> {
-        let mut output = Vec::with_capacity(self.pending.len() + self.matched);
-        output.extend_from_slice(&self.pending);
-        output.extend_from_slice(&self.secret.as_bytes()[..self.matched]);
-        match self.next {
-            Some(mut next) => {
-                let mut scanned = next.push(&Zeroizing::new(output));
-                scanned.extend(next.finish());
-                scanned
-            }
-            None => output,
+    pub fn finish(mut self) -> Vec<u8> {
+        let held_from = self.seen - self.held.len();
+        let mut output = Vec::with_capacity(self.held.len());
+        for (index, &original) in self.held.iter().enumerate() {
+            release(
+                &mut self.stretches,
+                held_from + index,
+                original,
+                &mut output,
+            );
         }
+        output
+    }
+}
+
+/// Add the match `start..end`, which ends at or after every recorded stretch, merging it with each
+/// stretch it overlaps. Touching stretches stay apart, as whole-body masking keeps them.
+fn cover(stretches: &mut VecDeque<(usize, usize)>, start: usize, end: usize) {
+    let mut merged = start;
+    while let Some(&(earlier_start, earlier_end)) = stretches.back() {
+        if earlier_end <= start {
+            break;
+        }
+        merged = merged.min(earlier_start);
+        stretches.pop_back();
+    }
+    stretches.push_back((merged, end));
+}
+
+/// Write the body byte at `offset`, which no later match can cover, as itself, as the marker that
+/// starts its stretch, or not at all inside a stretch.
+fn release(
+    stretches: &mut VecDeque<(usize, usize)>,
+    offset: usize,
+    original: u8,
+    output: &mut Vec<u8>,
+) {
+    match stretches.front() {
+        Some(&(start, end)) if start <= offset => {
+            if offset == start {
+                output.extend_from_slice(REDACTION.as_bytes());
+            }
+            if offset + 1 == end {
+                stretches.pop_front();
+            }
+        }
+        _ => output.push(original),
     }
 }
 
@@ -181,6 +255,7 @@ impl fmt::Debug for ResponseRedactor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::attach::mask_in_bytes;
     use crate::{Destination, Inbound, Redactions};
 
     fn secret(value: &str) -> Secret {
@@ -253,7 +328,7 @@ mod tests {
     }
 
     #[test]
-    fn every_partition_matches_whole_body_greedy_redaction() {
+    fn every_partition_matches_whole_body_masking() {
         for secret_len in 1..=4 {
             for secret_bits in 0..(1 << secret_len) {
                 let value: String = (0..secret_len)
@@ -312,30 +387,65 @@ mod tests {
         assert_eq!(actual, whole_body(&secret, &bearer(), &body));
     }
 
+    /// The capacities of every buffer `redactor` retains, checking each holds credential-sized state.
+    fn retained(redactor: &ResponseRedactor) -> Vec<usize> {
+        assert!(redactor.held.len() < redactor.longest);
+        assert!(redactor.stretches.len() <= redactor.longest);
+        let forms = redactor.forms.iter().flat_map(|form| {
+            assert!(form.matched < form.needle.len());
+            [form.needle.capacity(), form.fallback.capacity()]
+        });
+        [redactor.held.capacity(), redactor.stretches.capacity()]
+            .into_iter()
+            .chain(forms)
+            .collect()
+    }
+
     #[test]
     fn a_long_stream_retains_only_credential_sized_state() {
         let secret = secret(&format!("{}B", "A".repeat(127)));
         let mut redactor = ResponseRedactor::new(&secret, &bearer());
-        let secret_capacity = redactor.secret.capacity();
-        let fallback_capacity = redactor.fallback.capacity();
-        let pending_capacity = redactor.pending.capacity();
+        let initial = retained(&redactor);
         let chunk = [b'A'; 8192];
         let mut emitted = 0;
         for _ in 0..4096 {
             let output = redactor.push(&chunk);
             assert!(output.iter().all(|byte| *byte == b'A'));
             emitted += output.len();
-            assert!(redactor.matched < secret.as_str().len());
-            assert!(redactor.pending.len() + redactor.matched < secret.as_str().len());
-            assert_eq!(redactor.secret.capacity(), secret_capacity);
-            assert_eq!(redactor.fallback.capacity(), fallback_capacity);
-            assert_eq!(redactor.pending.capacity(), pending_capacity);
+            assert_eq!(retained(&redactor), initial);
         }
         emitted += redactor.finish().len();
         assert_eq!(emitted, chunk.len() * 4096);
     }
 
-    /// The password `pw` sits inside the base64 text `dTpwdw==`, so the scan order decides the result.
+    /// Dense matches keep the retained state credential-sized: overlapping copies grow one stretch,
+    /// and touching copies close each stretch as its bytes are released.
+    #[test]
+    fn dense_matches_retain_only_credential_sized_state() {
+        for (values, body, expected) in [
+            // Every byte starts a copy of `aa`, so the whole body is one stretch.
+            (&["aa", "abcdefgh"][..], b'a', b"[REDACTED]".to_vec()),
+            // Every byte is a copy of `b`, so each gets its own marker.
+            (
+                &["b", "abcdefgh"][..],
+                b'b',
+                b"[REDACTED]".repeat(4096 * 64),
+            ),
+        ] {
+            let mut redactor = ResponseRedactor::from_forms(forms(values), Vec::new()).unwrap();
+            let initial = retained(&redactor);
+            let chunk = [body; 4096];
+            let mut output = Vec::new();
+            for _ in 0..64 {
+                output.extend(redactor.push(&chunk));
+                assert_eq!(retained(&redactor), initial, "{values:?}");
+            }
+            output.extend(redactor.finish());
+            assert_eq!(output, expected, "{values:?}");
+        }
+    }
+
+    /// The password `pw` sits inside the base64 text `dTpwdw==`, so one marker covers both.
     #[test]
     fn every_partition_of_a_basic_auth_body_matches_whole_body_redaction() {
         let secret = secret("u:pw");
@@ -364,28 +474,138 @@ mod tests {
             &secret("fake-user:fake-pass-0123"),
             &InjectMode::basic_auth(),
         );
-        let capacities = |redactor: &ResponseRedactor| -> Vec<[usize; 3]> {
-            std::iter::successors(Some(redactor), |form| form.next.as_deref())
-                .map(|form| {
-                    assert!(form.pending.len() + form.matched < form.secret.len());
-                    [
-                        form.secret.capacity(),
-                        form.fallback.capacity(),
-                        form.pending.capacity(),
-                    ]
-                })
-                .collect()
-        };
-        let initial = capacities(&redactor);
-        assert_eq!(initial.len(), 3, "the pair, its base64, and the password");
+        assert_eq!(
+            redactor.forms.len(),
+            3,
+            "the pair, its base64, and the password"
+        );
+        let initial = retained(&redactor);
         let chunk = [b'f'; 8192];
         let mut emitted = 0;
         for _ in 0..256 {
             emitted += redactor.push(&chunk).len();
-            assert_eq!(capacities(&redactor), initial);
+            assert_eq!(retained(&redactor), initial);
         }
         emitted += redactor.finish().len();
         assert_eq!(emitted, chunk.len() * 256);
+    }
+
+    /// The bodies of up to `max_len` bytes over `a` and `b`.
+    fn bodies(max_len: usize) -> impl Iterator<Item = Vec<u8>> {
+        (0..=max_len).flat_map(|len| {
+            (0..1u32 << len).map(move |bits| {
+                (0..len)
+                    .map(|index| if bits & (1 << index) == 0 { b'a' } else { b'b' })
+                    .collect()
+            })
+        })
+    }
+
+    /// Scan `body` split at `first` and `second` through `redactor`.
+    fn split_scan(
+        mut redactor: ResponseRedactor,
+        body: &[u8],
+        first: usize,
+        second: usize,
+    ) -> Vec<u8> {
+        let mut out = redactor.push(&body[..first]);
+        out.extend(redactor.push(&body[first..second]));
+        out.extend(redactor.push(&body[second..]));
+        out.extend(redactor.finish());
+        out
+    }
+
+    /// Several forms, overlapping, nested, touching, or repeated, are each found in the original
+    /// body: every chunk split gives what masking the whole body at once gives.
+    #[test]
+    fn every_partition_of_several_forms_matches_whole_body_masking() {
+        let candidates: Vec<Vec<u8>> = bodies(3).filter(|form| !form.is_empty()).collect();
+        for first_form in &candidates {
+            for second_form in &candidates {
+                let values = [first_form, second_form].map(|form| str::from_utf8(form).unwrap());
+                for body in bodies(6) {
+                    let expected = mask_in_bytes(&body, values.iter().map(|form| form.as_bytes()))
+                        .unwrap_or_else(|| body.clone());
+                    for first in 0..=body.len() {
+                        for second in first..=body.len() {
+                            let redactor =
+                                ResponseRedactor::from_forms(forms(&values), Vec::new()).unwrap();
+                            assert_eq!(
+                                split_scan(redactor, &body, first, second),
+                                expected,
+                                "forms {values:?}, body {body:?}, splits {first}/{second}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Two credentials joined in one scrubber whose secrets overlap, staggered or nested, leave no
+    /// fragment of either, for every chunk split and in either order.
+    #[test]
+    fn joined_credentials_with_overlapping_secrets_leave_no_fragment() {
+        for (one, other, body, expected) in [
+            ("abc123", "123xyz", "x abc123xyz y", "x [REDACTED] y"),
+            ("red", "fred-blue", "a fred-blue b", "a [REDACTED] b"),
+            (
+                "tok-1",
+                "tok-1-long",
+                "<tok-1-long|tok-1>",
+                "<[REDACTED]|[REDACTED]>",
+            ),
+        ] {
+            for (first_secret, second_secret) in [(one, other), (other, one)] {
+                let build = || {
+                    ResponseRedactor::new(&secret(first_secret), &bearer())
+                        .followed_by(ResponseRedactor::new(&secret(second_secret), &bearer()))
+                };
+                let body = body.as_bytes();
+                for first in 0..=body.len() {
+                    for second in first..=body.len() {
+                        let scrubbed = split_scan(build(), body, first, second);
+                        assert_eq!(
+                            scrubbed,
+                            expected.as_bytes(),
+                            "{first_secret} then {second_secret}, splits {first}/{second}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A form that spells part of the marker is matched in the original body only, so no marker the
+    /// scrubber wrote is rewritten.
+    #[test]
+    fn a_form_that_spells_part_of_the_marker_never_rewrites_one() {
+        for (values, body, expected) in [
+            (&["u:RED", "RED"][..], "u:RED", "[REDACTED]"),
+            (&["u:]x1", "]x1"][..], "u:]x1x1", "[REDACTED]x1"),
+            (&["s", "ACTED]"][..], "s ACTED]", "[REDACTED] [REDACTED]"),
+        ] {
+            let body = body.as_bytes();
+            for first in 0..=body.len() {
+                for second in first..=body.len() {
+                    let redactor = ResponseRedactor::from_forms(forms(values), Vec::new()).unwrap();
+                    assert_eq!(
+                        split_scan(redactor, body, first, second),
+                        expected.as_bytes(),
+                        "{values:?}, splits {first}/{second}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The held tail is released only by `finish`; a scrubber dropped on failure releases nothing
+    /// more than `push` already returned.
+    #[test]
+    fn the_tail_is_held_until_a_clean_finish() {
+        let mut redactor = ResponseRedactor::new(&secret("private-value"), &bearer());
+        assert_eq!(redactor.push(b"hello private-val"), b"hello");
+        assert_eq!(redactor.finish(), b" private-val");
     }
 
     fn forms(values: &[&str]) -> Vec<Zeroizing<String>> {

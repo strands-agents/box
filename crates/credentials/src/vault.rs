@@ -633,8 +633,8 @@ impl Vault {
         {
             Self::refuse_customer_created_host(pattern, req.destination.host)?;
             let (attachment, signed) = self.sign_aws(config, scope.as_ref(), &req, paired)?;
-            // A fixed secret bound to this destination can still be echoed back, so its scrubber
-            // runs after the one for the signing credentials.
+            // A fixed secret bound to this destination can still be echoed back, so one scrubber
+            // searches the original body for it and for the signing credentials.
             let redactor = match (
                 signed,
                 paired.then(|| self.response_redactor(req.destination)),

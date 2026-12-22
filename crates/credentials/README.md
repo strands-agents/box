@@ -88,10 +88,12 @@ and returns `None` when no form is left.
 Use `redact_header()` for each header value and `push()` for each body chunk.
 `redact_header_all()` masks a header value for several scrubbers at once. Header masking finds
 every form in the original value and writes one marker over each stretch the forms cover, so
-overlapping forms leave no fragment. Each body form scans the previous form's output, so overlapping
-forms in a body can leave part of one.
+overlapping forms leave no fragment. A body is masked the same way: `push()` matches every form
+in the original bytes, so the result does not depend on how the body is split into chunks. When
+separate scrubbers are chained over one body, each later one scans the earlier ones' output, so
+their overlapping secrets can leave part of one, and a later one can rewrite an earlier marker.
 Each `push()` returns bytes ready for delivery and retains a trailing window of up to one less than
-the byte length of each form it searches for, including any possible secret prefix. At clean
+the byte length of the longest form it searches for, including any possible secret prefix. At clean
 completion, call `finish()` to release the tail; on failure, drop the scrubber. Matches can cross
 chunk boundaries. A small event can wait for more bytes or clean completion. Retained state depends
 on the credential size, not the total response size.

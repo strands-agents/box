@@ -1281,9 +1281,9 @@ fn a_basic_auth_env_route_redacts_the_user_name_alone_only_when_the_password_is_
     }
 }
 
-/// A `basic_auth` user name is scanned after the base64 form, so one inside it leaves it whole.
+/// A `basic_auth` user name inside the base64 value is masked with it under one marker.
 #[test]
-fn a_basic_auth_env_route_scans_the_user_name_after_the_base64_value() {
+fn a_basic_auth_env_route_masks_a_user_name_inside_the_base64_value_once() {
     // `j:` encodes to `ajo=`, which holds the user name `j`; the marker and the wrapper do not.
     let scrubbed = scrubbed_echo(
         "E2E_BASIC_USER_NAME_IN_BASE64",
@@ -1294,49 +1294,43 @@ fn a_basic_auth_env_route_scans_the_user_name_after_the_base64_value() {
     assert_eq!(scrubbed, ["echo [REDACTED] end"; 4]);
 }
 
-/// Known limit of the body scrub, not a goal: each form is scanned over the previous pass's output,
-/// so a password that overlaps an echoed pair keeps the bytes before the pair. A header value is
-/// masked against its original text, so it loses the whole stretch.
+/// Every form is found in the original body, so a password that overlaps an echoed pair is masked
+/// with it under one marker, in a body as in a header.
 #[test]
-fn a_basic_auth_env_route_keeps_part_of_a_password_that_overlaps_an_echoed_pair() {
-    // The pair pass takes `u:abcu`, which breaks the match of the password `abcu` before it.
-    let [streamed, streamed_header, whole, whole_header] = scrubbed_echo(
+fn a_basic_auth_env_route_masks_a_password_that_overlaps_an_echoed_pair() {
+    // The password `abcu` ends where the pair `u:abcu` starts; a pass over the pair's output would
+    // keep `abc`.
+    let scrubbed = scrubbed_echo(
         "E2E_BASIC_ECHO_OVERLAP",
         "u:abcu",
         InjectMode::basic_auth(),
         "abcu:abcu",
     );
-    assert_eq!([streamed, whole], ["echo abc[REDACTED] end"; 2]);
-    assert_eq!([streamed_header, whole_header], ["echo [REDACTED] end"; 2]);
+    assert_eq!(scrubbed, ["echo [REDACTED] end"; 4]);
 }
 
-/// Known limit of the body scrub, not a goal: each form is scanned over the previous pass's output,
-/// so a password that matches text overlapping a marker an earlier pass wrote is replaced there. A
-/// header value is masked against its original text, so its marker stays whole.
+/// Every form is found in the original body, never in a marker the scrub wrote, so a password that
+/// spells part of `[REDACTED]` leaves the marker whole.
 #[test]
-fn a_basic_auth_env_route_rewrites_a_marker_that_holds_the_password() {
-    // The pair pass writes `[REDACTED]`, and the password pass then replaces the `RED` inside it.
-    let [streamed, streamed_header, whole, whole_header] = scrubbed_echo(
+fn a_basic_auth_env_route_keeps_a_marker_whole_when_the_password_spells_part_of_it() {
+    // The password `RED` lies inside the pair, so one marker covers both.
+    let scrubbed = scrubbed_echo(
         "E2E_BASIC_ECHO_MARKER",
         "fake-user:RED",
         InjectMode::basic_auth(),
         "fake-user:RED",
     );
-    assert_eq!([streamed, whole], ["echo [[REDACTED]ACTED] end"; 2]);
-    assert_eq!([streamed_header, whole_header], ["echo [REDACTED] end"; 2]);
+    assert_eq!(scrubbed, ["echo [REDACTED] end"; 4]);
 
-    // The password pass also matches the marker's `]` together with the `x1` after it.
-    let [streamed, streamed_header, whole, whole_header] = scrubbed_echo(
+    // The password `]x1` would match the marker's `]` with the `x1` after it; the original holds
+    // no second copy, so that `x1` passes.
+    let scrubbed = scrubbed_echo(
         "E2E_BASIC_ECHO_MARKER_EDGE",
         "fake-user:]x1",
         InjectMode::basic_auth(),
         "fake-user:]x1x1",
     );
-    assert_eq!([streamed, whole], ["echo [REDACTED[REDACTED] end"; 2]);
-    assert_eq!(
-        [streamed_header, whole_header],
-        ["echo [REDACTED]x1 end"; 2]
-    );
+    assert_eq!(scrubbed, ["echo [REDACTED]x1 end"; 4]);
 }
 
 /// A box-owned `basic_auth` route redacts the password an upstream echoes without its user name.

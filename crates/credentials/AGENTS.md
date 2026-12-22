@@ -9,14 +9,12 @@ request edits, never a credential accessor or an authorization. Keep backend pro
 - `Zeroizing` wipes on drop but does not redact `Debug` or prevent an un-wiped `to_string()` copy.
   A growing buffer can free a secret prefix before the final wipe. Keep capture buffers fixed-size
   and redact diagnostics at construction, including reference bodies and JSON field names.
-- Streaming redaction must equal whole-body greedy redaction across every chunk split. Release its
-  retained tail only on clean EOF; failure discards it. Keep memory bounded by credential length.
-  A `basic_auth` body is scanned one form per pass, each over the previous pass's output, so
-  overlapping forms keep part of one, which
-  `a_basic_auth_env_route_keeps_part_of_a_password_that_overlaps_an_echoed_pair` pins, and a last
-  form that matches text overlapping a marker an earlier pass wrote is replaced there, which
-  `a_basic_auth_env_route_rewrites_a_marker_that_holds_the_password` pins. Closing either means
-  masking the original bytes in one streaming scrubber.
+- Streaming redaction must equal masking the whole body at once across every chunk split: every
+  form is matched in the original bytes, overlapping copies included, and each merged stretch gets
+  one marker. A pass over another pass's output keeps part of an overlapping form and rewrites
+  markers; `every_partition_of_several_forms_matches_whole_body_masking` pins the equivalence.
+  Release the retained tail only on clean EOF; failure discards it. Keep memory bounded by the
+  longest form. Separate scrubbers chained over one body still scan the earlier ones' output.
 - SigV4 intermediate keys and canonical headers/request contain secret material, including session
   tokens. Header-name lists and the hashed string-to-sign do not. Preserve that distinction.
 - Keep destination matching inside `attach_for`; splitting resolution from phantom checking makes
