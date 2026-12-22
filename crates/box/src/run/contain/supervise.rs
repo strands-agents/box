@@ -1577,9 +1577,8 @@ mod tests {
         assert_eq!(connection_limit_for(1_048_576), INGRESS_CONNECTION_CEILING);
     }
 
-    /// **The box holds `[::1]` at the agent's loopback port without listening, so no other program
-    /// listens there while the run lasts, and no caller there reaches a listener**: a client of
-    /// `localhost:<port>` that tries `[::1]` first goes on to `127.0.0.1`.
+    /// **The box holds `[::1]` at the agent's loopback port without listening**: no other program
+    /// can listen there while the run lasts, and no caller there reaches a listener.
     #[tokio::test]
     async fn a_loopback_port_is_held_on_ipv6_without_a_listener() {
         let Some((port, _ipv4)) = testing::a_port_bound_on_ipv4() else {

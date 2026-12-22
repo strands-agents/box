@@ -437,8 +437,8 @@ secret.ref   = "env://LOCAL_LLM_KEY"
 A secret rides a plain request only when every route that matches names `host.box.internal`
 exactly, with a port, and no backend re-routes it. Plain HTTP doesn't check who answers, so the
 secret goes to whatever process holds that port: start the service before the agent. The route
-can't use an `[[agent.ingress]]` port or one of `[agent] loopback_ports`, because each leads back to
-the agent.
+can't use an `[[agent.ingress]]` port, which leads back to the agent, or one of
+`[agent] loopback_ports`, which on macOS is the agent's own server.
 
 - Use `http://`. An `https://` request fails the gateway's certificate check, because a local
   service seldom has a trusted certificate for `host.box.internal`.

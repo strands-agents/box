@@ -882,8 +882,11 @@ loopback_ports = [30123]
   run, and once the box's holds close it can bind the port on every address of the Mac.
 - A local process of any user can connect to the agent's server on `127.0.0.1:<port>`, as with any
   loopback port, so the server needs its own password.
+- The box leaves `127.0.0.1:<port>` free for the agent's server. A program that listens there after
+  the start is the one that the agent's client reaches: before that server binds the port, or after
+  it closes when the program sets `SO_REUSEADDR`.
 - A port of 0, a port named twice, and a port that an `[[agent.ingress]]` entry uses are refused.
-- A secret on `host.box.internal:<port>` is refused, because the gateway would carry it to the
+- A secret on `host.box.internal:<port>` is refused. On macOS the gateway would carry it to the
   agent's own server.
 
 At startup on macOS the box prints each port:
