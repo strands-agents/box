@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 struct RunningBox {
     child: Child,
     /// Where each program of the tree says that it runs.
+    #[cfg(target_os = "macos")]
     directory: std::path::PathBuf,
     descendants: Vec<(u32, String)>,
 }
@@ -261,6 +262,7 @@ fn cleanup_case(kind: &str, trigger: &str) {
         .expect("start actual Box");
     let mut running = RunningBox {
         child,
+        #[cfg(target_os = "macos")]
         directory: directory.clone(),
         descendants: Vec::new(),
     };
@@ -397,7 +399,6 @@ fn captured_tool_case(release: Option<i32>) {
         .unwrap();
     let mut running = RunningBox {
         child,
-        directory: directory.clone(),
         descendants: Vec::new(),
     };
     assert!(eventually(|| tree_ready(&directory)));
@@ -474,7 +475,6 @@ fn killing_box_stops_children_and_descendants_in_a_separate_session() {
         .expect("start Box");
     let mut running = RunningBox {
         child,
-        directory: markers.clone(),
         descendants: Vec::new(),
     };
     assert!(
