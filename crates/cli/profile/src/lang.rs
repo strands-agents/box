@@ -10031,11 +10031,27 @@ mod tests {
         /// The table that holds the keys, as the pages name it.
         table: &'static str,
         keys: &'static [&'static str],
-        /// The reference tables that give each key a row.
+        /// The reference tables of this table's keys, where each word of a row's first cell counts.
         reference: &'static [KeyTable],
+        /// The reference tables of another table's keys, each with the words of its first cells
+        /// that count for this list.
+        borrowed: &'static [(KeyTable, &'static [&'static str])],
         /// The guide's sections, by heading, that name each key in code; none when another test
         /// checks the guide.
         guide: &'static [&'static str],
+    }
+
+    impl KeyList {
+        /// Each reference table, with the words that count for this list when the table is
+        /// borrowed.
+        fn tables(&self) -> impl Iterator<Item = (KeyTable, Option<&'static [&'static str]>)> {
+            let own = self.reference.iter().map(|&table| (table, None));
+            let borrowed = self
+                .borrowed
+                .iter()
+                .map(|&(table, keys)| (table, Some(keys)));
+            own.chain(borrowed)
+        }
     }
 
     #[test]
@@ -10056,9 +10072,13 @@ mod tests {
                 .flat_map(|text| code_words(text))
                 .collect();
             let reference_tables: Vec<String> = list
-                .reference
-                .iter()
-                .map(|(path, heading, header)| format!("{header} under \"{heading}\" in {path}"))
+                .tables()
+                .map(|((path, heading, header), counted)| {
+                    let only = counted
+                        .map(|keys| format!(" only for {keys:?}"))
+                        .unwrap_or_default();
+                    format!("{header} under \"{heading}\" in {path}{only}")
+                })
                 .collect();
             for key in list.keys {
                 let gap = (list.table, *key);
@@ -10148,6 +10168,80 @@ mod tests {
     }
 
     #[test]
+    fn a_row_of_a_borrowed_table_documents_only_the_keys_it_is_borrowed_for() {
+        let mut pages = shipped_pages();
+        // each probe adds a word of the borrowed table's first cells that no other table of its
+        // list names
+        let without_a_row = |table, keys, pages: &Pages| {
+            keys_without_a_row(
+                &KeyList {
+                    keys,
+                    ..key_list(table)
+                },
+                pages,
+            )
+        };
+        // `[egress.<name>]` in "What a pack holds"
+        assert_eq!(
+            without_a_row(
+                "[tool.<name>]",
+                &["env", "filesystem", "storage", "egress"],
+                &pages
+            ),
+            ["egress"]
+        );
+        // `[env]` and `[run]` in "What a pack holds"
+        assert_eq!(
+            without_a_row("[storage]", &["files", "hooks", "env", "run"], &pages),
+            ["env", "run"]
+        );
+        // `kind` and `version` in the `[pack]` table
+        assert_eq!(
+            without_a_row(
+                "the top level",
+                &["extend", "include", "kind", "version"],
+                &pages
+            ),
+            ["kind", "version"]
+        );
+        // `packs` in "What a profile holds"
+        assert_eq!(
+            without_a_row("a profile's [filesystem]", &["deny", "packs"], &pages),
+            ["packs"]
+        );
+        // `program` in "A tool table in the full form"
+        assert_eq!(
+            without_a_row("[tool.<name>.network]", &["program"], &pages),
+            ["program"]
+        );
+        // `type` in "`[mcp.<name>]` in a profile"
+        assert_eq!(
+            without_a_row("[mcp.<name>.mach]", &["type"], &pages),
+            ["type"]
+        );
+        assert_eq!(
+            without_a_row("a pack's [mcp.<name>]", &["type"], &pages),
+            ["type"]
+        );
+        // a route's `url` in "Which fields take a placeholder"
+        assert_eq!(
+            without_a_row("[telemetry.<label>]", &["project", "url"], &pages),
+            ["url"]
+        );
+        // the tool pack's `[run]` table names `command` too
+        delete_row(
+            &mut pages,
+            PROFILES,
+            "A tool table in the full form",
+            "| `command` |",
+        );
+        assert_eq!(
+            keys_without_a_row(&key_list("[tool.<name>]"), &pages),
+            ["command"]
+        );
+    }
+
+    #[test]
     fn a_header_row_documents_no_key() {
         // the tool pack's `[run]` table: the one header row in `key_lists()` with code
         const HEADER: &str = "| `[run]` key | What it does |";
@@ -10159,6 +10253,7 @@ mod tests {
             table: "a fixture",
             keys: &["run", "command"],
             reference: &[(PACKS, "Tool packs", HEADER)],
+            borrowed: &[],
             guide: &[],
         };
         assert_eq!(keys_without_a_row(&run_and_command, &pages), ["run"]);
@@ -10210,56 +10305,84 @@ mod tests {
             "`[mcp.<name>]` in a profile",
             "| Table | Who holds it | What it does |",
         );
+        // the fields of every table that take a placeholder
+        const PLACEHOLDER_FIELDS: KeyTable = (
+            PROFILES,
+            "Which fields take a placeholder",
+            "| Field | Tables |",
+        );
         const FILE_BOUNDARIES: &str = "File boundaries and merge rules";
         const PROGRAM_TRUST: &str = "Tools and program trust";
         vec![
             KeyList {
                 table: "the top level",
                 keys: LANGUAGE_KEYS,
-                reference: &[PROFILE_KEYS, PACK_TABLES, (PACKS, "`[pack]`", KEYS)],
+                reference: &[PROFILE_KEYS, PACK_TABLES],
+                borrowed: &[((PACKS, "`[pack]`", KEYS), &["extend", "include"])],
                 guide: &[FILE_BOUNDARIES],
             },
             KeyList {
                 table: "the top level, for box.toml",
                 keys: BOX_KEYS,
                 reference: &[PROFILE_KEYS],
+                borrowed: &[],
                 guide: &[FILE_BOUNDARIES],
             },
             KeyList {
                 table: "a profile's top level",
                 keys: PROFILE_TOP,
                 reference: &[PROFILE_KEYS],
+                borrowed: &[],
                 guide: &[FILE_BOUNDARIES],
             },
             KeyList {
                 table: "an agent or tool pack's top level",
                 keys: PROGRAM_TABLES,
                 reference: &[PACK_TABLES],
+                borrowed: &[],
                 guide: &[FILE_BOUNDARIES],
             },
             KeyList {
                 table: "[agent]",
                 keys: AGENT_KEYS,
                 reference: &[(PROFILES, "The `[agent]` table", KEYS)],
+                borrowed: &[],
                 guide: &[FILE_BOUNDARIES, "Options, commands, and environment"],
             },
             KeyList {
                 table: "an agent pack's [run]",
                 keys: AGENT_RUN_KEYS,
                 reference: &[(PACKS, "An agent pack's `[run]`", KEYS)],
+                borrowed: &[],
                 guide: &[FILE_BOUNDARIES],
             },
             KeyList {
                 table: "a tool pack's [run]",
                 keys: TOOL_RUN_KEYS,
                 reference: &[TOOL_PACK_RUN],
+                borrowed: &[],
                 guide: &[PROGRAM_TRUST],
             },
             KeyList {
                 table: "[tool.<name>]",
                 keys: TOOL_TABLE_KEYS,
-                // the full form takes the `[run]` keys and the tool pack's tables
-                reference: &[TOOL_TABLE, TOOL_PACK_RUN, PACK_TABLES],
+                reference: &[TOOL_TABLE],
+                // the full form takes the `[run]` keys other than `command`, and the tool pack's
+                // tables
+                borrowed: &[
+                    (
+                        TOOL_PACK_RUN,
+                        &[
+                            "file-watching",
+                            "helpers",
+                            "hosts",
+                            "installation",
+                            "upgrade_http",
+                            "when",
+                        ],
+                    ),
+                    (PACK_TABLES, &["env", "filesystem", "storage"]),
+                ],
                 guide: &[PROGRAM_TRUST],
             },
             KeyList {
@@ -10277,6 +10400,7 @@ mod tests {
                         "| Setting | What it does |",
                     ),
                 ],
+                borrowed: &[],
                 guide: &[
                     "Placeholders, paths, and conditions",
                     "Select incoming storage mounts",
@@ -10285,26 +10409,29 @@ mod tests {
             KeyList {
                 table: "[tool.<name>.network]",
                 keys: NETWORK_KEYS,
-                reference: &[TOOL_TABLE],
+                reference: &[],
+                borrowed: &[(TOOL_TABLE, &["contain_egress"])],
                 guide: &[PROGRAM_TRUST],
             },
             KeyList {
                 table: "[storage]",
                 keys: STORAGE_KEYS,
-                // `files` and `hooks`: the `[[storage.files]]` and `[[storage.hooks]]` rows
-                reference: &[(PACKS, "Storage", KEYS), PACK_TABLES],
+                reference: &[(PACKS, "Storage", KEYS)],
+                borrowed: &[(PACK_TABLES, &["files", "hooks"])],
                 guide: &["Stored files and settings"],
             },
             KeyList {
                 table: "[[storage.hooks]]",
                 keys: HOOK_KEYS,
                 reference: &[(PACKS, "Import hooks: `[[storage.hooks]]`", KEYS)],
+                borrowed: &[],
                 guide: &["Stored files and settings"],
             },
             KeyList {
                 table: "[pack]",
                 keys: HEADER_KEYS,
                 reference: &[(PACKS, "`[pack]`", KEYS)],
+                borrowed: &[],
                 guide: &[FILE_BOUNDARIES],
             },
             KeyList {
@@ -10315,18 +10442,21 @@ mod tests {
                     "What a pack holds",
                     "| Kind | What it is | It can extend |",
                 )],
+                borrowed: &[],
                 guide: &[FILE_BOUNDARIES],
             },
             KeyList {
                 table: "[requires]",
                 keys: REQUIREMENTS,
                 reference: &[(PROFILES, "`[requires]`", KEYS)],
+                borrowed: &[],
                 guide: &[FILE_BOUNDARIES],
             },
             KeyList {
                 table: "[inputs.<name>]",
                 keys: DECLARATION_KEYS,
                 reference: &[(PACKS, "Inputs", KEYS)],
+                borrowed: &[],
                 // the guide's input table: the_editing_guide_documents_every_input_declaration_key
                 // in strands-box-cli
                 guide: &[],
@@ -10334,34 +10464,44 @@ mod tests {
             KeyList {
                 table: "a profile's [filesystem]",
                 keys: PROFILE_LISTS,
-                reference: &[PROFILE_KEYS],
+                reference: &[],
+                borrowed: &[(PROFILE_KEYS, &["deny", "deny_write"])],
                 guide: &["Filesystem access and policy"],
             },
             KeyList {
                 table: "[limits] workload",
                 keys: &*WORKLOAD,
                 reference: &[(PROFILES, "Workload caps", "| Key | What it caps |")],
+                borrowed: &[],
                 guide: &["Options, commands, and environment"],
             },
             KeyList {
                 table: "a pack's [mcp.<name>]",
                 keys: PACK_ADDITION_KEYS,
-                reference: &[MCP_TABLES],
+                reference: &[],
+                borrowed: &[(MCP_TABLES, &["filesystem", "network", "mach"])],
                 guide: &["MCP servers"],
             },
             KeyList {
                 table: "[mcp.<name>.mach]",
                 keys: MACH_LISTS,
-                reference: &[MCP_TABLES],
+                reference: &[],
+                borrowed: &[(MCP_TABLES, &["register", "lookup"])],
                 guide: &["MCP servers"],
             },
             KeyList {
                 table: "[telemetry.<label>]",
                 keys: TELEMETRY_SETTINGS,
-                reference: &[(
-                    PROFILES,
-                    "Which fields take a placeholder",
-                    "| Field | Tables |",
+                reference: &[],
+                borrowed: &[(
+                    PLACEHOLDER_FIELDS,
+                    &[
+                        "destination",
+                        "project",
+                        "region",
+                        "log_group",
+                        "log_stream",
+                    ],
                 )],
                 guide: &["Placeholders, paths, and conditions"],
             },
@@ -10376,10 +10516,10 @@ mod tests {
             .expect("a key list")
     }
 
-    /// The keys of `list` that the first cell of no row of its reference tables names in code.
+    /// The keys of `list` that no first cell of its tables names in code, a borrowed table counting only its words.
     fn keys_without_a_row(list: &KeyList, pages: &Pages) -> Vec<&'static str> {
         let mut named = BTreeSet::new();
-        for &(path, heading, header) in list.reference {
+        for ((path, heading, header), counted) in list.tables() {
             // a table under a subheading is the subheading's
             let own: Vec<&str> = section(pages, path, heading)
                 .into_iter()
@@ -10398,7 +10538,11 @@ mod tests {
                 // after the header row and the row of dashes
                 .flat_map(|table| table.iter().skip(2))
                 .filter_map(|row| row.strip_prefix('|')?.split('|').next());
-            named.extend(first_cells.flat_map(code_words));
+            named.extend(
+                first_cells
+                    .flat_map(code_words)
+                    .filter(|word| counted.is_none_or(|keys| keys.contains(word))),
+            );
         }
         list.keys
             .iter()
