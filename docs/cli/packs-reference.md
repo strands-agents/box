@@ -291,8 +291,18 @@ directories that the agent needs, and leave the key out for an agent that runs n
 - When the box starts, Box Core prints a warning for each one: `<folder> is both writable and
   executable`.
 - On Linux, a library or a program there also needs each system library that it links. Let the agent read
-  the folder that holds them, such as `{ path = "/usr/lib64", optional = true, when = "linux" }` in
-  `[filesystem] read`.
+  the folder that holds them on each distribution, in `[filesystem] read`:
+
+  ```toml
+  read = [
+    # Amazon Linux, Fedora, and RHEL
+    { path = "/usr/lib64", optional = true, when = "linux" },
+    # Debian and Ubuntu, on Intel and on Arm
+    { path = "/usr/lib/x86_64-linux-gnu", optional = true, when = "linux" },
+    { path = "/usr/lib/aarch64-linux-gnu", optional = true, when = "linux" },
+  ]
+  ```
+
 - `box` still finds no program of its own there, such as a tool or the value of a `program` input.
 
 ### Copy files into storage
