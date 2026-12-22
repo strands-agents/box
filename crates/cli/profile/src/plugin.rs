@@ -24,7 +24,7 @@ pub const SECRET_SOURCE: &str = "secret-source";
 /// connects to.
 pub const ENRICHMENT: &str = "enrichment";
 
-/// The longest body a body plugin's helper can read, as Box Core bounds `max-body-bytes`.
+/// The longest body a body plugin's helper can read; Box Core refuses a larger `max-body-bytes`.
 const MAXIMUM_BODY_BYTES: i64 = 16 * 1024 * 1024;
 
 /// The table of a plugin that names its program and how Box Core reads the program's output.
@@ -2595,7 +2595,7 @@ mod tests {
         shelf.enrichment(
             "classifier",
             "entry = \"pii\"\nsubject = \"body\"\noutput = \"labels\"\n\
-             labels = [\"secret\", \"government_id\"]\nmax_body_bytes = 4096\n",
+             labels = [\"secret\", \"government_id\"]\nmax_body_bytes = 16777216\n",
             BLOCKLIST_BODY,
         );
         let layers = shelf
@@ -2603,14 +2603,14 @@ mod tests {
             .expect("a chain");
         let wanted: toml::Value = toml::from_str(
             "[pii]\nprotocol = \"box.enrichment.v1\"\nsubject = \"body\"\n\
-             labels = [\"secret\", \"government_id\"]\nmax-body-bytes = 4096\n\
+             labels = [\"secret\", \"government_id\"]\nmax-body-bytes = 16777216\n\
              command = [\"${{ inputs.blocklist.path }}\", \"--quiet\"]\n",
         )
         .expect("TOML");
         assert_eq!(
             layers[0].table[ENRICHMENT], wanted,
-            "the header's body subject and limit reach Box Core's table, the limit in Core's \
-             spelling"
+            "the header's body subject and limit, up to Core's largest, reach Box Core's table, \
+             the limit in Core's spelling"
         );
     }
 
