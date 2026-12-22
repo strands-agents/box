@@ -289,7 +289,7 @@ directories that the agent needs, and leave the key out for an agent that runs n
 
 - `box run` stops when a tool or an MCP server can write one of these directories.
 - When the box starts, Box Core prints a warning for each one: `<folder> is both writable and
-  executable`.
+  executable`. `box profile show` lists these directories on its `runnable` line.
 - On Linux, a library or a program there also needs each system library that it links. Let the agent read
   the folder that holds them on each distribution, in `[filesystem] read`:
 
