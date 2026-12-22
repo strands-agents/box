@@ -361,9 +361,9 @@ fn open_upstream_within(
     for address in pinned.pinned_addrs() {
         // Checked before the address is decided, so a spent budget claims no permit it cannot
         // record an outcome for, and the addresses left are neither decided nor dialed.
-        let Some(bound) = budget.next_dial(Instant::now()) else {
+        if budget.next_dial(Instant::now()).is_none() {
             break;
-        };
+        }
         // A deny-only floor beneath policy, not a destination list: a dial to the gateway's own
         // listener connects the gateway to itself, so the request meets the gateway in place of a
         // service and holds a second connection slot. Decided before policy, so no permit can open
@@ -431,6 +431,14 @@ fn open_upstream_within(
             correlation.clone(),
         );
 
+        // Recomputed after the decision, so the time policy took to decide comes out of the dial's
+        // bound and the last dial cannot overrun the budget by it.
+        let Some(bound) = budget.next_dial(Instant::now()) else {
+            permit
+                .record_outcome(EffectOutcome::ConnectFailed(io::ErrorKind::TimedOut))
+                .map_err(|_| OpenUpstreamError::Failed)?;
+            break;
+        };
         let upstream = match dial(address, bound) {
             Ok(upstream) => upstream,
             Err(error) => {
@@ -1001,6 +1009,116 @@ mod tests {
         assert!(
             elapsed < total + Duration::from_secs(1),
             "the request ends near its budget, after {elapsed:?}"
+        );
+    }
+
+    /// An authority that permits every address after holding each decision for `delay`, keeping
+    /// each outcome recorded on an address decision.
+    struct SlowDecisions {
+        delay: Duration,
+        decided: AtomicUsize,
+        recorded: Arc<Mutex<Vec<EffectOutcome>>>,
+    }
+
+    impl EffectInterceptor for SlowDecisions {
+        fn intercept(&self, attempt: &EffectAttempt<'_>) -> io::Result<Box<dyn EffectPermit>> {
+            if let EffectAttempt::Connect { .. } = attempt {
+                self.decided.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(self.delay);
+                return Ok(Box::new(HostPermit(Arc::clone(&self.recorded))));
+            }
+            Ok(Box::new(NoopPermit))
+        }
+    }
+
+    /// What opening under a slow policy returned, decided, and dialed.
+    struct SlowOpen {
+        result: std::result::Result<TcpStream, OpenUpstreamError>,
+        policy: Arc<SlowDecisions>,
+        dialed: Vec<(SocketAddr, Duration)>,
+    }
+
+    /// Open two pinned addresses within `total` under a policy that holds each decision for
+    /// `delay`, keeping the address and bound of each dial.
+    fn open_under_slow_policy(total: Duration, delay: Duration) -> SlowOpen {
+        let policy = Arc::new(SlowDecisions {
+            delay,
+            decided: AtomicUsize::new(0),
+            recorded: Arc::default(),
+        });
+        let shared = state(policy.clone());
+        let port = 9;
+        let pinned = PinnedDestination::from_ips(port, vec![IpAddr::V4(Ipv4Addr::LOCALHOST); 2]);
+        let budget = DialBudget::starting(Instant::now(), total, Duration::from_secs(3));
+        let mut dialed = Vec::new();
+        let result = open_upstream_within(
+            &shared,
+            &connect_to("slow-policy.test", port),
+            &pinned,
+            &RequestId::new("test"),
+            &budget,
+            |address, bound| {
+                dialed.push((address, bound));
+                Err(io::Error::from(io::ErrorKind::ConnectionRefused))
+            },
+        );
+        SlowOpen {
+            result,
+            policy,
+            dialed,
+        }
+    }
+
+    /// A decision that outlasts the budget leaves no time to dial: the address is not dialed, its
+    /// permit records a timed-out connect, and the addresses left are neither decided nor dialed.
+    #[test]
+    fn a_decision_that_spends_the_budget_leaves_no_dial() {
+        let SlowOpen {
+            result,
+            policy,
+            dialed,
+        } = open_under_slow_policy(Duration::from_millis(200), Duration::from_millis(400));
+        assert!(matches!(result, Err(OpenUpstreamError::Failed)));
+        assert!(
+            dialed.is_empty(),
+            "no dial starts once the decision spent the budget: {dialed:?}"
+        );
+        assert_eq!(policy.decided.load(Ordering::SeqCst), 1);
+        assert!(
+            matches!(
+                policy.recorded.lock().unwrap().as_slice(),
+                [EffectOutcome::ConnectFailed(io::ErrorKind::TimedOut)]
+            ),
+            "the permit records a timed-out connect: {:?}",
+            policy.recorded.lock().unwrap()
+        );
+    }
+
+    /// The time policy takes to decide an address comes out of that address's dial, so the dial
+    /// gets only the budget left after the decision.
+    #[test]
+    fn a_dial_gets_only_the_budget_left_after_its_decision() {
+        let (total, delay) = (Duration::from_millis(400), Duration::from_millis(150));
+        let SlowOpen {
+            result,
+            policy,
+            dialed,
+        } = open_under_slow_policy(total, delay);
+        assert!(matches!(result, Err(OpenUpstreamError::Failed)));
+        let first = dialed.first().expect("the first address is dialed");
+        assert!(
+            !first.1.is_zero() && first.1 <= total - delay,
+            "the first dial's bound excludes the decision's {delay:?}: {dialed:?}"
+        );
+        assert!(
+            matches!(
+                policy.recorded.lock().unwrap().first(),
+                Some(EffectOutcome::ConnectFailed(
+                    io::ErrorKind::ConnectionRefused
+                ))
+            ),
+            "the dialed permit records its own failure: {:?}",
+            policy.recorded.lock().unwrap()
         );
     }
 

@@ -223,7 +223,9 @@ sandbox](./containment.md#a-tools-leaf-box) covers what it can reach.
 ### Network requests
 
 `curl` sends its requests through the egress gateway, which decides `net:connect` and `http:request`
-for it, as for the agent's own traffic. The Shell raises no network decision of its own. See [the
+for it, as for the agent's own traffic. The Shell waits at most two seconds for the gateway to
+accept its connection, so a gateway that does not accept fails the command rather than holding it.
+The Shell raises no network decision of its own. See [the
 Shell's outbound HTTP goes through the egress
 gateway](decisions.md#shell-network-goes-through-the-egress-gateway). Before sending a request, the
 Shell refuses URLs naming `localhost` or a literal local address. See [how traffic reaches the
