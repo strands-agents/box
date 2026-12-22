@@ -96,7 +96,7 @@ While the agent runs, a one-line banner below it shows the profile, your project
 box just allowed or denied. A new denial stays highlighted for five seconds.
 
 The agent can write to your clipboard, as any program in your terminal can. The banner then says
-**CLIPBOARD CHANGED**, until five seconds after you next press a key or move the mouse there. If you
+**CLIPBOARD CHANGED**, until five seconds after you next press a key, click or scroll there. If you
 didn't copy anything, look at it before you paste. When the run ends before that, `box` says it again
 after the run.
 

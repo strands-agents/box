@@ -493,7 +493,7 @@ impl Banner {
 pub(super) enum ClipboardWrite {
     /// The user did nothing since the write, so nobody may be there.
     Unseen,
-    /// The user's first key or mouse move after the write.
+    /// The user's first key, click or scroll after the write.
     SeenAt(Instant),
 }
 

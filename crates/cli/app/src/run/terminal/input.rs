@@ -30,7 +30,7 @@ pub(super) struct Input {
     mouse_captured: bool,
     pub(super) selecting: bool,
     pub(super) actions: Vec<Action>,
-    /// Whether the user pressed a key or used the mouse with a banner on screen, until `take_user`.
+    /// Whether the user pressed a key, clicked or scrolled with a banner on screen, until `take_user`.
     user: bool,
     /// Whether the agent has the start of a terminal's reply, and its end has not come.
     reply_cut: bool,
@@ -73,7 +73,8 @@ impl Input {
     }
 
     /// Whether the user was at the terminal since the last call. A reply of the terminal does not
-    /// count, and neither does a focus report, because the agent can cause both.
+    /// count, and neither does a focus report, because the agent can cause both, nor a pointer that
+    /// only moves.
     pub(super) fn take_user(&mut self) -> bool {
         std::mem::take(&mut self.user)
     }
@@ -187,7 +188,8 @@ impl Input {
         if click.column == 0 || click.row == 0 {
             return;
         }
-        self.user |= self.banner_shown;
+        // Some terminals report a pointer that crosses a window in the background.
+        self.user |= self.banner_shown && !click.hover();
         let column = click.column - 1;
         self.pointer = u16::try_from(click.row)
             .ok()
@@ -306,8 +308,8 @@ mod tests {
             .next_back()
     }
 
-    /// **Only the user counts as the user**: a terminal answers a query and reports its focus with no
-    /// one there, also when the reply comes in two parts, and the agent causes both.
+    /// **Only the user counts as the user**: a terminal answers a query, reports its focus, and reports
+    /// a pointer that crosses it with no one there. A reply can come in two parts.
     #[test]
     fn a_reply_of_the_terminal_is_not_the_user() {
         let mut input = Input::new();
@@ -332,8 +334,14 @@ mod tests {
             assert!(user(&mut input, b"x", false), "the reply ended");
         }
         assert!(!user(&mut input, b"\x1b[O\x1b[I", false));
+        assert!(!user(&mut input, b"\x1b[<35;4;2M\x1b[<39;5;2M", false));
         assert!(user(&mut input, b"x", false), "the user is back");
-        for used in [b"\x1b[A".as_slice(), b"\x1b[<35;4;2M", b"\x1b[200~"] {
+        for used in [
+            b"\x1b[A".as_slice(),
+            b"\x1b[<0;4;2M",
+            b"\x1b[<65;4;2M",
+            b"\x1b[200~",
+        ] {
             assert!(user(&mut input, used, false), "{used:?}");
             input.paste = false;
         }
