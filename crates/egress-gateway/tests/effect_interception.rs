@@ -845,6 +845,59 @@ fn a_request_attempt_lends_the_body_the_workload_sent() {
     );
 }
 
+/// A credential placeholder the workload puts in its body reaches the lent body unchanged: the
+/// credential capability edits only headers, the path, and the query, so a body helper reads the
+/// workload's own bytes and never the real secret, even on a route that attaches one.
+#[test]
+fn a_lent_body_keeps_a_credential_placeholder_and_never_holds_the_secret() {
+    const SECRET: &str = "sk_live_never_in_a_lent_body";
+    let host = "lendcred.test";
+    let upstream = TlsUpstream::start(host);
+    let (controls, authorization) = credential_route(host, upstream.port(), SECRET);
+    let phantom = authorization.trim_start_matches("Bearer ").to_string();
+    let shared = Arc::new(Mutex::new(Vec::new()));
+    let handle = MitmInterceptor::start(
+        config_for(host, &upstream),
+        controls,
+        Arc::new(RecordingInterceptor::allowing(shared.clone())),
+    )
+    .unwrap();
+    let body = format!(r#"{{"token":"{phantom}"}}"#);
+    let mut client = WorkloadClient::connect(proxy_port(&handle), host, upstream.port());
+    client.send_request(
+        "POST",
+        "/items",
+        &[("Authorization", authorization.as_str())],
+        body.as_bytes(),
+    );
+    assert_eq!(client.read_status(), 200);
+    let seen = upstream.last_request().raw.clone();
+    assert!(
+        seen.contains(SECRET),
+        "the route attaches the real secret: {seen}"
+    );
+
+    let lent: Vec<BodySeen> = shared
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|event| match event {
+            Event::Attempt(AttemptSnapshot::HttpRequest { body, .. }) => Some(body.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(lent, vec![BodySeen::Held(body.clone().into_bytes())]);
+    let BodySeen::Held(bytes) = &lent[0] else {
+        unreachable!()
+    };
+    assert!(
+        !bytes
+            .windows(SECRET.len())
+            .any(|window| window == SECRET.as_bytes()),
+        "the lent body never holds the secret"
+    );
+}
+
 /// A plain-HTTP upstream on loopback that reads one request, keeps its body after the first
 /// `answer_after` bytes, and answers `reply`. Returns its port and the body it read.
 fn plain_upstream(

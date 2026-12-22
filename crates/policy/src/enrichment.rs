@@ -512,17 +512,22 @@ impl AnswerScreen {
     }
 
     /// Whether the stateless rules decide each of `requests`, one request with each answer its
-    /// entries can give, alike: the same `forbid`s hold or not, and the same `permit`s, with no
-    /// rule that cannot be evaluated.
+    /// entries can give, or `None` where one could not be built, alike: the same `forbid`s hold or
+    /// not, and the same `permit`s, with no rule that cannot be evaluated. It stops at the first
+    /// request decided otherwise, so an answer that matters costs two evaluations.
     #[cfg(feature = "egress-adapter")]
-    pub(crate) fn alike(&self, requests: &[cedar_policy::Request]) -> bool {
+    pub(crate) fn alike(
+        &self,
+        requests: impl IntoIterator<Item = Option<cedar_policy::Request>>,
+    ) -> bool {
         let (Some((forbids, permits)), Some((_, entities))) = (&self.exact, &self.fixed) else {
             return false;
         };
         let authorizer = cedar_policy::Authorizer::new();
-        let mut verdicts = requests.iter().map(|request| {
-            let forbidden = authorizer.is_authorized(request, forbids, entities);
-            let permitted = authorizer.is_authorized(request, permits, entities);
+        let mut verdicts = requests.into_iter().map(|request| {
+            let request = request?;
+            let forbidden = authorizer.is_authorized(&request, forbids, entities);
+            let permitted = authorizer.is_authorized(&request, permits, entities);
             let faulted = forbidden.diagnostics().errors().next().is_some()
                 || permitted.diagnostics().errors().next().is_some();
             (!faulted).then(|| {

@@ -636,7 +636,7 @@ unless { context.input.enrichment.threat.answered };
     /// An enricher that reloads its box's policy in the window between the screen's skip and the
     /// decision, and answers from a table when it is asked.
     struct ReloadOnSkip {
-        answers: Arc<Table>,
+        answers: Arc<dyn RequestEnricher>,
         policy: std::sync::OnceLock<Arc<PolicyEngine>>,
         text: String,
     }
@@ -644,6 +644,10 @@ unless { context.input.enrichment.threat.answered };
     impl RequestEnricher for ReloadOnSkip {
         fn enrich(&self, host: &str) -> EnrichmentFacts {
             self.answers.enrich(host)
+        }
+
+        fn enrich_body(&self, request: &policy::BodyRequest<'_>) -> EnrichmentFacts {
+            self.answers.enrich_body(request)
         }
 
         fn skipped(&self, facts: EnrichmentFacts) -> EnrichmentFacts {
@@ -674,7 +678,7 @@ when { context.input.enrichment.threat.labels.contains("malware") };
             EnrichmentAnswer::answered(["malware".to_string()]),
         )]);
         let enricher = Arc::new(ReloadOnSkip {
-            answers: answers.clone(),
+            answers: answers.clone() as Arc<dyn RequestEnricher>,
             policy: std::sync::OnceLock::new(),
             text: format!(
                 r#"{text}
@@ -694,6 +698,39 @@ when {{ context.input.host == "evil.example" }};
             1,
             "the source is asked under the new rules"
         );
+    }
+
+    /// A connect that reads the answer its name's resolution skipped re-checks the skip: after a
+    /// reload that could admit the host, the source is asked and its label refuses the connect.
+    #[test]
+    fn a_reload_between_resolve_and_connect_asks_before_the_connect() {
+        let text = r#"
+@id("allow_api")
+permit (principal, action == Box::Action::"net:connect", resource)
+when { context.input.host == "api.example" };
+@id("block_malware")
+forbid (principal, action == Box::Action::"net:connect", resource)
+when { context.input.enrichment.threat.labels.contains("malware") };
+"#;
+        let enricher = table([(
+            "evil.example",
+            EnrichmentAnswer::answered(["malware".to_string()]),
+        )]);
+        let (policy, interceptor, _history) = threat_box(text, enricher.clone());
+        refusal(interceptor.as_ref(), &resolve("evil.example"));
+        assert_eq!(enricher.asked(), 0, "the resolution is refused unasked");
+        policy
+            .reload(&super::source(&format!(
+                r#"{text}
+@id("allow_evil")
+permit (principal, action == Box::Action::"net:connect", resource)
+when {{ context.input.host == "evil.example" }};
+"#
+            )))
+            .expect("the reload installs");
+        let refused = refusal(interceptor.as_ref(), &connect("evil.example"));
+        assert!(refused.contains("block_malware"), "{refused}");
+        assert_eq!(enricher.asked(), 1, "the connect asks under the new rules");
     }
 
     /// The source is asked whenever its answer could change the decision: a host that only a rule
@@ -1239,17 +1276,18 @@ when { context.input.host != "model.example" && context.input.enrichment.pii.lab
         assert_eq!(enricher.asked(), 0, "no helper read the exempt body");
     }
 
-    /// A remote MCP server's `tools/call` is an MCP decision, not `http:request`, so no body entry
-    /// reads it and its arguments never reach the body helper.
+    /// A message to a remote MCP server is an `http:request` like any other: its body is asked
+    /// about, so a labelled `tools/call` is refused at the request gate, and a clean one passes it.
     #[test]
-    fn a_remote_mcp_call_is_never_sent_to_the_body_helper() {
+    fn a_remote_mcp_message_body_is_asked_about() {
         let enricher = Arc::new(Bodies::default());
         let (_policy, interceptor, _history) = pii_box(PII_OUT, enricher.clone());
-        let arguments = r#"{"note":"my SSN is 078-05-1120"}"#;
-        let body = format!(
-            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"save","arguments":{arguments}}}}}"#
-        );
-        let _ = interceptor.intercept(&EffectAttempt::HttpRequest {
+        let call = |arguments: &'static str| {
+            format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"save","arguments":{arguments}}}}}"#
+            )
+        };
+        let attempt = |body: &'static str, arguments: &'static str| EffectAttempt::HttpRequest {
             host: "mcp.example",
             port: 443,
             method: "POST",
@@ -1264,8 +1302,24 @@ when { context.input.host != "model.example" && context.input.enrichment.pii.lab
                 tool: "save",
                 arguments,
             }),
-        });
-        assert_eq!(enricher.asked(), 0, "no body helper read the MCP call");
+        };
+        let secret: &'static str = call(r#"{"note":"my SSN is 078-05-1120"}"#).leak();
+        let refused = refusal(
+            interceptor.as_ref(),
+            &attempt(secret, r#"{"note":"my SSN is 078-05-1120"}"#),
+        );
+        assert!(
+            refused.contains("http:request gate") && refused.contains("pii_out"),
+            "{refused}"
+        );
+        let clean: &'static str = call(r#"{"note":"hello"}"#).leak();
+        if let Err(error) = interceptor.intercept(&attempt(clean, r#"{"note":"hello"}"#)) {
+            assert!(
+                !error.to_string().contains("http:request gate"),
+                "a clean message passes the request gate: {error}"
+            );
+        }
+        assert_eq!(enricher.asked(), 2);
     }
 
     /// The gateway's view of a body reaches the helper as it is: an encoded body and a body over
@@ -1611,5 +1665,42 @@ permit (principal, action == Box::Action::"websocket:connect", resource);
             })
             .expect("the handshake is admitted");
         assert_eq!(enricher.asked(), 0);
+    }
+
+    /// A reload that lands between the screen's skip of a body and the decision does not lend the
+    /// old rules' skip to the new ones: the body is read, and its label refuses the request.
+    #[test]
+    fn a_reload_after_a_body_skip_reads_the_body() {
+        let text = r#"
+@id("allow_api")
+permit (principal, action == Box::Action::"http:request", resource)
+when { context.input.host == "api.example" };
+@id("pii_out")
+forbid (principal, action == Box::Action::"http:request", resource)
+when { context.input.enrichment.pii.labels.contains("government_id") };
+"#;
+        let bodies = Arc::new(Bodies::default());
+        let enricher = Arc::new(ReloadOnSkip {
+            answers: bodies.clone() as Arc<dyn RequestEnricher>,
+            policy: std::sync::OnceLock::new(),
+            text: format!(
+                r#"{text}
+@id("allow_upload")
+permit (principal, action == Box::Action::"http:request", resource)
+when {{ context.input.host == "upload.example" }};
+"#
+            ),
+        });
+        let (policy, interceptor, _history) = pii_box(text, enricher.clone());
+        let _ = enricher.policy.set(Arc::clone(&policy));
+        let refused = refusal(
+            interceptor.as_ref(),
+            &post(
+                "upload.example",
+                egress_gateway::RequestContent::Held(SECRET_BODY),
+            ),
+        );
+        assert!(refused.contains("pii_out"), "{refused}");
+        assert_eq!(bodies.asked(), 1, "the body is read under the new rules");
     }
 }

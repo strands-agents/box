@@ -650,6 +650,13 @@ unless { context.input.host == "model.example" || context.input.enrichment.pii.a
 `pii_out` alone lets through a body the helper gave no answer about, so a workload could pass it with
 a body over the limit or a `Content-Encoding`; `pii_unanswered` refuses those too.
 
+A body table classifies the bytes the workload chooses to send. It catches what a careless or
+misled agent sends, and it is no boundary against a workload that hides its data: one can encode
+or encrypt a body itself, put the data in the query string or a header, which the helper is not
+sent, or send it in WebSocket frames. To bound where data can go, permit only the destinations the
+agent needs, on `net:connect` and `http:request`, and forbid `websocket:connect` unless the agent
+needs it.
+
 A body table follows the rules of [a host table](#ask-an-enrichment-helper-about-each-host), with
 these differences:
 
@@ -663,8 +670,9 @@ these differences:
 - **The rules decide first.** With the rules above, a request to `model.example` is never asked
   about, because neither rule can refuse it whatever the helper answers. When a `when temporal`
   clause reads a body entry, Box asks about every body.
-- **A body entry rides `http:request` alone.** A `websocket:connect` handshake, the frames of a
-  WebSocket, and the messages Box exchanges with a remote MCP server carry no body entry.
+- **A body entry rides `http:request` alone.** A `websocket:connect` handshake and the frames of a
+  WebSocket carry no body entry. A message to a remote MCP server is an `http:request`, so its
+  body is asked about like any other, before the MCP checks.
 - **The body stays out of Box's records.** Box sends the body to the helper and keeps it nowhere: no
   decision record, log, or history holds it. The helper runs outside every sandbox, as the operator,
   and sees each body it is sent.

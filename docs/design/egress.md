@@ -243,8 +243,10 @@ decision's, on `http:request`, so a request whose host a rule exempts is never a
 keeps no answer about a body, because two bodies rarely repeat and a kept body would be a second
 copy of the workload's data. No record, log, or history holds the body; the history event and the
 decision record carry only the answer. A WebSocket handshake is `websocket:connect`, and the frames
-after it, like the frames of a remote MCP server, are not `http:request`, so no body entry reads
-them.
+after it are not `http:request`, so no body entry reads them. A message to a remote MCP server is
+an `http:request` whose body the gateway holds whole, so it is asked about like any other body.
+Leaving it out would leave the request's declared entry absent, and the request would not
+validate.
 
 ### TLS and `http:request`
 

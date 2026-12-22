@@ -707,10 +707,10 @@ impl DogwoodEngine {
         let Some(sets) = crate::enrichment::answer_sets(names, subject, read) else {
             return false;
         };
-        sets.iter()
-            .map(|facts| unbound(&request.with_enrichment(facts)?))
-            .collect::<Option<Vec<_>>>()
-            .is_some_and(|requests| screen.alike(&requests))
+        screen.alike(
+            sets.iter()
+                .map(|facts| unbound(&request.with_enrichment(facts)?)),
+        )
     }
 
     /// Decide one request at the current point in history.

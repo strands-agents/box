@@ -1234,8 +1234,8 @@ fn mcp_request<'a>(frame: &McpFrame<'a>) -> Request<'a> {
 /// An admitted request's token, or the decision that refused it.
 type Admitted = Result<RequestId, Decision>;
 
-/// The body question of an `http:request` that is neither a WebSocket handshake nor a remote MCP
-/// frame.
+/// The body question of an `http:request` that is not a WebSocket handshake, including a message
+/// to a remote MCP server.
 fn body_request<'a>(effect: &EgressEffectAttempt<'a>) -> Option<BodyRequest<'a>> {
     let EgressEffectAttempt::HttpRequest {
         host,
@@ -1243,7 +1243,6 @@ fn body_request<'a>(effect: &EgressEffectAttempt<'a>) -> Option<BodyRequest<'a>>
         path,
         body,
         websocket: false,
-        mcp: None,
         ..
     } = *effect
     else {
