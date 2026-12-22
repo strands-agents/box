@@ -493,7 +493,10 @@ async fn run_l7_legs(
     };
     if controls.requires_empty_body {
         while let Some(frame) = body.frame().await {
-            let frame = frame.map_err(|error| ProxyError::Io(format!("upstream body: {error}")))?;
+            let frame = frame.map_err(|error| {
+                ProxyError::Io(format!("upstream body: {error}"))
+                    .classified(crate::FailureCategory::DroppedMidResponse)
+            })?;
             if frame.data_ref().is_some_and(|data| !data.is_empty()) {
                 return Ok(WorkloadResponse::refusal(
                     403,

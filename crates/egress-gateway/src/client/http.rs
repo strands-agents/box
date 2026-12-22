@@ -217,6 +217,8 @@ where
         let kind = socket::error_kind(&error);
         let category = if error.is_incomplete_message() {
             FailureCategory::ClosedWithoutReply
+        } else if error.is_parse_too_large() {
+            FailureCategory::ResponseTooLarge
         } else {
             FailureCategory::of_kind(kind)
         };
