@@ -7717,6 +7717,153 @@ mod on_the_host {
         }
     }
 
+    /// **The agent finds a tool that it starts itself under the name that `PATH` gives it**, also
+    /// when that name is a link to a file of another name, in a folder that `PATH` reaches through
+    /// a link, and an operator's own read of the real file is not a second grant.
+    #[test]
+    fn an_agent_starts_a_tool_under_the_name_that_path_found_through_a_linked_folder() {
+        let host = FakeHost::new();
+        let versions = host.home().join(".nvm/versions/node/v26.0.0/bin");
+        std::fs::create_dir_all(&versions).expect("a folder");
+        crate::test_support::binary(&versions.join("node-26"));
+        std::os::unix::fs::symlink("node-26", versions.join("node")).expect("node");
+        let current = host.home().join(".nvm/current");
+        std::os::unix::fs::symlink("versions/node/v26.0.0", &current).expect("a linked folder");
+        let folder = resolved(&versions);
+        let program = folder.join("node-26").display().to_string();
+        operator_pack(
+            &host,
+            "acme",
+            "[run]\ncommand = [\"/usr/bin/true\"]\ntools = [\"node\"]\n\
+             [env]\nPATH = \"/usr/bin:/bin\"",
+        );
+        operator_pack(
+            &host,
+            "reads-node",
+            &format!("[agent.filesystem]\nread = [{program:?}]"),
+        );
+        let generated = host
+            .trial()
+            .with("acme")
+            .with("@box/node")
+            .with("reads-node")
+            .search_path(format!("{}:/usr/bin:/bin", current.join("bin").display()))
+            .generate()
+            .expect("a configuration");
+        let file: toml::Table = toml::from_str(generated.box_toml()).expect("TOML");
+        let agent = &file["agent"];
+        let list = |key: &str| agent["filesystem"][key].as_array().expect("a list").clone();
+        assert!(list("exec").contains(&program.as_str().into()), "{agent}");
+        let name = folder.join("node").display().to_string();
+        assert!(list("read").contains(&name.as_str().into()), "{agent}");
+        assert!(!list("read").contains(&program.as_str().into()), "{agent}");
+        assert_eq!(
+            agent["env"]["PATH"].as_str(),
+            Some(&*format!("/usr/bin:/bin:{}", folder.display()))
+        );
+    }
+
+    /// **A grant that the agent already has is not added again**, because Box Core stops a run that
+    /// grants one thing twice, and the agent still reads both a link and its real file.
+    #[test]
+    fn a_tool_that_the_agent_starts_adds_no_grant_that_another_one_covers() {
+        let host = FakeHost::new();
+        let runtime = host.home().join("runtime");
+        let (bin, lib) = (runtime.join("bin"), runtime.join("lib"));
+        for folder in [&bin, &lib] {
+            std::fs::create_dir_all(folder).expect("a folder");
+        }
+        crate::test_support::binary(&bin.join("node"));
+        crate::test_support::binary(&lib.join("cli"));
+        std::os::unix::fs::symlink("node", bin.join("nodejs")).expect("a second name");
+        std::os::unix::fs::symlink("../lib/cli", bin.join("cli")).expect("a link");
+        for name in ["nodejs", "cli"] {
+            operator_pack(
+                &host,
+                name,
+                &format!(
+                    "kind = \"tool\"\n[inputs.{name}.path]\ntype = \"program\"\nprogram = {name:?}\n\
+                     search = [{{ env = \"PATH\" }}]\n[run]\ncommand = [\"${{{{ inputs.{name}.path }}}}\"]"
+                ),
+            );
+        }
+        let runtime = resolved(&runtime);
+        let at = |path: &str| runtime.join(path).display().to_string();
+        let (bin, lib, whole) = (at("bin"), at("lib"), at(""));
+        let (node, link) = (at("bin/node"), at("bin/nodejs"));
+        let (cli, cli_link) = (at("lib/cli"), at("bin/cli"));
+        let generated = |tools: &str, grants: &str| {
+            operator_pack(
+                &host,
+                "acme",
+                &format!("[run]\ncommand = [\"/usr/bin/true\"]\ntools = {tools}"),
+            );
+            operator_pack(
+                &host,
+                "grants",
+                &format!("[agent.filesystem]\nread_file = []\n{grants}"),
+            );
+            let generated = host
+                .trial()
+                .with("acme")
+                .with("@box/node")
+                .with("nodejs")
+                .with("cli")
+                .with("grants")
+                .search_path(format!("{bin}:/usr/bin:/bin"))
+                .generate()
+                .expect("a configuration");
+            let file: toml::Table = toml::from_str(generated.box_toml()).expect("TOML");
+            ["exec", "read", "metadata"].map(|key| {
+                let list = file["agent"]["filesystem"].get(key);
+                let mut list: Vec<String> = list
+                    .and_then(toml::Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|entry| entry.as_str().map(str::to_string))
+                    .filter(|entry| Path::new(entry).starts_with(&runtime))
+                    .collect();
+                list.sort();
+                list
+            })
+        };
+        let whole = whole.trim_end_matches('/').to_string();
+        let covered = format!("exec = [{whole:?}]\nread = [{whole:?}]");
+        let (reads_bin, reads_lib) = (format!("read = [{bin:?}]"), format!("read = [{lib:?}]"));
+        let reads_file = format!("read = [{cli:?}]");
+        let looks = format!("metadata = [{whole:?}]");
+        for (tools, grants, exec, read, metadata) in [
+            ("[\"node\"]", "", &node, vec![&node], vec![]),
+            ("[\"node\"]", &*covered, &whole, vec![&whole], vec![]),
+            ("[\"node\", \"nodejs\"]", "", &node, vec![&link], vec![]),
+            ("[\"nodejs\", \"node\"]", "", &node, vec![&link], vec![]),
+            ("[\"cli\"]", "", &cli, vec![&cli_link], vec![&bin]),
+            ("[\"cli\"]", &reads_bin, &cli, vec![&bin, &cli], vec![]),
+            (
+                "[\"cli\"]",
+                &reads_lib,
+                &cli,
+                vec![&cli_link, &lib],
+                vec![&bin],
+            ),
+            ("[\"cli\"]", &reads_file, &cli, vec![&cli_link], vec![&bin]),
+            ("[\"cli\"]", &looks, &cli, vec![&cli_link], vec![&whole]),
+        ] {
+            let [has_exec, has_read, has_metadata] = generated(tools, grants);
+            assert_eq!(
+                has_metadata.iter().collect::<Vec<_>>(),
+                metadata,
+                "{tools} {grants}"
+            );
+            assert_eq!(has_exec, std::slice::from_ref(exec), "{tools} {grants}");
+            assert_eq!(
+                has_read.iter().collect::<Vec<_>>(),
+                read,
+                "{tools} {grants}"
+            );
+        }
+    }
+
     #[test]
     fn two_rules_with_one_id_are_refused_in_a_box_with_a_local_mcp_server() {
         let host = FakeHost::new();
@@ -14731,6 +14878,155 @@ fn cache_references_belong_to_a_tool_and_do_not_create_workspace_state() {
     assert!(resolved.storage.tool_states.is_empty());
     crate::run::prepare_storage(&resolved.storage, &scene.home()).expect("storage");
     assert!(!cache.exists());
+}
+
+/// **Each tool reaches the agent's worktrees folder when it can write the project**, so Box Core
+/// starts a program in a worktree there and not in the project. A run creates the folder, never
+/// through a link.
+#[test]
+fn each_tool_reaches_the_agents_worktrees_of_a_project_that_it_can_write() {
+    let scene = Scene::new();
+    scene.share(
+        "rt",
+        "kind = \"tool\"\n[inputs.rt.path]\ntype = \"program\"\nprogram = \"rt\"\n\
+         search = [{ env = \"PATH\" }]\n[run]\ncommand = [\"${{ inputs.rt.path }}\"]",
+    );
+    let text = |access: &str, worktrees: &str| {
+        format!(
+            "packs = [\"@box/rt\"]\n{AGENT}\n[storage]\ndirectories = ['home']\n\
+             worktrees = {worktrees}\n[project]\naccess = '{access}'\n"
+        )
+    };
+    for (access, reached) in [("write", true), ("read", false), ("none", false)] {
+        let resolved = detected(&scene, &text(access, "'home/worktrees'")).expect("a profile");
+        let worktrees = resolved.storage.root.join("agent/home/worktrees");
+        assert_eq!(
+            resolved.storage.worktrees.as_ref(),
+            Some(&worktrees),
+            "{access}"
+        );
+        let named = worktrees.display().to_string();
+        let tool = &resolved.tool["rt"].filesystem;
+        for list in [&tool.read, &tool.write] {
+            assert_eq!(list.contains(&named), reached, "{access}: {list:?}");
+        }
+        if access == "write" {
+            let prepared = || crate::run::prepare_storage(&resolved.storage, &scene.home());
+            prepared().expect("storage");
+            assert!(worktrees.is_dir(), "the run creates the worktrees folder");
+            std::fs::remove_dir(&worktrees).expect("an empty folder");
+            std::os::unix::fs::symlink(scene.workspace(), &worktrees).expect("a planted link");
+            prepared().expect_err("a link in its place stops the run");
+        }
+    }
+    for worktrees in ["'home'", "'data/worktrees'", "'home/../x'", "'/tmp/x'", "1"] {
+        let refused = match detected(&scene, &text("write", worktrees)) {
+            Err(Error::Profile { reason, .. }) => reason,
+            other => panic!("{worktrees}: a refusal, not {other:?}"),
+        };
+        assert!(
+            refused.contains("`[storage] worktrees` is a folder below"),
+            "{worktrees}: {refused}"
+        );
+    }
+}
+
+/// **An agent pack's `[run] tools` lets the agent start a tool's program itself**: the program gets
+/// a read and an exec grant and its folder goes last on the agent's `PATH`; a host without the tool
+/// changes nothing, and so does a tool that the profile lacks. Only an agent pack holds the key.
+#[test]
+fn an_agent_starts_the_tools_that_its_pack_names_when_the_host_has_them() {
+    let scene = Scene::new();
+    scene.share(
+        "rt",
+        "kind = \"tool\"\n[inputs.rt.path]\ntype = \"program\"\nprogram = \"rt\"\n\
+         search = [{ env = \"PATH\" }]\n[run]\ncommand = [\"${{ inputs.rt.path }}\"]",
+    );
+    let pack = |tools: &str, path: &str| {
+        scene.share_raw(
+            "agent",
+            &format!(
+                "[pack]\nname = \"@box/agent\"\nversion = 1\nkind = \"agent\"\n\
+                 include = [\"@box/rt\"]\n[run]\ncommand = [\"/bin/agent\"]\ntools = [{tools}]\n\
+                 [env]\nPATH = \"{path}\"\n"
+            ),
+        );
+    };
+    let text = "packs = [\"@box/agent\"]";
+    let program = real("/usr/bin/true");
+    let folder = Path::new(&program)
+        .parent()
+        .expect("a folder")
+        .display()
+        .to_string();
+    for (path, expected) in [
+        ("/a:/b", format!("/a:/b:{folder}")),
+        (&*format!("{folder}:/b"), format!("{folder}:/b")),
+    ] {
+        pack("\"rt\"", path);
+        let agent = detected(&scene, text).expect("a profile").agent;
+        assert_eq!(agent.filesystem.exec, std::slice::from_ref(&program));
+        assert!(agent.filesystem.read.contains(&program));
+        assert_eq!(agent.env["PATH"], expected);
+    }
+    pack("\"rt\"", "/a:/b");
+    let absent = scene.resolve(&profile(text)).expect("a host without rt");
+    assert!(absent.tool.is_empty(), "{:?}", absent.tool);
+    assert_eq!(absent.agent.filesystem.exec, Vec::<String>::new());
+    assert_eq!(absent.agent.env["PATH"], "/a:/b");
+    let written = detected(
+        &scene,
+        &format!("{text}\n[agent.filesystem]\nwrite = [\"{folder}\"]"),
+    )
+    .expect("a tool that box skips");
+    assert_eq!(written.agent.filesystem.exec, Vec::<String>::new());
+    // A pack that extends it names one more tool, which the profile lacks.
+    scene.share_raw(
+        "more",
+        "[pack]\nname = \"@box/more\"\nversion = 1\nkind = \"agent\"\nextend = [\"@box/agent\"]\n\
+         [run]\ntools = [\"rx\"]",
+    );
+    let more = detected(&scene, "packs = [\"@box/more\"]").expect("a profile without the tool rx");
+    assert_eq!(more.agent.filesystem.exec, std::slice::from_ref(&program));
+    // A tool that only another tool's `extend` brings in is no tool of the profile.
+    scene.share(
+        "on-rt",
+        "kind = \"tool\"\nextend = [\"@box/rt\"]\n[inputs.on-rt.path]\ntype = \"program\"\n\
+         program = \"on-rt\"\nsearch = [{ env = \"PATH\" }]\n[run]\n\
+         command = [\"${{ inputs.on-rt.path }}\"]",
+    );
+    scene.share_raw(
+        "agent",
+        "[pack]\nname = \"@box/agent\"\nversion = 1\nkind = \"agent\"\ninclude = [\"@box/on-rt\"]\n\
+         [run]\ncommand = [\"/bin/agent\"]\ntools = [\"rt\"]\n",
+    );
+    let hidden = detected(&scene, text).expect("a profile");
+    assert!(!hidden.tool.contains_key("rt"), "{:?}", hidden.tool);
+    assert_eq!(hidden.agent.filesystem.exec, Vec::<String>::new());
+    // With no `PATH` in `[env]`, the agent keeps the operator's, so none is written.
+    scene.share_raw(
+        "agent",
+        "[pack]\nname = \"@box/agent\"\nversion = 1\nkind = \"agent\"\ninclude = [\"@box/rt\"]\n\
+         [run]\ncommand = [\"/bin/agent\"]\ntools = [\"rt\"]\n",
+    );
+    let own_path = detected(&scene, text).expect("a profile").agent;
+    assert_eq!(own_path.filesystem.exec, std::slice::from_ref(&program));
+    assert!(!own_path.env.contains_key("PATH"), "{:?}", own_path.env);
+    scene.share_raw(
+        "helper",
+        "[pack]\nname = \"@box/helper\"\nversion = 1\nkind = \"support\"\n[agent]\ntools = [\"rt\"]",
+    );
+    for refused in [
+        format!("{AGENT}\ntools = [\"rt\"]"),
+        format!("packs = [\"@box/helper\"]\n{AGENT}"),
+    ] {
+        match scene.resolve(&profile(&refused)) {
+            Err(Error::Profile { reason, .. }) => {
+                assert!(reason.contains("`tools`"), "{reason}");
+            }
+            other => panic!("a refusal, not {other:?}"),
+        }
+    }
 }
 
 #[test]

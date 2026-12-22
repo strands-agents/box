@@ -198,6 +198,9 @@ pub struct Process {
     pub(crate) workspace: Option<String>,
     #[serde(default, skip_serializing)]
     pub dependency: Vec<String>,
+    /// The tools whose program the agent starts itself, from an agent pack's `[run] tools`.
+    #[serde(default, skip_serializing)]
+    pub(crate) tools: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Filesystem::is_empty")]

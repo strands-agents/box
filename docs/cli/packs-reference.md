@@ -61,12 +61,44 @@ a profile uses and each option they read, and `--full` shows everything they add
 | `command` | Required, here or in an agent pack it extends. The agent's program and its arguments, one string for each. The first element is the program, usually a `program` input. One element after the program can be `{ slot = "agent-args" }`, where a profile's `agent-args` go, and the slot can give `default = [...]` for a profile that sets none. Without a slot, a profile that sets `agent-args` stops with an error. |
 | `dependency` | A list of other tables, such as `["egress.model"]`. It changes nothing about the run. |
 | `file-watching` | See [`file-watching`](profiles-reference.md#file-watching). |
+| `tools` | Optional. The tools whose program the agent starts itself, not through the box's shell, such as `["node"]`. See [Programs that the agent starts itself](#programs-that-the-agent-starts-itself). |
 | `when` | A condition that keeps the agent's `[agent]` table. See [`when`](profiles-reference.md#when). |
 
 A pack can select [incoming storage mounts](profiles-reference.md#incoming-storage-mounts-on-linux)
 in its process's `[filesystem] receive_mounts` list. These selections add to the profile's list
 for that process and grant no access. Guard the setting with `when = "linux"` when the pack
 also runs on macOS.
+
+### Programs that the agent starts itself
+
+The box's shell starts a tool's program in a sandbox of its own. Some agents also start a program
+themselves, such as `node` for a helper script. `[run] tools` names the tools that they may start so:
+
+```toml
+[run]
+command = ["${{ inputs.acme.path }}"]
+tools = ["node"]
+
+[env]
+PATH = "/usr/bin:/bin"
+
+[filesystem]
+exec = ["/usr/bin/env", "${{ pack }}/format.js"]   # a script that starts with `#!/usr/bin/env node`
+read = ["${{ pack }}"]
+read_file = [
+    { path = "/opt/homebrew/etc/openssl@3/openssl.cnf", optional = true, when = "macos" },
+]
+```
+
+- When your profile and your machine have the tool, the agent may read and run its program, and the
+  program's folder goes last on the `PATH` that `[env]` sets. Otherwise, the key changes nothing.
+- The program runs in the agent's sandbox, with the agent's files and network, and with no policy
+  decision for each start.
+- The agent gets the program and nothing else. So the pack adds what the program needs: an `exec`
+  entry for the script and for the `/usr/bin/env` of its `#!` line, a `read` of the script's folder,
+  the settings file that Homebrew's `node` reads, or `GIT_CONFIG_NOSYSTEM = "1"` in `[env]` for `git`
+  on macOS.
+- A tool that a profile writes with `command`, and not with `program`, is not opened.
 
 ## `[pack]`
 
@@ -264,6 +296,7 @@ your project. Each profile gets one storage folder, which every project it runs 
 | Key | What it does |
 | --- | --- |
 | `[storage] directories` | The names of the storage directories. Each name is one folder name, with no `/`. |
+| `[storage] worktrees` | Optional. The folder where the agent keeps its git worktrees of your project, below one of the storage directories, such as `"home/worktrees"`. `box run` creates it. When your project is writable, each tool can read and write it, so a program that the box's shell starts in a worktree runs there. Without this key, `box` runs such a program in your project. |
 
 - Each directory is `~/.strands/box/storage/<profile>/default/agent/<dir>/`, and `${{ storage.<dir> }}`
   names it. `box profile show` prints the folder on its `storage` line.

@@ -407,6 +407,7 @@ fn resolve_tools(
     // After the checks that need every tool, so a script whose interpreter only `extend` brings
     // in still finds that interpreter's table.
     tool::hide_bases(&mut resolved, &mut tools);
+    tool::let_the_agent_start(&mut resolved, &tools, inputs.home);
     resolved.tools = tools;
     Ok((resolved, expanded.mcp_sources))
 }

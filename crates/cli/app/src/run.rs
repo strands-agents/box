@@ -1353,11 +1353,12 @@ fn project_notice(name: &str, project: Option<Project>, path: &str) -> Option<St
     ))
 }
 
-/// Create each storage directory, never through a link.
+/// Create each storage directory and the worktrees folder, never through a link.
 pub(crate) fn prepare_storage(storage: &Storage, home: &Path) -> Result<(), Error> {
     for directory in storage
         .directories
         .iter()
+        .chain(&storage.worktrees)
         .chain(&storage.tool_states)
         .chain(&storage.launcher_caches)
     {

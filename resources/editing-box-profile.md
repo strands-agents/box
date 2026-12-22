@@ -377,7 +377,7 @@ has no top-level keys: every key is in a table, and the file starts with `[pack]
 | File | Accepted contents |
 | --- | --- |
 | Profile | `packs`, `plugins`, `policies`, `agent-args`, `file-attributes`; `[profile]`, `[requires]`, `[options]`, `[limits]`, `[project]`, `[filesystem]` with only `deny` and `deny_write`, `[banner]`, `[experimental-features]`, `[agent]`, `[[agent.ingress]]`, `[tool.<name>]`, `[egress.<name>]`, `[mcp.<name>]`, `[storage]`, `[telemetry]`, `[secret-source.<scheme>]` |
-| Agent pack | `[pack]`, `[requires]`, `[inputs.<name>]`, `[run]` with `command`, `dependency`, `file-watching`, and `when`, then `[env]` and `[filesystem]` for the agent, which `box` reads as `[agent]`, plus `[tool.<name>]`, `[egress.<name>]`, `[storage]`, `[telemetry]`, and `[[mcp-servers]]`. It writes no `[agent]` table. |
+| Agent pack | `[pack]`, `[requires]`, `[inputs.<name>]`, `[run]` with `command`, `dependency`, `file-watching`, `tools`, and `when`, then `[env]` and `[filesystem]` for the agent, which `box` reads as `[agent]`, plus `[tool.<name>]`, `[egress.<name>]`, `[storage]`, `[telemetry]`, and `[[mcp-servers]]`. It writes no `[agent]` table. |
 | Support pack | `[pack]`, `[requires]`, `[inputs.<name>]`, `[agent]`, `[[agent.ingress]]`, `[tool.<name>]`, `[egress.<name>]`, `[storage]`, `[telemetry]`, `[[mcp-servers]]`; `[mcp.<name>]` may add only `filesystem`, `network`, and `mach` grants. No `[run]`, `[env]`, or `[filesystem]`. |
 | Tool pack | `[pack]`, `[requires]`, `[inputs.<name>]` with the program input, `[run]` with `command` and the tool's other keys, then the tool's tables, such as `[env]` and `[filesystem]`. See [Tools](#tools-and-program-trust). |
 | Plugin | `[plugin]` with `name`, `version`, `kind = "secret-source"`, and `scheme`; optional `[requires]`; `[inputs.<name>]`; `[run]` with `command` and optional `output`; `[env]`, where each entry is `NAME = { from = "env:NAME" }` and nothing else; `[protect]` with only `env`, a list of names of `[env]`, and `paths`, a list of path strings. Nothing else: no `[filesystem]` and no `[secret-source.<scheme>]` table. |
@@ -984,6 +984,18 @@ when { context.input.program_path == "/usr/bin/jq" };
 Each lives under `~/.strands/box/storage/<profile>/default/agent/` and is shared by all projects and runs of
 that profile. `${{ storage.config }}` names the example directory. Box creates it, rejects a
 symlink in its place, and supplies agent read/write grants and policy automatically.
+
+`[storage] worktrees` names one folder below a declared directory, such as
+`worktrees = "home/worktrees"`, where the agent keeps its git worktrees of the project. Box creates
+it, and with `[project] access = "write"` each tool reads and writes it, so a program that the box's
+shell starts in a worktree runs there.
+
+An agent pack's `[run] tools`, such as `tools = ["node"]`, names tools whose program the agent
+starts itself: a read and an exec grant on the program, and its folder last on the agent's `PATH`. The
+key adds no tool, and a name that the profile or the host lacks adds nothing, a misspelled one too. It
+adds nothing that the program needs: for a script with `#!/usr/bin/env node`, the pack also grants
+`exec` on the script and on `/usr/bin/env`, `read` on the script's folder, and on macOS a `read_file`
+of Homebrew's `openssl.cnf`; for `git` on macOS, `[env]` sets `GIT_CONFIG_NOSYSTEM = "1"`.
 
 Read the existing copy and its source before changing a `[[storage.files]]` row. Changing the
 host source alone does not update an existing ordinary copy.

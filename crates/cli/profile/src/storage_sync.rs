@@ -936,6 +936,7 @@ mod tests {
             Storage {
                 root: self.root.clone(),
                 directories: vec![self.root.join("config")],
+                worktrees: None,
                 tool_states: Vec::new(),
                 launcher_caches: Vec::new(),
                 files: vec![file.clone()],

@@ -140,7 +140,16 @@ const REFUSED_WITH_A_REASON: &[&str] = &[
 const RUN: &str = "run";
 
 /// The keys of an agent pack's `[run]`.
-const AGENT_RUN_KEYS: &[&str] = &["command", "dependency", "file-watching", "when"];
+const AGENT_RUN_KEYS: &[&str] = &[
+    "command",
+    "dependency",
+    "file-watching",
+    AGENT_TOOLS,
+    "when",
+];
+
+/// The key of an agent pack's `[run]` that names the tools whose program the agent starts itself.
+const AGENT_TOOLS: &str = "tools";
 
 /// The keys of a tool pack's `[run]`.
 const TOOL_RUN_KEYS: &[&str] = &[
@@ -207,7 +216,7 @@ const FILESYSTEM_KEYS: &[&str] = &[
 const NETWORK_KEYS: &[&str] = &["contain_egress"];
 
 /// The keys of `[storage]`.
-const STORAGE_KEYS: &[&str] = &["directories", "files", "hooks"];
+const STORAGE_KEYS: &[&str] = &["directories", "files", "hooks", "worktrees"];
 
 /// The keys of `[pack]`.
 const HEADER_KEYS: &[&str] = &["name", "version", "kind"];
@@ -1451,7 +1460,11 @@ fn check_kind(layer: &mut Layer) -> Result<(), Refusal> {
     }
     refuse_unknown_keys(&layer.table, &[PROFILE_HEADER], &["name"])?;
     refuse_unknown_keys(&layer.table, &["storage"], STORAGE_KEYS)?;
-    refuse_unknown_keys(&layer.table, &["agent"], AGENT_KEYS)?;
+    let mut agent_keys = AGENT_KEYS.to_vec();
+    if is_agent_pack(&layer.table) {
+        agent_keys.push(AGENT_TOOLS);
+    }
+    refuse_unknown_keys(&layer.table, &["agent"], &agent_keys)?;
     refuse_unknown_keys(&layer.table, &["agent", "filesystem"], FILESYSTEM_KEYS)?;
     if let Some(toml::Value::Table(tools)) = layer.table.get("tool") {
         for name in tools.keys() {
@@ -3398,6 +3411,7 @@ fn lift_agent_pack(table: &mut toml::Table) -> Result<(), Refusal> {
     }
     let agent: toml::Table = AGENT_KEYS
         .iter()
+        .chain([&AGENT_TOOLS])
         .filter(|key| **key != "ingress")
         .filter_map(|key| table.remove(*key).map(|value| ((*key).to_string(), value)))
         .collect();
@@ -3802,12 +3816,14 @@ fn replace_pack_ingress(rows: &mut Vec<toml::Value>) {
 }
 
 /// Whether the list at `at` joins across profiles: a filesystem list, an MCP server's `mach` list,
-/// `dependency`, `[storage] directories`, or `[[storage.files]]`. Every other list is replaced, so `command` keeps its order.
+/// `dependency`, the agent's `tools`, `[storage] directories`, or `[[storage.files]]`. Every other
+/// list is replaced, so `command` keeps its order.
 fn joins(at: &[String]) -> bool {
     is_filesystem_list(at)
         || is_receive_mounts(at)
         || at.last().is_some_and(|key| key == "dependency")
         || at == ["storage", "directories"]
+        || at == ["agent", AGENT_TOOLS]
         || matches!(at, [tool, _, storage, list] if tool == "tool" && storage == "storage" && (list == "directories" || list == "files"))
         || at == ["storage", "files"]
         || at == ["storage", "hooks"]
@@ -4097,6 +4113,10 @@ pub struct Inputs<'a> {
 pub struct Storage {
     pub root: PathBuf,
     pub directories: Vec<PathBuf>,
+    /// The folder of a storage directory where the agent keeps its git worktrees of the project,
+    /// from `[storage] worktrees`: a run creates it, and each tool reaches it when it can write the
+    /// project.
+    pub worktrees: Option<PathBuf>,
     /// Each tool's state in storage, which a tool's `storage.directories` names: a run creates
     /// it, and any write grant may reach it.
     pub tool_states: Vec<PathBuf>,
@@ -4319,6 +4339,7 @@ pub(crate) fn expand(
         .cloned()
         .unwrap_or_default();
     let storage = storage_directories(&storage_section, inputs.storage).map_err(refused)?;
+    let worktrees = storage_worktrees(&storage_section, &storage).map_err(refused)?;
     let rows = match storage_section.get("files") {
         None => Vec::new(),
         Some(toml::Value::Array(rows)) => rows.clone(),
@@ -4484,6 +4505,7 @@ pub(crate) fn expand(
     let storage = Storage {
         root: inputs.storage.to_path_buf(),
         directories: resolver.storage.values().cloned().collect(),
+        worktrees,
         tool_states: resolver.states.clone(),
         launcher_caches: Vec::new(),
         files,
@@ -4528,11 +4550,43 @@ fn storage_directories(
     }
     if let Some(key) = section
         .keys()
-        .find(|key| !matches!(key.as_str(), "directories" | "files" | "hooks"))
+        .find(|key| !STORAGE_KEYS.contains(&key.as_str()))
     {
         return Err(format!("`[storage]` holds the unknown key `{key}`"));
     }
     Ok(storage)
+}
+
+/// The folder that `[storage] worktrees` names, below one of `directories`, such as
+/// `home/worktrees`.
+fn storage_worktrees(
+    section: &toml::Table,
+    directories: &BTreeMap<String, PathBuf>,
+) -> Result<Option<PathBuf>, String> {
+    let Some(value) = section.get("worktrees") else {
+        return Ok(None);
+    };
+    let refused = || {
+        format!(
+            "`[storage] worktrees` is a folder below one of `[storage] directories`, such as \
+             \"home/worktrees\", not {value}"
+        )
+    };
+    let text = value.as_str().ok_or_else(refused)?;
+    let mut names = text.split('/');
+    let directory = names
+        .next()
+        .and_then(|name| directories.get(name))
+        .ok_or_else(refused)?;
+    let below: Vec<&str> = names.collect();
+    if below.is_empty() || !below.iter().all(|name| is_one_name(name)) {
+        return Err(refused());
+    }
+    Ok(Some(
+        below
+            .iter()
+            .fold(directory.clone(), |folder, name| folder.join(name)),
+    ))
 }
 
 /// Each directory that a tool's `[storage] directories` names, by name: one folder for each in
