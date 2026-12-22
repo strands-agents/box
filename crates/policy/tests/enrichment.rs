@@ -1,11 +1,11 @@
-//! Enrichment on `net:connect`, through the openers, checks, and adapter a box uses.
+//! Enrichment on `net:connect` and `http:request`, through the openers, checks, and adapter a box uses.
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use policy::{
-    EnrichmentAnswer, EnrichmentFacts, EnrichmentNames, GovernedBox, Operator, Policy,
-    PolicyEngine, PolicyError, Principal, Request, ToolGrammars,
+    EnrichmentAnswer, EnrichmentFacts, EnrichmentNames, EnrichmentSubject, GovernedBox, Operator,
+    Policy, PolicyEngine, PolicyError, Principal, Request, ToolGrammars,
 };
 
 /// A box that refuses a labelled host and a host its source did not answer about.
@@ -36,9 +36,17 @@ fn source(text: &str) -> Vec<Policy> {
     }]
 }
 
+/// Host entries named `declared`, each declaring the labels `malware` and `phishing`.
 fn names(declared: &[&str]) -> EnrichmentNames {
-    EnrichmentNames::new(declared.iter().map(|name| (*name).to_string()))
-        .expect("the names are valid")
+    EnrichmentNames::new(declared.iter().map(|name| host_entry(name))).expect("the names are valid")
+}
+
+fn host_entry(name: &str) -> (String, EnrichmentSubject, Vec<String>) {
+    (
+        name.to_string(),
+        EnrichmentSubject::Host,
+        vec!["malware".to_string(), "phishing".to_string()],
+    )
 }
 
 fn history(directory: &Path) -> (File, PathBuf) {
@@ -99,10 +107,10 @@ fn a_name_a_rule_cannot_read_unquoted_is_refused() {
         &"a".repeat(33),
         "two-words",
     ] {
-        let error = EnrichmentNames::new([refused.to_string()]).expect_err("the name is refused");
+        let error = EnrichmentNames::new([host_entry(refused)]).expect_err("the name is refused");
         assert_eq!(error.name(), refused);
     }
-    assert!(EnrichmentNames::new(["threat_2".to_string(), "a".repeat(32)]).is_ok());
+    assert!(EnrichmentNames::new([host_entry("threat_2"), host_entry(&"a".repeat(32))]).is_ok());
 }
 
 /// A policy that reads an entry's labels and not its answer loads everywhere a box loads policy,
@@ -422,8 +430,8 @@ mod adapter {
 
     use egress_gateway::{EffectAttempt, EffectInterceptor, EffectOutcome};
     use policy::{
-        EgressPolicyInterceptor, EnrichmentAnswer, EnrichmentFacts, GovernedBox, HostEnricher,
-        McpServerKind, PolicyEngine, Principal, ToolCatalogs,
+        EgressPolicyInterceptor, EnrichmentAnswer, EnrichmentFacts, GovernedBox, McpServerKind,
+        PolicyEngine, Principal, RequestEnricher, ToolCatalogs,
     };
 
     use super::{THREAT_POLICY, names, open, threat};
@@ -451,7 +459,7 @@ mod adapter {
         }
     }
 
-    impl HostEnricher for Table {
+    impl RequestEnricher for Table {
         fn enrich(&self, host: &str) -> EnrichmentFacts {
             let earlier = self.asked.fetch_add(1, Ordering::SeqCst);
             threat(
@@ -467,7 +475,7 @@ mod adapter {
     /// The egress interceptor of a box whose policy is `policy` and whose entries `enricher` answers.
     fn interceptor(
         policy: &Arc<PolicyEngine>,
-        enricher: Arc<dyn HostEnricher>,
+        enricher: Arc<dyn RequestEnricher>,
     ) -> Arc<dyn EffectInterceptor> {
         EgressPolicyInterceptor::into_handle_with_discovery(
             Arc::clone(policy),
@@ -487,7 +495,7 @@ mod adapter {
     /// egress interceptor, and the directory that holds its history.
     fn threat_box(
         text: &str,
-        enricher: Arc<dyn HostEnricher>,
+        enricher: Arc<dyn RequestEnricher>,
     ) -> (
         Arc<PolicyEngine>,
         Arc<dyn EffectInterceptor>,
@@ -623,6 +631,69 @@ unless { context.input.enrichment.threat.answered };
             .intercept(&resolve("c2vjcmv0.exfil.example"))
             .expect("the reloaded policy admits the host on its answer");
         assert_eq!(enricher.asked(), 1);
+    }
+
+    /// An enricher that reloads its box's policy in the window between the screen's skip and the
+    /// decision, and answers from a table when it is asked.
+    struct ReloadOnSkip {
+        answers: Arc<Table>,
+        policy: std::sync::OnceLock<Arc<PolicyEngine>>,
+        text: String,
+    }
+
+    impl RequestEnricher for ReloadOnSkip {
+        fn enrich(&self, host: &str) -> EnrichmentFacts {
+            self.answers.enrich(host)
+        }
+
+        fn skipped(&self, facts: EnrichmentFacts) -> EnrichmentFacts {
+            if let Some(policy) = self.policy.get() {
+                policy
+                    .reload(&super::source(&self.text))
+                    .expect("the reload installs");
+            }
+            facts
+        }
+    }
+
+    /// A reload that lands between the screen's skip and the decision does not lend the old rules'
+    /// skip to the new ones: the new rules could admit the host, so the source is asked, and its
+    /// label refuses the host.
+    #[test]
+    fn a_reload_after_a_skip_asks_before_the_new_rules_decide() {
+        let text = r#"
+@id("allow_api")
+permit (principal, action == Box::Action::"net:connect", resource)
+when { context.input.host == "api.example" };
+@id("block_malware")
+forbid (principal, action == Box::Action::"net:connect", resource)
+when { context.input.enrichment.threat.labels.contains("malware") };
+"#;
+        let answers = table([(
+            "evil.example",
+            EnrichmentAnswer::answered(["malware".to_string()]),
+        )]);
+        let enricher = Arc::new(ReloadOnSkip {
+            answers: answers.clone(),
+            policy: std::sync::OnceLock::new(),
+            text: format!(
+                r#"{text}
+@id("allow_evil")
+permit (principal, action == Box::Action::"net:connect", resource)
+when {{ context.input.host == "evil.example" }};
+"#
+            ),
+        });
+        let (policy, interceptor, _history) = threat_box(text, enricher.clone());
+        let _ = enricher.policy.set(Arc::clone(&policy));
+
+        let refused = refusal(interceptor.as_ref(), &resolve("evil.example"));
+        assert!(refused.contains("block_malware"), "{refused}");
+        assert_eq!(
+            answers.asked(),
+            1,
+            "the source is asked under the new rules"
+        );
     }
 
     /// The source is asked whenever its answer could change the decision: a host that only a rule
@@ -835,7 +906,7 @@ when { context.input.host like "dev.*" || context.input.enrichment.threat.labels
     #[derive(Default)]
     struct Recovering(AtomicUsize);
 
-    impl HostEnricher for Recovering {
+    impl RequestEnricher for Recovering {
         fn enrich(&self, _host: &str) -> EnrichmentFacts {
             threat(if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
                 EnrichmentAnswer::unanswered()
@@ -997,5 +1068,548 @@ when temporal { formerly within 3600s (Box::Action::"net:connect"::response{ inp
             after.contains("after_an_answered_connect"),
             "the recorded failed lookup carries the answer: {after}"
         );
+    }
+
+    /// The body entry `pii`, declaring the labels `secret`, `government_id`, and `financial`.
+    fn pii_names() -> policy::EnrichmentNames {
+        policy::EnrichmentNames::new([(
+            "pii".to_string(),
+            policy::EnrichmentSubject::Body,
+            vec![
+                "secret".to_string(),
+                "government_id".to_string(),
+                "financial".to_string(),
+            ],
+        )])
+        .expect("the names are valid")
+    }
+
+    fn pii(answer: EnrichmentAnswer) -> EnrichmentFacts {
+        [("pii".to_string(), answer)].into_iter().collect()
+    }
+
+    /// What a body enricher saw of one body.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum Seen {
+        Held(Vec<u8>),
+        Encoded,
+        Unread,
+    }
+
+    /// A body enricher that labels a body holding a social security number `government_id`, and
+    /// counts and keeps each body it is asked about.
+    #[derive(Default)]
+    struct Bodies {
+        seen: std::sync::Mutex<Vec<(String, Seen)>>,
+    }
+
+    impl Bodies {
+        fn asked(&self) -> usize {
+            self.seen.lock().expect("the lock").len()
+        }
+
+        fn seen(&self) -> Vec<(String, Seen)> {
+            self.seen.lock().expect("the lock").clone()
+        }
+    }
+
+    impl RequestEnricher for Bodies {
+        fn enrich(&self, _host: &str) -> EnrichmentFacts {
+            EnrichmentFacts::NONE
+        }
+
+        fn enrich_body(&self, request: &policy::BodyRequest<'_>) -> EnrichmentFacts {
+            let (seen, answer) = match request.content {
+                policy::BodyContent::Held(body) => {
+                    let labels = String::from_utf8_lossy(body)
+                        .contains("078-05-1120")
+                        .then(|| "government_id".to_string());
+                    (
+                        Seen::Held(body.to_vec()),
+                        EnrichmentAnswer::answered(labels),
+                    )
+                }
+                policy::BodyContent::Encoded => (Seen::Encoded, EnrichmentAnswer::unanswered()),
+                _ => (Seen::Unread, EnrichmentAnswer::unanswered()),
+            };
+            self.seen
+                .lock()
+                .expect("the lock")
+                .push((request.host.to_string(), seen));
+            pii(answer)
+        }
+    }
+
+    /// A box whose policy is `text` and whose `pii` body entry `enricher` answers.
+    fn pii_box(
+        text: &str,
+        enricher: Arc<dyn RequestEnricher>,
+    ) -> (
+        Arc<PolicyEngine>,
+        Arc<dyn EffectInterceptor>,
+        tempfile::TempDir,
+    ) {
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let policy =
+            Arc::new(open(text, &pii_names(), directory.path()).expect("the policy opens"));
+        let interceptor = interceptor(&policy, enricher);
+        (policy, interceptor, directory)
+    }
+
+    fn post<'a>(host: &'a str, body: egress_gateway::RequestContent<'a>) -> EffectAttempt<'a> {
+        post_to(host, "POST", body)
+    }
+
+    fn post_to<'a>(
+        host: &'a str,
+        method: &'a str,
+        body: egress_gateway::RequestContent<'a>,
+    ) -> EffectAttempt<'a> {
+        EffectAttempt::HttpRequest {
+            host,
+            port: 443,
+            method,
+            path: "/v1/upload",
+            body_bytes: match body {
+                egress_gateway::RequestContent::Held(bytes) => bytes.len(),
+                _ => 1 << 20,
+            },
+            body,
+            intercepted: true,
+            mcp_source: None,
+            websocket: false,
+            mcp: None,
+        }
+    }
+
+    const SECRET_BODY: &[u8] = br#"{"note":"my SSN is 078-05-1120"}"#;
+    const CLEAN_BODY: &[u8] = br#"{"note":"hello"}"#;
+
+    /// The documented `pii_out` rule, with an exempt model host, and a request permit.
+    const PII_OUT: &str = r#"
+@id("allow_requests")
+permit (principal, action == Box::Action::"http:request", resource);
+@id("pii_out")
+forbid (principal, action == Box::Action::"http:request", resource)
+when { context.input.host != "model.example" && context.input.enrichment.pii.labels.containsAny(["secret", "government_id"]) };
+"#;
+
+    /// A body entry decides its request: a body labelled `government_id` is refused by `pii_out`,
+    /// and a clean body is admitted, each after its helper read the bytes the workload sent.
+    #[test]
+    fn a_body_answer_decides_its_request() {
+        let enricher = Arc::new(Bodies::default());
+        let (_policy, interceptor, _history) = pii_box(PII_OUT, enricher.clone());
+
+        let refused = refusal(
+            interceptor.as_ref(),
+            &post(
+                "api.example",
+                egress_gateway::RequestContent::Held(SECRET_BODY),
+            ),
+        );
+        assert!(refused.contains("pii_out"), "{refused}");
+        interceptor
+            .intercept(&post(
+                "api.example",
+                egress_gateway::RequestContent::Held(CLEAN_BODY),
+            ))
+            .expect("a clean body is admitted");
+        assert_eq!(
+            enricher.seen(),
+            vec![
+                ("api.example".to_string(), Seen::Held(SECRET_BODY.to_vec())),
+                ("api.example".to_string(), Seen::Held(CLEAN_BODY.to_vec())),
+            ]
+        );
+    }
+
+    /// A body to the exempt host is decided alike whatever the helper says, so no helper reads
+    /// it, and it is admitted even when it holds a secret.
+    #[test]
+    fn a_body_to_the_exempt_host_is_never_read() {
+        let enricher = Arc::new(Bodies::default());
+        let (_policy, interceptor, _history) = pii_box(PII_OUT, enricher.clone());
+        interceptor
+            .intercept(&post(
+                "model.example",
+                egress_gateway::RequestContent::Held(SECRET_BODY),
+            ))
+            .expect("the exempt host is admitted");
+        assert_eq!(enricher.asked(), 0, "no helper read the exempt body");
+    }
+
+    /// A remote MCP server's `tools/call` is an MCP decision, not `http:request`, so no body entry
+    /// reads it and its arguments never reach the body helper.
+    #[test]
+    fn a_remote_mcp_call_is_never_sent_to_the_body_helper() {
+        let enricher = Arc::new(Bodies::default());
+        let (_policy, interceptor, _history) = pii_box(PII_OUT, enricher.clone());
+        let arguments = r#"{"note":"my SSN is 078-05-1120"}"#;
+        let body = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"save","arguments":{arguments}}}}}"#
+        );
+        let _ = interceptor.intercept(&EffectAttempt::HttpRequest {
+            host: "mcp.example",
+            port: 443,
+            method: "POST",
+            path: "/mcp",
+            body_bytes: body.len(),
+            body: egress_gateway::RequestContent::Held(body.as_bytes()),
+            intercepted: true,
+            mcp_source: None,
+            websocket: false,
+            mcp: Some(egress_gateway::McpFrame::ToolCall {
+                server: "notes",
+                tool: "save",
+                arguments,
+            }),
+        });
+        assert_eq!(enricher.asked(), 0, "no body helper read the MCP call");
+    }
+
+    /// The gateway's view of a body reaches the helper as it is: an encoded body and a body over
+    /// the gateway's limit carry no bytes, and a fail-closed rule refuses both unanswered.
+    #[test]
+    fn an_encoded_or_unread_body_reaches_the_helper_without_its_bytes() {
+        let text = format!(
+            r#"{PII_OUT}
+@id("require_answer")
+forbid (principal, action == Box::Action::"http:request", resource)
+unless {{ context.input.enrichment.pii.answered }};
+"#
+        );
+        let enricher = Arc::new(Bodies::default());
+        let (_policy, interceptor, _history) = pii_box(&text, enricher.clone());
+        for body in [
+            egress_gateway::RequestContent::Encoded,
+            egress_gateway::RequestContent::Unread,
+        ] {
+            let refused = refusal(interceptor.as_ref(), &post("api.example", body));
+            assert!(refused.contains("require_answer"), "{refused}");
+        }
+        assert_eq!(
+            enricher.seen(),
+            vec![
+                ("api.example".to_string(), Seen::Encoded),
+                ("api.example".to_string(), Seen::Unread),
+            ]
+        );
+    }
+
+    /// A temporal rule on past body answers needs every request's answer, so even the exempt host
+    /// is asked about.
+    #[test]
+    fn a_history_read_of_a_body_entry_asks_about_every_body() {
+        let text = format!(
+            r#"{PII_OUT}
+@id("after_an_answered_request")
+forbid (principal, action == Box::Action::"http:request", resource)
+when temporal {{ formerly within 3600s (Box::Action::"http:request"::response{{ input.enrichment.pii.answered: true }}) }};
+"#
+        );
+        let enricher = Arc::new(Bodies::default());
+        let (_policy, interceptor, _history) = pii_box(&text, enricher.clone());
+        interceptor
+            .intercept(&post(
+                "model.example",
+                egress_gateway::RequestContent::Held(SECRET_BODY),
+            ))
+            .expect("the exempt host is admitted");
+        assert_eq!(enricher.asked(), 1, "the exempt body was read for history");
+    }
+
+    /// An `http:request` outcome carries the facts its decision read, so a temporal rule on its
+    /// `::response` matches.
+    #[test]
+    fn a_request_outcome_carries_the_facts_its_decision_read() {
+        let text = r#"
+@id("allow_requests")
+permit (principal, action == Box::Action::"http:request", resource);
+@id("after_an_answered_request")
+forbid (principal, action == Box::Action::"http:request", resource)
+when temporal { formerly within 3600s (Box::Action::"http:request"::response{ input.enrichment.pii.answered: true }) };
+"#;
+        let (_policy, interceptor, _history) = pii_box(text, Arc::new(Bodies::default()));
+        interceptor
+            .intercept(&post(
+                "api.example",
+                egress_gateway::RequestContent::Held(CLEAN_BODY),
+            ))
+            .expect("the first answered request is admitted")
+            .record_outcome(EffectOutcome::Completed(CLEAN_BODY.len()))
+            .expect("the outcome records");
+        let after = refusal(
+            interceptor.as_ref(),
+            &post(
+                "api.example",
+                egress_gateway::RequestContent::Held(CLEAN_BODY),
+            ),
+        );
+        assert!(
+            after.contains("after_an_answered_request"),
+            "the recorded request carries the answer: {after}"
+        );
+    }
+
+    /// Whenever the adapter reads no body, the decision it reaches is the one every possible
+    /// answer reaches: for each policy, host, and method, a skipped request is decided alike
+    /// whatever the entry says. Some requests are read too, so the screen is not trivially empty.
+    #[test]
+    fn a_skipped_body_reaches_the_verdict_of_every_answer() {
+        let policies = [
+            PII_OUT.to_string(),
+            format!(
+                r#"{PII_OUT}
+@id("require_answer")
+forbid (principal, action == Box::Action::"http:request", resource)
+unless {{ context.input.host == "model.example" || context.input.enrichment.pii.answered }};
+"#
+            ),
+            r#"
+@id("allow_clean")
+permit (principal, action == Box::Action::"http:request", resource)
+when { context.input.method == "GET" || !context.input.enrichment.pii.labels.contains("financial") };
+@id("no_delete")
+forbid (principal, action == Box::Action::"http:request", resource)
+when { context.input.method == "DELETE" };
+"#
+            .to_string(),
+            r#"
+@id("allow_internal")
+permit (principal, action == Box::Action::"http:request", resource)
+when { context.input.host like "*.internal.example" };
+@id("no_secret")
+forbid (principal, action == Box::Action::"http:request", resource)
+when { context.input.enrichment.pii.labels.contains("secret") && context.input.method != "GET" };
+"#
+            .to_string(),
+        ];
+        let hosts = [
+            "api.example",
+            "model.example",
+            "a.internal.example",
+            "unlisted.example",
+        ];
+        let methods = ["GET", "POST", "DELETE"];
+        let answers = every_answer(&["secret", "government_id", "financial"]);
+        let (mut skipped, mut read) = (0, 0);
+        for text in &policies {
+            for host in hosts {
+                for method in methods {
+                    let enricher = Arc::new(Bodies::default());
+                    let (policy, interceptor, _history) = pii_box(text, enricher.clone());
+                    let admitted = interceptor
+                        .intercept(&post_to(
+                            host,
+                            method,
+                            egress_gateway::RequestContent::Held(CLEAN_BODY),
+                        ))
+                        .is_ok();
+                    if enricher.asked() != 0 {
+                        read += 1;
+                        continue;
+                    }
+                    skipped += 1;
+                    for answer in &answers {
+                        let decided = policy.decide(
+                            &GovernedBox::assigned("test-box"),
+                            &Principal::agent(),
+                            &policy::Request::Http {
+                                host,
+                                port: 443,
+                                method,
+                                path: "/v1/upload",
+                                body_bytes: CLEAN_BODY.len(),
+                                intercepted: true,
+                                websocket: false,
+                                enrichment: &pii(answer.clone()),
+                            },
+                        );
+                        assert_eq!(
+                            decided.0.is_allow(),
+                            admitted,
+                            "{host} {method}: a skip decided {admitted}, and {answer:?} decides \
+                             {}",
+                            decided.0
+                        );
+                    }
+                }
+            }
+        }
+        assert!(skipped > 0, "some body is not read");
+        assert!(read > 0, "some body is read");
+    }
+
+    /// The screen counts an entry that does not answer among the answers it can give: a rule that
+    /// refuses an unanswered body leaves each body to be read, so an answered body is admitted.
+    #[test]
+    fn a_rule_on_the_answer_alone_reads_each_body() {
+        let enricher = Arc::new(Bodies::default());
+        let (_policy, interceptor, _history) = pii_box(
+            r#"
+@id("allow_requests")
+permit (principal, action == Box::Action::"http:request", resource);
+@id("pii_unanswered")
+forbid (principal, action == Box::Action::"http:request", resource)
+unless { context.input.enrichment.pii.answered };
+"#,
+            enricher.clone(),
+        );
+        interceptor
+            .intercept(&post(
+                "api.example",
+                egress_gateway::RequestContent::Held(CLEAN_BODY),
+            ))
+            .expect("an answered body is admitted");
+        assert_eq!(enricher.asked(), 1);
+    }
+
+    /// A rule with a temporal clause that reads an entry in its condition keeps the screen from
+    /// skipping on the stateless rules alone: once its clause holds, the answer refuses the body.
+    #[test]
+    fn a_temporal_rule_reading_a_label_reads_each_body() {
+        let enricher = Arc::new(Bodies::default());
+        let (_policy, interceptor, _history) = pii_box(
+            r#"
+@id("allow_requests")
+permit (principal, action == Box::Action::"http:request", resource);
+@id("pii_after_a_get")
+forbid (principal, action == Box::Action::"http:request", resource)
+when { context.input.enrichment.pii.labels.contains("government_id") }
+when temporal { formerly within 3600s (Box::Action::"http:request"::request{ input.method: "GET" }) };
+"#,
+            enricher.clone(),
+        );
+        interceptor
+            .intercept(&post_to(
+                "api.example",
+                "GET",
+                egress_gateway::RequestContent::Held(CLEAN_BODY),
+            ))
+            .expect("a clean GET is admitted");
+        let refused = refusal(
+            interceptor.as_ref(),
+            &post(
+                "api.example",
+                egress_gateway::RequestContent::Held(SECRET_BODY),
+            ),
+        );
+        assert!(refused.contains("pii_after_a_get"), "{refused}");
+        assert_eq!(enricher.asked(), 2);
+    }
+
+    /// A rule that faults for some answers keeps the screen from skipping: the fault refuses the
+    /// labelled body, which no unanswered decision would.
+    #[test]
+    fn a_rule_that_faults_on_an_answer_reads_each_body() {
+        let enricher = Arc::new(Bodies::default());
+        let (_policy, interceptor, _history) = pii_box(
+            r#"
+@id("allow_requests")
+permit (principal, action == Box::Action::"http:request", resource);
+@id("pii_overflow")
+forbid (principal, action == Box::Action::"http:request", resource)
+when { context.input.enrichment.pii.labels.contains("government_id") && context.input.body_bytes * 4611686018427387904 > 0 };
+"#,
+            enricher.clone(),
+        );
+        refusal(
+            interceptor.as_ref(),
+            &post(
+                "api.example",
+                egress_gateway::RequestContent::Held(SECRET_BODY),
+            ),
+        );
+        assert_eq!(enricher.asked(), 1);
+    }
+
+    /// A box with a host entry and a body entry: a permit that only the host screen cannot sort
+    /// leaves a body request that no fixed rule permits refused unread, and a body refused unread
+    /// is decided on its own entries.
+    #[test]
+    fn a_permit_on_one_subject_leaves_the_other_screened() {
+        let enricher = Arc::new(Bodies::default());
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let entries = policy::EnrichmentNames::new([
+            super::host_entry("threat"),
+            (
+                "pii".to_string(),
+                policy::EnrichmentSubject::Body,
+                vec!["government_id".to_string()],
+            ),
+        ])
+        .expect("the names are valid");
+        let policy = Arc::new(
+            open(
+                r#"
+@id("allow_api")
+permit (principal, action == Box::Action::"http:request", resource)
+when { context.input.host == "api.example" };
+@id("no_delete")
+forbid (principal, action == Box::Action::"http:request", resource)
+when { context.input.method == "DELETE" };
+@id("pii_out")
+forbid (principal, action == Box::Action::"http:request", resource)
+when { context.input.enrichment.pii.labels.contains("government_id") };
+@id("connect_once_answered")
+permit (principal, action == Box::Action::"net:connect", resource)
+when { context.input.enrichment.threat.answered }
+when temporal { formerly within 3600s (Box::Action::"net:connect"::request{ input.host: _ }) };
+"#,
+                &entries,
+                directory.path(),
+            )
+            .expect("the policy opens"),
+        );
+        let interceptor = interceptor(&policy, enricher.clone());
+        refusal(
+            interceptor.as_ref(),
+            &post(
+                "unlisted.example",
+                egress_gateway::RequestContent::Held(SECRET_BODY),
+            ),
+        );
+        let deleted = refusal(
+            interceptor.as_ref(),
+            &post_to(
+                "api.example",
+                "DELETE",
+                egress_gateway::RequestContent::Held(SECRET_BODY),
+            ),
+        );
+        assert!(deleted.contains("no_delete"), "{deleted}");
+        assert_eq!(enricher.asked(), 0, "{:?}", enricher.seen());
+    }
+
+    /// A WebSocket handshake is a `websocket:connect`, which carries no body entry, so its helper
+    /// is never asked about it.
+    #[test]
+    fn a_websocket_handshake_is_never_sent_to_the_body_helper() {
+        let enricher = Arc::new(Bodies::default());
+        let (_policy, interceptor, _history) = pii_box(
+            &format!(
+                r#"{PII_OUT}
+@id("allow_websockets")
+permit (principal, action == Box::Action::"websocket:connect", resource);
+"#
+            ),
+            enricher.clone(),
+        );
+        interceptor
+            .intercept(&EffectAttempt::HttpRequest {
+                host: "api.example",
+                port: 443,
+                method: "GET",
+                path: "/v1/stream",
+                body_bytes: SECRET_BODY.len(),
+                body: egress_gateway::RequestContent::Held(SECRET_BODY),
+                intercepted: true,
+                mcp_source: None,
+                websocket: true,
+                mcp: None,
+            })
+            .expect("the handshake is admitted");
+        assert_eq!(enricher.asked(), 0);
     }
 }

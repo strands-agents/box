@@ -97,7 +97,7 @@ fn connect(policy: &PolicyEngine, port: u16, connected: bool) -> bool {
             host: HOST,
             ip: Some(address.ip()),
             port,
-            enrichment: &policy::EnrichmentFacts::NONE,
+            enrichment: policy::EnrichmentFacts::none(),
         },
     );
     if !decision.is_allow() {
@@ -129,7 +129,7 @@ fn probe(policy: &PolicyEngine, port: u16) -> bool {
                 host: HOST,
                 ip: None,
                 port,
-                enrichment: &policy::EnrichmentFacts::NONE,
+                enrichment: policy::EnrichmentFacts::none(),
             },
         )
         .0

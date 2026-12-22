@@ -29,12 +29,21 @@ pub(crate) const MAXIMUM_LABELS: usize = 8;
 /// The longest label.
 const MAXIMUM_LABEL: usize = 32;
 
+/// The longest body Box asks a body entry's helper about when its table names no
+/// `max-body-bytes`.
+const DEFAULT_BODY_BYTES: usize = 64 * 1024;
+
+/// The longest body a table may name, the most the egress gateway holds before policy decides.
+const MAXIMUM_BODY_BYTES: usize = 16 * 1024 * 1024;
+
 /// What Box asks a helper about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Subject {
     /// The DNS name of each host the workload connects to, before `net:connect` is decided.
     Host,
+    /// The body of each HTTP request the workload sends, before `http:request` is decided.
+    Body,
 }
 
 impl Subject {
@@ -42,6 +51,15 @@ impl Subject {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Host => "host",
+            Self::Body => "body",
+        }
+    }
+
+    /// The subject as the policy engine names it.
+    pub(crate) fn of_policy(self) -> policy::EnrichmentSubject {
+        match self {
+            Self::Host => policy::EnrichmentSubject::Host,
+            Self::Body => policy::EnrichmentSubject::Body,
         }
     }
 }
@@ -109,6 +127,16 @@ pub(crate) struct EnrichmentEntry {
     /// The paths that the helper reads, which no grant may reach.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) reads: Vec<String>,
+    /// The longest body Box asks a body entry's helper about; a longer one reads unanswered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) max_body_bytes: Option<usize>,
+}
+
+impl EnrichmentEntry {
+    /// The longest body Box asks this entry's helper about.
+    pub(crate) fn body_limit(&self) -> usize {
+        self.max_body_bytes.unwrap_or(DEFAULT_BODY_BYTES)
+    }
 }
 
 fn default_confidence() -> Confidence {
@@ -218,7 +246,14 @@ fn spell<S: Serializer>(duration: &Duration, serializer: S) -> Result<S::Ok, S::
 pub(crate) fn names(
     entries: &BTreeMap<String, EnrichmentEntry>,
 ) -> Result<EnrichmentNames, ConfigError> {
-    EnrichmentNames::new(entries.keys().cloned()).map_err(|error| ConfigError::Enrichment {
+    EnrichmentNames::new(entries.iter().map(|(name, entry)| {
+        (
+            name.clone(),
+            entry.subject.of_policy(),
+            entry.labels.clone(),
+        )
+    }))
+    .map_err(|error| ConfigError::Enrichment {
         name: error.name().to_string(),
         reason: error.to_string(),
     })
@@ -304,6 +339,21 @@ pub(super) fn validate(
                     "pass-env names {variable}, which every helper receives from Box"
                 )));
             }
+        }
+        match (entry.subject, entry.max_body_bytes) {
+            (Subject::Host, Some(_)) => {
+                return Err(refuse(
+                    "names max-body-bytes, which only a table with `subject = \"body\"` reads"
+                        .to_string(),
+                ));
+            }
+            (Subject::Body, Some(bytes)) if !(1..=MAXIMUM_BODY_BYTES).contains(&bytes) => {
+                return Err(refuse(format!(
+                    "names max-body-bytes = {bytes}; name from 1 to {MAXIMUM_BODY_BYTES}, the \
+                     most the egress gateway holds of a body before policy decides"
+                )));
+            }
+            _ => {}
         }
         for entry_path in &entry.reads {
             if let Some(advice) = super::secret_source::unprotectable(entry_path) {
@@ -459,10 +509,42 @@ pub(crate) mod tests {
         }
     }
 
+    /// A body table asks about bodies of at most `max-body-bytes`, 64 KiB unless it names one, up
+    /// to the gateway's 16 MiB; a host table names no `max-body-bytes`.
+    #[test]
+    fn max_body_bytes_bounds_a_body_table_alone() {
+        let body = TABLE.replace("subject = \"host\"", "subject = \"body\"");
+        let entry = |text: &str| parsed(text).map(|config| config.enrichment["threat"].clone());
+        assert_eq!(
+            entry(&body).expect("a body table loads").body_limit(),
+            64 * 1024
+        );
+        assert_eq!(
+            entry(&format!("{body}max-body-bytes = 16777216\n"))
+                .expect("the gateway's limit loads")
+                .body_limit(),
+            16 * 1024 * 1024
+        );
+        for (text, says) in [
+            (format!("{body}max-body-bytes = 0\n"), "max-body-bytes = 0"),
+            (
+                format!("{body}max-body-bytes = 16777217\n"),
+                "max-body-bytes = 16777217",
+            ),
+            (
+                format!("{TABLE}max-body-bytes = 1024\n"),
+                "only a table with `subject = \"body\"`",
+            ),
+        ] {
+            let error = entry(&text).expect_err("the table is refused");
+            assert!(error.to_string().contains(says), "{text}: {error}");
+        }
+    }
+
     /// An unknown subject is a parse refusal, because no build asks about it.
     #[test]
     fn an_unknown_subject_is_refused() {
-        for subject in ["file", "body"] {
+        for subject in ["file", "Body"] {
             assert!(matches!(
                 parsed(&TABLE.replace("subject = \"host\"", &format!("subject = \"{subject}\""))),
                 Err(ConfigError::Parse { .. })

@@ -1,4 +1,4 @@
-//! The enrichment facts a `net:connect` request carries, and which entries the rules read.
+//! The enrichment facts a `net:connect` or `http:request` carries, and which entries the rules read.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -25,15 +25,46 @@ pub(crate) const ANSWERED: &str = "answered";
 /// The attribute of one entry that holds the labels its helper gave.
 pub(crate) const LABELS: &str = "labels";
 
-/// The validated names of the enrichment entries one box declares.
+/// What Box asks one entry's helper about, which names the action whose input holds the entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum EnrichmentSubject {
+    /// The DNS name of each destination host, on `net:connect`.
+    Host,
+    /// The body of each request, on `http:request`.
+    Body,
+}
+
+impl EnrichmentSubject {
+    /// The action whose input holds an entry of this subject.
+    pub(crate) const fn action(self) -> &'static str {
+        match self {
+            Self::Host => action::NET_CONNECT,
+            Self::Body => action::HTTP_REQUEST,
+        }
+    }
+}
+
+/// One declared entry: its subject and the labels its helper may give.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Declared {
+    subject: EnrichmentSubject,
+    labels: BTreeSet<String>,
+}
+
+/// The validated names of the enrichment entries one box declares, each with its subject and the
+/// labels its helper may give.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct EnrichmentNames(BTreeSet<String>);
+pub struct EnrichmentNames(BTreeMap<String, Declared>);
 
 impl EnrichmentNames {
-    /// Validate each name as one a rule reads as `context.input.enrichment.<name>` with no quoting.
-    pub fn new(names: impl IntoIterator<Item = String>) -> Result<Self, EnrichmentNameError> {
-        let mut declared = BTreeSet::new();
-        for name in names {
+    /// Validate each entry's name as one a rule reads as `context.input.enrichment.<name>` with no
+    /// quoting, keeping its subject and the labels its helper may give.
+    pub fn new(
+        entries: impl IntoIterator<Item = (String, EnrichmentSubject, Vec<String>)>,
+    ) -> Result<Self, EnrichmentNameError> {
+        let mut declared = BTreeMap::new();
+        for (name, subject, labels) in entries {
             let mut characters = name.chars();
             let spelled = characters
                 .next()
@@ -54,7 +85,13 @@ impl EnrichmentNames {
                     reserved: true,
                 });
             }
-            declared.insert(name);
+            declared.insert(
+                name,
+                Declared {
+                    subject,
+                    labels: labels.into_iter().collect(),
+                },
+            );
         }
         Ok(Self(declared))
     }
@@ -66,11 +103,25 @@ impl EnrichmentNames {
 
     /// Each declared name, in order.
     pub(crate) fn iter(&self) -> impl Iterator<Item = &str> {
-        self.0.iter().map(String::as_str)
+        self.0.keys().map(String::as_str)
+    }
+
+    /// Each declared name of `subject`, in order.
+    pub(crate) fn of(&self, subject: EnrichmentSubject) -> impl Iterator<Item = &str> {
+        self.0
+            .iter()
+            .filter(move |(_, declared)| declared.subject == subject)
+            .map(|(name, _)| name.as_str())
+    }
+
+    /// The labels the entry `name` declares.
+    #[cfg(feature = "egress-adapter")]
+    pub(crate) fn labels(&self, name: &str) -> Option<&BTreeSet<String>> {
+        self.0.get(name).map(|declared| &declared.labels)
     }
 
     fn contains(&self, name: &str) -> bool {
-        self.0.contains(name)
+        self.0.contains_key(name)
     }
 }
 
@@ -110,7 +161,7 @@ impl std::error::Error for EnrichmentNameError {}
 /// The labels an unanswered entry carries.
 static NO_LABELS: BTreeSet<String> = BTreeSet::new();
 
-/// How Box came by one entry's answer about one host.
+/// How Box came by one entry's answer about one host or body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum EnrichmentHow {
@@ -118,7 +169,8 @@ pub enum EnrichmentHow {
     Asked,
     /// An earlier answer that still held.
     Cached,
-    /// Box did not ask, because the installed rules refuse the request whatever the entry answers.
+    /// Box did not ask, because the installed rules decide the request alike whatever the entry
+    /// answers.
     Skipped,
     /// Box did not ask, because the host is an address rather than a DNS name.
     Address,
@@ -132,6 +184,11 @@ pub enum EnrichmentHow {
     Down,
     /// Every question slot of the helper was waiting, so Box did not ask.
     Busy,
+    /// Box did not ask, because the body is longer than the entry reads, or streams unread.
+    Large,
+    /// Box did not ask, because the body declares a content coding, so its bytes are not its
+    /// content.
+    Encoded,
 }
 
 impl EnrichmentHow {
@@ -148,11 +205,13 @@ impl EnrichmentHow {
             Self::Error => "error",
             Self::Down => "down",
             Self::Busy => "busy",
+            Self::Large => "large",
+            Self::Encoded => "encoded",
         }
     }
 }
 
-/// One entry's answer about one host, as `context.input.enrichment.<name>` carries it.
+/// One entry's answer about one host or body, as `context.input.enrichment.<name>` carries it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnrichmentAnswer {
     /// The labels of an answer, or `None` when the helper gave none, so no label rides no answer.
@@ -227,13 +286,20 @@ impl EnrichmentAnswer {
     }
 }
 
-/// The answers one `net:connect` request carries, by entry name.
+/// The answers one `net:connect` or `http:request` carries, by entry name.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EnrichmentFacts(BTreeMap<String, EnrichmentAnswer>);
 
 impl EnrichmentFacts {
     /// The facts of a box that declares no entry.
     pub const NONE: Self = Self(BTreeMap::new());
+
+    /// [`Self::NONE`], borrowed for as long as a request needs it.
+    #[must_use]
+    pub fn none() -> &'static Self {
+        static NONE: EnrichmentFacts = EnrichmentFacts::NONE;
+        &NONE
+    }
 
     /// Each entry's answer, by name.
     pub fn iter(&self) -> impl Iterator<Item = (&str, &EnrichmentAnswer)> {
@@ -253,40 +319,96 @@ impl FromIterator<(String, EnrichmentAnswer)> for EnrichmentFacts {
     }
 }
 
-/// What the egress adapter asks about a destination host before policy decides its `net:connect`.
-pub trait HostEnricher: Send + Sync {
-    /// The answer of every declared entry about `host`, which may ask each entry's helper.
+/// What the gateway holds of a request body when policy decides the request.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BodyContent<'a> {
+    /// The whole body, as the workload sent it.
+    Held(&'a [u8]),
+    /// The body declares a content coding, so its bytes are not its content.
+    Encoded,
+    /// The body is over the gateway's read limit, so it streams unread after the decision.
+    Unread,
+}
+
+impl std::fmt::Debug for BodyContent<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Held(body) => write!(formatter, "Held(<{} bytes>)", body.len()),
+            Self::Encoded => formatter.write_str("Encoded"),
+            Self::Unread => formatter.write_str("Unread"),
+        }
+    }
+}
+
+/// One `http:request` a body entry's helper may be asked about.
+#[derive(Debug, Clone, Copy)]
+pub struct BodyRequest<'a> {
+    /// The destination host.
+    pub host: &'a str,
+    /// The request method.
+    pub method: &'a str,
+    /// The request path, without its query.
+    pub path: &'a str,
+    /// What the gateway holds of the body.
+    pub content: BodyContent<'a>,
+}
+
+/// What the egress adapter asks about a destination host before policy decides its `net:connect`,
+/// and about a request body before policy decides its `http:request`.
+pub trait RequestEnricher: Send + Sync {
+    /// The answer of every declared host entry about `host`, which may ask each entry's helper.
     fn enrich(&self, host: &str) -> EnrichmentFacts;
 
-    /// Note `facts`, which the egress adapter decides with when it asks no helper about a host,
-    /// and return them, so each decision reports what it read whether or not a helper was asked.
+    /// The answer of every declared body entry about `request`, which may ask each entry's helper.
+    fn enrich_body(&self, request: &BodyRequest<'_>) -> EnrichmentFacts {
+        let _ = request;
+        EnrichmentFacts::NONE
+    }
+
+    /// Note `facts`, which the egress adapter decides with when it asks no helper, and return them,
+    /// so each decision reports what it read whether or not a helper was asked.
     fn skipped(&self, facts: EnrichmentFacts) -> EnrichmentFacts {
         facts
     }
 }
 
-/// What the stateless rules that read no entry, and each `||` branch of a stateless `forbid` that
-/// reads none, decide about a `net:connect` before any entry answers, so the egress adapter asks a
-/// helper only when its answer can change the decision.
+/// The most answer sets the exact screen lists for one request: every value each read entry of
+/// its subject can take, combined, so a request with more asks. One entry with the most labels
+/// gives 257; each set is one evaluation under the box's one policy lock.
+#[cfg(feature = "egress-adapter")]
+const MAXIMUM_ANSWER_SETS: usize = 512;
+
+/// What the installed rules decide about a `net:connect` or `http:request` before any entry
+/// answers, so the egress adapter asks a helper only when its answer can change the decision.
+///
+/// Two checks, either of which spares the question. The stateless rules that read no entry, and
+/// each `||` branch of a stateless `forbid` that reads none, can refuse the request whatever an
+/// entry answers. Or, when no rule with a temporal clause reads an entry, the stateless `forbid`s
+/// and `permit`s can decide every answer the entries can give alike, so the rules that are left,
+/// which read no entry, decide each alike too.
 #[derive(Default)]
 #[cfg_attr(
     not(feature = "egress-adapter"),
-    expect(dead_code, reason = "only the egress adapter screens a connect")
+    expect(dead_code, reason = "only the egress adapter screens a request")
 )]
-pub(crate) struct ConnectScreen {
+pub(crate) struct AnswerScreen {
     /// The stateless rules and `forbid` branches that read no entry, with the entities a decision
     /// reads, or `None` when the installed rules could not be sorted, so that every answer can
     /// matter.
     fixed: Option<(cedar_policy::PolicySet, cedar_policy::Entities)>,
-    /// Whether a rule left out of `fixed`, such as one with a temporal clause, may permit
-    /// `net:connect`.
-    other_permit: bool,
+    /// The subjects whose action a rule left out of `fixed`, such as one with a temporal clause,
+    /// may permit.
+    other_permit: BTreeSet<EnrichmentSubject>,
+    /// Every stateless `forbid`, then every stateless `permit`, or `None` when a rule with a
+    /// temporal clause reads an entry, so that its verdict can follow an answer.
+    exact: Option<(cedar_policy::PolicySet, cedar_policy::PolicySet)>,
 }
 
-impl ConnectScreen {
+impl AnswerScreen {
     /// Sort the installed rules `installed`, lowered against `installed_schema` as the engine
     /// installs them, with the action entities of the `served` schema, and tell `output` when they
-    /// cannot be sorted, because every name then reaches each read entry's helper.
+    /// cannot be sorted, because every request then reaches each read entry's helper.
     pub(crate) fn of(
         installed: &[String],
         installed_schema: &str,
@@ -297,9 +419,9 @@ impl ConnectScreen {
             let _ = diagnostics::diag!(
                 into output,
                 B0217,
-                "Box cannot tell which hosts the installed rules refuse whatever an enrichment \
-                 helper answers, so it asks each helper a rule reads about every DNS name the \
-                 workload connects to."
+                "Box cannot tell which requests the installed rules decide alike whatever an \
+                 enrichment helper answers, so it asks each helper a rule reads about every \
+                 DNS name the workload connects to and every body it sends."
             );
             Self::default()
         })
@@ -321,17 +443,35 @@ impl ConnectScreen {
             .lower(&PolicySchema::from_cedarschema_str(installed_schema).ok()?)
             .ok()?;
         let mut fixed = cedar_policy::PolicySet::new();
-        let mut other_permit = false;
+        let mut other_permit = BTreeSet::new();
+        let mut forbids = cedar_policy::PolicySet::new();
+        let mut permits = cedar_policy::PolicySet::new();
+        let mut exact = true;
         for policy in lowered.as_cedar().policies() {
             let stateless = lowered
                 .rule_ref(policy.id().as_ref())
                 .and_then(|rule| temporal.get(rule.rule_index))
                 .is_some_and(|uses_temporal| !uses_temporal);
             let est = policy.to_json().ok()?;
-            if stateless && !reads_enrichment(&est["conditions"]) {
+            let reads = reads_enrichment(&est["conditions"]);
+            let permit = policy.effect() == cedar_policy::Effect::Permit;
+            if stateless {
+                if permit {
+                    permits.add(policy.clone()).ok()?;
+                } else {
+                    forbids.add(policy.clone()).ok()?;
+                }
+            } else if reads {
+                exact = false;
+            }
+            if stateless && !reads {
                 fixed.add(policy.clone()).ok()?;
-            } else if policy.effect() == cedar_policy::Effect::Permit {
-                other_permit |= decides_connect(&policy);
+            } else if permit {
+                other_permit.extend(
+                    [EnrichmentSubject::Host, EnrichmentSubject::Body]
+                        .into_iter()
+                        .filter(|subject| decides(policy, subject.action())),
+                );
             } else if stateless {
                 for (ordinal, branch) in unread_branches(&est).into_iter().enumerate() {
                     let id = cedar_policy::PolicyId::new(format!("{}#{ordinal}", policy.id()));
@@ -349,20 +489,111 @@ impl ConnectScreen {
         Some(Self {
             fixed: Some((fixed, entities)),
             other_permit,
+            exact: exact.then_some((forbids, permits)),
         })
     }
 
-    /// Whether the fixed rules refuse `request` whatever an entry answers: one of their `forbid`s
-    /// holds, or none of their `permit`s does and no other rule may permit `net:connect`.
+    /// Whether the fixed rules refuse `request`, of `subject`, whatever an entry answers: one of
+    /// their `forbid`s holds, or none of their `permit`s does and no other rule may permit its
+    /// action.
     #[cfg(feature = "egress-adapter")]
-    pub(crate) fn refuses(&self, request: &cedar_policy::Request) -> bool {
+    pub(crate) fn refuses(
+        &self,
+        request: &cedar_policy::Request,
+        subject: EnrichmentSubject,
+    ) -> bool {
         let Some((policies, entities)) = &self.fixed else {
             return false;
         };
         let response = cedar_policy::Authorizer::new().is_authorized(request, policies, entities);
         response.decision() == cedar_policy::Decision::Deny
-            && (response.diagnostics().reason().next().is_some() || !self.other_permit)
+            && (response.diagnostics().reason().next().is_some()
+                || !self.other_permit.contains(&subject))
     }
+
+    /// Whether the stateless rules decide each of `requests`, one request with each answer its
+    /// entries can give, alike: the same `forbid`s hold or not, and the same `permit`s, with no
+    /// rule that cannot be evaluated.
+    #[cfg(feature = "egress-adapter")]
+    pub(crate) fn alike(&self, requests: &[cedar_policy::Request]) -> bool {
+        let (Some((forbids, permits)), Some((_, entities))) = (&self.exact, &self.fixed) else {
+            return false;
+        };
+        let authorizer = cedar_policy::Authorizer::new();
+        let mut verdicts = requests.iter().map(|request| {
+            let forbidden = authorizer.is_authorized(request, forbids, entities);
+            let permitted = authorizer.is_authorized(request, permits, entities);
+            let faulted = forbidden.diagnostics().errors().next().is_some()
+                || permitted.diagnostics().errors().next().is_some();
+            (!faulted).then(|| {
+                (
+                    forbidden.diagnostics().reason().next().is_some(),
+                    permitted.decision() == cedar_policy::Decision::Allow,
+                )
+            })
+        });
+        let Some(Some(first)) = verdicts.next() else {
+            return false;
+        };
+        verdicts.all(|verdict| verdict == Some(first))
+    }
+}
+
+/// Every set of answers the entries of `subject` that a rule names in `read` can give, with each
+/// other entry of `subject` unanswered, or `None` when there are none, or more than
+/// [`MAXIMUM_ANSWER_SETS`].
+///
+/// An entry answers `answered: false` with no label, or `answered: true` with any subset of the
+/// labels it declares, and Box drops every other label, so these are all its values.
+#[cfg(feature = "egress-adapter")]
+pub(crate) fn answer_sets(
+    names: &EnrichmentNames,
+    subject: EnrichmentSubject,
+    read: &BTreeSet<String>,
+) -> Option<Vec<EnrichmentFacts>> {
+    let mut sets: Vec<Vec<(String, EnrichmentAnswer)>> = vec![Vec::new()];
+    let mut any_read = false;
+    for name in names.of(subject) {
+        let values: Vec<EnrichmentAnswer> = if read.contains(name) {
+            any_read = true;
+            let labels: Vec<&String> = names.labels(name)?.iter().collect();
+            let subsets = 1usize.checked_shl(u32::try_from(labels.len()).ok()?)?;
+            if subsets >= MAXIMUM_ANSWER_SETS {
+                return None;
+            }
+            std::iter::once(EnrichmentAnswer::unanswered_because(EnrichmentHow::Skipped))
+                .chain((0..subsets).map(|subset| {
+                    EnrichmentAnswer::answered(
+                        labels
+                            .iter()
+                            .enumerate()
+                            .filter(|(bit, _)| subset & (1 << bit) != 0)
+                            .map(|(_, label)| (*label).clone()),
+                    )
+                }))
+                .collect()
+        } else {
+            vec![EnrichmentAnswer::unanswered()]
+        };
+        if sets.len().checked_mul(values.len())? > MAXIMUM_ANSWER_SETS {
+            return None;
+        }
+        sets = sets
+            .into_iter()
+            .flat_map(|set| {
+                values.iter().map(move |value| {
+                    let mut set = set.clone();
+                    set.push((name.to_string(), value.clone()));
+                    set
+                })
+            })
+            .collect();
+    }
+    any_read.then(|| {
+        sets.into_iter()
+            .map(|set| set.into_iter().collect())
+            .collect()
+    })
 }
 
 /// Each top-level `||` branch that reads no entry of the lone `when` condition of the lowered
@@ -424,8 +655,8 @@ fn reads_enrichment(node: &Value) -> bool {
     }
 }
 
-/// Each `net:connect` field path that the temporal predicates of each rule of `expanded` read
-/// from history, by the rule's position.
+/// Each `net:connect` and `http:request` field path that the temporal predicates of each rule of
+/// `expanded` read from history, by the rule's position.
 fn temporal_paths(
     expanded: &[String],
     service: &dogwood_language::ServiceSchema,
@@ -437,7 +668,8 @@ fn temporal_paths(
                 for condition in policy.temporal_conditions() {
                     crate::dogwood::visit_predicates(condition, &mut |predicate| {
                         if predicate.namespace == ["Box", "Action"]
-                            && predicate.action == action::NET_CONNECT
+                            && (predicate.action == action::NET_CONNECT
+                                || predicate.action == action::HTTP_REQUEST)
                         {
                             paths[ordinal].extend(
                                 predicate.args.iter().map(|argument| argument.field_path()),
@@ -452,8 +684,8 @@ fn temporal_paths(
 }
 
 /// The declared entries that a temporal predicate of `expanded` reads from the history of earlier
-/// `net:connect` requests, which Box must ask about every host, because a skipped question would
-/// leave its answer out of the history that a later decision reads.
+/// `net:connect` or `http:request` requests, which Box must ask about every host and body, because
+/// a skipped question would leave its answer out of the history that a later decision reads.
 pub(crate) fn history_entries(
     expanded: &[String],
     base: &SchemaBase,
@@ -485,7 +717,7 @@ pub(crate) fn read_entries(
         .map_err(|error| PolicyError::Schema(format!("dogwood action schema: {error}")))?;
     let service = crate::dogwood::service_schema()?;
     let mut paths = temporal_paths(expanded, &service);
-    for (ordinal, policy) in connect_policies(expanded, &service, &policy_schema) {
+    for (ordinal, policy) in enriched_policies(expanded, &service, &policy_schema) {
         let est = policy.to_json().map_err(|error| {
             PolicyError::Schema(format!(
                 "rule {} cannot be inspected at load: {error}",
@@ -519,10 +751,10 @@ pub(crate) fn read_entries(
     Ok(read)
 }
 
-/// Each stateless policy of `expanded` that decides `net:connect`, with its rule's position: lowered
-/// together, since one lowering costs far more than the rules it lowers, or one rule at a time when
-/// one of them does not lower, as a rule waiting for a tool schema does.
-fn connect_policies(
+/// Each stateless policy of `expanded` that decides `net:connect` or `http:request`, with its
+/// rule's position: lowered together, since one lowering costs far more than the rules it lowers,
+/// or one rule at a time when one of them does not lower, as a rule waiting for a tool schema does.
+fn enriched_policies(
     expanded: &[String],
     service: &dogwood_language::ServiceSchema,
     policy_schema: &PolicySchema,
@@ -540,7 +772,7 @@ fn connect_policies(
         lowered
             .as_cedar()
             .policies()
-            .filter(decides_connect)
+            .filter(decides_enriched)
             .map(|policy| {
                 let rule = lowered.rule_ref(policy.id().as_ref())?;
                 Some((rule.rule_index, policy.clone()))
@@ -556,7 +788,7 @@ fn connect_policies(
                     lowered
                         .as_cedar()
                         .policies()
-                        .filter(decides_connect)
+                        .filter(decides_enriched)
                         .map(|policy| (ordinal, policy.clone()))
                         .collect::<Vec<_>>()
                 })
@@ -572,17 +804,24 @@ fn note(rules: &mut Vec<usize>, ordinal: usize) {
     }
 }
 
-/// Whether a lowered rule's head admits `net:connect`, the one action whose input holds
-/// `enrichment`, so that a tool input of that name is not read as an entry.
-fn decides_connect(policy: &&cedar_policy::Policy) -> bool {
-    let connect = |uid: &cedar_policy::EntityUid| {
-        uid.type_name().to_string() == "Box::Action" && uid.id().unescaped() == action::NET_CONNECT
+/// Whether a lowered rule's head admits the action `action`.
+fn decides(policy: &cedar_policy::Policy, action: &str) -> bool {
+    let named = |uid: &cedar_policy::EntityUid| {
+        uid.type_name().to_string() == "Box::Action" && uid.id().unescaped() == action
     };
     match policy.action_constraint() {
         cedar_policy::ActionConstraint::Any => true,
-        cedar_policy::ActionConstraint::Eq(uid) => connect(&uid),
-        cedar_policy::ActionConstraint::In(uids) => uids.iter().any(connect),
+        cedar_policy::ActionConstraint::Eq(uid) => named(&uid),
+        cedar_policy::ActionConstraint::In(uids) => uids.iter().any(named),
     }
+}
+
+/// Whether a lowered rule's head admits `net:connect` or `http:request`, the actions whose input
+/// holds `enrichment`, so that a tool input of that name is not read as an entry.
+fn decides_enriched(policy: &&cedar_policy::Policy) -> bool {
+    [EnrichmentSubject::Host, EnrichmentSubject::Body]
+        .into_iter()
+        .any(|subject| decides(policy, subject.action()))
 }
 
 /// Refuse a reload whose rules read other entries than the running policy's, because the box asks
@@ -710,8 +949,53 @@ fn context_paths(node: &Value, out: &mut Vec<Vec<String>>) {
 
 #[cfg(test)]
 mod tests {
-    use super::ConnectScreen;
+    use super::{AnswerScreen, EnrichmentHow};
     use crate::schema::{SchemaBase, composed_action_schema};
+
+    /// Each way Box comes by an answer is spelled in a record as the telemetry page documents.
+    #[test]
+    fn each_how_is_spelled_as_documented() {
+        let spelled = [
+            (EnrichmentHow::Asked, "asked"),
+            (EnrichmentHow::Cached, "cache"),
+            (EnrichmentHow::Skipped, "skipped"),
+            (EnrichmentHow::Address, "address"),
+            (EnrichmentHow::Unread, "unread"),
+            (EnrichmentHow::Timeout, "timeout"),
+            (EnrichmentHow::Error, "error"),
+            (EnrichmentHow::Down, "down"),
+            (EnrichmentHow::Busy, "busy"),
+            (EnrichmentHow::Large, "large"),
+            (EnrichmentHow::Encoded, "encoded"),
+        ];
+        for (how, spelling) in spelled {
+            assert_eq!(how.as_str(), spelling);
+        }
+    }
+
+    /// The exact screen lists at most 512 answer sets: an entry with eight labels gives 257, and
+    /// one with nine, or two with eight, give too many, so the screen falls back to the branch check.
+    #[cfg(feature = "egress-adapter")]
+    #[test]
+    fn answer_sets_stop_at_the_cap() {
+        use super::{EnrichmentNames, EnrichmentSubject, answer_sets};
+        let labels = |count: usize| (0..count).map(|label| format!("l{label}")).collect();
+        let entries = |declared: &[(&str, usize)]| {
+            EnrichmentNames::new(declared.iter().map(|(name, count)| {
+                ((*name).to_string(), EnrichmentSubject::Body, labels(*count))
+            }))
+            .expect("the names are valid")
+        };
+        let read = |names: &[&str]| names.iter().map(|name| (*name).to_string()).collect();
+        let sets = |declared: &[(&str, usize)], names: &[&str]| {
+            answer_sets(&entries(declared), EnrichmentSubject::Body, &read(names))
+                .map(|sets| sets.len())
+        };
+        assert_eq!(sets(&[("a", 8)], &["a"]), Some(257));
+        assert_eq!(sets(&[("a", 9)], &["a"]), None);
+        assert_eq!(sets(&[("a", 8), ("b", 8)], &["a", "b"]), None);
+        assert_eq!(sets(&[("a", 8), ("b", 8)], &["a"]), Some(257));
+    }
 
     /// Rules the screen cannot sort leave every name to the helpers, and the box says so.
     #[test]
@@ -720,7 +1004,7 @@ mod tests {
             .expect("the schema composes")
             .cedar;
         let mut output = Vec::new();
-        ConnectScreen::of(
+        AnswerScreen::of(
             &["permit (principal, action, resource);".to_string()],
             "not a schema",
             &served,
@@ -728,8 +1012,8 @@ mod tests {
         );
         let text = String::from_utf8(output).expect("UTF-8");
         assert!(
-            text.starts_with("strands-box: note[B0217]: Box cannot tell which hosts")
-                && text.contains("about every DNS name the workload connects to."),
+            text.starts_with("strands-box: note[B0217]: Box cannot tell which requests")
+                && text.contains("connects to and every body it sends."),
             "{text}"
         );
     }

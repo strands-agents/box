@@ -1,5 +1,6 @@
 //! Enrichment: the helper program of each `[enrichment.<name>]` table, the cache in front of
-//! each, and the enricher the egress adapter reads before policy decides a `net:connect`.
+//! each host entry, and the enricher the egress adapter reads before policy decides a
+//! `net:connect` or an `http:request`.
 //!
 //! | Module | Owns |
 //! |---|---|
@@ -17,10 +18,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use policy::{EnrichmentAnswer, EnrichmentFacts, EnrichmentHow, HostEnricher};
+use policy::{
+    BodyContent, BodyRequest, EnrichmentAnswer, EnrichmentFacts, EnrichmentHow, RequestEnricher,
+};
 
 use crate::error::{BoxError, ConfigError};
-use crate::record::config::enrichment::{Confidence, EnrichmentEntry};
+use crate::record::config::enrichment::{Confidence, EnrichmentEntry, Subject};
 use crate::record::config::{AuthoritySource, Record};
 use crate::run::commands::ConfiguredCommands;
 use crate::run::contain::boundary::judge_lists;
@@ -58,10 +61,28 @@ impl From<Unanswered> for EnrichmentHow {
     }
 }
 
+/// One question Box asks a source.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Question<'a> {
+    /// The DNS name of a host the workload connects to.
+    Host(&'a str),
+    /// The body of an HTTP request the workload sends, with where it goes.
+    Body {
+        host: &'a str,
+        method: &'a str,
+        path: &'a str,
+        body: &'a [u8],
+    },
+}
+
 /// What Box asks about one subject.
 pub(crate) trait Source: Send + Sync {
-    /// What the source says about `subject`, waiting at most `timeout` for it.
-    fn classify(&self, subject: &str, timeout: Duration) -> Result<Classification, Unanswered>;
+    /// What the source says about `question`, waiting at most `timeout` for it.
+    fn classify(
+        &self,
+        question: Question<'_>,
+        timeout: Duration,
+    ) -> Result<Classification, Unanswered>;
 }
 
 /// Check the program of each `[enrichment.<name>]` table of `record`, and refuse each process table
@@ -147,15 +168,28 @@ impl Enricher {
     }
 }
 
-impl HostEnricher for Enricher {
-    /// Each entry's answer about `host`, asking its helper on a cache miss.
+impl RequestEnricher for Enricher {
+    /// Each host entry's answer about `host`, asking its helper on a cache miss.
     fn enrich(&self, host: &str) -> EnrichmentFacts {
         let name = dns_name(host);
         let now = Instant::now();
         returned(
             self.entries
                 .iter()
+                .filter(|entry| entry.subject == Subject::Host)
                 .map(|entry| (entry.name.clone(), entry.answer(name.as_deref(), now)))
+                .collect(),
+        )
+    }
+
+    /// Each body entry's answer about `request`'s body, asking its helper each time: a body is
+    /// not a name the next request repeats, so no answer about one is kept.
+    fn enrich_body(&self, request: &BodyRequest<'_>) -> EnrichmentFacts {
+        returned(
+            self.entries
+                .iter()
+                .filter(|entry| entry.subject == Subject::Body)
+                .map(|entry| (entry.name.clone(), entry.body_answer(request)))
                 .collect(),
         )
     }
@@ -169,6 +203,9 @@ impl HostEnricher for Enricher {
 /// One declared entry, with its source when a rule reads it.
 struct Entry {
     name: String,
+    subject: Subject,
+    /// The longest body a body entry's helper is asked about.
+    body_limit: usize,
     source: Option<Arc<dyn Source>>,
     labels: Vec<String>,
     min_confidence: Confidence,
@@ -185,6 +222,8 @@ impl Entry {
     fn new(name: &str, entry: &EnrichmentEntry, source: Option<Arc<dyn Source>>) -> Self {
         Self {
             name: name.to_string(),
+            subject: entry.subject,
+            body_limit: entry.body_limit(),
             source,
             labels: entry.labels.clone(),
             min_confidence: entry.min_confidence,
@@ -217,7 +256,7 @@ impl Entry {
             return EnrichmentAnswer::unanswered_because(EnrichmentHow::Busy);
         };
         let asked = Instant::now();
-        let said = source.classify(name, self.timeout);
+        let said = source.classify(Question::Host(name), self.timeout);
         drop(slot);
         let took = asked.elapsed();
         let classification = match said {
@@ -232,6 +271,43 @@ impl Entry {
             cache.insert(name, answer.clone(), now + holds, now);
         }
         answer.took(took)
+    }
+
+    /// This body entry's answer about `request`: unanswered with no question for a body Box does
+    /// not hold whole, over the entry's `max-body-bytes`, or with a content coding, so no helper
+    /// judges part of a body.
+    fn body_answer(&self, request: &BodyRequest<'_>) -> EnrichmentAnswer {
+        let Some(source) = &self.source else {
+            return EnrichmentAnswer::unanswered();
+        };
+        let body = match request.content {
+            BodyContent::Held(body) if body.len() <= self.body_limit => body,
+            BodyContent::Encoded => {
+                return EnrichmentAnswer::unanswered_because(EnrichmentHow::Encoded);
+            }
+            _ => return EnrichmentAnswer::unanswered_because(EnrichmentHow::Large),
+        };
+        let Some(slot) = Slot::claim(&self.in_flight) else {
+            return EnrichmentAnswer::unanswered_because(EnrichmentHow::Busy);
+        };
+        let asked = Instant::now();
+        let said = source.classify(
+            Question::Body {
+                host: request.host,
+                method: request.method,
+                path: request.path,
+                body,
+            },
+            self.timeout,
+        );
+        drop(slot);
+        let took = asked.elapsed();
+        match said {
+            Ok(classification) => {
+                EnrichmentAnswer::answered(self.kept(classification.labels)).took(took)
+            }
+            Err(why) => EnrichmentAnswer::unanswered_because(why.into()).took(took),
+        }
     }
 
     /// The labels that reach policy: those the entry declares, at `min_confidence` or above.
@@ -421,6 +497,63 @@ mod tests {
             .find(|(name, _)| *name == "threat")
             .map(|(_, answer)| answer.clone())
             .expect("the threat entry answers")
+    }
+
+    /// The body request to `api.example` that holds `content`.
+    fn body_request(content: BodyContent<'_>) -> BodyRequest<'_> {
+        BodyRequest {
+            host: "api.example",
+            method: "POST",
+            path: "/v1/upload",
+            content,
+        }
+    }
+
+    /// A body entry's helper is asked about each whole body at most `max-body-bytes` long, every
+    /// time, since no body answer is kept. A longer body, a body the gateway did not read, and an
+    /// encoded body read unanswered with no question, so no helper judges part of a body; and a
+    /// host question asks no body entry.
+    #[test]
+    fn a_body_entry_is_asked_about_each_whole_body_within_its_limit() {
+        let source = Arc::new(InMemorySource::new(Duration::from_secs(300)).labelling(
+            "ssn 078-05-1120",
+            "government_id",
+            Confidence::High,
+        ));
+        let declared = EnrichmentEntry {
+            subject: Subject::Body,
+            max_body_bytes: Some(16),
+            ..entry(&["government_id"], Confidence::Low)
+        };
+        let enricher = enricher(declared, &source, true);
+        let body = |content| entry_of(&enricher.enrich_body(&body_request(content)));
+
+        for _ in 0..2 {
+            let answer = body(BodyContent::Held(b"ssn 078-05-1120"));
+            assert_eq!(answer.how(), EnrichmentHow::Asked);
+            assert_eq!(
+                answer.labels().iter().collect::<Vec<_>>(),
+                ["government_id"]
+            );
+        }
+        assert_eq!(source.calls(), 2, "no body answer is kept");
+        for (content, how) in [
+            (
+                BodyContent::Held(b"ssn 078-05-1120 again"),
+                EnrichmentHow::Large,
+            ),
+            (BodyContent::Unread, EnrichmentHow::Large),
+            (BodyContent::Encoded, EnrichmentHow::Encoded),
+        ] {
+            let answer = body(content);
+            assert!(!answer.is_answered(), "{content:?}");
+            assert_eq!(answer.how(), how, "{content:?}");
+        }
+        assert_eq!(source.calls(), 2, "no partial body is asked about");
+        assert!(
+            enricher.enrich("api.example").is_empty(),
+            "a host question asks no body entry"
+        );
     }
 
     /// Only a declared label at `min_confidence` or above reaches policy, whatever spelling of the

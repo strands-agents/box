@@ -103,7 +103,7 @@ pub(crate) struct EffectiveDecision {
     enforced: bool,
     /// Each rule log-only mode let through across the attempt's legs and gates.
     would_deny: Vec<String>,
-    /// What each enrichment entry answered about a connection's destination.
+    /// What each enrichment entry answered about a connection's destination or a request's body.
     enrichment: EnrichmentFacts,
 }
 
@@ -366,7 +366,8 @@ impl EffectiveDecision {
         }
     }
 
-    /// State what each enrichment entry answered about this connection's destination.
+    /// State what each enrichment entry answered about this connection's destination or this
+    /// request's body.
     fn enriched(mut self, facts: EnrichmentFacts) -> Self {
         self.enrichment = facts;
         self
@@ -745,10 +746,9 @@ impl EgressEffectInterceptor for EgressDecisionInterceptor {
                 .unwrap_or(enrichment),
             _ => enrichment,
         };
-        let effective = match identity.leg {
-            EgressLeg::Connection => effective.enriched(enrichment),
-            EgressLeg::Request => effective,
-        };
+        // A connection's decision states its host entries' answers, and a request's its body
+        // entries'.
+        let effective = effective.enriched(enrichment);
         // Copy a call's arguments only when some target takes tool-call records, so a box whose
         // targets take none does no work for them on the enforcement path.
         let wants_tool_calls = self.recorder.wants_tool_calls();
@@ -2154,6 +2154,7 @@ mod tests {
                 method: "GET",
                 path: "/",
                 body_bytes: 0,
+                body: egress_gateway::RequestContent::Held(b""),
                 intercepted: true,
                 websocket: false,
                 mcp: None,
@@ -2245,6 +2246,7 @@ mod tests {
                 method: "GET",
                 path: "/v1/messages",
                 body_bytes: 0,
+                body: egress_gateway::RequestContent::Held(b""),
                 intercepted: true,
                 websocket: false,
                 mcp: None,
@@ -2268,6 +2270,7 @@ mod tests {
                 method: "GET",
                 path: "/v1/realtime",
                 body_bytes: 0,
+                body: egress_gateway::RequestContent::Held(b""),
                 intercepted: true,
                 websocket: true,
                 mcp: None,
@@ -2357,6 +2360,7 @@ mod tests {
                 method: "DELETE",
                 path: "/v1/items/7",
                 body_bytes: 0,
+                body: egress_gateway::RequestContent::Held(b""),
                 intercepted: true,
                 websocket: false,
                 mcp: None,
@@ -2425,6 +2429,7 @@ forbid(principal, action == Box::Action::"websocket:connect", resource);"#
                 method: "GET",
                 path: "/v1/realtime",
                 body_bytes: 0,
+                body: egress_gateway::RequestContent::Held(b""),
                 intercepted: true,
                 websocket: true,
                 mcp: None,
@@ -2524,6 +2529,7 @@ forbid(principal, action == Box::Action::"websocket:connect", resource);"#
             method,
             path,
             body_bytes: 0,
+            body: egress_gateway::RequestContent::Held(b""),
             intercepted: true,
             mcp_source: None,
             websocket: false,
@@ -3068,6 +3074,7 @@ forbid(principal, action == Box::Action::"websocket:connect", resource);"#
             method: "POST",
             path: "/mcp",
             body_bytes: arguments.len(),
+            body: egress_gateway::RequestContent::Held(b""),
             intercepted: false,
             mcp_source: Some(egress_gateway::McpSource {
                 endpoint: [1; 32],

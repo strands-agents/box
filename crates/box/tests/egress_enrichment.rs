@@ -252,6 +252,157 @@ fn a_helper_that_does_not_start_reads_unanswered() {
     );
 }
 
+/// A box that refuses a request whose body carries a secret, and a body its helper did not answer
+/// about, while letting every connection through.
+const BODY_POLICY: &str = r#"
+permit(principal, action == Box::Action::"net:connect", resource);
+permit(principal, action == Box::Action::"http:request", resource);
+@id("pii_out")
+forbid(principal, action == Box::Action::"http:request", resource)
+when { context.input.enrichment.pii.labels.contains("secret") };
+@id("require_pii")
+forbid(principal, action == Box::Action::"http:request", resource)
+unless { context.input.enrichment.pii.answered };
+"#;
+
+/// A body the stand-in labels `secret`.
+const SECRET: &str = "078-05-1120";
+
+/// A loopback upstream that accepts each connection and closes it, so an admitted request fails
+/// after policy, upstream.
+fn closing_upstream() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind upstream");
+    let port = listener.local_addr().expect("upstream addr").port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            drop(stream);
+        }
+    });
+    port
+}
+
+/// Each file under `root`, read whole, so a test can show a value appears in none of them.
+fn every_file(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut files = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => pending.push(path),
+                Ok(kind) if kind.is_file() => {
+                    if let Ok(bytes) = std::fs::read(&path) {
+                        files.push((path, bytes));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    files
+}
+
+/// A body entry asks its helper about each whole body within its limit before policy decides the
+/// request: a secret body is refused by the rule that reads the label, a body over the limit is
+/// never sent and reads unanswered, a clean one passes, and the body reaches no record Box keeps.
+#[test]
+fn a_body_answer_decides_its_request_and_stays_out_of_every_record() {
+    if !fixture::namespace_launcher_is_usable() {
+        return;
+    }
+    let helper = Helper::new();
+    std::fs::write(&helper.blocklist, format!("{SECRET} secret\n")).expect("the blocklist writes");
+    let mut table = helper.table("pii", &[], "max-body-bytes = 256\n");
+    table = table
+        .replace("subject = \"host\"", "subject = \"body\"")
+        .replace("labels = [\"malware\"]", "labels = [\"secret\"]");
+    let box_ = Request::with_config("enrichment-body", BODY_POLICY, &table).expect();
+    let port = closing_upstream();
+    let url = format!("https://localhost:{port}/v1/upload");
+    let secret = serde_json::json!({ "ssn": SECRET });
+    let clean = serde_json::json!({ "note": "nothing to see" });
+    let large = serde_json::json!({ "pad": "x".repeat(512) });
+    let requests = serde_json::json!([
+        { "url": url, "body": secret },
+        { "url": url, "body": large },
+        { "url": url, "body": clean },
+    ]);
+    let output = box_.run(&[
+        env!("CARGO_BIN_EXE_box-egress-probe"),
+        "trace-requests",
+        &requests.to_string(),
+    ]);
+    let seen = seen(&output);
+    assert!(
+        seen.contains(&format!(
+            "note[B0217]: [enrichment.pii] sends {} the body of each HTTP request the workload \
+             sends, of at most 256 bytes, with its host, method, and path, before policy decides \
+             the request; the helper runs outside every sandbox.",
+            env!("CARGO_BIN_EXE_box-enrichment-blocklist")
+        )),
+        "the run discloses what leaves the box: {seen}"
+    );
+    let statuses: Vec<_> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .map(|reply| reply["status"].as_u64().unwrap_or_default())
+        .collect();
+    let probe_error = seen.lines().find(|line| line.starts_with("probe-error"));
+    assert_eq!(statuses.first(), Some(&403), "{seen}");
+    let refused = rules(&box_.root());
+    assert!(refused.contains(&"pii_out".into()), "{refused:?}");
+    assert_eq!(statuses.get(1), Some(&403), "{seen}");
+    assert!(refused.contains(&"require_pii".into()), "{refused:?}");
+    assert!(
+        statuses.get(2).is_some_and(|status| *status != 403)
+            || probe_error.is_some_and(|line| !line.contains("403")),
+        "a clean body passes policy: {seen}"
+    );
+    assert_eq!(
+        helper.asked(),
+        [
+            format!("body localhost {}", secret.to_string().len()),
+            format!("body localhost {}", clean.to_string().len()),
+        ],
+        "each body within the limit is asked about whole, and the large one is not sent"
+    );
+    let how = attribute_values(&box_.root(), "pii", "how");
+    for expected in ["asked", "large"] {
+        assert!(
+            how.contains(&serde_json::json!({ "stringValue": expected })),
+            "{expected}: {how:?}"
+        );
+    }
+    // The body as the workload sent it, as Box sends it to the helper, and as a derived rendering
+    // of its bytes would print the number.
+    let forms = [
+        SECRET.to_string(),
+        base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            secret.to_string(),
+        ),
+        SECRET
+            .bytes()
+            .map(|byte| byte.to_string())
+            .collect::<Vec<_>>()
+            .join(", "),
+    ];
+    for (path, bytes) in every_file(&box_.root()) {
+        for form in &forms {
+            assert!(
+                !bytes
+                    .windows(form.len())
+                    .any(|window| window == form.as_bytes()),
+                "the body reaches no file Box keeps, as {form}: {}",
+                path.display()
+            );
+        }
+    }
+}
+
 /// A table no rule reads starts no helper and gets no name: its entry reads unanswered on the
 /// decision even for a host its blocklist labels, and stderr says it is unused.
 #[test]

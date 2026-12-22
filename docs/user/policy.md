@@ -503,7 +503,16 @@ passes its `timeout`. So `block_malware` alone is a list the workload can get ar
 A connection to an IP address reads `answered: false`, so `require_answer` refuses it. [A connection
 to an IP address](egress.md#a-connection-to-an-ip-address) shows how to let one address through.
 
-History records each `net:connect` with the `enrichment` record its decision read, so a `when
+A table with `subject = "body"` asks the helper about the body of each HTTP request the workload
+sends, and each `http:request` carries its answer the same way, with the same `answered` and
+`labels`. A rule reads a host table's entry on `net:connect` and a body table's entry on
+`http:request`, and the policy load refuses either one on the other action. A body over the table's
+`max-body-bytes`, or one the request names a content coding for, reads `answered: false`, so pair a
+label rule with a rule that refuses an unanswered body, as above. [Ask an enrichment helper about
+each request body](egress.md#ask-an-enrichment-helper-about-each-request-body) states when Box asks.
+
+History records each `net:connect` with the `enrichment` record its decision read, and each
+`http:request` with its body tables' record, so a `when
 temporal` clause can read a past `answered`, as `Box::Action::"net:connect"::request{
 input.enrichment.threat.answered: false }`. It cannot match a past label: a predicate argument
 cannot be a set, so `input.enrichment.threat.labels: ["malware"]` is refused when the policy loads,

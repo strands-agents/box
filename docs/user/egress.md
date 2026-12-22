@@ -584,7 +584,10 @@ What Box asks, and when:
   whatever a helper answers. Box then asks no helper, and every entry reads `answered: false`, so a
   name the policy refuses anyway never leaves the box. A `forbid` with a `when temporal` clause
   takes no part, so Box asks about a name that only such a rule refuses. When Box cannot make this
-  check, a `B0217` line says so, and Box asks about every name.
+  check, a `B0217` line says so, and Box asks about every name. Box also asks nothing when no rule
+  with a `when temporal` clause reads an entry and the rules decide the connection alike for every
+  answer the entries can give: every set of labels from `labels`, answered or not. With more than
+  512 such answer sets, Box makes only the first check. One table with eight labels gives 257.
 - **A rule that reads an answer from history makes Box ask about every name.** When a `when
   temporal` clause reads an entry, an answer that Box skipped could change a later decision, so Box
   skips no question while that rule is installed. A reload cannot add or remove such a rule;
@@ -624,6 +627,50 @@ every `permit`:
 forbid (principal, action == Box::Action::"net:connect", resource)
 unless { context.input.enrichment.threat.answered || context.input.host == "203.0.113.7" };
 ```
+
+## Ask an enrichment helper about each request body
+
+To refuse a request by what a classifier says about its body, such as a body that carries a
+government ID, declare an [`[enrichment.<name>]`](config.md#enrichmentname) table with
+`subject = "body"`, and write rules on its answer on `http:request`. Before policy decides an HTTP
+request the workload sends, Box asks the helper about the request's whole body, with its host,
+method, and path, when the answer can change the decision. The answer reaches that request's
+`http:request` as `context.input.enrichment.<name>`, and policy decides:
+
+```text
+@id("pii_out")
+forbid (principal, action == Box::Action::"http:request", resource)
+when { context.input.host != "model.example" && context.input.enrichment.pii.labels.containsAny(["secret", "government_id"]) };
+
+@id("pii_unanswered")
+forbid (principal, action == Box::Action::"http:request", resource)
+unless { context.input.host == "model.example" || context.input.enrichment.pii.answered };
+```
+
+`pii_out` alone lets through a body the helper gave no answer about, so a workload could pass it with
+a body over the limit or a `Content-Encoding`; `pii_unanswered` refuses those too.
+
+A body table follows the rules of [a host table](#ask-an-enrichment-helper-about-each-host), with
+these differences:
+
+- **Box sends a body only whole.** A body over the table's `max-body-bytes` (64 KiB unless it names
+  one) reads `answered: false`, and so does a body over the gateway's 16 MiB read limit. Box never
+  asks about part of a body. Box reads a chunked body to its end before it asks.
+- **Box sends no encoded body.** A body whose request names a `Content-Encoding` other than
+  `identity` reads `answered: false`, because its bytes are not its content.
+- **Box keeps no answer about a body.** It asks about each body anew, whatever `ttl_seconds` the
+  helper gives.
+- **The rules decide first.** With the rules above, a request to `model.example` is never asked
+  about, because neither rule can refuse it whatever the helper answers. When a `when temporal`
+  clause reads a body entry, Box asks about every body.
+- **A body entry rides `http:request` alone.** A `websocket:connect` handshake, the frames of a
+  WebSocket, and the messages Box exchanges with a remote MCP server carry no body entry.
+- **The body stays out of Box's records.** Box sends the body to the helper and keeps it nowhere: no
+  decision record, log, or history holds it. The helper runs outside every sandbox, as the operator,
+  and sees each body it is sent.
+
+Each `http:request` decision record states what each table answered and how, as for a host, with
+`large` for a body over a limit and `encoded` for a body with a content coding.
 
 ## Errors and exit codes
 

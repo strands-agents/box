@@ -23,9 +23,11 @@ use crate::schema::{
 };
 use crate::spelling::{Operator, PolicyWarning};
 use crate::{
-    Decision, EnrichmentAnswer, EnrichmentFacts, EnrichmentHow, Outcome, PendingToolResponse,
-    PolicyError, PolicyStagingError, Principal, Request, RequestId,
+    Decision, EnrichmentNames, Outcome, PendingToolResponse, PolicyError, PolicyStagingError,
+    Principal, Request, RequestId,
 };
+#[cfg(feature = "egress-adapter")]
+use crate::{EnrichmentAnswer, EnrichmentFacts, EnrichmentHow};
 
 #[derive(Debug, Clone)]
 struct CandidatePolicy {
@@ -100,15 +102,15 @@ pub(super) struct Authority {
     /// The declared enrichment entries that some authored rule reads.
     read_enrichment: BTreeSet<String>,
     /// Whether a temporal predicate reads an entry from history, so that Box asks about every
-    /// host: a skipped question would leave its answer out of the history a later decision reads.
+    /// host and body: a skipped question would leave its answer out of the history a later
+    /// decision reads.
     reads_enrichment_history: bool,
-    /// Every declared enrichment entry unanswered: the facts of a `net:connect` whose answer
-    /// cannot change its decision.
+    /// The declared enrichment entries, whose answers the screened requests list.
     #[cfg_attr(
         not(feature = "egress-adapter"),
-        expect(dead_code, reason = "only the egress adapter screens a connect")
+        expect(dead_code, reason = "only the egress adapter screens a request")
     )]
-    unanswered: EnrichmentFacts,
+    enrichment: EnrichmentNames,
 }
 
 impl Authority {
@@ -148,7 +150,7 @@ impl Authority {
             log_only: false,
             read_enrichment: BTreeSet::new(),
             reads_enrichment_history: false,
-            unanswered: EnrichmentFacts::NONE,
+            enrichment: EnrichmentNames::default(),
         })
     }
 
@@ -207,19 +209,9 @@ impl Authority {
             read_entries(&complete, &proposal.base).map_err(Refused::into_error)?;
         let reads_enrichment_history = !history_entries(&complete, &proposal.base)?.is_empty();
         if !read_enrichment.is_empty() && !reads_enrichment_history {
-            engine.screen_connects();
+            engine.screen_requests();
         }
-        let unanswered = proposal
-            .base
-            .enrichment
-            .iter()
-            .map(|name| {
-                (
-                    name.to_string(),
-                    EnrichmentAnswer::unanswered_because(EnrichmentHow::Skipped),
-                )
-            })
-            .collect();
+        let enrichment = proposal.base.enrichment.clone();
         let (readiness, pending_tools, warnings) =
             match validate_canonical_policy_set(&complete, &proposal.base, &[], operator, &[]) {
                 Ok((effective_schema, warnings)) => {
@@ -277,7 +269,7 @@ impl Authority {
             log_only: false,
             read_enrichment,
             reads_enrichment_history,
-            unanswered,
+            enrichment,
         })
     }
 
@@ -289,8 +281,9 @@ impl Authority {
         &self.read_enrichment
     }
 
-    /// Every declared entry unanswered when the installed rules refuse the `net:connect` `request`
-    /// whatever a read entry answers, and `None` when an answer can change the decision.
+    /// Every declared entry of the subject of the `net:connect` or `http:request` `request`
+    /// unanswered when the installed rules decide it alike whatever a read entry answers, and
+    /// `None` when an answer can change the decision.
     #[cfg(feature = "egress-adapter")]
     pub(super) fn refused_whatever_answered(
         &self,
@@ -300,10 +293,21 @@ impl Authority {
         if self.read_enrichment.is_empty() || self.reads_enrichment_history {
             return None;
         }
+        let subject = request.enrichment_subject()?;
         let live = self.live.lock().ok()?;
         live.engine
-            .refuses_whatever_answered(principal, request)
-            .then(|| self.unanswered.clone())
+            .alike_whatever_answered(principal, request, &self.enrichment, &self.read_enrichment)
+            .then(|| {
+                self.enrichment
+                    .of(subject)
+                    .map(|name| {
+                        (
+                            name.to_string(),
+                            EnrichmentAnswer::unanswered_because(EnrichmentHow::Skipped),
+                        )
+                    })
+                    .collect()
+            })
     }
 
     /// Re-install an authored policy set over the live engine, keeping this box's decision
@@ -587,9 +591,56 @@ impl Authority {
         principal: &Principal,
         request: ActionRequest<'_>,
     ) -> (Decision, Option<RequestId>) {
-        let identity = &request.identity();
         match self.live.lock() {
-            Ok(live) => {
+            Ok(live) => self.decide_in(&live, governed, principal, request),
+            Err(_) => (Decision::internal_fault(), None),
+        }
+    }
+
+    /// Decides the `net:connect` or `http:request` `request` under one hold of the live lock, or
+    /// returns `None`, recording nothing, when it carries an answer the screen skipped that the
+    /// installed rules no longer decide alike whatever an entry answers, so a reload between the
+    /// screen and the decision cannot lend the old rules' skip to the new rules.
+    #[cfg(feature = "egress-adapter")]
+    pub(super) fn decide_screened(
+        &self,
+        governed: &GovernedBox,
+        principal: &Principal,
+        request: &Request<'_>,
+    ) -> Option<(Decision, Option<RequestId>)> {
+        let Ok(live) = self.live.lock() else {
+            return Some((Decision::internal_fault(), None));
+        };
+        let skipped = request.enrichment().is_some_and(|facts| {
+            facts
+                .iter()
+                .any(|(_, answer)| answer.how() == EnrichmentHow::Skipped)
+        });
+        if skipped
+            && (self.reads_enrichment_history
+                || !live.engine.alike_whatever_answered(
+                    principal,
+                    request,
+                    &self.enrichment,
+                    &self.read_enrichment,
+                ))
+        {
+            return None;
+        }
+        Some(self.decide_in(&live, governed, principal, ActionRequest::Request(request)))
+    }
+
+    /// Decides through the ready live authority `live` and denies every other state.
+    fn decide_in(
+        &self,
+        live: &LiveAuthority,
+        governed: &GovernedBox,
+        principal: &Principal,
+        request: ActionRequest<'_>,
+    ) -> (Decision, Option<RequestId>) {
+        let identity = &request.identity();
+        {
+            {
                 // Fail-closed for a degraded tool: a rule that decides it has not validated, so
                 // its argument constraint is not enforceable. Deny outright — in any state — rather
                 // than let a hardcoded call ride the coarse `mcp:call` permit unconstrained.
@@ -618,12 +669,10 @@ impl Authority {
                 }
                 let (decision, request_id) = live.engine.decide(governed, principal, request);
                 (
-                    decision
-                        .unenforced_when(self.lets_denials_through(&live), request_id.is_some()),
+                    decision.unenforced_when(self.lets_denials_through(live), request_id.is_some()),
                     request_id,
                 )
             }
-            Err(_) => (Decision::internal_fault(), None),
         }
     }
 
@@ -672,9 +721,10 @@ impl Authority {
             .observe_outcome(governed, principal, request_id, outcome)
     }
 
-    /// Records one outcome with the enrichment facts a `net:connect` decision read.
+    /// Records one outcome with the enrichment facts a `net:connect` or `http:request` decision
+    /// read.
     #[cfg(feature = "egress-adapter")]
-    pub(super) fn record_connect(
+    pub(super) fn record_enriched(
         &self,
         governed: &GovernedBox,
         principal: &Principal,
@@ -687,7 +737,7 @@ impl Authority {
             .lock()
             .map_err(|_| PolicyError::Evaluation("policy authority lock poisoned".to_string()))?;
         live.engine
-            .observe_connect_outcome(governed, principal, request_id, outcome, enrichment)
+            .observe_enriched_outcome(governed, principal, request_id, outcome, enrichment)
     }
 
     /// Records the `::response` of one completed action whose `input` is a JSON record.
@@ -865,7 +915,7 @@ impl Authority {
             log_only: false,
             read_enrichment: BTreeSet::new(),
             reads_enrichment_history: false,
-            unanswered: EnrichmentFacts::NONE,
+            enrichment: EnrichmentNames::default(),
         })
     }
 
@@ -897,7 +947,7 @@ impl Authority {
             log_only: false,
             read_enrichment: BTreeSet::new(),
             reads_enrichment_history: false,
-            unanswered: EnrichmentFacts::NONE,
+            enrichment: EnrichmentNames::default(),
         })
     }
 
@@ -1696,6 +1746,7 @@ permit(principal, action == Box::Action::"mcp:call", resource) when { context.in
                     body_bytes: 1,
                     intercepted: true,
                     websocket: false,
+                    enrichment: &crate::EnrichmentFacts::NONE,
                 }),
             )
             .1

@@ -47,6 +47,7 @@ pub(crate) fn enrichment_entry(
         max_age: std::time::Duration::from_secs(300),
         pass_env: Vec::new(),
         reads: Vec::new(),
+        max_body_bytes: None,
     }
 }
 
@@ -81,7 +82,12 @@ pub(crate) fn enrichment_interceptor(
                 text: text.to_string(),
             }],
             policy::ToolGrammars::default(),
-            &policy::EnrichmentNames::new(["threat".to_string()]).expect("a name"),
+            &policy::EnrichmentNames::new([(
+                "threat".to_string(),
+                policy::EnrichmentSubject::Host,
+                vec!["malware".to_string()],
+            )])
+            .expect("a name"),
             file,
             history,
         )

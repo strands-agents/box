@@ -8,7 +8,7 @@ this route unless the operator enables the network exception described below.
 | The gateway | What it does |
 |---|---|
 | Requests policy decisions | `net:connect` for each destination before DNS and again for each address it connects to; `http:request` for each request, or `websocket:connect` for a WebSocket handshake; `mcp:call` for MCP requests whose host matches a configured HTTP MCP server, except the protocol methods that pass without an MCP decision. |
-| Asks before the first `net:connect` | Each `[enrichment.<name>]` helper program that a rule reads, about the destination's DNS name, when the answer can change the decision. The answer is a fact on the request, and policy decides. |
+| Asks before the first `net:connect`, and before `http:request` | Each `[enrichment.<name>]` helper program that a rule reads, about the destination's DNS name, or about the request's whole body for a `subject = "body"` table, when the answer can change the decision. The answer is a fact on the request, and policy decides. |
 | Adds | The secret an `[egress.<name>]` route binds to the destination. |
 | Removes | A copy of that secret from the response, before the process sees it. |
 
@@ -220,6 +220,31 @@ The answer the decision read reaches history and telemetry too. Both `net:connec
 decision record states each table's `answered`, `labels`, how Box got the answer, and how long the
 question took. A policy that reads an entry's `labels` and not its `answered` loads, and lets an
 unanswered host through; what an unanswered host means is the operator's rule.
+
+Beside the `||` branches, the screen makes an exact check when no rule with a temporal clause reads
+an entry: it evaluates the stateless rules once for each set of answers the read entries can give,
+every subset of each entry's `labels`, answered or not, and asks nothing when every set gives the
+same decision. It evaluates in plain Cedar and writes no history. With more than 512 such sets it
+makes the branch check alone, because each set is one evaluation under the box's one policy lock: one
+table with eight labels gives 257. A reload can install rules between the screen and the decision, so
+the engine checks a skipped answer again under the same lock as the decision, and when the new rules
+could decide differently, the adapter asks and decides again.
+
+### Enrichment before the request decision
+
+A table with `subject = "body"` asks about the body of an `http:request` rather than a host. The
+gateway already holds a request's body, up to 16 MiB, before policy decides the request, so the
+question adds no buffering, and a request no body entry reads streams as before. The adapter sends
+the body whole or not at all: a body over the table's `max-body-bytes`, a body that streams unread
+past the gateway's limit, and a body whose request names a content coding read unanswered, with
+`large` or `encoded` as how. Sending part of a body would let a workload hide data past the cut.
+The body is the workload's own bytes: no credential edit changes it. The screen is the host
+decision's, on `http:request`, so a request whose host a rule exempts is never asked about. Box
+keeps no answer about a body, because two bodies rarely repeat and a kept body would be a second
+copy of the workload's data. No record, log, or history holds the body; the history event and the
+decision record carry only the answer. A WebSocket handshake is `websocket:connect`, and the frames
+after it, like the frames of a remote MCP server, are not `http:request`, so no body entry reads
+them.
 
 ### TLS and `http:request`
 

@@ -42,7 +42,7 @@ which add seven names.
 | `generate_mcp_schema_with_omissions`, `OmittedTool` | MCP schema generation that leaves out each tool whose own schema does not generate or compose with the Box schema, and the tool it left out. `ToolCatalogs::take_omitted` returns the tools that staging left out, for the box to report. |
 | `event_schema_source` | The embedded Dogwood event schema text. |
 | `DecisionObserver` | A synchronous sink for each policy verdict. |
-| `EnrichmentNames`, `EnrichmentNameError`, `EnrichmentAnswer`, `EnrichmentHow`, `EnrichmentFacts`, `HostEnricher` | The enrichment entries a box declares and why a name is refused, one entry's answer about a host and how Box got it, the answers one `net:connect` carries as `context.input.enrichment`, and what the egress adapter asks about each destination host. |
+| `EnrichmentNames`, `EnrichmentNameError`, `EnrichmentSubject`, `EnrichmentAnswer`, `EnrichmentHow`, `EnrichmentFacts`, `RequestEnricher`, `BodyRequest`, `BodyContent` | The enrichment entries a box declares, each with its subject, and why a name is refused, one entry's answer about a host or body and how Box got it, the answers one `net:connect` or `http:request` carries as `context.input.enrichment`, and what the egress adapter asks about each destination host and request body. |
 | `ToolGrammar`, `ToolGrammars`, `ToolGrammarError` | One checked tool grammar from its `box.toml` table, the set a box installs with no two that share a name or a program, the action schema with their actions and the box's `EnrichmentNames` on the `net:connect` input, and why one is refused. |
 | `GrammarBindings`, `BindingRefusal` | The engine's tool grammars bound to each tool's opened program file and called name, which `PolicyEngine::bound_by` installs for the engine's life, and why declaring a tool or installing bindings from another engine is refused. |
 | `EgressPolicyInterceptor` and `ReplyReader` (`egress-adapter`), `ShellPolicyInterceptor` (`shell-adapter`), `ScriptPolicyInterceptor`, `ScriptPermit`, `ScriptRefusal`, and `RenameDestination` (`script-adapter`) | One adapter per enforcement point, each behind its own feature. `ReplyReader` reads one remote `tools/call` reply body, plain JSON or Server-Sent Events, as it grows, and finds the JSON-RPC reply to its request. |
@@ -99,6 +99,7 @@ reach. A policy the engine cannot load is refused there, before the box stores i
 box's `EnrichmentNames`, and so does `validate_staged_with_grammars`, the staged validation a box
 with an MCP server runs before it stores its policy. With one or more, the `net:connect` input
 declares a required `enrichment` record with `answered: Bool` and `labels: Set<String>` for each
+`EnrichmentSubject::Host` name, and the `http:request` input one for each `EnrichmentSubject::Body`
 name. All four refuse a policy in which a rule reads an entry no name declares. With none, the
 composed schema is the shipped one. `PolicyEngine::read_enrichment` names the declared entries that
 some rule reads, and `reload` refuses a policy whose rules read a different set, or that adds or
@@ -229,7 +230,7 @@ load refuses an `operation` guard under no action.
 |---|---|---|
 | `Fs` | one `Box::Action` selected by `operation` | `path: &ApprovedPath`, `operation: FsOperation` |
 | `Connect` | `Box::Action::"net:connect"` | `host: &str`, `ip: Option<IpAddr>`, `port: u16`, `enrichment: &EnrichmentFacts` |
-| `Http` | `Box::Action::"http:request"`, or `Box::Action::"websocket:connect"` when `websocket` | `host: &str`, `port: u16`, `method: &str`, `path: &str`, `body_bytes: usize`, `intercepted: bool`, `websocket: bool` |
+| `Http` | `Box::Action::"http:request"`, or `Box::Action::"websocket:connect"` when `websocket` | `host: &str`, `port: u16`, `method: &str`, `path: &str`, `body_bytes: usize`, `intercepted: bool`, `websocket: bool`, `enrichment: &EnrichmentFacts` |
 | `ShellExec` | `Box::Action::"shell:exec"` | `command`, `program`, `args`, `cwd` |
 | `ShellSpawn` | `Box::Action::"shell:spawn"` | the same, plus `program_path` |
 | `McpCall` | `Box::Action::"mcp:call"`, or `<normalized-server>::Action::"<tool>"` when `tool` and `arguments` are present | `server`, `method`, `tool`, `prompt`, `uri`, `arguments` |
@@ -624,11 +625,15 @@ this boundary serves. The interceptor holds all three and passes the box into ev
 `decide` and `record` it makes.
 
 The interceptor maps connect and HTTP request attempts to `Request::Connect` and
-`Request::Http`. `into_handle_with_discovery` also takes a `HostEnricher`. The host decision takes
+`Request::Http`. `into_handle_with_discovery` also takes a `RequestEnricher`. The host decision takes
 the host's `EnrichmentFacts` from `enrich`, which may ask a helper, unless the installed rules
 refuse the host whatever a helper says. Then no helper is asked and every entry reads unanswered,
-with `EnrichmentHow::Skipped`. A `when temporal` clause that reads an entry turns this check off,
-so every host is asked about.
+with `EnrichmentHow::Skipped`. The same screen also skips the question when every answer set the
+entries can give decides alike. A `when temporal` clause that reads an entry turns this check off,
+so every host is asked about. An `http:request` takes its body entries' facts from `enrich_body`
+the same way, with the body the gateway holds; a `websocket:connect` carries none. When a reload
+lands between a skip and the decision, the engine finds the skip stale under the decision's lock,
+and the adapter asks and decides again.
 The adapter keeps the facts of each connection's host decision, by the thread, host, and port that
 the gateway decides that connection on, and its per-address decisions read them and ask nothing. A
 per-address decision with no kept host decision calls `enrich` itself.

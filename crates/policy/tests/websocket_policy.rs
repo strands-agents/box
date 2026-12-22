@@ -119,6 +119,7 @@ fn handshake<'a>(host: &'a str, path: &'a str, websocket: bool) -> EffectAttempt
         method: "GET",
         path,
         body_bytes: 0,
+        body: egress_gateway::RequestContent::Held(b""),
         intercepted: true,
         mcp: None,
         mcp_source: None,

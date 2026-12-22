@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
-use super::{Classification, Source, Unanswered};
+use super::{Classification, Question, Source, Unanswered};
 use crate::record::config::enrichment::Confidence;
 
 /// A source that answers from a table: a listed name with its labels, a listed name with an
@@ -74,7 +74,17 @@ impl InMemorySource {
 }
 
 impl Source for InMemorySource {
-    fn classify(&self, host: &str, timeout: Duration) -> Result<Classification, Unanswered> {
+    /// A host question reads its name in the table, and a body question its body as text.
+    fn classify(
+        &self,
+        question: Question<'_>,
+        timeout: Duration,
+    ) -> Result<Classification, Unanswered> {
+        let key = match question {
+            Question::Host(host) => host.to_string(),
+            Question::Body { body, .. } => String::from_utf8_lossy(body).into_owned(),
+        };
+        let host = key.as_str();
         self.calls.fetch_add(1, Ordering::SeqCst);
         if self.stalled.contains(host) {
             let (released, wake) = &self.released;

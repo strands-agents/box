@@ -102,6 +102,28 @@ impl std::fmt::Debug for McpSource<'_> {
     }
 }
 
+/// What the gateway holds of a request body when policy decides the request.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RequestContent<'a> {
+    /// The whole body, as the workload sent it.
+    Held(&'a [u8]),
+    /// The body declares a content coding, so its bytes are not its content.
+    Encoded,
+    /// The body is over the gateway's read limit, so it streams unread after the decision.
+    Unread,
+}
+
+impl std::fmt::Debug for RequestContent<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Held(body) => write!(f, "Held(<{} bytes>)", body.len()),
+            Self::Encoded => f.write_str("Encoded"),
+            Self::Unread => f.write_str("Unread"),
+        }
+    }
+}
+
 /// An outbound operation presented immediately before its external effect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -135,8 +157,11 @@ pub enum EffectAttempt<'a> {
         method: &'a str,
         /// The request path after request controls have run, without its query.
         path: &'a str,
-        /// The request body length, without exposing body content.
+        /// The request body length.
         body_bytes: usize,
+        /// The request body as the workload sent it, lent for this decision only; no credential edit
+        /// changes a request body, so it holds no secret of the box.
+        body: RequestContent<'a>,
         /// Whether the plaintext was seen through TLS interception. A CONNECT/TLS route terminates
         /// TLS to inspect the request, so it is `true`; a plain-HTTP route was never encrypted, so it
         /// is `false`. Feeds the policy's `intercepted` input, so a rule can distinguish the two.

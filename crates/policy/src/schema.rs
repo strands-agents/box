@@ -10,7 +10,7 @@ use cedar_policy::{
 
 use crate::error::PolicyError;
 use crate::request::{DEFAULT_PRINCIPAL_ID, FsOperation, Request};
-use crate::{EnrichmentFacts, EnrichmentNames, Principal};
+use crate::{EnrichmentFacts, EnrichmentNames, EnrichmentSubject, Principal};
 
 const BOX_NAMESPACE: &str = "Box";
 pub(crate) const FIXED_ACTION_TYPE: &str = "Box::Action";
@@ -30,7 +30,8 @@ pub(crate) struct ActionSchema {
 /// The schema one box composes below its MCP fragments: its Box actions, then its tool grammars.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SchemaBase {
-    /// The enrichment entries the box declares, which its `net:connect` input carries.
+    /// The enrichment entries the box declares, which its `net:connect` and `http:request` inputs
+    /// carry by subject.
     pub(crate) enrichment: EnrichmentNames,
     /// The schema fragment of each tool grammar, in order.
     pub(crate) grammars: Vec<String>,
@@ -73,36 +74,48 @@ impl SchemaBase {
     }
 }
 
-/// The opening of the `net:connect` input declaration that enrichment extends.
-const CONNECT_INPUT: &str = "type NetworkConnectInput = {\n";
+/// The opening of the input declaration that the entries of each subject extend.
+const SUBJECT_INPUTS: [(EnrichmentSubject, &str); 2] = [
+    (EnrichmentSubject::Host, "type NetworkConnectInput = {\n"),
+    (EnrichmentSubject::Body, "type NetworkRequestInput = {\n"),
+];
 
-/// `actions` with a required `enrichment` record of each name in `names` on the `net:connect` input.
+/// `actions` with a required `enrichment` record on the input of each subject that `names`
+/// declares an entry of, holding each such entry.
 fn with_enrichment(actions: &str, names: &EnrichmentNames) -> Result<String, PolicyError> {
-    let mut found = actions.match_indices(CONNECT_INPUT).map(|(at, _)| at);
-    let (Some(at), None) = (found.next(), found.next()) else {
-        return Err(PolicyError::Schema(format!(
-            "the action schema does not declare `{}` exactly once, so enrichment cannot extend it",
-            CONNECT_INPUT.trim_end()
-        )));
-    };
-    let entries = names
-        .iter()
-        .map(|name| {
-            format!(
-                "{name}: {{ {}: Bool, {}: Set<String> }}",
-                crate::enrichment::ANSWERED,
-                crate::enrichment::LABELS
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    let insert = at + CONNECT_INPUT.len();
-    Ok(format!(
-        "{}  {}: {{ {entries} }},\n{}",
-        &actions[..insert],
-        crate::enrichment::ENRICHMENT,
-        &actions[insert..]
-    ))
+    let mut extended = actions.to_string();
+    for (subject, opening) in SUBJECT_INPUTS {
+        let entries = names
+            .of(subject)
+            .map(|name| {
+                format!(
+                    "{name}: {{ {}: Bool, {}: Set<String> }}",
+                    crate::enrichment::ANSWERED,
+                    crate::enrichment::LABELS
+                )
+            })
+            .collect::<Vec<_>>();
+        if entries.is_empty() {
+            continue;
+        }
+        let mut found = extended.match_indices(opening).map(|(at, _)| at);
+        let (Some(at), None) = (found.next(), found.next()) else {
+            return Err(PolicyError::Schema(format!(
+                "the action schema does not declare `{}` exactly once, so enrichment cannot \
+                 extend it",
+                opening.trim_end()
+            )));
+        };
+        let insert = at + opening.len();
+        extended = format!(
+            "{}  {}: {{ {} }},\n{}",
+            &extended[..insert],
+            crate::enrichment::ENRICHMENT,
+            entries.join(", "),
+            &extended[insert..]
+        );
+    }
+    Ok(extended)
 }
 
 /// Compose the canonical schema with ordered MCP schema fragments.
@@ -701,6 +714,7 @@ fn context_for(
             body_bytes,
             intercepted,
             websocket,
+            enrichment,
         } => {
             let mut fields = vec![
                 (
@@ -730,6 +744,10 @@ fn context_for(
                 attr::INTERCEPTED.to_string(),
                 RestrictedExpression::new_bool(*intercepted),
             ));
+            // A WebSocket handshake decides `websocket:connect`, whose input holds no body entry.
+            if !websocket {
+                fields.extend(enrichment_field(enrichment)?);
+            }
             fields
         }
         Request::McpCall {
@@ -824,7 +842,7 @@ fn context_for(
         .map_err(|e| PolicyError::Schema(format!("failed to build context: {e}")))
 }
 
-/// The `enrichment` record a box that declares entries puts on every `net:connect` input.
+/// The `enrichment` record a box that declares entries of a subject puts on its action's input.
 fn enrichment_field(
     facts: &EnrichmentFacts,
 ) -> Result<Option<(String, RestrictedExpression)>, PolicyError> {
@@ -943,9 +961,14 @@ mod tests {
     }
 
     #[test]
-    fn enrichment_extends_the_connect_input_and_refuses_a_schema_without_one() {
-        let names = EnrichmentNames::new(["threat".to_string(), "reputation".to_string()])
-            .expect("the names are valid");
+    fn enrichment_extends_the_input_of_each_subject_and_refuses_a_schema_without_one() {
+        let entry = |name: &str, subject| (name.to_string(), subject, vec!["bad".to_string()]);
+        let names = EnrichmentNames::new([
+            entry("threat", EnrichmentSubject::Host),
+            entry("reputation", EnrichmentSubject::Host),
+            entry("pii", EnrichmentSubject::Body),
+        ])
+        .expect("the names are valid");
         let base = SchemaBase {
             enrichment: names.clone(),
             grammars: Vec::new(),
@@ -958,12 +981,30 @@ mod tests {
             ),
             "{actions}"
         );
+        assert!(
+            actions.contains(
+                "type NetworkRequestInput = {\n  enrichment: { pii: { answered: Bool, labels: \
+                 Set<String> } },\n"
+            ),
+            "{actions}"
+        );
         assert!(Schema::from_cedarschema_str(&actions).is_ok());
 
-        let renamed = SCHEMA_SRC.replace(CONNECT_INPUT, "type ConnectInput = {\n");
-        assert!(with_enrichment(&renamed, &names).is_err());
-        let twice = format!("{SCHEMA_SRC}\n{CONNECT_INPUT}}};");
-        assert!(with_enrichment(&twice, &names).is_err());
+        // A subject with no entry leaves its input as it was.
+        let hosts_only = EnrichmentNames::new([entry("threat", EnrichmentSubject::Host)])
+            .expect("the names are valid");
+        let actions = with_enrichment(SCHEMA_SRC, &hosts_only).expect("the actions compose");
+        assert!(
+            actions.contains("type NetworkRequestInput = {\n  host"),
+            "{actions}"
+        );
+
+        for (_, opening) in SUBJECT_INPUTS {
+            let renamed = SCHEMA_SRC.replace(opening, "type SomeInput = {\n");
+            assert!(with_enrichment(&renamed, &names).is_err());
+            let twice = format!("{SCHEMA_SRC}\n{opening}}};");
+            assert!(with_enrichment(&twice, &names).is_err());
+        }
     }
 
     #[test]
@@ -1044,6 +1085,7 @@ mod tests {
                 body_bytes: 12,
                 intercepted: true,
                 websocket: false,
+                enrichment: &crate::EnrichmentFacts::NONE,
             },
             // Two arguments, so both optional positions are exercised.
             Request::ShellExec {

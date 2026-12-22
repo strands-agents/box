@@ -654,9 +654,10 @@ impl PolicyEngine {
             .record(governed, principal, request_id, outcome)
     }
 
-    /// Record one `net:connect` outcome with the enrichment facts its decision read.
+    /// Record one `net:connect` or `http:request` outcome with the enrichment facts its decision
+    /// read.
     #[cfg(feature = "egress-adapter")]
-    pub(crate) fn record_connect(
+    pub(crate) fn record_enriched(
         &self,
         governed: &GovernedBox,
         principal: &Principal,
@@ -665,7 +666,7 @@ impl PolicyEngine {
         enrichment: &crate::EnrichmentFacts,
     ) -> Result<(), PolicyError> {
         self.authority
-            .record_connect(governed, principal, request_id, outcome, enrichment)
+            .record_enriched(governed, principal, request_id, outcome, enrichment)
     }
 
     /// Return the loaded engine and source identity.
@@ -685,6 +686,28 @@ impl PolicyEngine {
     #[must_use]
     pub fn read_enrichment(&self) -> &std::collections::BTreeSet<String> {
         self.authority.read_enrichment()
+    }
+
+    /// Admit the `net:connect` or `http:request` `request` under one hold of the live authority, or
+    /// `None`, with nothing recorded, when an answer the screen skipped no longer holds under the
+    /// installed rules, so the adapter asks and decides again.
+    #[cfg(feature = "egress-adapter")]
+    pub(crate) fn admit_screened(
+        &self,
+        governed: &GovernedBox,
+        principal: &Principal,
+        request: &Request<'_>,
+    ) -> Option<Result<RequestId, Decision>> {
+        let (decision, request_id) = self
+            .authority
+            .decide_screened(governed, principal, request)?;
+        let action = ActionRequest::Request(request);
+        Some(
+            match self.conclude(&action.identity(), action.resource(), decision) {
+                Decision::Allow { .. } => request_id.ok_or_else(Decision::internal_fault),
+                denied => Err(denied),
+            },
+        )
     }
 
     /// Every declared enrichment entry unanswered when the installed rules refuse the `net:connect`
@@ -1282,6 +1305,7 @@ permit(principal == Box::Agent::"self", action == Box::Action::"http:request", r
                 body_bytes: 10,
                 intercepted: true,
                 websocket: false,
+                enrichment: crate::EnrichmentFacts::none(),
             },
         ]
     }

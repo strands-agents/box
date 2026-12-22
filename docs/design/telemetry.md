@@ -57,7 +57,8 @@ own](decisions.md#the-policy-attribute-names-are-this-products-own). Box omits t
 command line because both can contain credentials.
 
 A `net:connect` decision in a box that declares `[enrichment.<name>]` tables also states what each
-enrichment helper answered about the destination, as `strands.box.enrichment.<name>.answered`,
+host table's helper answered about the destination, and an `http:request` decision and its outcome
+what each body table's helper answered about the body, never the body itself, as `strands.box.enrichment.<name>.answered`,
 `.labels`, `.how`, and `.latency_ms`, so a reader sees the fact the policy decided on and how Box
 got it. The
 receiver removes these keys from a relayed payload as it removes every `strands.box.*` key, so the

@@ -499,7 +499,7 @@ fn credential_reads_enter_durable_temporal_history() {
         host: "api.example.com",
         ip: None,
         port: 443,
-        enrichment: &policy::EnrichmentFacts::NONE,
+        enrichment: policy::EnrichmentFacts::none(),
     };
     assert!(
         allows(&policy, &connect),

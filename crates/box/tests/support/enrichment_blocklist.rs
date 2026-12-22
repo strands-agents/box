@@ -3,7 +3,9 @@
 //! `box-enrichment-blocklist <blocklist> [--calls <file>] [--ttl <seconds>] [--confidence <level>]
 //! [--stall <host>] [--error <host>] [--exit-after <count>] [--not-ready]`
 //!
-//! Each blocklist line is a host, then the label it carries (`malware` when absent). The helper
+//! Each blocklist line is a host, then the label it carries (`malware` when absent). A body question
+//! carries the label of each blocklist word its body contains, and records `body <host> <bytes>`
+//! (or `body <host> -` when Box sent no bytes). The helper
 //! appends each host it is asked about to `--calls`, so a test can count its questions, and gives
 //! no answer about a `--stall` host, an error about an `--error` host, and exits after
 //! `--exit-after` questions.
@@ -13,6 +15,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, Write};
+
+use base64::Engine as _;
 
 struct Options {
     blocklist: BTreeMap<String, String>,
@@ -99,13 +103,25 @@ fn main() {
         let Ok(line) = line else { return };
         let question: serde_json::Value = serde_json::from_str(&line).expect("a question line");
         let host = question["host"].as_str().unwrap_or_default().to_string();
+        let body = question.get("body_base64").map(|body| {
+            body.as_str().map(|body| {
+                base64::engine::general_purpose::STANDARD
+                    .decode(body)
+                    .expect("the body decodes")
+            })
+        });
+        let record = match &body {
+            None => host.clone(),
+            Some(Some(bytes)) => format!("body {host} {}", bytes.len()),
+            Some(None) => format!("body {host} -"),
+        };
         if let Some(calls) = &options.calls {
             let mut file = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(calls)
                 .expect("the calls file opens");
-            writeln!(file, "{host}").expect("the call records");
+            writeln!(file, "{record}").expect("the call records");
         }
         if options.stall.contains(&host) {
             continue;
@@ -113,13 +129,23 @@ fn main() {
         let answer = if options.error.contains(&host) {
             serde_json::json!({ "id": question["id"], "error": "the blocklist refuses this name" })
         } else {
-            let labels: Vec<_> = options
-                .blocklist
-                .get(&host)
+            let found: BTreeSet<&String> = match &body {
+                None => options.blocklist.get(&host).into_iter().collect(),
+                Some(bytes) => {
+                    let text = String::from_utf8_lossy(bytes.as_deref().unwrap_or_default());
+                    options
+                        .blocklist
+                        .iter()
+                        .filter(|(word, _)| text.contains(word.as_str()))
+                        .map(|(_, label)| label)
+                        .collect()
+                }
+            };
+            let labels: Vec<_> = found
+                .into_iter()
                 .map(
                     |label| serde_json::json!({ "label": label, "confidence": options.confidence }),
                 )
-                .into_iter()
                 .collect();
             serde_json::json!({ "id": question["id"], "labels": labels, "ttl_seconds": options.ttl })
         };

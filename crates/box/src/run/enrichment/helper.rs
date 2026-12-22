@@ -7,14 +7,15 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
 use serde::Deserialize;
 
-use super::{Classification, Source, Unanswered};
+use super::{Classification, Question, Source, Unanswered};
 use crate::record::config::enrichment::{Confidence, EnrichmentEntry, PROTOCOL};
 use crate::run::commands::ConfiguredCommand;
 
@@ -37,6 +38,10 @@ const MAXIMUM_STDERR_LINES: usize = 64;
 /// How many questions may wait to be written to one helper.
 const WRITE_QUEUE: usize = 64;
 
+/// How many bytes of question lines may wait to be written to one helper; a question past it reads
+/// busy unless none waits, so one body at the largest `max-body-bytes` can always be asked about.
+const MAXIMUM_QUEUED_BYTES: usize = 32 * 1024 * 1024;
+
 /// How long a helper has to exit after its stdin closes, before Box kills it.
 const EXIT_GRACE: Duration = Duration::from_secs(2);
 
@@ -52,6 +57,14 @@ struct Pending {
     waiting: Mutex<HashMap<u64, SyncSender<Reply>>>,
     /// Whether the process stopped answering: it exited, or wrote a line Box cannot read.
     down: AtomicBool,
+    /// The bytes of question lines queued and not yet written or dropped.
+    queued: AtomicUsize,
+}
+
+/// One line for the writer: a question's, with its `id`, or the handshake.
+struct Line {
+    id: Option<u64>,
+    text: String,
 }
 
 impl Pending {
@@ -69,7 +82,7 @@ struct Running {
     child: Mutex<Child>,
     /// The questions to write, which a writer thread of its own writes so no decision waits on a
     /// helper that reads no stdin; taking it closes the helper's stdin.
-    lines: Mutex<Option<SyncSender<String>>>,
+    lines: Mutex<Option<SyncSender<Line>>>,
     pending: Arc<Pending>,
     next: AtomicU64,
 }
@@ -323,7 +336,12 @@ impl Inner {
         let pending = Arc::new(Pending::default());
         let ready = read_answers(stdout, Arc::clone(&pending));
         let lines = write_lines(stdin, Arc::clone(&pending));
-        let started = lines.try_send(self.handshake.clone()).is_ok();
+        let started = lines
+            .try_send(Line {
+                id: None,
+                text: self.handshake.clone(),
+            })
+            .is_ok();
         let running = Running {
             child: Mutex::new(child),
             lines: Mutex::new(Some(lines)),
@@ -420,10 +438,29 @@ impl Inner {
 }
 
 impl Source for Helper {
-    fn classify(&self, subject: &str, timeout: Duration) -> Result<Classification, Unanswered> {
+    fn classify(
+        &self,
+        question: Question<'_>,
+        timeout: Duration,
+    ) -> Result<Classification, Unanswered> {
         let running = self.running().ok_or(Unanswered::Down)?;
         let id = running.next.fetch_add(1, Ordering::Relaxed);
-        let line = serde_json::json!({ "id": id, "host": subject }).to_string();
+        let line = match question {
+            Question::Host(host) => serde_json::json!({ "id": id, "host": host }),
+            Question::Body {
+                host,
+                method,
+                path,
+                body,
+            } => serde_json::json!({
+                "id": id,
+                "host": host,
+                "method": method,
+                "path": path,
+                "body_base64": base64::engine::general_purpose::STANDARD.encode(body),
+            }),
+        }
+        .to_string();
         let (answered, waiting) = mpsc::sync_channel(1);
         running
             .pending
@@ -436,15 +473,32 @@ impl Source for Helper {
                 waiting.remove(&id);
             }
         };
+        // A stalled helper must not let workload bodies pile up in the trusted process.
+        let length = line.len();
+        let queued = running.pending.queued.fetch_add(length, Ordering::AcqRel);
+        if queued > 0 && queued + length > MAXIMUM_QUEUED_BYTES {
+            running.pending.queued.fetch_sub(length, Ordering::AcqRel);
+            forget();
+            return Err(Unanswered::Busy);
+        }
         let sent = running
             .lines
             .lock()
-            .map_err(|_| TrySendError::Disconnected(String::new()))
+            .map_err(|_| TrySendError::Disconnected(()))
             .and_then(|lines| match lines.as_ref() {
-                Some(lines) => lines.try_send(line),
-                None => Err(TrySendError::Disconnected(String::new())),
+                Some(lines) => lines
+                    .try_send(Line {
+                        id: Some(id),
+                        text: line,
+                    })
+                    .map_err(|error| match error {
+                        TrySendError::Full(_) => TrySendError::Full(()),
+                        TrySendError::Disconnected(_) => TrySendError::Disconnected(()),
+                    }),
+                None => Err(TrySendError::Disconnected(())),
             });
         if let Err(error) = sent {
+            running.pending.queued.fetch_sub(length, Ordering::AcqRel);
             forget();
             return Err(match error {
                 TrySendError::Full(_) => Unanswered::Busy,
@@ -492,18 +546,30 @@ fn skip_line(reader: &mut impl BufRead) -> std::io::Result<()> {
 }
 
 /// Write each question line to the helper's stdin on a thread of its own, until the sender drops.
-fn write_lines(mut stdin: ChildStdin, pending: Arc<Pending>) -> SyncSender<String> {
-    let (lines, queue) = mpsc::sync_channel::<String>(WRITE_QUEUE);
+/// A question whose waiter gave up is dropped unwritten, so the helper never reads a body whose
+/// request was already decided.
+fn write_lines(mut stdin: ChildStdin, pending: Arc<Pending>) -> SyncSender<Line> {
+    let (lines, queue) = mpsc::sync_channel::<Line>(WRITE_QUEUE);
     let _ = std::thread::Builder::new()
         .name("enrichment-writer".to_string())
         .spawn(move || {
             for line in queue {
-                if stdin
-                    .write_all(line.as_bytes())
-                    .and_then(|()| stdin.write_all(b"\n"))
-                    .and_then(|()| stdin.flush())
-                    .is_err()
-                {
+                let wanted = line.id.is_none_or(|id| {
+                    pending
+                        .waiting
+                        .lock()
+                        .is_ok_and(|waiting| waiting.contains_key(&id))
+                });
+                let written = !wanted
+                    || stdin
+                        .write_all(line.text.as_bytes())
+                        .and_then(|()| stdin.write_all(b"\n"))
+                        .and_then(|()| stdin.flush())
+                        .is_ok();
+                if line.id.is_some() {
+                    pending.queued.fetch_sub(line.text.len(), Ordering::AcqRel);
+                }
+                if !written {
                     pending.fail();
                     return;
                 }
@@ -599,7 +665,8 @@ mod tests {
 
     /// A shell helper that notes each start and its environment in `dir`, sleeps `slow-start`
     /// seconds before it is ready on every start after the first when `dir/slow-start` exists,
-    /// answers each host with no labels, answers `slow.example` two seconds late, answers
+    /// notes the host of each line it reads in `dir/hosts`, answers each host with no labels,
+    /// answers `slow.example` two seconds late, answers
     /// `error.example` with an error, and exits when asked about `exit.example`.
     const SCRIPT: &str = r#"#!/bin/sh
 dir=$1
@@ -611,6 +678,7 @@ if [ -f "$dir/slow-start" ] && [ "$(wc -l < "$dir/starts")" -gt 1 ]; then sleep 
 read -r hello
 printf '%s\n' '{"protocol":"box.enrichment.v1","ready":true}'
 while read -r line; do
+  printf '%s\n' "$line" | sed 's/.*"host":"\([^"]*\)".*/\1/' >> "$dir/hosts"
   case "$line" in *exit.example*) exit 0;; esac
   id=$(printf '%s' "$line" | sed 's/.*"id":\([0-9]*\).*/\1/')
   case "$line" in
@@ -668,7 +736,8 @@ done
         }
 
         fn ask(&self, host: &str) -> Result<Classification, Unanswered> {
-            self.helper.classify(host, Duration::from_millis(500))
+            self.helper
+                .classify(Question::Host(host), Duration::from_millis(500))
         }
 
         /// Ask about `host` until the helper answers, or panic after `within`.
@@ -765,7 +834,7 @@ done
         let started = Instant::now();
         let answer = fixture
             .helper
-            .classify("slow.example", Duration::from_millis(300));
+            .classify(Question::Host("slow.example"), Duration::from_millis(300));
         let waited = started.elapsed();
         assert!(
             matches!(answer, Err(Unanswered::Timeout)),
@@ -782,6 +851,77 @@ done
             fixture.ask("error.example"),
             Err(Unanswered::Error)
         ));
+    }
+
+    /// A body that waits behind a stalled helper and times out is dropped unwritten, so the
+    /// helper never reads a body whose request was already decided.
+    #[test]
+    fn a_question_that_timed_out_is_never_written_to_the_helper() {
+        let fixture = Fixture::new(&[]);
+        fixture.helper.start().expect("the helper starts");
+        fixture.answered_within("clean.example", Duration::from_secs(5));
+        let short = Duration::from_millis(100);
+        let _ = fixture
+            .helper
+            .classify(Question::Host("slow.example"), short);
+        // A body larger than the pipe blocks the writer until the helper reads again.
+        let large = vec![b'a'; 512 * 1024];
+        for host in ["blocking.example", "decided.example"] {
+            let body = if host == "blocking.example" {
+                &large[..]
+            } else {
+                &b"{}"[..]
+            };
+            let answer = fixture.helper.classify(
+                Question::Body {
+                    host,
+                    method: "POST",
+                    path: "/",
+                    body,
+                },
+                short,
+            );
+            assert!(
+                matches!(answer, Err(Unanswered::Timeout)),
+                "{:?}",
+                answer.err()
+            );
+        }
+        fixture.answered_within("after.example", Duration::from_secs(10));
+        let hosts = fixture.read("hosts");
+        assert!(hosts.contains("blocking.example"), "{hosts}");
+        assert!(!hosts.contains("decided.example"), "{hosts}");
+    }
+
+    /// A stalled helper cannot make Box hold more than `MAXIMUM_QUEUED_BYTES` of bodies: a body
+    /// past it reads busy rather than wait.
+    #[test]
+    fn a_body_past_the_queued_bytes_reads_busy() {
+        let fixture = Fixture::new(&[]);
+        fixture.helper.start().expect("the helper starts");
+        fixture.answered_within("clean.example", Duration::from_secs(5));
+        let _ = fixture
+            .helper
+            .classify(Question::Host("slow.example"), Duration::from_millis(50));
+        let body = vec![b'a'; MAXIMUM_QUEUED_BYTES * 7 / 16];
+        let ask = |host| {
+            fixture.helper.classify(
+                Question::Body {
+                    host,
+                    method: "POST",
+                    path: "/",
+                    body: &body,
+                },
+                Duration::from_millis(50),
+            )
+        };
+        assert!(matches!(ask("first.example"), Err(Unanswered::Timeout)));
+        let answer = ask("second.example");
+        assert!(
+            matches!(answer, Err(Unanswered::Busy)),
+            "{:?}",
+            answer.err()
+        );
     }
 
     /// One run starts a helper at most `MAXIMUM_STARTS` times; after that every question reads

@@ -79,9 +79,9 @@ pub(crate) struct DogwoodEngine {
     request_schema: RequestSchema,
     /// Outcome events the history refused, recorded before the next decision.
     pending_outcomes: Mutex<Vec<EventBuilder>>,
-    /// What the installed rules decide about a `net:connect` before any enrichment entry answers,
-    /// kept only once [`Self::screen_connects`] asks for it.
-    screen: Option<crate::enrichment::ConnectScreen>,
+    /// What the installed rules decide about a `net:connect` or `http:request` before any
+    /// enrichment entry answers, kept only once [`Self::screen_requests`] asks for it.
+    screen: Option<crate::enrichment::AnswerScreen>,
     #[cfg(test)]
     fixed_clock: Option<Arc<AtomicI64>>,
 }
@@ -550,7 +550,7 @@ impl DogwoodEngine {
         self.rule_ids = rule_ids(&engine);
         drop(engine);
         if self.screen.is_some() {
-            self.screen = Some(crate::enrichment::ConnectScreen::of(
+            self.screen = Some(crate::enrichment::AnswerScreen::of(
                 canonical_policies,
                 installed_schema,
                 &request_schema.cedar,
@@ -676,30 +676,41 @@ impl DogwoodEngine {
         }));
     }
 
-    /// Keep, from the next install on, what the installed rules decide about a `net:connect` before
-    /// any enrichment entry answers, which a box whose rules read no entry never needs.
-    pub(crate) fn screen_connects(&mut self) {
-        self.screen = Some(crate::enrichment::ConnectScreen::default());
+    /// Keep, from the next install on, what the installed rules decide about a `net:connect` or
+    /// `http:request` before any enrichment entry answers, which a box whose rules read no entry
+    /// never needs.
+    pub(crate) fn screen_requests(&mut self) {
+        self.screen = Some(crate::enrichment::AnswerScreen::default());
     }
 
-    /// Whether the installed rules refuse the `net:connect` `request` whatever any enrichment entry
-    /// answers, decided with no history event.
+    /// Whether the installed rules decide the `net:connect` or `http:request` `request` alike
+    /// whatever any entry of the box's `names` that a rule names in `read` answers, decided with no
+    /// history event.
     #[cfg(feature = "egress-adapter")]
-    pub(crate) fn refuses_whatever_answered(
+    pub(crate) fn alike_whatever_answered(
         &self,
         principal: &Principal,
         request: &Request<'_>,
+        names: &crate::EnrichmentNames,
+        read: &std::collections::BTreeSet<String>,
     ) -> bool {
-        let Some(screen) = &self.screen else {
+        let (Some(screen), Some(subject)) = (&self.screen, request.enrichment_subject()) else {
             return false;
         };
-        matches!(request, Request::Connect { .. })
-            && crate::schema::to_unbound_cedar_request(
-                principal,
-                request,
-                &self.request_schema.cedar,
-            )
-            .is_ok_and(|request| screen.refuses(&request))
+        let schema = &self.request_schema.cedar;
+        let unbound = |request: &Request<'_>| {
+            crate::schema::to_unbound_cedar_request(principal, request, schema).ok()
+        };
+        if unbound(request).is_some_and(|cedar| screen.refuses(&cedar, subject)) {
+            return true;
+        }
+        let Some(sets) = crate::enrichment::answer_sets(names, subject, read) else {
+            return false;
+        };
+        sets.iter()
+            .map(|facts| unbound(&request.with_enrichment(facts)?))
+            .collect::<Option<Vec<_>>>()
+            .is_some_and(|requests| screen.alike(&requests))
     }
 
     /// Decide one request at the current point in history.
@@ -843,7 +854,7 @@ impl DogwoodEngine {
         request_id: &RequestId,
         outcome: &Outcome<'_>,
     ) -> Result<(), PolicyError> {
-        self.observe_connect_outcome(
+        self.observe_enriched_outcome(
             governed,
             principal,
             request_id,
@@ -852,9 +863,9 @@ impl DogwoodEngine {
         )
     }
 
-    /// Submit one completed effect as history, with the enrichment facts a `net:connect` decision
-    /// read.
-    pub(crate) fn observe_connect_outcome(
+    /// Submit one completed effect as history, with the enrichment facts a `net:connect` or
+    /// `http:request` decision read.
+    pub(crate) fn observe_enriched_outcome(
         &self,
         governed: &GovernedBox,
         principal: &Principal,
@@ -2756,14 +2767,21 @@ fn request_fields(request: &Request<'_>) -> Vec<(&'static str, Value)> {
             body_bytes,
             intercepted,
             websocket,
-        } => http_fields(
-            host,
-            *port,
-            method,
-            path,
-            (!websocket).then(|| clamp(*body_bytes)),
-            *intercepted,
-        ),
+            enrichment,
+        } => {
+            let mut fields = http_fields(
+                host,
+                *port,
+                method,
+                path,
+                (!websocket).then(|| clamp(*body_bytes)),
+                *intercepted,
+            );
+            if !websocket {
+                fields.extend(enrichment_field(enrichment));
+            }
+            fields
+        }
         Request::McpCall {
             server,
             method,
@@ -2886,7 +2904,7 @@ fn credential_read_fields(paths: &[String]) -> Vec<(&'static str, Value)> {
     }
 }
 
-/// The `input` fields of a response or error event, and a connect's `enrichment` facts.
+/// The `input` fields of a response or error event, with the `enrichment` facts its decision read.
 fn outcome_fields(
     outcome: &Outcome<'_>,
     enrichment: &crate::EnrichmentFacts,
@@ -2925,16 +2943,22 @@ fn outcome_fields(
             intercepted,
             websocket,
             ..
-        } => http_fields(
-            host,
-            *port,
-            method,
-            path,
-            // The DELIVERED count, carried on the schema's `body_bytes`. A budget rule
-            // sums this, so it must be what left the box, not what was offered.
-            (!websocket).then(|| clamp(delivery.accepted_bytes())),
-            *intercepted,
-        ),
+        } => {
+            let mut fields = http_fields(
+                host,
+                *port,
+                method,
+                path,
+                // The DELIVERED count, carried on the schema's `body_bytes`. A budget rule
+                // sums this, so it must be what left the box, not what was offered.
+                (!websocket).then(|| clamp(delivery.accepted_bytes())),
+                *intercepted,
+            );
+            if !websocket {
+                fields.extend(enrichment_field(enrichment));
+            }
+            fields
+        }
         Outcome::ShellRun {
             command,
             program,
@@ -4382,6 +4406,7 @@ when temporal {
             body_bytes: 10,
             intercepted: true,
             websocket: false,
+            enrichment: crate::EnrichmentFacts::none(),
         }
     }
 

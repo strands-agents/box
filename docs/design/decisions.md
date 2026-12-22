@@ -825,7 +825,8 @@ credential list that the sandbox uses, which is not built.
 The box's trusted process decides every governed request locally, with no signature check and no
 remote authorization. The one outside call is an `[enrichment.<name>]` helper: a host program that
 Box starts once per run and speaks JSON lines to, which may itself call a service. Before the first
-`net:connect` decision on a host, Box asks the helper about the DNS name, and the answer becomes
+`net:connect` decision on a host, Box asks the helper about the DNS name, or, for a body table,
+before an `http:request` decision it asks about the request's whole body, and the answer becomes
 `context.input.enrichment.<name>`. The helper grants nothing: the authored policy decides, including
 what an unanswered question means through `answered`, and Box asks only when a rule reads the entry
 and the answer can change the decision. Box has no control plane for signed bundle distribution, an
@@ -836,8 +837,8 @@ latency budget. A Dogwood provider call inside a rule: the engine decides with n
 A source built into Box for each service: it would put every service's client and credentials in
 the trusted process, where a helper keeps them in a program the operator chooses.
 
-**Cost.** The DNS name of each host whose decision the answer can change leaves the box for that
-helper, and Box discloses this at startup. The helper runs outside every sandbox, so Box checks its
+**Cost.** The DNS name of each host, or the body of each request, whose decision the answer can
+change leaves the box for that helper, and Box discloses this at startup. The helper runs outside every sandbox, so Box checks its
 program as it checks a secret source's. The first connection to a name waits up to the entry's
 `timeout` for its answer.
 

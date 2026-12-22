@@ -50,7 +50,8 @@ descriptions. It writes `actions.cedarschema`, with the Box action schema, the a
 grammar the configuration installs, and each generated server schema, and `events.dwschema`, with the event kinds available to temporal policy, into
 `--output-dir`. When the configuration declares `[enrichment.<name>]` tables, the Box action schema
 in `actions.cedarschema` gives `net:connect` the `enrichment` record that a run's policy reads, with
-`answered` and `labels` for each table. A configuration with zero declared servers receives both canonical files. It starts
+`answered` and `labels` for each host table, and `http:request` the same record for each body
+table. A configuration with zero declared servers receives both canonical files. It starts
 each `stdio` server outside containment, from the trusted process, which `run` never does. Runtime
 policy staging uses live server discovery.
 
@@ -115,14 +116,17 @@ path, a wildcard, or an IP address is a load error. See
 
 `[enrichment.<name>]` declares an enrichment helper: a host program that Box starts once per run,
 outside every sandbox, and asks about each DNS name the workload connects to, before policy decides
-its `net:connect`, over JSON lines on its stdin and stdout. The answer reaches the rule as
+its `net:connect`, or with `subject = "body"` about each HTTP request body, before policy decides its
+`http:request`, over JSON lines on its stdin and stdout. The answer reaches the rule as
 `context.input.enrichment.<name>`, with `answered` and `labels`, and the rule decides; the table
 grants nothing. `protocol`, `command`, `subject`, and `labels` are required; `min-confidence`,
-`timeout`, `start-timeout`, `max-age`, `pass-env`, and `reads` are optional. Box checks the
+`timeout`, `start-timeout`, `max-age`, `pass-env`, `reads`, and, for a body table,
+`max-body-bytes` are optional. Box checks the
 helper's program as it checks a secret source's, before it stores the record. A table stores the
 record at version 47. Box asks a helper only when a rule reads its entry and the answer can change
 the decision, and prints one `B0217` line for each table at startup. See
-[ask an enrichment helper about each host](../../docs/user/egress.md#ask-an-enrichment-helper-about-each-host).
+[ask an enrichment helper about each host](../../docs/user/egress.md#ask-an-enrichment-helper-about-each-host)
+and [about each request body](../../docs/user/egress.md#ask-an-enrichment-helper-about-each-request-body).
 
 **`[agent]` and each `[tool.<label>]` hold the same four fields.** `[agent]` is the process the
 operator starts. A `[tool.<label>]` is a process the Shell runs for a request the policy already

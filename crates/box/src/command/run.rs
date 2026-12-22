@@ -8,6 +8,7 @@ use std::sync::Arc;
 use policy::{Policy, PolicyEngine, ToolGrammars};
 
 use crate::error::{BoxError, ConfigError, DaemonError};
+use crate::record::config::enrichment::Subject;
 use crate::record::config::process::ProcessSpec;
 use crate::record::config::{
     AuthoritySource, ConfigureRequest, Record, RunContract, trailing_arguments,
@@ -358,8 +359,8 @@ fn write_log_only_disclosure(
     Ok(())
 }
 
-/// Disclose each declared enrichment entry: which helper Box sends the DNS name of each host to,
-/// or that it sends none because no rule reads the entry.
+/// Disclose each declared enrichment entry: which helper Box sends the DNS name of each host or
+/// the body of each request to, or that it sends none because no rule reads the entry.
 fn write_enrichment_disclosures(
     record: &Record,
     read: &std::collections::BTreeSet<String>,
@@ -368,13 +369,25 @@ fn write_enrichment_disclosures(
     for (name, entry) in &record.enrichment {
         if read.contains(name) {
             let program = entry.command.first().map_or("", String::as_str);
-            ::diagnostics::diag!(
-                into output,
-                B0217,
-                "[enrichment.{name}] sends {} the DNS name of each host the workload connects \
-                 to, before policy decides the connection; the helper runs outside every sandbox.",
-                program.escape_debug()
-            )?;
+            match entry.subject {
+                Subject::Host => ::diagnostics::diag!(
+                    into output,
+                    B0217,
+                    "[enrichment.{name}] sends {} the DNS name of each host the workload \
+                     connects to, before policy decides the connection; the helper runs outside \
+                     every sandbox.",
+                    program.escape_debug()
+                )?,
+                Subject::Body => ::diagnostics::diag!(
+                    into output,
+                    B0217,
+                    "[enrichment.{name}] sends {} the body of each HTTP request the workload \
+                     sends, of at most {} bytes, with its host, method, and path, before policy \
+                     decides the request; the helper runs outside every sandbox.",
+                    program.escape_debug(),
+                    entry.body_limit()
+                )?,
+            }
         } else {
             ::diagnostics::diag!(
                 into output,
@@ -1233,14 +1246,19 @@ mod tests {
         .expect("the entry parses");
         let mut entry = entry;
         entry.command.push("--list=/secret/blocklist".to_string());
+        let body = crate::record::config::enrichment::EnrichmentEntry {
+            subject: Subject::Body,
+            ..entry.clone()
+        };
         record.enrichment = BTreeMap::from([
             ("threat".to_string(), entry.clone()),
             ("unused".to_string(), entry),
+            ("pii".to_string(), body),
         ]);
         let mut output = Vec::new();
         write_enrichment_disclosures(
             &record,
-            &std::collections::BTreeSet::from(["threat".to_string()]),
+            &std::collections::BTreeSet::from(["threat".to_string(), "pii".to_string()]),
             &mut output,
         )
         .expect("writes");
@@ -1258,6 +1276,14 @@ mod tests {
             text.contains(
                 "note[B0217]: [enrichment.unused] is unused: no rule reads it, so Box starts no \
                  helper for it and sends it nothing."
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "note[B0217]: [enrichment.pii] sends /bin/cat the body of each HTTP request the \
+                 workload sends, of at most 65536 bytes, with its host, method, and path, before \
+                 policy decides the request; the helper runs outside every sandbox."
             ),
             "{text}"
         );

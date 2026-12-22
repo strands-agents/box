@@ -60,7 +60,8 @@ engine means one history, so a rule can make a network decision depend on someth
 read through Strands Shell. With two engines, that rule would load in both and match in neither.
 Every decision runs in-process, behind one lock, and the engine makes no network call. The one
 outside call is an `[enrichment.<name>]` helper program, which Box asks about a DNS name
-before the first `net:connect` decision on a host, when the answer can change that decision. Its
+before the first `net:connect` decision on a host, or about a request body before its
+`http:request` decision, when the answer can change that decision. Its
 answer reaches the engine as a fact on the request. See
 [every decision is local, and an enrichment helper is the one outside
 call](decisions.md#every-decision-is-local-and-in-process). The engine itself is the
@@ -222,8 +223,10 @@ only for a connect that definitely failed. A refused connect still tells the wor
 is closed, so it is a `::response` and a cap on connects counts it, and a rule that needs an open
 socket requires `output.connected: true`.
 In a box that declares `[enrichment.<name>]` tables, the `net:connect` events carry the
-`input.enrichment` record that the decision read, so a history rule can count unanswered hosts. See
-[enrichment before the host decision](egress.md#enrichment-before-the-host-decision).
+`input.enrichment` record that the decision read, so a history rule can count unanswered hosts, and
+the `http:request` events carry the body tables' record, never the body. See
+[enrichment before the host decision](egress.md#enrichment-before-the-host-decision) and
+[enrichment before the request decision](egress.md#enrichment-before-the-request-decision).
 
 For an HTTP request, the gateway records accepted request bytes and any received status when the
 upstream response completes, fails, or reaches its deadline. HTTP MCP calls record their outcome at
@@ -360,7 +363,7 @@ a rule that carries `@id` or `@description` twice, because lowering keeps only t
 rule would be named, or would deny, with a value its author did not choose.
 
 A box that declares `[enrichment.<name>]` tables gives `net:connect` a required `enrichment` record
-with one entry for each table, and a box that declares none composes the shipped schema unchanged.
+with one entry for each host table, and `http:request` one with an entry for each body table, and a box that declares none composes the shipped schema unchanged.
 Strict validation therefore refuses a rule that reads an entry no table declares, and the loader
 refuses it as well, so a box with an MCP server, which validates before its tool schemas arrive,
 refuses it at configuration too. A policy that reads an entry's `labels` and not its `answered`
