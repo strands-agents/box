@@ -1652,9 +1652,10 @@ rules on macOS and as sockets from the namespace's PID 1 on Linux
 ([ingress relay design](../../team/designs/0003-ingress-relay.md)). A third field, used on macOS
 only, refuses the port-reuse options, because a Seatbelt bind rule names a port on every address.
 Every entry is loopback: a Box listener, or one of
-[the agent's own ports](#the-agents-own-loopback-ports-are-held-for-it-on-every-address), on which
-Box refuses a start while another program listens. So the lists cannot become a destination
-allowlist. Box refuses an empty connect list, which would select loopback access without granting
+[the agent's own ports](#the-agents-own-loopback-ports-are-held-for-it-on-every-address). Each is a
+port that the box's configuration names, not a destination the workload picks, so the lists cannot
+become a destination allowlist; an own port can still reach a program that takes `127.0.0.1` at it,
+as that entry's cost says. Box refuses an empty connect list, which would select loopback access without granting
 any, and a repeated entry.
 
 **Rejected.** A count bound on the lists: it would refuse a composition the caller authorized, at a
@@ -1670,14 +1671,13 @@ refuses a start while another program listens on the port, binds `[::1]` and eac
 the loopback itself, and refuses the agent `SO_REUSEADDR` and `SO_REUSEPORT`
 ([the mechanism](macos-enforcement.md#the-agents-own-port-on-every-address)).
 
-**Rejected.** Letting the agent bind any port: another machine reaches each port it binds.
-OpenCode's service port, a Unix socket, a socket that Box hands over, or a port granted after the
-start: OpenCode shares that port across the Mac, takes no socket path or inherited socket, and a
-Seatbelt profile is fixed at the start.
+**Rejected.** Letting the agent bind any port: another machine reaches it. OpenCode's shared
+service port, a Unix socket, a socket that Box hands over, or a port granted after the start:
+OpenCode takes no socket, and a Seatbelt profile is fixed at the start.
 
-**Cost.** Box leaves `127.0.0.1:<port>` to the agent's server, so the agent reaches a program
-that listens there before that server or after it closes. On macOS a server that sets a reuse
-option or binds `[::1]` fails, and a client that tries `[::1]` first waits for its fallback.
+**Cost.** On macOS the agent reaches a program that takes `127.0.0.1:<port>` before its server or
+after it closes, a server that sets a reuse option or binds `[::1]` fails, and a client that tries
+`[::1]` first waits for its fallback.
 
 <a id="a-denial-is-an-operation-not-a-second-list"></a>
 ### A denial is an operation, not a second list
@@ -2406,7 +2406,7 @@ that the box carries cleartext to a permitted host, so anything on that path can
 <a id="host-box-internal-names-the-surrounding-oss-loopback"></a>
 ### `host.box.internal` names the surrounding OS's loopback, and policy grants it per port
 
-Inside a box, `localhost` reaches only the box's own servers: Box's listeners, and the agent's
+Inside a box, `localhost` reaches the box's own servers: Box's listeners, and the agent's
 [own ports](#the-agents-own-loopback-ports-are-held-for-it-on-every-address), which on macOS are
 ports of the Mac's loopback that Box keeps for the agent's own server. The reserved name `host.box.internal` is
 the surrounding OS's loopback: the gateway decides the name, maps it to `127.0.0.1` with no DNS

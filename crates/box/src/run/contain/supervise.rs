@@ -1545,8 +1545,8 @@ pub(crate) mod testing {
     /// A port that the kernel gave on `127.0.0.1`, with the socket that keeps it bound there and
     /// never listens, so that no other socket takes the port while a test keeps it; `None` when
     /// this host has no IPv6 loopback.
-    // A test never frees a port and binds it again: on macOS close-on-exec comes after `socket()`,
-    // so a socket can leak into a workload that another test spawns at that moment, and live on.
+    // Its callers never free a port and bind it again: on macOS close-on-exec comes after
+    // `socket()`, so a socket can leak into a workload that another test spawns, and live on.
     pub(crate) fn a_port_bound_on_ipv4() -> Option<(u16, tokio::net::TcpSocket)> {
         if let Err(error) = std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)) {
             println!("skipping: this host has no IPv6 loopback: {error}");
